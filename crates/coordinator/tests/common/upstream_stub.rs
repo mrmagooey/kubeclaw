@@ -23,11 +23,19 @@ pub struct Seen {
 
 impl Seen {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
     }
     /// Names of every `x-kubeclaw-*` header, sorted.
     pub fn kubeclaw_headers(&self) -> Vec<String> {
-        let mut v: Vec<String> = self.headers.iter().map(|(k, _)| k.clone()).filter(|k| k.starts_with("x-kubeclaw-")).collect();
+        let mut v: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(k, _)| k.clone())
+            .filter(|k| k.starts_with("x-kubeclaw-"))
+            .collect();
         v.sort();
         v
     }
@@ -58,12 +66,24 @@ async fn handle(State(s): State<Arc<Stub>>, req: Request) -> Response {
     let (parts, body) = req.into_parts();
     let bytes = to_bytes(body, 1 << 20).await.unwrap_or_default();
     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
-    let rpc_method = body.get("method").and_then(Value::as_str).map(str::to_string);
+    let rpc_method = body
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     s.seen.lock().unwrap().push(Seen {
         method: parts.method.to_string(),
         path: parts.uri.path().to_string(),
         query: parts.uri.query().map(str::to_string),
-        headers: parts.headers.iter().map(|(k, v)| (k.as_str().to_string(), v.to_str().unwrap_or("<binary>").to_string())).collect(),
+        headers: parts
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_string(),
+                    v.to_str().unwrap_or("<binary>").to_string(),
+                )
+            })
+            .collect(),
         rpc_method: rpc_method.clone(),
         body: body.clone(),
     });
@@ -77,8 +97,10 @@ async fn handle(State(s): State<Arc<Stub>>, req: Request) -> Response {
     match rpc_method.as_deref() {
         Some("initialize") => {
             let v = json!({"jsonrpc": "2.0", "id": id, "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}, "serverInfo": {"name": "stub", "version": "1"}}});
-            let mut r = ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response();
-            r.headers_mut().insert("mcp-session-id", HeaderValue::from_static("sess-1"));
+            let mut r =
+                ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response();
+            r.headers_mut()
+                .insert("mcp-session-id", HeaderValue::from_static("sess-1"));
             r
         }
         Some(m) if m.starts_with("notifications/") => StatusCode::ACCEPTED.into_response(),
@@ -87,13 +109,18 @@ async fn handle(State(s): State<Arc<Stub>>, req: Request) -> Response {
             ([(header::CONTENT_TYPE, "application/json")], v.to_string()).into_response()
         }
         Some("tools/call") => {
-            let mut result = json!({"content": [{"type": "text", "text": "found it"}], "isError": false});
+            let mut result =
+                json!({"content": [{"type": "text", "text": "found it"}], "isError": false});
             if let Some(meta) = s.result_meta.lock().unwrap().clone() {
                 result["_meta"] = meta;
             }
             // SSE on purpose: the broker hop must carry a streamed answer.
             let v = json!({"jsonrpc": "2.0", "id": id, "result": result});
-            ([(header::CONTENT_TYPE, "text/event-stream")], format!("event: message\ndata: {v}\n\n")).into_response()
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                format!("event: message\ndata: {v}\n\n"),
+            )
+                .into_response()
         }
         _ => StatusCode::BAD_REQUEST.into_response(),
     }

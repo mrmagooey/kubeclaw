@@ -552,21 +552,22 @@ async fn run_server_inner(
                 .context("building a Kubernetes client (reads in-cluster config or KUBECONFIG)")?;
             // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
             let review_client = kube_client.clone();
+            let k8s_runner = K8sJobRunner::new(
+                kube_client,
+                config.namespace.clone(),
+                keyring.clone(),
+                catalog.clone(),
+                config.restricted_dns_ip.clone(),
+                config.workspace_init_image.clone(),
+            )
+            .with_scratch_max_mib(config.background.scratch_max_mib)
+            .with_shm_max_mib(config.background.shm_max_mib)
+            .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
+            .with_egress_profiles(egress_profiles.clone());
+            // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
+            k8s_runner.probe_warm_exec().await;
             (
-                Arc::new(
-                    K8sJobRunner::new(
-                        kube_client,
-                        config.namespace.clone(),
-                        keyring.clone(),
-                        catalog.clone(),
-                        config.restricted_dns_ip.clone(),
-                        config.workspace_init_image.clone(),
-                    )
-                    .with_scratch_max_mib(config.background.scratch_max_mib)
-                    .with_shm_max_mib(config.background.shm_max_mib)
-                    .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
-                    .with_egress_profiles(egress_profiles.clone()),
-                ),
+                Arc::new(k8s_runner),
                 Arc::new(
                     kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
                         review_client,
@@ -895,6 +896,7 @@ async fn run_server_inner(
         )
     });
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+    let jobs_for_admin = jobs.clone();
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone())),
@@ -1117,6 +1119,8 @@ async fn run_server_inner(
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
+        .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)
+        .with_jobs(jobs_for_admin.clone())
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)

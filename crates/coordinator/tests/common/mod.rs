@@ -1255,8 +1255,13 @@ pub fn wire_launcher(
     state: &kubeclaw_coordinator::gateway::GatewayState,
     deps: TurnDeps,
 ) -> Arc<kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher> {
-    let launcher = Arc::new(kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher::new(Arc::new(deps)));
-    let as_dyn: Arc<dyn kubeclaw_coordinator::turn::agent::launcher::AgentLauncher> = launcher.clone();
-    state.set_agents(Arc::downgrade(&as_dyn)).expect("the launcher is set once");
+    let launcher = Arc::new(
+        kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher::new(Arc::new(deps)),
+    );
+    let as_dyn: Arc<dyn kubeclaw_coordinator::turn::agent::launcher::AgentLauncher> =
+        launcher.clone();
+    state
+        .set_agents(Arc::downgrade(&as_dyn))
+        .expect("the launcher is set once");
     launcher
 }

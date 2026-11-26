@@ -92,10 +92,12 @@ rules:
   - apiGroups: ["cilium.io"]
     resources: ["ciliumnetworkpolicies"]
     verbs: ["get", "create", "patch"]
-  # Read-only, by name: the namespaced RBAC that admin-bootstrap.sh owns.
+  # Read-only, by name: the namespaced RBAC that admin-bootstrap.sh owns. `kubeclaw-coordinator-warm-sandboxes` is the Role of the optional
+  # deploy/components/warm-sandboxes (docs/specs/2026-11-26-v2-warm-sandboxes.md W4); the cluster admin applies it (admin-bootstrap.sh has
+  # `escalate`), so the deployer never needs `pods` create/delete or `pods/exec`, and must not be given them.
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
-    resourceNames: ["coordinator-jobs"]
+    resourceNames: ["coordinator-jobs", "kubeclaw-coordinator-warm-sandboxes"]
     verbs: ["get"]
   # INSTALL.md steps 5-6 (`kubectl create secret`; create cannot be limited by name) and the OIDC step (`kubectl patch
   # secret broker-credentials`, which reads the Secret first). No list and no direct read of other Secrets; that is not

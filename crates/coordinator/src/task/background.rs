@@ -107,6 +107,8 @@ pub struct BackgroundJobs {
     confirmed: tokio::sync::watch::Sender<MonoInstant>,
     /// Test seam: while set the heartbeat does nothing (as a dead or partitioned process would).
     heartbeat_paused: std::sync::atomic::AtomicBool,
+    /// When this process last ran the warm sandbox sweep (`task::warm_sweep::tick` runs it at most every 30 s).
+    warm_sweep_last: Mutex<Option<std::time::Instant>>,
     /// Test seam: while set the runs' self-stop timers never fire (a process frozen as a whole cannot stop itself either; it finds out
     /// it was fenced when it wakes and its heartbeat comes back without the id).
     self_stop_disabled: Arc<std::sync::atomic::AtomicBool>,
@@ -276,6 +278,7 @@ impl BackgroundJobs {
             run_stops: Arc::new(Mutex::new(HashMap::new())),
             confirmed: tokio::sync::watch::channel(MonoInstant::now()).0,
             heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
+            warm_sweep_last: Mutex::new(None),
             self_stop_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: std::sync::atomic::AtomicBool::new(false),
             heartbeat_gate: tokio::sync::Mutex::new(()),
@@ -339,6 +342,17 @@ impl BackgroundJobs {
     #[doc(hidden)]
     pub fn set_agent_backoffs(&self, backoffs: Vec<Duration>) {
         *self.agent_backoffs.lock().unwrap() = backoffs;
+    }
+
+    /// True (and the clock restarts) when `every` has passed since this process's last warm sandbox sweep.
+    pub fn warm_sweep_due(&self, every: Duration) -> bool {
+        let mut last = self.warm_sweep_last.lock().unwrap();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < every) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 
     /// This process's instance id (L2): the owner of every `agent_run` row it acquires.

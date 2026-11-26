@@ -52,13 +52,43 @@ pub struct Limits {
     pub work_mib: u32,
 }
 
+/// The registered approval mode (W9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approval {
+    Never,
+    Always,
+    /// Once per resolved argv[0] per warm pod (needs `warm`); `always` whenever warm sandboxes are off.
+    FirstUse,
+}
+
+impl Approval {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Approval::Never => "never",
+            Approval::Always => "always",
+            Approval::FirstUse => "first_use",
+        }
+    }
+}
+
+/// The `warm` block of a sandbox (W1), defaults applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Warm {
+    pub idle_seconds: u64,
+    pub max_seconds: u64,
+}
+
 /// One offered sandbox, as it was when the turn listed its tools (S16).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SandboxEntry {
     pub name: String,
     pub description: String,
-    /// `approval: always` (the registered mode is `always` or `never`).
-    pub approval_always: bool,
+    pub approval: Approval,
+    /// `Some` for a warm sandbox (only while warm sandboxes are switched on: see `with_warm_switch`).
+    pub warm: Option<Warm>,
+    /// W9: set by admission on the narrowed per-call copy when the gate was skipped because the call's argv[0] was in the approved list
+    /// of this warm row at gate time. Part of neither the fingerprint nor the canonical string.
+    pub preapproved_row: Option<uuid::Uuid>,
     pub network: SandboxNetwork,
     pub credentials: Vec<String>,
     pub runtime_class: Option<String>,
@@ -96,13 +126,39 @@ impl SandboxEntry {
             "profile" => SandboxNetwork::Profile,
             other => return Err(format!("unknown network mode {other:?}")),
         };
-        let approval_always = match m.approval.as_str() {
-            "always" => true,
-            "never" => false,
+        let approval = match m.approval.as_str() {
+            "always" => Approval::Always,
+            "first_use" => Approval::FirstUse,
+            "never" => Approval::Never,
             other => return Err(format!("unknown approval mode {other:?}")),
         };
+        let warm = match &m.warm {
+            None | Some(Value::Null) => None,
+            Some(w) => {
+                let field = |key: &str, default: u64| match w.get(key) {
+                    None | Some(Value::Null) => Ok(default),
+                    Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("warm.{key} is invalid")),
+                };
+                Some(Warm {
+                    idle_seconds: field("idle_seconds", kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS)?,
+                    max_seconds: field("max_seconds", crate::admin::sandbox_routes::DEFAULT_WARM_MAX_SECONDS)?,
+                })
+            }
+        };
+        // Fail closed on a hand-edited row the admin route would have refused (W1, W9).
+        if warm.is_some() && !m.credentials.is_empty() {
+            return Err("a warm sandbox may not hold credentials".into());
+        }
+        if approval == Approval::FirstUse && warm.is_none() {
+            return Err("approval first_use needs a warm block".into());
+        }
         let commands = match m.commands.get("mode").and_then(Value::as_str) {
-            Some("any") => Commands::Any,
+            Some("any") => {
+                if approval == Approval::FirstUse {
+                    return Err("approval first_use is refused with commands.mode any".into());
+                }
+                Commands::Any
+            }
             Some("allowlist") => {
                 let allow: Vec<String> = m
                     .commands
@@ -114,6 +170,11 @@ impl SandboxEntry {
                     .collect::<Result<_, _>>()?;
                 if allow.is_empty() {
                     return Err("commands.allow is empty".into());
+                }
+                if approval == Approval::FirstUse {
+                    if let Some(i) = allow.iter().find(|p| crate::admin::sandbox_routes::is_interpreter(p)) {
+                        return Err(format!("approval first_use is refused with the interpreter {i:?} in commands.allow"));
+                    }
                 }
                 // A hand-edited row is re-checked with the admin route's rule: it fails closed.
                 if let Some(bad) = allow.iter().find(|p| !crate::admin::sandbox_routes::is_command_path(p)) {
@@ -137,7 +198,9 @@ impl SandboxEntry {
         Ok(SandboxEntry {
             name: m.name.clone(),
             description: m.description.clone(),
-            approval_always,
+            approval,
+            warm,
+            preapproved_row: None,
             network,
             credentials: m.credentials.clone(),
             runtime_class: m.runtime_class.clone(),
@@ -159,10 +222,38 @@ impl SandboxEntry {
             "credentials": self.credentials,
             "runtime_class": self.runtime_class,
             "approval": self.approval_mode(),
+            "warm": self.warm_json(),
             "commands": self.commands_json(),
             "limits": self.limits_json(),
             "run_as": self.run_as_json(),
         }))
+    }
+
+    /// The entry as it behaves under the `KUBECLAW_SANDBOX_WARM` switch (W1, W9, W13): off, a warm sandbox is a per-call one and
+    /// `first_use` is `always`. Applied wherever an entry is read from the store (listing and the dispatch re-check), so the fingerprint
+    /// and the approved settings state what actually runs.
+    pub fn with_warm_switch(mut self, on: bool) -> Self {
+        if !on {
+            self.warm = None;
+            if self.approval == Approval::FirstUse {
+                self.approval = Approval::Always;
+            }
+        }
+        self
+    }
+
+    /// Whether a call to this entry goes through the approval gate (before the profile's own `requires_approval`): `first_use` is gated
+    /// unless admission recorded a pre-approval for this call.
+    pub fn gated(&self) -> bool {
+        match self.approval {
+            Approval::Never => false,
+            Approval::Always => true,
+            Approval::FirstUse => self.preapproved_row.is_none(),
+        }
+    }
+
+    fn warm_json(&self) -> Value {
+        self.warm.map(|w| json!({"idle_seconds": w.idle_seconds, "max_seconds": w.max_seconds})).unwrap_or(Value::Null)
     }
 
     fn commands_json(&self) -> Value {
@@ -187,11 +278,7 @@ impl SandboxEntry {
     }
 
     fn approval_mode(&self) -> &'static str {
-        if self.approval_always {
-            "always"
-        } else {
-            "never"
-        }
+        self.approval.as_str()
     }
 
     /// The synthetic Job row of a call (S11, S18). Built from this entry alone, never persisted, never looked up by name.
@@ -413,6 +500,7 @@ pub fn canonical(entry: &SandboxEntry, p: &Prepared) -> String {
             "credentials": entry.credentials,
             "runtime_class": entry.runtime_class,
             "approval": entry.approval_mode(),
+            "warm": entry.warm_json(),
             // Everything else a call runs with: an operator widening any of it after the approval forces a fresh approval.
             "run_as": entry.run_as_json(),
             "limits": entry.limits_json(),
@@ -432,6 +520,8 @@ pub fn named(arguments: &Value) -> Option<&str> {
 #[derive(Clone, Copy)]
 pub struct SandboxOffer<'a> {
     pub enabled: bool,
+    /// `KUBECLAW_SANDBOX_WARM` (W1): off, warm sandboxes are described and run per call and `first_use` is `always`.
+    pub warm: bool,
     /// An approval is reachable for the context being listed (S2): `user_present` for a turn; for a background run's restart the value
     /// decided once at admission (the run's own context has no user, but its parked approvals reach the one who started it).
     pub approval_reachable: bool,
@@ -459,17 +549,46 @@ fn input_schema(names: &[String]) -> Value {
     })
 }
 
+/// A duration for the model: `15 min`, `1 h`, `90 s`.
+fn human_seconds(s: u64) -> String {
+    if s % 3600 == 0 {
+        format!("{} h", s / 3600)
+    } else if s % 60 == 0 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{s} s")
+    }
+}
+
+/// W10: what a sandbox says about its state, per sandbox.
+fn state_sentence(e: &SandboxEntry) -> String {
+    let mut out = match e.warm {
+        Some(w) => format!(
+            "Files in /work persist between calls in this conversation (up to {} idle, {} total); processes do not.",
+            human_seconds(w.idle_seconds),
+            human_seconds(w.max_seconds)
+        ),
+        None => "Every call starts a fresh container: files written to /work are lost when the call ends.".to_string(),
+    };
+    match e.approval {
+        Approval::Never => {}
+        Approval::Always => out.push_str(" Commands are approved on every call."),
+        Approval::FirstUse => out.push_str(" Each command is approved the first time it is used in this sandbox (then it runs without approval until the sandbox is replaced)."),
+    }
+    out
+}
+
 fn description(entries: &BTreeMap<String, SandboxEntry>) -> String {
     let mut out = String::from(
-        "Run a command in one of the sandboxes below. Every call starts a fresh container: files written to /work are lost when the call ends, only \
-         standard output and error come back, and a non-zero exit is reported as an error. There is no shell.\nSandboxes:\n",
+        "Run a command in one of the sandboxes below. Each sandbox says whether files in /work persist between calls; only standard output \
+         and error come back, and a non-zero exit is reported as an error. There is no shell.\nSandboxes:\n",
     );
     for e in entries.values() {
         let commands = match &e.commands {
             Commands::Any => "any program in the image (absolute paths)".to_string(),
             Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
         };
-        out.push_str(&format!("- {} (network: {}): {} -- {}\n", e.name, e.network.as_str(), e.description, commands));
+        out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, state_sentence(e)));
     }
     out
 }
@@ -521,7 +640,7 @@ async fn offer_inner(
     let mut entries = BTreeMap::new();
     for row in &granted {
         let mut entry = match SandboxEntry::from_manifest(row) {
-            Ok(e) => e,
+            Ok(e) => e.with_warm_switch(offer.warm),
             Err(why) => {
                 tracing::warn!(sandbox = %row.name, error = %why, "a stored sandbox does not parse: it is not offered");
                 continue;
@@ -564,7 +683,7 @@ async fn offer_inner(
 
 static EXEC_TOTAL: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
 
-/// `kubeclaw_sandbox_exec_total{sandbox,outcome}`: `outcome` is `ok`, `nonzero`, `timeout`, `refused` (before a Job: a rule of the
+/// `kubeclaw_sandbox_exec_total{sandbox,outcome}`: `outcome` is `ok`, `nonzero`, `timeout`, `busy` (a warm sandbox stayed busy), `refused` (before a Job: a rule of the
 /// platform) or `denied` (a decision about this principal: authorization, a guard, the approval gate). `sandbox` is a registered name,
 /// or `unknown` for a name that is not one (a model-chosen name is never a label).
 pub fn record(sandbox: &str, outcome: &'static str) {
@@ -582,7 +701,48 @@ pub fn exec_total(sandbox: &str, outcome: &str) -> u64 {
         .sum()
 }
 
-/// The Prometheus text exposition of `kubeclaw_sandbox_exec_total`.
+static WARM_STARTS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+static WARM_STOPS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
+static WARM_ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The `reason` label values of `kubeclaw_sandbox_warm_stops_total` (W12); anything else counts as `other`.
+const STOP_REASONS: [&str; 10] = ["idle", "expired", "changed", "failed", "erased", "lease", "network", "principal", "orphan", "disabled"];
+
+/// `kubeclaw_sandbox_warm_starts_total{sandbox}`: a warm pod was created for a sandbox.
+pub fn record_warm_start(sandbox: &str) {
+    *WARM_STARTS.lock().unwrap_or_else(|p| p.into_inner()).entry(sandbox.to_string()).or_insert(0) += 1;
+}
+
+/// `kubeclaw_sandbox_warm_stops_total{sandbox,reason}`: a row was removed after its pod is gone (labelled with the reason stored when it went `stopping`).
+pub fn record_warm_stop(sandbox: &str, reason: &str) {
+    let reason = STOP_REASONS.iter().find(|r| **r == reason).copied().unwrap_or("other");
+    *WARM_STOPS.lock().unwrap_or_else(|p| p.into_inner()).entry((sandbox.to_string(), reason)).or_insert(0) += 1;
+}
+
+/// `kubeclaw_sandbox_warm_active`: the live (non-stopping) rows the last sweep saw.
+pub fn set_warm_active(n: u64) {
+    WARM_ACTIVE.store(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn warm_starts(sandbox: &str) -> u64 {
+    WARM_STARTS.lock().unwrap_or_else(|p| p.into_inner()).get(sandbox).copied().unwrap_or(0)
+}
+
+pub fn warm_stops(sandbox: &str, reason: &str) -> u64 {
+    WARM_STOPS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((s, r), _)| s == sandbox && *r == reason)
+        .map(|(_, n)| *n)
+        .sum()
+}
+
+pub fn warm_active() -> u64 {
+    WARM_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The Prometheus text exposition of the sandbox families: `kubeclaw_sandbox_exec_total` and the warm counters and gauge.
 pub fn render() -> String {
     let mut out = String::from(
         "# HELP kubeclaw_sandbox_exec_total kubeclaw/sandbox_exec calls by sandbox and outcome.\n# TYPE kubeclaw_sandbox_exec_total counter\n",
@@ -591,6 +751,18 @@ pub fn render() -> String {
         let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
         out.push_str(&format!("kubeclaw_sandbox_exec_total{{sandbox=\"{sandbox}\",outcome=\"{outcome}\"}} {n}\n"));
     }
+    out.push_str("# HELP kubeclaw_sandbox_warm_starts_total Warm sandbox pods started, by sandbox.\n# TYPE kubeclaw_sandbox_warm_starts_total counter\n");
+    for (sandbox, n) in WARM_STARTS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
+        out.push_str(&format!("kubeclaw_sandbox_warm_starts_total{{sandbox=\"{sandbox}\"}} {n}\n"));
+    }
+    out.push_str("# HELP kubeclaw_sandbox_warm_stops_total Warm sandbox stops, by sandbox and reason; counted when the row is removed after its pod is gone.\n# TYPE kubeclaw_sandbox_warm_stops_total counter\n");
+    for ((sandbox, reason), n) in WARM_STOPS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
+        out.push_str(&format!("kubeclaw_sandbox_warm_stops_total{{sandbox=\"{sandbox}\",reason=\"{reason}\"}} {n}\n"));
+    }
+    out.push_str("# HELP kubeclaw_sandbox_warm_active Live warm sandbox rows at the last sweep of this process.\n# TYPE kubeclaw_sandbox_warm_active gauge\n");
+    out.push_str(&format!("kubeclaw_sandbox_warm_active {}\n", warm_active()));
     out
 }
 
@@ -624,7 +796,9 @@ mod tests {
         SandboxEntry {
             name: "box".into(),
             description: "a box".into(),
-            approval_always: true,
+            approval: Approval::Always,
+            warm: None,
+            preapproved_row: None,
             network: SandboxNetwork::None,
             credentials: vec![],
             runtime_class: None,
@@ -749,6 +923,7 @@ mod tests {
                 "credentials": ["cred"],
                 "runtime_class": "gvisor",
                 "approval": "always",
+                "warm": null,
                 "run_as": {"uid": 1000, "gid": 2000},
                 "limits": {"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256},
                 "commands": {"mode": "allowlist", "allow": ["/usr/bin/jq"]},
@@ -770,7 +945,9 @@ mod tests {
             ("network", Box::new(|m| m.network = SandboxNetwork::Broker)),
             ("credentials", Box::new(|m| m.credentials = vec!["c".into()])),
             ("runtime_class", Box::new(|m| m.runtime_class = Some("gvisor".into()))),
-            ("approval", Box::new(|m| m.approval_always = false)),
+            ("approval", Box::new(|m| m.approval = Approval::Never)),
+            ("approval first_use", Box::new(|m| m.approval = Approval::FirstUse)),
+            ("warm", Box::new(|m| m.warm = Some(Warm { idle_seconds: 60, max_seconds: 600 }))),
             ("commands mode", Box::new(|m| m.commands = Commands::Any)),
             ("commands allowlist", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/sh".into()]))),
             ("commands allowlist extra", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/cat".into(), "/bin/ls".into()]))),
@@ -819,6 +996,101 @@ mod tests {
     }
 
     #[test]
+    fn warm_and_first_use_are_part_of_the_fingerprint_and_the_recorded_row_is_not() {
+        let mut base = allow(&["/bin/cat"]);
+        base.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        base.approval = Approval::FirstUse;
+        let f = base.fingerprint();
+        let call = Prepared { argv: vec!["/bin/cat".into()], stdin: None, cwd: "/work".into(), timeout_seconds: 60 };
+        let c = canonical(&base, &call);
+        let v: Value = serde_json::from_str(&c).unwrap();
+        assert_eq!((v["settings"]["approval"].as_str(), &v["settings"]["warm"]), (Some("first_use"), &json!({"idle_seconds": 900, "max_seconds": 3600})));
+        let mut pre = base.clone();
+        pre.preapproved_row = Some(uuid::Uuid::new_v4());
+        assert_eq!((pre.fingerprint(), canonical(&pre, &call)), (f, c), "a recorded pre-approval changes neither");
+        assert!(base.gated() && !pre.gated(), "first_use is gated unless a pre-approval was recorded");
+        let mut always = base.clone();
+        always.approval = Approval::Always;
+        always.preapproved_row = pre.preapproved_row;
+        assert!(always.gated());
+    }
+
+    #[test]
+    fn the_warm_switch_off_makes_a_warm_sandbox_per_call_and_first_use_always() {
+        let mut e = allow(&["/bin/cat"]);
+        e.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        e.approval = Approval::FirstUse;
+        let off = e.clone().with_warm_switch(false);
+        assert_eq!((off.warm, off.approval), (None, Approval::Always));
+        assert_eq!(e.clone().with_warm_switch(true), e);
+        let mut never = e;
+        never.approval = Approval::Never;
+        assert_eq!(never.with_warm_switch(false).approval, Approval::Never);
+    }
+
+    #[test]
+    fn a_manifest_reads_the_warm_block_with_defaults_and_refuses_inconsistent_rows() {
+        let base = || kubeclaw_store::sandbox::SandboxManifest {
+            name: "box".into(),
+            image: "img".into(),
+            description: "d".into(),
+            commands: allow_json(&["/bin/cat"]),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
+            approval: "first_use".into(),
+            warm: Some(json!({"idle_seconds": 120})),
+            run_as: None,
+        };
+        let e = SandboxEntry::from_manifest(&base()).unwrap();
+        assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600 })));
+        let mut no_warm = base();
+        no_warm.warm = None;
+        assert!(SandboxEntry::from_manifest(&no_warm).is_err(), "first_use needs warm");
+        let mut creds = base();
+        creds.credentials = vec!["c".into()];
+        assert!(SandboxEntry::from_manifest(&creds).is_err(), "warm refuses credentials");
+        let mut bad = base();
+        bad.warm = Some(json!({"idle_seconds": "x"}));
+        assert!(SandboxEntry::from_manifest(&bad).is_err());
+        let mut any = base();
+        any.commands = json!({"mode": "any"});
+        assert!(SandboxEntry::from_manifest(&any).is_err(), "first_use refuses commands.mode any");
+        any.approval = "always".into();
+        assert!(SandboxEntry::from_manifest(&any).is_ok(), "any is fine without first_use");
+        let mut shell = base();
+        shell.commands = allow_json(&["/bin/cat", "/bin/sh"]);
+        assert!(SandboxEntry::from_manifest(&shell).is_err(), "first_use refuses an interpreter in the allowlist");
+        shell.approval = "always".into();
+        assert!(SandboxEntry::from_manifest(&shell).is_ok(), "an interpreter is fine without first_use");
+    }
+
+    #[test]
+    fn the_description_is_per_sandbox() {
+        let mut warm = allow(&["/bin/cat"]);
+        warm.name = "w".into();
+        warm.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
+        let mut per_call = allow(&["/bin/cat"]);
+        per_call.name = "p".into();
+        let d = description(&[("w".to_string(), warm), ("p".to_string(), per_call)].into_iter().collect());
+        assert!(d.contains("Files in /work persist between calls in this conversation (up to 15 min idle, 1 h total); processes do not."), "{d}");
+        assert_eq!(d.matches("Every call starts a fresh container").count(), 1, "{d}");
+    }
+
+    #[test]
+    fn the_warm_metrics_render_and_the_stop_reason_is_a_bounded_label() {
+        record_warm_start("unit_w");
+        record_warm_stop("unit_w", "idle");
+        record_warm_stop("unit_w", "not-a-reason");
+        set_warm_active(3);
+        assert_eq!((warm_starts("unit_w"), warm_stops("unit_w", "idle"), warm_stops("unit_w", "other")), (1, 1, 1));
+        let text = render();
+        assert!(text.contains("kubeclaw_sandbox_warm_stops_total{sandbox=\"unit_w\",reason=\"idle\"} 1"), "{text}");
+        assert!(text.contains("# TYPE kubeclaw_sandbox_warm_active gauge\nkubeclaw_sandbox_warm_active "), "{text}");
+    }
+
+    #[test]
     fn the_job_row_has_a_dns_label_name_no_workspace_and_no_credentials_for_none() {
         let mut e = allow(&["/bin/cat"]);
         e.credentials = vec!["cred".into()];
@@ -855,6 +1127,7 @@ mod tests {
             runtime_class: None,
             limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
             approval: "always".into(),
+            warm: None,
             run_as: None,
         };
         assert!(SandboxEntry::from_manifest(&good()).is_ok());

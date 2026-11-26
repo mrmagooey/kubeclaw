@@ -112,6 +112,15 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_SANDBOX_EXEC` (`true|false`, default `false`, docs/specs/2026-11-26-v2-sandbox-exec.md S13): whether `kubeclaw/sandbox_exec`
     /// is offered at all. The sandbox admin routes work either way (operators can prepare).
     pub sandbox_exec: bool,
+    /// `KUBECLAW_SANDBOX_WARM` (`true|false`, default `false`, docs/specs/2026-11-26-v2-warm-sandboxes.md W1, W13): whether sandboxes with a
+    /// `warm` block get a long-lived pod per conversation (also needs `KUBECLAW_SANDBOX_EXEC`); off, they run per call.
+    pub sandbox_warm: bool,
+    /// `KUBECLAW_SANDBOX_WARM_MAX_SECONDS` (default 3600, `300..=14400`): the ceiling of a warm pod's lifetime and of `warm.max_seconds`.
+    pub sandbox_warm_max_seconds: u64,
+    /// `KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL` (default 2, `1..=10`): warm sandbox rows per principal, stopping ones included.
+    pub sandbox_warm_per_principal: u32,
+    /// `KUBECLAW_SANDBOX_WARM_TOTAL` (default 50, `1..=500`): warm sandbox rows in the deployment, stopping ones included.
+    pub sandbox_warm_total: u32,
     /// `KUBECLAW_APPROVAL_UI_URL` (optional, A6): `https`, no query or fragment; notices link to `<url>#approval=<id>`.
     pub approval_ui_url: Option<String>,
     /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
@@ -255,6 +264,10 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("parked_approval_notices", &self.parked_approval_notices)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
+            .field("sandbox_warm", &self.sandbox_warm)
+            .field("sandbox_warm_max_seconds", &self.sandbox_warm_max_seconds)
+            .field("sandbox_warm_per_principal", &self.sandbox_warm_per_principal)
+            .field("sandbox_warm_total", &self.sandbox_warm_total)
             .field("approval_ui_url", &self.approval_ui_url)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
@@ -500,6 +513,23 @@ impl CoordinatorConfig {
         let approval_notice_arguments =
             parse_true_false("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", std::env::var_os("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS").as_deref(), false)?;
         let sandbox_exec = parse_true_false("KUBECLAW_SANDBOX_EXEC", std::env::var_os("KUBECLAW_SANDBOX_EXEC").as_deref(), false)?;
+        let sandbox_warm = parse_true_false("KUBECLAW_SANDBOX_WARM", std::env::var_os("KUBECLAW_SANDBOX_WARM").as_deref(), false)?;
+        let sandbox_warm_max_seconds = parse_bounded_seconds(
+            "KUBECLAW_SANDBOX_WARM_MAX_SECONDS",
+            std::env::var_os("KUBECLAW_SANDBOX_WARM_MAX_SECONDS").as_deref(),
+            DEFAULT_SANDBOX_WARM_MAX_SECONDS,
+            300,
+            14_400,
+        )?;
+        let sandbox_warm_per_principal = parse_bounded_seconds(
+            "KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL",
+            std::env::var_os("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL").as_deref(),
+            2,
+            1,
+            10,
+        )? as u32;
+        let sandbox_warm_total =
+            parse_bounded_seconds("KUBECLAW_SANDBOX_WARM_TOTAL", std::env::var_os("KUBECLAW_SANDBOX_WARM_TOTAL").as_deref(), 50, 1, 500)? as u32;
         let approval_ui_url = parse_approval_ui_url(std::env::var_os("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
@@ -540,6 +570,10 @@ impl CoordinatorConfig {
             parked_approval_notices,
             approval_notice_arguments,
             sandbox_exec,
+            sandbox_warm,
+            sandbox_warm_max_seconds,
+            sandbox_warm_per_principal,
+            sandbox_warm_total,
             approval_ui_url,
             agent_max_per_turn,
             agent_max_deadline_seconds,
@@ -736,6 +770,9 @@ impl Default for BackgroundConfig {
         }
     }
 }
+
+/// The default of `KUBECLAW_SANDBOX_WARM_MAX_SECONDS`.
+pub const DEFAULT_SANDBOX_WARM_MAX_SECONDS: u64 = 3600;
 
 /// The default of `KUBECLAW_AGENT_RUN_LEASE_SECONDS`.
 pub const DEFAULT_AGENT_RUN_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1089,6 +1126,10 @@ mod tests {
         "KUBECLAW_PARKED_APPROVAL_NOTICES",
         "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS",
         "KUBECLAW_SANDBOX_EXEC",
+        "KUBECLAW_SANDBOX_WARM",
+        "KUBECLAW_SANDBOX_WARM_MAX_SECONDS",
+        "KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL",
+        "KUBECLAW_SANDBOX_WARM_TOTAL",
         "KUBECLAW_APPROVAL_UI_URL",
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
@@ -1411,6 +1452,10 @@ mod tests {
             parked_approval_notices: true,
             approval_notice_arguments: false,
             sandbox_exec: false,
+            sandbox_warm: false,
+            sandbox_warm_max_seconds: DEFAULT_SANDBOX_WARM_MAX_SECONDS,
+            sandbox_warm_per_principal: 2,
+            sandbox_warm_total: 50,
             approval_ui_url: None,
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
@@ -2203,6 +2248,36 @@ mod tests {
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "yes");
         assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SANDBOX_EXEC"));
         std::env::remove_var("KUBECLAW_SANDBOX_EXEC");
+        assert!(!c.sandbox_warm && c.sandbox_warm_max_seconds == 3600 && c.sandbox_warm_per_principal == 2 && c.sandbox_warm_total == 50, "warm defaults");
+        std::env::set_var("KUBECLAW_SANDBOX_WARM", "true");
+        assert!(CoordinatorConfig::from_env().unwrap().sandbox_warm);
+        std::env::set_var("KUBECLAW_SANDBOX_WARM", "1");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SANDBOX_WARM"));
+        std::env::remove_var("KUBECLAW_SANDBOX_WARM");
+        for (var, lo, hi) in [
+            ("KUBECLAW_SANDBOX_WARM_MAX_SECONDS", 300u64, 14_400u64),
+            ("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL", 1, 10),
+            ("KUBECLAW_SANDBOX_WARM_TOTAL", 1, 500),
+        ] {
+            for ok in [lo, hi] {
+                std::env::set_var(var, ok.to_string());
+                assert!(CoordinatorConfig::from_env().is_ok(), "{var}={ok}");
+            }
+            for bad in [(lo - 1).to_string(), (hi + 1).to_string(), "".into(), "+5".into(), " 5".into(), "abc".into(), "1.5".into()] {
+                std::env::set_var(var, &bad);
+                let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+                assert!(err.contains(var), "{var}={bad:?}: {err}");
+            }
+            std::env::remove_var(var);
+        }
+        std::env::set_var("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL", "7");
+        std::env::set_var("KUBECLAW_SANDBOX_WARM_TOTAL", "99");
+        std::env::set_var("KUBECLAW_SANDBOX_WARM_MAX_SECONDS", "7200");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!((c.sandbox_warm_per_principal, c.sandbox_warm_total, c.sandbox_warm_max_seconds), (7, 99, 7200));
+        for var in ["KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL", "KUBECLAW_SANDBOX_WARM_TOTAL", "KUBECLAW_SANDBOX_WARM_MAX_SECONDS"] {
+            std::env::remove_var(var);
+        }
         std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");
         std::env::set_var("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "true");
         std::env::set_var("KUBECLAW_APPROVAL_UI_URL", "https://ui.example.com/x");

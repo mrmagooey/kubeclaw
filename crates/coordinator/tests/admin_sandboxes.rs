@@ -127,7 +127,8 @@ async fn spawn_with_profiles(
         kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
     )
     .with_egress_profiles(Arc::new(profiles))
-    .with_tool_scratch_max_mib(512);
+    .with_tool_scratch_max_mib(512)
+    .with_sandbox_warm_max_seconds(1800);
     let state = Arc::new(state);
     let app = admin_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -621,4 +622,82 @@ async fn a_role_can_hold_admin_sandboxes_and_invoke_sandbox_and_the_admin_wildca
     let t = login(&f.client, f.addr, "root", "root password 12345").await;
     let r = f.client.get(format!("http://{}/admin/sandboxes", f.addr)).bearer_auth(&t).send().await.unwrap();
     assert_eq!(r.status(), 200, "admin:* covers admin:sandboxes");
+}
+
+#[tokio::test]
+async fn warm_block_ranges_and_defaults() {
+    let f = Fixture::new().await; // ceiling 1800
+    let mut b = box_json("w");
+    b["warm"] = serde_json::json!({});
+    let (status, v) = f.put("w", &b).await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 900, "max_seconds": 1800}), "an unset max defaults to 3600 capped at the ceiling");
+    b["warm"] = serde_json::json!({"idle_seconds": 120});
+    let (_, v) = f.put("w", &b).await;
+    assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 120, "max_seconds": 1800}));
+    b["warm"] = serde_json::json!({"max_seconds": 600});
+    let (_, v) = f.put("w", &b).await;
+    assert_eq!(v["warm"], serde_json::json!({"idle_seconds": 600, "max_seconds": 600}), "the idle default is capped at max_seconds");
+    let (_, v) = f.get("/admin/sandboxes/w").await;
+    assert_eq!(v["warm"]["max_seconds"], 600);
+    // a sandbox without a block has no `warm` field
+    assert!(f.put("plain", &box_json("plain")).await.1.get("warm").is_none());
+
+    for (warm, field) in [
+        (serde_json::json!({"idle_seconds": 59}), "warm.idle_seconds"),
+        (serde_json::json!({"idle_seconds": 700, "max_seconds": 600}), "warm.idle_seconds"),
+        (serde_json::json!({"max_seconds": 299}), "warm.max_seconds"),
+        (serde_json::json!({"max_seconds": 1801}), "warm.max_seconds"),
+        (serde_json::json!({"max_seconds": 600.5}), "warm.max_seconds"),
+        (serde_json::json!({"idle_seconds": "60"}), "warm.idle_seconds"),
+        (serde_json::json!({"nope": 1}), "warm"),
+    ] {
+        let mut b = box_json("wr");
+        b["warm"] = warm.clone();
+        let (status, v) = f.put("wr", &b).await;
+        assert_eq!(status, 400, "{warm}: {v}");
+        assert_eq!(v["code"].as_str().or(v["error"].as_str()), Some("invalid_sandbox"), "{v}");
+        assert!(v["field"].as_str().unwrap().starts_with(field), "{warm}: {v}");
+    }
+    let mut b = box_json("wr");
+    b["warm"] = serde_json::json!({"idle_seconds": 60, "max_seconds": 300});
+    assert_eq!(f.put("wr", &b).await.0, 201, "the lower bounds are valid");
+    b["warm"] = serde_json::json!({"idle_seconds": 1800, "max_seconds": 1800});
+    assert_eq!(f.put("wr", &b).await.0, 200, "the ceiling is valid");
+}
+
+#[tokio::test]
+async fn warm_with_credentials_is_refused() {
+    let f = Fixture::new().await;
+    let mut b = box_json("wc");
+    b["network"] = "broker".into();
+    b["credentials"] = serde_json::json!(["echo-passthrough"]);
+    b["warm"] = serde_json::json!({});
+    f.refused(b.clone(), "warm", "credentials").await;
+    b.as_object_mut().unwrap().remove("warm");
+    assert_eq!(f.put("wc", &b).await.0, 201, "the same sandbox is fine per call");
+}
+
+#[tokio::test]
+async fn first_use_needs_warm_an_allowlist_and_no_interpreter() {
+    let f = Fixture::new().await;
+    let mut b = box_json("fu");
+    b["approval"] = "first_use".into();
+    f.refused(b.clone(), "approval", "warm").await;
+
+    b["warm"] = serde_json::json!({});
+    let (status, v) = f.put("fu", &b).await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(v["approval"], "first_use");
+    f.client.delete(format!("http://{}/admin/sandboxes/fu", f.addr)).bearer_auth(&f.token).send().await.unwrap();
+
+    let mut any = b.clone();
+    any["commands"] = serde_json::json!({"mode": "any"});
+    f.refused(any, "approval", "allowlist").await;
+
+    let mut sh = b.clone();
+    sh["commands"] = serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", "/bin/sh"]});
+    f.refused(sh.clone(), "commands.allow", "first_use").await;
+    sh["commands"] = serde_json::json!({"mode": "allowlist", "allow": ["/usr/bin/python3.11"]});
+    f.refused(sh, "commands.allow", "first_use").await;
 }

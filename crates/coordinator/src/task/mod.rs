@@ -11,6 +11,7 @@ pub mod events;
 pub mod meta;
 pub mod sweep;
 pub mod tools;
+pub mod warm_sweep;
 
 pub use create::attach_task;
 pub use kubeclaw_store::task_group::{
@@ -217,6 +218,8 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
             "PANIC in the background Job reaper -- recovered; it resumes on the next tick"
         ),
     }
+    // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; every process runs it, at most every 30 s.
+    warm_sweep::tick(deps).await;
 }
 
 /// The agent pass in its own `catch_unwind`: a panic or an error here never stops the rest of the tick (or the scheduler's wake path).

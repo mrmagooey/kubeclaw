@@ -27,7 +27,10 @@ pub async fn admin() -> Admin {
 pub async fn admin_with(grants: &[(&str, &str)]) -> Admin {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default().hash_password(b"admin password 123", &salt).unwrap().to_string();
+    let hash = Argon2::default()
+        .hash_password(b"admin password 123", &salt)
+        .unwrap()
+        .to_string();
     let id: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status, password_hash) VALUES ('admin', 'active', $1) RETURNING id"#)
         .bind(&hash)
         .fetch_one(&pool)
@@ -36,9 +39,16 @@ pub async fn admin_with(grants: &[(&str, &str)]) -> Admin {
     for (verb, resource) in grants {
         grant_role(&pool, "user", &id.to_string(), verb, resource).await;
     }
-    let addr = spawn_admin_server_with(pool.clone(), Catalog::default(), KeyRing::generate("k1")).await;
+    let addr =
+        spawn_admin_server_with(pool.clone(), Catalog::default(), KeyRing::generate("k1")).await;
     let token = http_login(addr, "admin", "admin password 123").await;
-    Admin { addr, client: reqwest::Client::new(), token, pool, _g: g }
+    Admin {
+        addr,
+        client: reqwest::Client::new(),
+        token,
+        pool,
+        _g: g,
+    }
 }
 
 pub fn manifest(name: &str, tools: Option<Value>) -> Value {
@@ -53,11 +63,27 @@ pub fn manifest(name: &str, tools: Option<Value>) -> Value {
 }
 
 pub async fn put(a: &Admin, name: &str, body: &Value) -> (u16, Value) {
-    let r = a.client.put(format!("http://{}/admin/registry/capabilities/{name}", a.addr)).bearer_auth(&a.token).json(body).send().await.unwrap();
+    let r = a
+        .client
+        .put(format!(
+            "http://{}/admin/registry/capabilities/{name}",
+            a.addr
+        ))
+        .bearer_auth(&a.token)
+        .json(body)
+        .send()
+        .await
+        .unwrap();
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }
 
 pub async fn get_json(a: &Admin, path: &str) -> (u16, Value) {
-    let r = a.client.get(format!("http://{}{path}", a.addr)).bearer_auth(&a.token).send().await.unwrap();
+    let r = a
+        .client
+        .get(format!("http://{}{path}", a.addr))
+        .bearer_auth(&a.token)
+        .send()
+        .await
+        .unwrap();
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }

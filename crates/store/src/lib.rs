@@ -34,6 +34,7 @@ pub mod task;
 pub mod task_group;
 pub mod task_output;
 pub mod task_event_outbox;
+pub mod warm_sandbox;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use seed::{seed_admin, AdminAlreadyExists};

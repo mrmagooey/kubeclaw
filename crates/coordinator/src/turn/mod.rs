@@ -22,6 +22,7 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
+pub(crate) mod warm;
 mod schedule;
 pub mod system_prompt;
 pub mod tools;
@@ -1501,6 +1502,9 @@ struct Admitted<'a> {
     rewritten_by: Option<String>,
     /// Set for a `run_agent` / `start_agent` call: what the agent arm admitted (`agent::admit`).
     agent: Option<agent::AgentAdmission>,
+    /// W9: the warm row whose approved-command list let this `first_use` sandbox call skip the gate (also recorded on the narrowed entry
+    /// the gate saw). Dispatch fails closed unless it claims exactly that row.
+    sandbox_pre: Option<uuid::Uuid>,
 }
 
 /// Everything from the `TASK_RESULT_TOOL` check through the approval gate. `Ok(Err((kind, value)))` is a pre-dispatch refusal:
@@ -1748,11 +1752,13 @@ async fn admit_tool_call_steps<'a>(
     // S17, S4, S18: a sandbox call is resolved on the FINAL arguments, against the entry of the listing that was authorized, before any
     // egress decision, approval or Job. The gate sees the snapshot narrowed to this call's sandbox (S16).
     let mut sandbox_gate: Option<(ToolSource, bool)> = None;
+    let mut sandbox_pre: Option<uuid::Uuid> = None;
     if let ToolSource::Sandbox(snapshot) = &tool.source {
         match admit_sandbox(deps, ctx, snapshot, &arguments).await {
-            Ok((canon, narrowed, requires)) => {
+            Ok((canon, narrowed, requires, pre)) => {
                 exec_gate_canon_sandbox = Some(canon);
                 sandbox_gate = Some((narrowed, requires));
+                sandbox_pre = pre;
             }
             Err(stop) => return Ok(Err(stop)),
         }
@@ -1812,7 +1818,7 @@ async fn admit_tool_call_steps<'a>(
             GateOutcome::Parked => return Ok(Err(AdmitStop::Parked)),
         }
     }
-    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take() }))
+    Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take(), sandbox_pre }))
 }
 
 /// The model-visible refusal text of the approval gate. A sandbox call's canonical string carries its stdin and settings, so the generic
@@ -1833,7 +1839,7 @@ async fn admit_sandbox(
     ctx: &TurnContext,
     snapshot: &sandbox::SandboxSnapshot,
     arguments: &serde_json::Value,
-) -> Result<(String, ToolSource, bool), AdmitStop> {
+) -> Result<(String, ToolSource, bool, Option<uuid::Uuid>), AdmitStop> {
     let refused = |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code));
     let Some(entry) = sandbox::named(arguments).and_then(|n| snapshot.entries.get(n)) else {
         return Err(refused(metrics::RefusalKind::Platform, sandbox::NO_SUCH_SANDBOX, failure::FailureCode::InvalidCall));
@@ -1861,7 +1867,24 @@ async fn admit_sandbox(
             }
         }
     }
-    Ok((sandbox::canonical(entry, &prepared), ToolSource::Sandbox(snapshot.only(&entry.name)), profile_requires))
+    // W9: a `first_use` call whose command the warm row already has approved skips the gate; the row id is recorded on the narrowed
+    // per-call copy (and returned for dispatch, which fails closed unless it claims that very row).
+    let mut narrowed = snapshot.only(&entry.name);
+    let mut pre = None;
+    if entry.approval == sandbox::Approval::FirstUse && entry.warm.is_some() {
+        match kubeclaw_store::warm_sandbox::peek(&deps.pool, &entry.name, ctx.principal.0, ctx.conversation.0).await {
+            Ok(Some(row)) if row.fingerprint == entry.fingerprint() && row.approved_commands.iter().any(|c| c == &prepared.argv[0]) => {
+                pre = Some(row.id);
+                if let Some(e) = narrowed.entries.get_mut(&entry.name) {
+                    e.preapproved_row = Some(row.id);
+                }
+            }
+            Ok(_) => {}
+            // Fail closed: the call is gated like a first use.
+            Err(e) => tracing::warn!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, error = ?e, "reading the warm sandbox's approved commands failed: the call is gated"),
+        }
+    }
+    Ok((sandbox::canonical(entry, &prepared), ToolSource::Sandbox(narrowed), profile_requires, pre))
 }
 
 /// The `_meta` key the executor writes its run facts under (E11).
@@ -2006,6 +2029,7 @@ async fn dispatch_sandbox(
     ctx: &TurnContext,
     snapshot: &sandbox::SandboxSnapshot,
     arguments: serde_json::Value,
+    pre: Option<uuid::Uuid>,
 ) -> anyhow::Result<DispatchResult> {
     let refused = |label: &str, outcome: &'static str, code: failure::FailureCode, text: &str| {
         sandbox::record(label, outcome);
@@ -2018,7 +2042,7 @@ async fn dispatch_sandbox(
         // Deleted: the name is no longer a registered one, so it counts under `unknown`; changed: the name is still registered, so it is the label.
         Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
         Ok(Some(stored)) => match sandbox::SandboxEntry::from_manifest(&stored) {
-            Ok(now) if now.fingerprint() == entry.fingerprint() => {}
+            Ok(now) if now.clone().with_warm_switch(deps.turn_control.sandbox_warm()).fingerprint() == entry.fingerprint() => {}
             _ => return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, sandbox::SANDBOX_CHANGED),
         },
         Err(e) => {
@@ -2030,6 +2054,10 @@ async fn dispatch_sandbox(
         Ok(p) => p,
         Err(text) => return refused(&entry.name, "refused", failure::FailureCode::InvalidCall, &text),
     };
+    // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
+    if entry.warm.is_some() {
+        return warm::dispatch(deps, ctx, entry, &prepared, pre).await;
+    }
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
     let mut grant = crate::jobs::ServiceGrant::default();
     if entry.network != crate::jobs::SandboxNetwork::None {
@@ -2106,6 +2134,7 @@ async fn dispatch_tool_call(
     resolved: &HashMap<String, String>,
     window: u32,
     rich: &mut rich::TurnRichState,
+    sandbox_pre: Option<uuid::Uuid>,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(b) => {
@@ -2137,7 +2166,7 @@ async fn dispatch_tool_call(
             }
         }
         ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
-            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window).await
+            dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window, sandbox_pre).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_tool_call was handed the agent tool {name}"),
@@ -2159,11 +2188,12 @@ async fn dispatch_external_tool_call(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     window: u32,
+    sandbox_pre: Option<uuid::Uuid>,
 ) -> anyhow::Result<DispatchResult> {
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
-        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments).await,
+        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments, sandbox_pre).await,
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -2617,7 +2647,7 @@ async fn execute_call<'a>(
     prepared: Prepared<'a>,
     dispatched: &std::sync::atomic::AtomicBool,
 ) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -2633,6 +2663,7 @@ async fn execute_call<'a>(
             env.resolved,
             env.window,
             rich,
+            sandbox_pre,
         )
         .await
     })
@@ -2659,7 +2690,7 @@ fn agent_arm<'a>(
 /// Phase 2 for a registry or capability call: the same body as `execute_call`, but it takes no `&mut` turn state, so it can sit inside
 /// the parallel segment's stream. A built-in reaching it is an internal error (a built-in is never eligible).
 async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatched: &std::sync::atomic::AtomicBool) -> CallDone {
-    execute_with(env, prepared, dispatched, |tool, arguments, call, admission| async move {
+    execute_with(env, prepared, dispatched, |tool, arguments, call, admission, sandbox_pre| async move {
         if let ToolSource::Agent { mode } = &tool.source {
             return agent_arm(env, tool, *mode, admission).await;
         }
@@ -2674,6 +2705,7 @@ async fn execute_external<'a>(env: CallEnv<'a>, prepared: Prepared<'a>, dispatch
             env.owned_blobs,
             env.resolved,
             env.window,
+            sandbox_pre,
         )
         .await
     })
@@ -2689,12 +2721,12 @@ async fn execute_with<'a, F, Fut>(
     dispatch: F,
 ) -> CallDone
 where
-    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>) -> Fut,
+    F: FnOnce(&'a VisibleTool, serde_json::Value, CallRef<'a>, Option<agent::AgentAdmission>, Option<uuid::Uuid>) -> Fut,
     Fut: std::future::Future<Output = anyhow::Result<DispatchResult>>,
 {
     match prepared {
         Prepared::Admitted { call, admitted, tool_source, started } => {
-            let Admitted { tool, arguments, rewritten_by, agent } = admitted;
+            let Admitted { tool, arguments, rewritten_by, agent, sandbox_pre } = admitted;
             // D8: an inner call holds one permit of its turn's inner semaphore from after admission until its execution (dispatch and
             // result guard) completes. `settle` never waits on a permit, so a finished sibling parked in the stream cannot deadlock.
             // `started` was taken at admission, so `duration_ms` includes the wait for an inner permit.
@@ -2703,7 +2735,7 @@ where
             // tool calls per turn, because the child's calls are the ones that hold permits.
             let _permit = if matches!(tool.source, ToolSource::Agent { .. }) { None } else { inner_permit(env.deps, env.ctx).await };
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
-            let dispatch_result = dispatch(tool, arguments, call, agent).await;
+            let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
             finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
         }
         Prepared::Refused { call, kind, result, code, tool_source, duration_ms } => CallDone::Ready(Executed {
@@ -3874,7 +3906,7 @@ async fn run_turn_body(
         deps.capability_token_ttl,
         &deps.health,
         Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
-        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref() }),
+        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref() }),
     )
     .await?;
     let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
