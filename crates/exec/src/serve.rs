@@ -5,6 +5,7 @@
 //! they are SIGKILLed and reaped. SIGTERM/SIGINT end the loop after a final sweep.
 
 use crate::run;
+use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,10 @@ pub fn step() {
     run::reap_all();
 }
 
-/// Sweep every `every`, checking `stop` every `tick` (so a stop is prompt); one last sweep on stop.
+/// Sweep every `every` (the first sweep comes one interval after start: nothing is orphaned at pod
+/// start), checking `stop` every `tick` (so a stop is prompt); one last sweep on stop.
 pub fn serve_loop(every: Duration, tick: Duration, mut stop: impl FnMut() -> bool) {
     let mut last = Instant::now();
-    step();
     while !stop() {
         std::thread::sleep(tick);
         if last.elapsed() >= every {
@@ -36,14 +37,14 @@ pub fn main() -> ExitCode {
     let pid = std::process::id();
     // install_handlers also makes a non-PID-1 process a subreaper, so the loop works outside a container.
     run::install_handlers();
-    if pid == 1 {
-        eprintln!("kubeclaw-exec serve: pid {pid} (PID 1)");
+    // A broken stderr must not kill PID 1.
+    let role = if pid == 1 {
+        "PID 1"
     } else {
-        eprintln!("kubeclaw-exec serve: pid {pid} (not PID 1: orphans are not adopted)");
-    }
-    serve_loop(SWEEP_EVERY, TICK, || {
-        // SIGHUP is not a stop request for a long-lived pod.
-        matches!(run::take_signal(), libc::SIGTERM | libc::SIGINT)
-    });
+        "not PID 1: acting as subreaper"
+    };
+    let _ = writeln!(std::io::stderr(), "kubeclaw-exec serve: pid {pid} ({role})");
+    // SIGHUP is not a stop request for a long-lived pod.
+    serve_loop(SWEEP_EVERY, TICK, run::stop_requested);
     ExitCode::SUCCESS
 }

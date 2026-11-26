@@ -639,6 +639,24 @@ fn wait_for(path: &Path, what: &str) -> String {
     }
 }
 
+/// Cleans up on drop (also on panic): kills and reaps serve, removes the temp dir.
+struct ServeGuard(std::process::Child, PathBuf);
+
+impl Drop for ServeGuard {
+    fn drop(&mut self) {
+        // SIGTERM first so serve's final sweep kills the sleeper; SIGKILL only if it hangs.
+        // SAFETY: signalling our own child.
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        let t = Instant::now();
+        while self.0.try_wait().ok().flatten().is_none() && t.elapsed() < Duration::from_secs(3) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+        let _ = std::fs::remove_dir_all(&self.1);
+    }
+}
+
 #[test]
 fn serve_kills_adopted_orphans_and_exits_on_term() {
     use std::io::BufRead;
@@ -657,20 +675,22 @@ fn serve_kills_adopted_orphans_and_exits_on_term() {
         d = dir.display(),
         bin = BIN
     );
-    let mut serve = Command::new("/bin/sh")
+    let child = Command::new("/bin/sh")
         .args(["-c", &script])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut guard = ServeGuard(child, dir.clone());
+    let serve = &mut guard.0;
     let mut line = String::new();
     std::io::BufReader::new(serve.stderr.take().unwrap())
         .read_line(&mut line)
         .unwrap();
     assert!(
         line.starts_with("kubeclaw-exec serve: pid ")
-            && line.contains("(not PID 1: orphans are not adopted)"),
+            && line.contains("(not PID 1: acting as subreaper)"),
         "startup line: {line:?}"
     );
     let sleeper: i32 = wait_for(&pidfile, "sleeper pid").parse().unwrap();
@@ -691,11 +711,9 @@ fn serve_kills_adopted_orphans_and_exits_on_term() {
             break s;
         }
         if t.elapsed() > Duration::from_secs(3) {
-            let _ = serve.kill();
             panic!("serve did not exit on SIGTERM");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     assert_eq!(status.code(), Some(0));
-    std::fs::remove_dir_all(&dir).ok();
 }

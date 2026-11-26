@@ -6,7 +6,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 const KILL_GRACE: Duration = Duration::from_secs(2);
@@ -14,7 +14,13 @@ const TICK_MS: i32 = 20;
 
 static PENDING_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
+/// Set (and never cleared) once SIGTERM or SIGINT arrives, so a later signal cannot overwrite the stop.
+static STOP: AtomicBool = AtomicBool::new(false);
+
 extern "C" fn on_signal(sig: libc::c_int) {
+    if sig == libc::SIGTERM || sig == libc::SIGINT {
+        STOP.store(true, Ordering::SeqCst);
+    }
     PENDING_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
@@ -81,9 +87,9 @@ pub fn silence_stdio() {
     }
 }
 
-/// Take the pending termination signal, if any (clears it).
-pub fn take_signal() -> i32 {
-    PENDING_SIGNAL.swap(0, Ordering::SeqCst)
+/// Whether SIGTERM or SIGINT has arrived (not cleared).
+pub fn stop_requested() -> bool {
+    STOP.load(Ordering::SeqCst)
 }
 
 /// Reap every exited child without blocking; returns how many were reaped.
