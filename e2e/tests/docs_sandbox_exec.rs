@@ -49,6 +49,21 @@ fn the_tool_author_guide_documents_sandboxes() {
             "At most 16 sandboxes",
             "the sandbox network policy is missing",
             "the sandbox changed",
+            "about 90% of the timeout",
+            "forces a fresh approval",
+        ],
+    );
+}
+
+#[test]
+fn the_capability_author_guide_documents_the_sandbox_hook_source() {
+    assert_mentions(
+        "docs/capability-author-guide.md",
+        &read_norm("docs/capability-author-guide.md"),
+        &[
+            "\"capability\" | \"sandbox\" | \"task\"",
+            "`\"capability\"` or `\"sandbox\"` (a `kubeclaw/sandbox_exec` call)",
+            "`kubeclaw/sandbox_exec` is the exception: its arguments ARE schema-checked before the guard",
         ],
     );
 }

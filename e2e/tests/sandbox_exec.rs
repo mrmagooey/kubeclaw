@@ -72,10 +72,29 @@ fn restore_policy(manifest: &str) {
     }
 }
 
+/// The shipped deny policy (matches deploy/base/networkpolicy.yaml): no rules, so it denies all egress and ingress for `kubeclaw.io/sandbox: none`.
+fn default_policy() -> String {
+    json!({
+        "apiVersion": "networking.k8s.io/v1",
+        "kind": "NetworkPolicy",
+        "metadata": {"name": POLICY, "namespace": NAMESPACE},
+        "spec": {
+            "podSelector": {"matchLabels": {"kubeclaw.io/sandbox": "none"}},
+            "policyTypes": ["Egress", "Ingress"]
+        }
+    })
+    .to_string()
+}
+
 /// The deny policy as a re-appliable manifest (cluster-assigned metadata dropped).
 fn saved_policy() -> Result<String> {
+    // A crashed earlier run may have left the policy deleted: fall back to the embedded default instead of failing the suite.
+    let present = kubectl(&["-n", NAMESPACE, "get", "networkpolicy", POLICY, "--ignore-not-found", "-o", "name"])?;
+    if present.trim().is_empty() {
+        return Ok(default_policy());
+    }
     let raw = kubectl(&["-n", NAMESPACE, "get", "networkpolicy", POLICY, "-o", "json"])
-        .with_context(|| format!("the NetworkPolicy {POLICY} must exist before the suite starts"))?;
+        .with_context(|| format!("reading the NetworkPolicy {POLICY}"))?;
     let v: Value = serde_json::from_str(&raw).context("NetworkPolicy JSON")?;
     let mut meta = json!({"name": POLICY});
     if let Some(labels) = v["metadata"].get("labels") {
@@ -200,10 +219,21 @@ impl Env {
     }
 }
 
-/// The names of the sandbox Jobs.
+/// The names of the sandbox workloads. Foreground Jobs are reaped and `kubeclaw.io/source=sandbox` is only on the pod template, so query
+/// pods (by source or by tool label) and Jobs. This is a secondary check: the primary proof that a call was not admitted is that no
+/// approval prompt appeared (approval is always required, so any admitted call prompts).
 fn sandbox_jobs() -> Result<BTreeSet<String>> {
-    let out = kubectl(&["-n", NAMESPACE, "get", "jobs", "-l", "kubeclaw.io/source=sandbox", "-o", "name"])?;
-    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    let mut names = BTreeSet::new();
+    for (kind, selector) in [
+        ("pods", "kubeclaw.io/source=sandbox"),
+        ("pods", "kubeclaw.io/tool=sandbox-box-none"),
+        ("jobs", "kubeclaw.io/tool=sandbox-box-none"),
+        ("jobs", "kubeclaw.io/source=sandbox"),
+    ] {
+        let out = kubectl(&["-n", NAMESPACE, "get", kind, "-l", selector, "-o", "name"])?;
+        names.extend(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string));
+    }
+    Ok(names)
 }
 
 fn call(sandbox: &str, argv: &[&str], stdin: Option<&str>) -> Value {
@@ -255,13 +285,23 @@ fn a_command_outside_the_allowlist_is_refused_and_no_job_is_created() -> Result<
 #[test]
 fn the_broker_url_is_blocked_from_a_none_sandbox_and_reachable_from_a_broker_sandbox() -> Result<()> {
     let env = Env::start()?;
+    // -T 5 keeps a DNS failure well under the 30 s sandbox timeout.
     let argv = ["wget", "-T", "5", "-O", "-", BROKER_URL];
     let (_p, blocked) = env.approved(&call(NONE, &argv, None))?;
     ensure!(blocked.contains("exit "), "wget from the none sandbox should fail (isError result, `exit N`): {blocked:?}");
     ensure!(blocked.contains("wget:"), "expected a wget error on stderr: {blocked:?}");
+    ensure!(
+        blocked.contains("bad address") || blocked.contains("timed out"),
+        "expected a DNS or connect-timeout failure from the none sandbox: {blocked:?}"
+    );
 
     // The control: the same URL from the broker-network sandbox gets an answer (success or an HTTP error), never a connect or DNS failure.
     let (_p, reached) = env.approved(&call(BROKER, &argv, None))?;
+    // Positive evidence of reachability: an HTTP answer (busybox prints `server returned error`) or a clean exit (no `exit ` at all).
+    ensure!(
+        reached.contains("server returned error") || !reached.contains("exit "),
+        "the broker sandbox gave no sign of an HTTP answer: {reached:?}"
+    );
     for f in NETWORK_FAILURES {
         ensure!(!reached.contains(f), "the broker sandbox could not reach {BROKER_URL} ({f}): {reached:?}");
     }
@@ -310,9 +350,9 @@ fn deleting_the_deny_policy_refuses_none_sandboxes_and_restoring_it_re_enables_t
         ensure!(started.elapsed() < Duration::from_secs(45), "box-none was still admitted 45 s after the policy was deleted");
         std::thread::sleep(Duration::from_secs(2));
     };
-    // Either the call raced the check (`the sandbox network policy is missing`) or listing already hides the sandbox.
+    // Either the call raced the check (`the sandbox network policy is missing`) or listing already hides box-none, so step-9 authorization says `no such sandbox`.
     ensure!(
-        refusal.contains("the sandbox network policy is missing") || refusal.contains("no such sandbox") || refusal.contains("not one of"),
+        refusal.contains("the sandbox network policy is missing") || refusal.contains("no such sandbox"),
         "unexpected refusal text: {refusal:?}"
     );
     ensure!(!refusal.contains("tool result received: probe"), "the probe command ran: {refusal:?}");
