@@ -43,7 +43,7 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
     --mount=type=cache,id=kubeclaw-e2e-target-musl,sharing=locked,target=/build/target \
     cargo-fresh.sh prepare \
  && cargo build --profile "${KUBECLAW_E2E_CARGO_PROFILE}" \
-      -p kubeclaw-broker -p kubeclaw-coordinator \
+      -p kubeclaw-broker -p kubeclaw-coordinator -p kubeclaw-exec \
       -p capability-echo -p capability-summarise -p capability-external \
       -p capability-auth-proxy \
       -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
@@ -51,7 +51,7 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
  && cargo-fresh.sh commit \
  && case "${KUBECLAW_E2E_CARGO_PROFILE}" in dev) PROFILE_DIR=debug ;; *) PROFILE_DIR="${KUBECLAW_E2E_CARGO_PROFILE}" ;; esac \
  && mkdir /out \
- && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
+ && for b in kubeclaw-broker kubeclaw-coordinator kubeclaw-exec capability-echo capability-summarise capability-external \
              capability-auth-proxy fake-upstream-mcp \
              tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm \
              kubeclaw-conformance-channel kubeclaw-conformance-capability; do \
@@ -89,6 +89,7 @@ ENTRYPOINT ["/usr/local/bin/kubeclaw-broker"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS coordinator
 COPY --from=builder-musl /out/kubeclaw-coordinator /usr/local/bin/kubeclaw-coordinator
+COPY --from=builder-musl /out/kubeclaw-exec /usr/local/bin/kubeclaw-exec
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/kubeclaw-coordinator"]
 

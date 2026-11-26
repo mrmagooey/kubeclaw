@@ -6,6 +6,7 @@ members = [
     "crates/policy",
     "crates/broker",
     "crates/coordinator",
+    "crates/exec",
     "crates/test-support",
     "reference/tool-http-get",
     "reference/tool-http-request",
