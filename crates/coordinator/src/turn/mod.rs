@@ -5470,6 +5470,7 @@ mod claims_site_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         })
     }
 
@@ -5674,6 +5675,7 @@ mod claims_site_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 

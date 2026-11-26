@@ -26,6 +26,7 @@ pub const RESERVED_DELEGATION_ENVS: &[&str] = &[
 ];
 
 pub mod disabled;
+pub mod exec_template;
 pub mod fake;
 pub mod k8s;
 
@@ -85,6 +86,11 @@ pub struct ToolManifestRow {
     /// applied when the Job spec is built.
     #[serde(default)]
     pub shm_mib: Option<i32>,
+    /// `tool_manifest.exec` (docs/specs/2026-11-26-v2-exec-templates.md E2): the stored command template, raw. `Some` = an exec tool,
+    /// never a wrapper: `exec_template::validate` parses it where it is used, and a malformed stored value refuses the call instead
+    /// of falling back to the wrapper path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<serde_json::Value>,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -453,6 +459,7 @@ mod tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 

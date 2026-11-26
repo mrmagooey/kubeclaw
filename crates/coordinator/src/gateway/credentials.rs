@@ -534,6 +534,7 @@ mod tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 

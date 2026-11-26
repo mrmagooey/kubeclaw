@@ -478,25 +478,28 @@ pub async fn authorize_capability_in_run(
     .await
 }
 
-/// (name, image, description, args_json_schema::text, credentials, resources::text, timeout_seconds, needs_workspace)
-type ToolManifestSqlRow = (
-    String,
-    String,
-    String,
-    String,
-    Vec<String>,
-    String,
-    i32,
-    bool,
-    String,
-    Option<String>,
-    Option<String>,
-    bool,
-    String,
-    Option<i32>,
-    Option<String>,
-    Option<i32>,
-);
+/// One `tool_manifest` row as `load_all_tool_manifests` selects it (JSONB columns cast to text). A struct, not a tuple: the
+/// columns are past sqlx's 16-tuple limit.
+#[derive(sqlx::FromRow)]
+struct ToolManifestSqlRow {
+    name: String,
+    image: String,
+    description: String,
+    schema_text: String,
+    credentials: Vec<String>,
+    resources_text: String,
+    timeout_seconds: i32,
+    needs_workspace: bool,
+    uses_text: String,
+    identity_claims_text: Option<String>,
+    background_text: Option<String>,
+    user_services: bool,
+    gates_text: String,
+    scratch_mib: Option<i32>,
+    run_as_text: Option<String>,
+    shm_mib: Option<i32>,
+    exec_text: Option<String>,
+}
 
 /// The text form of the folded `run_as` column -> `RunAs`. Text that is not JSON becomes `Null`, which the store's
 /// `run_as_from_db` rejects with the WARN; a zero id is rejected the same way, so the Job falls back to 65532.
@@ -522,21 +525,22 @@ fn background_pair(text: &str) -> (Option<i32>, bool) {
 /// extra sqlx cargo feature beyond what Tasks 1-4 already enabled.
 async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ToolManifestRow>> {
     let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
-        r#"SELECT name, image, description, args_json_schema::text, credentials,
-                  resources::text, timeout_seconds, needs_workspace, uses::text,
-                  identity_claims::text,
+        r#"SELECT name, image, description, args_json_schema::text AS schema_text, credentials,
+                  resources::text AS resources_text, timeout_seconds, needs_workspace, uses::text AS uses_text,
+                  identity_claims::text AS identity_claims_text,
                   -- the background pair is folded for the same reason as run_as below.
                   (CASE WHEN background_deadline_seconds IS NULL THEN NULL
                         ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds,
-                                                'reporting', background_reporting) END)::text,
+                                                'reporting', background_reporting) END)::text AS background_text,
                   user_services,
                   -- requires_approval and parallel_safe are folded into one value for the same reason (the tuple would pass 16).
-                  jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe)::text,
+                  jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe)::text AS gates_text,
                   scratch_mib,
                   -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
                   (CASE WHEN run_as_uid IS NULL THEN NULL
-                        ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text,
-                  shm_mib
+                        ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text AS run_as_text,
+                  shm_mib,
+                  exec::text AS exec_text
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -544,7 +548,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
 
     rows.into_iter()
         .map(
-            |(
+            |ToolManifestSqlRow {
                 name,
                 image,
                 description,
@@ -561,7 +565,8 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 scratch_mib,
                 run_as_text,
                 shm_mib,
-            )| {
+                exec_text,
+            }| {
                 // A value that is not JSON reads as Null, which `tool_gates_from_db` turns into (gated, serial) with a WARN.
                 let (requires_approval, parallel_safe) = kubeclaw_store::registry::tool_gates_from_db(
                     &name,
@@ -582,7 +587,20 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 let run_as = run_as_text.as_deref().and_then(|t| run_as_from_db(&name, t));
                 let (background_deadline_seconds, background_reporting) =
                     background_text.as_deref().map(background_pair).unwrap_or((None, false));
+                // A stored `exec` that is not JSON is kept as a string, which `exec_template::validate` refuses: the tool stays an
+                // exec tool that cannot run, never a wrapper tool that would run the image's own entrypoint.
+                let exec = exec_text.map(|t| serde_json::from_str(&t).unwrap_or(serde_json::Value::String(t)));
+                if let Some(e) = &exec {
+                    let deadline = i64::from(background_deadline_seconds.unwrap_or(timeout_seconds));
+                    let args_schema = serde_json::from_str(&schema_text).unwrap_or(serde_json::Value::Null);
+                    if let Err(msg) =
+                        crate::jobs::exec_template::validate(e, &args_schema, needs_workspace, deadline)
+                    {
+                        tracing::warn!(tool = ?name, error = %msg, "a tool row carries a malformed exec template; calls to it will be refused");
+                    }
+                }
                 Ok(ToolManifestRow {
+                    exec,
                     user_services,
                     requires_approval,
                     parallel_safe,
@@ -1110,6 +1128,7 @@ mod description_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -1359,6 +1378,7 @@ mod loader_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -1416,6 +1436,32 @@ mod loader_tests {
             Uses::default(),
             "malformed fails closed"
         );
+    }
+
+    /// docs/specs/2026-11-26-v2-exec-templates.md E2: the stored `exec` is carried raw; a malformed one is still an exec tool (it
+    /// never turns into a wrapper tool) and does not fail the listing.
+    #[tokio::test]
+    async fn load_all_tool_manifests_carries_exec_and_survives_a_malformed_one() {
+        let (pool, _db) = kubeclaw_test_support::fresh_db().await;
+        let mut good = manifest("good_exec", Uses::default());
+        let exec = serde_json::json!({"argv": ["/bin/true"]});
+        good.exec = Some(exec.clone());
+        put_tool(&pool, &good).await.unwrap();
+        put_tool(&pool, &manifest("wrapper", Uses::default())).await.unwrap();
+        let mut bad = manifest("bad_exec", Uses::default());
+        bad.exec = Some(serde_json::json!({"argv": ["/bin/true"]}));
+        put_tool(&pool, &bad).await.unwrap();
+        sqlx::query("UPDATE tool_manifest SET exec = '\"garbage\"'::jsonb WHERE name = 'bad_exec'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let rows = load_all_tool_manifests(&pool).await.unwrap();
+        let exec_of = |n: &str| rows.iter().find(|r| r.name == n).unwrap().exec.clone();
+        assert_eq!(exec_of("good_exec"), Some(exec));
+        assert_eq!(exec_of("wrapper"), None);
+        let garbage = exec_of("bad_exec").expect("a malformed exec stays an exec tool");
+        assert!(crate::jobs::exec_template::validate(&garbage, &serde_json::json!({}), false, 30).is_err());
     }
 
     #[tokio::test]
@@ -1737,6 +1783,7 @@ mod parallel_eligible_tests {
                 scratch_mib: None,
                 run_as: None,
                 shm_mib: None,
+                exec: None,
             }),
             args_check: ToolArgsCheck::default(),
         }

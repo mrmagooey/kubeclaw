@@ -4337,3 +4337,86 @@ async fn an_existing_all_hook_stays_in_force_after_the_setter_loses_admin_roles(
     // and removing it now needs the grant the setter no longer has
     assert_eq!(put_cap(&c, addr, &both, "rg", &reply_guard("rg", Some("granted"))).await.status(), 403);
 }
+
+/// docs/specs/2026-11-26-v2-exec-templates.md E15: `PUT` validates `exec` with field-specific 400s and GET returns it.
+#[tokio::test]
+async fn putting_an_exec_tool_validates_the_template_and_get_returns_it() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tools").await;
+    let addr = spawn_admin_server(pool.clone(), catalog_with(&[])).await;
+    let client = reqwest::Client::new();
+    let token = login(&client, addr, "admin", "admin password 123").await;
+
+    let exec_tool = |exec: serde_json::Value| {
+        let mut t = tool_json("exec_tool", &[]);
+        t["args_json_schema"] = serde_json::json!({
+            "type": "object", "required": ["q"],
+            "properties": {"q": {"type": "string"}, "flag": {"type": "boolean"}, "n": {"type": "integer"}}
+        });
+        t["exec"] = exec;
+        t
+    };
+    let put = |body: serde_json::Value| {
+        let client = client.clone();
+        let token = token.clone();
+        async move {
+            let r = client
+                .put(format!("http://{addr}/admin/registry/tools/exec_tool"))
+                .bearer_auth(&token)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            (r.status().as_u16(), r.text().await.unwrap())
+        }
+    };
+
+    let good = serde_json::json!({"argv": ["/bin/echo", "{q}", {"if": "flag", "then": ["-v"]}], "timeout_seconds": 20});
+    let (status, text) = put(exec_tool(good.clone())).await;
+    assert_eq!(status, 201, "{text}");
+    let get = client
+        .get(format!("http://{addr}/admin/registry/tools/exec_tool"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap();
+    let fetched: serde_json::Value = get.json().await.unwrap();
+    assert_eq!(fetched["exec"], good, "GET returns exec exactly as submitted");
+
+    // a wrapper tool has no `exec` key
+    let (status, _) = put(tool_json("exec_tool", &[])).await;
+    assert_eq!(status, 200);
+    let fetched: serde_json::Value = client
+        .get(format!("http://{addr}/admin/registry/tools/exec_tool"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(fetched.get("exec").is_none(), "{fetched}");
+
+    for (exec, want) in [
+        (serde_json::json!({"argv": []}), "/exec/argv"),
+        (serde_json::json!({"argv": ["echo"]}), "absolute path"),
+        (serde_json::json!({"argv": ["/bin/echo", "--q={q}"]}), "exec.argv[1]"),
+        (serde_json::json!({"argv": ["/bin/echo", "{missing}"]}), "not a property"),
+        (serde_json::json!({"argv": ["/bin/echo", "{workspace}"]}), "needs_workspace"),
+        (serde_json::json!({"argv": ["/bin/echo"], "timeout_seconds": 30}), "exec.timeout_seconds"),
+        (serde_json::json!({"argv": ["/bin/echo"], "paths": {"q": "workspace"}}), "exec.paths requires needs_workspace"),
+        (serde_json::json!({"argv": ["/bin/echo"], "allow_dash": ["n"]}), "allow_dash"),
+        (serde_json::json!({"argv": ["/bin/echo"], "extra": 1}), "exec"),
+    ] {
+        let (status, text) = put(exec_tool(exec.clone())).await;
+        assert_eq!(status, 400, "{exec}: {text}");
+        assert!(text.contains(want), "{exec}: {text:?} should mention {want:?}");
+    }
+
+    // a background tool's deadline is the background lifetime, not timeout_seconds
+    let mut bg = exec_tool(serde_json::json!({"argv": ["/bin/echo"], "timeout_seconds": 100}));
+    bg["background"] = serde_json::json!({"deadline_seconds": 600});
+    let (status, text) = put(bg).await;
+    assert_eq!(status, 200, "{text}");
+}

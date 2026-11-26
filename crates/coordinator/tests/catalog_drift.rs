@@ -179,6 +179,7 @@ async fn find_catalog_drift_reports_only_credential_ids_absent_from_the_catalog(
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         },
     )
     .await

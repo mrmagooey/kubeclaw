@@ -1653,6 +1653,7 @@ mod tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -1964,6 +1965,7 @@ mod tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         });
         assert_eq!(approval_source(&src, None, None), serde_json::json!({"kind": "registry"}));
         assert_eq!(approval_reasons(&src, true, &[]), serde_json::json!([{"kind": "egress_profile"}]));

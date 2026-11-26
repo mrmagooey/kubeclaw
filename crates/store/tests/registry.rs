@@ -43,6 +43,7 @@ fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
         scratch_mib: None,
         run_as: None,
         shm_mib: None,
+        exec: None,
     }
 }
 
@@ -364,6 +365,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         };
         handles.push(tokio::spawn(async move { put_tool(&pool, &m).await }));
     }
@@ -995,6 +997,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         scratch_mib: None,
         run_as: None,
         shm_mib: None,
+        exec: None,
     };
     assert_eq!(
         kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap(),
@@ -1839,4 +1842,36 @@ async fn channel_group_policy_errs_for_a_missing_instance_and_reads_an_existing_
         channel_group_policy(&pool, "gp-2").await.unwrap(),
         GroupPolicy::Members
     );
+}
+
+/// docs/specs/2026-11-26-v2-exec-templates.md E2: `exec` is stored as submitted, read back by get and list, replaced by an update,
+/// and a row without it reads back as `None` (a wrapper tool).
+#[tokio::test]
+async fn tool_exec_template_round_trips_and_a_wrapper_tool_has_none() {
+    let (pool, _c) = test_pool().await;
+    let mut m = a_tool("exec_tool", vec![]);
+    let exec = serde_json::json!({"argv": ["/bin/echo", "{q}", {"if": "flag", "then": ["-v"]}], "output_max_bytes": 100});
+    m.exec = Some(exec.clone());
+    put_tool(&pool, &m).await.unwrap();
+    put_tool(&pool, &a_tool("wrapper_tool", vec![])).await.unwrap();
+
+    let got = get_tool(&pool, "exec_tool").await.unwrap().unwrap();
+    assert_eq!(got.exec, Some(exec.clone()));
+    assert_eq!(got, m);
+    assert_eq!(get_tool(&pool, "wrapper_tool").await.unwrap().unwrap().exec, None);
+    let listed = list_tools(&pool).await.unwrap();
+    assert_eq!(listed.iter().find(|t| t.name == "exec_tool").unwrap().exec, Some(exec));
+    assert_eq!(listed.iter().find(|t| t.name == "wrapper_tool").unwrap().exec, None);
+
+    // serde: absent when None, present when Some
+    assert!(serde_json::to_value(a_tool("w", vec![])).unwrap().get("exec").is_none());
+    assert!(serde_json::to_value(&m).unwrap().get("exec").is_some());
+
+    // an update replaces it, and an update without it clears it
+    m.exec = Some(serde_json::json!({"argv": ["/bin/true"]}));
+    put_tool(&pool, &m).await.unwrap();
+    assert_eq!(get_tool(&pool, "exec_tool").await.unwrap().unwrap().exec, m.exec);
+    m.exec = None;
+    put_tool(&pool, &m).await.unwrap();
+    assert_eq!(get_tool(&pool, "exec_tool").await.unwrap().unwrap().exec, None);
 }

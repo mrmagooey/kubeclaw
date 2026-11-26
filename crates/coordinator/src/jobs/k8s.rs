@@ -2378,6 +2378,7 @@ mod spec_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -4980,6 +4981,7 @@ mod workspace_failed_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -5048,6 +5050,7 @@ mod tool_job_failed_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -5164,6 +5167,7 @@ mod mock_apiserver_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
@@ -6046,6 +6050,7 @@ mod background_tests {
             scratch_mib: None,
             run_as: None,
             shm_mib: None,
+            exec: None,
         }
     }
 
