@@ -111,6 +111,8 @@ struct Warm {
     execs: Vec<(String, Vec<u8>)>,
     exec_script: VecDeque<Result<Vec<u8>, WarmExecError>>,
     fail_start: bool,
+    /// `warm_start` fails with a 403-shaped API error (the `warm-sandboxes` component is not installed).
+    forbid_start: bool,
     fail_wait: bool,
     unavailable: bool,
     /// `warm_delete` marks the pod `deleting` and leaves it present ("stopping but not yet gone").
@@ -197,6 +199,10 @@ impl FakeJobRunner {
     /// `warm_start` fails from now on (until reset).
     pub fn set_warm_start_fails(&self, fail: bool) {
         self.warm.lock().unwrap().fail_start = fail;
+    }
+    /// `warm_start` fails with a 403 API error from now on (`k8s::warm_forbidden` is true for it).
+    pub fn set_warm_start_forbidden(&self, forbidden: bool) {
+        self.warm.lock().unwrap().forbid_start = forbidden;
     }
     /// `warm_wait_running` fails from now on (until reset).
     pub fn set_warm_wait_fails(&self, fail: bool) {
@@ -490,6 +496,14 @@ impl JobRunner for FakeJobRunner {
         crate::jobs::check_sandbox_row(&spec.tool, &ServiceGrant::default())?;
         self.require_sandbox_ready(&spec.tool).await?;
         let mut w = self.warm.lock().unwrap();
+        if w.forbid_start {
+            return Err(anyhow::Error::new(kube::Error::Api(kube::core::ErrorResponse {
+                status: "Failure".into(),
+                message: "pods is forbidden".into(),
+                reason: "Forbidden".into(),
+                code: 403,
+            })));
+        }
         if w.fail_start {
             anyhow::bail!("FakeJobRunner: warm_start is scripted to fail");
         }

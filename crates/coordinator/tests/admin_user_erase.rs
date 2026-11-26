@@ -902,3 +902,86 @@ async fn enabling_an_erased_user_is_409_user_erased() {
         "disabled"
     );
 }
+
+// ---------- warm sandbox pods are deleted after an erase (W8) ----------
+
+async fn spawn_admin_with_jobs(
+    pool: PgPool,
+    jobs: Arc<kubeclaw_coordinator::jobs::FakeJobRunner>,
+) -> std::net::SocketAddr {
+    let state = Arc::new(
+        AdminState::new(
+            Arc::new(LocalAuthenticator::new(pool.clone())),
+            Arc::new(SqlPolicyEngine::new(pool.clone())),
+            pool,
+            Arc::new(Catalog { entries: vec![] }),
+            Arc::new(ConnectionRegistry::new()),
+            KeyRing::generate("k1"),
+            Arc::new(TurnControl::default()),
+            kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+            kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
+        )
+        .with_jobs(jobs),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, admin_router(state)).await.unwrap() });
+    addr
+}
+
+/// A live warm row of `principal` in `conv` and its pod in the fake; returns the pod name.
+async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunner, principal: Uuid, conv: Uuid) -> String {
+    use kubeclaw_coordinator::jobs::{WarmPhase, WarmPodSpec, WorkSource};
+    use kubeclaw_store::warm_sandbox::{start_row, Caps, NewWarm};
+    let id = Uuid::new_v4();
+    let pod = format!("kc-warm-{}", &id.simple().to_string()[..12]);
+    start_row(
+        pool,
+        &NewWarm { id, sandbox: "box", principal, conversation_id: conv, pod_name: &pod, fingerprint: "fp", lifetime: Duration::from_secs(3600) },
+        Caps { per_principal: 5, total: 50 },
+        Uuid::new_v4(),
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap();
+    let entry = kubeclaw_coordinator::turn::sandbox::SandboxEntry::from_manifest(&kubeclaw_store::sandbox::SandboxManifest {
+        name: "box".into(),
+        image: "img".into(),
+        description: "d".into(),
+        commands: json!({"mode": "any"}),
+        network: "none".into(),
+        credentials: vec![],
+        runtime_class: None,
+        limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
+        approval: "always".into(),
+        warm: None,
+        run_as: None,
+    })
+    .unwrap();
+    jobs.insert_warm_pod(
+        WarmPodSpec { pod_name: pod.clone(), warm_id: id, tool: entry.job_row("/", 60), lifetime: Duration::from_secs(3600), work: WorkSource::EmptyDir },
+        WarmPhase::Running,
+        chrono::Utc::now(),
+    );
+    pod
+}
+
+#[tokio::test]
+async fn the_user_erase_route_deletes_the_users_warm_pods_through_the_wired_runner() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "warm-victim", "correct-horse-battery-314").await;
+    let owned = conv(&pool, "r-owned", Some(victim)).await;
+    let shared = conv(&pool, "r-shared", None).await;
+    let jobs = Arc::new(kubeclaw_coordinator::jobs::FakeJobRunner::new(Default::default()));
+    // One pod in a conversation the user owns, one in a shared room (only the principal erase reaches it).
+    let p1 = warm_row(&pool, &jobs, victim.0, owned).await;
+    let p2 = warm_row(&pool, &jobs, victim.0, shared).await;
+    set_status(&pool, "warm-victim", "disabled").await;
+    let addr = spawn_admin_with_jobs(pool.clone(), jobs.clone()).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let r = erase(&client, addr, &token, "warm-victim").await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert!(jobs.warm_pod_names().is_empty(), "both pods deleted: {p1} {p2}");
+}

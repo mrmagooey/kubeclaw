@@ -751,7 +751,7 @@ pub fn render() -> String {
         let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
         out.push_str(&format!("kubeclaw_sandbox_warm_stops_total{{sandbox=\"{sandbox}\",reason=\"{reason}\"}} {n}\n"));
     }
-    out.push_str("# HELP kubeclaw_sandbox_warm_active Live warm sandbox rows at the last sweep.\n# TYPE kubeclaw_sandbox_warm_active gauge\n");
+    out.push_str("# HELP kubeclaw_sandbox_warm_active Live warm sandbox rows at the last sweep of this process.\n# TYPE kubeclaw_sandbox_warm_active gauge\n");
     out.push_str(&format!("kubeclaw_sandbox_warm_active {}\n", warm_active()));
     out
 }

@@ -527,6 +527,7 @@ async fn start_failures_stop_the_row_and_say_the_sandbox_could_not_be_started() 
     let w = world(
         vec![
             batch(vec![call("c1", args("w_sf", json!(["/bin/cat"])))]),
+            done(),
             batch(vec![call("c2", args("w_sf", json!(["/bin/cat"])))]),
             done(),
         ],
@@ -540,11 +541,11 @@ async fn start_failures_stop_the_row_and_say_the_sandbox_could_not_be_started() 
         seen(&w, "c1"),
         ("the sandbox could not be started".to_string(), true)
     );
-    let r = rows(&w, "w_sf").await;
-    assert_eq!(
-        (r[0].0.as_str(), r[0].2.as_deref()),
-        ("stopping", Some("failed"))
+    assert!(
+        rows(&w, "w_sf").await.is_empty(),
+        "no pod existed: the row went at once"
     );
+    assert_eq!(w.jobs.warm_deletes(), 0, "nothing to delete");
     // A pod that never runs: same text, and the pod is deleted best effort.
     w.jobs.set_warm_start_fails(false);
     w.jobs.set_warm_wait_fails(true);
@@ -553,7 +554,11 @@ async fn start_failures_stop_the_row_and_say_the_sandbox_could_not_be_started() 
         seen(&w, "c2"),
         ("the sandbox could not be started".to_string(), true)
     );
-    assert!(w.jobs.warm_deletes() >= 2);
+    assert!(w.jobs.warm_deletes() >= 1);
+    assert!(
+        rows(&w, "w_sf").await.is_empty(),
+        "pod and row reaped inline"
+    );
     assert!(w.jobs.warm_pod_names().is_empty());
 }
 
@@ -749,15 +754,10 @@ async fn a_changed_fingerprint_restarts_the_pod_and_the_result_carries_the_reset
     run(&w).await;
     assert_eq!(seen(&w, "c2"), (format!("{NOTE}\n/bin/cat b"), false));
     assert_eq!(w.jobs.warm_starts(), 2);
+    // The old pod and row were reaped inline by the restart.
     let r = rows(&w, "w_fp").await;
-    assert_eq!(
-        (r[0].0.as_str(), r[0].2.as_deref()),
-        ("stopping", Some("changed"))
-    );
-    assert_eq!((r[1].0.as_str(), r[1].1), ("ready", 2));
-    // The sweep removes the old pod and row, and counts the stop.
-    sweep_once(&w.deps).await.unwrap();
-    assert_eq!(rows(&w, "w_fp").await.len(), 1);
+    assert_eq!(r.len(), 1);
+    assert_eq!((r[0].0.as_str(), r[0].1), ("ready", 2));
     assert_eq!(w.jobs.warm_pod_names().len(), 1);
     assert_eq!(sandbox::warm_stops("w_fp", "changed"), 1);
 }
@@ -827,16 +827,11 @@ async fn an_exec_failure_stops_the_sandbox_and_is_never_retried() {
         ("the sandbox connection failed".to_string(), true)
     );
     assert_eq!(w.jobs.warm_execs(), 1, "never retried");
-    let r = rows(&w, "w_fail").await;
-    assert_eq!(
-        (r[0].0.as_str(), r[0].2.as_deref()),
-        ("stopping", Some("failed"))
-    );
+    assert!(rows(&w, "w_fail").await.is_empty(), "stopped and reaped");
     assert!(w.jobs.warm_pod_names().is_empty(), "the pod was deleted");
     // The next call starts a replacement (generation 2, with the note).
     run(&w).await;
     assert_eq!(seen(&w, "c2").0, format!("{NOTE}\n/bin/cat b"));
-    sweep_once(&w.deps).await.unwrap();
     assert_eq!(sandbox::warm_stops("w_fail", "failed"), 1);
 }
 
@@ -902,7 +897,57 @@ async fn erasing_the_conversation_while_a_call_is_busy_discards_its_output_and_d
         "{text}"
     );
     assert!(w.jobs.warm_pod_names().is_empty());
-    assert_eq!(rows(&w, "w_erase").await[0].2.as_deref(), Some("erased"));
+    assert!(
+        rows(&w, "w_erase").await.is_empty(),
+        "the failed exec finished the erased row"
+    );
+}
+
+#[tokio::test]
+async fn erasing_the_conversation_while_a_call_is_busy_discards_the_output_when_the_pod_survives_the_erase(
+) {
+    let s = warm_sb("w_erase2", "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call(
+                "c1",
+                args("w_erase2", json!(["/bin/cat", "secret"])),
+            )]),
+            done(),
+        ],
+        vec![s],
+        Opts::default(),
+    )
+    .await;
+    let gate = Arc::new(Gate::new());
+    w.jobs.set_warm_exec_gate(Some(gate.clone()));
+    let conv = conv_id(&w, "c1").await;
+    let r = spawn_turn(&w, "c1").await;
+    tokio::time::timeout(HANG, async {
+        while w.jobs.warm_execs() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // What both erase transactions do (kubeclaw_store::conversation / principal_erase), then what the routes do after the commit.
+    let mut tx = w.pool.begin().await.unwrap();
+    let pods = store::erase_conversation(&mut tx, conv).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(pods.len(), 1);
+    gate.open();
+    finish(r).await;
+    let (text, is_error) = seen(&w, "c1");
+    assert!(
+        is_error && text == "the sandbox connection failed" && !text.contains("secret"),
+        "{text}"
+    );
+    assert_eq!(
+        w.jobs.warm_pod_names().len(),
+        1,
+        "this variant never deleted the pod: the conditional release is what discards"
+    );
+    assert_eq!(rows(&w, "w_erase2").await[0].2.as_deref(), Some("erased"));
 }
 
 // ---------- the sweep ----------
@@ -970,7 +1015,7 @@ async fn a_long_call_keeps_its_lease_through_the_heartbeat_and_a_starting_row_is
         ],
         vec![s.clone()],
         Opts {
-            lease: Some(Duration::from_millis(600)),
+            lease: Some(Duration::from_secs(2)),
             ..Opts::default()
         },
     )
@@ -1009,7 +1054,8 @@ async fn a_long_call_keeps_its_lease_through_the_heartbeat_and_a_starting_row_is
     .await
     .unwrap();
     // Three leases pass; the heartbeat renewed it, so no sweep may stop the row.
-    tokio::time::sleep(Duration::from_millis(1900)).await;
+    // Two leases pass; the heartbeat renewed it, so no sweep may stop the row.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
     let report = sweep_once(&w.deps).await.unwrap();
     assert!(
         !report.stopped.iter().any(|(_, why)| why == "lease"),
@@ -1181,8 +1227,8 @@ async fn the_gauge_and_the_exposition_carry_the_warm_families() {
     )
     .await;
     run(&w).await;
-    sweep_once(&w.deps).await.unwrap();
-    assert!(sandbox::warm_active() >= 1 || rows(&w, "w_gauge").await.len() == 1);
+    let report = sweep_once(&w.deps).await.unwrap();
+    assert_eq!(report.live, 1, "the sweep's live count");
     let text = sandbox::render();
     assert!(
         text.contains("kubeclaw_sandbox_warm_starts_total{sandbox=\"w_gauge\"} 1"),
@@ -1511,4 +1557,140 @@ async fn a_replacement_row_starts_with_an_empty_approved_list() {
     assert_eq!(live.len(), 1);
     assert_eq!(live[0].3, vec!["/bin/cat".to_string()]);
     assert_eq!(live[0].1, 2);
+}
+
+// ---------- review fixes ----------
+
+#[tokio::test]
+async fn a_forbidden_pod_create_is_the_not_enabled_refusal_and_deletes_the_row_at_once() {
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_403", json!(["/bin/cat"])))]),
+            done(),
+        ],
+        vec![warm_sb("w_403", "never", &["/bin/cat"])],
+        Opts::default(),
+    )
+    .await;
+    w.jobs.set_warm_start_forbidden(true);
+    run(&w).await;
+    assert_eq!(
+        seen(&w, "c1"),
+        (
+            "warm sandboxes are not enabled on this install".to_string(),
+            true
+        )
+    );
+    assert!(
+        rows(&w, "w_403").await.is_empty(),
+        "no pod: the row is gone"
+    );
+    assert_eq!(w.jobs.warm_deletes(), 0);
+    assert_eq!(sandbox::warm_stops("w_403", "failed"), 1);
+}
+
+#[tokio::test]
+async fn a_changed_fingerprint_restarts_inline_even_at_a_per_principal_cap_of_one() {
+    let s = warm_sb("w_fp1", "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_fp1", json!(["/bin/cat", "a"])))]),
+            done(),
+            batch(vec![call("c2", args("w_fp1", json!(["/bin/cat", "b"])))]),
+            done(),
+        ],
+        vec![s],
+        Opts {
+            warm: Some(SandboxWarm {
+                enabled: true,
+                max_seconds: 3600,
+                per_principal: 1,
+                total: 50,
+            }),
+            lease: None,
+        },
+    )
+    .await;
+    run(&w).await;
+    sqlx::query("UPDATE sandbox_manifest SET image = $2 WHERE name = $1")
+        .bind("w_fp1")
+        .bind(IMAGE.replace("box@", "other@"))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    run(&w).await;
+    assert_eq!(
+        seen(&w, "c2"),
+        (format!("{NOTE}\n/bin/cat b"), false),
+        "not refused as too many"
+    );
+    assert_eq!(w.jobs.warm_pod_names().len(), 1);
+    assert_eq!(rows(&w, "w_fp1").await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_row_stopped_during_a_call_cancels_it_through_the_heartbeat() {
+    let s = warm_sb("w_hbc", "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_hbc", json!(["/bin/cat", "x"])))]),
+            done(),
+        ],
+        vec![s],
+        Opts {
+            lease: Some(Duration::from_millis(600)),
+            ..Opts::default()
+        },
+    )
+    .await;
+    let gate = Arc::new(Gate::new());
+    w.jobs.set_warm_exec_gate(Some(gate.clone()));
+    let conv = conv_id(&w, "c1").await;
+    let r = spawn_turn(&w, "c1").await;
+    tokio::time::timeout(HANG, async {
+        while w.jobs.warm_execs() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    store::erase_conversation(&mut tx, conv).await.unwrap();
+    tx.commit().await.unwrap();
+    // The gate stays closed: only the heartbeat can end the call.
+    finish(r).await;
+    assert_eq!(
+        seen(&w, "c1"),
+        ("the sandbox connection failed".to_string(), true)
+    );
+    gate.open();
+}
+
+#[tokio::test]
+async fn more_waiters_than_start_attempts_still_get_the_row_while_it_changes_hands() {
+    let s = warm_sb("w_many", "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_many", json!(["/bin/cat", "x"])))]),
+            done(),
+        ],
+        vec![s.clone()],
+        Opts::default(),
+    )
+    .await;
+    let conv = conv_id(&w, "c1").await;
+    let (mut cur, mut other) = seed(&w, &s, conv, "busy", None).await;
+    let r = spawn_turn(&w, "c1").await;
+    // Six hand-overs: each time the waited-for row stops and another busy row takes its place.
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        assert!(store::mark_stopping(&w.pool, cur.id, "changed")
+            .await
+            .unwrap());
+        let _ = other;
+        (cur, other) = seed(&w, &s, conv, "busy", None).await;
+    }
+    assert!(store::release(&w.pool, cur.id, other, None).await.unwrap());
+    finish(r).await;
+    assert_eq!(seen(&w, "c1"), ("/bin/cat x".to_string(), false));
 }

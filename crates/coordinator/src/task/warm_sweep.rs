@@ -32,72 +32,120 @@ pub struct WarmSweepReport {
     pub rows_deleted: usize,
     /// Orphan pods deleted.
     pub orphans_deleted: usize,
+    /// Live (non-stopping) rows after the sweep (the `kubeclaw_sandbox_warm_active` gauge; per process, whichever swept last).
+    pub live: u64,
 }
 
-/// The task tick's entry: the sweep when this process is due, in its own `catch_unwind` and time budget.
+/// The task tick's entry: when this process is due, the sweep runs in its own task (bounded, panics caught), so a slow
+/// Kubernetes API never delays the tick.
 pub async fn tick(deps: &Arc<TurnDeps>) {
     if !deps.background.warm_sweep_due(EVERY) {
         return;
     }
-    let run = std::panic::AssertUnwindSafe(tokio::time::timeout(BUDGET, sweep_once(deps)))
-        .catch_unwind()
-        .await;
-    match run {
-        Ok(Ok(Ok(report))) if report == WarmSweepReport::default() => {}
-        Ok(Ok(Ok(report))) => tracing::info!(?report, "warm sandbox sweep"),
-        Ok(Ok(Err(e))) => tracing::error!(error = ?e, "the warm sandbox sweep failed"),
-        Ok(Err(_)) => {
-            tracing::warn!("the warm sandbox sweep ran out of time; it resumes on the next sweep")
+    let deps = deps.clone();
+    tokio::spawn(async move {
+        let run = std::panic::AssertUnwindSafe(tokio::time::timeout(BUDGET, sweep_once(&deps)))
+            .catch_unwind()
+            .await;
+        match run {
+            Ok(Ok(Ok(report)))
+                if report.stopped.is_empty()
+                    && report.rows_deleted == 0
+                    && report.orphans_deleted == 0 => {}
+            Ok(Ok(Ok(report))) => tracing::info!(?report, "warm sandbox sweep"),
+            Ok(Ok(Err(e))) => tracing::error!(error = ?e, "the warm sandbox sweep failed"),
+            Ok(Err(_)) => tracing::warn!(
+                "the warm sandbox sweep ran out of time; it resumes on the next sweep"
+            ),
+            Err(panic) => tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the warm sandbox sweep -- recovered; it resumes on the next sweep"
+            ),
         }
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the warm sandbox sweep -- recovered; it resumes on the next sweep"
-        ),
+    });
+}
+
+fn note(report: &mut WarmSweepReport, what: &str, stopped: anyhow::Result<Vec<store::Stopped>>) {
+    match stopped {
+        Ok(v) => report
+            .stopped
+            .extend(v.into_iter().map(|s| (s.sandbox, s.reason))),
+        Err(e) => {
+            tracing::warn!(step = what, error = ?e, "a warm sandbox sweep step failed; the rest continues")
+        }
     }
 }
 
-fn note(report: &mut WarmSweepReport, stopped: Vec<store::Stopped>) {
-    for s in stopped {
-        report.stopped.push((s.sandbox, s.reason));
+/// Deletes the pod and then the row of every `stopping` row. Needs no pod list.
+async fn reap_stopping(deps: &Arc<TurnDeps>, report: &mut WarmSweepReport) -> anyhow::Result<()> {
+    for row in store::stopping_rows(&deps.pool).await? {
+        let reason = row.stop_reason.clone().unwrap_or_else(|| "other".into());
+        if crate::turn::warm::reap(deps.jobs.as_ref(), &deps.pool, &row, &reason).await {
+            report.rows_deleted += 1;
+        }
     }
+    Ok(())
 }
 
-/// One unguarded sweep (tests call it directly).
+/// One unguarded sweep (tests call it directly). Only the reads that decide what to do are fatal; every other step logs and continues.
 pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport> {
     let pool = &deps.pool;
     let settings = deps.turn_control.sandbox_warm_settings();
     let mut report = WarmSweepReport::default();
+    let k8s = crate::turn::warm::K8S_CALL;
 
     // Rows that stop for a reason of their own.
-    note(&mut report, store::lapse_leases(pool).await?);
+    note(&mut report, "lapse", store::lapse_leases(pool).await);
     if !deps.turn_control.sandbox_warm() {
         note(
             &mut report,
-            store::stop_all_live(pool, "disabled", false).await?,
+            "disabled",
+            store::stop_all_live(pool, "disabled", false).await,
         );
     }
     note(
         &mut report,
-        store::stop_idle_and_expired(pool, Duration::from_secs(settings.max_seconds)).await?,
+        "idle",
+        store::stop_idle_and_expired(pool, Duration::from_secs(settings.max_seconds)).await,
     );
-    note(&mut report, store::stop_disabled_principals(pool).await?);
-    note(&mut report, store::stop_orphaned(pool).await?);
+    note(
+        &mut report,
+        "principal",
+        store::stop_disabled_principals(pool).await,
+    );
+    note(&mut report, "orphaned", store::stop_orphaned(pool).await);
+
+    // A runner without warm operations (`KUBECLAW_JOB_RUNNER=none`, no RBAC component): no pod calls at all.
+    if !deps.jobs.warm_available() {
+        store::drop_stale_scopes(pool, SCOPE_AGE).await.ok();
+        report.live = store::live_rows(pool).await?.len() as u64;
+        sandbox::set_warm_active(report.live);
+        return Ok(report);
+    }
+
+    // Step 1 first: it needs no pod list.
+    if let Err(e) = reap_stopping(deps, &mut report).await {
+        tracing::warn!(error = ?e, "reaping the stopping warm sandboxes failed; the rest continues");
+    }
 
     // Pods are listed BEFORE the rows are read: a pod whose row is missing from the later read really has none (the row is inserted first).
-    // A runner without warm operations (`KUBECLAW_JOB_RUNNER=none`, no RBAC component): no pod calls at all.
-    let pods: Option<Vec<WarmPod>> = if deps.jobs.warm_available() {
-        match deps.jobs.warm_pods().await {
-            Ok(p) => Some(p),
-            Err(e) => {
-                tracing::warn!(error = ?e, "listing the warm sandbox pods failed; pod checks are skipped this sweep");
-                None
-            }
+    let pods: Option<Vec<WarmPod>> = match tokio::time::timeout(k8s, deps.jobs.warm_pods()).await {
+        Ok(Ok(p)) => Some(p),
+        Ok(Err(e)) => {
+            tracing::warn!(error = ?e, "listing the warm sandbox pods failed; pod checks are skipped this sweep");
+            None
         }
-    } else {
-        None
+        Err(_) => {
+            tracing::warn!(
+                "listing the warm sandbox pods timed out; pod checks are skipped this sweep"
+            );
+            None
+        }
     };
 
     let live = store::live_rows(pool).await?;
+    let mut newly_stopped = false;
+    let mut live_count = live.len() as u64;
     if let Some(pods) = &pods {
         // A `ready` or `busy` row whose pod is gone or not running failed (`Unknown` is not a failure: the phase is not known yet).
         for row in live
@@ -110,84 +158,96 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport>
                 .is_some_and(|p| {
                     !p.deleting && matches!(p.phase, WarmPhase::Running | WarmPhase::Unknown)
                 });
-            if !healthy && store::mark_stopping(pool, row.id, "failed").await? {
-                report.stopped.push((row.sandbox.clone(), "failed".into()));
+            if !healthy {
+                match store::mark_stopping(pool, row.id, "failed").await {
+                    Ok(true) => {
+                        report.stopped.push((row.sandbox.clone(), "failed".into()));
+                        live_count = live_count.saturating_sub(1);
+                        newly_stopped = true;
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::warn!(warm = %row.id, error = ?e, "stopping a warm sandbox row failed")
+                    }
+                }
             }
         }
     }
 
     // W6 step 4: while any live `network: none` row exists, the deny policy must exist.
-    let mut none_names = HashSet::new();
-    let mut seen = HashSet::new();
-    for row in live.iter().filter(|r| seen.insert(r.sandbox.clone())) {
-        if let Some(m) = kubeclaw_store::sandbox::get(pool, &row.sandbox).await? {
-            if m.network == "none" {
-                none_names.insert(row.sandbox.clone());
-            }
-        }
-    }
-    if !none_names.is_empty() && !deps.jobs.sandbox_network_ready().await {
-        note(
-            &mut report,
-            store::stop_all_live(pool, "network", true).await?,
-        );
-    }
-
-    // Step 1: every `stopping` row loses its pod; the row goes once the pod is confirmed gone.
-    let stopping = store::stopping_rows(pool).await?;
-    if pods.is_some() {
-        for row in &stopping {
-            if let Err(e) = deps.jobs.warm_delete(&row.pod_name).await {
-                tracing::warn!(warm = %row.id, pod = %row.pod_name, error = ?e, "deleting a stopping warm sandbox pod failed");
-                continue;
-            }
-            match deps.jobs.warm_pod_exists(&row.pod_name).await {
-                Ok(false) => {
-                    if store::delete_row(pool, row.id).await? {
-                        report.rows_deleted += 1;
-                        sandbox::record_warm_stop(
-                            &row.sandbox,
-                            row.stop_reason.as_deref().unwrap_or("other"),
-                        );
+    let live_names: HashSet<&str> = live.iter().map(|r| r.sandbox.as_str()).collect();
+    match kubeclaw_store::sandbox::list(pool).await {
+        Ok(manifests) => {
+            let any_none = manifests
+                .iter()
+                .any(|m| m.network == "none" && live_names.contains(m.name.as_str()));
+            if any_none && !deps.jobs.sandbox_network_ready().await {
+                match store::stop_all_live(pool, "network", true).await {
+                    Ok(v) => {
+                        newly_stopped |= !v.is_empty();
+                        live_count = live_count.saturating_sub(v.len() as u64);
+                        report
+                            .stopped
+                            .extend(v.into_iter().map(|s| (s.sandbox, s.reason)));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = ?e, "stopping the none-network warm sandboxes failed")
                     }
                 }
-                Ok(true) => {}
-                Err(e) => {
-                    tracing::warn!(warm = %row.id, error = ?e, "checking a warm sandbox pod failed")
-                }
             }
+        }
+        Err(e) => tracing::warn!(error = ?e, "reading the sandboxes for the network check failed"),
+    }
+
+    // Rows this sweep just stopped lose their pods now rather than one sweep later.
+    if newly_stopped {
+        if let Err(e) = reap_stopping(deps, &mut report).await {
+            tracing::warn!(error = ?e, "reaping the stopping warm sandboxes failed; the rest continues");
         }
     }
 
     // Step 6: pods no row refers to, once old enough.
     if let Some(pods) = &pods {
-        let known: HashSet<Uuid> = live
-            .iter()
-            .map(|r| r.id)
-            .chain(stopping.iter().map(|r| r.id))
-            .collect();
-        let now = chrono::Utc::now();
-        for pod in pods {
-            let orphan = pod.warm_id.is_none_or(|id| !known.contains(&id));
-            let old = now
-                .signed_duration_since(pod.created)
-                .to_std()
-                .is_ok_and(|age| age > ORPHAN_AGE);
-            if orphan && old && !pod.deleting {
-                match deps.jobs.warm_delete(&pod.name).await {
-                    Ok(()) => {
-                        report.orphans_deleted += 1;
-                        sandbox::record_warm_stop("unknown", "orphan");
-                    }
-                    Err(e) => {
-                        tracing::warn!(pod = %pod.name, error = ?e, "deleting an orphan warm sandbox pod failed")
+        match store::stopping_rows(pool).await {
+            Ok(stopping) => {
+                let known: HashSet<Uuid> = live
+                    .iter()
+                    .map(|r| r.id)
+                    .chain(stopping.iter().map(|r| r.id))
+                    .collect();
+                let now = chrono::Utc::now();
+                for pod in pods {
+                    let orphan = pod.warm_id.is_none_or(|id| !known.contains(&id));
+                    let old = now
+                        .signed_duration_since(pod.created)
+                        .to_std()
+                        .is_ok_and(|age| age > ORPHAN_AGE);
+                    if orphan && old && !pod.deleting {
+                        match tokio::time::timeout(k8s, deps.jobs.warm_delete(&pod.name)).await {
+                            Ok(Ok(())) => {
+                                report.orphans_deleted += 1;
+                                sandbox::record_warm_stop("unknown", "orphan");
+                            }
+                            Ok(Err(e)) => {
+                                tracing::warn!(pod = %pod.name, error = ?e, "deleting an orphan warm sandbox pod failed")
+                            }
+                            Err(_) => {
+                                tracing::warn!(pod = %pod.name, "deleting an orphan warm sandbox pod timed out")
+                            }
+                        }
                     }
                 }
+            }
+            Err(e) => {
+                tracing::warn!(error = ?e, "reading the stopping warm sandboxes failed; orphan pods are left this sweep")
             }
         }
     }
 
-    store::drop_stale_scopes(pool, SCOPE_AGE).await?;
-    sandbox::set_warm_active(store::live_rows(pool).await?.len() as u64);
+    if let Err(e) = store::drop_stale_scopes(pool, SCOPE_AGE).await {
+        tracing::warn!(error = ?e, "dropping stale warm sandbox scopes failed");
+    }
+    report.live = live_count;
+    sandbox::set_warm_active(live_count);
     Ok(report)
 }

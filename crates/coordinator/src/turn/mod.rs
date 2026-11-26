@@ -1878,19 +1878,6 @@ async fn admit_sandbox(
                 if let Some(e) = narrowed.entries.get_mut(&entry.name) {
                     e.preapproved_row = Some(row.id);
                 }
-                let via = approval::Surface::Channel.via(&ctx.channel_instance);
-                if let Err(e) = kubeclaw_store::audit::insert_sandbox_first_use_preapproved(
-                    &deps.pool,
-                    ctx.principal.0,
-                    &entry.name,
-                    Some(&ctx.turn_id.0),
-                    &via,
-                    ctx.agent_run(),
-                )
-                .await
-                {
-                    tracing::warn!(turn_id = %ctx.turn_id.0, error = ?e, "writing the first_use pre-approval audit row failed");
-                }
             }
             Ok(_) => {}
             // Fail closed: the call is gated like a first use.
