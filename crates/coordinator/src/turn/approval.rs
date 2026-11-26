@@ -154,6 +154,69 @@ pub fn canonical_args(args: &Value) -> String {
     out
 }
 
+/// The parked-approval notice settings (`KUBECLAW_PARKED_APPROVAL_NOTICES`, `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS`,
+/// `KUBECLAW_APPROVAL_UI_URL`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParkedNoticeSettings {
+    pub enabled: bool,
+    pub arguments: bool,
+    pub ui_url: Option<String>,
+}
+
+impl Default for ParkedNoticeSettings {
+    fn default() -> Self {
+        Self { enabled: true, arguments: false, ui_url: None }
+    }
+}
+
+/// Everything a parked-approval notice shows (A3). `code` is the plaintext code: it is only ever formatted into the returned text.
+pub struct ParkedNoticeInput<'a> {
+    pub approval_id: Uuid,
+    pub tool: &'a str,
+    pub profile: &'a str,
+    pub canonical_args: &'a str,
+    pub arguments_sha256: &'a str,
+    pub code: &'a str,
+    pub expires_at: DateTime<Utc>,
+    pub max_args_bytes: usize,
+}
+
+/// A name for interpolation between backticks: backticks and control (Cc) and format (Cf) characters are dropped, so a name can neither close
+/// the code span nor carry a bidi override or a line break. Tool and profile names are validated upstream; this is the defensive layer.
+fn inline_code(name: &str) -> String {
+    name.chars().filter(|c| *c != '`' && !c.is_control() && !crate::turn::rich::is_format_char(*c)).collect()
+}
+
+/// A3: renders a parked request's `created` notice and says whether `/approve` may decide it from the channel. Default mode: the tool, the
+/// profile, the first 12 hex characters of the arguments digest, the UI link when configured, `/deny CODE` and the expiry. With
+/// `settings.arguments`, and ONLY when the full canonical arguments fit `max_args_bytes`, the notice also shows them (already escaped by
+/// [`canonical_args`], as in a turn's prompt) and offers `/approve CODE`; otherwise it falls back to the default text and the second value
+/// is `false`. The approve flag is true exactly when the arguments are in the text.
+pub fn render_parked_notice(settings: &ParkedNoticeSettings, n: &ParkedNoticeInput<'_>) -> (String, bool) {
+    let fingerprint: String = n.arguments_sha256.chars().take(12).collect();
+    let link = settings.ui_url.as_deref().map(|u| format!("{u}#approval={}", n.approval_id));
+    let expiry = format!("Expires at {} UTC.", n.expires_at.format("%Y-%m-%d %H:%M"));
+    let head = format!(
+        "kubeclaw: A background task (profile `{}`) is waiting for your approval to call `{}`",
+        inline_code(n.profile),
+        inline_code(n.tool)
+    );
+    if settings.arguments && n.canonical_args.len() <= n.max_args_bytes {
+        let review = link.map(|l| format!(" You can also review it in the approval UI: {l}.")).unwrap_or_default();
+        let text = format!(
+            "{head} with these arguments:\n{}\n(arguments fingerprint `{fingerprint}`).{review} To allow it, reply: /approve {}. To refuse it, reply: /deny {}. {expiry}",
+            n.canonical_args, n.code, n.code
+        );
+        return (text, true);
+    }
+    let ui = link.map(|l| format!(": {l}")).unwrap_or_default();
+    let text = format!(
+        "{head} (arguments fingerprint `{fingerprint}`). Review and approve it in the approval UI{ui}. To refuse it here, reply: /deny {}. {expiry}",
+        n.code
+    );
+    (text, false)
+}
+
 pub fn render_prompt(tool: &str, canonical_args: &str, code: &str, expires_at: DateTime<Utc>, seconds: u64) -> String {
     render_prompt_noted(tool, canonical_args, code, expires_at, seconds, None)
 }
@@ -255,6 +318,64 @@ pub fn arguments_sha256(canonical: &str) -> String {
     Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// A5: the at-rest form of a parked request's channel code (lowercase hex SHA-256 of the uppercase code).
+pub fn code_hash(code: &str) -> String {
+    arguments_sha256(code)
+}
+
+/// A12: the failed-code limiter of the parked fallback. Per (instance, conversation_ref, principal), in memory (single replica): after
+/// `MAX_FAILURES` failed parked lookups within `WINDOW`, further codes of that key are answered with the failure text, without a lookup, for
+/// `WINDOW`. Registry-path failures are never recorded. Keyed by principal so another member of a shared conversation cannot lock the owner out.
+#[derive(Default)]
+pub struct CodeLimiter {
+    keys: std::sync::Mutex<std::collections::HashMap<(String, String, Uuid), LimiterState>>,
+}
+
+#[derive(Default)]
+struct LimiterState {
+    failures: Vec<std::time::Instant>,
+    blocked_until: Option<std::time::Instant>,
+}
+
+impl CodeLimiter {
+    pub const MAX_FAILURES: usize = 10;
+    pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+    /// Entries beyond this many are swept of expired state before a new key is added.
+    const SWEEP_AT: usize = 4096;
+
+    /// Whether lookups of this key are currently refused.
+    pub fn blocked(&self, instance: &str, conversation_ref: &str, principal: Uuid, now: std::time::Instant) -> bool {
+        let mut keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let key = (instance.to_string(), conversation_ref.to_string(), principal);
+        match keys.get_mut(&key) {
+            Some(st) => match st.blocked_until {
+                Some(until) if until > now => true,
+                Some(_) => {
+                    keys.remove(&key);
+                    false
+                }
+                None => false,
+            },
+            None => false,
+        }
+    }
+
+    /// Records one failed parked lookup; the tenth within the window starts the block.
+    pub fn record_failure(&self, instance: &str, conversation_ref: &str, principal: Uuid, now: std::time::Instant) {
+        let mut keys = self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if keys.len() >= Self::SWEEP_AT {
+            keys.retain(|_, st| st.blocked_until.is_some_and(|u| u > now) || st.failures.iter().any(|t| now.duration_since(*t) < Self::WINDOW));
+        }
+        let st = keys.entry((instance.to_string(), conversation_ref.to_string(), principal)).or_default();
+        st.failures.retain(|t| now.duration_since(*t) < Self::WINDOW);
+        st.failures.push(now);
+        if st.failures.len() >= Self::MAX_FAILURES {
+            st.failures.clear();
+            st.blocked_until = Some(now + Self::WINDOW);
+        }
+    }
+}
+
 macro_rules! wire_enum {
     ($(#[$m:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
         $(#[$m])*
@@ -324,6 +445,9 @@ pub struct ApprovalView {
     pub agent_run: Option<AgentRunLabel>,
     /// P12: whether the request is a parked background run's (durable, not registry-backed). Always `false` for a foreground request.
     pub parked: bool,
+    /// A7 (docs/specs/2026-11-25-v2-parked-approval-notices.md): whether the request's channel notice was delivered. Always `false` for a
+    /// foreground request. The code is never part of a view.
+    pub announced: bool,
 }
 
 /// P12: where an in-run approval request comes from.
@@ -361,6 +485,7 @@ impl From<&ApprovalRow> for ApprovalView {
                 _ => None,
             },
             parked: r.parked,
+            announced: r.announced,
         }
     }
 }
@@ -960,6 +1085,7 @@ mod tests {
 
     fn view(id: u128, principal: u128) -> ApprovalView {
         ApprovalView {
+            announced: false,
             id: Uuid::from_u128(id),
             principal: PrincipalId(Uuid::from_u128(principal)),
             state: ApprovalState::Pending,
@@ -1041,6 +1167,38 @@ mod tests {
              To allow it, reply: /approve ABCDEF\nTo refuse it, reply: /deny ABCDEF\n\
              This request expires at 03:04:05 UTC (in 120 seconds)."
         );
+    }
+
+    #[test]
+    fn the_code_limiter_blocks_after_ten_failures_for_ten_minutes_per_key() {
+        let l = CodeLimiter::default();
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let t0 = std::time::Instant::now();
+        for i in 0..9u64 {
+            l.record_failure("i", "c", a, t0 + std::time::Duration::from_secs(i));
+            assert!(!l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(i)), "failure {i}");
+        }
+        l.record_failure("i", "c", a, t0 + std::time::Duration::from_secs(9));
+        assert!(l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(10)));
+        assert!(!l.blocked("i", "c", b, t0 + std::time::Duration::from_secs(10)), "another principal is not locked out");
+        assert!(!l.blocked("i", "d", a, t0 + std::time::Duration::from_secs(10)), "another conversation");
+        assert!(!l.blocked("j", "c", a, t0 + std::time::Duration::from_secs(10)), "another instance");
+        assert!(l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(9 + 599)));
+        assert!(!l.blocked("i", "c", a, t0 + std::time::Duration::from_secs(9 + 601)), "the block ends");
+        // Failures older than the window do not add up.
+        for i in 0..9u64 {
+            l.record_failure("i", "e", a, t0 + std::time::Duration::from_secs(i * 100));
+        }
+        assert!(!l.blocked("i", "e", a, t0 + std::time::Duration::from_secs(900)));
+    }
+
+    #[test]
+    fn inline_code_strips_backticks_control_and_format_characters() {
+        assert_eq!(inline_code("mail__send"), "mail__send");
+        assert_eq!(inline_code("a`b"), "ab");
+        assert_eq!(inline_code("a\nb\tc\u{7}"), "abc");
+        assert_eq!(inline_code("a\u{202E}b\u{200B}c\u{FEFF}"), "abc");
+        assert_eq!(inline_code("``"), "");
     }
 
     #[test]

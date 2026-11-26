@@ -1130,6 +1130,8 @@ pub struct EraseCounts {
     pub schedules_cancelled: u64,
     /// Queued `hook_notice` rows deleted for the conversation.
     pub hook_notices: u64,
+    /// Parked approval notices deleted (A11); never replaced by `resolved` rows.
+    pub approval_notices: u64,
     /// `task_group` rows deleted for the conversation (docs/specs/2026-10-30-v2-task-join.md 4.10).
     pub task_groups_removed: u64,
     /// `pending_retraction` rows deleted for the conversation's ref (docs/specs/2026-10-30-v2-conversation-context.md 7.3).
@@ -1421,7 +1423,7 @@ async fn erase_core(
         .await
         .context("erase: lock runs")?;
     let cancelled_approvals: Vec<(uuid::Uuid, String, String)> = sqlx::query_as(
-        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+        "UPDATE approval_request a SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
          FROM agent_run r \
          WHERE r.id = a.agent_run_id AND a.parked AND a.state = 'pending' AND a.agent_run_id = ANY($1) \
          RETURNING a.id, r.profile, r.mode",
@@ -1434,6 +1436,11 @@ async fn erase_core(
     crate::approval_request::audit_system_resolution(&mut tx, &cancelled_ids, "cancelled")
         .await
         .context("erase: audit cancelled parked approvals")?;
+    // docs/specs/2026-11-25-v2-parked-approval-notices.md A11: after the requests are locked and cancelled (request -> notice), drop every
+    // notice of this conversation (a `created` one holds a live code) and write no `resolved` one.
+    let approval_notices = crate::approval_notice::delete_for_conversation(&mut *tx, instance, conversation_ref)
+        .await
+        .context("erase: delete approval notices")?;
 
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
@@ -1454,6 +1461,7 @@ async fn erase_core(
         tasks_scrubbed,
         schedules_cancelled: schedules_cancelled as u64,
         hook_notices,
+        approval_notices,
         task_groups_removed,
         pending_retractions,
         cancelled_approvals,

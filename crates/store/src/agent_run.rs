@@ -453,13 +453,14 @@ async fn finish_pending_once(pool: &PgPool) -> anyhow::Result<(Vec<RunRow>, Vec<
     if !rows.is_empty() {
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         cancelled = sqlx::query_scalar(
-            "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now() \
+            "UPDATE approval_request SET state = 'cancelled', resolution = 'turn_cancelled', decided_at = now(), channel_code_hash = NULL \
              WHERE parked AND state = 'pending' AND agent_run_id = ANY($1) RETURNING id",
         )
         .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
         crate::approval_request::audit_system_resolution(&mut tx, &cancelled, "cancelled").await?;
+        crate::approval_notice::settle_resolved(&mut tx, &cancelled, Some(crate::approval_notice::Surface::TaskEnded)).await?;
     }
     tx.commit().await?;
     Ok((rows, cancelled))
@@ -830,6 +831,9 @@ pub enum Park {
     TaskEnded,
     /// The run already holds `max_approvals` parks (P11), checked in the fence UPDATE itself; nothing was written.
     CapReached,
+    /// Another pending parked request of the same (instance, conversation) has the notice's code hash (A12); nothing was written. The
+    /// caller generates a new code and parks again.
+    CodeCollision,
 }
 
 /// P6, P15: parks a background run on an approval, ONE transaction. Lock order task -> agent_run (as `complete_run`):
@@ -839,6 +843,10 @@ pub enum Park {
 /// (4) The pending, `parked` request row is inserted with `agent_run_id = run` (the same insert as the main gate's, `expires_at` clamped
 /// to the task deadline). `approvals` is written only here, and only below `max_approvals` (the fence UPDATE carries the cap: 0 rows for a
 /// run at the cap is [`Park::CapReached`]).
+///
+/// `notice` (docs/specs/2026-11-25-v2-parked-approval-notices.md A2, A4, A12) is written in the same transaction: the code hash and
+/// `channel_approve` on the request and the `created` notice row. A hash that another pending parked request of the same conversation
+/// already has returns [`Park::CodeCollision`] (nothing written).
 ///
 /// Errors (rolled back) when `req.principal` is not the run's principal or `parked_call.approval_id` is not `req.id`: `decide_parked`
 /// and the resume key on both.
@@ -852,6 +860,7 @@ pub async fn park_run(
     rows: &[(&str, &Value, Option<i32>)],
     counts: &RunCounts,
     mut req: crate::approval_request::NewParkedApproval,
+    notice: Option<crate::approval_notice::ParkNotice>,
     parked_call: Value,
     max_approvals: i32,
 ) -> anyhow::Result<Park> {
@@ -870,6 +879,13 @@ pub async fn park_run(
     let Some((task_status, deadline, ahead)) = task else { return Ok(Park::TaskEnded) };
     if task_status != "running" || !ahead {
         return Ok(Park::TaskEnded);
+    }
+    // A12: the code must not collide with another pending parked request of this conversation (checked under a per-conversation advisory
+    // lock, before anything is written, so a collision is a plain rollback).
+    if let Some(n) = &notice {
+        if crate::approval_notice::code_collides(&mut tx, &req.channel_instance, &req.conversation_ref, &n.code_hash).await? {
+            return Ok(Park::CodeCollision);
+        }
     }
     let principal: Option<Uuid> = sqlx::query_scalar(
         "UPDATE agent_run SET iterations = $4, tool_calls = $5, model_calls = $6, input_tokens = $7, output_tokens = $8, \
@@ -906,6 +922,9 @@ pub async fn park_run(
     insert_rows(&mut tx, run, rows_from_seq, rows).await?;
     req.expires_at = req.expires_at.min(deadline);
     crate::approval_request::insert_in(&mut tx, &req, Some(run), true).await?;
+    if let Some(n) = &notice {
+        crate::approval_notice::insert_created(&mut tx, req.id, n).await?;
+    }
     tx.commit().await?;
     Ok(Park::Parked)
 }

@@ -14,6 +14,7 @@ pub mod egress;
 pub mod fake_sync;
 pub mod gateway;
 pub mod hook_notice;
+pub mod parked_notice;
 pub mod identity_link;
 pub mod ids;
 pub mod jobs;

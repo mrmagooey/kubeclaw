@@ -208,6 +208,11 @@ impl OutboundSink for RegistryOutboundSink {
             .insert(turn_id.to_string(), instance_id.to_string());
     }
 
+    fn release_turn(&self, turn_id: &str) {
+        self.turn_instances.lock().unwrap().remove(turn_id);
+        self.forget_turn(turn_id);
+    }
+
     fn pin_turn(&self, turn_id: &str, session: SessionId) {
         self.turn_sessions
             .lock()
@@ -1389,6 +1394,23 @@ mod tests {
         sink.pin_turn("forgotten", s);
         sink.forget_turn("forgotten");
         assert!(sink.turn_sessions.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_turn_drops_a_bound_turn_that_never_ended() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, _rx) = mpsc::channel(8);
+        let (_t, _s) = registry.attach_session("chan".into(), features(), tx, "h".into());
+        let sink = RegistryOutboundSink::new(registry);
+        sink.bind_turn("stuck", "chan");
+        sink.send_start("stuck", "conv").await.unwrap();
+        assert!(sink.instance_for("stuck").is_some());
+        assert!(!sink.turn_conversations.lock().unwrap().is_empty());
+        sink.release_turn("stuck");
+        assert!(sink.turn_instances.lock().unwrap().is_empty());
+        assert!(sink.turn_conversations.lock().unwrap().is_empty());
+        assert!(sink.start_meta.lock().unwrap().is_empty());
+        sink.release_turn("stuck"); // idempotent
     }
 
     #[tokio::test]

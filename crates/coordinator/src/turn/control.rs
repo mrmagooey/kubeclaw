@@ -347,6 +347,12 @@ pub struct TurnControl {
     agent_run_approval: Duration,
     /// `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`: the largest canonical arguments (bytes) an approval prompt may show.
     approval_max_args_bytes: usize,
+    /// The parked-approval notice settings (`KUBECLAW_PARKED_APPROVAL_NOTICES`, `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS`, `KUBECLAW_APPROVAL_UI_URL`).
+    parked_notices: super::approval::ParkedNoticeSettings,
+    /// A12: failed `/approve` / `/deny` codes against parked requests.
+    code_limiter: super::approval::CodeLimiter,
+    /// How a channel code is generated; only tests replace it (to force collisions).
+    code_generator: fn() -> String,
     /// `KUBECLAW_TURN_TOOL_CONCURRENCY`: how many opted-in tool calls of one turn run at once (`1..=MAX_TURN_TOOL_CONCURRENCY`).
     tool_concurrency: usize,
     /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
@@ -431,6 +437,9 @@ impl TurnControl {
             approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
             agent_run_approval: Duration::from_secs(DEFAULT_AGENT_RUN_APPROVAL_SECONDS),
             approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
+            parked_notices: super::approval::ParkedNoticeSettings::default(),
+            code_limiter: super::approval::CodeLimiter::default(),
+            code_generator: super::approval::generate_code,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
             agent_run_limits: AgentRunLimits::default(),
@@ -444,6 +453,11 @@ impl TurnControl {
             .with_approval_timeout(config.approval_timeout)
             .with_agent_run_approval(config.agent_run_approval)
             .with_approval_max_args_bytes(config.approval_max_args_bytes)
+            .with_parked_notices(super::approval::ParkedNoticeSettings {
+                enabled: config.parked_approval_notices,
+                arguments: config.approval_notice_arguments,
+                ui_url: config.approval_ui_url.clone(),
+            })
             .with_tool_concurrency(config.turn_tool_concurrency)
             .with_tool_rationale(config.tool_rationale)
             .with_agent_run_limits(AgentRunLimits {
@@ -509,6 +523,31 @@ impl TurnControl {
 
     pub fn approval_max_args_bytes(&self) -> usize {
         self.approval_max_args_bytes
+    }
+
+    /// Sets the parked-approval notice settings (docs/specs/2026-11-25-v2-parked-approval-notices.md A6).
+    pub fn with_parked_notices(mut self, s: super::approval::ParkedNoticeSettings) -> Self {
+        self.parked_notices = s;
+        self
+    }
+
+    /// Replaces the channel-code generator. Test seam: a constant generator makes park-time code collisions deterministic.
+    pub fn with_code_generator(mut self, generator: fn() -> String) -> Self {
+        self.code_generator = generator;
+        self
+    }
+
+    /// A fresh channel code for a parked request's notice.
+    pub fn generate_code(&self) -> String {
+        (self.code_generator)()
+    }
+
+    pub fn code_limiter(&self) -> &super::approval::CodeLimiter {
+        &self.code_limiter
+    }
+
+    pub fn parked_notices(&self) -> &super::approval::ParkedNoticeSettings {
+        &self.parked_notices
     }
 
     /// Sets how many opted-in tool calls of one turn run at once (`KUBECLAW_TURN_TOOL_CONCURRENCY`); clamped to

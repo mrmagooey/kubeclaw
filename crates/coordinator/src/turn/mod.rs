@@ -136,6 +136,11 @@ pub trait OutboundSink: Send + Sync {
     /// through and can never report `RouteOutcome::Delivered`, which is
     /// exactly the signal `fire_one` needs to clear `pending_delivery`.
     fn bind_turn(&self, turn_id: &str, instance_id: &str);
+    /// Drops everything recorded for a turn that was bound but never reached its terminal `send_end` (a failed or timed-out
+    /// send). A turn that ended through `send_end` is already released; calling this again is harmless. The default does nothing.
+    fn release_turn(&self, turn_id: &str) {
+        let _ = turn_id;
+    }
     /// Pins `turn_id` to the adapter session its Inbound arrived on (S6, #54); the default does nothing so test sinks need no change.
     fn pin_turn(&self, turn_id: &str, session: crate::channel::registry::SessionId) {
         let _ = (turn_id, session);
@@ -972,6 +977,7 @@ async fn approval_gate(
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
     let mut view = approval::ApprovalView {
+        announced: false,
         id: uuid::Uuid::new_v4(),
         principal: ctx.principal,
         state: approval::ApprovalState::Pending,

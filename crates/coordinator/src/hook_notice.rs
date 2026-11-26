@@ -72,6 +72,7 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, due: DueNotice)
     outbound.bind_turn(&turn_id, &n.channel_instance);
     if let Err(e) = outbound.send_start(&turn_id, &n.conversation_ref).await {
         tracing::warn!(notice = %n.id, instance = %n.channel_instance, error = ?e, "sending a hook notice failed; it stays queued");
+        outbound.release_turn(&turn_id); // `send_end` never ran, so nothing else releases the binding
         return Ok(false);
     }
     match outbound.send_end(&turn_id, &wire_text(&n.capability, &n.text), None, OutboundRich::default()).await {

@@ -471,7 +471,7 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             let status = stopped_status(deps, task_id).await;
             end_stopped(deps, row.id, owner, status, guard).await;
         }
-        Ended::Parked(mut outcome) => park(deps, &row, owner, task_id, &ctx, &adm.profile.name, &mut outcome, guard).await,
+        Ended::Parked(mut outcome) => park(deps, &row, owner, task_id, &ctx, &adm.profile.name, live.deadline_at, &mut outcome, guard).await,
         Ended::Done(mut outcome) => {
             // D7 (documented limit): a run that is watcher-stopped, panics or is dropped never reaches this arm, and its inner notices are
             // lost with the future (the trail lives inside it). Only a run that ends normally enqueues them.
@@ -505,13 +505,16 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
     drop(stop);
 }
 
+/// A12: how many times a colliding channel code is regenerated before the request parks without a notice.
+const PARK_CODE_RETRIES: u32 = 3;
+
 /// P6, P15: one parked batch. ONE `park_run` transaction (the rows of the batch, the pending request, `waiting`), bounded like any other
 /// write. Parked: the guard is settled WITHOUT finishing the row or completing the task, no run end is recorded, and the request is
 /// announced on the approvals stream; the caller then returns, which releases the in-flight slot, the run's registration and its live turn
 /// (the run waits in the database, owned by nobody). Fenced: stop like a fencing cancel. The task ended meanwhile: end the run as
 /// `complete_run` would (no request was written). Any other error ends the run `failed` through the armed guard.
 #[allow(clippy::too_many_arguments)]
-async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, ctx: &TurnContext, profile: &str, outcome: &mut RunOutcome, guard: &mut RunRowGuard) {
+async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, ctx: &TurnContext, profile: &str, task_deadline: chrono::DateTime<chrono::Utc>, outcome: &mut RunOutcome, guard: &mut RunRowGuard) {
     use agent_run::Park;
     let Some(parked) = outcome.parked.take() else {
         return end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
@@ -520,13 +523,45 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     let mut request = call.request.clone();
     // The store clamps it to the task's deadline (P9).
     let ttl = chrono::Duration::from_std(deps.turn_control.agent_run_approval()).unwrap_or_else(|_| chrono::Duration::hours(1));
-    request.expires_at = chrono::Utc::now() + ttl;
+    request.expires_at = (chrono::Utc::now() + ttl).min(task_deadline);
     let approval_id = request.id;
     let stored = call.stored();
     let batch: Vec<(&str, &Value, Option<i32>)> = rows.iter().map(|(role, content, tokens)| (role.as_str(), content, *tokens)).collect();
-    let written = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request, stored, crate::turn::agent::MAX_RUN_APPROVALS))
-        .await
-        .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
+    // A1, A3, A4, A12: with notices enabled the park carries a code (stored only as its SHA-256), the rendered `created` text and whether
+    // `/approve` may decide it. A collision with another pending request of the conversation regenerates the code up to 3 times; then the
+    // request parks without a notice (decided in the approval UI). The plaintext code is never logged.
+    let settings = deps.turn_control.parked_notices();
+    let mut collisions = 0u32;
+    let written = loop {
+        let notice = (settings.enabled && collisions <= PARK_CODE_RETRIES).then(|| {
+            let code = deps.turn_control.generate_code();
+            let (text, channel_approve) = crate::turn::approval::render_parked_notice(
+                settings,
+                &crate::turn::approval::ParkedNoticeInput {
+                    approval_id,
+                    tool: &request.tool,
+                    profile,
+                    canonical_args: &call.canonical_args,
+                    arguments_sha256: &request.arguments_sha256,
+                    code: &code,
+                    expires_at: request.expires_at,
+                    max_args_bytes: deps.turn_control.approval_max_args_bytes(),
+                },
+            );
+            kubeclaw_store::approval_notice::ParkNotice { text, code_hash: crate::turn::approval::code_hash(&code), channel_approve }
+        });
+        let result = tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, agent_run::park_run(&deps.pool, row.id, owner, row.execution, rows_from_seq, &batch, &outcome.counts, request.clone(), notice, stored.clone(), crate::turn::agent::MAX_RUN_APPROVALS))
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the park transaction timed out")));
+        if matches!(result, Ok(Park::CodeCollision)) {
+            collisions += 1;
+            if collisions > PARK_CODE_RETRIES {
+                tracing::warn!(run = %row.id, approval = %approval_id, "a parked request's channel code kept colliding; it parks without a channel notice");
+            }
+            continue;
+        }
+        break result;
+    };
     match written {
         Ok(Park::Parked) => {
             // D7: the notices of the part of the run that did execute go out under this execution's own turn id, as for any ended execution;
@@ -548,6 +583,11 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
         // The pre-check in the run loop refuses a run at the cap before it gets here, so this is a race the SQL bound closes: stop the run.
         Ok(Park::CapReached) => {
             tracing::error!(run = %row.id, "a background subagent run reached its approval cap at the park; the run ends failed");
+            end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
+        }
+        // Never returned without a notice, and the loop above stops passing one after `PARK_CODE_RETRIES` collisions.
+        Ok(Park::CodeCollision) => {
+            tracing::error!(run = %row.id, "a parked request collided without a notice; the run ends failed");
             end_failed(deps, row.id, owner, task_id, profile, RUN_FAILED_TEXT, guard).await;
         }
         Ok(Park::Fenced) => {

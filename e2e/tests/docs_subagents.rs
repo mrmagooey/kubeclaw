@@ -192,7 +192,7 @@ fn changelog_state_gaps_and_spec() {
             "324. **Inner tool images are not restored after a restart.**",
             "325. **Fencing has a gap while persistence is off.**",
             "326. **A crash loop is bounded by max resumes, not prevented.**",
-            "327. **A background run's approval request reaches no channel.**",
+            "327. **A background run's approval request reaches the channel only as a notice; the decision stays mostly in the UI.**",
             "328. **The arguments of a parked call are at rest until decided.**",
             "329. **A grant revoked during a park refuses the call at resume.**",
             "330. **The per-turn mutex serializes approvals within a turn.**",
