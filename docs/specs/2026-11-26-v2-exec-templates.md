@@ -84,3 +84,33 @@ YAGNI; existing patterns. The executor must be reusable by cycle 2 (model-writte
   `FROM scratch` fixture; a channel turn whose fake model calls it gets the rendered argv and stdin back; a non-zero exit
   returns `isError` with stderr; a leading-dash value is refused without a Job; an orphan-spawning call completes (PID-1
   reaping); docs pins.
+
+## 6. Round notes
+
+Review history (3 coherence rounds, then approval at r4):
+
+- Round 1 (r1 to r2, coherent: false, 13 concerns): the design was reshaped around a coordinator-owned static executor delivered by an
+  init container (E1) rather than a wrapper per tool; the grammar was closed (whole-element slots, no partial interpolation, E4);
+  option injection and stdin-marker handling became the dash rule (E5); path confinement became the minimal `paths` annotation
+  (E6); size bounds (E8), the spec versioning (E9), signal and reaping behaviour as PID 1 and not (E10) and the result shape (E11)
+  were written down.
+- Round 2 (r2 to r3, coherent: false, 4 concerns): the approval binding was made a composite canonical string with a symbolic
+  `<workspace>` so a resumed run keeps its digest (E13); the default `exec.timeout_seconds` was derived from the Job deadline,
+  and background tools covered (E12); the result's `_meta` was made writable only by the executor (E11); the install-failure text and
+  the multi-architecture note were added (E1).
+- Round 3 (r3 to r4, coherent: true): one blocking item, with its reviewer-stated fix, and notes folded in; approved as r4.
+
+Implementation notes (Task 4 and the cycle's earlier tasks):
+
+- Executor (`crates/exec`): `timeout_ms` and `output_max_bytes` are REQUIRED in the spec document (the coordinator always sends them;
+  the executor has no defaults of its own to drift). It calls `prctl(PR_SET_DUMPABLE, 0)` at startup so a same-uid child cannot open
+  `/proc/<executor>/fd/*` and reach the private result descriptor (a child's own `execve` resets its own flag). When it is not PID 1 it
+  sets `PR_SET_CHILD_SUBREAPER` so escaped descendants are adopted and cleaned up. After the direct child exits it drains the output
+  pipes for at most 2 s (an orphan that still holds them does not hold the call). Stdout is capped at 1 MiB in memory before shaping
+  (`output_max_bytes` shapes what the model sees). A same-uid child can still SIGSTOP the executor (PROJECT-STATE risk 350).
+- Templates (`jobs/exec_template.rs`): `workspace` is a reserved slot name (a property of that name is refused at registration);
+  numbers whose canonical form needs an exponent are refused (`argument <slot> must be a plain number`); an integer slot accepts a
+  whole float such as `3.0` and renders it in decimal.
+- e2e fixture: `reference/echo-args` (std and `serde_json` only) built static musl, shipped `FROM scratch` as
+  `tool-exec-fixture:e2e`; its `--exit N`, `--orphan` and hidden `--sleep` conventions drive the exit-code and PID-1 reaping cases in
+  `e2e/tests/exec_templates.rs`. The "no Job" case compares the Jobs and pods labelled `kubeclaw.io/tool=echo_args` before and after.

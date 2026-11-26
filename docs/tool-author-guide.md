@@ -187,7 +187,7 @@ What the model sees when the call does not run (an error tool result, the turn c
 * **No user present.** Scheduled and task-result turns are denied automatically, because nobody is there to answer.
 * **Too large.** The canonical arguments must fit in the operator's limit, `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000,
   1000 to 32768), because the user has to read them in full. The limit counts the canonical arguments in UTF-8 bytes, not
-  characters. A gated tool with long arguments needs it raised: an email tool whose bodies run to about 10 KB needs about
+  characters. For a command-template tool the counted string is the whole `{args, command, stdin_sha256}` object (the arguments plus the rendered command), so it is reached sooner. A gated tool with long arguments needs it raised: an email tool whose bodies run to about 10 KB needs about
   12000. A larger limit makes the prompt harder to review, and it must stay below what your channels deliver in one message:
   a prompt the adapter cannot deliver makes the call `prompt_failed`, and an adapter that silently truncated a long message would defeat
   "approve what you read" (the reference IRC adapter splits long text over several lines and never truncates).
@@ -601,3 +601,93 @@ code, never your output.
   for its own tool. The effect is the label only.
 - **A runner failure is per call.** If the Job runner itself fails for a call (for example the cluster refuses the Job), only that call fails: the
   model gets the tool result `the tool could not be run` (`tool_unavailable`) and the turn carries on with the other calls.
+
+## 13. Command-template tools (no wrapper)
+
+Spec: `docs/specs/2026-11-26-v2-exec-templates.md`. A wrapper tool (sections 1 to 3) reads one JSON invocation on stdin and prints one JSON result. For a program that already exists in an image (`jq`, `nmap`, `git`, a converter) writing that wrapper is the whole cost. A command-template tool needs none: the manifest carries an `exec` block, an operator-written argv template with typed slots, and the platform runs the program for you. The model never writes a command line; it only supplies the values of the slots, and each value becomes exactly one argv element, never passed through a shell and never split.
+
+**When to use it.** The program takes plain arguments and (optionally) stdin and prints its answer on stdout. Write a wrapper instead when you need structured output, several steps, a result with images or files, progress notes, or a body that does not fit an argument list. A wrapper tool is unchanged by this feature: a manifest without `exec` runs exactly as before.
+
+### The `exec` block
+
+```json
+{
+  "name": "jq_filter",
+  "image": "registry.example/jq@sha256:...",
+  "args_json_schema": {"type": "object", "properties": {"filter": {"type": "string"}, "input": {"type": "string"}, "raw": {"type": "boolean"}}, "required": ["filter", "input"], "additionalProperties": false},
+  "timeout_seconds": 30,
+  "exec": {"argv": ["/usr/bin/jq", {"if": "raw", "then": ["-r"]}, "{filter}"], "stdin": "{input}"}
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `argv` | required, 1 to 256 items | The template. `argv[0]` must be a literal absolute path (no PATH search, no shell). |
+| `stdin` | empty | A literal, or exactly `{slot}` naming a string slot. |
+| `cwd` | the workspace when `needs_workspace`, else `/tmp` | A literal absolute path. A missing directory ends the call with `could not start <argv0>: cwd <path>: <error>`. |
+| `timeout_seconds` | D - max(5, D/10), at least 1 | How long the command may run (D is the Job deadline: `timeout_seconds`, or the background deadline). An explicit value must be below D, so the executor can report the timeout. |
+| `output_max_bytes` | 262144 | 1 to 1048576. Larger stdout keeps the head and the last 16 KiB with a marker. |
+| `allow_dash` | `[]` | Slots whose string values may start with `-` (see below). |
+| `paths` | `{}` | `{"<slot>": "workspace"}`: the slot is a path inside the workspace (see below). Needs `needs_workspace`. |
+
+Every object is closed (`additionalProperties: false`); registration refuses an unknown field with a field-specific `400`.
+
+### The grammar
+
+An `argv` item is one of:
+
+- a literal string (write `{{` and `}}` for literal braces);
+- exactly `{slot}`: one element, the slot's value. A value containing spaces stays one element;
+- exactly `{slot...}`: one element per item of an array slot (an empty array adds nothing);
+- exactly `{workspace}`: the invocation workspace (only with `needs_workspace`; `workspace` is a reserved slot name, so no property may be called that);
+- `{"if": "<slot>", "then": ["--flag", ...]}`: the strings in `then` are included only when the slot is present. No nesting.
+
+There is no partial interpolation: `--x={y}` is refused at registration. Write `["--x", "{y}"]`.
+
+Slots are top-level `args_json_schema` properties of type string, integer, number, boolean (only as an `if` slot) or array of string, integer or number (only with `...`). A slot used outside an `if` must be `required`; a slot inside `then` must be the `if` slot itself or `required`.
+
+**Presence rules.** An `if` group is included when its slot is present and not null and, for a boolean, `true`. An empty string counts as present. An empty array spreads to nothing and does NOT satisfy an `if`.
+
+**Numbers.** Integers render in decimal. Other numbers render in Rust's shortest round-trip form; a number that would need an exponent, or is not finite, is refused (`argument <slot> must be a plain number`). An integer slot accepts a whole float such as `3.0`. Number slots are exempt from the dash rule, so a number slot can render a negative value (`-5`) and the program may read it as an option: bound it with `minimum` in the schema when that matters.
+
+### The dash rule and `allow_dash`
+
+A string value (or array item) that starts with `-`, including `-` alone, is refused before any Job runs: `argument <slot> may not start with "-"`. This stops a model-supplied value from turning into an option (`-rf`, `--output=...`) or the stdin marker. A NUL byte in any value is refused too. Put a slot in `exec.allow_dash` only when negative-looking text is legitimate for it and the program cannot misread it (a search pattern is better passed after a literal `--` or `-e` in the template). Size bounds: an argv element at most 131072 bytes, argv at most 1 MiB in total, stdin at most 4 MiB.
+
+### `paths`
+
+`"paths": {"file": "workspace"}` requires a relative value with no `..` segment, and renders it as `<workspace>/<value>`. Every other slot is unconfined: nothing stops a model from passing `/etc/passwd` to a non-path slot. The only confinement is the image's own filesystem and the read-only root, exactly as for a wrapper tool.
+
+### stdin, cwd and environment
+
+The program gets the `stdin` text (then EOF), runs in `cwd`, and inherits the container environment: the image's `ENV` and everything the platform injects (the proxy variables, `HOME=TMPDIR=/tmp`), including the path to the token file. It can read the token file like any wrapper. There is no environment templating.
+
+### The result
+
+The executor returns one MCP result and the program's own output only ever lands in the text, never in `_meta`.
+
+- **Exit 0:** the text is stdout. stderr is dropped (it is only reported on failure). If the output had bytes that are not UTF-8, they are replaced and one note line `(output contained bytes that are not UTF-8; they were replaced)` is appended.
+- **Anything else (non-zero exit, a signal, a timeout):** `isError` is true and the text is `exit <n>` (or `killed by signal <s>`, or `timed out after <s> s`), then stdout, then `--- stderr (last lines) ---` and up to 16 KiB of stderr.
+- **Could not start:** `could not start <argv0>: <error>`.
+
+`_meta` carries `kubeclaw/exec`: `exit_code`, `signal`, `timed_out`, `stdout_truncated` and `duration_ms` (the coordinator logs these, never the values).
+
+**This differs from a wrapper's failure.** A wrapper that exits non-zero is a failed Job: `tool exited <code>: <last 50 lines>`. For a command-template tool a non-zero exit is a successful Job that carries an `isError` result, so a model sees stdout and stderr, and the platform's Job-failure texts appear only when the Job itself fails (for example, the install init container could not run: `tool exited 1: the command-template executor could not be installed (...)`).
+
+### Timeouts
+
+The executor sends SIGTERM to the command's process group at its timeout and SIGKILL 2 s later. `activeDeadlineSeconds` counts image pull and init time, so partial output before the Job deadline is best effort; the default `exec.timeout_seconds` leaves D - max(5, D/10) for the command. Orphans the command leaves behind are reaped or killed when it exits.
+
+### Approval
+
+For a tool with `requires_approval` (or a guard ask) the prompt, the parked notice and `/v1/approvals` show the command, not just the arguments: `arguments` becomes `{"args": <the arguments>, "command": [<the rendered argv>], "stdin_sha256": "<hex>" | null}`. The workspace appears as the literal `<workspace>`, so the digest is stable across turns. The whole string counts against `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000), which an exec call reaches sooner; raise it for gated exec tools. A changed template changes the digest, so an old approval cannot cover it.
+
+### Choosing what to expose
+
+Registering an interpreter is an operator decision with the consequences it implies: an exec tool whose template is `["/usr/bin/python3", "-c", "{code}"]` (`python3 -c {code}`) runs arbitrary code with the tool pod's permissions, by your choice. Prefer a fixed program with narrow slots, add `requires_approval` when the effect matters, and keep the image minimal: the program can reach whatever the image, the egress profile and the token file allow.
+
+### A worked example: `jq`
+
+1. Pick an image that contains `jq` at a known path (a `FROM scratch` image with one static binary is enough; the platform supplies the executor through the `kubeclaw-exec-install` init container).
+2. Register the manifest above with `kubeclaw-admin registry put tool --file jq_filter.json` and grant `invoke tool:jq_filter`.
+3. A call `{"filter": ".a", "input": "{\"a\": 5}", "raw": true}` runs `/usr/bin/jq -r .a` with the input on stdin and returns `5`. A filter of `-n` is refused (`argument filter may not start with "-"`) and no Job is created. A bad filter exits 3 or 5: the model gets `exit 3`, the stdout and the stderr tail, and can correct itself.
