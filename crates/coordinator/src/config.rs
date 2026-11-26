@@ -109,6 +109,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (`true|false`, default `false`, A3): whether the notice shows the canonical arguments and
     /// accepts `/approve CODE`.
     pub approval_notice_arguments: bool,
+    /// `KUBECLAW_SANDBOX_EXEC` (`true|false`, default `false`, docs/specs/2026-11-26-v2-sandbox-exec.md S13): whether `kubeclaw/sandbox_exec`
+    /// is offered at all. The sandbox admin routes work either way (operators can prepare).
+    pub sandbox_exec: bool,
     /// `KUBECLAW_APPROVAL_UI_URL` (optional, A6): `https`, no query or fragment; notices link to `<url>#approval=<id>`.
     pub approval_ui_url: Option<String>,
     /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
@@ -251,6 +254,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("tool_rationale", &self.tool_rationale)
             .field("parked_approval_notices", &self.parked_approval_notices)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
+            .field("sandbox_exec", &self.sandbox_exec)
             .field("approval_ui_url", &self.approval_ui_url)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
@@ -495,6 +499,7 @@ impl CoordinatorConfig {
             parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
             parse_true_false("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", std::env::var_os("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS").as_deref(), false)?;
+        let sandbox_exec = parse_true_false("KUBECLAW_SANDBOX_EXEC", std::env::var_os("KUBECLAW_SANDBOX_EXEC").as_deref(), false)?;
         let approval_ui_url = parse_approval_ui_url(std::env::var_os("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
@@ -534,6 +539,7 @@ impl CoordinatorConfig {
             tool_rationale,
             parked_approval_notices,
             approval_notice_arguments,
+            sandbox_exec,
             approval_ui_url,
             agent_max_per_turn,
             agent_max_deadline_seconds,
@@ -1082,6 +1088,7 @@ mod tests {
         "KUBECLAW_TOOL_RATIONALE",
         "KUBECLAW_PARKED_APPROVAL_NOTICES",
         "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS",
+        "KUBECLAW_SANDBOX_EXEC",
         "KUBECLAW_APPROVAL_UI_URL",
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
@@ -1403,6 +1410,7 @@ mod tests {
             tool_rationale: true,
             parked_approval_notices: true,
             approval_notice_arguments: false,
+            sandbox_exec: false,
             approval_ui_url: None,
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
@@ -2189,7 +2197,12 @@ mod tests {
             std::env::set_var(k, v);
         }
         let c = CoordinatorConfig::from_env().unwrap();
-        assert!(c.parked_approval_notices && !c.approval_notice_arguments && c.approval_ui_url.is_none(), "defaults");
+        assert!(c.parked_approval_notices && !c.approval_notice_arguments && c.approval_ui_url.is_none() && !c.sandbox_exec, "defaults");
+        std::env::set_var("KUBECLAW_SANDBOX_EXEC", "true");
+        assert!(CoordinatorConfig::from_env().unwrap().sandbox_exec);
+        std::env::set_var("KUBECLAW_SANDBOX_EXEC", "yes");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SANDBOX_EXEC"));
+        std::env::remove_var("KUBECLAW_SANDBOX_EXEC");
         std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");
         std::env::set_var("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "true");
         std::env::set_var("KUBECLAW_APPROVAL_UI_URL", "https://ui.example.com/x");

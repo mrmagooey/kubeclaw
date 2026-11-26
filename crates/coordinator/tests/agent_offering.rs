@@ -545,6 +545,7 @@ async fn a_profile_whose_model_admit_would_refuse_is_not_offered() {
                 Duration::from_secs(60),
                 &CapabilityHealth::disabled(),
                 Some(("test-model", allowed.as_slice())),
+                None,
             )
             .await
             .unwrap()

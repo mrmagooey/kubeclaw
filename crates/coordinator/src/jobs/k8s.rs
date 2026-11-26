@@ -17,6 +17,7 @@ use anyhow::Context;
 use async_trait::async_trait;
 use k8s_openapi::api::batch::v1::Job as K8sJob;
 use k8s_openapi::api::core::v1::{Event, Pod, Secret};
+use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::api::{
     Api, AttachParams, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams,
 };
@@ -80,6 +81,35 @@ fn proxy_for<'a>(
         .as_deref()
         .filter(|_| crate::jobs::has_connect_cred(creds, catalog))
 }
+
+/// S6: a sandbox row with `network: none` gets no broker token, no token Secret and no workload label.
+fn sandbox_no_network(tool: &ToolManifestRow) -> bool {
+    tool.sandbox
+        .as_ref()
+        .is_some_and(|s| s.network == crate::jobs::SandboxNetwork::None)
+}
+
+/// S6/S18: the name an egress profile binding is resolved under, or `None` when no profile may apply. A registry tool resolves
+/// by its own name; a sandbox row only for `network: profile`, by `sandbox:<name>` (never by the row name `sandbox-<name>`).
+fn egress_key(tool: &ToolManifestRow) -> Option<&str> {
+    match &tool.sandbox {
+        None => Some(&tool.name),
+        Some(s) if s.network == crate::jobs::SandboxNetwork::Profile => Some(&s.egress_name),
+        Some(_) => None,
+    }
+}
+
+/// P9 + S6: the egress gate of a row, shared by the real and the fake runner.
+pub(crate) fn egress_gate_of(profiles: &crate::egress::EgressProfiles, tool: &ToolManifestRow) -> crate::egress::EgressGate {
+    match egress_key(tool) {
+        Some(k) => profiles.gate(k, &tool.image),
+        None => crate::egress::EgressGate::Unbound,
+    }
+}
+
+/// S8: the sandbox working directory volume and its mount path (also `HOME`).
+const SANDBOX_WORK_VOLUME_NAME: &str = "work";
+const SANDBOX_WORK_PATH: &str = "/work";
 
 /// The size of a tool Job's `/tmp` when the manifest does not ask (docs/specs/2026-10-25-v2-tool-scratch.md S3).
 pub(crate) const DEFAULT_SCRATCH_MIB: u32 = 256;
@@ -354,6 +384,7 @@ fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> anyhow::Resul
     match (&tool.exec, &inv.exec_spec) {
         (Some(_), Some(spec)) => Ok(serde_json::to_vec(spec)?),
         (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
+        (None, _) if tool.sandbox.is_some() => anyhow::bail!("a sandbox row without its executor marker cannot be fed"),
         (None, _) => Ok(serde_json::to_vec(inv)?),
     }
 }
@@ -770,8 +801,20 @@ pub fn build_job_spec_with(
     let active_deadline = bg.map_or(i64::from(tool.timeout_seconds), |b| {
         b.deadline_seconds as i64
     });
+    // S6: a `network: none` sandbox has no token at all (no volume, mounts or env), and only `network: profile` may run under a
+    // profile. Decided here too, so a caller that passes more than a sandbox may have is ignored, never obeyed.
+    let no_token = sandbox_no_network(tool);
+    let (delegation_mounted, identity_mounted, broker_proxy) = if no_token {
+        (false, false, None)
+    } else {
+        (delegation_mounted, identity_mounted, broker_proxy)
+    };
+    // ... and no gateway or service env either, whatever the caller resolved.
+    let no_envs = BTreeMap::new();
+    let base_url_envs = if no_token { &no_envs } else { base_url_envs };
+    let egress = if tool.sandbox.as_ref().is_some_and(|s| s.network != crate::jobs::SandboxNetwork::Profile) { None } else { egress };
 
-    let mut volumes = vec![serde_json::json!({
+    let mut volumes = if no_token { Vec::new() } else { vec![serde_json::json!({
         "name": "token",
         // Kubernetes Secret volumes are always root:root-owned; there is no
         // way to change the owning UID, only the *group*, via the pod's
@@ -781,13 +824,13 @@ pub fn build_job_spec_with(
         // (e2e/manifests/broker.yaml) — `defaultMode: 0400` here would leave
         // a non-root tool unable to read its own token at all.
         "secret": { "secretName": token_secret_name, "defaultMode": 0o440 }
-    })];
-    let mut volume_mounts = vec![serde_json::json!({
+    })] };
+    let mut volume_mounts = if no_token { Vec::new() } else { vec![serde_json::json!({
         "name": "token",
         "mountPath": TOOL_TOKEN_MOUNT_PATH,
         "subPath": "token",
         "readOnly": true
-    })];
+    })] };
     let mut init_containers: Vec<serde_json::Value> = Vec::new();
     // E1: a command-template tool gets the executor installed by an init container that runs FIRST. Same hardened security context
     // and fixed requests == limits as the workspace init container (the pod's QoS class is unchanged); no stdin.
@@ -943,10 +986,23 @@ pub fn build_job_spec_with(
         }));
         volume_mounts.push(serde_json::json!({ "name": EXEC_VOLUME_NAME, "mountPath": EXEC_MOUNT_PATH, "readOnly": true }));
     }
+    // S8: a sandbox's `/work` (disk-backed emptyDir, read-write; clamped to the operator scratch ceiling like `/tmp`), after every existing volume so no index moves.
+    if let Some(sb) = &tool.sandbox {
+        volumes.push(serde_json::json!({
+            "name": SANDBOX_WORK_VOLUME_NAME,
+            "emptyDir": { "sizeLimit": format!("{}Mi", sb.work_mib.min(scratch_max_mib)) }
+        }));
+        volume_mounts.push(serde_json::json!({ "name": SANDBOX_WORK_VOLUME_NAME, "mountPath": SANDBOX_WORK_PATH }));
+    }
     // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
     env.retain(|e| !SCRATCH_ENVS.iter().any(|n| e["name"] == *n));
     for n in SCRATCH_ENVS {
         env.push(serde_json::json!({ "name": n, "value": "/tmp" }));
+    }
+    if tool.sandbox.is_some() {
+        // S8: HOME is the LAST entry, so it wins over the scratch HOME above (Kubernetes uses the last duplicate).
+        env.retain(|e| e["name"] != "HOME");
+        env.push(serde_json::json!({ "name": "HOME", "value": SANDBOX_WORK_PATH }));
     }
 
     let (run_uid, run_gid) = tool.run_as.map_or((DEFAULT_RUN_AS_ID, DEFAULT_RUN_AS_ID), |r| (r.uid, r.gid));
@@ -994,6 +1050,13 @@ pub fn build_job_spec_with(
         pod_spec["containers"][0]["command"] = serde_json::json!([format!("{EXEC_MOUNT_PATH}/exec")]);
         pod_spec["containers"][0]["args"] = serde_json::json!([]);
     }
+    if let Some(rc) = tool.sandbox.as_ref().and_then(|s| s.runtime_class.as_deref()) {
+        pod_spec["runtimeClassName"] = serde_json::json!(rc);
+    }
+    if tool.sandbox.is_some() {
+        // No `*_SERVICE_HOST`/`*_PORT` env of the broker, gateway or any other Service in the namespace.
+        pod_spec["enableServiceLinks"] = serde_json::json!(false);
+    }
     if let Some(p) = egress {
         apply_egress_profile(&mut pod_spec, p);
     }
@@ -1030,6 +1093,16 @@ pub fn build_job_spec_with(
     if let Some(p) = egress {
         job_json["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/egress-profile"] =
             serde_json::json!(p.name);
+    }
+    if let Some(sb) = &tool.sandbox {
+        // S6/S18: a registry tool could be named `sandbox-x`, so the source label is the discriminator. The base
+        // `kubeclaw-sandbox-deny` policy selects `kubeclaw.io/sandbox: "none"`; such a pod must NOT carry the workload label.
+        let labels = &mut job_json["spec"]["template"]["metadata"]["labels"];
+        labels["kubeclaw.io/source"] = serde_json::json!("sandbox");
+        labels["kubeclaw.io/sandbox"] = serde_json::json!(sb.network.as_str());
+        if sb.network == crate::jobs::SandboxNetwork::None {
+            labels.as_object_mut().expect("labels is an object").remove("kubeclaw.io/workload");
+        }
     }
 
     if let Some(b) = bg {
@@ -1360,6 +1433,14 @@ fn tool_job_failed(
     }
 }
 
+/// A sandbox row the runner itself refuses (its second lock: a row that fails `check_sandbox_row`, the deny policy not ready, an unbound
+/// profile at spawn). Same opaque shape as `tool_job_failed`, but with one of the two fixed texts the sandbox metrics recognise, so a
+/// refusal counts as `refused` and not as a `nonzero` exit.
+fn sandbox_refused(job_name: &str, tool: &ToolManifestRow, inv: &ToolInvocation, cause: anyhow::Error, text: &'static str) -> JobResult {
+    tracing::error!(job = %job_name, tool = %tool.name, turn_id = %inv.turn_id, error = ?cause, "the runner refused a sandbox Job");
+    JobResult::Error { exit_code: 1, stderr_tail: text.to_string() }
+}
+
 /// Guarantees the Job and its token Secret are reaped no matter how
 /// `attempt()` exits — success, an early `?` (a catalog mismatch, a bad
 /// spec), an early `Ok(tool_job_failed(..))` return (Task 1: a failed
@@ -1379,7 +1460,8 @@ struct JobCleanupGuard {
     jobs: Api<K8sJob>,
     secrets: Api<Secret>,
     job_name: Option<String>,
-    secret_name: String,
+    /// `None` for a Job with no token Secret (a `network: none` sandbox).
+    secret_name: Option<String>,
 }
 
 impl Drop for JobCleanupGuard {
@@ -1391,12 +1473,14 @@ impl Drop for JobCleanupGuard {
         let jobs = self.jobs.clone();
         let secrets = self.secrets.clone();
         let job_name = self.job_name.take();
-        let secret_name = self.secret_name.clone();
+        let secret_name = self.secret_name.take();
         tokio::spawn(async move {
             if let Some(job_name) = job_name {
                 let _ = jobs.delete(&job_name, &reap_params).await;
             }
-            let _ = secrets.delete(&secret_name, &reap_params).await;
+            if let Some(secret_name) = secret_name {
+                let _ = secrets.delete(&secret_name, &reap_params).await;
+            }
         });
     }
 }
@@ -1422,6 +1506,58 @@ pub struct K8sJobRunner {
     broker_proxy: Option<String>,
     /// P3: the operator's profiles; empty = no profile applies to any tool.
     egress: std::sync::Arc<crate::egress::EgressProfiles>,
+    /// S18: the cached existence check of the base `kubeclaw-sandbox-deny` NetworkPolicy.
+    sandbox_ready: ReadyCache,
+}
+
+/// S6/S18: the base NetworkPolicy that denies all traffic of `kubeclaw.io/sandbox: "none"` pods.
+pub(crate) const SANDBOX_DENY_POLICY: &str = "kubeclaw-sandbox-deny";
+/// How long a positive or negative readiness answer is reused.
+pub(crate) const SANDBOX_READY_TTL: Duration = Duration::from_secs(30);
+/// A negative answer (missing policy or a failed check) is reused only this long, so recovery is noticed quickly.
+pub(crate) const SANDBOX_NOT_READY_TTL: Duration = Duration::from_secs(5);
+/// The API `get` is abandoned (and counted as an error) after this long.
+pub(crate) const SANDBOX_GET_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A time-boxed cache of one boolean check (positives 30 s, negatives 5 s). The clock and the check are parameters so the
+/// behaviour is unit-testable. A check error counts as "not ready", is cached like any negative answer and is never propagated.
+/// A missing policy and a failed check are both logged at ERROR, so at most once per negative TTL.
+#[derive(Default)]
+pub(crate) struct ReadyCache {
+    state: tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
+}
+
+impl ReadyCache {
+    /// `now` decides whether a stored answer is still fresh; `clock` is read AFTER the check completes and stamps the new
+    /// entry, so a slow (e.g. timed-out) check does not produce an entry that is already partly expired.
+    pub(crate) async fn get<F, Fut, C>(&self, now: std::time::Instant, clock: C, check: F) -> bool
+    where
+        C: FnOnce() -> std::time::Instant,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        // Held across the check: concurrent callers wait for one `get` instead of each issuing their own.
+        let mut st = self.state.lock().await;
+        if let Some((at, v)) = *st {
+            let ttl = if v { SANDBOX_READY_TTL } else { SANDBOX_NOT_READY_TTL };
+            if now.saturating_duration_since(at) < ttl {
+                return v;
+            }
+        }
+        let v = match check().await {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::error!(policy = SANDBOX_DENY_POLICY, "the sandbox network policy is missing; network: none sandboxes are refused");
+                false
+            }
+            Err(e) => {
+                tracing::error!(error = %e, policy = SANDBOX_DENY_POLICY, "could not check the sandbox network policy; network: none sandboxes are refused");
+                false
+            }
+        };
+        *st = Some((clock(), v));
+        v
+    }
 }
 
 /// Upper bound on awaiting the attach websocket task after stdin is closed (see `attach_and_feed_stdin`).
@@ -1447,6 +1583,7 @@ impl K8sJobRunner {
             shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             broker_proxy: None,
             egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
+            sandbox_ready: ReadyCache::default(),
         }
     }
 
@@ -1465,12 +1602,19 @@ impl K8sJobRunner {
     /// P4/P9: the profile `tool`'s Job runs under. A bound name whose registered image differs is refused here too (the
     /// tool-call gate refuses first; this is the second lock before anything is created).
     fn egress_for(&self, tool: &ToolManifestRow) -> anyhow::Result<Option<&crate::egress::Profile>> {
-        match self.egress.resolve(&tool.name, &tool.image) {
+        // S6/S18: a sandbox row never applies a profile unless `network: profile`, which then REQUIRES a binding under
+        // `sandbox:<name>`.
+        let Some(key) = egress_key(tool) else { return Ok(None) };
+        match self.egress.resolve(key, &tool.image) {
+            crate::egress::Resolution::None if tool.sandbox.is_some() => anyhow::bail!(
+                "sandbox '{}' has network: profile but no egress profile binds '{key}'",
+                tool.sandbox.as_ref().map_or("", |s| s.name.as_str())
+            ),
             crate::egress::Resolution::None => Ok(None),
             crate::egress::Resolution::Bound(p) => Ok(Some(p)),
             crate::egress::Resolution::ImageMismatch(p) => {
-                tracing::warn!(tool = %tool.name, profile = %p.name, "egress profile image mismatch at spawn");
-                anyhow::bail!(crate::egress::mismatch_message(&tool.name, &p.name))
+                tracing::warn!(tool = %key, profile = %p.name, "egress profile image mismatch at spawn");
+                anyhow::bail!(crate::egress::mismatch_message(key, &p.name))
             }
         }
     }
@@ -1604,29 +1748,51 @@ impl K8sJobRunner {
         // fixture with an empty `credential_id` making dispatch fail with
         // "no catalog entry") -- before this fix, that killed the whole
         // turn instead of just this one tool call.
+        if let Err(e) = crate::jobs::check_sandbox_row(tool, services) {
+            return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED));
+        }
+        // S18: the runner enforces readiness itself (the turn layer's check is the first lock, this is the second).
+        if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
+            tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
+            return Ok(sandbox_refused(&job_name_for_log, tool, inv, anyhow::anyhow!("the sandbox network policy is not ready"), crate::jobs::SANDBOX_POLICY_MISSING));
+        }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
         let egress = match self.egress_for(tool) {
             Ok(p) => p,
+            Err(e) if tool.sandbox.is_some() => {
+                return Ok(sandbox_refused(&job_name_for_log, tool, inv, e, crate::jobs::SANDBOX_REFUSED))
+            }
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
         };
 
         // Mint naming exactly the manifest's declared credentials (Step 2's
         // security property) and stage it as a Secret — the volume
         // `build_job_spec` mounts read-only at the fixed token path.
-        let creds: Vec<CredentialId> =
+        // S6: a `network: none` sandbox mints nothing and creates no Secret; whatever credentials, delegation or identity the
+        // caller passed are ignored.
+        let no_token = sandbox_no_network(tool);
+        let (delegation, identity) = if no_token { (None, None) } else { (delegation, identity) };
+        let creds: Vec<CredentialId> = if no_token {
+            Vec::new()
+        } else {
             credential_ids_skipping(tool, &self.catalog, &services.service_ids)
-                .context("resolving tool credentials against the catalog")?;
-        let token = self.keyring.mint_with_services(
-            &job_id,
-            &principal.0.to_string(),
-            &creds,
-            &token_pri(principal, services),
-            &services.descriptors,
-            Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
-        )?;
+                .context("resolving tool credentials against the catalog")?
+        };
+        let token = if no_token {
+            None
+        } else {
+            Some(self.keyring.mint_with_services(
+                &job_id,
+                &principal.0.to_string(),
+                &creds,
+                &token_pri(principal, services),
+                &services.descriptors,
+                Duration::from_secs(tool.timeout_seconds as u64 + TIMEOUT_SLACK.as_secs()),
+            )?)
+        };
 
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
@@ -1647,14 +1813,8 @@ impl K8sJobRunner {
             jobs: jobs.clone(),
             secrets: secrets.clone(),
             job_name: None,
-            secret_name: secret_name.clone(),
+            secret_name: token.is_some().then(|| secret_name.clone()),
         };
-        let string_data = secret_string_data(&token, delegation, identity);
-        let secret_json = serde_json::json!({
-            "apiVersion": "v1", "kind": "Secret",
-            "metadata": { "name": secret_name, "namespace": self.namespace },
-            "stringData": string_data
-        });
         // Fix round 1 (R-G1-2 #2): the same apiserver Create class as
         // `jobs.create` below -- creating a Secret object is no more
         // identity/authz-scoped in its FAILURE MODE than creating a Job
@@ -1662,15 +1822,23 @@ impl K8sJobRunner {
         // (quota, rate-limit, apiserver blip), not a security decision.
         // Fails only this tool call, consistently with everything from
         // here on.
-        if let Err(e) = secrets
-            .create(
-                &PostParams::default(),
-                &serde_json::from_value(secret_json)?,
-            )
-            .await
-            .context("creating capability token Secret")
-        {
-            return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+        if let Some(token) = &token {
+            let string_data = secret_string_data(token, delegation, identity);
+            let secret_json = serde_json::json!({
+                "apiVersion": "v1", "kind": "Secret",
+                "metadata": { "name": secret_name, "namespace": self.namespace },
+                "stringData": string_data
+            });
+            if let Err(e) = secrets
+                .create(
+                    &PostParams::default(),
+                    &serde_json::from_value(secret_json)?,
+                )
+                .await
+                .context("creating capability token Secret")
+            {
+                return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+            }
         }
 
         let total_bytes: u64 = attachments.iter().map(|a| a.bytes.len() as u64).sum();
@@ -2172,30 +2340,56 @@ impl K8sJobRunner {
         let fail = |e: anyhow::Error| -> anyhow::Result<StartOutcome> {
             Ok(StartOutcome::Failed(tool_job_failed(&name, tool, inv, e)))
         };
+        if let Err(e) = crate::jobs::check_sandbox_row(tool, &req.services) {
+            return Ok(StartOutcome::Failed(sandbox_refused(&name, tool, inv, e, crate::jobs::SANDBOX_REFUSED)));
+        }
+        if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
+            tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
+            return Ok(StartOutcome::Failed(sandbox_refused(
+                &name,
+                tool,
+                inv,
+                anyhow::anyhow!("the sandbox network policy is not ready"),
+                crate::jobs::SANDBOX_POLICY_MISSING,
+            )));
+        }
         let base_url_envs = match self.resolved_envs(tool, &req.services) {
             Ok(e) => e,
             Err(e) => return fail(e),
         };
         let egress = match self.egress_for(tool) {
             Ok(p) => p,
+            Err(e) if tool.sandbox.is_some() => {
+                return Ok(StartOutcome::Failed(sandbox_refused(&name, tool, inv, e, crate::jobs::SANDBOX_REFUSED)))
+            }
             Err(e) => return fail(e),
         };
-        let creds = match credential_ids_skipping(tool, &self.catalog, &req.services.service_ids) {
-            Ok(c) => c,
-            Err(e) => return fail(e),
+        // S6: never reached by a sandbox in practice (a sandbox call is never a background Job), but a `none` row mints nothing.
+        let no_token = sandbox_no_network(tool);
+        let creds = if no_token {
+            Vec::new()
+        } else {
+            match credential_ids_skipping(tool, &self.catalog, &req.services.service_ids) {
+                Ok(c) => c,
+                Err(e) => return fail(e),
+            }
         };
         // The token lives deadline + 60 s (the pod's own `activeDeadlineSeconds` is the kill switch if the coordinator
         // is down); only its service descriptors are capped (`svc_exp`, 15 min), so catalog credentials keep working.
-        let token = match self.keyring.mint_with_services(
-            &task_id,
-            &req.principal.0.to_string(),
-            &creds,
-            &token_pri(&req.principal, &req.services),
-            &req.services.descriptors,
-            background_token_ttl(req.deadline_seconds),
-        ) {
-            Ok(t) => t,
-            Err(e) => return fail(e),
+        let token = if no_token {
+            None
+        } else {
+            match self.keyring.mint_with_services(
+                &task_id,
+                &req.principal.0.to_string(),
+                &creds,
+                &token_pri(&req.principal, &req.services),
+                &req.services.descriptors,
+                background_token_ttl(req.deadline_seconds),
+            ) {
+                Ok(t) => Some(t),
+                Err(e) => return fail(e),
+            }
         };
         let total_bytes: u64 = req.attachments.iter().map(|a| a.bytes.len() as u64).sum();
         let bg = BackgroundSpec {
@@ -2248,24 +2442,26 @@ impl K8sJobRunner {
         let Some(uid) = created.metadata.uid.clone() else {
             return fail(anyhow::anyhow!("the created Job has no uid"));
         };
-        let string_data =
-            secret_string_data(&token, req.delegation.as_deref(), req.identity.as_deref());
-        let secret: Secret = match serde_json::from_value(bg_secret_json(
-            &self.namespace,
-            &secret_name,
-            &name,
-            &uid,
-            string_data,
-        )) {
-            Ok(s) => s,
-            Err(e) => return fail(e.into()),
-        };
-        if let Err(e) = secrets
-            .create(&PostParams::default(), &secret)
-            .await
-            .context("creating background token Secret")
-        {
-            return fail(e); // the Job is left for the reaper (the row goes failed)
+        if let Some(token) = &token {
+            let string_data =
+                secret_string_data(token, req.delegation.as_deref(), req.identity.as_deref());
+            let secret: Secret = match serde_json::from_value(bg_secret_json(
+                &self.namespace,
+                &secret_name,
+                &name,
+                &uid,
+                string_data,
+            )) {
+                Ok(s) => s,
+                Err(e) => return fail(e.into()),
+            };
+            if let Err(e) = secrets
+                .create(&PostParams::default(), &secret)
+                .await
+                .context("creating background token Secret")
+            {
+                return fail(e); // the Job is left for the reaper (the row goes failed)
+            }
         }
         if !req.attachments.is_empty() {
             if let Some(failure) = self
@@ -2336,7 +2532,20 @@ impl K8sJobRunner {
 #[async_trait]
 impl JobRunner for K8sJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        self.egress.gate(&tool.name, &tool.image)
+        egress_gate_of(&self.egress, tool)
+    }
+
+    async fn sandbox_network_ready(&self) -> bool {
+        let now = std::time::Instant::now();
+        self.sandbox_ready
+            .get(now, std::time::Instant::now, || async {
+                let api: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
+                match timeout(SANDBOX_GET_TIMEOUT, api.get_opt(SANDBOX_DENY_POLICY)).await {
+                    Ok(r) => r.map(|p| p.is_some()).map_err(|e| e.to_string()),
+                    Err(_) => Err(format!("timed out after {SANDBOX_GET_TIMEOUT:?}")),
+                }
+            })
+            .await
     }
 
     async fn run(
@@ -2471,6 +2680,7 @@ mod spec_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -5082,6 +5292,7 @@ mod workspace_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -5152,6 +5363,7 @@ mod tool_job_failed_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -5210,6 +5422,21 @@ mod tool_job_failed_tests {
     /// Task 1: ANY main-container infrastructure failure (not a real
     /// container exit) must produce the fixed, opaque shape -- never the
     /// real cause's text, which is Debug-escaped to the server log only.
+    #[test]
+    fn a_sandbox_row_name_with_an_underscore_gives_a_dns_1123_job_name() {
+        let job = job_name("sandbox-a_b-c", "turn-123456789", "job-123456789");
+        assert!(job.starts_with("kubeclaw-tool-sandbox-a-b-c-") && job.len() <= 63, "{job}");
+        assert!(job.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-') && !job.ends_with('-'), "{job}");
+        let long = job_name(&format!("sandbox-{}", "a_".repeat(20)), "turn-123456789", "job-123456789");
+        assert!(long.len() <= 63 && !long.contains('_'), "{long}");
+    }
+
+    #[test]
+    fn a_runner_refusal_has_a_fixed_marker_text() {
+        let r = sandbox_refused("j", &tool(), &invocation(), anyhow::anyhow!("x"), crate::jobs::SANDBOX_REFUSED);
+        assert_eq!(r, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::SANDBOX_REFUSED.to_string() });
+    }
+
     #[test]
     fn tool_job_failed_produces_the_fixed_opaque_job_result() {
         let result = tool_job_failed(
@@ -5270,6 +5497,7 @@ mod mock_apiserver_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -6154,6 +6382,7 @@ mod background_tests {
 
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -6391,7 +6620,7 @@ mod background_tests {
 
     /// A captured-log writer for the P11 spawn line (same `MakeWriter` pattern as `tests/catalog_drift.rs`).
     #[derive(Clone, Default)]
-    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct LogBuf(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogBuf {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -6413,7 +6642,7 @@ mod background_tests {
     /// The process-wide capture buffer. A scoped `set_default` is unreliable in this many-threaded lib test binary (the
     /// callsite interest cache races other threads and the INFO line is intermittently dropped), so one global
     /// subscriber is installed once; each assertion filters by its own unique tool name.
-    fn global_log() -> LogBuf {
+    pub(super) fn global_log() -> LogBuf {
         static LOG: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
         LOG.get_or_init(|| {
             let buf = LogBuf::default();
@@ -7533,6 +7762,212 @@ mod background_tests {
             Duration::from_secs(3600) + TIMEOUT_SLACK
         );
     }
+
+    // ----- S6/S18: sandbox Jobs through the runner -----
+
+    fn sandbox_tool(network: crate::jobs::SandboxNetwork) -> ToolManifestRow {
+        let mut t = tool();
+        t.name = "sandbox-box".into();
+        t.background_deadline_seconds = None;
+        t.exec = Some(json!({"argv": ["/bin/true"]}));
+        t.sandbox = Some(crate::jobs::SandboxJob {
+            name: "box".into(),
+            network,
+            egress_name: "sandbox:box".into(),
+            runtime_class: None,
+            work_mib: 64,
+        });
+        t
+    }
+
+    fn created_api() -> (kube::Client, Seen) {
+        route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (201, json!({"metadata": {"name": "j", "uid": "u-1"}}).to_string()),
+            ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+            ("GET", p) if p.ends_with("/networkpolicies/kubeclaw-sandbox-deny") => (200, policy_body()),
+            _ => (404, status_json(404)),
+        })
+    }
+
+    fn policy_body() -> String {
+        json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "kubeclaw-sandbox-deny"}, "spec": {"podSelector": {}}}).to_string()
+    }
+
+    /// Like `created_api` but the base deny policy does not exist.
+    fn created_api_without_policy() -> (kube::Client, Seen) {
+        route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/jobs") => (201, json!({"metadata": {"name": "j", "uid": "u-1"}}).to_string()),
+            ("POST", p) if p.ends_with("/secrets") => (201, "{}".to_string()),
+            _ => (404, status_json(404)),
+        })
+    }
+
+    fn posted_job(seen: &Seen) -> Option<Value> {
+        let seen = seen.lock().unwrap();
+        seen.iter()
+            .find(|(m, p, _)| m == "POST" && path_of(p).ends_with("/jobs"))
+            .map(|(_, _, b)| serde_json::from_slice(b).unwrap())
+    }
+
+    fn touched_secrets(seen: &Seen) -> bool {
+        seen.lock().unwrap().iter().any(|(_, p, _)| path_of(p).contains("/secrets"))
+    }
+
+    #[tokio::test]
+    async fn a_none_sandbox_creates_no_token_secret_and_deletes_none() {
+        let (client, seen) = created_api();
+        let t = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        let r = runner(client);
+        // Credentials, delegation and identity passed by a confused caller are ignored.
+        let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], Some("d"), Some("i")).await;
+        // The cleanup guard's spawned deletes: poll until the Job DELETE is observed (a positive control that the guard ran).
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !seen.lock().unwrap().iter().any(|(m, p, _)| m == "DELETE" && path_of(p).contains("/jobs/")) {
+            assert!(std::time::Instant::now() < deadline, "the Job DELETE was never sent: {:?}", seen.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let job = posted_job(&seen).expect("a Job was created");
+        assert!(!job.to_string().contains("kubeclaw-tool-token"), "{job}");
+        assert!(!touched_secrets(&seen), "no Secret create, no Secret delete: {:?}", seen.lock().unwrap().iter().map(|(m, p, _)| format!("{m} {p}")).collect::<Vec<_>>());
+        let pod = &job["spec"]["template"]["spec"];
+        assert_eq!(pod["runtimeClassName"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn a_none_sandbox_is_refused_by_the_runner_itself_while_the_policy_is_missing() {
+        let log = global_log();
+        let (client, seen) = created_api_without_policy();
+        let r = runner(client);
+        let mut t = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        t.name = "sandbox-readyprobe-fg".into();
+        t.sandbox.as_mut().unwrap().name = "readyprobe-fg".into();
+        t.sandbox.as_mut().unwrap().egress_name = "sandbox:readyprobe-fg".into();
+        let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::SANDBOX_POLICY_MISSING.into() });
+        assert!(posted_job(&seen).is_none(), "no Job POST");
+        // Background path, same runner (the negative answer is cached, which is fine: still not ready).
+        let mut req = start_req();
+        req.tool = t.clone();
+        assert!(matches!(r.start_background(&req).await.unwrap(), StartOutcome::Failed(_)));
+        assert!(posted_job(&seen).is_none(), "no Job POST from start_background either");
+        assert!(!touched_secrets(&seen));
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+        assert!(
+            text.lines().any(|l| l.contains("ERROR") && l.contains("sandbox network policy missing; refusing a network: none sandbox Job") && l.contains("sandbox-readyprobe-fg")),
+            "{text}"
+        );
+        // A broker row is unaffected by the missing policy.
+        let (client, seen) = created_api_without_policy();
+        let r = runner(client);
+        let b = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
+        let _ = r.attempt(&b, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        assert!(posted_job(&seen).is_some(), "a broker row still creates its Job");
+    }
+
+    #[tokio::test]
+    async fn broker_and_profile_sandboxes_still_mint_and_create_the_token_secret() {
+        // `Profile` is refused at spawn without a binding, so only `broker` reaches the apiserver here; the `profile` Job's
+        // token volume is pinned in `sandbox_tests`.
+        let (client, seen) = created_api();
+        let t = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
+        let r = runner(client);
+        let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+        let job = posted_job(&seen).expect("a Job was created");
+        assert!(seen.lock().unwrap().iter().any(|(m, p, _)| m == "POST" && path_of(p).ends_with("/secrets")));
+        assert_eq!(job["spec"]["template"]["spec"]["volumes"][0]["name"], "token");
+        assert_eq!(job["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/workload"], "true");
+        assert!(job["spec"]["template"]["metadata"]["labels"].get("kubeclaw.io/egress-profile").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_profile_sandbox_with_no_binding_is_refused_before_anything_is_created() {
+        let t = sandbox_tool(crate::jobs::SandboxNetwork::Profile);
+        // No profiles at all, and a profile bound to a TOOL of the same bare name: neither satisfies `sandbox:box`.
+        for profiles in [None, Some(profiles_for("box", &t.image))] {
+            let (client, seen) = created_api();
+            let r = match &profiles {
+                Some(p) => egress_runner(client, p),
+                None => runner(client),
+            };
+            assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Unbound);
+            let res = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+            match res {
+                JobResult::Error { stderr_tail, .. } => {
+                    assert_eq!(stderr_tail, crate::jobs::SANDBOX_REFUSED, "the model-facing text is the fixed refusal marker; the cause is logged")
+                }
+                other => panic!("expected a refusal, got {other:?}"),
+            }
+            assert!(seen.lock().unwrap().is_empty(), "nothing was sent to the apiserver");
+            // The operator-facing cause is the clear one (logged at ERROR by tool_job_failed).
+            let e = r.egress_for(&t).unwrap_err().to_string();
+            assert!(e.contains("sandbox 'box' has network: profile but no egress profile binds 'sandbox:box'"), "{e}");
+        }
+    }
+
+    #[tokio::test]
+    async fn none_and_broker_sandboxes_never_apply_a_profile_even_one_bound_to_their_row_or_tool_name() {
+        for network in [crate::jobs::SandboxNetwork::Broker, crate::jobs::SandboxNetwork::None] {
+            let (client, seen) = created_api();
+            let t = sandbox_tool(network);
+            let r = egress_runner(client, &profiles_for("box", &t.image));
+            assert!(r.egress_for(&t).unwrap().is_none());
+            assert_eq!(JobRunner::egress_gate(&r, &t), crate::egress::EgressGate::Unbound);
+            let _ = r.attempt(&t, &inv(), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await;
+            let job = posted_job(&seen).expect("a Job was created");
+            assert!(job["spec"]["template"]["metadata"]["labels"].get("kubeclaw.io/egress-profile").is_none(), "{network:?}");
+            assert_eq!(job["spec"]["template"]["spec"]["dnsPolicy"], "None", "{network:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_none_sandbox_with_credentials_uses_or_services_is_refused_before_anything_is_sent() {
+        let (client, seen) = created_api();
+        let r = runner(client);
+        let mut t = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        t.uses.attachments = true;
+        t.credentials = vec!["web".into()];
+        let who = PrincipalId(uuid::Uuid::new_v4());
+        let res = r.attempt(&t, &inv(), &who, &[], None, None).await.unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: crate::jobs::SANDBOX_REFUSED.into() });
+        let mut grant = crate::jobs::ServiceGrant::default();
+        grant.envs.insert("SVC_URL".into(), "http://s".into());
+        let t2 = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        let res = r.attempt_with(&t2, &inv(), &who, &[], None, None, &grant).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }));
+        let mut t3 = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
+        t3.exec = None;
+        assert!(matches!(r.attempt(&t3, &inv(), &who, &[], None, None).await.unwrap(), JobResult::Error { .. }));
+        let mut req = start_req();
+        req.tool = t;
+        assert!(matches!(r.start_background(&req).await.unwrap(), StartOutcome::Failed(_)));
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the apiserver");
+    }
+
+    fn policy_api(code: u16) -> (kube::Client, Seen) {
+        route_client(move |method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/networkpolicies/kubeclaw-sandbox-deny") => {
+                if code == 200 {
+                    (200, json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": {"name": "kubeclaw-sandbox-deny"}, "spec": {"podSelector": {}}}).to_string())
+                } else {
+                    (code, status_json(code))
+                }
+            }
+            _ => (404, status_json(404)),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_runner_reads_the_deny_policy_once_per_thirty_seconds() {
+        for (code, want) in [(200, true), (404, false), (500, false), (403, false)] {
+            let (client, seen) = policy_api(code);
+            let r = runner(client);
+            assert_eq!(r.sandbox_network_ready().await, want, "status {code}");
+            assert_eq!(r.sandbox_network_ready().await, want, "status {code} (cached)");
+            let gets = seen.lock().unwrap().iter().filter(|(m, p, _)| m == "GET" && path_of(p).ends_with("/networkpolicies/kubeclaw-sandbox-deny")).count();
+            assert_eq!(gets, 1, "status {code}: the second answer comes from the cache");
+            assert!(seen.lock().unwrap().iter().all(|(m, _, _)| m == "GET"), "only a get");
+        }
+    }
 }
 
 /// Integration tests for `attach_and_feed_stdin` against a local fake attach websocket server (a real
@@ -7640,6 +8075,7 @@ mod exec_tests {
 
     fn tool(exec: Option<Value>, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
             requires_approval: false,
             parallel_safe: false,
             user_services: false,
@@ -7874,5 +8310,411 @@ mod exec_tests {
         assert_eq!(content["isError"], true);
         assert!(matches!(&result, JobResult::Error { exit_code: 1, .. }));
         assert_eq!(crate::turn::failure::from_job_result(&result), Some(crate::turn::failure::FailureCode::ToolUnavailable));
+    }
+}
+
+/// S6-S8/S18: the Job JSON of a sandbox row, and the readiness cache. The runner-level behaviour (no Secret for `none`, profile
+/// resolution by `egress_name`) is in `background_tests`, which owns the mock apiserver.
+#[cfg(test)]
+mod sandbox_tests {
+    use super::*;
+    use crate::jobs::{SandboxJob, SandboxNetwork, ToolInvocation, ToolManifestRow};
+    use super::background_tests::global_log;
+    use serde_json::{json, Value};
+
+    fn sandbox_row(network: SandboxNetwork, runtime_class: Option<&str>) -> ToolManifestRow {
+        ToolManifestRow {
+            name: "sandbox-box".to_string(),
+            image: "example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            description: "d".to_string(),
+            args_json_schema: json!({}),
+            credentials: vec![],
+            resources: json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            uses: Default::default(),
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            user_services: false,
+            requires_approval: false,
+            parallel_safe: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+            exec: Some(json!({"argv": ["/bin/true"]})),
+            sandbox: Some(SandboxJob {
+                name: "box".into(),
+                network,
+                egress_name: "sandbox:box".into(),
+                runtime_class: runtime_class.map(str::to_string),
+                work_mib: 128,
+            }),
+        }
+    }
+
+    fn inv() -> ToolInvocation {
+        ToolInvocation {
+            exec_spec: None,
+            tool: "sandbox-box".into(),
+            arguments: json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        }
+    }
+
+    fn job(t: &ToolManifestRow, proxy: Option<&str>, deleg: bool, egress: Option<&crate::egress::Profile>) -> Value {
+        let j = build_job_spec_with(
+            "ns",
+            "job-1",
+            t,
+            &inv(),
+            "kubeclaw-tool-token-job-1",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            None,
+            deleg,
+            deleg,
+            None,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
+            proxy,
+            egress,
+        )
+        .unwrap();
+        serde_json::to_value(j).unwrap()
+    }
+
+    fn pod(v: &Value) -> &Value {
+        &v["spec"]["template"]["spec"]
+    }
+    fn labels(v: &Value) -> &Value {
+        &v["spec"]["template"]["metadata"]["labels"]
+    }
+
+    #[test]
+    fn labels_per_network_mode() {
+        for (n, mode, workload) in [
+            (SandboxNetwork::None, "none", false),
+            (SandboxNetwork::Broker, "broker", true),
+            (SandboxNetwork::Profile, "profile", true),
+        ] {
+            let v = job(&sandbox_row(n, None), None, false, None);
+            let l = labels(&v);
+            assert_eq!(l["kubeclaw.io/source"], "sandbox");
+            assert_eq!(l["kubeclaw.io/sandbox"], mode);
+            assert_eq!(l["kubeclaw.io/tool"], "sandbox-box");
+            assert_eq!(l["kubeclaw.io/tier"], "t3");
+            assert_eq!(l.get("kubeclaw.io/workload").is_some(), workload, "{mode}: {l}");
+            assert!(v["metadata"]["name"].as_str().unwrap().starts_with("kubeclaw-tool-sandbox-box-"), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_none_sandbox_has_no_token_volume_mount_env_or_secret_reference() {
+        // Even a caller that says delegation, identity and a proxy are wanted gets none of them.
+        let v = job(&sandbox_row(SandboxNetwork::None, None), Some("broker:3128"), true, None);
+        let s = v.to_string();
+        assert!(!s.contains("kubeclaw-tool-token") && !s.contains("secretKeyRef") && !s.contains("\"secret\""), "{s}");
+        assert!(!s.contains("KUBECLAW_PROXY") && !s.contains("HTTPS_PROXY") && !s.contains("DELEGATION"), "{s}");
+        let names: Vec<&str> = pod(&v)["volumes"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["scratch", "kubeclaw-exec", "work"]);
+        let mounts: Vec<&str> = pod(&v)["containers"][0]["volumeMounts"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+        assert_eq!(mounts, ["scratch", "kubeclaw-exec", "work"]);
+    }
+
+    #[test]
+    fn a_broker_sandbox_has_the_token_and_the_proxy_env_only_with_a_connect_credential() {
+        let t = sandbox_row(SandboxNetwork::Broker, None);
+        let with = job(&t, Some("broker:3128"), false, None);
+        assert_eq!(pod(&with)["volumes"][0]["name"], "token");
+        assert_eq!(pod(&with)["volumes"][0]["secret"]["secretName"], "kubeclaw-tool-token-job-1");
+        let env = pod(&with)["containers"][0]["env"].as_array().unwrap().clone();
+        assert!(env.iter().any(|e| e["name"] == "KUBECLAW_PROXY_TOKEN"));
+        let without = job(&t, None, false, None);
+        assert_eq!(pod(&without)["volumes"][0]["name"], "token", "the token mount is there either way");
+        assert!(!without.to_string().contains("KUBECLAW_PROXY_TOKEN"));
+    }
+
+    #[test]
+    fn runtime_class_work_volume_and_home() {
+        let v = job(&sandbox_row(SandboxNetwork::None, Some("gvisor")), None, false, None);
+        assert_eq!(pod(&v)["runtimeClassName"], "gvisor");
+        let vols = pod(&v)["volumes"].as_array().unwrap();
+        let work = vols.iter().find(|e| e["name"] == "work").unwrap();
+        assert_eq!(work, &json!({"name": "work", "emptyDir": {"sizeLimit": "128Mi"}}), "disk-backed: no medium");
+        let c = &pod(&v)["containers"][0];
+        let m = c["volumeMounts"].as_array().unwrap().iter().find(|e| e["name"] == "work").unwrap().clone();
+        assert_eq!(m, json!({"name": "work", "mountPath": "/work"}), "read-write");
+        assert!(c["volumeMounts"].as_array().unwrap().iter().any(|e| e["name"] == "scratch" && e["mountPath"] == "/tmp"));
+        let env = c["env"].as_array().unwrap();
+        let homes: Vec<&Value> = env.iter().filter(|e| e["name"] == "HOME").collect();
+        assert_eq!(homes.len(), 1, "one HOME: {env:?}");
+        assert_eq!(homes[0]["value"], "/work");
+        assert_eq!(env.last().unwrap()["name"], "HOME", "last, so it wins");
+        assert!(env.iter().any(|e| e["name"] == "TMPDIR" && e["value"] == "/tmp"));
+        // Without a runtime class the key is absent; the hardened context is unchanged.
+        let plain = job(&sandbox_row(SandboxNetwork::None, None), None, false, None);
+        assert!(pod(&plain).get("runtimeClassName").is_none());
+        assert_eq!(pod(&plain)["enableServiceLinks"], false, "a sandbox pod sees no *_SERVICE_HOST envs");
+        assert_eq!(pod(&plain)["containers"][0]["securityContext"], json!({"readOnlyRootFilesystem": true, "allowPrivilegeEscalation": false, "capabilities": {"drop": ["ALL"]}}));
+        assert_eq!(pod(&plain)["securityContext"]["runAsUser"], 65532);
+    }
+
+    /// A none sandbox Job is the equivalent exec Job plus exactly the documented changes.
+    #[test]
+    fn a_none_sandbox_job_differs_from_the_equivalent_exec_job_only_by_the_documented_changes() {
+        let mut exec_row = sandbox_row(SandboxNetwork::None, None);
+        exec_row.sandbox = None;
+        let mut expected = job(&exec_row, None, false, None);
+        // Documented changes: pod labels, no token volume/mount, /work volume + mount, HOME=/work.
+        let l = expected["spec"]["template"]["metadata"]["labels"].as_object_mut().unwrap();
+        l.remove("kubeclaw.io/workload");
+        l.insert("kubeclaw.io/source".into(), json!("sandbox"));
+        l.insert("kubeclaw.io/sandbox".into(), json!("none"));
+        let p = &mut expected["spec"]["template"]["spec"];
+        p["enableServiceLinks"] = json!(false);
+        let vols = p["volumes"].as_array_mut().unwrap();
+        vols.retain(|e| e["name"] != "token");
+        vols.push(json!({"name": "work", "emptyDir": {"sizeLimit": "128Mi"}}));
+        let c = &mut p["containers"][0];
+        let mounts = c["volumeMounts"].as_array_mut().unwrap();
+        mounts.retain(|e| e["name"] != "token");
+        mounts.push(json!({"name": "work", "mountPath": "/work"}));
+        let env = c["env"].as_array_mut().unwrap();
+        env.retain(|e| e["name"] != "HOME");
+        env.push(json!({"name": "HOME", "value": "/work"}));
+        // The row name is the same in both, so the job name is too.
+        assert_eq!(job(&sandbox_row(SandboxNetwork::None, None), None, false, None), expected);
+    }
+
+    fn a_profile() -> crate::egress::Profile {
+        serde_json::from_value(json!({"name": "scan", "tools": [{"name": "x", "image": "i"}], "dns": "cluster", "ping": true, "capabilities": ["NET_RAW"]})).unwrap()
+    }
+
+    #[test]
+    fn only_a_profile_sandbox_takes_a_profile_and_the_key_is_the_egress_name() {
+        let p = a_profile();
+        let prof = job(&sandbox_row(SandboxNetwork::Profile, None), None, false, Some(&p));
+        assert_eq!(labels(&prof)["kubeclaw.io/egress-profile"], "scan");
+        assert_eq!(pod(&prof)["dnsPolicy"], "ClusterFirst");
+        assert_eq!(pod(&prof)["volumes"][0]["name"], "token", "a profile sandbox keeps the token");
+        assert_eq!(labels(&prof)["kubeclaw.io/workload"], "true");
+        for n in [SandboxNetwork::None, SandboxNetwork::Broker] {
+            let v = job(&sandbox_row(n, None), None, false, Some(&p));
+            assert!(labels(&v).get("kubeclaw.io/egress-profile").is_none(), "{n:?}");
+            assert_eq!(pod(&v)["dnsPolicy"], "None", "{n:?}");
+        }
+        // A registry tool still resolves by its own name.
+        let mut tool = sandbox_row(SandboxNetwork::None, None);
+        tool.sandbox = None;
+        assert_eq!(egress_key(&tool), Some("sandbox-box"));
+        assert_eq!(egress_key(&sandbox_row(SandboxNetwork::Profile, None)), Some("sandbox:box"));
+        assert_eq!(egress_key(&sandbox_row(SandboxNetwork::Broker, None)), None);
+        assert_eq!(egress_key(&sandbox_row(SandboxNetwork::None, None)), None);
+    }
+
+    #[test]
+    fn work_mib_is_clamped_to_the_operator_scratch_ceiling() {
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.sandbox.as_mut().unwrap().work_mib = 100_000;
+        let limit = |t: &ToolManifestRow, ceiling: u32| {
+            let j = build_job_spec_with(
+                "ns", "job-1", t, &inv(), "tok", &BTreeMap::new(), "10.96.0.53", "img", None, false, false, None,
+                ceiling, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+            )
+            .unwrap();
+            let v = serde_json::to_value(j).unwrap();
+            pod(&v)["volumes"].as_array().unwrap().iter().find(|e| e["name"] == "work").unwrap()["emptyDir"]["sizeLimit"].clone()
+        };
+        assert_eq!(limit(&t, 2048), "2048Mi", "above the ceiling yields the ceiling");
+        assert_eq!(limit(&t, crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB), format!("{}Mi", crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB));
+        t.sandbox.as_mut().unwrap().work_mib = 64;
+        assert_eq!(limit(&t, 2048), "64Mi", "below the ceiling is kept");
+        t.sandbox.as_mut().unwrap().work_mib = u32::MAX;
+        assert_eq!(limit(&t, 2048), "2048Mi", "a huge value (beyond i32) is clamped, not defaulted");
+    }
+
+    #[test]
+    fn a_tool_named_like_a_sandbox_gets_no_sandbox_labels() {
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.sandbox = None;
+        let v = job(&t, None, false, None);
+        assert!(labels(&v).get("kubeclaw.io/source").is_none() && labels(&v).get("kubeclaw.io/sandbox").is_none());
+        assert_eq!(labels(&v)["kubeclaw.io/workload"], "true");
+        assert!(pod(&v).get("runtimeClassName").is_none());
+        assert!(pod(&v).get("enableServiceLinks").is_none(), "wrapper/template specs are unchanged");
+        assert!(!pod(&v)["volumes"].to_string().contains("\"work\""));
+    }
+
+    // ----- ReadyCache -----
+
+    #[tokio::test]
+    async fn the_ready_cache_keeps_positives_thirty_seconds_and_negatives_five() {
+        for (answer, ttl) in [(true, 30), (false, 5)] {
+            let c = ReadyCache::default();
+            let calls = std::sync::atomic::AtomicUsize::new(0);
+            let t0 = std::time::Instant::now();
+            let chk = || async {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok::<bool, String>(answer)
+            };
+            assert_eq!(c.get(t0, || t0, chk).await, answer);
+            assert_eq!(c.get(t0 + Duration::from_secs(ttl - 1), || t0, chk).await, answer);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "answer={answer}: cached");
+            assert_eq!(c.get(t0 + Duration::from_secs(ttl), || t0, chk).await, answer);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "answer={answer}: refreshed at {ttl} s");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_ready_cache_turns_an_error_into_not_ready_cached_five_seconds_and_recovers() {
+        let c = ReadyCache::default();
+        let t0 = std::time::Instant::now();
+        assert!(!c.get(t0, || t0, || async { Err::<bool, _>("boom".to_string()) }).await);
+        // Within the negative TTL the (now true) check is not even asked.
+        assert!(!c.get(t0 + Duration::from_secs(4), || t0, || async { Ok::<_, String>(true) }).await);
+        assert!(c.get(t0 + Duration::from_secs(5), || t0 + Duration::from_secs(5), || async { Ok::<_, String>(true) }).await, "recovers after 5 s");
+        // A positive then survives until 30 s after ITS check.
+        assert!(c.get(t0 + Duration::from_secs(34), || t0 + Duration::from_secs(34), || async { Ok::<_, String>(false) }).await);
+        assert!(!c.get(t0 + Duration::from_secs(35), || t0, || async { Ok::<_, String>(false) }).await);
+    }
+
+    #[tokio::test]
+    async fn a_missing_policy_is_logged_at_error() {
+        let log = global_log();
+        let c = ReadyCache::default();
+        let now = std::time::Instant::now();
+        assert!(!c.get(now, || now, || async { Ok::<_, String>(false) }).await);
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+        assert!(text.contains("ERROR") && text.contains("sandbox network policy is missing"), "{text}");
+        // A failed check logs the (unique) cause at ERROR as well.
+        let marker = format!("probe-{}", uuid::Uuid::new_v4());
+        let c = ReadyCache::default();
+        assert!(!c.get(now, || now, || async { Err::<bool, _>(marker.clone()) }).await);
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+        assert!(
+            text.lines().any(|l| l.contains("ERROR") && l.contains(&marker) && l.contains("could not check the sandbox network policy")),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_ready_cache_stamps_the_entry_after_the_check_so_a_slow_negative_is_not_born_expired() {
+        let c = ReadyCache::default();
+        let t0 = std::time::Instant::now();
+        // The check "took" 5 s (the get timeout): the entry is stamped at its end, t0 + 5.
+        let done = t0 + SANDBOX_GET_TIMEOUT;
+        assert!(!c.get(t0, || done, || async { Err::<bool, _>("timed out".to_string()) }).await);
+        // 1 s after the check finished the negative is still served (stamped at `t0`, it would have expired already).
+        assert!(!c.get(done + Duration::from_secs(1), || done, || async { Ok::<_, String>(true) }).await);
+        assert!(c.get(done + SANDBOX_NOT_READY_TTL, || done + SANDBOX_NOT_READY_TTL, || async { Ok::<_, String>(true) }).await);
+    }
+
+    fn gateway_none_row() -> ToolManifestRow {
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.uses.attachments = true;
+        t.credentials = vec!["web".into()];
+        t
+    }
+
+    #[test]
+    fn a_none_row_gets_no_gateway_or_service_envs_even_if_the_caller_resolved_some() {
+        let envs: BTreeMap<String, String> = [("KUBECLAW_GATEWAY_URL", "http://gw"), ("WEB_BASE_URL", "http://x")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let t = gateway_none_row();
+        let j = build_job_spec_with("ns", "job-1", &t, &inv(), "tok", &envs, "10.96.0.53", "img", None, true, true, None, 256, 64, Some("b:1"), None).unwrap();
+        let s = serde_json::to_string(&j).unwrap();
+        assert!(!s.contains("KUBECLAW_") && !s.contains("WEB_BASE_URL"), "{s}");
+        // A broker row keeps them.
+        let mut b = t.clone();
+        b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
+        let j = build_job_spec_with("ns", "job-1", &b, &inv(), "tok", &envs, "10.96.0.53", "img", None, false, false, None, 256, 64, None, None).unwrap();
+        assert!(serde_json::to_string(&j).unwrap().contains("KUBECLAW_GATEWAY_URL"));
+    }
+
+    #[test]
+    fn check_sandbox_row_refuses_what_a_sandbox_may_not_carry() {
+        use crate::jobs::{check_sandbox_row, ServiceGrant};
+        let none = ServiceGrant::default();
+        assert!(check_sandbox_row(&sandbox_row(SandboxNetwork::None, None), &none).is_ok());
+        let mut plain = sandbox_row(SandboxNetwork::None, None);
+        plain.sandbox = None;
+        plain.exec = None;
+        plain.needs_workspace = true;
+        assert!(check_sandbox_row(&plain, &none).is_ok(), "a non-sandbox row is not this check's business");
+        assert!(check_sandbox_row(&gateway_none_row(), &none).unwrap_err().to_string().contains("credentials"));
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.uses.attachments = true;
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("uses"));
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.background_reporting = true;
+        assert!(check_sandbox_row(&t, &none).is_err());
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.user_services = true;
+        assert!(check_sandbox_row(&t, &none).is_err());
+        let mut grant = ServiceGrant::default();
+        grant.envs.insert("SVC_URL".into(), "http://s".into());
+        assert!(check_sandbox_row(&sandbox_row(SandboxNetwork::None, None), &grant).unwrap_err().to_string().contains("services"));
+        // A broker sandbox may carry credentials and uses.
+        let mut b = gateway_none_row();
+        b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
+        assert!(check_sandbox_row(&b, &none).is_ok());
+        // The row and egress names must follow from the sandbox name; the work volume is at least 1 MiB.
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.name = "other".into();
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("sandbox-box"));
+        let mut t = sandbox_row(SandboxNetwork::Profile, None);
+        t.sandbox.as_mut().unwrap().egress_name = "sandbox-box".into();
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("egress name"));
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.sandbox.as_mut().unwrap().work_mib = 0;
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("work volume"));
+        t.sandbox.as_mut().unwrap().work_mib = 1;
+        assert!(check_sandbox_row(&t, &none).is_ok());
+        // Every network: no exec marker, or a workspace.
+        for n in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let mut t = sandbox_row(n, None);
+            t.exec = None;
+            assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("exec"), "{n:?}");
+            assert!(stdin_document(&t, &inv()).is_err(), "{n:?}: never fed the plain invocation");
+            let mut t = sandbox_row(n, None);
+            t.needs_workspace = true;
+            assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("workspace"), "{n:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fake_runner_refuses_malformed_sandbox_rows_too() {
+        use crate::jobs::{FakeJobRunner, JobRunner};
+        let f = FakeJobRunner::new([("sandbox-box".to_string(), JobResult::Ok(json!({})))].into_iter().collect());
+        let who = kubeclaw_store::PrincipalId(uuid::Uuid::new_v4());
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.exec = None;
+        assert!(f.run(&t, &inv(), &who, &[], None, None).await.is_err());
+        assert!(f.run(&gateway_none_row(), &inv(), &who, &[], None, None).await.is_err());
+        let ok = sandbox_row(SandboxNetwork::None, None);
+        let mut i = inv();
+        i.exec_spec = Some(json!({"v": 1}));
+        assert!(f.run(&ok, &i, &who, &[], None, None).await.is_ok());
+        // The fake's own second lock: a none row is refused while not ready; a broker row is not.
+        f.set_sandbox_network_ready(false);
+        assert!(f.run(&ok, &i, &who, &[], None, None).await.is_err());
+        assert!(f.run(&sandbox_row(SandboxNetwork::Broker, None), &i, &who, &[], None, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn fake_and_disabled_runners_answer_per_the_spec() {
+        use crate::jobs::{DisabledJobRunner, FakeJobRunner, JobRunner};
+        let f = FakeJobRunner::new(Default::default());
+        assert!(f.sandbox_network_ready().await, "the fake defaults to ready");
+        f.set_sandbox_network_ready(false);
+        assert!(!f.sandbox_network_ready().await);
+        f.set_sandbox_network_ready(true);
+        assert!(f.sandbox_network_ready().await);
+        assert!(!DisabledJobRunner.sandbox_network_ready().await, "fail closed");
     }
 }

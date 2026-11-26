@@ -71,6 +71,7 @@ pub enum SchemaKind {
     ToolResult,
     Catalog,
     ManifestTool,
+    ManifestSandbox,
     ManifestCapability,
     ManifestChannel,
     ManifestChannelInstance,
@@ -113,6 +114,7 @@ static TOOL_INVOCATION: Lazy<jsonschema::Validator> = compiled!("tool-invocation
 static TOOL_RESULT: Lazy<jsonschema::Validator> = compiled!("tool-result.schema.json");
 static CATALOG: Lazy<jsonschema::Validator> = compiled!("catalog.schema.json");
 static MANIFEST_TOOL: Lazy<jsonschema::Validator> = compiled!("manifest-tool.schema.json");
+static MANIFEST_SANDBOX: Lazy<jsonschema::Validator> = compiled!("manifest-sandbox.schema.json");
 static MANIFEST_CAPABILITY: Lazy<jsonschema::Validator> =
     compiled!("manifest-capability.schema.json");
 static MANIFEST_CHANNEL: Lazy<jsonschema::Validator> = compiled!("manifest-channel.schema.json");
@@ -143,6 +145,7 @@ fn validator(kind: SchemaKind) -> &'static jsonschema::Validator {
         SchemaKind::ToolResult => &TOOL_RESULT,
         SchemaKind::Catalog => &CATALOG,
         SchemaKind::ManifestTool => &MANIFEST_TOOL,
+        SchemaKind::ManifestSandbox => &MANIFEST_SANDBOX,
         SchemaKind::ManifestCapability => &MANIFEST_CAPABILITY,
         SchemaKind::ManifestChannel => &MANIFEST_CHANNEL,
         SchemaKind::ManifestChannelInstance => &MANIFEST_CHANNEL_INSTANCE,

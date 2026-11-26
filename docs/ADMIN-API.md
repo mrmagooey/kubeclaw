@@ -31,7 +31,7 @@ Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoam
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
-`admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
+`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
@@ -460,6 +460,30 @@ Grant `admin:channels`, read. The manifest, or `404`.
 
 Grant `admin:channels`, admin. `204`; `409` while an instance of the type exists.
 
+## Sandboxes
+
+Exec sandboxes the model may run commands in through `kubeclaw/sandbox_exec` (spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; field reference and guard rules in the [tool author guide](tool-author-guide.md#14-sandboxes-model-written-commands)). Grant `admin:sandboxes`: read for `GET`, admin for `PUT` and `DELETE`. This grant is separate from `invoke sandbox:<name>`, which lets a user's turns call a sandbox; neither implies the other. A sandbox is stored as `{name, image, description, commands, network, credentials, runtime_class, limits, approval, run_as, created_at, updated_at}` with every default made explicit.
+
+### GET /admin/sandboxes
+
+Grant `admin:sandboxes`, read. A page of sandboxes (the usual `limit` and `cursor`), by name.
+
+### PUT /admin/sandboxes/:name
+
+Grant `admin:sandboxes`, admin. Body: the manifest; its `name` must equal `:name`. `201` when created, `200` when updated, with the stored sandbox plus `warnings` (always present, possibly empty): an interpreter or shell in an `approval: always` allowlist (the approval prompt is then the only control), more than 16 sandboxes registered (only 16 are offered per turn), `limits.work_mib` above the operator ceiling, `network: profile` with no egress profile bound to `sandbox:<name>` or bound to another image.
+
+A refused manifest is a `400` with `{"code": "invalid_sandbox", "field": "<dotted path>", "message": "..."}`, for example `{"code": "invalid_sandbox", "field": "commands", "message": "commands.mode \"any\" lets the model run any program in the image; it requires approval \"always\" or a runtime_class"}`. `field` is the offending manifest path (`commands.allow`, `credentials`, `limits.cpu`, `name`); it is absent only when a schema error has no location. The guard rules are: `mode: any` needs `approval: always` or a `runtime_class`; an interpreter in the allowlist with `approval: never` needs a `runtime_class`; `credentials` need `network` `broker` or `profile` and `approval: always`, name only catalog credentials or operator services, and never a tunnel or verify-only entry; the image is pinned by digest. Without the `admin:sandboxes` admin grant: `403`.
+
+### GET /admin/sandboxes/:name
+
+Grant `admin:sandboxes`, read. The sandbox, or `404`.
+
+### DELETE /admin/sandboxes/:name
+
+Grant `admin:sandboxes`, admin. `204`, or `404`. A turn that listed the sandbox before the delete has its next call refused (`no such sandbox`).
+
+An approval for a sandbox call has the approval source `sandbox` (`source.kind`) on `/v1/approvals` and `/admin/approvals`; its `arguments` is the canonical call `{sandbox, argv, stdin, cwd, timeout_seconds, settings}` (the argv already resolved to the absolute path) and its `reasons[].kind` includes `sandbox_approval` (plus `egress_profile` when a bound profile requires approval).
+
 ## Channel instances
 
 Grant `admin:channel_instances`.
@@ -782,13 +806,13 @@ Example, `GET /v1/approvals/:id` for a pending approval (`id` is a UUID, timesta
 ```
 
 `source.kind` is `registry` (a registry tool), `capability` (with `capability` naming it; `tool` is then
-`<capability>__<tool>`) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on;
+`<capability>__<tool>`), `sandbox` (a `kubeclaw/sandbox_exec` call, [Sandboxes](#sandboxes)) or `agent` (a `kubeclaw/run_agent` or `kubeclaw/start_agent` call that a guard asked on;
 `profile` names the admitted agent profile; when files were passed to the run it also carries
 `attachments`, an array of `{name, mime, size}` (`name` is the stored file name, at most 200 characters with control
 characters removed, or null; the handle and hash are not shown; the key is absent when no files were passed, so older clients
 stay valid). The kind is an open string, so clients render an unknown one
 generically. Each `reasons[].kind` is `requires_approval` (the tool's registry flag), `egress_profile`,
-`approval_tools` (the capability's list) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
+`approval_tools` (the capability's list), `sandbox_approval` (the sandbox's `approval: always`) or `guard_ask` (a `kubeclaw.on_tool_call` guard asked; `guard` names it and
 `message` is its sanitised reason). `rewritten_by` names the guard that rewrote the arguments, else null.
 
 

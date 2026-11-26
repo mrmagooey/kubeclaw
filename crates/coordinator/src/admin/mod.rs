@@ -53,6 +53,7 @@ mod registry_routes;
 #[doc(hidden)]
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
+pub(crate) mod sandbox_routes;
 mod schedule_routes;
 mod secret_routes;
 pub use channel_instance_routes::ChannelVerifiers;
@@ -608,6 +609,13 @@ fn router_routes() -> Router<Arc<AdminState>> {
             put(registry_routes::put_tool_route)
                 .get(registry_routes::get_tool_route)
                 .delete(registry_routes::delete_tool_route),
+        )
+        .route("/admin/sandboxes", get(sandbox_routes::list_sandboxes_route))
+        .route(
+            "/admin/sandboxes/:name",
+            put(sandbox_routes::put_sandbox_route)
+                .get(sandbox_routes::get_sandbox_route)
+                .delete(sandbox_routes::delete_sandbox_route),
         )
         .route(
             "/admin/registry/capabilities",

@@ -271,6 +271,11 @@ pub fn effective_tools(parent_visible: &[VisibleTool], jobs: &dyn JobRunner, pro
                     None
                 }
                 ToolSource::Capability { capability, .. } => Some(capability.name.as_str()),
+                // S2: the sandbox tool is selected by its EXACT name only (never `*`, never a capability prefix), and only where an approval
+                // is reachable (`gated` is true for it, so the check below would drop it too).
+                ToolSource::Sandbox(_) => {
+                    return approval_reachable && profile.tools.iter().any(|item| item == &t.name);
+                }
             };
             if !approval_reachable && super::approval::gated(&t.source) {
                 return false;
@@ -717,6 +722,7 @@ async fn admit_core(
                 deps.capability_token_ttl,
                 &deps.health,
                 None,
+                Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), approval_reachable: via.is_none() && user_present(ctx), jobs: deps.jobs.as_ref() }),
             )
             .await?
             .tools

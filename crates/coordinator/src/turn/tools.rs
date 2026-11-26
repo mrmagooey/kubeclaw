@@ -158,6 +158,10 @@ pub enum ToolSource {
     /// call is dispatched by the turn loop itself, not by a `call` method. Reported as a built-in everywhere a source is shown
     /// (metrics, hook sources, the approval source object).
     Agent { mode: AgentToolMode },
+    /// `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md S2, S16): one model-facing tool over the sandboxes the turn's
+    /// principal may use, as they were when the tool list was built. Dispatched by the turn loop like a registry tool (it becomes a
+    /// synthetic exec Job), authorized per sandbox (`sandbox:<name>`), never per tool name.
+    Sandbox(super::sandbox::SandboxSnapshot),
 }
 
 /// Which of the two subagent tools a `ToolSource::Agent` is.
@@ -223,6 +227,8 @@ impl VisibleTool {
         match &self.source {
             ToolSource::Builtin(_) => false,
             ToolSource::Agent { mode } => *mode == AgentToolMode::Foreground,
+            // S14, S19: the sandbox calls of one model reply run one at a time.
+            ToolSource::Sandbox(_) => false,
             ToolSource::Registry(manifest) => {
                 manifest.parallel_safe
                     && manifest.background_deadline_seconds.is_none()
@@ -371,6 +377,12 @@ pub async fn authorize_capability_tool(
 /// decision, with `ctx.agent_run()` as lineage.
 pub async fn authorize_agent(policy: &dyn PolicyEngine, ctx: &TurnContext, profile: &str) -> anyhow::Result<bool> {
     authorize_agent_via(policy, ctx, profile, None).await
+}
+
+/// `sandbox:<name>` (verb `invoke`) under the channel ceiling, audited like every decision (docs/specs/2026-11-26-v2-sandbox-exec.md S3). The listing
+/// asks once per sandbox, a call asks again with the model's rationale; there is no `tool:` resource for `kubeclaw/sandbox_exec`.
+pub async fn authorize_sandbox(policy: &dyn PolicyEngine, ctx: &TurnContext, sandbox: &str, rationale: Option<&str>) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("sandbox:{sandbox}"), rationale, ctx.agent_run(), None).await
 }
 
 /// `authorize_tool` with an optional `via` (`capability:<name>`) for a call made by a capability on the turn's behalf: set on the request
@@ -607,6 +619,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 }
                 Ok(ToolManifestRow {
                     exec,
+                    sandbox: None,
                     user_services,
                     requires_approval,
                     parallel_safe,
@@ -738,7 +751,7 @@ pub async fn visible_tool_list_with_health(
     capability_token_ttl: Duration,
     health: &CapabilityHealth,
 ) -> anyhow::Result<VisibleTools> {
-    visible_tool_list_with_agent_models(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, None).await
+    visible_tool_list_with_agent_models(pool, policy, ctx, builtins, capabilities, keyring, capability_token_ttl, health, None, None).await
 }
 
 /// `visible_tool_list_with_health`, plus the models the subagent offer may name (`(coordinator model, allowed models)`): a profile whose
@@ -754,6 +767,7 @@ pub async fn visible_tool_list_with_agent_models(
     capability_token_ttl: Duration,
     health: &CapabilityHealth,
     agent_models: Option<(&str, &[String])>,
+    sandbox: Option<super::sandbox::SandboxOffer<'_>>,
 ) -> anyhow::Result<VisibleTools> {
     let mut visible = Vec::new();
 
@@ -782,6 +796,10 @@ pub async fn visible_tool_list_with_agent_models(
     }
 
     visible.extend(super::agent::offer(pool, policy, ctx, agent_models).await?);
+
+    if let Some(offer) = sandbox {
+        visible.extend(super::sandbox::offer(pool, policy, ctx, offer).await?);
+    }
 
     let mut unavailable = Vec::new();
     if let Some(keyring) = keyring {
@@ -1116,6 +1134,7 @@ mod description_tests {
 
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -1771,6 +1790,7 @@ mod parallel_eligible_tests {
             description: "d".to_string(),
             input_schema: serde_json::json!({}),
             source: ToolSource::Registry(ToolManifestRow {
+                                             sandbox: None,
                 requires_approval,
                 parallel_safe,
                 user_services: false,

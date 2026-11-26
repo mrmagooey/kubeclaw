@@ -115,6 +115,8 @@ pub struct FakeJobRunner {
     grants: Mutex<Vec<(String, ServiceGrant)>>,
     /// The operator egress profiles this fake resolves tool calls against (default: none).
     egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    /// What `sandbox_network_ready` answers (default true; S18).
+    sandbox_network_ready: std::sync::atomic::AtomicBool,
     /// Per tool name: `run` enters each rendezvous in registration order (a `target` of 1 is a pure tracker); the last waits for its target.
     rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
     /// Per tool name: `run` answers only after the gate opened.
@@ -137,6 +139,7 @@ impl FakeJobRunner {
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
+            sandbox_network_ready: std::sync::atomic::AtomicBool::new(true),
             rendezvous: HashMap::new(),
             waits: HashMap::new(),
             opens: HashMap::new(),
@@ -172,6 +175,21 @@ impl FakeJobRunner {
     /// The highest number of Jobs of `tool` that were in flight together, by its first rendezvous (0 when none was set for it).
     pub fn in_flight_peak(&self, tool: &str) -> usize {
         self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
+    }
+
+    /// S18, the runner's own second lock: a `network: none` sandbox row is refused while the policy is not ready.
+    async fn require_sandbox_ready(&self, tool: &ToolManifestRow) -> anyhow::Result<()> {
+        let none = tool.sandbox.as_ref().is_some_and(|s| s.network == crate::jobs::SandboxNetwork::None);
+        if none && !JobRunner::sandbox_network_ready(self).await {
+            tracing::error!(tool = %tool.name, "sandbox network policy missing; refusing a network: none sandbox Job");
+            anyhow::bail!("{}", crate::jobs::SANDBOX_POLICY_MISSING);
+        }
+        Ok(())
+    }
+
+    /// Test hook: what `sandbox_network_ready` answers from now on.
+    pub fn set_sandbox_network_ready(&self, ready: bool) {
+        self.sandbox_network_ready.store(ready, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
@@ -327,7 +345,11 @@ impl FakeJobRunner {
 #[async_trait]
 impl JobRunner for FakeJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        self.egress.lock().unwrap().gate(&tool.name, &tool.image)
+        crate::jobs::k8s::egress_gate_of(&self.egress.lock().unwrap(), tool)
+    }
+
+    async fn sandbox_network_ready(&self) -> bool {
+        self.sandbox_network_ready.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn run(
@@ -339,6 +361,8 @@ impl JobRunner for FakeJobRunner {
         delegation: Option<&str>,
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
+        crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
+        self.require_sandbox_ready(tool).await?;
         let document = match (&tool.exec, &inv.exec_spec) {
             (Some(_), Some(spec)) => spec.clone(),
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
@@ -390,6 +414,8 @@ impl JobRunner for FakeJobRunner {
         identity: Option<&str>,
         services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
+        crate::jobs::check_sandbox_row(tool, services)?;
+        self.require_sandbox_ready(tool).await?;
         self.grants
             .lock()
             .unwrap()
@@ -489,6 +515,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,

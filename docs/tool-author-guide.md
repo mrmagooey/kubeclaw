@@ -691,3 +691,82 @@ Registering an interpreter is an operator decision with the consequences it impl
 1. Pick an image that contains `jq` at a known path (a `FROM scratch` image with one static binary is enough; the platform supplies the executor through the `kubeclaw-exec-install` init container).
 2. Register the manifest above with `kubeclaw-admin registry put tool --file jq_filter.json` and grant `invoke tool:jq_filter`.
 3. A call `{"filter": ".a", "input": "{\"a\": 5}", "raw": true}` runs `/usr/bin/jq -r .a` with the input on stdin and returns `5`. A filter of `-n` is refused (`argument filter may not start with "-"`) and no Job is created. A bad filter exits 3 or 5: the model gets `exit 3`, the stdout and the stderr tail, and can correct itself.
+
+## 14. Sandboxes (model-written commands)
+
+Spec: `docs/specs/2026-11-26-v2-sandbox-exec.md`. Sections 1 to 13 describe tools whose command the operator fixes. A **sandbox** is the other end of the range: the operator registers an image and a list of programs, and the model writes the command line (`argv`, optional `stdin`) itself, through ONE built-in tool, `kubeclaw/sandbox_exec`. Use it for open-ended work (convert this file, try this `jq` filter, fetch this URL with `wget`) where a template per question would be silly. Everything the model runs is bounded by what you register here, and by a human approval unless you decide otherwise.
+
+### Registering a sandbox
+
+Write a JSON file and register it with `kubeclaw-admin sandbox put --file box.json` (the grant is `admin:sandboxes`, admin; `sandbox get NAME`, `sandbox list` and `sandbox delete NAME` complete the set; the API is in `docs/ADMIN-API.md`, "Sandboxes"). `PUT` is an upsert and prints any `warnings` on stderr.
+
+```json
+{
+  "name": "box-jq",
+  "image": "registry.example/tools/jq-box@sha256:...",
+  "description": "jq and curl-less text tools for JSON files",
+  "commands": {"mode": "allowlist", "allow": ["/usr/bin/jq", "/bin/cat", "/bin/echo"]},
+  "network": "none",
+  "approval": "always",
+  "limits": {"timeout_seconds": 30, "memory": "256Mi"}
+}
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `name` | required | `^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$` (1 to 40 characters, ending alphanumeric so `sandbox-<name>` is a valid label value); the URL name must equal it. Also the policy resource `sandbox:<name>`. |
+| `image` | required | Pinned by digest, like a tool image. The `kubeclaw-exec-install` init container supplies the executor, so the image needs no wrapper (it may be `FROM scratch` plus the programs). |
+| `description` | required, not blank | What the model reads when it chooses a sandbox. |
+| `commands` | required | `{"mode": "allowlist", "allow": [...]}` (1 to 256 absolute paths) or `{"mode": "any"}`. |
+| `network` | `none` | `none`, `broker` or `profile` (below). |
+| `credentials` | `[]` | Broker credential ids the pod's token may use. Only with `network` `broker` or `profile`, and only with `approval: always`. A `tunnel` or verify-only catalog entry is refused. |
+| `runtime_class` | none | A Kubernetes RuntimeClass name (gVisor, Kata) for the pod. The operator provides the RuntimeClass. |
+| `limits` | see below | `timeout_seconds` (default 60, 1 to 3600), `cpu` (default `"1"`, at most 64), `memory` (default `"512Mi"`, at most 256Gi), `output_max_bytes` (default 262144, at most 1048576), `work_mib` (default 256). Quantities are Kubernetes quantities. |
+| `approval` | `always` | `always` or `never` (below). |
+| `run_as` | uid and gid 65532 | `{uid, gid}`, as for tools (section 2). Uid 0 and gid 0 are refused. |
+
+GET always returns the explicit defaults. A bad field is a `400` with `{code: "invalid_sandbox", field, message}`; `kubeclaw-admin` prints `sandbox rejected: <field>: <message>`.
+
+### Allowlist, `any` and basename resolution
+
+In **allowlist** mode the model's `argv[0]` must equal an entry, or be a bare name (no `/`) that matches exactly one entry's basename. A bare name is REPLACED by that absolute path before the approval and before execution, so the approver sees, and the Job runs, `/usr/bin/jq` and not `jq`. A bare name that matches none or several entries is refused with the list of allowed commands. In **any** mode `argv[0]` must be an absolute path (`use an absolute path; this sandbox has no PATH lookup`); there is no PATH search in either mode. Allowlist entries must be absolute paths with no whitespace, control or invisible formatting characters, no trailing slash and no empty, `.` or `..` segment, and may not repeat. There are no argument filters: the allowlist selects programs, never options. Other elements may hold any text except NUL; the executor's bounds apply (an element up to 131072 bytes, argv 1 MiB, stdin 4 MiB).
+
+### Interpreters, runners and the S5 guard
+
+An allowlisted shell or interpreter is effectively `any`: `/bin/sh -c`, `python3 -c`, `perl -e`, `awk`, `env`, `xargs`, `timeout` and `busybox` all run other programs, and so do `find -exec`, `sed` with `e`, `git` and many more that no list can enumerate. Registration therefore applies a guard (S5), keyed on the entry's basename with any trailing version suffix removed (`python3.11` and `node18` count): the list includes `sh`, `bash`, `dash`, `ash`, `zsh`, `ksh`, `busybox`, `python`, `python3`, `perl`, `ruby`, `node`, `deno`, `lua`, `php`, `awk`, `env`, `xargs`, `nohup`, `timeout`, `nice`, `sudo`, `su`, `chroot` and a few more. Consequences:
+
+- `commands.mode: any` is refused unless `approval` is `always` or `runtime_class` is set.
+- An allowlist holding such a program with `approval: never` is refused unless `runtime_class` is set.
+- With `approval: always` it is accepted and the PUT answers with a **warning**: the approval prompt is then the only control.
+- The list is best effort, not a boundary: a program NOT on it may still run other programs. Treat every allowlist as "these programs, and whatever they can start".
+
+### Network modes
+
+- **`none`** (default): no network, no DNS, no credentials, no token, no ServiceAccount. The pod is labelled `kubeclaw.io/sandbox: "none"` (and NOT `kubeclaw.io/workload`), and the shipped NetworkPolicy `kubeclaw-sandbox-deny` selects that label with no rules for both Egress and Ingress. The executor needs no network: stdin and stdout travel through the API server (`pods/attach`, `pods/log`). **It fails closed:** before every `none` dispatch the coordinator reads that policy by name (cached 30 s when present, 5 s when missing); if it is missing the call is refused (`the sandbox network policy is missing`, logged at ERROR) and `none` sandboxes disappear from the tool's list. With `KUBECLAW_JOB_RUNNER=none` the same applies. **CNI caveat:** the guarantee is "no egress while the policy exists AND the cluster's CNI enforces NetworkPolicy", exactly as for every other KubeClaw workload policy. On a CNI that ignores NetworkPolicy the pod has open egress. Verify enforcement (INSTALL, "Operating sandboxes").
+- **`broker`**: the pod is a normal workload (`kubeclaw.io/workload: "true"`): egress to the broker and restricted DNS only, plus a token scoped to `credentials`, as for a tool.
+- **`profile`**: as `broker`, plus the operator binds the sandbox in the egress profiles file under the name **`sandbox:<name>`** with the sandbox's exact image (no tool name can contain a colon, so the binding cannot collide with a tool). Without a binding, or with a different image, calls are refused; the PUT warns about both. A profile's own `requires_approval` adds the approval gate even under `approval: never`. See INSTALL, "Operating egress profiles".
+
+### Approval: `always` and `never`
+
+`approval: always` (the default) holds EVERY call of the sandbox until the user who started the turn answers `/approve CODE` in the channel (or decides in the approval UI), like a tool with `requires_approval` (section 12 and `docs/INSTALL.md`). What the approver sees is the canonical string of the call: `{sandbox, argv (the resolved argv, with the absolute path), stdin, cwd, timeout_seconds, settings}` where `settings` is `{image, network, credentials, runtime_class, approval}` of the sandbox AS IT WAS WHEN THE TURN LISTED IT. The approval wire `source` is `sandbox`. The approval covers the sandbox settings, including `run_as`, the limits and the commands, so editing the sandbox forces a fresh approval. The Job runs from the same snapshot that was approved; if the sandbox row was deleted or changed in between, the call is refused (`no such sandbox`, `the sandbox changed; ask again`) and the model asks again. Limitation, stated plainly: every call prompts, so iterative work is slow. `approval: never` leaves the `invoke sandbox:<name>` grant as the only check; it is refused for credentials and, without a `runtime_class`, for interpreters and `any` (above). Only the first two modes exist: `first_use_per_conversation` and `pattern` are deferred.
+
+### What the model sees and gets
+
+One tool, `kubeclaw/sandbox_exec`, input `{sandbox, argv, stdin?, cwd?, timeout_seconds?}`; `sandbox` is an enum of the sandboxes this turn may use and the description lists each one's description and allowed commands (20 at most per sandbox, then `and N more`). At most 16 sandboxes are offered per turn, by name order; registering a 17th warns. The result is the executor's, as in section 13: stdout on exit 0; a call's command gets about 90% of the timeout (the executor keeps a margin of max(5 s, 10%) for startup and teardown); otherwise an `isError` result with `exit <n>`, stdout and a stderr tail.
+
+- **Ephemeral `/work`.** The command runs in `/work` (an emptyDir of `limits.work_mib`, capped by `KUBECLAW_TOOL_SCRATCH_MAX_MIB`; `HOME=/work`; `/tmp` is separate scratch). Everything written there is LOST when the call ends: only stdout and stderr return, so a command must print what the model needs. An explicit `cwd` must be absolute and lexically under `/work` or `/tmp` (no `..`). There is no attachments workspace; input travels as `stdin` (up to 4 MiB).
+- **Limits and clamping.** The call's `timeout_seconds` may lower the sandbox's timeout, never raise it. `work_mib` above the operator ceiling is clamped (the PUT warns). The pod has the hardened tool security context (non-root, read-only root, all capabilities dropped, RuntimeDefault seccomp, no ServiceAccount token); there is no per-pod PID limit in the pod spec (use the kubelet's `podPidsLimit`).
+- **Guards see the argv before basename resolution.** An `on_tool_call` guard (and the sandbox hook payload) carries the model's `argv` as sent, so a guard that denies `/bin/rm` must also deny the bare `rm`, which is resolved to `/bin/rm` only afterwards.
+- **Listing is bounded.** Offering the tool makes at most 64 authorization checks (names in order); a principal granted only sandboxes beyond the 64th name sees none. An error while offering fails soft: the sandbox tool is simply not offered that turn.
+- **Messages.** A call too large to show in the approval prompt is refused with `this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)`; an `argv[0]` echoed in a refusal is cut at 200 characters. Sandbox pods set `enableServiceLinks: false`.
+- **Background subagent runs.** A background run whose parent turn had a user keeps `approval: never` sandboxes available (no approval is needed); `approval: always` sandboxes park for that user as in section 5p.
+- **Calls run one at a time** within one model reply.
+
+### Switches and grants
+
+- **Off switch.** `KUBECLAW_SANDBOX_EXEC` (default `false`): while it is not `true` no sandbox tool is offered anywhere. The admin routes still work, so you can prepare sandboxes first.
+- **A user must be present.** The tool is offered only in a turn where an approval is reachable, whatever the sandbox's `approval` mode: scheduled turns, background tasks, capability-started runs and runs whose parent had no user never get it. A subagent profile gets it only if its `tools` names `kubeclaw/sandbox_exec` exactly (`"*"` never selects it).
+- **Grants.** The permission is `invoke sandbox:<name>` (or `invoke sandbox:*`). It is a separate resource kind, so `tool:*` and `capability:*` never match it, and `admin:sandboxes` neither implies it nor is implied by it. The grant must hold for the user AND the channel instance (and pass the trust cap), like any permission; the model's list shows only sandboxes the turn is authorized for.
+- **The cap.** At most 16 sandboxes are offered per turn; keep the registry small.
+
+Risks that follow from this design are PROJECT-STATE risks 352 to 359.

@@ -1908,8 +1908,8 @@ fn manifest_accepts_include_rich_and_refuses_a_non_boolean() {
 }
 
 #[test]
-fn on_tool_result_args_accept_all_four_sources_with_and_without_content() {
-    for source in ["builtin", "registry", "capability", "task"] {
+fn on_tool_result_args_accept_all_five_sources_with_and_without_content() {
+    for source in ["builtin", "registry", "capability", "sandbox", "task"] {
         let v = json!({"tool": "echo__echo", "source": source, "is_error": false, "turn_kind": "inbound"});
         assert!(
             validate(SchemaKind::HookOnToolResultArgs, &v).is_ok(),
@@ -2365,6 +2365,7 @@ fn on_tool_call_args_accept_the_documented_shapes_and_refuse_drift() {
     };
     assert!(ok(base("builtin")));
     assert!(ok(base("registry")));
+    assert!(ok(base("sandbox")), "a kubeclaw/sandbox_exec call");
     let cap = with(with(base("capability"), "capability", json!("c")), "raw_tool", json!("r"));
     assert!(ok(cap.clone()));
     for kind in ["inbound", "scheduled", "task_result", "agent_run"] {

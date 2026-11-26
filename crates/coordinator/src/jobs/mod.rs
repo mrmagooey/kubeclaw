@@ -17,6 +17,11 @@ use serde::{Deserialize, Serialize};
 /// Env names the coordinator reserves on a tool Job (spec §3.9): the delegation token under
 /// its two names, the embeddings and chat gateway URLs and the attachments gateway URL. A resolved `base_url_envs` naming one
 /// is refused at run time and, for `uses.llm`/`uses.embeddings`/`uses.chat`/`uses.attachments` tools, at registration.
+/// The two fixed `stderr_tail` texts of a sandbox Job the runner itself refused (its second lock); `turn::sandbox::result_outcome` counts
+/// them as `refused`. The readiness text is the one the turn layer's first lock also uses (`the sandbox network policy is missing`).
+pub const SANDBOX_REFUSED: &str = "the sandbox call was refused";
+pub const SANDBOX_POLICY_MISSING: &str = "the sandbox network policy is missing";
+
 pub const RESERVED_DELEGATION_ENVS: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "KUBECLAW_DELEGATION_TOKEN",
@@ -91,6 +96,48 @@ pub struct ToolManifestRow {
     /// of falling back to the wrapper path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<serde_json::Value>,
+    /// docs/specs/2026-11-26-v2-sandbox-exec.md S11: `Some` = the in-memory synthetic row of a sandbox call (never stored). A
+    /// sandbox Job is an exec Job (`exec` is also set) plus the sandbox behaviour in `jobs/k8s.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxJob>,
+}
+
+/// S6: the network mode of a sandbox Job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxNetwork {
+    None,
+    Broker,
+    Profile,
+}
+
+impl SandboxNetwork {
+    /// The `kubeclaw.io/sandbox` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxNetwork::None => "none",
+            SandboxNetwork::Broker => "broker",
+            SandboxNetwork::Profile => "profile",
+        }
+    }
+}
+
+/// S11/S18: what the runner needs to know about a sandbox call beyond the exec row. The row's `name` is the label-safe
+/// `sandbox-<name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxJob {
+    /// The sandbox's registered name.
+    pub name: String,
+    /// Which network posture the pod gets: `none` (denied by the base NetworkPolicy, no token or gateway), `broker` (through
+    /// the egress broker with a token) or `profile` (an operator egress profile bound to `egress_name`).
+    pub network: SandboxNetwork,
+    /// `sandbox:<name>`: the name `egress_for`/`egress_gate` resolve against (never a tool name).
+    pub egress_name: String,
+    /// The pod's `runtimeClassName` (e.g. a gVisor class); `None` leaves the cluster default.
+    pub runtime_class: Option<String>,
+    /// MiB of the `/work` emptyDir. Must be at least 1 (`check_sandbox_row`); the runner clamps it to the operator scratch
+    /// ceiling (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`) when building the Job.
+    pub work_mib: u32,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -206,6 +253,42 @@ pub struct ServiceGrant {
     pub per_user_names: Vec<String>,
 }
 
+/// S6/S11: the checks every runner makes on a sandbox row before spawning. A sandbox is an exec Job with no workspace; a
+/// `network: none` sandbox carries no credentials, delegation, identity, services or gateway access at all. The turn layer builds
+/// such rows empty, so this is the runner's own enforcement, not a convention.
+pub(crate) fn check_sandbox_row(tool: &ToolManifestRow, services: &ServiceGrant) -> anyhow::Result<()> {
+    let Some(sb) = &tool.sandbox else { return Ok(()) };
+    if tool.name != format!("sandbox-{}", sb.name) {
+        anyhow::bail!("sandbox '{}' is carried by a row named '{}', not 'sandbox-{}'", sb.name, tool.name, sb.name);
+    }
+    if sb.egress_name != format!("sandbox:{}", sb.name) {
+        anyhow::bail!("sandbox '{}' has egress name '{}', not 'sandbox:{}'", sb.name, sb.egress_name, sb.name);
+    }
+    if sb.work_mib < 1 {
+        anyhow::bail!("sandbox '{}' has a work volume of 0 MiB; it must be at least 1", sb.name);
+    }
+    if tool.exec.is_none() {
+        anyhow::bail!("sandbox '{}' has no executor marker (exec); a sandbox row is always an exec row", sb.name);
+    }
+    if tool.needs_workspace {
+        anyhow::bail!("sandbox '{}' asks for a workspace; sandbox rows never have one", sb.name);
+    }
+    if sb.network == SandboxNetwork::None {
+        let offending = [
+            (!tool.credentials.is_empty(), "credentials"),
+            (tool.uses != Default::default(), "uses"),
+            (tool.user_services, "user_services"),
+            (tool.background_reporting, "background_reporting"),
+            (!services.is_empty() || !services.per_user_names.is_empty(), "services"),
+            (tool.identity_claims.is_some(), "identity_claims"),
+        ];
+        if let Some((_, what)) = offending.iter().find(|(bad, _)| *bad) {
+            anyhow::bail!("sandbox '{}' has network: none but declares {what}; a none sandbox has no token or gateway access", sb.name);
+        }
+    }
+    Ok(())
+}
+
 impl ServiceGrant {
     pub fn is_empty(&self) -> bool {
         self.descriptors.is_empty() && self.service_ids.is_empty() && self.envs.is_empty()
@@ -251,6 +334,12 @@ pub enum DeleteOutcome {
 
 #[async_trait]
 pub trait JobRunner: Send + Sync {
+    /// S18: whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
+    /// `false` (fail closed) for any runner that does not implement it.
+    async fn sandbox_network_ready(&self) -> bool {
+        false
+    }
+
     /// A plain `async fn`, not something that reserves a thread: the
     /// concurrency model is that the calls of a turn run one after another
     /// unless the operator opted them in (`parallel_safe`), in which case
@@ -449,6 +538,7 @@ mod tests {
 
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,

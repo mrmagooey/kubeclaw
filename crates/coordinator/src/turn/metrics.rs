@@ -22,6 +22,8 @@ pub enum ToolSourceLabel {
     Capability,
     Registry,
     Builtin,
+    /// `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md S14).
+    Sandbox,
     Unknown,
 }
 impl ToolSourceLabel {
@@ -30,6 +32,7 @@ impl ToolSourceLabel {
             ToolSourceLabel::Capability => "capability",
             ToolSourceLabel::Registry => "registry",
             ToolSourceLabel::Builtin => "builtin",
+            ToolSourceLabel::Sandbox => "sandbox",
             ToolSourceLabel::Unknown => "unknown",
         }
     }
@@ -91,6 +94,7 @@ pub fn source_label(source: &ToolSource) -> ToolSourceLabel {
     match source {
         ToolSource::Capability { .. } => ToolSourceLabel::Capability,
         ToolSource::Registry(_) => ToolSourceLabel::Registry,
+        ToolSource::Sandbox(_) => ToolSourceLabel::Sandbox,
         // The outer subagent tools report as built-ins (subagents spec P5).
         ToolSource::Builtin(_) | ToolSource::Agent { .. } => ToolSourceLabel::Builtin,
     }
@@ -268,6 +272,7 @@ mod tests {
             (ToolSourceLabel::Capability, "capability"),
             (ToolSourceLabel::Registry, "registry"),
             (ToolSourceLabel::Builtin, "builtin"),
+            (ToolSourceLabel::Sandbox, "sandbox"),
             (ToolSourceLabel::Unknown, "unknown"),
         ] {
             assert_eq!(l.as_str(), s);

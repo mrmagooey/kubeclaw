@@ -2805,3 +2805,54 @@ async fn agent_profile_cli_roundtrip() {
     assert!(!missing.status_ok && missing.stderr.contains("no agent run"), "{}", missing.stderr);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `sandbox put/get/list/delete` round-trip through the real binary (docs/specs/2026-11-26-v2-sandbox-exec.md S1); a registration
+/// warning goes to stderr (never stdout), and a refused manifest's field message reaches the CLI's error output.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sandbox_put_get_list_delete_round_trips_with_warnings_on_stderr() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:sandboxes").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(&["--url", &url, "login", "--username", "admin", "--password", "admin password 123"], None);
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let write = |v: serde_json::Value| {
+        let p = std::env::temp_dir().join(format!("kubeclaw-admin-cli-sandbox-{}.json", Uuid::new_v4()));
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    };
+    let image = "ghcr.io/x/box@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let file = write(serde_json::json!({
+        "name": "shellbox", "image": image, "description": "a shell box",
+        "commands": {"mode": "allowlist", "allow": ["/bin/sh", "/bin/cat"]}
+    }));
+    let put = run_cli(&["--url", &url, "sandbox", "put", "--file", file.to_str().unwrap(), "--token", &token], None);
+    assert!(put.status_ok, "sandbox put must exit 0: {}", put.stderr);
+    assert!(put.stderr.contains("warning:") && put.stderr.contains("/bin/sh"), "the interpreter warning is on stderr: {}", put.stderr);
+    assert!(!put.stdout.contains("warning"), "stdout stays clean: {}", put.stdout);
+
+    let get = run_cli(&["--url", &url, "sandbox", "get", "shellbox", "--token", &token], None);
+    assert!(get.status_ok, "{}", get.stderr);
+    assert!(get.stdout.contains("shellbox") && get.stdout.contains("512Mi"), "defaults are shown: {}", get.stdout);
+    let list = run_cli(&["--url", &url, "sandbox", "list", "--token", &token], None);
+    assert!(list.status_ok && list.stdout.contains("shellbox"), "{}", list.stdout);
+
+    let bad = write(serde_json::json!({
+        "name": "badbox", "image": image, "description": "x", "approval": "never",
+        "commands": {"mode": "allowlist", "allow": ["/bin/sh"]}
+    }));
+    let refused = run_cli(&["--url", &url, "sandbox", "put", "--file", bad.to_str().unwrap(), "--token", &token], None);
+    assert!(!refused.status_ok);
+    assert!(refused.stderr.contains("shell or interpreter"), "{}", refused.stderr);
+
+    let del = run_cli(&["--url", &url, "sandbox", "delete", "shellbox", "--token", &token], None);
+    assert!(del.status_ok, "{}", del.stderr);
+    let after = run_cli(&["--url", &url, "sandbox", "get", "shellbox", "--token", &token], None);
+    assert!(!after.status_ok);
+    for p in [file, bad] {
+        let _ = std::fs::remove_file(p);
+    }
+}

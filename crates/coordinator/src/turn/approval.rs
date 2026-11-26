@@ -302,12 +302,21 @@ pub fn gated(source: &ToolSource) -> bool {
         ToolSource::Builtin(_) => false,
         // The outer call is never gated (profile authorization is its gate); a run's inner calls exclude every gated tool (Q6/Q7).
         ToolSource::Agent { .. } => false,
+        // Tool level, no arguments: conservative (docs/specs/2026-11-26-v2-sandbox-exec.md S16). `effective_tools` drops the tool when no
+        // approval is reachable; whether a CALL is gated is `gated_with` on the call's own entry.
+        ToolSource::Sandbox(_) => true,
     }
 }
 
 /// `gated`, ORed with the operator egress profile's `requires_approval` (P9). The flag applies to registry tools only.
+///
+/// A sandbox call is decided per call (S16): `source` is then the snapshot NARROWED to the called sandbox (`SandboxSnapshot::only`), and the
+/// call is gated when that entry says `approval: always` or its bound egress profile requires approval.
 pub fn gated_with(source: &ToolSource, profile_requires_approval: bool) -> bool {
-    gated(source) || (profile_requires_approval && matches!(source, ToolSource::Registry(_)))
+    match source {
+        ToolSource::Sandbox(snapshot) => profile_requires_approval || snapshot.entries.values().any(|e| e.approval_always),
+        _ => gated(source) || (profile_requires_approval && matches!(source, ToolSource::Registry(_))),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -531,6 +540,8 @@ pub fn approval_source(source: &ToolSource, agent_profile: Option<&str>, attachm
         // name (from the AgentAdmission, never the raw arguments); absent when the call reached the gate without one.
         // Spelled out per variant: a new source must choose here.
         ToolSource::Builtin(_) => serde_json::json!({"kind": "registry"}),
+        // `kubeclaw/sandbox_exec` (S16): the source kind is `sandbox`; the approval UI renders it as text.
+        ToolSource::Sandbox(_) => serde_json::json!({"kind": "sandbox"}),
         ToolSource::Agent { .. } => {
             let mut v = serde_json::json!({"kind": "agent"});
             if let Some(profile) = agent_profile {
@@ -573,6 +584,16 @@ pub fn approval_reasons(
         ToolSource::Capability { .. } => {
             if gated(source) {
                 out.push(serde_json::json!({"kind": "approval_tools"}));
+            }
+        }
+        // S16: `sandbox_approval` whenever the call is statically gated (its sandbox says `always`, or a bound profile requires approval),
+        // which `ApprovalKey::stored` reads as "decided per call"; `egress_profile` beside it when the profile is the reason or one of them.
+        ToolSource::Sandbox(_) => {
+            if gated_with(source, profile_requires_approval) {
+                out.push(serde_json::json!({"kind": "sandbox_approval"}));
+            }
+            if profile_requires_approval {
+                out.push(serde_json::json!({"kind": "egress_profile"}));
             }
         }
         ToolSource::Builtin(_) | ToolSource::Agent { .. } => {}
@@ -1040,7 +1061,9 @@ impl ApprovalKey {
     /// The key of a stored request (P10): by tool when its reasons name a static gate (any reason that is not a `guard_ask`), else by
     /// tool and the stored digest. Equal to [`ApprovalKey::live`] for the call that raised the request.
     pub fn stored(tool: &str, arguments_sha256: &str, reasons: &Value) -> Self {
-        let static_gate = reasons.as_array().is_some_and(|rs| rs.iter().any(|r| r["kind"].as_str().is_some_and(|k| k != "guard_ask")));
+        let kinds = || reasons.as_array().into_iter().flatten().filter_map(|r| r["kind"].as_str());
+        // A sandbox call is decided per call, however it is gated (S16): the live key of a `Sandbox` source is always the per-call one.
+        let static_gate = kinds().any(|k| k != "guard_ask") && !kinds().any(|k| k == "sandbox_approval");
         if static_gate {
             ApprovalKey::Tool(tool.to_string())
         } else {
@@ -1287,6 +1310,50 @@ mod tests {
             assert_eq!(ApprovalKey::stored("x", &digest, &reasons), ApprovalKey::stored("x", "other", &reasons));
         }
         assert_ne!(ApprovalKey::stored("x", &digest, &guard), ApprovalKey::Tool("x".into()));
+    }
+
+    fn sandbox_source(always: bool) -> ToolSource {
+        use crate::turn::sandbox::{Commands, Limits, SandboxEntry, SandboxSnapshot};
+        let entry = SandboxEntry {
+            name: "box".into(),
+            description: "d".into(),
+            approval_always: always,
+            network: crate::jobs::SandboxNetwork::None,
+            credentials: vec![],
+            runtime_class: None,
+            image: "i".into(),
+            commands: Commands::Any,
+            limits: Limits { timeout_seconds: 60, cpu: "1".into(), memory: "1Gi".into(), output_max_bytes: 1, work_mib: 1 },
+            run_as: None,
+            profile_requires_approval: false,
+        };
+        ToolSource::Sandbox(SandboxSnapshot { entries: [("box".to_string(), entry)].into() })
+    }
+
+    #[test]
+    fn a_sandbox_source_is_gated_at_tool_level_and_per_call_by_its_entry() {
+        assert!(gated(&sandbox_source(false)), "tool level is conservative");
+        assert!(gated_with(&sandbox_source(true), false));
+        assert!(!gated_with(&sandbox_source(false), false));
+        assert!(gated_with(&sandbox_source(false), true), "a bound profile that requires approval gates the call");
+        assert_eq!(approval_source(&sandbox_source(true), None, None), serde_json::json!({"kind": "sandbox"}));
+    }
+
+    #[test]
+    fn sandbox_reasons_make_the_stored_key_the_per_call_key_like_the_live_one() {
+        let args = "{\"a\":1}";
+        let digest = arguments_sha256(args);
+        for (always, profile, asked) in [(true, false, false), (false, true, false), (true, true, false), (true, false, true), (false, false, true)] {
+            let src = sandbox_source(always);
+            let ask = [("g", None)];
+            let reasons = approval_reasons(&src, profile, if asked { &ask } else { &[] });
+            let kinds: Vec<&str> = reasons.as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect();
+            assert_eq!(kinds.contains(&"sandbox_approval"), always || profile, "{kinds:?}");
+            assert_eq!(kinds.contains(&"egress_profile"), profile, "{kinds:?}");
+            // The live key of a sandbox call is always the per-call one (the gate passes `statically_gated = false` for this source).
+            assert_eq!(ApprovalKey::live(false, "kubeclaw/sandbox_exec", args), ApprovalKey::stored("kubeclaw/sandbox_exec", &digest, &reasons), "{kinds:?}");
+            assert_ne!(ApprovalKey::stored("kubeclaw/sandbox_exec", &digest, &reasons), ApprovalKey::Tool("kubeclaw/sandbox_exec".into()));
+        }
     }
 
     #[test]
@@ -1635,6 +1702,7 @@ mod tests {
 
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
+            sandbox: None,
             requires_approval,
             parallel_safe: false,
             user_services: false,
@@ -1947,6 +2015,7 @@ mod tests {
     #[test]
     fn source_and_reasons_follow_the_spec() {
         let src = ToolSource::Registry(crate::jobs::ToolManifestRow {
+                                           sandbox: None,
             requires_approval: false,
             parallel_safe: false,
             user_services: false,

@@ -357,6 +357,8 @@ pub struct TurnControl {
     tool_concurrency: usize,
     /// `KUBECLAW_TOOL_RATIONALE`: whether tool definitions sent to the model carry `kubeclaw_rationale`.
     tool_rationale: bool,
+    /// `KUBECLAW_SANDBOX_EXEC`: whether `kubeclaw/sandbox_exec` is offered (docs/specs/2026-11-26-v2-sandbox-exec.md S13).
+    sandbox_exec: bool,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
 }
@@ -442,6 +444,7 @@ impl TurnControl {
             code_generator: super::approval::generate_code,
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
+            sandbox_exec: false,
             agent_run_limits: AgentRunLimits::default(),
         }
     }
@@ -460,6 +463,7 @@ impl TurnControl {
             })
             .with_tool_concurrency(config.turn_tool_concurrency)
             .with_tool_rationale(config.tool_rationale)
+            .with_sandbox_exec(config.sandbox_exec)
             .with_agent_run_limits(AgentRunLimits {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
@@ -490,6 +494,16 @@ impl TurnControl {
 
     pub fn tool_rationale(&self) -> bool {
         self.tool_rationale
+    }
+
+    /// Sets whether `kubeclaw/sandbox_exec` may be offered (`KUBECLAW_SANDBOX_EXEC`, default off).
+    pub fn with_sandbox_exec(mut self, on: bool) -> Self {
+        self.sandbox_exec = on;
+        self
+    }
+
+    pub fn sandbox_exec(&self) -> bool {
+        self.sandbox_exec
     }
 
     /// Sets how long a tool-approval request stays pending (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`).

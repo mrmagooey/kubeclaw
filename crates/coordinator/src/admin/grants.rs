@@ -20,6 +20,7 @@ pub const ADMIN_RESOURCES: &[&str] = &[
     "quota",
     "registration",
     "roles",
+    "sandboxes",
     "schedules",
     "secrets",
     "services",

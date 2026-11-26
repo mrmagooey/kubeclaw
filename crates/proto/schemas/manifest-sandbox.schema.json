@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SandboxManifest",
+  "description": "A sandbox the model may run commands in through kubeclaw/sandbox_exec (docs/specs/2026-11-26-v2-sandbox-exec.md). Omitted limits, network, approval and credentials take their defaults at registration.",
+  "type": "object",
+  "required": ["name", "image", "description", "commands"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$" },
+    "image": { "type": "string", "pattern": "^[^\\s]+@sha256:[a-f0-9]{64}$" },
+    "description": { "type": "string", "minLength": 1, "maxLength": 1000 },
+    "commands": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "description": "\"allowlist\" or \"any\"; the registration route reports anything else." },
+        "allow": { "type": "array", "items": { "type": "string", "maxLength": 4096 } }
+      },
+      "required": ["mode"],
+      "description": "{\"mode\": \"allowlist\", \"allow\": [1..=256 absolute command paths]} or {\"mode\": \"any\"}. The registration route owns the detailed diagnostics. See the sandbox guide for the risks of interpreters and `any`."
+    },
+    "network": { "enum": ["none", "broker", "profile"], "description": "Default none." },
+    "credentials": { "type": "array", "maxItems": 64, "items": { "type": "string", "pattern": "^[a-z0-9][a-z0-9-]{0,62}$" }, "description": "Only with network broker or profile; never with approval never." },
+    "runtime_class": { "type": "string", "maxLength": 253, "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", "description": "A Kubernetes RuntimeClass name (a DNS-1123 subdomain)." },
+    "limits": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "timeout_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "description": "Default 60." },
+        "cpu": { "type": "string", "description": "A Kubernetes quantity, at most 64 cores. Default \"1\"." },
+        "memory": { "type": "string", "description": "A Kubernetes quantity, at most 256Gi. Default \"512Mi\"." },
+        "output_max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "Default 262144." },
+        "work_mib": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "MiB of /work scratch. Default 256; capped by the operator's KUBECLAW_TOOL_SCRATCH_MAX_MIB." }
+      }
+    },
+    "approval": { "enum": ["always", "never"], "description": "Default always." },
+    "run_as": {
+      "type": "object", "additionalProperties": false, "required": ["uid", "gid"],
+      "properties": {
+        "uid": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+        "gid": { "type": "integer", "minimum": 1, "maximum": 2147483647 }
+      },
+      "description": "Run as this non-root uid and gid. Default 65532:65532."
+    }
+  }
+}
