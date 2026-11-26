@@ -83,3 +83,26 @@ default; reuse cycle 1's executor and Job path; YAGNI; cycle 3 (a warm per-conve
   `box-broker` (the control that proves the Service is reachable); deleting the deny policy makes `box-none` calls refused
   within 30 s, and restoring it re-enables them; docs pins. The e2e clusters run Cilium, which enforces NetworkPolicy
   (existing egress-profile e2e tests rely on it).
+
+## 6. Implementation notes
+
+Decisions made while implementing, where the table above left room (Tasks 1 to 4).
+
+Registry (`crates/store/src/sandbox.rs`, `admin/sandbox_routes.rs`):
+
+- **Error shape.** Every registration refusal is a `400` `{code: "invalid_sandbox", field, message}`; `field` is the dotted manifest path (`commands.allow`, `limits.cpu`, `credentials`), derived from the schema error's JSON pointer when the schema refused it. `kubeclaw-admin` prints `sandbox rejected: <field>: <message>`. Integer limits are checked before the schema, so `300.0` or a string is refused, never defaulted.
+- **Interpreter normaliser.** An allowlist entry counts as an interpreter when its basename, or the basename minus a trailing version suffix (digits, dots, then `-` or `_`: `python3.11`, `node18`, `perl-5.36`), is in `INTERPRETERS`. The list is wider than S5's first draft (shells, `busybox`, the common scripting languages, `awk`, and the runners `env`, `xargs`, `nohup`, `timeout`, `nice`, `sudo`, `su`, `chroot`, `setsid`, `stdbuf`). It is documented as best effort, not a boundary.
+- **Allowlist entry rules.** Absolute paths only; no whitespace, control or invisible formatting characters; no trailing slash; no empty, `.` or `..` segment; no duplicates; 1 to 256 entries; `mode: any` takes no `allow`; an unknown key under `commands` is refused.
+- **Credentials.** Refused with `network: none` (a none sandbox holds none), refused under `approval: never`, resolved against the broker catalog and operator services, and a tunnel or verify-only entry is refused; duplicates are refused.
+- **Defaults are stored.** The PUT applies `approval: always`, `network: none` and the full limits object, so GET never shows an absent default. `work_mib` above the operator ceiling is stored as given and warned about (clamped at run time).
+- **Warnings** carry the interpreter-under-`always` case, the 16-sandbox cap, the work ceiling and both egress-binding cases (no binding, image mismatch) for `network: profile`.
+
+Jobs (`crates/coordinator/src/jobs/mod.rs`, `jobs/k8s.rs`):
+
+- **`check_sandbox_row`** runs in every runner before a sandbox row is spawned: the row must carry the executor marker, must not ask for a workspace, and a `network: none` row must carry no credentials, delegation, identity, services or gateway access at all.
+- **No token for `none`.** The runner mints nothing and creates no token Secret for a `none` sandbox, whatever the caller passed; the pod carries `kubeclaw.io/sandbox: "none"`, `kubeclaw.io/source: sandbox` and no `kubeclaw.io/workload`.
+- **`ReadyCache` TTLs.** `sandbox_network_ready` caches the by-name `get` of `kubeclaw-sandbox-deny` for 30 s when it exists and 5 s when it does not or the read failed or timed out (5 s timeout); both failures are logged at ERROR and fail closed. A trait default of `false` keeps any other runner closed.
+- **Profile unbound is refused at spawn.** `network: profile` resolves its profile under `sandbox:<name>`; with no binding the Job is refused before anything is created (`sandbox '<name>' has network: profile but no egress profile binds 'sandbox:<name>'`). A profile bound to a tool of the same bare name does not satisfy it, and `none` and `broker` sandboxes never apply a profile.
+- **`/work`.** A disk-backed emptyDir mounted read-write after every existing volume, `HOME=/work`, `runtimeClassName` from `runtime_class`.
+
+e2e (`e2e/tests/sandbox_exec.rs`): the fixture image `tool-sandbox-fixture:e2e` is alpine with busybox applets; the overlay sets `KUBECLAW_SANDBOX_EXEC=true` for the e2e coordinator (no other suite grants a sandbox, so nothing else changes). The policy-deletion case allows up to 45 s for the 30 s positive cache and restores the policy in a Drop guard.

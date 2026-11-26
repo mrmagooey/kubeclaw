@@ -139,6 +139,13 @@ ENTRYPOINT ["/usr/local/bin/tool-slow"]
 FROM scratch AS tool-exec-fixture
 COPY --from=builder-musl /out/echo-args /echo-args
 
+# The sandbox-exec fixture (docs/specs/2026-11-26-v2-sandbox-exec.md section 5): alpine's busybox supplies /bin/cat, /bin/echo and
+# /usr/bin/wget (busybox applets as symlinks; the links are asserted below so a base-image change fails the build, not a test).
+# The `kubeclaw-exec-install` init container supplies the executor. Alpine 3.20 here is only a userland for the e2e fixture.
+FROM alpine:3.20 AS tool-sandbox-fixture
+RUN test -e /bin/cat && test -e /bin/echo && test -e /usr/bin/wget
+USER 65532:65532
+
 FROM gcr.io/distroless/static-debian12:nonroot AS fake-llm
 COPY --from=builder-musl /out/fake-llm /usr/local/bin/fake-llm
 USER nonroot:nonroot

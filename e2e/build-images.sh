@@ -50,6 +50,7 @@ IMAGES=(
   "tool-workspace-read:e2e=tool-workspace-read"
   "tool-slow:e2e=tool-slow"
   "tool-exec-fixture:e2e=tool-exec-fixture"
+  "tool-sandbox-fixture:e2e=tool-sandbox-fixture"
   "fake-llm:e2e=fake-llm"
   "capability-echo:e2e=capability-echo"
   "capability-summarise:e2e=capability-summarise"
