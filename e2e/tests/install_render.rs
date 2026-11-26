@@ -1631,8 +1631,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("362. **")),
-        "unexpected risk 362: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs)"
+        !doc.lines().any(|l| l.starts_with("369. **")),
+        "unexpected risk 369: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs)"
     );
 }
 
@@ -2005,4 +2005,46 @@ fn metrics_component_composes_with_single_namespace_without_touching_its_policy(
     assert!(!rendered.contains("\nkind: ClusterRole\n"), "single-namespace still applies");
     let coord = doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("coordinator-egress");
     assert!(!coord.contains("kubeclaw.io/capability-namespace"), "{coord}");
+}
+
+// ---- v2 warm sandboxes: the opt-in RBAC component (deploy/components/warm-sandboxes) ----
+
+/// Like `render_metrics_overlay`, plus a `namespace:` so the Role and binding are namespaced as they are when an overlay includes the component.
+fn render_warm_overlay(name: &str, components: &[&str]) -> String {
+    let dir = repo_root().join("e2e/target").join(format!("render-{name}-{}", std::process::id()));
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    let mut k = String::from("namespace: warm-ns\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
+    for c in components {
+        k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
+    }
+    std::fs::write(dir.join("kustomization.yaml"), k).expect("write fixture");
+    kustomize(&format!("e2e/target/render-{name}-{}", std::process::id()))
+}
+
+#[test]
+fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace() {
+    for (name, components) in [
+        ("warm", vec!["warm-sandboxes"]),
+        ("warm-single-ns", vec!["warm-sandboxes", "single-namespace"]),
+    ] {
+        let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
+        let rendered = render_warm_overlay(name, &components);
+        let docs = render_docs(&rendered);
+        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-warm-sandboxes").expect("the warm Role");
+        assert!(role.contains("namespace: warm-ns"), "{role}");
+        for needle in ["- pods\n", "- pods/exec\n", "- create\n", "- delete\n", "- get"] {
+            assert!(role.contains(needle), "role lacks {needle:?}: {role}");
+        }
+        assert!(!role.contains("secrets") && !role.contains("'*'") && !role.contains("- '*'"), "{role}");
+        let binding = doc_of(&docs, "RoleBinding", "kubeclaw-coordinator-warm-sandboxes").expect("the warm RoleBinding");
+        assert!(binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"), "{binding}");
+        // The component adds the Role and the binding and nothing else, and the default render has neither.
+        assert_eq!(rendered.matches("kubeclaw-coordinator-warm-sandboxes").count(), 3, "Role + RoleBinding names and roleRef");
+        assert!(!base.contains("warm-sandboxes"), "a render without the component carries no warm RBAC");
+        assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
+        if components.contains(&"single-namespace") {
+            assert!(!rendered.contains("\nkind: ClusterRole\n"), "the component must not bring cluster-scoped RBAC");
+        }
+    }
 }

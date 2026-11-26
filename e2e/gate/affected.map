@@ -9,7 +9,7 @@ e2e/tests/support/* @full
 e2e/gate.sh @none
 e2e/gate/* @none
 ~e2e/*.sh install_e2e harness_safety keyring_adoption
-e2e/images.Dockerfile install_e2e harness_safety exec_templates sandbox_exec
+e2e/images.Dockerfile install_e2e harness_safety exec_templates sandbox_exec warm_sandboxes
 e2e/manifests/* install_e2e harness_safety
 e2e/manifests/fake-llm.yaml turn context findings websocket
 e2e/manifests/capability-*.yaml capability capability_conformance capability_credentials hook_extensions guard_hooks mandatory_hook_scope capability_tools
@@ -39,17 +39,17 @@ crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entr
 crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 ~crates/broker/* cred_positions secret_backends capability_credentials capability_user_credentials capability_auth_proxy turn workload_identity triage_batch_a task_complete_hook conversation_context capability_upstream
-crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec
+crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes
 crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items
 crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks typed_tool_failures mandatory_hook_scope parallel_tool_calls capability_upstream capability_tools attachment_hook_contract
 crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents
-crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec
+crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec warm_sandboxes
 crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval task_complete_hook typed_tool_failures hook_notices task_progress_output task_join conversation_context subagents agent_run_approvals parked_approval_notices nested_agent_runs
 crates/coordinator/src/admin/approval_* structured_approvals tool_approval admin_api_keys admin_errors agent_run_approvals parked_approval_notices nested_agent_runs
-crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec
+crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec warm_sandboxes
 crates/coordinator/src/turn/rationale.rs structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs
-crates/coordinator/src/turn/mod.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec
-crates/coordinator/src/turn/tools.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec
+crates/coordinator/src/turn/mod.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes
+crates/coordinator/src/turn/tools.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes
 crates/coordinator/src/admin/audit_routes.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
 crates/store/src/audit.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
 crates/store/src/approval_request.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
@@ -83,9 +83,9 @@ reference/capability-auth-proxy/* capability_auth_proxy capability_upstream
 reference/capability-summarise/* capability capability_conformance mandatory_hook_scope
 reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel attachment_handles task_progress_output task_join
 reference/echo-args/* exec_templates
-crates/exec/* exec_templates sandbox_exec
-crates/coordinator/src/jobs/exec_template.rs exec_templates sandbox_exec
-crates/coordinator/src/jobs/k8s.rs exec_templates sandbox_exec
+crates/exec/* exec_templates sandbox_exec warm_sandboxes
+crates/coordinator/src/jobs/exec_template.rs exec_templates sandbox_exec warm_sandboxes
+crates/coordinator/src/jobs/k8s.rs exec_templates sandbox_exec warm_sandboxes
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
@@ -97,7 +97,14 @@ crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
 crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
-crates/coordinator/src/turn/sandbox.rs sandbox_exec
-crates/coordinator/src/admin/mod.rs sandbox_exec
-crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec
-crates/store/src/sandbox.rs sandbox_exec
+crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes
+crates/coordinator/src/admin/mod.rs sandbox_exec warm_sandboxes
+crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes
+crates/store/src/sandbox.rs sandbox_exec warm_sandboxes
+deploy/components/warm-sandboxes/* warm_sandboxes install_render
+crates/coordinator/src/turn/warm.rs warm_sandboxes
+crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
+crates/store/src/warm_sandbox.rs warm_sandboxes
+e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec
+crates/coordinator/src/config.rs warm_sandboxes
+crates/coordinator/src/metrics.rs warm_sandboxes

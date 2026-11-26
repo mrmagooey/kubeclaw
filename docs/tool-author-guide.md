@@ -748,7 +748,7 @@ An allowlisted shell or interpreter is effectively `any`: `/bin/sh -c`, `python3
 
 ### Approval: `always` and `never`
 
-`approval: always` (the default) holds EVERY call of the sandbox until the user who started the turn answers `/approve CODE` in the channel (or decides in the approval UI), like a tool with `requires_approval` (section 12 and `docs/INSTALL.md`). What the approver sees is the canonical string of the call: `{sandbox, argv (the resolved argv, with the absolute path), stdin, cwd, timeout_seconds, settings}` where `settings` is `{image, network, credentials, runtime_class, approval}` of the sandbox AS IT WAS WHEN THE TURN LISTED IT. The approval wire `source` is `sandbox`. The approval covers the sandbox settings, including `run_as`, the limits and the commands, so editing the sandbox forces a fresh approval. The Job runs from the same snapshot that was approved; if the sandbox row was deleted or changed in between, the call is refused (`no such sandbox`, `the sandbox changed; ask again`) and the model asks again. Limitation, stated plainly: every call prompts, so iterative work is slow. `approval: never` leaves the `invoke sandbox:<name>` grant as the only check; it is refused for credentials and, without a `runtime_class`, for interpreters and `any` (above). Only the first two modes exist: `first_use_per_conversation` and `pattern` are deferred.
+`approval: always` (the default) holds EVERY call of the sandbox until the user who started the turn answers `/approve CODE` in the channel (or decides in the approval UI), like a tool with `requires_approval` (section 12 and `docs/INSTALL.md`). What the approver sees is the canonical string of the call: `{sandbox, argv (the resolved argv, with the absolute path), stdin, cwd, timeout_seconds, settings}` where `settings` is `{image, network, credentials, runtime_class, approval, warm}` of the sandbox AS IT WAS WHEN THE TURN LISTED IT. The approval wire `source` is `sandbox`. The approval covers the sandbox settings, including `run_as`, the limits and the commands, so editing the sandbox forces a fresh approval. The Job runs from the same snapshot that was approved; if the sandbox row was deleted or changed in between, the call is refused (`no such sandbox`, `the sandbox changed; ask again`) and the model asks again. Limitation, stated plainly: every call prompts, so iterative work is slow. `approval: never` leaves the `invoke sandbox:<name>` grant as the only check; it is refused for credentials and, without a `runtime_class`, for interpreters and `any` (above). `first_use` exists for warm sandboxes only ("Warm sandboxes" below); `pattern` is deferred.
 
 ### What the model sees and gets
 
@@ -769,4 +769,38 @@ One tool, `kubeclaw/sandbox_exec`, input `{sandbox, argv, stdin?, cwd?, timeout_
 - **Grants.** The permission is `invoke sandbox:<name>` (or `invoke sandbox:*`). It is a separate resource kind, so `tool:*` and `capability:*` never match it, and `admin:sandboxes` neither implies it nor is implied by it. The grant must hold for the user AND the channel instance (and pass the trust cap), like any permission; the model's list shows only sandboxes the turn is authorized for.
 - **The cap.** At most 16 sandboxes are offered per turn; keep the registry small.
 
-Risks that follow from this design are PROJECT-STATE risks 352 to 359.
+Risks that follow from this design are PROJECT-STATE risks 352 to 359; warm sandboxes add risks 362 to 368.
+
+### Warm sandboxes (`warm`) and `approval: first_use`
+
+Spec: `docs/specs/2026-11-26-v2-warm-sandboxes.md`. By default every call starts a fresh container (the ephemeral `/work` above). A sandbox with a **`warm`** block instead keeps ONE pod per `(sandbox, principal, conversation)` and runs each call in it with `pods/exec`, so files in `/work` persist between calls of the same conversation. It needs the operator's opt-in: `KUBECLAW_SANDBOX_WARM=true` and the `deploy/components/warm-sandboxes` RBAC (INSTALL, "Warm sandboxes"). With the switch off a warm sandbox runs per call, exactly as before, and its description says so.
+
+```json
+{
+  "name": "box-work",
+  "image": "registry.example/tools/work-box@sha256:...",
+  "description": "scratch area for multi-step file work",
+  "commands": {"mode": "allowlist", "allow": ["/bin/ls", "/bin/cat", "/usr/bin/jq"]},
+  "network": "none",
+  "approval": "first_use",
+  "warm": {"idle_seconds": 900, "max_seconds": 3600}
+}
+```
+
+- **What persists.** Files in `/work` persist for the life of the pod; **processes do not**: the executor kills everything a call started when the call ends (a background process never outlives its call). The model's tool description says, for the defaults, "Files in /work persist between calls in this conversation (up to 15 min idle, 1 h total); processes do not." (the limits are rendered per sandbox).
+- **Lifetimes.** `idle_seconds` (default 900, `60` to `max_seconds`) is how long a pod may sit unused; `max_seconds` (default 3600, `300` to the operator ceiling `KUBECLAW_SANDBOX_WARM_MAX_SECONDS`, itself 300 to 14400) is its hard lifetime, also enforced by Kubernetes as the pod's `activeDeadlineSeconds`. A sweep runs every 30 s, so a pod can outlive its idle limit by up to one tick. The effective lifetime is `min(max_seconds, ceiling)`.
+- **Scope.** One pod per sandbox, principal and conversation; it is never shared across conversations or principals. Background subagent runs of that conversation and principal use the same pod.
+- **Caps.** `KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL` (default 2) and `KUBECLAW_SANDBOX_WARM_TOTAL` (default 50) bound the pods; stopping pods count until they are gone. Over a cap the call is refused (`too many warm sandboxes are running; try again later`); there is no per-call fallback because the model expects state.
+- **One call at a time.** A pod serves one call at once. A second call waits up to 30 s (or the tool's remaining deadline), then is refused `the sandbox is busy; try again`.
+- **Reset note.** When the pod was replaced (idle expiry, lifetime, a changed sandbox, an erased conversation, a failure, a policy loss), the next call starts a new pod and its result begins `(a new sandbox was started; earlier files in /work are gone)`, so the model knows its files are gone. The count survives the deletion of the pod's row.
+- **Edits restart it.** `warm` is part of the sandbox fingerprint and of the approval canonical `settings`: editing any setting, `warm` included, replaces the pod on the next call and forces a fresh approval.
+- **No credentials.** `warm` with `credentials` is refused (`invalid_sandbox`): a long-lived pod must not hold a broker token. `network: none`, `broker` (no credentials) and `profile` are allowed.
+- **Failures.** An exec failure or deadline reports `the sandbox connection failed` and stops the pod; the call is never retried. Without the RBAC component a start is refused `warm sandboxes are not enabled on this install`.
+
+**`approval: first_use`** (valid only with `warm`) asks for approval the first time each command is used in a pod, then lets that command run unprompted until the pod is replaced:
+
+- It requires `warm`, an **allowlist** (never `commands.mode: any`) and **no interpreter** in the allowlist (the S5 list above): approving `/bin/sh` once would approve everything. Registration refuses any of these as `invalid_sandbox`.
+- The key is the resolved absolute `argv[0]`: approve `/bin/cat` once and later `cat` calls in that pod run without a prompt; `/bin/echo` is gated on its own first use. Only the command is remembered, never its arguments or stdin, so approve only programs whose every invocation you accept.
+- It is **once per command per pod**: a replacement pod (for any reason, including idle expiry) starts with no approved commands. A call whose pod was replaced between its admission and its dispatch fails closed with `the sandbox was replaced; try again`; the retry is gated afresh. Pre-approved calls are audited `sandbox.first_use_preapproved`.
+- A denied call records nothing. With `KUBECLAW_SANDBOX_WARM` off `first_use` behaves as `always` and the description says `approved on every call`.
+
