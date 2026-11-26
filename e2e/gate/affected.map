@@ -106,3 +106,5 @@ crates/coordinator/src/turn/warm.rs warm_sandboxes
 crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
 crates/store/src/warm_sandbox.rs warm_sandboxes
 e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec
+crates/coordinator/src/config.rs warm_sandboxes
+crates/coordinator/src/metrics.rs warm_sandboxes

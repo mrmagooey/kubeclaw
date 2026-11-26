@@ -9,7 +9,7 @@
 //! A third sandbox, `box-warm-bg` (`approval: always`, allowlist `/usr/bin/setsid /bin/sleep /bin/ps`), checks that a BACKGROUND process does
 //! not survive its call: `setsid sleep 300` (busybox's setsid forks when it is a group leader, which the executor's child is after its own
 //! `setsid`) leaves a `sleep` in a new session that only the executor's subreaper sweep can kill, and the next call's `ps` must not list it.
-//! No shell is needed. A `sleep` killed by the call timeout is checked on `box-warm`. A Drop guard deletes rows, scope rows, grants,
+//! No shell is needed. A `sleep` killed by the call timeout is checked on `box-warm` (its allowlist has `/bin/ps`: the next call's `ps` must not list it). A Drop guard deletes rows, scope rows, grants,
 //! conversations and pods. The idle reap needs one idle window (60 s) plus one sweep tick (30 s), so this file is slow (about 3 minutes).
 mod support;
 
@@ -40,7 +40,7 @@ struct Restore;
 impl Restore {
     fn sweep(&self) {
         // Pods first: a row deleted before its pod would leave an orphan that only the 120 s orphan rule removes.
-        if let Err(e) = kubectl(&["-n", NAMESPACE, "delete", "pods", "-l", "kubeclaw.io/warm=true", "--wait=false", "--ignore-not-found"]) {
+        if let Err(e) = kubectl(&["-n", NAMESPACE, "delete", "pods", "-l", "kubeclaw.io/warm=true", "--grace-period=0", "--force", "--wait=false", "--ignore-not-found"]) {
             eprintln!("warm_sandboxes cleanup of pods failed: {e:#}");
         }
         for sql in [
@@ -89,8 +89,16 @@ impl Env {
         let _ring = shared_ring();
         let restore = Restore;
         restore.sweep();
+        // A previous test's pods may still be terminating: wait until none is listed, so counts below start from zero.
+        wait_until(
+            "earlier warm pods to disappear",
+            Duration::from_secs(60),
+            Duration::from_secs(2),
+            || Ok(if kubectl(&["-n", NAMESPACE, "get", "pods", "-l", "kubeclaw.io/warm=true", "-o", "name"])?.trim().is_empty() { Some(()) } else { None }),
+            || "warm pods still listed".to_string(),
+        )?;
         let credential = seed_e2e_fixture_with_capability(CHANNEL, USER, &[&format!("sandbox:{WARM}"), &format!("sandbox:{FIRST}"), &format!("sandbox:{BG}")], &[])?;
-        seed(WARM, &["/bin/touch", "/bin/ls", "/bin/sleep"], "never", &json!({"idle_seconds": 60, "max_seconds": 600}))?;
+        seed(WARM, &["/bin/touch", "/bin/ls", "/bin/sleep", "/bin/ps"], "never", &json!({"idle_seconds": 60, "max_seconds": 600}))?;
         seed(BG, &["/usr/bin/setsid", "/bin/sleep", "/bin/ps"], "always", &json!({"idle_seconds": 300, "max_seconds": 600}))?;
         seed(FIRST, &["/bin/cat", "/bin/echo"], "first_use", &json!({"idle_seconds": 300, "max_seconds": 600}))?;
         let credential_file = write_temp_credential("warm-sandboxes", &credential);
@@ -171,9 +179,23 @@ fn live_rows(sandbox: &str) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
-fn warm_pods() -> Result<Vec<String>> {
-    let out = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", "kubeclaw.io/warm=true", "-o", "name"])?;
+/// Names of the warm pods that are not terminating (a pod from an earlier test may still be listed with a deletionTimestamp).
+fn live_warm_pods(selector: &str) -> Result<Vec<String>> {
+    let out = kubectl(&[
+        "-n",
+        NAMESPACE,
+        "get",
+        "pods",
+        "-l",
+        selector,
+        "-o",
+        "jsonpath={range .items[?(@.metadata.deletionTimestamp==null)]}{.metadata.name}{\"\\n\"}{end}",
+    ])?;
     Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+}
+
+fn warm_pods() -> Result<Vec<String>> {
+    live_warm_pods("kubeclaw.io/warm=true")
 }
 
 #[test]
@@ -191,14 +213,18 @@ fn files_persist_between_calls_a_timeout_kills_the_command_and_an_idle_pod_is_re
     let rows = live_rows(WARM)?;
     ensure!(rows.len() == 1, "expected one live warm row for {WARM}: {rows:?}");
     let (row_id, pod) = rows[0].clone();
-    let by_row = kubectl(&["-n", NAMESPACE, "get", "pods", "-l", &format!("kubeclaw.io/warm=true,kubeclaw.io/warm-id={row_id}"), "-o", "name"])?;
-    ensure!(by_row.lines().count() == 1 && by_row.contains(&pod), "expected exactly the pod {pod} for row {row_id}: {by_row:?}");
+    let by_row = live_warm_pods(&format!("kubeclaw.io/warm=true,kubeclaw.io/warm-id={row_id}"))?;
+    ensure!(by_row == [pod.clone()], "expected exactly the pod {pod} for row {row_id}: {by_row:?}");
     let all = warm_pods()?;
     ensure!(all.len() == 1, "expected exactly one warm pod in the namespace: {all:?}");
 
     // A command killed by the call timeout (the executor gets about 3 s of 8): reported as timed out, never left running.
     let slow = env.run(&conv, &call(WARM, &["sleep", "30"], None, Some(8)))?;
     ensure!(slow.contains("timed out"), "sleep 30 under a short timeout should time out: {slow:?}");
+    // ...and the killed command is not left in the pod: the next call's process list has no `sleep 30`.
+    let ps = env.run(&conv, &call(WARM, &["ps"], None, None))?;
+    ensure!(ps.contains("PID") && ps.contains("COMMAND"), "ps should print its header: {ps:?}");
+    ensure!(!ps.contains("sleep 30"), "the timed-out sleep is still running: {ps:?}");
 
     // Idle past 60 s plus a sweep tick: the pod is gone; the next call starts a new one and says the files are gone.
     wait_until(
@@ -249,10 +275,13 @@ fn first_use_approves_each_command_once_per_pod() -> Result<()> {
 fn a_background_process_does_not_survive_its_call() -> Result<()> {
     let env = Env::start()?;
     let conv = unique("warm-conv");
-    // The call itself is not asserted on: setsid forks and returns at once, or (if it did not fork) is cut by the short timeout.
-    let _ = env.approved(&conv, &call(BG, &["setsid", "sleep", "300"], None, Some(8)))?;
+    // setsid must fork and return at once: a result that timed out or exited non-zero would mean the sleep was NOT backgrounded (it ran in the
+    // foreground and was cut by the 8 s timeout), which would make the check below vacuous.
+    let (_p, first) = env.approved(&conv, &call(BG, &["setsid", "sleep", "300"], None, Some(8)))?;
+    ensure!(!first.contains("timed out") && !first.contains("exit "), "setsid did not background the sleep: {first:?}");
     let (_p, ps) = env.approved(&conv, &call(BG, &["ps"], None, None))?;
-    ensure!(ps.contains("ps"), "ps should list at least itself (is the pod's process table visible?): {ps:?}");
+    ensure!(ps.contains("PID") && ps.contains("COMMAND"), "ps should print its header (is the pod's process table visible?): {ps:?}");
+    ensure!(!ps.contains("refused") && !ps.contains("exit "), "ps did not run: {ps:?}");
     ensure!(!ps.contains("sleep 300"), "the background sleep survived the call that started it: {ps:?}");
     let rows = live_rows(BG)?;
     ensure!(rows.len() == 1, "both calls should have used one warm pod: {rows:?}");
