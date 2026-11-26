@@ -134,7 +134,7 @@ COPY --from=builder-musl /out/tool-slow /usr/local/bin/tool-slow
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/tool-slow"]
 
-# The command-template fixture (docs/specs/2026-11-26-v2-exec-templates.md): one static binary, no shell, no /proc assumptions.
+# The command-template fixture (docs/specs/2026-11-26-v2-exec-templates.md): one static binary, no shell (the executor uses /proc only when present).
 # The executor is copied in by the kubeclaw-exec-install init container and runs /echo-args directly.
 FROM scratch AS tool-exec-fixture
 COPY --from=builder-musl /out/echo-args /echo-args

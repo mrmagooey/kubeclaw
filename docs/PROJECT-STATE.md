@@ -308,8 +308,8 @@ Plus a follow-up that shaped the whole security design:
 ## 3. What is built
 
 ### Crates
-`crates/`: `broker`, `coordinator`, `policy`, `proto`, `store`
-`reference/`: `echo-args` (the command-template e2e fixture), `capability-echo`, `channel-http`, `channel-irc`, `channel-local`, `channel-matrix`, `channel-web`, `fake-llm`, `tcp-echo`, `tool-http-get`
+`crates/`: `broker`, `coordinator`, `exec`, `policy`, `proto`, `store`
+`reference/`: `capability-echo`, `channel-http`, `channel-irc`, `channel-local`, `channel-matrix`, `channel-web`, `echo-args` (the command-template e2e fixture), `fake-llm`, `tcp-echo`, `tool-http-get`
 `conformance/`: `channel`, `tool`
 `e2e/`: its own Cargo workspace (`kubeclaw-e2e`), not a top-level member — manifests, cluster-up/down scripts, the live-cluster suite
 `deploy/`: not a crate — `base/` + `overlays/production/` kustomize, the packaged install path (§5's production install work)
@@ -2347,7 +2347,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 347. **The child inherits the whole container environment, including the token file.** No environment templating exists; the program sees the image `ENV`, the proxy variables and the path of the tool token file, and can read the file like any wrapper.
 348. **An exec tool's non-zero exit is a successful Job.** It returns an `isError` result with the exit code, stdout and a stderr tail, not a `tool exited <n>` Job failure; metrics and audit rows are unchanged (a call is a successful Job), and the coordinator log line `exec tool` is the place to see exit codes.
 349. **Partial output before the Job deadline is best effort.** `activeDeadlineSeconds` includes image pull and init time; the default `exec.timeout_seconds` is D - max(5, D/10) and an explicit one must be below D, but a slow pull can still let the Job deadline fire first and the call fails without the executor's result.
-350. **The coordinator image must cover every node architecture; a same-uid child can SIGSTOP the executor.** The install init container runs the coordinator image on the node the Job lands on (a single-arch image fails on the other architecture). The executor is PID 1 and non-dumpable (`PR_SET_DUMPABLE 0`) so the child cannot open its result descriptor, but a child with the same uid can still signal it (SIGSTOP stalls the call until the Job deadline); cycle 3 of the flexible tools programme addresses uid separation.
+350. **The coordinator image must cover every node architecture; a same-uid child can SIGSTOP the executor.** The install init container runs the coordinator image on the node the Job lands on (a single-arch image fails on the other architecture). The executor is PID 1 and non-dumpable (`PR_SET_DUMPABLE 0`) so the child cannot open its result descriptor, but a child with the same uid can still signal it (SIGSTOP stalls the call until the Job deadline); running the command under a different uid from the executor is a possible future hardening, not promised by any cycle (cycle 3 is warm sandboxes).
 351. **A literal `<workspace>` in a template digests the same as `{workspace}`.** The approval canonical string renders the workspace symbolically as `<workspace>`, so a template item that is the literal text `<workspace>` produces the same digest as one using `{workspace}` or a `paths` slot; the rendered argv the executor runs differs, the approver's view does not.
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`

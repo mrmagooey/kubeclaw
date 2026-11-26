@@ -187,7 +187,7 @@ What the model sees when the call does not run (an error tool result, the turn c
 * **No user present.** Scheduled and task-result turns are denied automatically, because nobody is there to answer.
 * **Too large.** The canonical arguments must fit in the operator's limit, `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000,
   1000 to 32768), because the user has to read them in full. The limit counts the canonical arguments in UTF-8 bytes, not
-  characters. A gated tool with long arguments needs it raised: an email tool whose bodies run to about 10 KB needs about
+  characters. For a command-template tool the counted string is the whole `{args, command, stdin_sha256}` object (the arguments plus the rendered command), so it is reached sooner. A gated tool with long arguments needs it raised: an email tool whose bodies run to about 10 KB needs about
   12000. A larger limit makes the prompt harder to review, and it must stay below what your channels deliver in one message:
   a prompt the adapter cannot deliver makes the call `prompt_failed`, and an adapter that silently truncated a long message would defeat
   "approve what you read" (the reference IRC adapter splits long text over several lines and never truncates).
@@ -666,7 +666,7 @@ The program gets the `stdin` text (then EOF), runs in `cwd`, and inherits the co
 
 The executor returns one MCP result and the program's own output only ever lands in the text, never in `_meta`.
 
-- **Exit 0:** the text is stdout.
+- **Exit 0:** the text is stdout. stderr is dropped (it is only reported on failure). If the output had bytes that are not UTF-8, they are replaced and one note line `(output contained bytes that are not UTF-8; they were replaced)` is appended.
 - **Anything else (non-zero exit, a signal, a timeout):** `isError` is true and the text is `exit <n>` (or `killed by signal <s>`, or `timed out after <s> s`), then stdout, then `--- stderr (last lines) ---` and up to 16 KiB of stderr.
 - **Could not start:** `could not start <argv0>: <error>`.
 

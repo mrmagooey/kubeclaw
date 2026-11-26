@@ -3,10 +3,11 @@
 //!
 //! Conventions (checked on the arguments after argv0):
 //!   `--exit N`   print `failing with N` to stderr and exit with code N (after the JSON line).
-//!   `--orphan`   spawn a detached copy of this binary (hidden `--sleep` flag) that sleeps 30 s, then print and exit 0 at once. The
+//!   `--orphan`   spawn a detached copy of this binary (hidden `--sleep` flag, in its own process group) that sleeps 30 s, then print and exit 0 at once. The
 //!                child keeps this process's stdout and stderr, so the executor (PID 1 in the pod) must reap or kill it.
 //!   `--sleep`    hidden: sleep 30 s and exit 0.
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 /// What the arguments ask for.
@@ -50,6 +51,7 @@ fn main() {
                 // argv0 is the absolute path the executor exec'd; the image has no PATH lookup or shell.
                 let spawned = Command::new(&argv0)
                     .arg("--sleep")
+                    .process_group(0)
                     .stdin(Stdio::null())
                     .spawn();
                 if let Err(e) = spawned {
