@@ -18,7 +18,24 @@ extern "C" fn on_signal(sig: libc::c_int) {
     PENDING_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
+/// Largest spec document accepted on stdin.
+const SPEC_MAX_BYTES: usize = 64 * 1024 * 1024;
+/// The executor never keeps more stdout than this, whatever the spec asks (the coordinator caps it too).
+const OUTPUT_MAX_BYTES: u64 = 1024 * 1024;
+/// Stand-in wait status: the direct child is gone but nobody told us how (SIGCHLD ignored, or it was reaped).
+const UNKNOWN_STATUS: i32 = -1;
+
 pub fn install_handlers() {
+    // SAFETY: restoring the default disposition; an inherited SIG_IGN would auto-reap children and hide
+    // their exit status.
+    unsafe { libc::signal(libc::SIGCHLD, libc::SIG_DFL) };
+    if std::process::id() != 1 {
+        // Escaped descendants (new sessions, double forks) re-parent to us instead of outliving the call,
+        // so they can be reaped and killed. A same-uid child can still SIGSTOP the executor; separating
+        // the child's uid is a later cycle's work.
+        // SAFETY: prctl with integer arguments.
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) };
+    }
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: plain sigaction with an async-signal-safe handler (one atomic store); no SA_RESTART so
         // poll() is interrupted.
@@ -97,7 +114,12 @@ pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
         let r = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
         match r {
             0 => return Ok(Some(data)),
-            r if r > 0 => data.extend_from_slice(&buf[..r as usize]),
+            r if r > 0 => {
+                data.extend_from_slice(&buf[..r as usize]);
+                if data.len() > SPEC_MAX_BYTES {
+                    return Err(io::Error::other("spec document exceeds 64 MiB"));
+                }
+            }
             _ => {
                 let e = io::Error::last_os_error();
                 if e.kind() != io::ErrorKind::Interrupted && e.kind() != io::ErrorKind::WouldBlock {
@@ -177,19 +199,81 @@ fn decode(status: i32) -> (Option<i32>, Option<&'static str>) {
     }
 }
 
-/// waitpid; with `all`, reap every child (orphans re-parented to PID 1) and report the direct child's status.
-fn reap(child: i32, all: bool, status_out: &mut Option<i32>) {
+enum Reaped {
+    /// Something was reaped; ask again.
+    Some,
+    /// Children exist but none has exited.
+    Nothing,
+    /// No children at all.
+    NoChildren,
+}
+
+/// Reap every exited child (orphans re-parented to us included) and note the direct child's status. If there
+/// are no children left the direct child is gone too, whatever its status was.
+fn reap(child: i32, status_out: &mut Option<i32>) -> Reaped {
+    let mut any = false;
     loop {
         let mut st = 0;
         // SAFETY: waitpid with a valid out pointer.
-        let r = unsafe { libc::waitpid(if all { -1 } else { child }, &mut st, libc::WNOHANG) };
-        if r <= 0 {
-            return;
-        }
-        if r == child {
-            *status_out = Some(st);
+        let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+        if r > 0 {
+            any = true;
+            if r == child {
+                *status_out = Some(st);
+            }
+        } else if r == 0 {
+            return if any { Reaped::Some } else { Reaped::Nothing };
+        } else if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            if status_out.is_none() {
+                *status_out = Some(UNKNOWN_STATUS);
+            }
+            return if any {
+                Reaped::Some
+            } else {
+                Reaped::NoChildren
+            };
         }
     }
+}
+
+/// SIGKILL every process whose parent is us (escaped descendants adopted as subreaper or PID 1).
+fn kill_adopted() {
+    let me = std::process::id();
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return;
+    };
+    for e in dir.flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|n| n.parse::<i32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let ppid = stat
+            .rsplit(')')
+            .next()
+            .and_then(|r| r.split_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if ppid == Some(me) {
+            // SAFETY: kill(2).
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+fn terminate(pid: i32) {
+    killpg(pid, libc::SIGTERM);
+    // A stopped group would never act on the TERM.
+    killpg(pid, libc::SIGCONT);
+}
+
+fn retry(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
 }
 
 struct Pipes {
@@ -244,10 +328,6 @@ impl Pipes {
             });
             which.push(3);
         }
-        if fds.iter().all(|f| f.fd == self.result) {
-            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
-            return false;
-        }
         // SAFETY: fds is a valid pollfd array.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if n <= 0 {
@@ -271,9 +351,7 @@ impl Pipes {
                         if r > 0 {
                             self.written += r as usize;
                             moved = true;
-                        } else if r < 0
-                            && io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock
-                        {
+                        } else if r < 0 && !retry(&io::Error::last_os_error()) {
                             close(&mut self.stdin);
                         }
                         if self.written >= self.input.len() {
@@ -293,9 +371,7 @@ impl Pipes {
                     if r > 0 {
                         cap.push(&buf[..r as usize]);
                         moved = true;
-                    } else if r == 0
-                        || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock
-                    {
+                    } else if r == 0 || (r < 0 && !retry(&io::Error::last_os_error())) {
                         close(fd);
                     }
                 }
@@ -306,7 +382,7 @@ impl Pipes {
 }
 
 /// Run the spec; returns the one-line JSON result.
-pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
+pub fn run(mut spec: Spec, result_fd: &OwnedFd) -> String {
     let started = Instant::now();
     let ms = |s: Instant| s.elapsed().as_millis() as u64;
     let argv0 = &spec.argv[0];
@@ -369,7 +445,7 @@ pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
             .take()
             .map(IntoRawFd::into_raw_fd)
             .unwrap_or(-1),
-        input: spec.stdin.clone().unwrap_or_default().into_bytes(),
+        input: spec.stdin.take().unwrap_or_default().into_bytes(),
         written: 0,
         result: result_fd.as_raw_fd(),
         broken: false,
@@ -381,10 +457,9 @@ pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
     if pipes.input.is_empty() {
         close(&mut pipes.stdin);
     }
-    let mut out = Capture::new(spec.output_max_bytes);
+    let mut out = Capture::new(spec.output_max_bytes.min(OUTPUT_MAX_BYTES));
     let mut err = Capture::tail_only(TAIL_BYTES);
 
-    let pid1 = std::process::id() == 1;
     let timeout = Duration::from_millis(spec.timeout_ms);
     let mut status = None;
     let mut timed_out = false;
@@ -395,21 +470,21 @@ pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
         if pipes.broken {
             // Nobody can read the result: do not leave the call running.
             killpg(pid, libc::SIGKILL);
-            reap(pid, pid1, &mut status);
+            kill_adopted();
             std::process::exit(0);
         }
-        reap(pid, pid1, &mut status);
+        reap(pid, &mut status);
         if status.is_some() {
             break;
         }
         let sig = PENDING_SIGNAL.swap(0, Ordering::SeqCst);
         if sig != 0 && term_at.is_none() {
-            killpg(pid, libc::SIGTERM);
+            terminate(pid);
             term_at = Some(Instant::now());
         }
         if term_at.is_none() && started.elapsed() >= timeout {
             timed_out = true;
-            killpg(pid, libc::SIGTERM);
+            terminate(pid);
             term_at = Some(Instant::now());
         }
         if let Some(t) = term_at {
@@ -421,21 +496,13 @@ pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
     }
     // The direct child is gone: nothing else in its group may outlive the call.
     killpg(pid, libc::SIGKILL);
-    if pid1 {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let mut ignore = None;
-        loop {
-            let mut st = 0;
-            // SAFETY: waitpid with a valid out pointer.
-            let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
-            if r < 0 || Instant::now() >= deadline {
-                break;
-            }
-            if r == 0 {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        kill_adopted();
+        if matches!(reap(pid, &mut status), Reaped::NoChildren) || Instant::now() >= deadline {
+            break;
         }
-        reap(pid, true, &mut ignore);
+        pipes.service(5, &mut out, &mut err);
     }
     // Drain what the child wrote; stop when the pipes close or stay quiet (a process that escaped the
     // group may still hold them).
@@ -463,12 +530,31 @@ pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
     shape::result_line(&outcome, out.parts, &err.parts)
 }
 
-/// Write the line to the private stdout; a broken pipe just ends the run.
+/// Write the line to the private stdout; a broken pipe just ends the run. A non-blocking fd is waited on.
 pub fn emit(fd: OwnedFd, line: &str) {
-    use std::io::Write;
-    let mut f = std::fs::File::from(fd);
-    let _ = f
-        .write_all(line.as_bytes())
-        .and_then(|_| f.write_all(b"\n"))
-        .and_then(|_| f.flush());
+    let mut data = line.as_bytes().to_vec();
+    data.push(b'\n');
+    let raw = fd.as_raw_fd();
+    let started = Instant::now();
+    let mut off = 0;
+    while off < data.len() {
+        // SAFETY: writing from a live slice.
+        let r = unsafe { libc::write(raw, data[off..].as_ptr().cast(), data.len() - off) };
+        if r > 0 {
+            off += r as usize;
+            continue;
+        }
+        let e = io::Error::last_os_error();
+        if r < 0 && retry(&e) && started.elapsed() < Duration::from_secs(30) {
+            let mut pf = libc::pollfd {
+                fd: raw,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            unsafe { libc::poll(&mut pf, 1, 1000) };
+            continue;
+        }
+        return;
+    }
 }

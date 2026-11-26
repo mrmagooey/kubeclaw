@@ -109,7 +109,10 @@ impl Parts {
         let (h, hl) = lossy(head);
         let (t, tl) = lossy(tail);
         (
-            format!("{h}\n... [{omitted} bytes omitted] ...\n{t}"),
+            format!(
+                "{h}{}... [{omitted} bytes omitted] ...\n{t}",
+                if h.is_empty() { "" } else { "\n" }
+            ),
             hl || tl,
         )
     }
@@ -185,6 +188,12 @@ fn stderr_tail(p: &Parts) -> String {
 pub fn result_line(o: &Outcome, mut out: Parts, err: &Parts) -> String {
     let stderr = stderr_tail(err);
     let ok = o.exit_code == Some(0) && !o.timed_out;
+    // The encoded line is never shorter than the raw text, so keeping more raw bytes than the line bound
+    // is pointless (and the shrink loop would copy megabytes per round).
+    let kept = out.head.len() + out.tail.len();
+    if kept > LINE_MAX {
+        out.shrink_head(kept - LINE_MAX);
+    }
     loop {
         let (stdout, lossy) = out.text();
         let mut text = String::new();
@@ -194,7 +203,10 @@ pub fn result_line(o: &Outcome, mut out: Parts, err: &Parts) -> String {
             } else if let Some(s) = o.signal {
                 format!("killed by signal {s}")
             } else {
-                format!("exit {}", o.exit_code.unwrap_or(-1))
+                match o.exit_code {
+                    Some(c) => format!("exit {c}"),
+                    None => "exited with unknown status".to_string(),
+                }
             });
             if !stdout.is_empty() || lossy {
                 text.push('\n');

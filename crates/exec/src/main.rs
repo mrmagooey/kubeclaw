@@ -87,7 +87,7 @@ fn exec_stdin() -> ExitCode {
     }
     let line = match parsed {
         spec::Parsed::UnknownVersion(v) => shape::version_mismatch(&v),
-        spec::Parsed::Spec(s) => run::run(&s, &out),
+        spec::Parsed::Spec(s) => run::run(s, &out),
     };
     run::emit(out, &line);
     ExitCode::SUCCESS
