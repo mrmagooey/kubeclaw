@@ -86,7 +86,7 @@ fn admin_api_and_changelog_mention_the_feature() {
         "docs/ADMIN-API.md",
         &read_norm("docs/ADMIN-API.md"),
         &[
-            "`warm` (optional, `null` when absent)",
+            "`warm` (optional, absent when not set)",
             "{\"idle_seconds\": 900, \"max_seconds\": 3600}",
             "`approval` also accepts `first_use`",
             "`warm` together with `credentials`",
@@ -132,5 +132,7 @@ fn the_component_overlay_and_deployer_block_are_wired() {
     );
     let overlay = read_norm("e2e/manifests/kustomization.yaml");
     assert_mentions("e2e/manifests/kustomization.yaml", &overlay, &["- ../../deploy/components/warm-sandboxes", "KUBECLAW_SANDBOX_WARM"]);
-    assert_mentions("deploy/reference/deployer-rbac.yaml", &read_norm("deploy/reference/deployer-rbac.yaml"), &["deploy/components/warm-sandboxes", "# resources: [\"pods/exec\"]"]);
+    assert_mentions("deploy/reference/deployer-rbac.yaml", &read_norm("deploy/reference/deployer-rbac.yaml"), &["deploy/components/warm-sandboxes", "\"kubeclaw-coordinator-warm-sandboxes\""]);
+    let deployer = read_norm("deploy/reference/deployer-rbac.yaml");
+    assert!(!deployer.contains("resources: [\"pods/exec\"]"), "the deployer must not get pods/exec");
 }

@@ -16,8 +16,8 @@
 #
 # `get` on pods/exec: kube-client's websocket exec is a GET upgrade, as attach is (deploy/base/coordinator-rbac.yaml). The Role is
 # namespaced, so it works as is with deploy/components/single-namespace; the subject carries no namespace, kustomize's namespace
-# transformer supplies it (as for the base bindings). Applying it needs the same verbs yourself (RBAC escalation prevention): see the
-# optional block in deploy/reference/deployer-rbac.yaml.
+# transformer supplies it (as for the base bindings). In the least-privilege flow the cluster admin applies it through admin-bootstrap.sh
+# (which holds `escalate`); the deployer (deploy/reference/deployer-rbac.yaml) only reads the Role by name and gets no pod permissions.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:

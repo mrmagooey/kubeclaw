@@ -430,7 +430,7 @@ pub async fn stopping_rows(pool: &PgPool) -> anyhow::Result<Vec<WarmRow>> {
     .await?)
 }
 
-/// `stopping` every live row (`reason`: `disabled` with the feature off), or only those of `network: none` sandboxes (`network`, step 4).
+/// `stopping` every live row (`reason`: `disabled` with the feature off), or only those of `network: none` sandboxes and those whose manifest is gone (`network`, step 4: a deleted manifest's pod may have been started as `none`).
 pub async fn stop_all_live(
     pool: &PgPool,
     reason: &str,
@@ -438,7 +438,7 @@ pub async fn stop_all_live(
 ) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = $1, owner_instance = NULL, lease_until = NULL \
-         WHERE w.state <> 'stopping' AND ($2 = false OR EXISTS (SELECT 1 FROM sandbox_manifest m WHERE m.name = w.sandbox AND m.network = 'none')) \
+         WHERE w.state <> 'stopping' AND ($2 = false OR NOT EXISTS (SELECT 1 FROM sandbox_manifest m WHERE m.name = w.sandbox) OR EXISTS (SELECT 1 FROM sandbox_manifest m WHERE m.name = w.sandbox AND m.network = 'none')) \
          RETURNING w.id, w.sandbox, w.stop_reason AS reason",
     )
     .bind(reason)

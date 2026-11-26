@@ -543,9 +543,9 @@ async fn start_failures_stop_the_row_and_say_the_sandbox_could_not_be_started() 
     );
     assert!(
         rows(&w, "w_sf").await.is_empty(),
-        "no pod existed: the row went at once"
+        "a failed create may have left a pod: the row is stopped and reaped (a 404 delete is fine)"
     );
-    assert_eq!(w.jobs.warm_deletes(), 0, "nothing to delete");
+    assert_eq!(w.jobs.warm_deletes(), 1, "the pod is deleted best effort");
     // A pod that never runs: same text, and the pod is deleted best effort.
     w.jobs.set_warm_start_fails(false);
     w.jobs.set_warm_wait_fails(true);
@@ -1094,7 +1094,17 @@ async fn a_pod_that_is_gone_or_not_running_fails_the_row_but_unknown_is_not_a_fa
     w.jobs.set_warm_phase(&a.pod_name, WarmPhase::Failed);
     w.jobs.set_warm_phase(&b.pod_name, WarmPhase::Unknown);
     w.jobs.warm_delete(&c.pod_name).await.unwrap();
+    // Rows younger than 30 s whose pod is missing from the list are left alone (the list may predate the pod).
+    let sb_d = warm_sb("w_ph_d", "never", &["/bin/cat"]);
+    let (d, _) = seed(&w, &sb_d, conv, "ready", None).await;
+    w.jobs.warm_delete(&d.pod_name).await.unwrap();
+    sqlx::query("UPDATE warm_sandbox SET created_at = now() - interval '5 minutes' WHERE id = $1")
+        .bind(c.id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     sweep_once(&w.deps).await.unwrap();
+    assert_eq!(rows(&w, "w_ph_d").await[0].0, "ready", "a young row with no pod listed is not failed");
     assert!(
         rows(&w, "w_ph_a").await.is_empty(),
         "failed pod: row stopped, pod deleted, row gone"
@@ -1133,6 +1143,40 @@ async fn losing_the_network_policy_stops_the_none_pods() {
     assert!(w.jobs.warm_pod_names().is_empty());
     assert!(rows(&w, "w_net").await.is_empty());
     assert_eq!(sandbox::warm_stops("w_net", "network"), 1);
+}
+
+#[tokio::test]
+async fn a_failed_policy_check_leaves_the_none_pods_running_and_a_deleted_manifest_counts_as_none() {
+    let s = warm_sb("w_net2", "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call("c1", args("w_net2", json!(["/bin/cat"])))]),
+            done(),
+        ],
+        vec![s],
+        Opts::default(),
+    )
+    .await;
+    run(&w).await;
+    // A check that failed (timeout, API error) says nothing about the policy: nothing is stopped.
+    w.jobs.set_sandbox_network_ready(false);
+    w.jobs.set_sandbox_network_unknown(true);
+    let report = sweep_once(&w.deps).await.unwrap();
+    assert!(report.stopped.is_empty(), "{report:?}");
+    assert_eq!(rows(&w, "w_net2").await.len(), 1);
+    assert_eq!(w.jobs.warm_pod_names().len(), 1);
+    // The sandbox was deleted from the registry: its pod may have been started as `none`, so a missing policy stops it too.
+    sqlx::query("DELETE FROM sandbox_manifest WHERE name = 'w_net2'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.jobs.set_sandbox_network_unknown(false);
+    let report = sweep_once(&w.deps).await.unwrap();
+    assert!(
+        report.stopped.contains(&("w_net2".to_string(), "network".to_string())),
+        "{report:?}"
+    );
+    assert!(rows(&w, "w_net2").await.is_empty());
 }
 
 #[tokio::test]
@@ -1626,6 +1670,66 @@ async fn a_changed_fingerprint_restarts_inline_even_at_a_per_principal_cap_of_on
     );
     assert_eq!(w.jobs.warm_pod_names().len(), 1);
     assert_eq!(rows(&w, "w_fp1").await.len(), 1);
+}
+
+/// Two calls of one conversation with the sandbox's image changed between them, at a per-principal cap of 1, and the old pod left
+/// terminating by its delete (it vanishes after `vanish` existence checks; `None`: it never does).
+async fn restart_with_a_terminating_pod(name: &str, vanish: Option<u32>) -> W {
+    let s = warm_sb(name, "never", &["/bin/cat"]);
+    let w = world(
+        vec![
+            batch(vec![call("c1", args(name, json!(["/bin/cat", "a"])))]),
+            done(),
+            batch(vec![call("c2", args(name, json!(["/bin/cat", "b"])))]),
+            done(),
+        ],
+        vec![s],
+        Opts {
+            warm: Some(SandboxWarm {
+                enabled: true,
+                max_seconds: 3600,
+                per_principal: 1,
+                total: 50,
+            }),
+            lease: None,
+        },
+    )
+    .await;
+    run(&w).await;
+    sqlx::query("UPDATE sandbox_manifest SET image = $2 WHERE name = $1")
+        .bind(name)
+        .bind(IMAGE.replace("box@", "other@"))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    w.jobs.set_warm_delete_leaves_pod(true);
+    w.jobs.set_warm_delete_vanishes_after(vanish);
+    run(&w).await;
+    w
+}
+
+#[tokio::test]
+async fn a_restart_waits_for_the_terminating_pod_so_the_cap_does_not_refuse_it() {
+    let w = restart_with_a_terminating_pod("w_fp2", Some(2)).await;
+    assert_eq!(
+        seen(&w, "c2"),
+        (format!("{NOTE}\n/bin/cat b"), false),
+        "the old pod vanished within the window"
+    );
+    assert_eq!(rows(&w, "w_fp2").await.len(), 1);
+    assert_eq!(sandbox::warm_stops("w_fp2", "changed"), 1);
+}
+
+#[tokio::test]
+async fn a_restart_is_refused_as_too_many_when_the_old_pod_outlives_the_window() {
+    let w = restart_with_a_terminating_pod("w_fp3", None).await;
+    assert_eq!(
+        seen(&w, "c2"),
+        ("too many warm sandboxes are running; try again later".to_string(), true)
+    );
+    let r = rows(&w, "w_fp3").await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].0, "stopping", "the row is kept until the pod is gone");
 }
 
 #[tokio::test]

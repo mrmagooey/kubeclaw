@@ -1714,35 +1714,47 @@ pub(crate) const SANDBOX_GET_TIMEOUT: Duration = Duration::from_secs(5);
 /// A missing policy and a failed check are both logged at ERROR, so at most once per negative TTL.
 #[derive(Default)]
 pub(crate) struct ReadyCache {
-    state: tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
+    state: tokio::sync::Mutex<Option<(std::time::Instant, super::NetworkState)>>,
 }
 
 impl ReadyCache {
     /// `now` decides whether a stored answer is still fresh; `clock` is read AFTER the check completes and stamps the new
     /// entry, so a slow (e.g. timed-out) check does not produce an entry that is already partly expired.
+    #[cfg(test)]
     pub(crate) async fn get<F, Fut, C>(&self, now: std::time::Instant, clock: C, check: F) -> bool
     where
         C: FnOnce() -> std::time::Instant,
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<bool, String>>,
     {
+        self.get_state(now, clock, check).await == super::NetworkState::Ready
+    }
+
+    /// Like `get`, but tells a definitive "policy missing" (`Ok(false)`) from a failed check (`Err`, `Unknown`).
+    pub(crate) async fn get_state<F, Fut, C>(&self, now: std::time::Instant, clock: C, check: F) -> super::NetworkState
+    where
+        C: FnOnce() -> std::time::Instant,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, String>>,
+    {
+        use super::NetworkState;
         // Held across the check: concurrent callers wait for one `get` instead of each issuing their own.
         let mut st = self.state.lock().await;
         if let Some((at, v)) = *st {
-            let ttl = if v { SANDBOX_READY_TTL } else { SANDBOX_NOT_READY_TTL };
+            let ttl = if v == NetworkState::Ready { SANDBOX_READY_TTL } else { SANDBOX_NOT_READY_TTL };
             if now.saturating_duration_since(at) < ttl {
                 return v;
             }
         }
         let v = match check().await {
-            Ok(true) => true,
+            Ok(true) => NetworkState::Ready,
             Ok(false) => {
                 tracing::error!(policy = SANDBOX_DENY_POLICY, "the sandbox network policy is missing; network: none sandboxes are refused");
-                false
+                NetworkState::Missing
             }
             Err(e) => {
                 tracing::error!(error = %e, policy = SANDBOX_DENY_POLICY, "could not check the sandbox network policy; network: none sandboxes are refused");
-                false
+                NetworkState::Unknown
             }
         };
         *st = Some((clock(), v));
@@ -2973,9 +2985,13 @@ impl JobRunner for K8sJobRunner {
     }
 
     async fn sandbox_network_ready(&self) -> bool {
+        self.sandbox_network_state().await == super::NetworkState::Ready
+    }
+
+    async fn sandbox_network_state(&self) -> super::NetworkState {
         let now = std::time::Instant::now();
         self.sandbox_ready
-            .get(now, std::time::Instant::now, || async {
+            .get_state(now, std::time::Instant::now, || async {
                 let api: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
                 match timeout(SANDBOX_GET_TIMEOUT, api.get_opt(SANDBOX_DENY_POLICY)).await {
                     Ok(r) => r.map(|p| p.is_some()).map_err(|e| e.to_string()),
@@ -9016,6 +9032,18 @@ mod sandbox_tests {
         // A positive then survives until 30 s after ITS check.
         assert!(c.get(t0 + Duration::from_secs(34), || t0 + Duration::from_secs(34), || async { Ok::<_, String>(false) }).await);
         assert!(!c.get(t0 + Duration::from_secs(35), || t0, || async { Ok::<_, String>(false) }).await);
+    }
+
+    #[tokio::test]
+    async fn the_ready_cache_tells_a_missing_policy_from_a_failed_check() {
+        use crate::jobs::NetworkState;
+        let now = std::time::Instant::now();
+        let c = ReadyCache::default();
+        assert_eq!(c.get_state(now, || now, || async { Ok::<_, String>(false) }).await, NetworkState::Missing);
+        let c = ReadyCache::default();
+        assert_eq!(c.get_state(now, || now, || async { Err::<bool, _>("boom".to_string()) }).await, NetworkState::Unknown);
+        let c = ReadyCache::default();
+        assert_eq!(c.get_state(now, || now, || async { Ok::<_, String>(true) }).await, NetworkState::Ready);
     }
 
     #[tokio::test]

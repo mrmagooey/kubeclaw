@@ -10,7 +10,7 @@ use futures::FutureExt;
 use kubeclaw_store::warm_sandbox as store;
 use uuid::Uuid;
 
-use crate::jobs::{WarmPhase, WarmPod};
+use crate::jobs::{NetworkState, WarmPhase, WarmPod};
 use crate::turn::sandbox;
 use crate::turn::TurnDeps;
 
@@ -20,6 +20,8 @@ pub const EVERY: Duration = Duration::from_secs(30);
 pub const ORPHAN_AGE: Duration = Duration::from_secs(120);
 /// Scope rows (the generation counters) untouched for this long with no row are dropped.
 pub const SCOPE_AGE: Duration = Duration::from_secs(30 * 24 * 3600);
+/// A `ready`/`busy` row younger than this whose pod is not in the pod list is not failed: the list may predate the pod.
+const YOUNG_ROW: Duration = Duration::from_secs(30);
 /// The whole sweep is bounded so a degraded API server cannot stall the tick.
 const BUDGET: Duration = Duration::from_secs(25);
 
@@ -79,8 +81,7 @@ fn note(report: &mut WarmSweepReport, what: &str, stopped: anyhow::Result<Vec<st
 /// Deletes the pod and then the row of every `stopping` row. Needs no pod list.
 async fn reap_stopping(deps: &Arc<TurnDeps>, report: &mut WarmSweepReport) -> anyhow::Result<()> {
     for row in store::stopping_rows(&deps.pool).await? {
-        let reason = row.stop_reason.clone().unwrap_or_else(|| "other".into());
-        if crate::turn::warm::reap(deps.jobs.as_ref(), &deps.pool, &row, &reason).await {
+        if crate::turn::warm::reap(deps.jobs.as_ref(), &deps.pool, &row).await {
             report.rows_deleted += 1;
         }
     }
@@ -115,7 +116,9 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport>
     );
     note(&mut report, "orphaned", store::stop_orphaned(pool).await);
 
-    // A runner without warm operations (`KUBECLAW_JOB_RUNNER=none`, no RBAC component): no pod calls at all.
+    // A runner without warm operations (`KUBECLAW_JOB_RUNNER=none`, no RBAC component): no pod calls at all. This returns before the
+    // `stopping` rows are reaped: there is no pod API to delete their pods with, so they stay (counting against the caps) until the
+    // runner is available again.
     if !deps.jobs.warm_available() {
         store::drop_stale_scopes(pool, SCOPE_AGE).await.ok();
         report.live = store::live_rows(pool).await?.len() as u64;
@@ -158,7 +161,13 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport>
                 .is_some_and(|p| {
                     !p.deleting && matches!(p.phase, WarmPhase::Running | WarmPhase::Unknown)
                 });
-            if !healthy {
+            let in_list = pods.iter().any(|p| p.name == row.pod_name);
+            let young = chrono::Utc::now()
+                .signed_duration_since(row.created_at)
+                .to_std()
+                .is_ok_and(|age| age < YOUNG_ROW);
+            // The pod list was read before the rows: a row created since then has a pod the list cannot show yet.
+            if !healthy && !(young && !in_list) {
                 match store::mark_stopping(pool, row.id, "failed").await {
                     Ok(true) => {
                         report.stopped.push((row.sandbox.clone(), "failed".into()));
@@ -174,24 +183,39 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<WarmSweepReport>
         }
     }
 
-    // W6 step 4: while any live `network: none` row exists, the deny policy must exist.
-    let live_names: HashSet<&str> = live.iter().map(|r| r.sandbox.as_str()).collect();
+    // W6 step 4: while any live `network: none` row exists, the deny policy must exist. A row whose manifest is gone counts as `none`
+    // (its pod may have been started as one). Only a definitive "missing" stops them: a failed check (timeout, API error) changes
+    // nothing here (per-call dispatch still fails closed on anything but `Ready`).
     match kubeclaw_store::sandbox::list(pool).await {
         Ok(manifests) => {
-            let any_none = manifests
+            let none_mode: HashSet<&str> = manifests
                 .iter()
-                .any(|m| m.network == "none" && live_names.contains(m.name.as_str()));
-            if any_none && !deps.jobs.sandbox_network_ready().await {
-                match store::stop_all_live(pool, "network", true).await {
-                    Ok(v) => {
-                        newly_stopped |= !v.is_empty();
-                        live_count = live_count.saturating_sub(v.len() as u64);
-                        report
-                            .stopped
-                            .extend(v.into_iter().map(|s| (s.sandbox, s.reason)));
+                .filter(|m| m.network == "none")
+                .map(|m| m.name.as_str())
+                .collect();
+            let known: HashSet<&str> = manifests.iter().map(|m| m.name.as_str()).collect();
+            let any_none = live.iter().any(|r| {
+                none_mode.contains(r.sandbox.as_str()) || !known.contains(r.sandbox.as_str())
+            });
+            if any_none {
+                match deps.jobs.sandbox_network_state().await {
+                    NetworkState::Ready => {}
+                    NetworkState::Unknown => {
+                        tracing::warn!("the sandbox network policy could not be checked; the none-network warm sandboxes are left running this sweep")
                     }
-                    Err(e) => {
-                        tracing::warn!(error = ?e, "stopping the none-network warm sandboxes failed")
+                    NetworkState::Missing => {
+                        match store::stop_all_live(pool, "network", true).await {
+                            Ok(v) => {
+                                newly_stopped |= !v.is_empty();
+                                live_count = live_count.saturating_sub(v.len() as u64);
+                                report
+                                    .stopped
+                                    .extend(v.into_iter().map(|s| (s.sandbox, s.reason)));
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = ?e, "stopping the none-network warm sandboxes failed")
+                            }
+                        }
                     }
                 }
             }

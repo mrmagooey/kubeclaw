@@ -189,9 +189,15 @@ fn live_warm_pods(selector: &str) -> Result<Vec<String>> {
         "-l",
         selector,
         "-o",
-        "jsonpath={range .items[?(@.metadata.deletionTimestamp==null)]}{.metadata.name}{\"\\n\"}{end}",
+        "jsonpath={range .items[*]}{.metadata.name}{\" \"}{.metadata.deletionTimestamp}{\"\\n\"}{end}",
     ])?;
-    Ok(out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect())
+    // `name` alone for a live pod, `name timestamp` for a terminating one.
+    Ok(out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.contains(' '))
+        .map(str::to_string)
+        .collect())
 }
 
 fn warm_pods() -> Result<Vec<String>> {

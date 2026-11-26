@@ -612,22 +612,22 @@ async fn sweep_queries() {
     )
     .await
     .unwrap();
-    assert!(
-        warm::stop_all_live(&w.pool, "network", true)
-            .await
-            .unwrap()
-            .is_empty(),
-        "a row without a manifest is not matched by network"
-    );
     assert_eq!(
-        warm::stop_all_live(&w.pool, "disabled", false)
+        warm::stop_all_live(&w.pool, "network", true)
             .await
             .unwrap(),
         vec![Stopped {
             id: r.id,
             sandbox: "gone-manifest".into(),
-            reason: "disabled".into()
-        }]
+            reason: "network".into()
+        }],
+        "a row without a manifest may have been started as none: network matches it"
+    );
+    assert_eq!(
+        warm::stop_all_live(&w.pool, "disabled", false)
+            .await
+            .unwrap(),
+        vec![]
     );
 }
 

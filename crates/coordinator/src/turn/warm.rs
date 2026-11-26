@@ -165,10 +165,11 @@ pub(super) async fn dispatch(
                     return refuse("busy", failure::FailureCode::ToolUnavailable, BUSY);
                 }
                 if let Claim::Mismatch(old) = &other {
-                    // A `false` is success too: another caller stopped it first (W8). The old pod and row go at once, so the
-                    // replacement is not refused by a cap the old row still counts against.
+                    // A `false` is success too: another caller stopped it first (W8). The old row counts against the per-principal cap
+                    // until its pod is gone, and on a real API server a deleted pod lingers while it terminates: `reap_inline` waits
+                    // (bounded) for it to vanish, so the replacement is not refused by the cap the old row still counts against.
                     match store::mark_stopping(&deps.pool, old.id, "changed").await {
-                        Ok(_) => reap(deps.jobs.as_ref(), &deps.pool, old, "changed").await,
+                        Ok(_) => reap_inline(deps.jobs.as_ref(), &deps.pool, old).await,
                         Err(e) => return db_failure(e),
                     };
                 }
@@ -306,19 +307,43 @@ async fn stop_and_delete(deps: &TurnDeps, sandbox_name: &str, row: &WarmRow, rea
         tracing::error!(warm = %row.id, sandbox = %sandbox_name, error = ?e, "stopping a warm sandbox row failed (the lease will lapse)");
         return;
     }
-    reap(deps.jobs.as_ref(), &deps.pool, row, reason).await;
+    reap_inline(deps.jobs.as_ref(), &deps.pool, row).await;
 }
 
 /// Bound on one Kubernetes call of the warm paths.
 pub(crate) const K8S_CALL: Duration = Duration::from_secs(5);
 
-/// Finishes a `stopping` row: deletes its pod, and once the pod is confirmed gone deletes the row (counting the stop under `reason`).
-/// Best effort: a failure is logged and the sweep retries. Returns whether the row was deleted by this call.
+/// How long the inline paths (a changed fingerprint, a failed call, a failed start) wait for a deleted pod to be gone before deciding.
+const INLINE_SETTLE: Duration = Duration::from_secs(8);
+const SETTLE_POLL: Duration = Duration::from_millis(300);
+
+/// Finishes a `stopping` row with a single existence check (the sweep: a pod still terminating is retried by the next sweep).
 pub(crate) async fn reap(
     jobs: &dyn crate::jobs::JobRunner,
     pool: &sqlx::PgPool,
     row: &WarmRow,
-    reason: &str,
+) -> bool {
+    reap_within(jobs, pool, row, Duration::ZERO).await
+}
+
+/// `reap`, but polls for the pod to disappear for up to `INLINE_SETTLE`, so a replacement started right after is not refused by the cap
+/// the terminating pod's row still counts against.
+pub(crate) async fn reap_inline(
+    jobs: &dyn crate::jobs::JobRunner,
+    pool: &sqlx::PgPool,
+    row: &WarmRow,
+) -> bool {
+    reap_within(jobs, pool, row, INLINE_SETTLE).await
+}
+
+/// Finishes a `stopping` row: deletes its pod, and once the pod is confirmed gone (polled for up to `settle`) deletes the row, counting
+/// the stop under the reason stored on the row. Best effort: a failure is logged and the sweep retries. Returns whether the row was
+/// deleted by this call.
+async fn reap_within(
+    jobs: &dyn crate::jobs::JobRunner,
+    pool: &sqlx::PgPool,
+    row: &WarmRow,
+    settle: Duration,
 ) -> bool {
     match tokio::time::timeout(K8S_CALL, jobs.warm_delete(&row.pod_name)).await {
         Ok(Ok(())) => {}
@@ -331,28 +356,58 @@ pub(crate) async fn reap(
             return false;
         }
     }
-    match tokio::time::timeout(K8S_CALL, jobs.warm_pod_exists(&row.pod_name)).await {
-        Ok(Ok(false)) => match store::delete_row(pool, row.id).await {
-            Ok(true) => {
-                sandbox::record_warm_stop(&row.sandbox, reason);
-                true
+    let deadline = Instant::now() + settle;
+    let gone = loop {
+        match tokio::time::timeout(K8S_CALL, jobs.warm_pod_exists(&row.pod_name)).await {
+            Ok(Ok(false)) => break true,
+            Ok(Ok(true)) => {}
+            Ok(Err(e)) => {
+                tracing::warn!(warm = %row.id, error = ?e, "checking a warm sandbox pod failed (the sweep retries)");
+                break false;
             }
-            Ok(false) => false,
-            Err(e) => {
-                tracing::warn!(warm = %row.id, error = ?e, "deleting a warm sandbox row failed (the sweep retries)");
-                false
-            }
-        },
-        Ok(Ok(true)) => false,
-        Ok(Err(e)) => {
-            tracing::warn!(warm = %row.id, error = ?e, "checking a warm sandbox pod failed (the sweep retries)");
+            Err(_) => break false,
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            break false;
+        }
+        tokio::time::sleep(SETTLE_POLL.min(deadline - now)).await;
+    };
+    if !gone {
+        return false;
+    }
+    // The stop is counted under the reason the row stored when it went `stopping`, whoever won that race.
+    let reason = match store::get(pool, row.id).await {
+        Ok(Some(r)) => r.stop_reason.unwrap_or_else(|| "other".into()),
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(warm = %row.id, error = ?e, "reading a warm sandbox row failed (the sweep retries)");
+            return false;
+        }
+    };
+    match store::delete_row(pool, row.id).await {
+        Ok(true) => {
+            sandbox::record_warm_stop(&row.sandbox, &reason);
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!(warm = %row.id, error = ?e, "deleting a warm sandbox row failed (the sweep retries)");
             false
         }
-        Err(_) => false,
     }
 }
 
-/// A start that failed before any pod existed (`warm_start` itself failed): nothing to delete, so the row goes at once.
+/// True when `e` (from `warm_start`) is a definitive 4xx refusal (other than a timeout, conflict or throttle): the pod was certainly not
+/// created.
+fn start_refused_definitively(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| {
+        matches!(c.downcast_ref::<kube::Error>(), Some(kube::Error::Api(a))
+            if (400..500).contains(&a.code) && !matches!(a.code, 408 | 409 | 429))
+    })
+}
+
+/// A start the API server definitively refused (a 4xx): the pod certainly does not exist, so the row goes at once.
 async fn drop_row_without_pod(deps: &TurnDeps, row: &WarmRow) {
     match store::mark_stopping(&deps.pool, row.id, "failed").await {
         Ok(_) => match store::delete_row(&deps.pool, row.id).await {
@@ -476,7 +531,12 @@ async fn start(
             );
         }
         tracing::warn!(sandbox = %entry.name, error = ?e, "creating the warm sandbox pod failed");
-        drop_row_without_pod(deps, &row).await;
+        if start_refused_definitively(&e) {
+            drop_row_without_pod(deps, &row).await;
+        } else {
+            // A timeout or a server error: the pod may exist. Stop the row and delete the pod (a 404 is fine) before dropping the row.
+            stop_and_delete(deps, &entry.name, &row, "failed").await;
+        }
         return refused(
             "refused",
             failure::FailureCode::ToolUnavailable,

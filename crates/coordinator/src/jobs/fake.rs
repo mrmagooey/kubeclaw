@@ -117,6 +117,10 @@ struct Warm {
     unavailable: bool,
     /// `warm_delete` marks the pod `deleting` and leaves it present ("stopping but not yet gone").
     delete_leaves_pod: bool,
+    /// With `delete_leaves_pod`: a deleted pod vanishes after this many `warm_pod_exists` answers of `true` (`None`: it stays).
+    vanish_after_checks: Option<u32>,
+    /// Pods `warm_delete` left terminating, with their remaining `true` answers.
+    vanishing: HashMap<String, u32>,
     /// `warm_exec` stays in flight (after recording the call) until this gate opens.
     exec_gate: Option<Arc<Gate>>,
 }
@@ -167,6 +171,8 @@ pub struct FakeJobRunner {
     egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
     /// What `sandbox_network_ready` answers (default true; S18).
     sandbox_network_ready: std::sync::atomic::AtomicBool,
+    /// `sandbox_network_state` answers `Unknown` (a failed check).
+    network_unknown: std::sync::atomic::AtomicBool,
     /// Per tool name: `run` enters each rendezvous in registration order (a `target` of 1 is a pure tracker); the last waits for its target.
     rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
     /// Per tool name: `run` answers only after the gate opened.
@@ -211,6 +217,15 @@ impl FakeJobRunner {
     /// From now on `warm_delete` leaves the pod present with `deleting = true` instead of removing it.
     pub fn set_warm_delete_leaves_pod(&self, leave: bool) {
         self.warm.lock().unwrap().delete_leaves_pod = leave;
+    }
+    /// With `set_warm_delete_leaves_pod(true)`: a deleted pod disappears after `checks` existence checks (it models a pod that finishes
+    /// terminating a moment after the delete); `None` keeps it until it is deleted again with this off.
+    pub fn set_warm_delete_vanishes_after(&self, checks: Option<u32>) {
+        self.warm.lock().unwrap().vanish_after_checks = checks;
+    }
+    /// What `sandbox_network_state` answers `Unknown` (a failed check) instead of mapping from `sandbox_network_ready`.
+    pub fn set_sandbox_network_unknown(&self, unknown: bool) {
+        self.network_unknown.store(unknown, std::sync::atomic::Ordering::SeqCst);
     }
     /// `warm_pods` reports `warm_id: None` for `pod` (or the id again with `false`).
     pub fn set_warm_id_hidden(&self, pod: &str, hidden: bool) {
@@ -281,6 +296,7 @@ impl FakeJobRunner {
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
             sandbox_network_ready: std::sync::atomic::AtomicBool::new(true),
+            network_unknown: std::sync::atomic::AtomicBool::new(false),
             rendezvous: HashMap::new(),
             waits: HashMap::new(),
             opens: HashMap::new(),
@@ -569,6 +585,9 @@ impl JobRunner for FakeJobRunner {
         if w.delete_leaves_pod {
             if let Some(p) = w.pods.get_mut(pod) {
                 p.deleting = true;
+                if let Some(n) = w.vanish_after_checks {
+                    w.vanishing.insert(pod.to_string(), n);
+                }
             }
         } else {
             w.pods.remove(pod);
@@ -577,7 +596,16 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn warm_pod_exists(&self, pod: &str) -> anyhow::Result<bool> {
-        Ok(self.warm.lock().unwrap().pods.contains_key(pod))
+        let mut w = self.warm.lock().unwrap();
+        if let Some(left) = w.vanishing.get_mut(pod) {
+            if *left == 0 {
+                w.vanishing.remove(pod);
+                w.pods.remove(pod);
+                return Ok(false);
+            }
+            *left -= 1;
+        }
+        Ok(w.pods.contains_key(pod))
     }
 
     async fn warm_pods(&self) -> anyhow::Result<Vec<WarmPod>> {
@@ -608,6 +636,17 @@ impl JobRunner for FakeJobRunner {
             hook(n).await;
         }
         self.sandbox_network_ready.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    async fn sandbox_network_state(&self) -> crate::jobs::NetworkState {
+        if self.network_unknown.load(std::sync::atomic::Ordering::SeqCst) {
+            return crate::jobs::NetworkState::Unknown;
+        }
+        if JobRunner::sandbox_network_ready(self).await {
+            crate::jobs::NetworkState::Ready
+        } else {
+            crate::jobs::NetworkState::Missing
+        }
     }
 
     async fn run(

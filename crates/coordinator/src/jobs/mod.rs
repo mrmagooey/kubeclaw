@@ -401,12 +401,32 @@ pub enum DeleteOutcome {
     NotFound,
 }
 
+/// The answer of a network-policy check: a definitive "missing" (404) is not the same as a check that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NetworkState {
+    Ready,
+    /// The deny policy definitively does not exist.
+    Missing,
+    /// The check failed (timeout, API error): nothing is known.
+    Unknown,
+}
+
 #[async_trait]
 pub trait JobRunner: Send + Sync {
     /// S18: whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
     /// `false` (fail closed) for any runner that does not implement it.
     async fn sandbox_network_ready(&self) -> bool {
         false
+    }
+
+    /// Like `sandbox_network_ready`, but tells "policy missing" from "check failed". Per-call dispatch still fails closed on anything
+    /// but `Ready`; the warm sweep only stops pods on `Missing`.
+    async fn sandbox_network_state(&self) -> NetworkState {
+        if self.sandbox_network_ready().await {
+            NetworkState::Ready
+        } else {
+            NetworkState::Missing
+        }
     }
 
     /// W3: create the warm pod (no wait; bounded by a 10 s timeout). A 403 from the API server (the `warm-sandboxes`

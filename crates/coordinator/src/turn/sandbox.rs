@@ -153,7 +153,12 @@ impl SandboxEntry {
             return Err("approval first_use needs a warm block".into());
         }
         let commands = match m.commands.get("mode").and_then(Value::as_str) {
-            Some("any") => Commands::Any,
+            Some("any") => {
+                if approval == Approval::FirstUse {
+                    return Err("approval first_use is refused with commands.mode any".into());
+                }
+                Commands::Any
+            }
             Some("allowlist") => {
                 let allow: Vec<String> = m
                     .commands
@@ -165,6 +170,11 @@ impl SandboxEntry {
                     .collect::<Result<_, _>>()?;
                 if allow.is_empty() {
                     return Err("commands.allow is empty".into());
+                }
+                if approval == Approval::FirstUse {
+                    if let Some(i) = allow.iter().find(|p| crate::admin::sandbox_routes::is_interpreter(p)) {
+                        return Err(format!("approval first_use is refused with the interpreter {i:?} in commands.allow"));
+                    }
                 }
                 // A hand-edited row is re-checked with the admin route's rule: it fails closed.
                 if let Some(bad) = allow.iter().find(|p| !crate::admin::sandbox_routes::is_command_path(p)) {
@@ -703,7 +713,7 @@ pub fn record_warm_start(sandbox: &str) {
     *WARM_STARTS.lock().unwrap_or_else(|p| p.into_inner()).entry(sandbox.to_string()).or_insert(0) += 1;
 }
 
-/// `kubeclaw_sandbox_warm_stops_total{sandbox,reason}`: a row was moved to `stopping`.
+/// `kubeclaw_sandbox_warm_stops_total{sandbox,reason}`: a row was removed after its pod is gone (labelled with the reason stored when it went `stopping`).
 pub fn record_warm_stop(sandbox: &str, reason: &str) {
     let reason = STOP_REASONS.iter().find(|r| **r == reason).copied().unwrap_or("other");
     *WARM_STOPS.lock().unwrap_or_else(|p| p.into_inner()).entry((sandbox.to_string(), reason)).or_insert(0) += 1;
@@ -746,7 +756,7 @@ pub fn render() -> String {
         let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
         out.push_str(&format!("kubeclaw_sandbox_warm_starts_total{{sandbox=\"{sandbox}\"}} {n}\n"));
     }
-    out.push_str("# HELP kubeclaw_sandbox_warm_stops_total Warm sandbox pods stopped, by sandbox and reason.\n# TYPE kubeclaw_sandbox_warm_stops_total counter\n");
+    out.push_str("# HELP kubeclaw_sandbox_warm_stops_total Warm sandbox stops, by sandbox and reason; counted when the row is removed after its pod is gone.\n# TYPE kubeclaw_sandbox_warm_stops_total counter\n");
     for ((sandbox, reason), n) in WARM_STOPS.lock().unwrap_or_else(|p| p.into_inner()).iter() {
         let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
         out.push_str(&format!("kubeclaw_sandbox_warm_stops_total{{sandbox=\"{sandbox}\",reason=\"{reason}\"}} {n}\n"));
@@ -1044,6 +1054,16 @@ mod tests {
         let mut bad = base();
         bad.warm = Some(json!({"idle_seconds": "x"}));
         assert!(SandboxEntry::from_manifest(&bad).is_err());
+        let mut any = base();
+        any.commands = json!({"mode": "any"});
+        assert!(SandboxEntry::from_manifest(&any).is_err(), "first_use refuses commands.mode any");
+        any.approval = "always".into();
+        assert!(SandboxEntry::from_manifest(&any).is_ok(), "any is fine without first_use");
+        let mut shell = base();
+        shell.commands = allow_json(&["/bin/cat", "/bin/sh"]);
+        assert!(SandboxEntry::from_manifest(&shell).is_err(), "first_use refuses an interpreter in the allowlist");
+        shell.approval = "always".into();
+        assert!(SandboxEntry::from_manifest(&shell).is_ok(), "an interpreter is fine without first_use");
     }
 
     #[test]

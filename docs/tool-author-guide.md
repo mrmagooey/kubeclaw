@@ -795,7 +795,7 @@ Spec: `docs/specs/2026-11-26-v2-warm-sandboxes.md`. By default every call starts
 - **Reset note.** When the pod was replaced (idle expiry, lifetime, a changed sandbox, an erased conversation, a failure, a policy loss), the next call starts a new pod and its result begins `(a new sandbox was started; earlier files in /work are gone)`, so the model knows its files are gone. The count survives the deletion of the pod's row.
 - **Edits restart it.** `warm` is part of the sandbox fingerprint and of the approval canonical `settings`: editing any setting, `warm` included, replaces the pod on the next call and forces a fresh approval.
 - **No credentials.** `warm` with `credentials` is refused (`invalid_sandbox`): a long-lived pod must not hold a broker token. `network: none`, `broker` (no credentials) and `profile` are allowed.
-- **Failures.** An exec failure or deadline reports `the sandbox connection failed` and stops the pod; the call is never retried. Without the RBAC component a start is refused `warm sandboxes are not enabled on this install`.
+- **Failures.** Cancelling a turn mid-call loses the warm sandbox: the call's lease lapses and the pod is stopped. An exec failure or deadline reports `the sandbox connection failed` and stops the pod; the call is never retried. Without the RBAC component a start is refused `warm sandboxes are not enabled on this install`.
 
 **`approval: first_use`** (valid only with `warm`) asks for approval the first time each command is used in a pod, then lets that command run unprompted until the pod is replaced:
 

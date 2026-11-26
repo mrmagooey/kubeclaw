@@ -108,3 +108,11 @@ crates/store/src/warm_sandbox.rs warm_sandboxes
 e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec
 crates/coordinator/src/config.rs warm_sandboxes
 crates/coordinator/src/metrics.rs warm_sandboxes
+crates/coordinator/src/task/mod.rs warm_sandboxes
+crates/coordinator/src/task/background.rs warm_sandboxes
+crates/coordinator/src/admin/user_routes.rs warm_sandboxes
+crates/coordinator/src/admin/conversation_routes.rs warm_sandboxes
+crates/coordinator/src/channel/delete.rs warm_sandboxes
+crates/store/src/conversation.rs warm_sandboxes
+crates/store/src/principal_erase.rs warm_sandboxes
+crates/store/migrations/* warm_sandboxes
