@@ -1,0 +1,24 @@
+# Opt-in: the RBAC that warm sandboxes need (docs/specs/2026-11-26-v2-warm-sandboxes.md W4). A warm sandbox keeps one pod per
+# conversation; the coordinator creates and deletes that pod and runs every call in it with `pods/exec`. Enable from an overlay:
+#
+#   components:
+#     - ../../components/warm-sandboxes
+#
+# Also set KUBECLAW_SANDBOX_EXEC=true and KUBECLAW_SANDBOX_WARM=true on the coordinator (docs/INSTALL.md, "Warm sandboxes").
+#
+# ACCEPTED RISK (PROJECT-STATE risk 362): with this component the coordinator ServiceAccount can exec into ANY pod of its namespace
+# (the broker, Postgres, capability pods), not only warm sandbox pods. Pod creation adds nothing (the coordinator already creates
+# Jobs). A compromised coordinator already holds the broker's reachable secrets and the database credentials, so this is accepted;
+# the component is opt-in so default installs do not carry it.
+#
+# Without the component a warm start fails with 403 and the call is refused `warm sandboxes are not enabled on this install`; the
+# coordinator logs the result of a SelfSubjectAccessReview at startup.
+#
+# `get` on pods/exec: kube-client's websocket exec is a GET upgrade, as attach is (deploy/base/coordinator-rbac.yaml). The Role is
+# namespaced, so it works as is with deploy/components/single-namespace; the subject carries no namespace, kustomize's namespace
+# transformer supplies it (as for the base bindings). Applying it needs the same verbs yourself (RBAC escalation prevention): see the
+# optional block in deploy/reference/deployer-rbac.yaml.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - rbac.yaml
