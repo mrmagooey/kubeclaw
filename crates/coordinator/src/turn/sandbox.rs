@@ -97,7 +97,8 @@ impl SandboxEntry {
             other => return Err(format!("unknown network mode {other:?}")),
         };
         let approval_always = match m.approval.as_str() {
-            "always" => true,
+            // `first_use` needs the turn layer's tri-state (warm sandboxes, a later task); until then it fails closed as `always`.
+            "always" | "first_use" => true,
             "never" => false,
             other => return Err(format!("unknown approval mode {other:?}")),
         };
@@ -855,6 +856,7 @@ mod tests {
             runtime_class: None,
             limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
             approval: "always".into(),
+            warm: None,
             run_as: None,
         };
         assert!(SandboxEntry::from_manifest(&good()).is_ok());

@@ -24,8 +24,11 @@ pub struct SandboxManifest {
     pub runtime_class: Option<String>,
     /// `{timeout_seconds, cpu, memory, output_max_bytes, work_mib}`.
     pub limits: serde_json::Value,
-    /// `always` or `never`.
+    /// `always`, `never` or `first_use` (`first_use` only with `warm`).
     pub approval: String,
+    /// `{idle_seconds, max_seconds}` (docs/specs/2026-11-26-v2-warm-sandboxes.md W1), validated and defaulted by the admin route; `None` = per-call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<RunAs>,
 }
@@ -47,10 +50,11 @@ struct Row {
     runtime_class: Option<String>,
     limits: serde_json::Value,
     approval: String,
+    warm: Option<serde_json::Value>,
     run_as: Option<serde_json::Value>,
 }
 
-const COLUMNS: &str = "name, image, description, commands, network, credentials, runtime_class, limits, approval, run_as";
+const COLUMNS: &str = "name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as";
 
 fn from_row(r: Row) -> SandboxManifest {
     let run_as = run_as_from_db(&r.name, r.run_as);
@@ -64,6 +68,7 @@ fn from_row(r: Row) -> SandboxManifest {
         runtime_class: r.runtime_class,
         limits: r.limits,
         approval: r.approval,
+        warm: r.warm,
         run_as,
     }
 }
@@ -72,12 +77,12 @@ fn from_row(r: Row) -> SandboxManifest {
 pub async fn put(pool: &PgPool, m: &SandboxManifest) -> anyhow::Result<SandboxPutOutcome> {
     let created: bool = sqlx::query_scalar(
         "INSERT INTO sandbox_manifest
-            (name, image, description, commands, network, credentials, runtime_class, limits, approval, run_as)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            (name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description, commands = EXCLUDED.commands,
             network = EXCLUDED.network, credentials = EXCLUDED.credentials, runtime_class = EXCLUDED.runtime_class,
-            limits = EXCLUDED.limits, approval = EXCLUDED.approval, run_as = EXCLUDED.run_as, updated_at = now()
+            limits = EXCLUDED.limits, approval = EXCLUDED.approval, warm = EXCLUDED.warm, run_as = EXCLUDED.run_as, updated_at = now()
          RETURNING (xmax = 0)",
     )
     .bind(&m.name)
@@ -89,6 +94,7 @@ pub async fn put(pool: &PgPool, m: &SandboxManifest) -> anyhow::Result<SandboxPu
     .bind(&m.runtime_class)
     .bind(&m.limits)
     .bind(&m.approval)
+    .bind(&m.warm)
     .bind(m.run_as.as_ref().map(serde_json::to_value).transpose()?)
     .fetch_one(pool)
     .await?;

@@ -359,6 +359,8 @@ pub struct AdminState {
     pub background_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
     pub tool_scratch_max_mib: u32,
+    /// The ceiling `warm.max_seconds` of a sandbox is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
+    pub sandbox_warm_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `shm_mib` against (`KUBECLAW_TOOL_SHM_MAX_MIB`).
     pub tool_shm_max_mib: u32,
     /// The operator's egress profiles (`KUBECLAW_EGRESS_PROFILES_PATH`); `put_tool_route` warns a bound name
@@ -423,6 +425,7 @@ impl AdminState {
             conversation_busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
@@ -495,6 +498,12 @@ impl AdminState {
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub fn with_background_max_seconds(mut self, seconds: u64) -> Self {
         self.background_max_seconds = seconds;
+        self
+    }
+
+    /// The ceiling `warm.max_seconds` is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
+    pub fn with_sandbox_warm_max_seconds(mut self, seconds: u64) -> Self {
+        self.sandbox_warm_max_seconds = seconds;
         self
     }
 

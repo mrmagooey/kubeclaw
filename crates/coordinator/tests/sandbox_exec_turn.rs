@@ -114,6 +114,7 @@ fn manifest(s: &Sb) -> SandboxManifest {
         runtime_class: None,
         limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256}),
         approval: s.approval.to_string(),
+        warm: None,
         run_as: None,
     }
 }

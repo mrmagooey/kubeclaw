@@ -1139,6 +1139,9 @@ pub struct EraseCounts {
     /// Parked approvals this erase cancelled as `(id, run profile, run mode)`; the run row is gone afterwards, so the label travels
     /// here. A caller with the broadcast announces each (SSE `Resolved`, `cancelled` metric); the SSE snapshot recovers otherwise.
     pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
+    /// Pod names of the conversation's warm sandboxes, whose rows this erase moved to `stopping` (docs/specs/2026-11-26-v2-warm-sandboxes.md
+    /// W8). The caller deletes the pods after commit (best effort; the sweep retries and deletes the rows).
+    pub warm_pods: Vec<String>,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1449,6 +1452,8 @@ async fn erase_core(
         .execute(&mut *tx)
         .await
         .context("erase: delete conversation")?;
+    // Warm sandboxes (W8): plain UPDATE to `stopping`, no waiting; a busy call's conditional release then affects no row.
+    let warm_pods = crate::warm_sandbox::erase_conversation(&mut tx, conv).await.context("erase: stop warm sandboxes")?;
 
     // Blobs nobody references any more (this conversation's own tasks were scrubbed above, so they no longer count as holders).
     let blobs = crate::attachment::delete_unreferenced_blobs(&mut tx, instance, &shas).await.context("erase: delete blobs")?;
@@ -1465,6 +1470,7 @@ async fn erase_core(
         task_groups_removed,
         pending_retractions,
         cancelled_approvals,
+        warm_pods,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

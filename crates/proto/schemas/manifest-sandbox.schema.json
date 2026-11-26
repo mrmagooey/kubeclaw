@@ -31,7 +31,15 @@
         "work_mib": { "type": "integer", "minimum": 1, "maximum": 65536, "description": "MiB of /work scratch. Default 256; capped by the operator's KUBECLAW_TOOL_SCRATCH_MAX_MIB." }
       }
     },
-    "approval": { "enum": ["always", "never"], "description": "Default always." },
+    "approval": { "enum": ["always", "never", "first_use"], "description": "Default always. first_use (once per command per warm sandbox) needs warm, an allowlist and no interpreter in it." },
+    "warm": {
+      "type": "object", "additionalProperties": false,
+      "properties": {
+        "idle_seconds": { "type": "integer", "minimum": 60, "description": "Stop the warm sandbox after this many idle seconds; at most max_seconds. Default 900." },
+        "max_seconds": { "type": "integer", "minimum": 300, "description": "Hard lifetime; at most the operator's KUBECLAW_SANDBOX_WARM_MAX_SECONDS. Default 3600." }
+      },
+      "description": "Keep one sandbox pod per conversation, so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container."
+    },
     "run_as": {
       "type": "object", "additionalProperties": false, "required": ["uid", "gid"],
       "properties": {

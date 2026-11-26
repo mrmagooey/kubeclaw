@@ -28,6 +28,9 @@ pub struct PrincipalEraseCounts {
     /// Parked approvals cancelled by this erase as `(id, run profile, run mode)` (the run row is deleted). The caller announces them.
     pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
     pub group_memberships_removed: u64,
+    /// Pod names of the principal's warm sandboxes, whose rows this erase moved to `stopping` (docs/specs/2026-11-26-v2-warm-sandboxes.md
+    /// W8). The caller deletes the pods after commit (best effort; the sweep retries). A re-run returns the pods of rows still present.
+    pub warm_pods: Vec<String>,
     /// True iff THIS call set `"user".erased_at` (the first complete erase) and therefore enqueued the `erased` lifecycle event.
     /// Counts as "erased something" for `audited`.
     pub newly_erased: bool,
@@ -163,6 +166,7 @@ pub async fn erase_principal_rows(
     c.hook_notices_removed = crate::hook_notice::delete_for_principal(&mut tx, user)
         .await
         .map_err(PrincipalEraseError::Db)?;
+    c.warm_pods = crate::warm_sandbox::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
     c.schedules_removed = sqlx::query("DELETE FROM schedule WHERE principal = $1")
         .bind(user)
         .execute(&mut *tx)
@@ -225,7 +229,8 @@ pub async fn erase_principal_rows(
         }
     }
     // One audit row; the user's UUID only, never username or email. A no-op re-run writes none.
-    if c != PrincipalEraseCounts::default() {
+    // The pods to delete are not "something erased": a re-run still lists rows awaiting their pod's deletion, and stays audit-free.
+    if (PrincipalEraseCounts { warm_pods: Vec::new(), ..c.clone() }) != PrincipalEraseCounts::default() {
         c.audited = true;
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \

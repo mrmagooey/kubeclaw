@@ -58,6 +58,11 @@ pub const DEFAULT_CPU: &str = "1";
 pub const DEFAULT_MEMORY: &str = "512Mi";
 pub const DEFAULT_OUTPUT_MAX_BYTES: u64 = 262_144;
 pub const DEFAULT_WORK_MIB: u64 = 256;
+/// Defaults of a `warm` block (docs/specs/2026-11-26-v2-warm-sandboxes.md W1) and its lower bounds.
+pub const DEFAULT_WARM_IDLE_SECONDS: u64 = 900;
+pub const DEFAULT_WARM_MAX_SECONDS: u64 = 3600;
+pub const MIN_WARM_IDLE_SECONDS: u64 = 60;
+pub const MIN_WARM_MAX_SECONDS: u64 = 300;
 
 fn invalid(field: &str, message: impl Into<String>) -> AdminError {
     AdminError::bad_request("invalid_sandbox", message).with_field(field)
@@ -201,6 +206,7 @@ pub fn validate_sandbox(
     body: &serde_json::Value,
     catalog: &kubeclaw_broker::Catalog,
     service_names: &std::collections::HashSet<String>,
+    warm_ceiling: u64,
 ) -> Result<SandboxManifest, AdminError> {
     precheck_sandbox(body)?;
     let obj = body.as_object().expect("the schema requires an object");
@@ -224,6 +230,36 @@ pub fn validate_sandbox(
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|c| c.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
+
+    // warm (W1): ranges against the operator ceiling, defaults when the block is partial.
+    let warm = match obj.get("warm") {
+        None => None,
+        Some(w) => Some(validate_warm(w, warm_ceiling)?),
+    };
+    if warm.is_some() && !credentials.is_empty() {
+        return Err(invalid("warm", "a warm sandbox may not hold credentials (no long-lived tokens); remove warm or credentials"));
+    }
+    if approval == "first_use" {
+        if warm.is_none() {
+            return Err(invalid("approval", "approval \"first_use\" needs a warm block: it is once per command per warm sandbox"));
+        }
+        let allow: Vec<&str> = obj
+            .get("commands")
+            .and_then(|c| c.get("allow"))
+            .and_then(|a| a.as_array())
+            .map(|a| a.iter().filter_map(|p| p.as_str()).collect())
+            .unwrap_or_default();
+        if obj.get("commands").and_then(|c| c.get("mode")).and_then(|m| m.as_str()) != Some("allowlist") {
+            return Err(invalid("approval", "approval \"first_use\" needs commands.mode \"allowlist\", not \"any\""));
+        }
+        let risky: Vec<&str> = allow.iter().copied().filter(|p| is_interpreter(p)).collect();
+        if !risky.is_empty() {
+            return Err(invalid(
+                "commands.allow",
+                format!("approval \"first_use\" is refused with a shell or interpreter in commands.allow {risky:?}: approving it once would approve any code"),
+            ));
+        }
+    }
 
     // commands (S4, S5). The schema only checks that it is an object; the diagnostics live here.
     let commands = obj.get("commands").cloned().ok_or_else(|| internal("commands"))?;
@@ -345,8 +381,43 @@ pub fn validate_sandbox(
         runtime_class,
         limits,
         approval,
+        warm,
         run_as,
     })
+}
+
+/// A `warm` block with its defaults applied: `idle_seconds` in `60..=max_seconds`, `max_seconds` in `300..=ceiling`. An unset
+/// `max_seconds` defaults to 3600 capped at the ceiling and an unset `idle_seconds` to 900 capped at `max_seconds`, so a partial block
+/// is never refused for a default.
+fn validate_warm(w: &serde_json::Value, ceiling: u64) -> Result<serde_json::Value, AdminError> {
+    let obj = w.as_object().ok_or_else(|| invalid("warm", "warm must be an object"))?;
+    let int = |key: &str| -> Result<Option<u64>, AdminError> {
+        match obj.get(key) {
+            None => Ok(None),
+            Some(v) => v.as_u64().map(Some).ok_or_else(|| invalid(&format!("warm.{key}"), format!("warm.{key} must be an integer"))),
+        }
+    };
+    let max = match int("max_seconds")? {
+        Some(m) if !(MIN_WARM_MAX_SECONDS..=ceiling).contains(&m) => {
+            return Err(invalid(
+                "warm.max_seconds",
+                format!("warm.max_seconds {m} must be between {MIN_WARM_MAX_SECONDS} and the operator ceiling {ceiling}"),
+            ))
+        }
+        Some(m) => m,
+        None => DEFAULT_WARM_MAX_SECONDS.min(ceiling),
+    };
+    let idle = match int("idle_seconds")? {
+        Some(i) if !(MIN_WARM_IDLE_SECONDS..=max).contains(&i) => {
+            return Err(invalid(
+                "warm.idle_seconds",
+                format!("warm.idle_seconds {i} must be between {MIN_WARM_IDLE_SECONDS} and warm.max_seconds ({max})"),
+            ))
+        }
+        Some(i) => i,
+        None => DEFAULT_WARM_IDLE_SECONDS.min(max),
+    };
+    Ok(serde_json::json!({ "idle_seconds": idle, "max_seconds": max }))
 }
 
 /// Non-fatal findings of a registration (the PUT's `warnings`).
@@ -417,7 +488,7 @@ pub async fn put_sandbox_route(
     } else {
         Default::default()
     };
-    let manifest = validate_sandbox(&body, &state.catalog, &service_names)?;
+    let manifest = validate_sandbox(&body, &state.catalog, &service_names, state.sandbox_warm_max_seconds)?;
     if manifest.name != name {
         return Err(AdminError::bad_request(
             "invalid_sandbox",
