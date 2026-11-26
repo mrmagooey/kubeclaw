@@ -158,6 +158,7 @@ fn fresh_mode(row: &TaskRow) -> Mode {
         task: row.id,
         tool: tool_row(),
         inv: ToolInvocation {
+            exec_spec: None,
             tool: "slow".into(),
             arguments: json!({}),
             turn_id: "t".into(),

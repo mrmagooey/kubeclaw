@@ -82,17 +82,17 @@ pub enum StdinTemplate {
 /// A validated command template with every default resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExecTemplate {
-    pub argv: Vec<Item>,
-    pub stdin: Option<StdinTemplate>,
+    pub(crate) argv: Vec<Item>,
+    pub(crate) stdin: Option<StdinTemplate>,
     /// A literal absolute path; `None` = the workspace when `needs_workspace`, else `/tmp`.
-    pub cwd: Option<String>,
-    pub timeout_seconds: u64,
-    pub output_max_bytes: u64,
-    pub allow_dash: BTreeSet<String>,
-    pub paths: BTreeSet<String>,
-    pub needs_workspace: bool,
+    pub(crate) cwd: Option<String>,
+    pub(crate) timeout_seconds: u64,
+    pub(crate) output_max_bytes: u64,
+    pub(crate) allow_dash: BTreeSet<String>,
+    pub(crate) paths: BTreeSet<String>,
+    pub(crate) needs_workspace: bool,
     /// Every slot the template, `allow_dash` or `paths` names, with its schema type.
-    pub slots: BTreeMap<String, SlotType>,
+    pub(crate) slots: BTreeMap<String, SlotType>,
 }
 
 impl ExecTemplate {
@@ -407,12 +407,18 @@ pub fn validate(
         Some(s) => match parse_elem(s).map_err(|m| format!("exec.cwd: {m}"))? {
             Elem::Lit(p) if p.starts_with('/') => Some(p),
             Elem::Lit(_) => return Err("exec.cwd must be an absolute path".into()),
+            Elem::Workspace => {
+                return Err("exec.cwd must be a literal absolute path ({workspace} is not allowed; omit cwd to run in the workspace)".into())
+            }
             _ => return Err("exec.cwd must be a literal absolute path, not a slot".into()),
         },
     };
 
     // timeout (E12)
     let d = effective_deadline_secs;
+    if d < 2 {
+        return Err(format!("an exec tool needs a Job deadline of at least 2 seconds so the executor can report a timeout (timeout_seconds, or the background deadline, is {d})"));
+    }
     let timeout_seconds = match o.get("timeout_seconds") {
         None => (d - std::cmp::max(5, d / 10)).max(1) as u64,
         Some(v) => {
@@ -552,6 +558,10 @@ fn canonical_number(slot: &str, n: &serde_json::Number) -> Result<String, Render
     if !f.is_finite() || format!("{f:?}").contains(['e', 'E']) {
         return refuse(format!("argument {slot} must be a plain number"));
     }
+    // A negative zero renders as `0`: one canonical text for one value.
+    if f == 0.0 {
+        return Ok("0".to_string());
+    }
     Ok(f.to_string())
 }
 
@@ -627,6 +637,15 @@ impl Renderer<'_> {
         }
     }
 
+    /// The scalar type `validate` recorded for a slot. A slot it did not record (or a boolean) is a template that did not come from
+    /// `validate`: refused, never rendered as a string.
+    fn scalar_type(&self, slot: &str) -> Result<SlotType, RenderError> {
+        match self.t.slots.get(slot).and_then(|t| t.scalar()) {
+            Some(t) => Ok(t),
+            None => refuse(format!("internal error: the command template has no scalar type for slot {slot}")),
+        }
+    }
+
     /// E6.
     fn path(&self, slot: &str, s: &str) -> Result<String, RenderError> {
         if s.is_empty() || s.starts_with('/') {
@@ -646,12 +665,7 @@ impl Renderer<'_> {
             Elem::Workspace => out.push(self.ws.path().to_string()),
             Elem::Slot(s) => {
                 let v = self.required(s)?;
-                let ty = self
-                    .t
-                    .slots
-                    .get(s)
-                    .and_then(|t| t.scalar())
-                    .unwrap_or(SlotType::Str);
+                let ty = self.scalar_type(s)?;
                 out.push(self.scalar(s, ty, v, false)?);
             }
             Elem::Spread(s) => {
@@ -660,12 +674,7 @@ impl Renderer<'_> {
                     Some(a) => a,
                     None => return refuse(format!("argument {s} must be an array")),
                 };
-                let ty = self
-                    .t
-                    .slots
-                    .get(s)
-                    .and_then(|t| t.scalar())
-                    .unwrap_or(SlotType::Str);
+                let ty = self.scalar_type(s)?;
                 for it in items {
                     out.push(self.scalar(s, ty, it, false)?);
                 }
@@ -675,13 +684,15 @@ impl Renderer<'_> {
     }
 
     /// E4: whether an `if` group is included.
-    fn condition(&self, slot: &str) -> bool {
-        match self.present(slot) {
+    fn condition(&self, slot: &str) -> Result<bool, RenderError> {
+        let is_bool = self.t.slots.get(slot) == Some(&SlotType::Bool);
+        Ok(match self.present(slot) {
             None => false,
             Some(Value::Bool(b)) => *b,
+            Some(_) if is_bool => return refuse(format!("argument {slot} must be a boolean")),
             Some(Value::Array(a)) => !a.is_empty(),
             Some(_) => true,
-        }
+        })
     }
 }
 
@@ -707,7 +718,7 @@ pub fn render(
         match item {
             Item::Elem(e) => r.elem(e, &mut argv)?,
             Item::If { slot, then } => {
-                if r.condition(slot) {
+                if r.condition(slot)? {
                     for e in then {
                         r.elem(e, &mut argv)?;
                     }
@@ -913,20 +924,20 @@ mod tests {
                 json!({"argv": ["/bin/x"], "env": {}}),
                 "exec.env: unknown field",
             ),
-            (json!({"argv": ["bin/x"]}), "absolute path"),
-            (json!({"argv": ["echo"]}), "absolute path"),
+            (json!({"argv": ["bin/x"]}), "must be an absolute path (it starts with /"),
+            (json!({"argv": ["echo"]}), "must be an absolute path (it starts with /"),
             (json!({"argv": ["{name}"]}), "literal absolute path"),
             (json!({"argv": ["{workspace}"]}), "literal absolute path"),
             (
                 json!({"argv": [{"if": "flag", "then": ["/bin/x"]}]}),
-                "argv[0]",
+                "argv[0] must be a literal absolute path, not an if group",
             ),
-            (json!({"argv": [5]}), "exec.argv[0]"),
+            (json!({"argv": [5]}), "exec.argv[0]: must be a string or an"),
             (
                 json!({"argv": ["/bin/x", 5]}),
                 "exec.argv[1]: must be a string or",
             ),
-            (json!({"argv": ["/bin/x", "--x={name}"]}), "exec.argv[1]"),
+            (json!({"argv": ["/bin/x", "--x={name}"]}), "exec.argv[1]: \"--x={name}\": a brace must be escaped"),
             (
                 json!({"argv": ["/bin/x", "{name}x"]}),
                 "partial interpolation",
@@ -939,24 +950,24 @@ mod tests {
                 json!({"argv": ["/bin/x", "{name}}"]}),
                 "partial interpolation",
             ),
-            (json!({"argv": ["/bin/x", "{a}{b}"]}), "exec.argv[1]"),
-            (json!({"argv": ["/bin/x", "{"]}), "escaped"),
-            (json!({"argv": ["/bin/x", "}"]}), "escaped"),
-            (json!({"argv": ["/bin/x", "{}"]}), "empty"),
-            (json!({"argv": ["/bin/x", "{...}"]}), "empty"),
-            (json!({"argv": ["/bin/x", "{{x}"]}), "escaped"),
-            (json!({"argv": ["/bin/x", "a\u{0}b"]}), "NUL"),
-            (json!({"argv": ["/bin/x", "{missing}"]}), "not a property"),
+            (json!({"argv": ["/bin/x", "{a}{b}"]}), "a slot must be the whole element"),
+            (json!({"argv": ["/bin/x", "{"]}), "a brace must be escaped as"),
+            (json!({"argv": ["/bin/x", "}"]}), "a brace must be escaped as"),
+            (json!({"argv": ["/bin/x", "{}"]}), "the slot name is empty"),
+            (json!({"argv": ["/bin/x", "{...}"]}), "the slot name is empty"),
+            (json!({"argv": ["/bin/x", "{{x}"]}), "a brace must be escaped as"),
+            (json!({"argv": ["/bin/x", "a\u{0}b"]}), "may not contain a NUL byte"),
+            (json!({"argv": ["/bin/x", "{missing}"]}), "slot \"missing\" is not a property of args_json_schema"),
             (
                 json!({"argv": ["/bin/x", "{opt}"]}),
                 "not in args_json_schema.required",
             ),
-            (json!({"argv": ["/bin/x", "{flag}"]}), "boolean"),
-            (json!({"argv": ["/bin/x", "{files}"]}), "is an array"),
-            (json!({"argv": ["/bin/x", "{name...}"]}), "not an array"),
+            (json!({"argv": ["/bin/x", "{flag}"]}), "which can only be the condition of an if group"),
+            (json!({"argv": ["/bin/x", "{files}"]}), "write {files...} to spread it"),
+            (json!({"argv": ["/bin/x", "{name...}"]}), "spreads an array, but slot \"name\" is not an array"),
             (
                 json!({"argv": ["/bin/x", "{o}"]}),
-                "must be string, integer",
+                "slot \"o\" has type \"object\"",
             ),
             (
                 json!({"argv": ["/bin/x", "{multi}"]}),
@@ -966,7 +977,7 @@ mod tests {
                 json!({"argv": ["/bin/x", "{objs...}"]}),
                 "items must be string",
             ),
-            (json!({"argv": ["/bin/x", "{workspace...}"]}), "{workspace}"),
+            (json!({"argv": ["/bin/x", "{workspace...}"]}), "{workspace...} is not a valid slot"),
             (
                 json!({"argv": ["/bin/x", {"if": "flag"}]}),
                 "`then` must be an array",
@@ -981,15 +992,15 @@ mod tests {
             ),
             (
                 json!({"argv": ["/bin/x", {"if": "nope", "then": ["a"]}]}),
-                "not a property",
+                "if: slot \"nope\" is not a property",
             ),
             (
                 json!({"argv": ["/bin/x", {"if": "flag", "then": [{"if": "flag", "then": []}]}]}),
-                "nested",
+                "an if group may not be nested",
             ),
             (
                 json!({"argv": ["/bin/x", {"if": "flag", "then": [3]}]}),
-                "must be a string",
+                "exec.argv[1].then[0]: must be a string",
             ),
             (
                 json!({"argv": ["/bin/x", {"if": "flag", "then": ["{opt}"]}]}),
@@ -997,7 +1008,7 @@ mod tests {
             ),
             (
                 json!({"argv": ["/bin/x", {"if": "flag", "then": ["{flag}"]}]}),
-                "boolean",
+                "which can only be the condition of an if group",
             ),
             (
                 json!({"argv": ["/bin/x"], "stdin": "{opt}"}),
@@ -1005,7 +1016,7 @@ mod tests {
             ),
             (
                 json!({"argv": ["/bin/x"], "stdin": "{n}"}),
-                "must be a string",
+                "exec.stdin: slot \"n\" must be a string",
             ),
             (
                 json!({"argv": ["/bin/x"], "stdin": "{files...}"}),
@@ -1015,19 +1026,19 @@ mod tests {
                 json!({"argv": ["/bin/x"], "stdin": "{workspace}"}),
                 "literal or exactly",
             ),
-            (json!({"argv": ["/bin/x"], "stdin": "a{q}"}), "exec.stdin"),
+            (json!({"argv": ["/bin/x"], "stdin": "a{q}"}), "exec.stdin: \"a{q}\": a brace must be escaped"),
             (
                 json!({"argv": ["/bin/x"], "stdin": 5}),
                 "exec.stdin must be a string",
             ),
-            (json!({"argv": ["/bin/x"], "cwd": "rel"}), "absolute"),
+            (json!({"argv": ["/bin/x"], "cwd": "rel"}), "exec.cwd must be an absolute path"),
             (
                 json!({"argv": ["/bin/x"], "cwd": "{q}"}),
-                "literal absolute path",
+                "exec.cwd must be a literal absolute path, not a slot",
             ),
             (
                 json!({"argv": ["/bin/x"], "cwd": "{workspace}"}),
-                "literal absolute path",
+                "exec.cwd must be a literal absolute path ({workspace} is not allowed",
             ),
             (
                 json!({"argv": ["/bin/x"], "timeout_seconds": "9"}),
@@ -1055,19 +1066,19 @@ mod tests {
             ),
             (
                 json!({"argv": ["/bin/x"], "allow_dash": ["missing"]}),
-                "allow_dash[0]",
+                "exec.allow_dash[0]: slot \"missing\" is not a property",
             ),
             (
                 json!({"argv": ["/bin/x"], "allow_dash": ["n"]}),
-                "string slot",
+                "must be a string slot (or an array of strings)",
             ),
             (
                 json!({"argv": ["/bin/x"], "allow_dash": ["flag"]}),
-                "string slot",
+                "must be a string slot (or an array of strings)",
             ),
             (
                 json!({"argv": ["/bin/x"], "allow_dash": ["nums"]}),
-                "string slot",
+                "must be a string slot (or an array of strings)",
             ),
             (
                 json!({"argv": ["/bin/x"], "paths": ["name"]}),
@@ -1079,11 +1090,11 @@ mod tests {
             ),
             (
                 json!({"argv": ["/bin/x"], "paths": {"missing": "workspace"}}),
-                "exec.paths.missing",
+                "exec.paths.missing: slot \"missing\" is not a property",
             ),
             (
                 json!({"argv": ["/bin/x"], "paths": {"n": "workspace"}}),
-                "string slot",
+                "must be a string slot (or an array of strings)",
             ),
         ];
         for (exec, want) in cases {
@@ -1404,6 +1415,86 @@ mod tests {
         )
         .unwrap();
         assert_eq!(sym.argv, ["/bin/cat", "<workspace>/a", "<workspace>/b"]);
+    }
+
+    #[test]
+    fn a_deadline_below_two_seconds_leaves_no_room_for_the_executor() {
+        let r = |d: i64| validate(&json!({"argv": ["/bin/true"]}), &schema(), true, d);
+        assert!(r(1).unwrap_err().contains("at least 2 seconds"));
+        assert!(r(0).is_err());
+        assert_eq!(r(2).unwrap().timeout_seconds, 1);
+    }
+
+    #[test]
+    fn a_boolean_if_slot_is_strict() {
+        let t = tpl(json!({"argv": ["/bin/echo", {"if": "flag", "then": ["-v"]}]}));
+        for bad in [json!("true"), json!("false"), json!(1), json!(0), json!(""), json!([]), json!({})] {
+            assert_eq!(
+                run(&t, json!({"flag": bad.clone()})).unwrap_err(),
+                "argument flag must be a boolean",
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_template_without_a_recorded_slot_type_is_an_internal_error_not_a_string() {
+        let mut t = tpl(json!({"argv": ["/bin/echo", "{name}", "{files...}"]}));
+        t.slots.clear();
+        let e = run(&t, json!({"name": "a", "files": ["b"]})).unwrap_err();
+        assert!(e.contains("internal error") && e.contains("slot name"), "{e}");
+        let mut t = tpl(json!({"argv": ["/bin/echo", "{files...}"]}));
+        t.slots.clear();
+        assert!(run(&t, json!({"name": "a", "files": ["b"]})).unwrap_err().contains("slot files"));
+    }
+
+    #[test]
+    fn path_values_dot_slash_and_double_slash_are_accepted_and_rendered_verbatim() {
+        let t = tpl(json!({"argv": ["/bin/ls", "{name}"], "paths": {"name": "workspace"}}));
+        let r = |name: &str| run(&t, json!({"name": name, "files": [], "n": 1, "x": 1, "nums": [], "q": ""})).map(|r| r.argv[1].clone());
+        assert_eq!(r(".").unwrap(), "/workspace/t1/.");
+        assert_eq!(r("./").unwrap(), "/workspace/t1/./");
+        assert_eq!(r("a/").unwrap(), "/workspace/t1/a/");
+        assert_eq!(r("a//b").unwrap(), "/workspace/t1/a//b");
+        assert!(r("a/../b").is_err() && r("./..").is_err());
+    }
+
+    #[test]
+    fn the_integer_slot_float_boundary_is_two_to_the_53() {
+        let t = tpl(json!({"argv": ["/bin/echo", "{n}"]}));
+        assert_eq!(argv(&t, json!({"n": 9007199254740991.0})), ["/bin/echo", "9007199254740991"]);
+        assert_eq!(argv(&t, json!({"n": -9007199254740991.0})), ["/bin/echo", "-9007199254740991"]);
+        for n in [9007199254740992.0_f64, -9007199254740992.0, 1.8446744073709552e19] {
+            assert_eq!(run(&t, json!({"n": n})).unwrap_err(), "argument n must be an integer", "{n}");
+        }
+    }
+
+    #[test]
+    fn negative_zero_renders_as_zero() {
+        let t = tpl(json!({"argv": ["/bin/echo", "{n}", "{x}"]}));
+        assert_eq!(argv(&t, json!({"n": -0.0, "x": -0.0})), ["/bin/echo", "0", "0"]);
+        let parsed: Value = serde_json::from_str(r#"{"n": -0, "x": -0.0}"#).unwrap();
+        assert_eq!(argv(&t, parsed), ["/bin/echo", "0", "0"]);
+    }
+
+    #[test]
+    fn null_and_nested_array_items_in_a_spread_are_refused() {
+        let t = tpl(json!({"argv": ["/bin/echo", "{files...}", "{nums...}"]}));
+        let r = |files: Value, nums: Value| run(&t, json!({"files": files, "nums": nums})).unwrap_err();
+        assert_eq!(r(json!(["a", null]), json!([])), "argument files must be a string");
+        assert_eq!(r(json!([["a"]]), json!([])), "argument files must be a string");
+        assert_eq!(r(json!([]), json!([1, null])), "argument nums must be an integer");
+        assert_eq!(r(json!([]), json!([[1]])), "argument nums must be an integer");
+        assert_eq!(r(json!([]), json!(["1"])), "argument nums must be an integer");
+        assert_eq!(run(&t, json!({"files": "a", "nums": []})).unwrap_err(), "argument files must be an array");
+    }
+
+    #[test]
+    fn non_ascii_literals_and_values_pass_through_unchanged() {
+        let t = tpl(json!({"argv": ["/bin/echo", "caf\u{e9} \u{65e5}\u{672c}", "{name}"], "stdin": "\u{2603}"}));
+        let r = run(&t, json!({"name": "\u{3b1}\u{3b2}"})).unwrap();
+        assert_eq!(r.argv, ["/bin/echo", "caf\u{e9} \u{65e5}\u{672c}", "\u{3b1}\u{3b2}"]);
+        assert_eq!(r.stdin.as_deref(), Some("\u{2603}"));
     }
 
     #[test]

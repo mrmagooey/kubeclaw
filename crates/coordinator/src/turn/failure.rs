@@ -154,6 +154,9 @@ pub fn from_job_error_tail(tail: &str) -> FailureCode {
     if tail.starts_with(KILLED_OOM_PREFIX) || tail.starts_with(KILLED_EVICTED_PREFIX) {
         return FailureCode::ToolResourceLimit;
     }
+    if tail.starts_with(crate::jobs::EXEC_NOT_INSTALLED_PREFIX) {
+        return FailureCode::ToolUnavailable;
+    }
     let platform = [
         bt::TOOL_COULD_NOT_BE_RUN,
         bt::TOOL_POD_LOST,

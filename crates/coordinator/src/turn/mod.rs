@@ -809,7 +809,9 @@ async fn approval_gate(
     deps: &TurnDeps,
     ctx: &TurnContext,
     name: &str,
-    arguments: &serde_json::Value,
+    // The canonical string the gate digests and shows: `approval::canonical_args(arguments)` for a wrapper tool, the composite
+    // `exec_template::gate_canonical` string for a command-template tool (docs/specs/2026-11-26-v2-exec-templates.md E13).
+    canon: String,
     tool_use_id: &str,
     approvals: &approval::TurnApprovals,
     rewritten_by: Option<&str>,
@@ -838,7 +840,6 @@ async fn approval_gate(
     if run.is_some_and(|g| g.pre_approval.is_some()) {
         metric.disarm();
     }
-    let canon = approval::canonical_args(arguments);
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
     let key = approval::ApprovalKey::live(statically_gated, name, &canon);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
@@ -1702,6 +1703,22 @@ async fn admit_tool_call_steps<'a>(
         }
     }
 
+    // docs/specs/2026-11-26-v2-exec-templates.md E13: a command-template tool is validated and rendered on the FINAL arguments (after the
+    // schema check and the guard rewrite), before any egress decision, approval or Job. A refusal here never falls back to running the tool
+    // as a wrapper. The gate's canonical string is built from the symbolic rendering; dispatch renders again with the real workspace.
+    let mut exec_gate_canon = None;
+    if let ToolSource::Registry(manifest) = &tool.source {
+        if let Some(raw) = &manifest.exec {
+            match prepare_exec(deps, ctx, manifest, raw, &arguments) {
+                Ok(p) => exec_gate_canon = Some(p.gate_canon),
+                Err(refusal) => {
+                    let (text, code) = refusal.text_and_code(name);
+                    return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), code))));
+                }
+            }
+        }
+    }
+
     // P9 (docs/specs/2026-10-26-v2-egress-profiles.md): resolve the operator's egress profile BEFORE the approval check
     // (and so before a background task can be queued). A bound name whose registered image differs fails closed here:
     // no prompt, no task, no Job.
@@ -1727,7 +1744,8 @@ async fn admit_tool_call_steps<'a>(
     }
     let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
-        let gate = approval_gate(deps, ctx, name, &arguments, tool_use_id, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate, parked).await;
+        let canon = exec_gate_canon.unwrap_or_else(|| approval::canonical_args(&arguments));
+        let gate = approval_gate(deps, ctx, name, canon, tool_use_id, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate, parked).await;
         match gate {
             GateOutcome::Proceed => {}
             GateOutcome::Refused(code, blocked) => return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, blocked, code)))),
@@ -1735,6 +1753,97 @@ async fn admit_tool_call_steps<'a>(
         }
     }
     Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take() }))
+}
+
+/// The `_meta` key the executor writes its run facts under (E11).
+const EXEC_META_KEY: &str = "kubeclaw/exec";
+
+/// E11, E13: run first on a foreground registry result, before anything else sees it. A WRAPPER tool's `_meta."kubeclaw/exec"` is removed
+/// (only the executor may write it). A command-template tool's is read (absent is tolerated) for the one `exec tool` log line: tool,
+/// `argv[0]` (a literal path of the validated template), the argv length and the run facts, never an argument value.
+fn handle_exec_meta(tool: &str, is_exec: bool, spec: Option<&serde_json::Value>, result: &mut JobResult) {
+    let JobResult::Ok(value) = result else { return };
+    if !is_exec {
+        if let Some(meta) = value.get_mut("_meta").and_then(serde_json::Value::as_object_mut) {
+            meta.remove(EXEC_META_KEY);
+        }
+        return;
+    }
+    let facts = value.get("_meta").and_then(|m| m.get(EXEC_META_KEY));
+    let field = |k: &str| facts.and_then(|f| f.get(k)).cloned().unwrap_or(serde_json::Value::Null).to_string();
+    let argv = spec.and_then(|s| s.get("argv")).and_then(serde_json::Value::as_array);
+    tracing::info!(
+        tool = %tool,
+        argv0 = %argv.and_then(|a| a.first()).and_then(serde_json::Value::as_str).unwrap_or(""),
+        argv_len = argv.map_or(0, Vec::len),
+        exit_code = %field("exit_code"),
+        signal = %field("signal"),
+        timed_out = %field("timed_out"),
+        duration_ms = %field("duration_ms"),
+        "exec tool"
+    );
+}
+
+/// A command-template tool call, validated and rendered (E13).
+struct ExecPrepared {
+    /// The composite canonical string the approval gate digests (workspace rendered symbolically).
+    gate_canon: String,
+    /// The executor spec document (real workspace path).
+    spec: serde_json::Value,
+}
+
+enum ExecRefusal {
+    /// The stored template no longer validates (never run as a wrapper).
+    Template(String),
+    /// This call's arguments cannot be rendered.
+    Render(String),
+}
+
+impl ExecRefusal {
+    /// The model-visible text and the failure classification; the stored-template failure is also logged.
+    fn text_and_code(&self, tool: &str) -> (String, failure::FailureCode) {
+        match self {
+            ExecRefusal::Template(msg) => {
+                tracing::warn!(tool = %tool, error = %msg, "a command-template tool's stored template is invalid: the call is refused");
+                (format!("this tool's command template is invalid: {msg}"), failure::FailureCode::ToolUnavailable)
+            }
+            ExecRefusal::Render(msg) => (msg.clone(), failure::FailureCode::InvalidCall),
+        }
+    }
+}
+
+/// E4-E13 for one call: re-validate the raw stored template with the EFFECTIVE deadline (the manifest timeout, or for a background tool the
+/// declared deadline clamped to the operator cap), then render symbolically for the gate and for real for the executor. Pure in its inputs, so
+/// admission and dispatch agree and a resumed run (new turn id) gets the same gate string.
+fn prepare_exec(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    manifest: &crate::jobs::ToolManifestRow,
+    raw: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Result<ExecPrepared, ExecRefusal> {
+    let deadline = match manifest.background_deadline_seconds {
+        Some(d) => u32::try_from(d).map_or(i64::from(d), |d| deps.background.config.effective_deadline(d) as i64),
+        None => i64::from(manifest.timeout_seconds),
+    };
+    prepare_exec_with(manifest, raw, arguments, &ctx.turn_id.0, deadline)
+}
+
+fn prepare_exec_with(
+    manifest: &crate::jobs::ToolManifestRow,
+    raw: &serde_json::Value,
+    arguments: &serde_json::Value,
+    turn_id: &str,
+    deadline: i64,
+) -> Result<ExecPrepared, ExecRefusal> {
+    use crate::jobs::exec_template as et;
+    let template = et::validate(raw, &manifest.args_json_schema, manifest.needs_workspace, deadline).map_err(ExecRefusal::Template)?;
+    let symbolic = et::render(&template, arguments, et::Workspace::Symbolic).map_err(|e| ExecRefusal::Render(e.0))?;
+    let workspace = format!("/workspace/{turn_id}");
+    let real = et::render(&template, arguments, et::Workspace::Real(&workspace)).map_err(|e| ExecRefusal::Render(e.0))?;
+    let spec = et::executor_spec(&real);
+    et::check_spec_size(&spec).map_err(|e| ExecRefusal::Render(e.0))?;
+    Ok(ExecPrepared { gate_canon: et::gate_canonical(arguments, &symbolic), spec })
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -1869,7 +1978,20 @@ async fn dispatch_external_tool_call(
             } else {
                 Vec::new()
             };
+            // E13: a command-template tool is fed the executor spec (real workspace path) instead of the invocation. Admission rendered the
+            // same inputs successfully; a failure here is still a refusal, never a wrapper run.
+            let exec_spec = match &manifest.exec {
+                None => None,
+                Some(raw) => match prepare_exec(deps, ctx, manifest, raw, &arguments) {
+                    Ok(p) => Some(p.spec),
+                    Err(refusal) => {
+                        let (text, code) = refusal.text_and_code(name);
+                        return Ok(DispatchResult::failed(code, error_result(&text)));
+                    }
+                },
+            };
             let invocation = ToolInvocation {
+                exec_spec,
                 tool: name.to_string(),
                 arguments,
                 turn_id: ctx.turn_id.0.clone(),
@@ -1950,6 +2072,8 @@ async fn dispatch_external_tool_call(
                     ));
                 }
             };
+            let mut result = result;
+            handle_exec_meta(name, manifest.exec.is_some(), invocation.exec_spec.as_ref(), &mut result);
             let mut failure = failure::from_job_result(&result);
             let content = job_result_to_content(result);
             if failure.is_some()
@@ -5474,6 +5598,111 @@ mod claims_site_tests {
         })
     }
 
+    fn exec_manifest(exec: serde_json::Value) -> crate::jobs::ToolManifestRow {
+        let ToolSource::Registry(mut m) = gated_source() else { unreachable!() };
+        m.name = "xtool".into();
+        m.needs_workspace = true;
+        m.args_json_schema = serde_json::json!({
+            "type": "object",
+            "required": ["name", "file"],
+            "properties": {"name": {"type": "string"}, "file": {"type": "string"}}
+        });
+        m.exec = Some(exec);
+        m
+    }
+
+    /// E13: the gate's canonical string uses the symbolic workspace, so a resumed run (new turn id, new `/workspace/<turn id>`) re-renders to
+    /// the SAME string while the executor spec carries the real path.
+    #[test]
+    fn the_exec_gate_string_is_stable_across_turn_ids_and_the_spec_is_not() {
+        let raw = serde_json::json!({"argv": ["/bin/tool", "{name}", "{file}"], "paths": {"file": "workspace"}});
+        let m = exec_manifest(raw.clone());
+        let args = serde_json::json!({"name": "a", "file": "d/x"});
+        let one = prepare_exec_with(&m, &raw, &args, "turn-1", 30).ok().unwrap();
+        let two = prepare_exec_with(&m, &raw, &args, "turn-2", 30).ok().unwrap();
+        assert_eq!(one.gate_canon, two.gate_canon);
+        assert!(one.gate_canon.contains("<workspace>/d/x"), "{}", one.gate_canon);
+        assert_eq!(one.spec["argv"][2], "/workspace/turn-1/d/x");
+        assert_eq!(two.spec["argv"][2], "/workspace/turn-2/d/x");
+        assert_eq!(one.spec["cwd"], "/workspace/turn-1");
+        // A changed template is a different string (a parked approval does not cover it).
+        let other = serde_json::json!({"argv": ["/bin/tool", "-x", "{name}", "{file}"], "paths": {"file": "workspace"}});
+        let three = prepare_exec_with(&m, &other, &args, "turn-1", 30).ok().unwrap();
+        assert_ne!(one.gate_canon, three.gate_canon);
+    }
+
+    #[test]
+    fn prepare_exec_distinguishes_a_template_refusal_from_a_render_refusal() {
+        let raw = serde_json::json!({"argv": ["/bin/tool", "{name}"]});
+        let m = exec_manifest(raw.clone());
+        // `name` is required, `file` is not used: renders. A dash is a render refusal.
+        let err = prepare_exec_with(&m, &raw, &serde_json::json!({"name": "-x", "file": "f"}), "t", 30).err().unwrap();
+        assert!(matches!(&err, ExecRefusal::Render(t) if t == "argument name may not start with \"-\""));
+        assert_eq!(err.text_and_code("xtool").1, failure::FailureCode::InvalidCall);
+        // A stored template that no longer validates is a template refusal, with the fixed prefix.
+        for bad in [serde_json::json!("garbage"), serde_json::json!({"argv": ["rel"]}), serde_json::json!({"argv": ["/bin/x", "{zzz}"]})] {
+            let err = prepare_exec_with(&m, &bad, &serde_json::json!({"name": "a", "file": "f"}), "t", 30).err().unwrap();
+            let (text, code) = err.text_and_code("xtool");
+            assert!(text.starts_with("this tool's command template is invalid: "), "{text}");
+            assert_eq!(code, failure::FailureCode::ToolUnavailable);
+        }
+        // The deadline decides validity: an explicit timeout at or above it is refused.
+        let tight = serde_json::json!({"argv": ["/bin/tool"], "timeout_seconds": 30});
+        assert!(matches!(prepare_exec_with(&m, &tight, &serde_json::json!({}), "t", 30), Err(ExecRefusal::Template(_))));
+        assert!(prepare_exec_with(&m, &tight, &serde_json::json!({}), "t", 31).is_ok());
+    }
+
+    #[test]
+    fn the_executor_spec_is_checked_against_the_six_mib_bound() {
+        // Each part passes its own bound; JSON escaping then pushes the document over 6 MiB.
+        let raw = serde_json::json!({"argv": ["/bin/tool", "{a}", "{b}", "{c}", "{d}"], "stdin": "{e}"});
+        let mut m = exec_manifest(raw.clone());
+        m.args_json_schema = serde_json::json!({
+            "type": "object", "required": ["a", "b", "c", "d", "e"],
+            "properties": {"a": {"type": "string"}, "b": {"type": "string"}, "c": {"type": "string"}, "d": {"type": "string"}, "e": {"type": "string"}}
+        });
+        let q = "\u{1}".repeat(100_000); // 100 000 bytes, 600 000 escaped
+        let big = "\u{1}".repeat(131_072);
+        let args = serde_json::json!({"a": big, "b": big, "c": big, "d": big, "e": "\u{1}".repeat(4 << 20)});
+        let err = prepare_exec_with(&m, &raw, &args, "t", 30).err().unwrap();
+        assert!(matches!(&err, ExecRefusal::Render(t) if t.contains("encoded command")), "{}", err.text_and_code("x").0);
+        let small = serde_json::json!({"a": q, "b": "b", "c": "c", "d": "d", "e": "e"});
+        assert!(prepare_exec_with(&m, &raw, &small, "t", 30).is_ok());
+    }
+
+    /// E11: only the executor may write `_meta."kubeclaw/exec"`; a wrapper tool's is removed before anything else sees it, other keys stay.
+    #[test]
+    fn a_wrapper_result_loses_the_exec_meta_key_and_an_exec_result_keeps_it() {
+        let with_meta = || {
+            JobResult::Ok(serde_json::json!({
+                "content": [{"type": "text", "text": "x"}],
+                "_meta": {"kubeclaw/exec": {"exit_code": 0}, "kubeclaw/user_message": "keep"}
+            }))
+        };
+        let mut wrapper = with_meta();
+        handle_exec_meta("w", false, None, &mut wrapper);
+        let JobResult::Ok(v) = wrapper else { unreachable!() };
+        assert_eq!(v["_meta"], serde_json::json!({"kubeclaw/user_message": "keep"}));
+
+        let mut exec = with_meta();
+        handle_exec_meta("x", true, Some(&serde_json::json!({"argv": ["/bin/t", "a"]})), &mut exec);
+        let JobResult::Ok(v) = exec else { unreachable!() };
+        assert!(v["_meta"].get("kubeclaw/exec").is_some());
+
+        // Absent meta, a non-object `_meta`, an error and a timeout are all tolerated.
+        for r in [
+            JobResult::Ok(serde_json::json!({"content": []})),
+            JobResult::Ok(serde_json::json!({"content": [], "_meta": 5})),
+            JobResult::Ok(serde_json::json!("plain")),
+            JobResult::Timeout,
+        ] {
+            for is_exec in [true, false] {
+                let mut r = r.clone();
+                handle_exec_meta("t", is_exec, None, &mut r);
+            }
+        }
+    }
+
     /// P4: a turn that is not live fails closed, driven through the gate itself: no mutex to wait on, no prompt, no registry entry, no
     /// row; the model sees the not-delivered text and the refusal is counted `refused`.
     #[tokio::test]
@@ -5494,7 +5723,7 @@ mod claims_site_tests {
             pre_approval: None,
         };
         let approvals = approval::TurnApprovals::default();
-        let gate = approval_gate(&d, &ctx, "gated", &serde_json::json!({}), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run), None).await;
+        let gate = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({})), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run), None).await;
         match gate {
             GateOutcome::Refused(code, result) => {
                 assert_eq!(code, failure::FailureCode::ApprovalDeclined);
@@ -5530,7 +5759,7 @@ mod claims_site_tests {
             pre_approval: None,
         };
         let approvals = approval::TurnApprovals::default();
-        let gate = approval_gate(&d, &ctx, "gated", &serde_json::json!({}), "tu1", &approvals, None, &[], true, &gated_source(), false, None, None, None, Some(run), None).await;
+        let gate = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({})), "tu1", &approvals, None, &[], true, &gated_source(), false, None, None, None, Some(run), None).await;
         match gate {
             GateOutcome::Refused(_, result) => assert_eq!(result["content"][0]["text"], approval::Refusal::PromptFailed.text()),
             _ => panic!("a run with no time left must be refused"),
@@ -5559,9 +5788,9 @@ mod claims_site_tests {
             refusal: approval::Refusal::NoUser,
             pre_approval: None,
         };
-        let first = approval_gate(&d, &ctx, "gated", &serde_json::json!({"n": 1}), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
+        let first = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({"n": 1})), "tu1", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
         assert!(matches!(first, GateOutcome::Parked), "the first call parks");
-        let second = approval_gate(&d, &ctx, "gated", &serde_json::json!({"n": 2}), "tu2", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
+        let second = approval_gate(&d, &ctx, "gated", approval::canonical_args(&serde_json::json!({"n": 2})), "tu2", &approvals, None, &[], true, &source, false, None, None, None, Some(run()), Some(&cell)).await;
         match second {
             GateOutcome::Refused(_, result) => assert_eq!(result["content"][0]["text"], NOT_RUN_WAITING_TEXT),
             _ => panic!("the second call of the batch must be refused as not run"),

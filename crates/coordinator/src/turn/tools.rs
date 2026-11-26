@@ -587,9 +587,9 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 let run_as = run_as_text.as_deref().and_then(|t| run_as_from_db(&name, t));
                 let (background_deadline_seconds, background_reporting) =
                     background_text.as_deref().map(background_pair).unwrap_or((None, false));
-                // A stored `exec` that is not JSON is kept as a string, which `exec_template::validate` refuses: the tool stays an
-                // exec tool that cannot run, never a wrapper tool that would run the image's own entrypoint.
-                let exec = exec_text.map(|t| serde_json::from_str(&t).unwrap_or(serde_json::Value::String(t)));
+                // `exec::text` of a `jsonb` column is always valid JSON. A stored value that does not validate (a string, say) stays an
+                // exec tool that cannot run (the call path re-validates and refuses it), never a wrapper tool.
+                let exec = exec_text.map(|t| serde_json::from_str(&t)).transpose()?;
                 if let Some(e) = &exec {
                     let deadline = i64::from(background_deadline_seconds.unwrap_or(timeout_seconds));
                     let args_schema = serde_json::from_str(&schema_text).unwrap_or(serde_json::Value::Null);

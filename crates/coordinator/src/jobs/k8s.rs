@@ -304,6 +304,59 @@ fn init_container_status<'a>(
         .find(|cs| cs.name == name)
 }
 
+/// Kubelet waiting reasons that mean the executor install container will not start (an image that cannot be pulled, or one whose
+/// `/usr/local/bin/kubeclaw-exec` cannot be run); they fail fast like a terminated init container.
+const INSTALL_WAITING_FAILURES: &[&str] = &[
+    "ErrImagePull",
+    "ImagePullBackOff",
+    "InvalidImageName",
+    "CreateContainerError",
+    "CreateContainerConfigError",
+    "RunContainerError",
+];
+
+/// E1: why the `kubeclaw-exec-install` init container failed, or `None` (absent, still going, or succeeded). Only an exec tool's pod
+/// has this container.
+fn install_failure(pod: &k8s_openapi::api::core::v1::Pod) -> Option<String> {
+    let state = init_container_status(pod, super::EXEC_INSTALL_CONTAINER_NAME)?
+        .state
+        .as_ref()?;
+    if let Some(t) = &state.terminated {
+        if t.exit_code != 0 {
+            return Some(match &t.reason {
+                Some(r) => format!("{r}, exit code {}", t.exit_code),
+                None => format!("exit code {}", t.exit_code),
+            });
+        }
+    }
+    let reason = state.waiting.as_ref()?.reason.as_deref()?;
+    INSTALL_WAITING_FAILURES.contains(&reason).then(|| reason.to_string())
+}
+
+/// E1: the model-visible result of an install failure (`tool exited 1: ...`).
+fn install_failed(job_name: &str, tool: &ToolManifestRow, inv: &ToolInvocation, reason: &str) -> JobResult {
+    tracing::error!(
+        job = %job_name,
+        tool = %tool.name,
+        turn_id = %inv.turn_id,
+        reason = %reason,
+        "the command-template executor could not be installed"
+    );
+    JobResult::Error {
+        exit_code: 1,
+        stderr_tail: format!("{} ({reason})", super::EXEC_NOT_INSTALLED_PREFIX),
+    }
+}
+
+/// The document the tool container reads on stdin: the executor spec for a command-template tool, the invocation otherwise.
+fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> anyhow::Result<Vec<u8>> {
+    match (&tool.exec, &inv.exec_spec) {
+        (Some(_), Some(spec)) => Ok(serde_json::to_vec(spec)?),
+        (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
+        (None, _) => Ok(serde_json::to_vec(inv)?),
+    }
+}
+
 /// True once `name` has reached `Running` -- the point at which
 /// `attach_and_feed_stdin` can succeed (a blocking stdin read in the
 /// container's own process simply blocks until a client attaches,
@@ -338,6 +391,8 @@ fn init_container_terminated(
 /// specifically to distinguish from "still starting."
 enum InitWait {
     Running(String),
+    /// E1: the executor install init container failed (it runs before the workspace init container).
+    InstallFailed(String),
     Terminated {
         pod_name: String,
         exit_code: i32,
@@ -361,6 +416,8 @@ enum InitWait {
 /// `JobResult::Timeout` instead of the real init-container exit/log.
 enum PodWait {
     Running(String),
+    /// E1: the executor install init container failed.
+    InstallFailed(String),
     InitFailedAfterFeed {
         pod_name: String,
         exit_code: i32,
@@ -430,6 +487,9 @@ fn classify_pod_wait(
     if phase == "Running" || container_has_really_run(pod) {
         let name = pod.metadata.name.clone().context("pod had no name")?;
         return Ok(Some(PodWait::Running(name)));
+    }
+    if let Some(reason) = install_failure(pod) {
+        return Ok(Some(PodWait::InstallFailed(reason)));
     }
     if let Some((exit_code, reason)) = init_container_terminated(pod, init_container_name) {
         if exit_code != 0 {
@@ -617,6 +677,15 @@ fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
     name
 }
 
+/// The init containers' fixed resources (requests == limits, so the pod's QoS class never changes).
+const WORKSPACE_INIT_CPU: &str = "200m";
+const WORKSPACE_INIT_MEMORY: &str = "128Mi";
+/// E1: where the executor binary lives in the install image, the emptyDir and its mount, and the copy's destination.
+const EXEC_BIN_IN_INIT_IMAGE: &str = "/usr/local/bin/kubeclaw-exec";
+const EXEC_VOLUME_NAME: &str = "kubeclaw-exec";
+const EXEC_MOUNT_PATH: &str = "/.kubeclaw";
+const EXEC_INSTALL_DEST: &str = "/.kubeclaw/exec";
+
 /// Builds the `Job` this tool invocation will run as. Pure and synchronous —
 /// no cluster access — which is what makes every T3 posture requirement
 /// (Step 6) assertable without a live Kubernetes API. Constructed via
@@ -719,6 +788,28 @@ pub fn build_job_spec_with(
         "readOnly": true
     })];
     let mut init_containers: Vec<serde_json::Value> = Vec::new();
+    // E1: a command-template tool gets the executor installed by an init container that runs FIRST. Same hardened security context
+    // and fixed requests == limits as the workspace init container (the pod's QoS class is unchanged); no stdin.
+    if tool.exec.is_some() {
+        init_containers.push(serde_json::json!({
+            "name": super::EXEC_INSTALL_CONTAINER_NAME,
+            "image": workspace_init_image,
+            "command": [EXEC_BIN_IN_INIT_IMAGE],
+            "args": ["install", EXEC_INSTALL_DEST],
+            "securityContext": {
+                "readOnlyRootFilesystem": true,
+                "allowPrivilegeEscalation": false,
+                "capabilities": { "drop": ["ALL"] }
+            },
+            "resources": {
+                "requests": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY },
+                "limits": { "cpu": WORKSPACE_INIT_CPU, "memory": WORKSPACE_INIT_MEMORY }
+            },
+            "volumeMounts": [
+                { "name": EXEC_VOLUME_NAME, "mountPath": EXEC_MOUNT_PATH }
+            ]
+        }));
+    }
     if tool.needs_workspace {
         let mut workspace_volume = serde_json::json!({ "name": "workspace", "emptyDir": {} });
         if let Some(total_bytes) = workspace_attachments_total_bytes {
@@ -745,8 +836,6 @@ pub fn build_job_spec_with(
             // coordinator already caps at WORKSPACE_MAX_BYTES, plus a fixed
             // coordinator-binary footprint) has nothing to do with whatever
             // the tool itself declares.
-            const WORKSPACE_INIT_CPU: &str = "200m";
-            const WORKSPACE_INIT_MEMORY: &str = "128Mi";
             init_containers.push(serde_json::json!({
                 "name": super::WORKSPACE_INIT_CONTAINER_NAME,
                 "image": workspace_init_image,
@@ -845,6 +934,14 @@ pub fn build_job_spec_with(
         }));
         volume_mounts.push(serde_json::json!({ "name": "shm", "mountPath": "/dev/shm" }));
     }
+    // E1: the executor volume, last, so every existing index is unchanged; the tool container sees it read-only.
+    if tool.exec.is_some() {
+        volumes.push(serde_json::json!({
+            "name": EXEC_VOLUME_NAME,
+            "emptyDir": { "sizeLimit": "16Mi" }
+        }));
+        volume_mounts.push(serde_json::json!({ "name": EXEC_VOLUME_NAME, "mountPath": EXEC_MOUNT_PATH, "readOnly": true }));
+    }
     // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
     env.retain(|e| !SCRATCH_ENVS.iter().any(|n| e["name"] == *n));
     for n in SCRATCH_ENVS {
@@ -890,6 +987,11 @@ pub fn build_job_spec_with(
     // NOT byte-identical to today's spec (A7's explicit requirement).
     if !init_containers.is_empty() {
         pod_spec["initContainers"] = serde_json::json!(init_containers);
+    }
+    if tool.exec.is_some() {
+        // The executor is the container's process (E1); its argv comes from the spec fed on stdin.
+        pod_spec["containers"][0]["command"] = serde_json::json!([format!("{EXEC_MOUNT_PATH}/exec")]);
+        pod_spec["containers"][0]["args"] = serde_json::json!([]);
     }
     if let Some(p) = egress {
         apply_egress_profile(&mut pod_spec, p);
@@ -1656,6 +1758,7 @@ impl K8sJobRunner {
         // `?` ending the whole turn.
         let pod_name = match self.wait_for_pod(&pods, job_name).await {
             Ok(PodWait::Running(name)) => name,
+            Ok(PodWait::InstallFailed(reason)) => return Ok(install_failed(job_name, tool, inv, &reason)),
             // Final-review finding 1: the init container was already fed
             // successfully (we're past `feed_workspace`'s own return) but
             // then exited non-zero before the main container ever
@@ -1692,9 +1795,9 @@ impl K8sJobRunner {
         // the MAIN container -- the direct analog of `feed_workspace`'s
         // own `attach_and_feed_stdin` call for the init container --
         // fail only this tool call rather than ending the turn.
-        let payload = match serde_json::to_vec(inv) {
+        let payload = match stdin_document(tool, inv) {
             Ok(p) => p,
-            Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e.into())),
+            Err(e) => return Ok(tool_job_failed(job_name, tool, inv, e)),
         };
         if let Err(e) = self
             .attach_and_feed_stdin(&pods, &pod_name, super::TOOL_CONTAINER_NAME, &payload)
@@ -1796,6 +1899,7 @@ impl K8sJobRunner {
                 ));
             }
             InitWait::Running(pod_name) => pod_name,
+            InitWait::InstallFailed(reason) => return Some(install_failed(job_name, tool, inv, &reason)),
         };
 
         // Task 2 (gap/followups-g1b): borrows straight from `attachments`
@@ -1861,6 +1965,9 @@ impl K8sJobRunner {
                 .await?;
             if let Some(pod) = list.items.into_iter().next() {
                 let pod_name = pod.metadata.name.clone();
+                if let Some(reason) = install_failure(&pod) {
+                    return Ok(InitWait::InstallFailed(reason));
+                }
                 if let Some((exit_code, reason)) =
                     init_container_terminated(&pod, super::WORKSPACE_INIT_CONTAINER_NAME)
                 {
@@ -2169,6 +2276,9 @@ impl K8sJobRunner {
         }
         let pod_name = match self.wait_for_pod(&pods, &name).await {
             Ok(PodWait::Running(p)) => p,
+            Ok(PodWait::InstallFailed(reason)) => {
+                return Ok(StartOutcome::Failed(install_failed(&name, tool, inv, &reason)));
+            }
             Ok(PodWait::InitFailedAfterFeed {
                 pod_name,
                 exit_code,
@@ -2186,9 +2296,9 @@ impl K8sJobRunner {
             }
             Err(e) => return fail(e),
         };
-        let payload = match serde_json::to_vec(inv) {
+        let payload = match stdin_document(tool, inv) {
             Ok(p) => p,
-            Err(e) => return fail(e.into()),
+            Err(e) => return fail(e),
         };
         if let Err(e) = self
             .attach_and_feed_stdin(&pods, &pod_name, super::TOOL_CONTAINER_NAME, &payload)
@@ -2384,6 +2494,7 @@ mod spec_tests {
 
     fn invocation() -> ToolInvocation {
         ToolInvocation {
+            exec_spec: None,
             tool: "http_get".to_string(),
             arguments: serde_json::json!({ "path": "/status" }),
             turn_id: "turn-00000001".to_string(),
@@ -2402,6 +2513,7 @@ mod spec_tests {
         identity_mounted: bool,
     ) -> serde_json::Value {
         let inv = ToolInvocation {
+            exec_spec: None,
             tool: tool.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -2946,6 +3058,7 @@ mod spec_tests {
     /// `build_job_spec_with` for a foreground Job with an explicit ceiling.
     fn spec_with_ceiling(t: &ToolManifestRow, envs: &BTreeMap<String, String>, ceiling: u32) -> serde_json::Value {
         let inv = ToolInvocation {
+            exec_spec: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -2982,6 +3095,7 @@ mod spec_tests {
     ) -> serde_json::Value {
         let t = tool();
         let inv = ToolInvocation {
+            exec_spec: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -3012,6 +3126,7 @@ mod spec_tests {
         bg: Option<&BackgroundSpec>,
     ) -> serde_json::Value {
         let inv = ToolInvocation {
+            exec_spec: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -3320,6 +3435,7 @@ mod spec_tests {
     /// `build_job_spec_with` for a foreground Job with an explicit shm ceiling.
     fn spec_with_shm_ceiling(t: &ToolManifestRow, shm_ceiling: u32) -> serde_json::Value {
         let inv = ToolInvocation {
+            exec_spec: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -4390,6 +4506,7 @@ mod spec_tests {
                 assert_eq!(reason, Some("Error".to_string()));
             }
             PodWait::Running(_) => panic!("must not be classified as Running"),
+            PodWait::InstallFailed(_) => panic!("must not be classified as an install failure"),
         }
     }
 
@@ -4464,6 +4581,7 @@ mod spec_tests {
             PodWait::InitFailedAfterFeed { .. } => {
                 panic!("expected Running, got InitFailedAfterFeed")
             }
+            PodWait::InstallFailed(_) => panic!("expected Running, got InstallFailed"),
         }
     }
 
@@ -4987,6 +5105,7 @@ mod workspace_failed_tests {
 
     fn invocation() -> ToolInvocation {
         ToolInvocation {
+            exec_spec: None,
             tool: "workspace_tool".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -5056,6 +5175,7 @@ mod tool_job_failed_tests {
 
     fn invocation() -> ToolInvocation {
         ToolInvocation {
+            exec_spec: None,
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -5173,6 +5293,7 @@ mod mock_apiserver_tests {
 
     fn invocation() -> ToolInvocation {
         ToolInvocation {
+            exec_spec: None,
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -6056,6 +6177,7 @@ mod background_tests {
 
     fn inv() -> ToolInvocation {
         ToolInvocation {
+            exec_spec: None,
             tool: "scan_site".into(),
             arguments: json!({}),
             turn_id: "turn-1".into(),
@@ -7504,5 +7626,220 @@ mod stdin_delivery_tests {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert_eq!(*got.lock().unwrap(), payload);
+    }
+}
+
+/// Command-template tools (docs/specs/2026-11-26-v2-exec-templates.md E1): the executor install init container, volume, mount and command, the
+/// feed of the spec, and the install-failure text. The wrapper-tool goldens elsewhere in this file stay unchanged.
+#[cfg(test)]
+mod exec_tests {
+    use super::*;
+    use crate::jobs::{JobResult, ToolInvocation, ToolManifestRow};
+    use serde_json::{json, Value};
+
+    fn tool(exec: Option<Value>, needs_workspace: bool) -> ToolManifestRow {
+        ToolManifestRow {
+            requires_approval: false,
+            parallel_safe: false,
+            user_services: false,
+            uses: Default::default(),
+            name: "x_tool".to_string(),
+            image: "example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+            description: "d".to_string(),
+            args_json_schema: json!({}),
+            credentials: vec![],
+            resources: json!({}),
+            timeout_seconds: 30,
+            needs_workspace,
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+            exec,
+        }
+    }
+
+    fn inv(spec: Option<Value>) -> ToolInvocation {
+        ToolInvocation {
+            exec_spec: spec,
+            tool: "x_tool".into(),
+            arguments: json!({"a": 1}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        }
+    }
+
+    fn spec(t: &ToolManifestRow, attachments: Option<u64>) -> Value {
+        let job = build_job_spec(
+            "ns",
+            "job-1",
+            t,
+            &inv(None),
+            "kubeclaw-tool-token-job-1",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "kubeclaw-coordinator:e2e",
+            attachments,
+            false,
+            false,
+        )
+        .unwrap();
+        serde_json::to_value(job).unwrap()
+    }
+
+    fn pod(v: &Value) -> &Value {
+        &v["spec"]["template"]["spec"]
+    }
+
+    fn by_name<'a>(list: &'a Value, name: &str) -> &'a Value {
+        list.as_array().unwrap().iter().find(|e| e["name"] == name).unwrap_or_else(|| panic!("no {name} in {list}"))
+    }
+
+    fn install_container() -> Value {
+        json!({
+            "name": "kubeclaw-exec-install",
+            "image": "kubeclaw-coordinator:e2e",
+            "command": ["/usr/local/bin/kubeclaw-exec"],
+            "args": ["install", "/.kubeclaw/exec"],
+            "securityContext": {
+                "readOnlyRootFilesystem": true,
+                "allowPrivilegeEscalation": false,
+                "capabilities": {"drop": ["ALL"]}
+            },
+            "resources": {
+                "requests": {"cpu": "200m", "memory": "128Mi"},
+                "limits": {"cpu": "200m", "memory": "128Mi"}
+            },
+            "volumeMounts": [{"name": "kubeclaw-exec", "mountPath": "/.kubeclaw"}]
+        })
+    }
+
+    #[test]
+    fn an_exec_tool_gets_the_install_init_container_the_volume_the_mount_and_the_command() {
+        let t = tool(Some(json!({"argv": ["/bin/true"]})), false);
+        let v = spec(&t, None);
+        let init = &pod(&v)["initContainers"];
+        assert_eq!(init.as_array().unwrap().len(), 1);
+        assert_eq!(init[0], install_container(), "the install container, field for field");
+
+        assert_eq!(by_name(&pod(&v)["volumes"], "kubeclaw-exec"), &json!({"name": "kubeclaw-exec", "emptyDir": {"sizeLimit": "16Mi"}}));
+        let tool_c = &pod(&v)["containers"][0];
+        assert_eq!(tool_c["command"], json!(["/.kubeclaw/exec"]));
+        assert_eq!(tool_c["args"], json!([]));
+        assert_eq!(
+            by_name(&tool_c["volumeMounts"], "kubeclaw-exec"),
+            &json!({"name": "kubeclaw-exec", "mountPath": "/.kubeclaw", "readOnly": true})
+        );
+        // The same fixed requests == limits as the workspace init container (the pod's QoS class is unchanged).
+        let ws = tool(None, true);
+        let w = spec(&ws, Some(10));
+        let ws_init = by_name(&pod(&w)["initContainers"], "kubeclaw-workspace-init");
+        assert_eq!(init[0]["resources"], ws_init["resources"]);
+        assert_eq!(init[0]["securityContext"], ws_init["securityContext"]);
+        // An install container needs no stdin.
+        assert!(init[0].get("stdin").is_none() && init[0].get("stdinOnce").is_none());
+    }
+
+    /// The exec Job is the wrapper Job plus exactly the documented additions.
+    #[test]
+    fn an_exec_job_differs_from_the_wrapper_job_only_by_the_documented_additions() {
+        let mut expected = spec(&tool(None, false), None);
+        let p = &mut expected["spec"]["template"]["spec"];
+        p["initContainers"] = json!([install_container()]);
+        p["volumes"].as_array_mut().unwrap().push(json!({"name": "kubeclaw-exec", "emptyDir": {"sizeLimit": "16Mi"}}));
+        let c = &mut p["containers"][0];
+        c["volumeMounts"].as_array_mut().unwrap().push(json!({"name": "kubeclaw-exec", "mountPath": "/.kubeclaw", "readOnly": true}));
+        c["command"] = json!(["/.kubeclaw/exec"]);
+        c["args"] = json!([]);
+        assert_eq!(spec(&tool(Some(json!({"argv": ["/bin/true"]})), false), None), expected);
+    }
+
+    #[test]
+    fn with_attachments_the_install_container_is_first_and_the_workspace_init_is_found_by_name() {
+        let t = tool(Some(json!({"argv": ["/bin/true"]})), true);
+        let v = spec(&t, Some(1024));
+        let init = &pod(&v)["initContainers"];
+        let names: Vec<&str> = init.as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["kubeclaw-exec-install", "kubeclaw-workspace-init"]);
+        let ws = by_name(init, "kubeclaw-workspace-init");
+        assert_eq!(ws["args"], json!(["unpack-workspace", "/workspace/turn-1/attachments"]));
+        assert_eq!(ws["stdin"], json!(true), "the workspace init still takes the attach feed");
+        assert!(ws.get("command").is_none(), "the workspace init keeps the image entrypoint");
+        assert_eq!(init[0], install_container());
+        // Both volumes, one workspace mount for the tool, the executor mount read-only.
+        let vols: Vec<&str> = pod(&v)["volumes"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
+        assert!(vols.contains(&"kubeclaw-exec") && vols.contains(&"workspace"), "{vols:?}");
+        let ws_mount = by_name(&pod(&v)["containers"][0]["volumeMounts"], "workspace");
+        assert_eq!(ws_mount["mountPath"], "/workspace/turn-1");
+    }
+
+    #[test]
+    fn a_wrapper_job_has_no_executor_pieces() {
+        let v = spec(&tool(None, true), Some(1024));
+        let s = v.to_string();
+        assert!(!s.contains("kubeclaw-exec") && !s.contains(".kubeclaw"), "{s}");
+        assert!(pod(&v)["containers"][0].get("command").is_none() && pod(&v)["containers"][0].get("args").is_none());
+    }
+
+    #[test]
+    fn the_tool_container_is_fed_the_spec_for_an_exec_tool_and_the_invocation_otherwise() {
+        let exec = tool(Some(json!({"argv": ["/bin/true"]})), false);
+        let s = json!({"v": 1, "argv": ["/bin/true"], "stdin": "", "cwd": "/tmp", "timeout_ms": 25000, "output_max_bytes": 262144});
+        assert_eq!(serde_json::from_slice::<Value>(&stdin_document(&exec, &inv(Some(s.clone()))).unwrap()).unwrap(), s);
+        assert!(stdin_document(&exec, &inv(None)).is_err(), "an exec tool without its spec is never fed the invocation");
+        let wrapper = tool(None, false);
+        let doc = serde_json::from_slice::<Value>(&stdin_document(&wrapper, &inv(None)).unwrap()).unwrap();
+        assert_eq!(doc, json!({"tool": "x_tool", "arguments": {"a": 1}, "turn_id": "turn-1", "workspace": "/workspace/turn-1"}));
+        // Even a stray spec never changes a wrapper's document.
+        assert_eq!(stdin_document(&wrapper, &inv(Some(s))).unwrap(), serde_json::to_vec(&inv(None)).unwrap());
+    }
+
+    fn pod_with(init: Value) -> Pod {
+        serde_json::from_value(json!({"metadata": {"name": "p1"}, "status": {"phase": "Pending", "initContainerStatuses": [init]}})).unwrap()
+    }
+
+    fn status(name: &str, state: Value) -> Value {
+        json!({"name": name, "image": "i", "imageID": "", "ready": false, "restartCount": 0, "state": state})
+    }
+
+    #[test]
+    fn install_failures_are_read_by_container_name() {
+        let n = "kubeclaw-exec-install";
+        let reason = |state: Value| install_failure(&pod_with(status(n, state)));
+        assert_eq!(reason(json!({"terminated": {"exitCode": 1, "reason": "Error"}})).as_deref(), Some("Error, exit code 1"));
+        assert_eq!(reason(json!({"terminated": {"exitCode": 128}})).as_deref(), Some("exit code 128"));
+        for w in ["ErrImagePull", "ImagePullBackOff", "InvalidImageName", "CreateContainerError", "RunContainerError"] {
+            assert_eq!(reason(json!({"waiting": {"reason": w}})).as_deref(), Some(w));
+        }
+        assert_eq!(reason(json!({"terminated": {"exitCode": 0, "reason": "Completed"}})), None, "success is not a failure");
+        assert_eq!(reason(json!({"waiting": {"reason": "PodInitializing"}})), None);
+        assert_eq!(reason(json!({"running": {}})), None);
+        // A failing workspace init is not an install failure.
+        let ws = pod_with(status("kubeclaw-workspace-init", json!({"terminated": {"exitCode": 1, "reason": "Error"}})));
+        assert_eq!(install_failure(&ws), None);
+    }
+
+    #[test]
+    fn a_failed_install_ends_the_pod_wait_and_reads_as_tool_exited_1() {
+        let failed = pod_with(status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 1, "reason": "Error"}})));
+        match classify_pod_wait(&failed, "kubeclaw-workspace-init").unwrap() {
+            Some(PodWait::InstallFailed(r)) => assert_eq!(r, "Error, exit code 1"),
+            _ => panic!("an install failure must end the wait"),
+        }
+        let ok = pod_with(status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 0, "reason": "Completed"}})));
+        assert!(classify_pod_wait(&ok, "kubeclaw-workspace-init").unwrap().is_none(), "a finished install keeps the wait going");
+
+        let t = tool(Some(json!({"argv": ["/bin/true"]})), false);
+        let result = install_failed("job-1", &t, &inv(None), "ErrImagePull");
+        let content = crate::turn::job_result_to_content(result.clone());
+        assert_eq!(
+            content["content"][0]["text"],
+            "tool exited 1: the command-template executor could not be installed (ErrImagePull)"
+        );
+        assert_eq!(content["isError"], true);
+        assert!(matches!(&result, JobResult::Error { exit_code: 1, .. }));
+        assert_eq!(crate::turn::failure::from_job_result(&result), Some(crate::turn::failure::FailureCode::ToolUnavailable));
     }
 }

@@ -182,7 +182,7 @@ async fn instance(pool: &PgPool, router: Arc<Router>, ttl: Duration, guard_meta:
 /// `instance`, with the capability's `send` held at `hold` until it is opened (the call is in flight meanwhile).
 async fn instance_holding(pool: &PgPool, router: Arc<Router>, ttl: Duration, guard_meta: Option<Value>, max_resumes: i32, hold: Option<Arc<kubeclaw_coordinator::fake_sync::Gate>>) -> Inst {
     let out = |n: &str| JobResult::Ok(json!({"content": [{"type": "text", "text": format!("{n}-out")}], "isError": false}));
-    let jobs = Arc::new(FakeJobRunner::new(HashMap::from([("plain".to_string(), out("plain"))])));
+    let jobs = Arc::new(FakeJobRunner::new(HashMap::from([("plain".to_string(), out("plain")), ("ex".to_string(), out("ex"))])));
     let send = McpTool {
         name: "send".into(),
         description: "d".into(),
@@ -234,6 +234,11 @@ struct W {
 /// the profile, the registry tool `plain` and the capability `mail` whose `send` is approval-gated. The parent turn started a background run
 /// (still `pending`) on instance `a`.
 async fn world_unparked(profile: &str, runs: Vec<Script>, ttl: Duration, max_resumes: i32, guard_meta: Option<Value>) -> W {
+    world_unparked_ex(profile, runs, ttl, max_resumes, guard_meta, None).await
+}
+
+/// `world_unparked`, with the gated command-template tool `ex` (argv `ex_argv`) registered and granted before the parent turn starts the run.
+async fn world_unparked_ex(profile: &str, runs: Vec<Script>, ttl: Duration, max_resumes: i32, guard_meta: Option<Value>, ex_argv: Option<Value>) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     let bob = insert_user(&pool, "bob").await;
@@ -246,6 +251,9 @@ async fn world_unparked(profile: &str, runs: Vec<Script>, ttl: Duration, max_res
     insert_channel(&pool, CHAN).await;
     insert_tool(&pool, "plain").await;
     grant_both(&pool, &alice, CHAN, "tool:plain").await;
+    if let Some(argv) = ex_argv {
+        insert_ex(&pool, &alice, argv).await;
+    }
     common::seed_capability(&pool, "mail", "http://mail.test/mcp", &[]).await;
     sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"send\"]'::jsonb WHERE name = 'mail'").execute(&pool).await.unwrap();
     grant_both(&pool, &alice, CHAN, "capability:mail").await;
@@ -1131,4 +1139,78 @@ async fn a_parked_decision_counts_exactly_once_across_decide_resume_and_refuse()
     assert_eq!(decide(&w.a, &w.a.alice, id, "deny", &sha).await.0, 200);
     resume(&w.a).await;
     assert_eq!(all(&w.profile), [0, 1, 0, 0, 0]);
+}
+
+// ------------------------------------------------------------------------------------------------ command-template tools (E13)
+
+const EX_ARGS: fn() -> Value = || json!({"name": "alpha", "file": "dir/a.txt", "text": "payload"});
+
+/// A gated command-template tool `ex` granted to alice.
+async fn insert_ex(pool: &PgPool, alice: &PrincipalId, argv: Value) {
+    let schema = json!({"type": "object", "required": ["name", "file", "text"], "properties": {"name": {"type": "string"}, "file": {"type": "string"}, "text": {"type": "string"}}});
+    sqlx::query(
+        "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, requires_approval, exec) \
+         VALUES ('ex', $1, 'ex', $2, '{}', '{}'::jsonb, 30, true, true, $3)",
+    )
+    .bind(format!("registry.example/ex@sha256:{}", "0".repeat(64)))
+    .bind(&schema)
+    .bind(json!({"argv": argv, "stdin": "{text}", "paths": {"file": "workspace"}}))
+    .execute(pool)
+    .await
+    .unwrap();
+    grant_both(pool, alice, CHAN, "tool:ex").await;
+}
+
+async fn ex_world(profile: &str, argv: Value) -> W {
+    let w = world_unparked_ex(profile, vec![calls(&[("g", "ex", EX_ARGS())]), text("REPORT")], Duration::from_secs(3600), 0, None, Some(argv)).await;
+    pass(&w.a).await;
+    wait_status(&w.pool, "waiting").await;
+    w
+}
+
+/// The composite string is parked, shown by the API with the symbolic workspace, and a resume under a NEW turn id (so a new
+/// `/workspace/<turn id>`) re-renders to the same digest, consumes the approval and feeds the real path.
+#[tokio::test]
+async fn a_parked_exec_call_resumed_under_a_new_turn_id_keeps_its_digest_and_runs() {
+    let w = ex_world("rs_exec_resume", json!(["/bin/tool", "{name}", "{file}"])).await;
+    let (id, sha) = the_request(&w.pool).await;
+    let parked_turn: String = sqlx::query_scalar("SELECT turn_id FROM approval_request").fetch_one(&w.pool).await.unwrap();
+
+    let want = json!({"args": EX_ARGS(), "command": ["/bin/tool", "alpha", "<workspace>/dir/a.txt"], "stdin_sha256": kubeclaw_coordinator::turn::approval::arguments_sha256("payload")});
+    let call = parked_call(&w.pool).await.expect("parked_call");
+    assert_eq!(serde_json::from_str::<Value>(call["canonical_args"].as_str().unwrap()).unwrap(), want, "the composite string is what is parked");
+    let (code, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
+    assert_eq!((code, one["arguments"].clone()), (200, want), "{one}");
+    assert!(w.a.jobs.fed_for("ex").is_empty(), "nothing ran while parked");
+
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    resume(&w.a).await;
+    assert_eq!(run_status(&w.pool).await, "completed");
+    let fed = w.a.jobs.fed_for("ex");
+    assert_eq!(fed.len(), 1, "the approved call ran exactly once");
+    let cwd = fed[0]["cwd"].as_str().unwrap();
+    assert_ne!(cwd, format!("/workspace/{parked_turn}"), "the resume ran under a new turn id");
+    assert_eq!(fed[0]["argv"], json!(["/bin/tool", "alpha", format!("{cwd}/dir/a.txt")]));
+    assert_eq!(requests(&w.pool).await.len(), 1, "the same digest: no second request was needed");
+}
+
+/// The template changed while the call was parked: the old approval's digest no longer matches, the call parks again.
+#[tokio::test]
+async fn a_changed_template_between_park_and_resume_refuses_the_old_approval() {
+    let w = ex_world("rs_exec_changed", json!(["/bin/tool", "{name}", "{file}"])).await;
+    let (id, sha) = the_request(&w.pool).await;
+    assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
+    sqlx::query("UPDATE tool_manifest SET exec = $1 WHERE name = 'ex'")
+        .bind(json!({"argv": ["/bin/tool", "--extra", "{name}", "{file}"], "stdin": "{text}", "paths": {"file": "workspace"}}))
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    resume(&w.a).await;
+    assert!(w.a.jobs.fed_for("ex").is_empty(), "the changed command did not ride the old approval");
+    assert_eq!(run_status(&w.pool).await, "waiting", "it parked again");
+    let r = requests(&w.pool).await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_ne!(r[0].3, r[1].3, "the new request carries the new digest");
+    let (_, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{}", r[1].0), None).await;
+    assert_eq!(one["arguments"]["command"], json!(["/bin/tool", "--extra", "alpha", "<workspace>/dir/a.txt"]));
 }

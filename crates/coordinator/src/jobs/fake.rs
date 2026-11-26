@@ -104,6 +104,9 @@ pub struct FakeJobRunner {
     received: Mutex<Vec<(String, Vec<WorkspaceAttachment>)>>,
     /// Signalled (to all waiters) every time `received` grows, so a test waits for "the tool was called" as an event, not a sleep.
     received_changed: tokio::sync::Notify,
+    /// (tool name, the document the tool container is fed on stdin) recorded on every call: the executor spec for a command-template
+    /// tool, the serialized invocation otherwise (what `K8sJobRunner` writes).
+    fed: Mutex<Vec<(String, serde_json::Value)>>,
     /// (tool name, delegation) recorded on every call.
     delegations: Mutex<Vec<(String, Option<String>)>>,
     /// (tool name, identity) recorded on every call.
@@ -129,6 +132,7 @@ impl FakeJobRunner {
             canned,
             received: Mutex::new(Vec::new()),
             received_changed: tokio::sync::Notify::new(),
+            fed: Mutex::new(Vec::new()),
             delegations: Mutex::new(Vec::new()),
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
@@ -298,6 +302,17 @@ impl FakeJobRunner {
 
     /// Convenience filter: just the attachment lists this runner saw
     /// for calls to `tool_name`, in call order.
+    /// The documents fed to `tool_name`'s container on stdin, in call order.
+    pub fn fed_for(&self, tool_name: &str) -> Vec<serde_json::Value> {
+        self.fed
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(name, _)| name == tool_name)
+            .map(|(_, d)| d.clone())
+            .collect()
+    }
+
     pub fn received_for(&self, tool_name: &str) -> Vec<Vec<WorkspaceAttachment>> {
         self.received
             .lock()
@@ -318,12 +333,18 @@ impl JobRunner for FakeJobRunner {
     async fn run(
         &self,
         tool: &ToolManifestRow,
-        _inv: &ToolInvocation,
+        inv: &ToolInvocation,
         _principal: &PrincipalId,
         attachments: &[WorkspaceAttachment],
         delegation: Option<&str>,
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
+        let document = match (&tool.exec, &inv.exec_spec) {
+            (Some(_), Some(spec)) => spec.clone(),
+            (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
+            (None, _) => serde_json::to_value(inv)?,
+        };
+        self.fed.lock().unwrap().push((tool.name.clone(), document));
         self.identities
             .lock()
             .unwrap()
@@ -492,6 +513,7 @@ mod tests {
 
     fn invocation(name: &str) -> ToolInvocation {
         ToolInvocation {
+            exec_spec: None,
             tool: name.to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".to_string(),

@@ -102,6 +102,10 @@ pub struct ToolInvocation {
     pub arguments: serde_json::Value,
     pub turn_id: String,
     pub workspace: String,
+    /// A command-template tool's executor spec (docs/specs/2026-11-26-v2-exec-templates.md E9). When `Some`, THIS document is fed
+    /// to the tool container's stdin instead of the invocation. Never serialized, so a wrapper tool's document is byte-identical.
+    #[serde(skip)]
+    pub exec_spec: Option<serde_json::Value>,
 }
 
 /// One owned attachment, decoded and ready to push into the tool Job's
@@ -128,6 +132,8 @@ pub(crate) const TOOL_CONTAINER_NAME: &str = "tool";
 
 /// A5's exact init-container name.
 pub(crate) const WORKSPACE_INIT_CONTAINER_NAME: &str = "kubeclaw-workspace-init";
+/// The init container that copies the command-template executor into the pod (E1); first in `initContainers`.
+pub(crate) const EXEC_INSTALL_CONTAINER_NAME: &str = "kubeclaw-exec-install";
 
 /// `Timeout` and `Error` are deliberately separate variants, not
 /// `Error { exit_code: Option<i32>, .. }` with `None` meaning "never
@@ -151,6 +157,8 @@ pub const OOM_KILLED_REASON: &str = "OOMKilled";
 pub const KILLED_OOM_PREFIX: &str = "killed: OOMKilled";
 pub const KILLED_EVICTED_PREFIX: &str = "killed: evicted";
 /// Fixed `JobResult::Error` tails of platform failures (the tool never ran, or its output was unusable).
+/// A `JobResult::Error` tail starting with this is the executor install init container failing (E1): the platform, not the tool.
+pub const EXEC_NOT_INSTALLED_PREFIX: &str = "the command-template executor could not be installed";
 pub const WORKSPACE_NOT_PREPARED: &str = "the tool's workspace could not be prepared";
 pub const TOOL_OUTPUT_NOT_UTF8: &str = "tool output was not valid UTF-8";
 
