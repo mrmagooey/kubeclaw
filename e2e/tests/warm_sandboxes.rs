@@ -204,6 +204,12 @@ fn warm_pods() -> Result<Vec<String>> {
     live_warm_pods("kubeclaw.io/warm=true")
 }
 
+/// The tool output lines of a reply: fake-llm answers a tool result with "tool result received: <content>", so the first line
+/// carries that prefix in front of the command's first output line.
+fn output_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(|l| l.strip_prefix("tool result received: ").unwrap_or(l).trim())
+}
+
 #[test]
 fn files_persist_between_calls_a_timeout_kills_the_command_and_an_idle_pod_is_reaped_with_a_reset_note() -> Result<()> {
     let env = Env::start()?;
@@ -213,7 +219,7 @@ fn files_persist_between_calls_a_timeout_kills_the_command_and_an_idle_pod_is_re
     ensure!(!first.contains("exit ") && !first.contains("not enabled"), "touch failed (is the warm-sandboxes component installed?): {first:?}");
     ensure!(!first.contains(RESET_NOTE), "a first start has no reset note: {first:?}");
     let second = env.run(&conv, &call(WARM, &["ls", "/work"], None, None))?;
-    ensure!(second.lines().any(|l| l.trim() == "x"), "ls /work should show x, the file the previous call wrote: {second:?}");
+    ensure!(output_lines(&second).any(|l| l == "x"), "ls /work should show x, the file the previous call wrote: {second:?}");
 
     // Exactly one warm pod for the sandbox, labelled with its row id.
     let rows = live_rows(WARM)?;
@@ -242,7 +248,7 @@ fn files_persist_between_calls_a_timeout_kills_the_command_and_an_idle_pod_is_re
     )?;
     let again = env.run(&conv, &call(WARM, &["ls", "/work"], None, None))?;
     ensure!(again.contains(RESET_NOTE), "the call after the reap should carry the reset note: {again:?}");
-    ensure!(!again.lines().any(|l| l.trim() == "x"), "the new sandbox must not hold the old file: {again:?}");
+    ensure!(!output_lines(&again).any(|l| l == "x"), "the new sandbox must not hold the old file: {again:?}");
     let fresh = live_rows(WARM)?;
     ensure!(fresh.len() == 1 && fresh[0].0 != row_id, "a new row should hold the new pod: {fresh:?} (old {row_id})");
     Ok(())
