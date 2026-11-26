@@ -3617,6 +3617,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:quota` | quota buckets |
 | `admin:registration` | the OIDC self-registration policy (`registration get`, `registration set`) |
 | `admin:roles` | roles and role bindings |
+| `admin:sandboxes` | operator-registered exec sandboxes (`sandbox put`, `get`, `list`, `delete`); never implied by, and never implying, `invoke sandbox:*` |
 | `admin:schedules` | listing and cancelling schedules |
 | `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
 | `admin:services` | dynamic services: add, list, approve, reject, delete |

@@ -195,3 +195,22 @@ spec:
       ports:
         - protocol: TCP
           port: 8444
+---
+# Sandbox exec (docs/specs/2026-11-26-v2-sandbox-exec.md S6). SELECTOR CONTRACT: the coordinator labels the pod of every call
+# to a sandbox registered with `network: "none"` with `kubeclaw.io/sandbox: "none"` and does NOT give it `kubeclaw.io/workload`, so
+# no other KubeClaw policy selects it. This policy selects that label, lists both policy types and carries no rules: the pod has
+# no egress (not even DNS) and no ingress. The executor needs neither (its stdin and stdout travel through the API server's
+# pods/attach and pods/log). The coordinator reads this object by name before each such dispatch (its Role holds `get` on it
+# alone) and refuses the call when it is missing. NetworkPolicies are additive, so a pod selected by nothing else is only as
+# closed as this policy and the CNI's enforcement make it. Do not delete it, rename it or widen its selector.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kubeclaw-sandbox-deny
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/sandbox: "none"
+  policyTypes:
+    - Egress
+    - Ingress

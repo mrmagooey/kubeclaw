@@ -63,6 +63,12 @@ rules:
   - apiGroups: [""]
     resources: ["events"]
     verbs: ["list"]
+  # Sandbox exec (docs/specs/2026-11-26-v2-sandbox-exec.md S6): before dispatching a `network: none` sandbox call the coordinator
+  # checks that the deny policy exists. `get` on that one object by name; nothing else about NetworkPolicies.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["networkpolicies"]
+    resourceNames: ["kubeclaw-sandbox-deny"]
+    verbs: ["get"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

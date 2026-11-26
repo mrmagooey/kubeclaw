@@ -351,9 +351,12 @@ fn relax_tool_image_check_for_local_images() -> Result<()> {
     psql_scalar(
         "ALTER TABLE tool_manifest DROP CONSTRAINT IF EXISTS tool_manifest_image_check; \
          ALTER TABLE tool_manifest ADD CONSTRAINT tool_manifest_image_check \
+         CHECK (image LIKE '%@sha256:%' OR image LIKE '%:e2e'); \
+         ALTER TABLE sandbox_manifest DROP CONSTRAINT IF EXISTS sandbox_manifest_image_check; \
+         ALTER TABLE sandbox_manifest ADD CONSTRAINT sandbox_manifest_image_check \
          CHECK (image LIKE '%@sha256:%' OR image LIKE '%:e2e')",
     )
-    .context("failed to widen tool_manifest's image CHECK for locally-built e2e images")?;
+    .context("failed to widen tool_manifest's and sandbox_manifest's image CHECKs for locally-built e2e images")?;
     Ok(())
 }
 

@@ -203,6 +203,23 @@ mod tests {
     }
 
     #[test]
+    fn the_sandbox_kind_is_its_own_and_never_mixes_with_tool_or_admin() {
+        // docs/specs/2026-11-26-v2-sandbox-exec.md S3. Mutation that must make this fail: let `*` cross a kind prefix.
+        assert!(matches_pattern("sandbox:*", "sandbox:box"));
+        assert!(matches_pattern("sandbox:box", "sandbox:box"));
+        assert!(!matches_pattern("sandbox:box", "sandbox:other"));
+        for other in ["tool:*", "capability:*", "admin:*", "admin:sandboxes", "tool:box"] {
+            assert!(!matches_pattern(other, "sandbox:box"), "{other} must not grant sandbox:box");
+        }
+        for other in ["tool:box", "admin:sandboxes", "admin:tools", "capability:box"] {
+            assert!(!matches_pattern("sandbox:*", other), "sandbox:* must not grant {other}");
+        }
+        assert_eq!(intersect("sandbox:*", "tool:*"), None);
+        assert_eq!(intersect("sandbox:*", "admin:sandboxes"), None);
+        assert_eq!(intersect("sandbox:*", "sandbox:box").as_deref(), Some("sandbox:box"));
+    }
+
+    #[test]
     fn a_tool_grant_covers_only_itself_and_never_the_capability() {
         // Mutation that must make this fail: let a `/`-pattern cover its prefix.
         assert!(!matches_pattern("capability:rag/query", "capability:rag"));

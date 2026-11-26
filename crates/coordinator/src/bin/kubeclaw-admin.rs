@@ -81,6 +81,9 @@ enum Command {
     /// (DELETE) a tool, capability or channel manifest (registry cycle 1).
     /// Requires the matching admin:{tools,capabilities,channels} grant (full list: docs/INSTALL.md, "Admin permissions").
     Registry(RegistryArgs),
+    /// Register (PUT), inspect (GET/LIST) or remove (DELETE) an exec sandbox the model may run commands in
+    /// (docs/specs/2026-11-26-v2-sandbox-exec.md). Requires the admin:sandboxes grant.
+    Sandbox(SandboxArgs),
     /// Create a local user, or set/reset one's password (A16). Requires
     /// admin:users. `create` needs no escalation guard -- a brand-new user
     /// starts with zero grants -- but `set-password` is guarded (A10): the
@@ -198,6 +201,47 @@ struct UnlinkIdentityArgs {
     /// The provider-scoped subject, e.g. a Matrix user id.
     #[arg(long)]
     subject: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct SandboxArgs {
+    #[command(subcommand)]
+    action: SandboxAction,
+}
+
+#[derive(Subcommand)]
+enum SandboxAction {
+    /// Upsert a sandbox from a JSON file. The file's own "name" is what gets PUT to. Warnings go to stderr.
+    Put(SandboxPutArgs),
+    /// Fetch one sandbox by name.
+    Get(SandboxNameArgs),
+    /// List every registered sandbox.
+    List(SandboxListArgs),
+    /// Remove a sandbox by name.
+    Delete(SandboxNameArgs),
+}
+
+#[derive(Args)]
+struct SandboxPutArgs {
+    /// Path to the sandbox JSON file.
+    #[arg(long)]
+    file: std::path::PathBuf,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct SandboxNameArgs {
+    /// The sandbox's name.
+    name: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct SandboxListArgs {
     #[command(flatten)]
     token: TokenArg,
 }
@@ -2314,6 +2358,70 @@ async fn run() -> anyhow::Result<()> {
                 anyhow::bail!(unlink_identity_error_message(status, &body));
             }
         }
+        Command::Sandbox(SandboxArgs { action }) => match action {
+            SandboxAction::Put(SandboxPutArgs { file, token: TokenArg { token } }) => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading sandbox file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let name = body["name"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("sandbox file has no string \"name\" field"))?
+                    .to_string();
+                let resp = client
+                    .put(admin_url(&cli.url, &["sandboxes", &name])?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                for w in registry_put_warnings(&response_body) {
+                    eprintln!("warning: {w}");
+                }
+            }
+            SandboxAction::Get(SandboxNameArgs { name, token: TokenArg { token } }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["sandboxes", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response_body).context("parsing sandbox GET response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            SandboxAction::List(SandboxListArgs { token: TokenArg { token } }) => {
+                let parsed = list_all(
+                    &client,
+                    admin_url(&cli.url, &["sandboxes"])?,
+                    &token,
+                    cli.limit,
+                    registry_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            SandboxAction::Delete(SandboxNameArgs { name, token: TokenArg { token } }) => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["sandboxes", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(registry_error_message(status, &response_body));
+                }
+            }
+        },
         Command::Registry(RegistryArgs { action }) => match action {
             RegistryAction::Put(RegistryPutArgs {
                 kind,
