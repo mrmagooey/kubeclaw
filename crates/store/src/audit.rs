@@ -365,6 +365,30 @@ pub async fn insert_approval_audit_in(
     Ok(())
 }
 
+/// W9: a `first_use` sandbox call skipped the approval gate because its command was already approved in this warm sandbox. One `allow`
+/// row on the sandbox's own resource; the arguments are never written.
+pub async fn insert_sandbox_first_use_preapproved(
+    pool: &PgPool,
+    principal: Uuid,
+    sandbox: &str,
+    turn_id: Option<&str>,
+    via: &str,
+    agent_run: Option<Uuid>,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id, via, agent_run_id, created_at) \
+         VALUES ($1, $2, 'invoke', 'allow', 'sandbox.first_use_preapproved', $3, $4, $5, now())",
+    )
+    .bind(principal)
+    .bind(format!("sandbox:{sandbox}"))
+    .bind(turn_id)
+    .bind(via)
+    .bind(agent_run)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// One non-pass guard outcome (guard-hooks spec 8): `allow` only for `result_replaced`, `reply_replaced`,
 /// `reply_rich_dropped`, `call_rewritten` and `call_asked`, `deny` for every other reason. The resource prefix `guard:` differs from `capability:` so no
 /// authorization-denial query misreads these rows. The hook arguments, content, message and replacement text are never

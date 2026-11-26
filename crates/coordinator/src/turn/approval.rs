@@ -314,7 +314,7 @@ pub fn gated(source: &ToolSource) -> bool {
 /// call is gated when that entry says `approval: always` or its bound egress profile requires approval.
 pub fn gated_with(source: &ToolSource, profile_requires_approval: bool) -> bool {
     match source {
-        ToolSource::Sandbox(snapshot) => profile_requires_approval || snapshot.entries.values().any(|e| e.approval_always),
+        ToolSource::Sandbox(snapshot) => profile_requires_approval || snapshot.entries.values().any(|e| e.gated()),
         _ => gated(source) || (profile_requires_approval && matches!(source, ToolSource::Registry(_))),
     }
 }
@@ -1317,7 +1317,9 @@ mod tests {
         let entry = SandboxEntry {
             name: "box".into(),
             description: "d".into(),
-            approval_always: always,
+            approval: if always { crate::turn::sandbox::Approval::Always } else { crate::turn::sandbox::Approval::Never },
+            warm: None,
+            preapproved_row: None,
             network: crate::jobs::SandboxNetwork::None,
             credentials: vec![],
             runtime_class: None,

@@ -11,7 +11,9 @@ use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
 use kubeclaw_coordinator::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES;
 use kubeclaw_coordinator::turn::control::{Admission, Entered, Owner, SlotKey, TurnControl};
 use kubeclaw_coordinator::turn::{OutboundRich, TurnKind};
-use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, McpTool, OutboundSink, RouteOutcome, TurnDeps};
+use kubeclaw_coordinator::{
+    run_turn, CallResult, FakeCapability, McpTool, OutboundSink, RouteOutcome, TurnDeps,
+};
 use kubeclaw_proto::channel::{ApprovalRequest, ApprovalResolved};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -38,16 +40,33 @@ impl OutboundSink for Sink {
     async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn send_end(&self, _t: &str, _text: &str, _e: Option<String>, _r: OutboundRich) -> anyhow::Result<RouteOutcome> {
+    async fn send_end(
+        &self,
+        _t: &str,
+        _text: &str,
+        _e: Option<String>,
+        _r: OutboundRich,
+    ) -> anyhow::Result<RouteOutcome> {
         Ok(RouteOutcome::Delivered)
     }
-    async fn send_ephemeral_reply(&self, _running: &str, _fresh: &str, _conv: &str, _text: &str) -> RouteOutcome {
+    async fn send_ephemeral_reply(
+        &self,
+        _running: &str,
+        _fresh: &str,
+        _conv: &str,
+        _text: &str,
+    ) -> RouteOutcome {
         RouteOutcome::Delivered
     }
     fn approvals_enabled(&self, _running: &str) -> bool {
         true
     }
-    async fn send_approval_request(&self, _running: &str, _fresh: &str, msg: ApprovalRequest) -> RouteOutcome {
+    async fn send_approval_request(
+        &self,
+        _running: &str,
+        _fresh: &str,
+        msg: ApprovalRequest,
+    ) -> RouteOutcome {
         self.requests.lock().unwrap().push(msg);
         RouteOutcome::Delivered
     }
@@ -73,29 +92,50 @@ pub fn send_args() -> Value {
 }
 
 pub fn call(id: &str) -> StreamEvent {
-    StreamEvent::ToolCall { id: id.into(), name: "mail__send".into(), arguments: send_args() }
+    StreamEvent::ToolCall {
+        id: id.into(),
+        name: "mail__send".into(),
+        arguments: send_args(),
+    }
 }
 
 pub fn batch(id: &str) -> Vec<StreamEvent> {
-    vec![call(id), StreamEvent::End { stop_reason: "tool_use".into() }]
+    vec![
+        call(id),
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]
 }
 
 /// `call`, carrying the model's `kubeclaw_rationale` beside the real arguments.
 pub fn call_why(id: &str, why: &str) -> StreamEvent {
     let mut args = send_args();
     args["kubeclaw_rationale"] = json!(why);
-    StreamEvent::ToolCall { id: id.into(), name: "mail__send".into(), arguments: args }
+    StreamEvent::ToolCall {
+        id: id.into(),
+        name: "mail__send".into(),
+        arguments: args,
+    }
 }
 
 pub fn batch_why(id: &str, why: &str) -> Vec<StreamEvent> {
-    vec![call_why(id, why), StreamEvent::End { stop_reason: "tool_use".into() }]
+    vec![
+        call_why(id, why),
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]
 }
 
 pub async fn seed_password(pool: &PgPool, user: PrincipalId) {
     use argon2::password_hash::rand_core::OsRng;
     use argon2::password_hash::{PasswordHasher, SaltString};
     let salt = SaltString::generate(&mut OsRng);
-    let hash = argon2::Argon2::default().hash_password(PASSWORD.as_bytes(), &salt).unwrap().to_string();
+    let hash = argon2::Argon2::default()
+        .hash_password(PASSWORD.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
     sqlx::query(r#"UPDATE "user" SET password_hash = $1 WHERE id = $2"#)
         .bind(hash)
         .bind(user.0)
@@ -116,15 +156,20 @@ pub async fn world_with(
     seed_password(&pool, alice).await;
     insert_channel(&pool, CHAN).await;
     super::seed_capability(&pool, "mail", "http://mail.test/mcp", &[]).await;
-    sqlx::query("UPDATE capability_manifest SET approval_tools = '[\"send\"]'::jsonb WHERE name = 'mail'")
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE capability_manifest SET approval_tools = '[\"send\"]'::jsonb WHERE name = 'mail'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     grant_both(&pool, &alice, CHAN, "capability:mail").await;
     let mut results = HashMap::new();
     results.insert(
         "send".to_string(),
-        CallResult { content: json!([{"type": "text", "text": "mail-sent"}]), is_error: false },
+        CallResult {
+            content: json!([{"type": "text", "text": "mail-sent"}]),
+            is_error: false,
+        },
     );
     let send = McpTool {
         name: "send".into(),
@@ -143,7 +188,18 @@ pub async fn world_with(
     d.turn_control = turns.clone();
     let addr = super::spawn_admin_server_tuned(pool.clone(), turns, tune).await;
     let token = super::http_login(addr, "alice", PASSWORD).await;
-    W { pool, _g: g, alice, sink, cap, llm, deps: Arc::new(d), addr, http: reqwest::Client::new(), token }
+    W {
+        pool,
+        _g: g,
+        alice,
+        sink,
+        cap,
+        llm,
+        deps: Arc::new(d),
+        addr,
+        http: reqwest::Client::new(),
+        token,
+    }
 }
 
 pub async fn world(script: Vec<Vec<StreamEvent>>) -> W {
@@ -166,7 +222,11 @@ pub async fn spawn_turn(w: &W, conv: &str) -> Running {
     ctx.native_identity = Some(NATIVE.to_string());
     let slot = match w.deps.turn_control.enter(
         key(conv),
-        Admission { turn_id: ctx.turn_id.0.clone(), owner: Owner::new(w.alice, NATIVE), idempotency_key: None },
+        Admission {
+            turn_id: ctx.turn_id.0.clone(),
+            owner: Owner::new(w.alice, NATIVE),
+            idempotency_key: None,
+        },
     ) {
         Entered::Running(g) => g,
         _ => panic!("the conversation was expected to be idle"),
@@ -176,12 +236,22 @@ pub async fn spawn_turn(w: &W, conv: &str) -> Running {
         let _slot = slot;
         run_turn(&deps, ctx, Some("go".into()), Vec::new()).await
     });
-    Running { handle, conv: conv.to_string() }
+    Running {
+        handle,
+        conv: conv.to_string(),
+    }
 }
 
 pub async fn finish(w: &W, r: Running) {
-    tokio::time::timeout(HANG, r.handle).await.expect("turn hung").unwrap().expect("run_turn");
-    assert!(!w.deps.turn_control.approvals().pending(&key(&r.conv)), "no pending approval may outlive its turn");
+    tokio::time::timeout(HANG, r.handle)
+        .await
+        .expect("turn hung")
+        .unwrap()
+        .expect("run_turn");
+    assert!(
+        !w.deps.turn_control.approvals().pending(&key(&r.conv)),
+        "no pending approval may outlive its turn"
+    );
 }
 
 /// A pending approval of `w`'s next turn: `(turn, id, arguments_sha256)`, once published to the API.
@@ -215,7 +285,13 @@ pub fn url(w: &W, path: &str) -> String {
 }
 
 pub async fn get_as(w: &W, bearer: &str, path: &str) -> (u16, Value) {
-    let r = w.http.get(url(w, path)).bearer_auth(bearer).send().await.unwrap();
+    let r = w
+        .http
+        .get(url(w, path))
+        .bearer_auth(bearer)
+        .send()
+        .await
+        .unwrap();
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }
 
@@ -223,7 +299,13 @@ pub async fn get(w: &W, path: &str) -> (u16, Value) {
     get_as(w, &w.token, path).await
 }
 
-pub async fn decide_as(w: &W, bearer: &str, id: impl std::fmt::Display, decision: &str, sha: &str) -> (u16, Value) {
+pub async fn decide_as(
+    w: &W,
+    bearer: &str,
+    id: impl std::fmt::Display,
+    decision: &str,
+    sha: &str,
+) -> (u16, Value) {
     let r = w
         .http
         .post(url(w, &format!("/v1/approvals/{id}/decision")))
@@ -251,10 +333,12 @@ pub async fn rows(pool: &PgPool) -> Vec<(String, Option<String>)> {
 }
 
 pub async fn audit(pool: &PgPool) -> Vec<(String, Option<String>)> {
-    sqlx::query_as("SELECT reason, via FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id")
-        .fetch_all(pool)
-        .await
-        .unwrap()
+    sqlx::query_as(
+        "SELECT reason, via FROM authz_audit WHERE resource LIKE 'approval:%' ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 /// Waits (bounded) until the first stored approval has left `pending`.
@@ -285,7 +369,10 @@ pub async fn mint_key(w: &W, name: &str, approvals: bool) -> (String, String) {
     assert_eq!(r.status(), 201);
     let v: Value = r.json().await.unwrap();
     assert_eq!(v["approvals"], approvals);
-    (v["id"].as_str().unwrap().into(), v["key"].as_str().unwrap().into())
+    (
+        v["id"].as_str().unwrap().into(),
+        v["key"].as_str().unwrap().into(),
+    )
 }
 
 /// A user with a password and one grant on `admin:approvals`; returns a session token.
@@ -293,7 +380,14 @@ pub async fn admin_with(w: &W, name: &str, verb: &str) -> String {
     let user = super::insert_user(&w.pool, name).await;
     seed_password(&w.pool, user).await;
     if !verb.is_empty() {
-        super::grant_role(&w.pool, "user", &user.0.to_string(), verb, "admin:approvals").await;
+        super::grant_role(
+            &w.pool,
+            "user",
+            &user.0.to_string(),
+            verb,
+            "admin:approvals",
+        )
+        .await;
     }
     super::http_login(w.addr, name, PASSWORD).await
 }

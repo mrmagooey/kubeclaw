@@ -115,6 +115,8 @@ struct Warm {
     unavailable: bool,
     /// `warm_delete` marks the pod `deleting` and leaves it present ("stopping but not yet gone").
     delete_leaves_pod: bool,
+    /// `warm_exec` stays in flight (after recording the call) until this gate opens.
+    exec_gate: Option<Arc<Gate>>,
 }
 
 /// A valid executor result line: the argv of the v1 spec echoed as text, exit 0 (the shape `crates/exec` prints).
@@ -173,9 +175,21 @@ pub struct FakeJobRunner {
     holds: HashMap<String, std::time::Duration>,
     /// Warm sandbox pods (W3/W4).
     warm: Mutex<Warm>,
+    /// Test hook: awaited by every `sandbox_network_ready` call with its 1-based call number (to change the world between the turn's
+    /// listing, an admission and a dispatch).
+    ready_hook: Mutex<Option<ReadyHook>>,
+    ready_calls: std::sync::atomic::AtomicUsize,
 }
 
+/// The type of the `sandbox_network_ready` test hook.
+pub type ReadyHook = Arc<dyn Fn(usize) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
+
 impl FakeJobRunner {
+    /// Installs (or removes) the `sandbox_network_ready` hook; the call counter restarts at zero.
+    pub fn set_sandbox_ready_hook(&self, hook: Option<ReadyHook>) {
+        self.ready_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        *self.ready_hook.lock().unwrap() = hook;
+    }
     /// Scripts the next `warm_exec` result (consumed in order; once the queue is empty the default echoes the spec's argv).
     pub fn script_warm_exec(&self, r: Result<Vec<u8>, WarmExecError>) {
         self.warm.lock().unwrap().exec_script.push_back(r);
@@ -197,6 +211,10 @@ impl FakeJobRunner {
         if let Some(p) = self.warm.lock().unwrap().pods.get_mut(pod) {
             p.hide_warm_id = hidden;
         }
+    }
+    /// From now on every `warm_exec` waits (after being recorded) until `gate` opens; `None` removes the gate.
+    pub fn set_warm_exec_gate(&self, gate: Option<Arc<Gate>>) {
+        self.warm.lock().unwrap().exec_gate = gate;
     }
     /// What `warm_available` answers (default true).
     pub fn set_warm_available(&self, available: bool) {
@@ -262,6 +280,8 @@ impl FakeJobRunner {
             opens: HashMap::new(),
             holds: HashMap::new(),
             warm: Mutex::new(Warm::default()),
+            ready_hook: Mutex::new(None),
+            ready_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -503,8 +523,15 @@ impl JobRunner for FakeJobRunner {
         _deadline: std::time::Duration,
         cap: usize,
     ) -> Result<Vec<u8>, WarmExecError> {
+        let gate = {
+            let mut w = self.warm.lock().unwrap();
+            w.execs.push((pod.to_string(), spec.clone()));
+            w.exec_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+        }
         let mut w = self.warm.lock().unwrap();
-        w.execs.push((pod.to_string(), spec.clone()));
         match w.pods.get(pod).map(|p| p.phase) {
             None => return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no pod '{pod}'"))),
             Some(WarmPhase::Running) => {}
@@ -561,6 +588,11 @@ impl JobRunner for FakeJobRunner {
     }
 
     async fn sandbox_network_ready(&self) -> bool {
+        let n = self.ready_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let hook = self.ready_hook.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook(n).await;
+        }
         self.sandbox_network_ready.load(std::sync::atomic::Ordering::SeqCst)
     }
 

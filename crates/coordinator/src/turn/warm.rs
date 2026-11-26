@@ -1,0 +1,447 @@
+//! The warm dispatch of `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-warm-sandboxes.md W5, W7-W11): claim the scope's row, start a
+//! pod when there is none, run the call through `pods/exec`, release the row.
+//!
+//! No database lock is held while a call runs: every step is one short statement or transaction (`kubeclaw_store::warm_sandbox`), and the
+//! lease the call holds is renewed by a heartbeat task for the call's whole duration.
+
+use std::time::{Duration, Instant};
+
+use kubeclaw_store::warm_sandbox::{self as store, Caps, Claim, NewWarm, StartError, WarmRow};
+use serde_json::Value;
+use uuid::Uuid;
+
+use super::sandbox::{self, Prepared, SandboxEntry};
+use super::{
+    error_result, failure, handle_exec_meta, job_result_to_content, DispatchResult, TurnContext,
+    TurnDeps,
+};
+use crate::jobs::{JobResult, WarmExecError, WarmPodSpec, WorkSource};
+
+pub const NOT_ENABLED: &str = "warm sandboxes are not enabled on this install";
+pub const TOO_MANY: &str = "too many warm sandboxes are running; try again later";
+pub const COULD_NOT_START: &str = "the sandbox could not be started";
+pub const BUSY: &str = "the sandbox is busy; try again";
+pub const CONNECTION_FAILED: &str = "the sandbox connection failed";
+pub const REPLACED: &str = "the sandbox was replaced; try again";
+pub const CONVERSATION_GONE: &str = "the conversation no longer exists";
+/// W10: prefixed to the result of a call that started a replacement pod.
+pub const RESET_NOTE: &str = "(a new sandbox was started; earlier files in /work are gone)";
+
+/// How long a busy row is waited for, at most (W5).
+const BUSY_WAIT_MAX: Duration = Duration::from_secs(30);
+const BUSY_POLL: Duration = Duration::from_millis(250);
+/// How long a new pod gets to be `Running` (W7).
+const START_WAIT: Duration = Duration::from_secs(120);
+/// The exec deadline is the executor's own timeout plus this (W4).
+const EXEC_GRACE: Duration = Duration::from_secs(10);
+/// Stdout beyond `output_max_bytes` the cap still lets through (the executor's own framing).
+const OUTPUT_SLACK: usize = 64 * 1024;
+/// Claim attempts of one call (a lost start race, a row that turned `stopping` while it was waited for).
+const MAX_ATTEMPTS: u32 = 4;
+
+/// The pod name of a row: DNS-safe, derived from the row id.
+pub fn pod_name(id: Uuid) -> String {
+    format!("kc-warm-{}", &id.simple().to_string()[..12])
+}
+
+/// Aborts the heartbeat task when the call ends or is dropped, so a killed call's lease lapses (W11).
+struct Heartbeat(tokio::task::JoinHandle<()>);
+
+impl Drop for Heartbeat {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Renews the row's lease every `lease / 3` while the call runs. The task ends (and `Heartbeat::0` completes) when a renewal affects no
+/// row: the row was stopped or erased, and the call is cancelled.
+fn spawn_heartbeat(pool: sqlx::PgPool, id: Uuid, owner: Uuid, lease: Duration) -> Heartbeat {
+    let every = (lease / 3).max(Duration::from_millis(10));
+    Heartbeat(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            match store::heartbeat(&pool, id, owner, lease).await {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(e) => {
+                    tracing::warn!(warm = %id, error = ?e, "renewing a warm sandbox lease failed")
+                }
+            }
+        }
+    }))
+}
+
+enum Start {
+    Started(WarmRow, Heartbeat),
+    /// A concurrent start won: claim again.
+    Exists,
+    Refused(anyhow::Result<DispatchResult>),
+}
+
+/// The warm dispatch of an admitted call (the sandbox row was re-checked and the call prepared by `dispatch_sandbox`). `pre` is the row id
+/// admission recorded when the `first_use` gate was skipped (W9).
+pub(super) async fn dispatch(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    entry: &SandboxEntry,
+    prepared: &Prepared,
+    pre: Option<Uuid>,
+) -> anyhow::Result<DispatchResult> {
+    let Some(warm) = entry.warm else {
+        anyhow::bail!("the warm dispatch was handed a per-call sandbox");
+    };
+    let refuse = |outcome: &'static str,
+                  code: failure::FailureCode,
+                  text: &str|
+     -> anyhow::Result<DispatchResult> {
+        sandbox::record(&entry.name, outcome);
+        Ok(DispatchResult::failed(code, error_result(text)))
+    };
+    if !deps.jobs.warm_available() {
+        return refuse(
+            "refused",
+            failure::FailureCode::ToolUnavailable,
+            NOT_ENABLED,
+        );
+    }
+    // The network readiness of cycle 2, before any claim or pod.
+    if entry.network == crate::jobs::SandboxNetwork::None
+        && !deps.jobs.sandbox_network_ready().await
+    {
+        tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
+        return refuse(
+            "refused",
+            failure::FailureCode::ToolUnavailable,
+            sandbox::POLICY_MISSING,
+        );
+    }
+    let me = deps.background.instance_id();
+    let lease = deps.background.agent_lease();
+    let settings = deps.turn_control.sandbox_warm_settings();
+    let argv0 = prepared.argv[0].as_str();
+    let fingerprint = entry.fingerprint();
+    let (principal, conversation) = (ctx.principal.0, ctx.conversation.0);
+    let call_timeout = Duration::from_secs(u64::from(sandbox::job_timeout_seconds(prepared)));
+    let wait_deadline = Instant::now() + BUSY_WAIT_MAX.min(call_timeout);
+    let db_failure = |e: anyhow::Error| {
+        tracing::error!(error = ?e, sandbox = %entry.name, "a warm sandbox store call failed");
+        refuse(
+            "refused",
+            failure::FailureCode::ToolUnavailable,
+            crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
+        )
+    };
+
+    let mut attempts = 0u32;
+    let (row, hb, started) = loop {
+        attempts += 1;
+        if attempts > MAX_ATTEMPTS {
+            return refuse("busy", failure::FailureCode::ToolUnavailable, BUSY);
+        }
+        let claim = match store::claim(
+            &deps.pool,
+            &entry.name,
+            principal,
+            conversation,
+            &fingerprint,
+            me,
+            lease,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => return db_failure(e),
+        };
+        match claim {
+            Claim::Claimed(row) => {
+                let hb = spawn_heartbeat(deps.pool.clone(), row.id, me, lease);
+                break (row, hb, false);
+            }
+            Claim::Busy(row) => {
+                if wait_for_change(deps, row.id, wait_deadline).await {
+                    return refuse("busy", failure::FailureCode::ToolUnavailable, BUSY);
+                }
+            }
+            other => {
+                if let Claim::Mismatch(old) = &other {
+                    // A `false` is success too: another caller stopped it first (W8).
+                    if let Err(e) = store::mark_stopping(&deps.pool, old.id, "changed").await {
+                        return db_failure(e);
+                    }
+                }
+                // W9: a call admitted against a row's approved list never starts a pod of its own.
+                if pre.is_some() {
+                    return refuse("refused", failure::FailureCode::ToolUnavailable, REPLACED);
+                }
+                match start(deps, ctx, entry, warm, &fingerprint, settings, me, lease).await {
+                    Start::Started(row, hb) => break (row, hb, true),
+                    Start::Exists => {}
+                    Start::Refused(r) => return r,
+                }
+            }
+        }
+    };
+
+    // W9: the row this call runs in is the row admission looked at, and it still lists the command.
+    if let Some(pre_id) = pre {
+        if row.id != pre_id || !row.approved_commands.iter().any(|c| c == argv0) {
+            drop(hb);
+            let _ = store::release(&deps.pool, row.id, me, None).await;
+            return refuse("refused", failure::FailureCode::ToolUnavailable, REPLACED);
+        }
+    }
+    // Only a gated (approved) first_use call seeds the list, and only the row it ran in.
+    let approved =
+        (entry.approval == sandbox::Approval::FirstUse && pre.is_none()).then_some(argv0);
+
+    let spec = sandbox::executor_spec(entry, prepared);
+    let spec_bytes = serde_json::to_vec(&spec)?;
+    let exec_timeout =
+        Duration::from_millis(spec.get("timeout_ms").and_then(Value::as_u64).unwrap_or(0));
+    let cap = usize::try_from(entry.limits.output_max_bytes)
+        .unwrap_or(usize::MAX)
+        .saturating_add(OUTPUT_SLACK);
+    let mut hb = hb;
+    let outcome = tokio::select! {
+        r = deps.jobs.warm_exec(&row.pod_name, spec_bytes, exec_timeout + EXEC_GRACE, cap) => Some(r),
+        _ = &mut hb.0 => None,
+    };
+    let bytes = match outcome {
+        Some(Ok(bytes)) => bytes,
+        Some(Err(e)) => {
+            log_exec_failure(&entry.name, &row, &e);
+            return fail_row(deps, entry, &row).await;
+        }
+        None => {
+            // The heartbeat found the row stopped or erased: the call is cancelled and its output (none) is dropped.
+            tracing::warn!(warm = %row.id, sandbox = %entry.name, "the warm sandbox was stopped during a call");
+            return refuse(
+                "refused",
+                failure::FailureCode::ToolUnavailable,
+                CONNECTION_FAILED,
+            );
+        }
+    };
+    let value: Value = match serde_json::from_slice(bytes.trim_ascii()) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(warm = %row.id, sandbox = %entry.name, error = %e, "a warm sandbox call returned no result line");
+            return fail_row(deps, entry, &row).await;
+        }
+    };
+    // Release (conditional, with the approved command) BEFORE the heartbeat stops (it stops when `hb` drops below).
+    match store::release(&deps.pool, row.id, me, approved).await {
+        Ok(true) => {}
+        Ok(false) => {
+            tracing::info!(warm = %row.id, sandbox = %entry.name, "the warm sandbox was stopped before its call finished: the output is discarded");
+            return refuse(
+                "refused",
+                failure::FailureCode::ToolUnavailable,
+                CONNECTION_FAILED,
+            );
+        }
+        Err(e) => {
+            tracing::error!(warm = %row.id, error = ?e, "releasing a warm sandbox failed: the output is discarded");
+            return refuse(
+                "refused",
+                failure::FailureCode::ToolUnavailable,
+                CONNECTION_FAILED,
+            );
+        }
+    }
+    drop(hb);
+
+    let mut result = JobResult::Ok(value);
+    sandbox::record(&entry.name, sandbox::result_outcome(&result));
+    let row_name = format!("sandbox-{}", entry.name);
+    handle_exec_meta(&row_name, true, Some(&spec), &mut result);
+    let failure = failure::from_job_result(&result);
+    let mut content = job_result_to_content(result);
+    if started && row.generation > 1 {
+        prefix_note(&mut content, RESET_NOTE);
+    }
+    Ok(DispatchResult {
+        result: content,
+        failure,
+        agent_run: None,
+        agent_notices: Vec::new(),
+        agent_deliveries: Vec::new(),
+    })
+}
+
+/// W11: an exec failure of any kind stops the row and deletes the pod; the call is never retried.
+async fn fail_row(
+    deps: &TurnDeps,
+    entry: &SandboxEntry,
+    row: &WarmRow,
+) -> anyhow::Result<DispatchResult> {
+    stop_and_delete(deps, &entry.name, row, "failed").await;
+    sandbox::record(&entry.name, "refused");
+    Ok(DispatchResult::failed(
+        failure::FailureCode::ToolUnavailable,
+        error_result(CONNECTION_FAILED),
+    ))
+}
+
+async fn stop_and_delete(deps: &TurnDeps, sandbox_name: &str, row: &WarmRow, reason: &str) {
+    // The stop is counted (`kubeclaw_sandbox_warm_stops_total`) by the sweep that deletes the row.
+    if let Err(e) = store::mark_stopping(&deps.pool, row.id, reason).await {
+        tracing::error!(warm = %row.id, sandbox = %sandbox_name, error = ?e, "stopping a warm sandbox row failed (the lease will lapse)");
+    }
+    if let Err(e) = deps.jobs.warm_delete(&row.pod_name).await {
+        tracing::warn!(warm = %row.id, pod = %row.pod_name, error = ?e, "deleting a warm sandbox pod failed (the sweep retries)");
+    }
+}
+
+fn log_exec_failure(sandbox_name: &str, row: &WarmRow, e: &WarmExecError) {
+    tracing::warn!(warm = %row.id, sandbox = %sandbox_name, error = %e, "a warm sandbox call failed: the sandbox is stopped");
+}
+
+/// Prefixes the first text block of an MCP result (or adds one in front) with `note` and a newline.
+fn prefix_note(content: &mut Value, note: &str) {
+    let blocks = match content.get_mut("content").and_then(Value::as_array_mut) {
+        Some(b) => b,
+        None => return,
+    };
+    for b in blocks.iter_mut() {
+        if b.get("type").and_then(Value::as_str) == Some("text") {
+            if let Some(t) = b.get("text").and_then(Value::as_str) {
+                b["text"] = Value::String(format!("{note}\n{t}"));
+                return;
+            }
+        }
+    }
+    blocks.insert(0, serde_json::json!({"type": "text", "text": note}));
+}
+
+/// Polls the row every 250 ms with non-locking reads until it is no longer `starting`/`busy` (`false`: claim again) or `deadline` passes
+/// (`true`). A dropped call stops polling at its next await.
+async fn wait_for_change(deps: &TurnDeps, id: Uuid, deadline: Instant) -> bool {
+    loop {
+        match store::get(&deps.pool, id).await {
+            Ok(Some(r)) if r.state == "starting" || r.state == "busy" => {}
+            Ok(_) => return false,
+            Err(e) => tracing::warn!(warm = %id, error = ?e, "polling a busy warm sandbox failed"),
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        tokio::time::sleep(BUSY_POLL.min(deadline - now)).await;
+    }
+}
+
+/// W7: readiness (done by the caller) -> cap transaction -> pod -> running -> `busy` for this call.
+#[allow(clippy::too_many_arguments)]
+async fn start(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    entry: &SandboxEntry,
+    warm: sandbox::Warm,
+    fingerprint: &str,
+    settings: super::control::SandboxWarm,
+    me: Uuid,
+    lease: Duration,
+) -> Start {
+    let refused = |outcome: &'static str, code: failure::FailureCode, text: &str| {
+        sandbox::record(&entry.name, outcome);
+        Start::Refused(Ok(DispatchResult::failed(code, error_result(text))))
+    };
+    let id = Uuid::new_v4();
+    let name = pod_name(id);
+    let lifetime = Duration::from_secs(warm.max_seconds.min(settings.max_seconds));
+    let new = NewWarm {
+        id,
+        sandbox: &entry.name,
+        principal: ctx.principal.0,
+        conversation_id: ctx.conversation.0,
+        pod_name: &name,
+        fingerprint,
+        lifetime,
+    };
+    let caps = Caps {
+        per_principal: settings.per_principal,
+        total: settings.total,
+    };
+    let row = match store::start_row(&deps.pool, &new, caps, me, lease).await {
+        Ok(r) => r,
+        Err(StartError::CapExceeded(_)) => {
+            return refused("refused", failure::FailureCode::QuotaExceeded, TOO_MANY)
+        }
+        Err(StartError::Exists) => return Start::Exists,
+        Err(StartError::Gone) => {
+            return refused(
+                "refused",
+                failure::FailureCode::ToolUnavailable,
+                CONVERSATION_GONE,
+            )
+        }
+        Err(StartError::Db(e)) => {
+            tracing::error!(error = ?e, sandbox = %entry.name, "starting a warm sandbox row failed");
+            return refused(
+                "refused",
+                failure::FailureCode::ToolUnavailable,
+                crate::task::background_text::TOOL_COULD_NOT_BE_RUN,
+            );
+        }
+    };
+    let hb = spawn_heartbeat(deps.pool.clone(), row.id, me, lease);
+    let pod = WarmPodSpec {
+        pod_name: name.clone(),
+        warm_id: id,
+        tool: entry.job_row("/", entry.limits.timeout_seconds),
+        lifetime,
+        work: WorkSource::EmptyDir,
+    };
+    let fail = |text: &'static str| start_failed(deps, entry, &row, text);
+    if let Err(e) = deps.jobs.warm_start(&pod).await {
+        if crate::jobs::k8s::warm_forbidden(&e) {
+            tracing::warn!(sandbox = %entry.name, "creating the warm sandbox pod was forbidden: the warm-sandboxes component is not installed");
+            return fail(NOT_ENABLED).await;
+        }
+        tracing::warn!(sandbox = %entry.name, error = ?e, "creating the warm sandbox pod failed");
+        return fail(COULD_NOT_START).await;
+    }
+    sandbox::record_warm_start(&entry.name);
+    if let Err(e) = deps.jobs.warm_wait_running(&name, START_WAIT).await {
+        tracing::warn!(sandbox = %entry.name, error = ?e, "the warm sandbox pod did not become running");
+        return fail(COULD_NOT_START).await;
+    }
+    match store::mark_busy(&deps.pool, id, me, lease).await {
+        Ok(true) => Start::Started(row, hb),
+        Ok(false) => {
+            // Stopped (erased, lapsed) while starting: nothing runs.
+            tracing::info!(warm = %id, "the warm sandbox was stopped while it started");
+            fail(COULD_NOT_START).await
+        }
+        Err(e) => {
+            tracing::error!(warm = %id, error = ?e, "marking a warm sandbox busy failed");
+            fail(COULD_NOT_START).await
+        }
+    }
+}
+
+/// A start that failed after its row existed: the row is stopped, the pod (if any) deleted best effort, the call refused.
+async fn start_failed(
+    deps: &TurnDeps,
+    entry: &SandboxEntry,
+    row: &WarmRow,
+    text: &'static str,
+) -> Start {
+    stop_and_delete(deps, &entry.name, row, "failed").await;
+    sandbox::record(&entry.name, "refused");
+    Start::Refused(Ok(DispatchResult::failed(
+        failure::FailureCode::ToolUnavailable,
+        error_result(text),
+    )))
+}
+
+/// W8: after an erase transaction committed, deletes the pods of the rows it marked `stopping`. Best effort: a failure is logged and the
+/// sweep (which deletes the pod of every `stopping` row) retries.
+pub async fn delete_pods(jobs: &dyn crate::jobs::JobRunner, pods: &[String]) {
+    for pod in pods {
+        if let Err(e) = jobs.warm_delete(pod).await {
+            tracing::warn!(pod = %pod, error = ?e, "deleting an erased warm sandbox pod failed (the sweep retries)");
+        }
+    }
+}

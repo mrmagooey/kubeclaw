@@ -359,8 +359,26 @@ pub struct TurnControl {
     tool_rationale: bool,
     /// `KUBECLAW_SANDBOX_EXEC`: whether `kubeclaw/sandbox_exec` is offered (docs/specs/2026-11-26-v2-sandbox-exec.md S13).
     sandbox_exec: bool,
+    /// `KUBECLAW_SANDBOX_WARM*` (docs/specs/2026-11-26-v2-warm-sandboxes.md W1).
+    sandbox_warm: SandboxWarm,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
+}
+
+/// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxWarm {
+    pub enabled: bool,
+    /// The ceiling of a warm pod's lifetime.
+    pub max_seconds: u64,
+    pub per_principal: u32,
+    pub total: u32,
+}
+
+impl Default for SandboxWarm {
+    fn default() -> Self {
+        SandboxWarm { enabled: false, max_seconds: 3600, per_principal: 2, total: 50 }
+    }
 }
 
 /// Defaults of the `KUBECLAW_AGENT_*` knobs.
@@ -445,6 +463,7 @@ impl TurnControl {
             tool_concurrency: crate::config::DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
             sandbox_exec: false,
+            sandbox_warm: SandboxWarm::default(),
             agent_run_limits: AgentRunLimits::default(),
         }
     }
@@ -464,6 +483,12 @@ impl TurnControl {
             .with_tool_concurrency(config.turn_tool_concurrency)
             .with_tool_rationale(config.tool_rationale)
             .with_sandbox_exec(config.sandbox_exec)
+            .with_sandbox_warm(SandboxWarm {
+                enabled: config.sandbox_warm,
+                max_seconds: config.sandbox_warm_max_seconds,
+                per_principal: config.sandbox_warm_per_principal,
+                total: config.sandbox_warm_total,
+            })
             .with_agent_run_limits(AgentRunLimits {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
@@ -504,6 +529,21 @@ impl TurnControl {
 
     pub fn sandbox_exec(&self) -> bool {
         self.sandbox_exec
+    }
+
+    /// Sets the warm sandbox knobs (`KUBECLAW_SANDBOX_WARM`, `_MAX_SECONDS`, `_PER_PRINCIPAL`, `_TOTAL`).
+    pub fn with_sandbox_warm(mut self, warm: SandboxWarm) -> Self {
+        self.sandbox_warm = warm;
+        self
+    }
+
+    /// Whether warm sandboxes may run: `KUBECLAW_SANDBOX_WARM` and `KUBECLAW_SANDBOX_EXEC` (W13).
+    pub fn sandbox_warm(&self) -> bool {
+        self.sandbox_warm.enabled && self.sandbox_exec
+    }
+
+    pub fn sandbox_warm_settings(&self) -> SandboxWarm {
+        self.sandbox_warm
     }
 
     /// Sets how long a tool-approval request stays pending (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`).
