@@ -40,7 +40,8 @@ pub(super) fn egress_gate_of(jobs: &dyn JobRunner, tool: &VisibleTool) -> Egress
     match &tool.source {
         ToolSource::Registry(manifest) => jobs.egress_gate(manifest),
         // An agent tool starts no Job of its own; the run's inner calls pass their own egress gates.
-        ToolSource::Builtin(_) | ToolSource::Capability { .. } | ToolSource::Agent { .. } => EgressGate::Unbound,
+        // A sandbox call's egress gate is resolved per call, from the entry it names (`turn::admit_tool_call_steps`).
+        ToolSource::Builtin(_) | ToolSource::Capability { .. } | ToolSource::Agent { .. } | ToolSource::Sandbox(_) => EgressGate::Unbound,
     }
 }
 

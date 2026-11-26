@@ -1288,6 +1288,7 @@ pub enum ToolResultSource {
     Builtin,
     Registry,
     Capability,
+    Sandbox,
     Task,
 }
 
@@ -1297,6 +1298,7 @@ impl ToolResultSource {
             ToolResultSource::Builtin => "builtin",
             ToolResultSource::Registry => "registry",
             ToolResultSource::Capability => "capability",
+            ToolResultSource::Sandbox => "sandbox",
             ToolResultSource::Task => "task",
         }
     }
@@ -1421,6 +1423,7 @@ pub enum ToolCallSource {
     Builtin,
     Registry,
     Capability,
+    Sandbox,
 }
 
 impl ToolCallSource {
@@ -1429,6 +1432,7 @@ impl ToolCallSource {
             ToolCallSource::Builtin => "builtin",
             ToolCallSource::Registry => "registry",
             ToolCallSource::Capability => "capability",
+            ToolCallSource::Sandbox => "sandbox",
         }
     }
 }

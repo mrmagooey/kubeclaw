@@ -354,6 +354,7 @@ async fn run_inner(
         .filter(|t| match &t.source {
             ToolSource::Builtin(_) => false,
             ToolSource::Agent { mode } => *mode == AgentToolMode::Foreground && adm.effective.contains(&t.name),
+            ToolSource::Sandbox(_) => adm.effective.contains(&t.name),
             _ => adm.effective.contains(&t.name),
         })
         .map(VisibleTool::duplicate)

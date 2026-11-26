@@ -7,7 +7,7 @@
   "additionalProperties": false,
   "properties": {
     "tool": { "type": "string" },
-    "source": { "enum": ["builtin", "registry", "capability"] },
+    "source": { "enum": ["builtin", "registry", "capability", "sandbox"] },
     "turn_kind": { "enum": ["inbound", "scheduled", "task_result", "gateway", "agent_run"] },
     "arguments": {},
     "capability": { "type": "string" },

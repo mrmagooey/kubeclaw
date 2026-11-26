@@ -21,6 +21,7 @@ pub mod rationale;
 pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
+pub mod sandbox;
 mod schedule;
 pub mod system_prompt;
 pub mod tools;
@@ -47,7 +48,7 @@ use kubeclaw_store::PrincipalId;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use tools::{
-    authorize_capability_tool, authorize_credential, authorize_tool, visible_tool_list_with_agent_models, BuiltinTool,
+    authorize_capability_tool, authorize_credential, authorize_sandbox, authorize_tool, visible_tool_list_with_agent_models, BuiltinTool,
     ToolSource, VisibleTool,
 };
 
@@ -841,7 +842,9 @@ async fn approval_gate(
         metric.disarm();
     }
     // Spec 4.2: a statically gated tool keeps one decision per tool; an ask-only call is decided per exact arguments.
-    let key = approval::ApprovalKey::live(statically_gated, name, &canon);
+    // A sandbox call is keyed per call, whatever gates it (docs/specs/2026-11-26-v2-sandbox-exec.md S16): a denied command must not suppress the
+    // prompt of the next one. `ApprovalKey::stored` reads the `sandbox_approval` reason the same way.
+    let key = approval::ApprovalKey::live(statically_gated && !matches!(source, ToolSource::Sandbox(_)), name, &canon);
     // Refusals before a row exists carry a text-path audit row; their `via` is the channel's.
     let via = approval::Surface::Channel.via(&ctx.channel_instance);
     let audit = |reason: &'static str| {
@@ -1522,7 +1525,15 @@ async fn admit_tool_call<'a>(
     // `RunRowGuard` (inside the admission) owns that row. A later refusal or failure closes it here, awaited, so the row is never left
     // `running`; a drop of this future (the parent was cancelled mid-admission) drops the admission, and the guard closes the row.
     let mut slot = None;
+    // S12: a sandbox call counts once, by how it ended. The label is read before the arguments move on (a guard may not change it).
+    let sandbox_label = visible.iter().find(|t| t.name == name).and_then(|t| match &t.source {
+        ToolSource::Sandbox(snapshot) => Some(sandbox::named(&arguments).filter(|n| snapshot.entries.contains_key(*n)).unwrap_or("unknown").to_string()),
+        _ => None,
+    });
     let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, run_gate, parked, &mut slot).await;
+    if let (Some(label), Ok(Err(AdmitStop::Refused((kind, ..))))) = (&sandbox_label, &outcome) {
+        sandbox::record(label, if *kind == metrics::RefusalKind::Policy { "denied" } else { "refused" });
+    }
     if let Some(mut admission) = slot {
         // Still here: the steps did not hand it to dispatch (a refusal or an error).
         if let Some(g) = admission.guard.as_mut() {
@@ -1621,12 +1632,28 @@ async fn admit_tool_call_steps<'a>(
         ToolSource::Registry(_) | ToolSource::Builtin(_) | ToolSource::Agent { .. } => {
             authorize_tool(deps.policy.as_ref(), ctx, name, rationale).await?
         }
+        // docs/specs/2026-11-26-v2-sandbox-exec.md S17: the sandbox tool has no `tool:` resource. The sandbox is read leniently from the
+        // arguments (they are not schema-checked yet) and must be one this turn's listing offered; then `sandbox:<name>` decides.
+        ToolSource::Sandbox(snapshot) => match sandbox::named(&arguments).filter(|n| snapshot.entries.contains_key(*n)) {
+            Some(sandbox_name) => authorize_sandbox(deps.policy.as_ref(), ctx, sandbox_name, rationale).await?,
+            None => {
+                return Ok(Err(AdmitStop::Refused((
+                    metrics::RefusalKind::Platform,
+                    error_result(sandbox::NO_SUCH_SANDBOX),
+                    failure::FailureCode::InvalidCall,
+                ))));
+            }
+        },
     };
     if !still_authorized {
+        let what = match &tool.source {
+            ToolSource::Sandbox(_) => format!("sandbox {} is no longer authorized for this principal", sandbox::named(&arguments).unwrap_or("")),
+            _ => format!("tool {name} is no longer authorized for this principal"),
+        };
         return Ok(Err(AdmitStop::Refused((
             metrics::RefusalKind::Policy,
             serde_json::json!({
-                "content": [{"type": "text", "text": format!("tool {name} is no longer authorized for this principal")}],
+                "content": [{"type": "text", "text": what}],
                 "isError": true,
             }),
             failure::FailureCode::NotPermitted,
@@ -1668,6 +1695,7 @@ async fn admit_tool_call_steps<'a>(
             // The outer subagent calls are built-ins to a guard (Q14, P5).
             ToolSource::Builtin(_) | ToolSource::Agent { .. } => (hooks::ToolCallSource::Builtin, None, None),
             ToolSource::Registry(_) => (hooks::ToolCallSource::Registry, None, None),
+            ToolSource::Sandbox(_) => (hooks::ToolCallSource::Sandbox, None, None),
             ToolSource::Capability { capability, raw_tool_name } => (
                 hooks::ToolCallSource::Capability,
                 Some(capability.name.as_str()),
@@ -1690,6 +1718,7 @@ async fn admit_tool_call_steps<'a>(
     };
     let (verdict, asked_by) = verdict;
     let mut rewritten_by = None;
+    let mut exec_gate_canon_sandbox: Option<String> = None;
     match verdict {
         hooks::ToolCallVerdict::Pass => {}
         // Fixed core text, except that a deny may carry one sanitised guard message.
@@ -1698,9 +1727,59 @@ async fn admit_tool_call_steps<'a>(
             return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(&text), failure::FailureCode::NotPermitted))));
         }
         hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
+            // S17: the sandbox the call was authorized for is the sandbox it runs in.
+            if matches!(tool.source, ToolSource::Sandbox(_)) && sandbox::named(&new) != sandbox::named(&arguments) {
+                return Ok(Err(AdmitStop::Refused((
+                    metrics::RefusalKind::Policy,
+                    error_result(sandbox::GUARD_CHANGED_SANDBOX),
+                    failure::FailureCode::NotPermitted,
+                ))));
+            }
             arguments = new;
             rewritten_by = Some(by);
         }
+    }
+
+    // S17, S4, S18: a sandbox call is resolved on the FINAL arguments, against the entry of the listing that was authorized, before any
+    // egress decision, approval or Job. The gate sees the snapshot narrowed to this call's sandbox (S16).
+    let mut sandbox_gate: Option<(ToolSource, bool)> = None;
+    if let ToolSource::Sandbox(snapshot) = &tool.source {
+        let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
+            return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(sandbox::NO_SUCH_SANDBOX), failure::FailureCode::InvalidCall))));
+        };
+        let prepared = match sandbox::prepare(entry, &arguments) {
+            Ok(p) => p,
+            Err(text) => {
+                return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), failure::FailureCode::InvalidCall))));
+            }
+        };
+        if entry.network == crate::jobs::SandboxNetwork::None && !deps.jobs.sandbox_network_ready().await {
+            tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
+            return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(sandbox::POLICY_MISSING), failure::FailureCode::ToolUnavailable))));
+        }
+        // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
+        let mut profile_requires = entry.profile_requires_approval;
+        if entry.network == crate::jobs::SandboxNetwork::Profile {
+            let row = entry.job_row(&prepared.argv[0], sandbox::job_timeout_seconds(&prepared));
+            let key = format!("sandbox:{}", entry.name);
+            match deps.jobs.egress_gate(&row) {
+                crate::egress::EgressGate::Bound { requires_approval, .. } => profile_requires |= requires_approval,
+                crate::egress::EgressGate::Unbound => {
+                    let text = format!("sandbox {} has network: profile but no egress profile binds {key}", entry.name);
+                    return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), failure::FailureCode::ToolUnavailable))));
+                }
+                crate::egress::EgressGate::ImageMismatch { profile } => {
+                    tracing::warn!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, profile = %profile, "egress profile image mismatch: sandbox call refused");
+                    return Ok(Err(AdmitStop::Refused((
+                        metrics::RefusalKind::Policy,
+                        error_result(&crate::egress::mismatch_message(&key, &profile)),
+                        failure::FailureCode::NotPermitted,
+                    ))));
+                }
+            }
+        }
+        exec_gate_canon_sandbox = Some(sandbox::canonical(entry, &prepared));
+        sandbox_gate = Some((ToolSource::Sandbox(snapshot.only(&entry.name)), profile_requires));
     }
 
     // docs/specs/2026-11-26-v2-exec-templates.md E13: a command-template tool is validated and rendered on the FINAL arguments (after the
@@ -1743,10 +1822,14 @@ async fn admit_tool_call_steps<'a>(
             }
         }
     }
-    let statically_gated = approval::gated_with(&tool.source, profile_requires_approval);
+    if let Some((_, requires)) = &sandbox_gate {
+        profile_requires_approval = *requires;
+    }
+    let gate_source = sandbox_gate.as_ref().map_or(&tool.source, |(narrowed, _)| narrowed);
+    let statically_gated = approval::gated_with(gate_source, profile_requires_approval);
     if statically_gated || !asked_by.is_empty() {
-        let canon = exec_gate_canon.unwrap_or_else(|| approval::canonical_args(&arguments));
-        let gate = approval_gate(deps, ctx, name, canon, tool_use_id, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, &tool.source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate, parked).await;
+        let canon = exec_gate_canon_sandbox.or(exec_gate_canon).unwrap_or_else(|| approval::canonical_args(&arguments));
+        let gate = approval_gate(deps, ctx, name, canon, tool_use_id, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, gate_source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate, parked).await;
         match gate {
             GateOutcome::Proceed => {}
             GateOutcome::Refused(code, blocked) => return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, blocked, code)))),
@@ -1890,6 +1973,94 @@ fn prepare_exec_spec_with(
     Ok(spec)
 }
 
+/// docs/specs/2026-11-26-v2-sandbox-exec.md S11, S15: the dispatch of an admitted `kubeclaw/sandbox_exec` call. The sandbox row is read
+/// again, only to check that it still exists and still has the settings the call was approved against; the Job row and the executor spec
+/// are then built from the SAME snapshot entry. Every refusal here is a model-visible tool error and NO Job is created.
+async fn dispatch_sandbox(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    snapshot: &sandbox::SandboxSnapshot,
+    arguments: serde_json::Value,
+) -> anyhow::Result<DispatchResult> {
+    let refused = |label: &str, outcome: &'static str, code: failure::FailureCode, text: &str| {
+        sandbox::record(label, outcome);
+        Ok(DispatchResult::failed(code, error_result(text)))
+    };
+    let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
+        return refused("unknown", "refused", failure::FailureCode::InvalidCall, sandbox::NO_SUCH_SANDBOX);
+    };
+    match kubeclaw_store::sandbox::get(&deps.pool, &entry.name).await {
+        Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
+        Ok(Some(stored)) => match sandbox::SandboxEntry::from_manifest(&stored) {
+            Ok(now) if now.fingerprint() == entry.fingerprint() => {}
+            _ => return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, sandbox::SANDBOX_CHANGED),
+        },
+        Err(e) => {
+            tracing::error!(error = ?e, sandbox = %entry.name, "reading the sandbox before dispatch failed");
+            return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
+        }
+    }
+    let prepared = match sandbox::prepare(entry, &arguments) {
+        Ok(p) => p,
+        Err(text) => return refused(&entry.name, "refused", failure::FailureCode::InvalidCall, &text),
+    };
+    // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
+    let mut grant = crate::jobs::ServiceGrant::default();
+    if entry.network != crate::jobs::SandboxNetwork::None {
+        let mut declared: Vec<&String> = entry.credentials.iter().collect();
+        declared.sort();
+        declared.dedup();
+        let mut denied: Vec<&str> = Vec::new();
+        for credential_id in declared {
+            if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
+                denied.push(credential_id.as_str());
+            }
+        }
+        if !denied.is_empty() {
+            let text = format!("sandbox {} is not permitted to use credential(s) {} for this principal", entry.name, denied.join(", "));
+            return refused(&entry.name, "denied", failure::FailureCode::NotPermitted, &text);
+        }
+        let rdeps = crate::secrets::resolve::ResolveDeps::new(&deps.pool, &deps.services);
+        grant = match crate::secrets::resolve::resolve_tool_grant(&rdeps, ctx.principal.0, &ctx.origin, &entry.credentials, false, &arguments).await {
+            Ok(g) => g,
+            Err(refusal) => {
+                sandbox::record(&entry.name, "refused");
+                return Ok(DispatchResult::failed(failure::from_resolve_error(&refusal), error_result(&refusal.user_message())));
+            }
+        };
+    }
+    let row = entry.job_row(&prepared.argv[0], sandbox::job_timeout_seconds(&prepared));
+    let spec = sandbox::executor_spec(entry, &prepared);
+    let invocation = ToolInvocation {
+        exec_spec: Some(spec.clone()),
+        tool: row.name.clone(),
+        arguments: serde_json::Value::Null,
+        turn_id: ctx.turn_id.0.clone(),
+        workspace: format!("/workspace/{}", ctx.turn_id.0),
+    };
+    let mut result = match deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant).await {
+        Ok(result) => result,
+        Err(e) => {
+            tracing::error!(error = ?e, sandbox = %entry.name, "sandbox Job run failed");
+            return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
+        }
+    };
+    sandbox::record(&entry.name, sandbox::result_outcome(&result));
+    handle_exec_meta(&row.name, true, Some(&spec), &mut result);
+    let mut failure = failure::from_job_result(&result);
+    let content = job_result_to_content(result);
+    if failure.is_some() && !grant.per_user_names.is_empty() && crate::secrets::resolve::broker_refusal_code(&content).is_some() {
+        failure = Some(failure::FailureCode::CredentialRequired);
+    }
+    Ok(DispatchResult {
+        result: crate::secrets::resolve::map_broker_codes(content, &grant),
+        failure,
+        agent_run: None,
+        agent_notices: Vec::new(),
+        agent_deliveries: Vec::new(),
+    })
+}
+
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_tool_call(
@@ -1934,7 +2105,7 @@ async fn dispatch_tool_call(
                 }
             }
         }
-        ToolSource::Registry(_) | ToolSource::Capability { .. } => {
+        ToolSource::Registry(_) | ToolSource::Capability { .. } | ToolSource::Sandbox(_) => {
             dispatch_external_tool_call(deps, ctx, tool, name, arguments, meta, tool_use_id, owned_blobs, resolved, window).await
         }
         // The execute closures route an admitted agent call to `agent` before it gets here (P4).
@@ -1961,6 +2132,7 @@ async fn dispatch_external_tool_call(
     match &tool.source {
         ToolSource::Builtin(_) => anyhow::bail!("dispatch_external_tool_call was handed the built-in tool {name}"),
         ToolSource::Agent { .. } => anyhow::bail!("dispatch_external_tool_call was handed the agent tool {name}"),
+        ToolSource::Sandbox(snapshot) => dispatch_sandbox(deps, ctx, snapshot, arguments).await,
         ToolSource::Registry(manifest) => {
             // D0 (spec §5): refuse BEFORE any Job is created. Every declared
             // credential is checked (so every decision is audited); any deny
@@ -2565,6 +2737,7 @@ async fn finish_call(
         ToolSource::Builtin(_) | ToolSource::Agent { .. } => hooks::ToolResultSource::Builtin,
         ToolSource::Registry(_) => hooks::ToolResultSource::Registry,
         ToolSource::Capability { .. } => hooks::ToolResultSource::Capability,
+        ToolSource::Sandbox(_) => hooks::ToolResultSource::Sandbox,
     };
     let hook_call = hooks::ToolResultCall {
         tool: call.name,
@@ -3670,6 +3843,7 @@ async fn run_turn_body(
         deps.capability_token_ttl,
         &deps.health,
         Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
+        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref() }),
     )
     .await?;
     let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);

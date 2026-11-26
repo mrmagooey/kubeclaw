@@ -1,0 +1,742 @@
+//! `kubeclaw/sandbox_exec` (docs/specs/2026-11-26-v2-sandbox-exec.md S2-S4, S10, S12, S14-S19): one model-facing tool that runs a
+//! model-written argv in an operator-registered sandbox.
+//!
+//! The listing (`offer`) takes ONE snapshot of every granted sandbox; the `ToolSource::Sandbox` it is carried by holds it for the whole
+//! turn. Admission resolves the call's argv against the snapshot entry (`prepare`), the approval gate digests that entry's settings
+//! with the call (`canonical`), and dispatch builds the synthetic Job row and the executor spec from the SAME entry (`job_row`,
+//! `executor_spec`), after checking that the stored sandbox still matches (`fingerprint`).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use kubeclaw_policy::PolicyEngine;
+use kubeclaw_store::registry::RunAs;
+use serde_json::{json, Value};
+
+use super::tools::{authorize_sandbox, ToolArgsCheck, ToolSource, VisibleTool};
+use super::TurnContext;
+use crate::jobs::exec_template as et;
+use crate::jobs::{JobRunner, SandboxJob, SandboxNetwork, ToolManifestRow};
+
+/// The model-facing name of the one tool (S2). Cycle 3 keeps it.
+pub const SANDBOX_EXEC_TOOL: &str = "kubeclaw/sandbox_exec";
+/// At most this many sandboxes are offered per turn (S2).
+pub const MAX_OFFERED: usize = 16;
+/// At most this many allowed commands are listed per sandbox in the tool description (S2).
+pub const MAX_LISTED_COMMANDS: usize = 20;
+/// Refusal texts (model-visible).
+pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
+pub const SANDBOX_CHANGED: &str = "the sandbox changed; ask again";
+pub const GUARD_CHANGED_SANDBOX: &str = "a guard may not change the sandbox";
+pub const POLICY_MISSING: &str = "the sandbox network policy is missing";
+/// The default working directory (S8).
+pub const DEFAULT_CWD: &str = "/work";
+
+/// Which commands a sandbox allows (S4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Commands {
+    Allowlist(Vec<String>),
+    Any,
+}
+
+/// The `limits` of a sandbox (S9), as registered (the admin route stores them with every default applied).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Limits {
+    pub timeout_seconds: u32,
+    pub cpu: String,
+    pub memory: String,
+    pub output_max_bytes: u64,
+    pub work_mib: u32,
+}
+
+/// One offered sandbox, as it was when the turn listed its tools (S16).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxEntry {
+    pub name: String,
+    pub description: String,
+    /// `approval: always` (the registered mode is `always` or `never`).
+    pub approval_always: bool,
+    pub network: SandboxNetwork,
+    pub credentials: Vec<String>,
+    pub runtime_class: Option<String>,
+    pub image: String,
+    pub commands: Commands,
+    pub limits: Limits,
+    pub run_as: Option<RunAs>,
+    /// A bound egress profile (`network: profile`) that requires approval, as of the listing.
+    pub profile_requires_approval: bool,
+}
+
+/// The payload of `ToolSource::Sandbox`: the offered sandboxes by name.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SandboxSnapshot {
+    pub entries: BTreeMap<String, SandboxEntry>,
+}
+
+impl SandboxSnapshot {
+    /// The snapshot narrowed to one entry: what the approval gate is handed for a call, so the reasons it states are that call's.
+    pub fn only(&self, name: &str) -> SandboxSnapshot {
+        SandboxSnapshot { entries: self.entries.get(name).map(|e| (name.to_string(), e.clone())).into_iter().collect() }
+    }
+}
+
+fn u32_field(v: &Value, key: &str) -> Result<u32, String> {
+    v.get(key).and_then(Value::as_u64).and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("limits.{key} is missing or invalid"))
+}
+
+impl SandboxEntry {
+    /// Reads a stored sandbox. A row that does not parse is `Err` (never offered, never run): fail closed.
+    pub fn from_manifest(m: &kubeclaw_store::sandbox::SandboxManifest) -> Result<SandboxEntry, String> {
+        let network = match m.network.as_str() {
+            "none" => SandboxNetwork::None,
+            "broker" => SandboxNetwork::Broker,
+            "profile" => SandboxNetwork::Profile,
+            other => return Err(format!("unknown network mode {other:?}")),
+        };
+        let approval_always = match m.approval.as_str() {
+            "always" => true,
+            "never" => false,
+            other => return Err(format!("unknown approval mode {other:?}")),
+        };
+        let commands = match m.commands.get("mode").and_then(Value::as_str) {
+            Some("any") => Commands::Any,
+            Some("allowlist") => {
+                let allow: Vec<String> = m
+                    .commands
+                    .get("allow")
+                    .and_then(Value::as_array)
+                    .ok_or("commands.allow is missing")?
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_string).ok_or("commands.allow holds a non-string"))
+                    .collect::<Result<_, _>>()?;
+                if allow.is_empty() {
+                    return Err("commands.allow is empty".into());
+                }
+                Commands::Allowlist(allow)
+            }
+            _ => return Err("commands.mode is missing or unknown".into()),
+        };
+        let l = &m.limits;
+        let limits = Limits {
+            timeout_seconds: u32_field(l, "timeout_seconds")?,
+            cpu: l.get("cpu").and_then(Value::as_str).ok_or("limits.cpu is missing")?.to_string(),
+            memory: l.get("memory").and_then(Value::as_str).ok_or("limits.memory is missing")?.to_string(),
+            output_max_bytes: l.get("output_max_bytes").and_then(Value::as_u64).ok_or("limits.output_max_bytes is missing")?,
+            work_mib: u32_field(l, "work_mib")?,
+        };
+        if limits.timeout_seconds == 0 {
+            return Err("limits.timeout_seconds is zero".into());
+        }
+        Ok(SandboxEntry {
+            name: m.name.clone(),
+            description: m.description.clone(),
+            approval_always,
+            network,
+            credentials: m.credentials.clone(),
+            runtime_class: m.runtime_class.clone(),
+            image: m.image.clone(),
+            commands,
+            limits,
+            run_as: m.run_as,
+            profile_requires_approval: false,
+        })
+    }
+
+    /// Everything a stored sandbox contributes to what a call may do and run as (S15), except its description and the operator's egress
+    /// binding. Equal fingerprints mean the sandbox the call was approved against is the sandbox that would run it.
+    pub fn fingerprint(&self) -> String {
+        let commands = match &self.commands {
+            Commands::Any => json!({"mode": "any"}),
+            Commands::Allowlist(a) => json!({"mode": "allowlist", "allow": a}),
+        };
+        super::approval::canonical_args(&json!({
+            "name": self.name,
+            "image": self.image,
+            "network": self.network.as_str(),
+            "credentials": self.credentials,
+            "runtime_class": self.runtime_class,
+            "approval": self.approval_mode(),
+            "commands": commands,
+            "limits": {
+                "timeout_seconds": self.limits.timeout_seconds,
+                "cpu": self.limits.cpu,
+                "memory": self.limits.memory,
+                "output_max_bytes": self.limits.output_max_bytes,
+                "work_mib": self.limits.work_mib,
+            },
+            "run_as": self.run_as.map(|r| json!({"uid": r.uid, "gid": r.gid})),
+        }))
+    }
+
+    fn approval_mode(&self) -> &'static str {
+        if self.approval_always {
+            "always"
+        } else {
+            "never"
+        }
+    }
+
+    /// The synthetic Job row of a call (S11, S18). Built from this entry alone, never persisted, never looked up by name.
+    pub fn job_row(&self, argv0: &str, job_timeout_seconds: u32) -> ToolManifestRow {
+        let row_name = format!("sandbox-{}", self.name);
+        // Credentials reach a Job only for broker and profile (S6); a `none` row carries none and the runner refuses one that does.
+        let credentials = if self.network == SandboxNetwork::None { Vec::new() } else { self.credentials.clone() };
+        ToolManifestRow {
+            name: row_name,
+            image: self.image.clone(),
+            description: self.description.clone(),
+            args_json_schema: json!({"type": "object"}),
+            credentials,
+            resources: json!({
+                "requests": {"cpu": self.limits.cpu, "memory": self.limits.memory},
+                "limits": {"cpu": self.limits.cpu, "memory": self.limits.memory},
+            }),
+            timeout_seconds: i32::try_from(job_timeout_seconds).unwrap_or(i32::MAX),
+            needs_workspace: false,
+            uses: Default::default(),
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            user_services: false,
+            requires_approval: false,
+            parallel_safe: false,
+            scratch_mib: None,
+            run_as: self.run_as,
+            shm_mib: None,
+            exec: Some(json!({"argv": [argv0]})),
+            sandbox: Some(SandboxJob {
+                name: self.name.clone(),
+                network: self.network,
+                egress_name: format!("sandbox:{}", self.name),
+                runtime_class: self.runtime_class.clone(),
+                work_mib: self.limits.work_mib,
+            }),
+        }
+    }
+}
+
+/// A call after argv resolution: what is approved and what runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Prepared {
+    pub argv: Vec<String>,
+    pub stdin: Option<String>,
+    /// The effective working directory (the default `/work` when the call named none).
+    pub cwd: String,
+    /// The effective timeout: the call's, lowered to the sandbox's when it asked for more.
+    pub timeout_seconds: u32,
+}
+
+fn list_commands(allow: &[String]) -> String {
+    let mut s = allow.iter().take(MAX_LISTED_COMMANDS).cloned().collect::<Vec<_>>().join(", ");
+    if allow.len() > MAX_LISTED_COMMANDS {
+        s.push_str(&format!(" and {} more", allow.len() - MAX_LISTED_COMMANDS));
+    }
+    s
+}
+
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// S4: the argv[0] rule. Allowlist: an exact entry, or a bare name equal to exactly one entry's basename (which is then REPLACED by that
+/// absolute path). Any: an absolute path.
+fn resolve_argv0(entry: &SandboxEntry, argv0: &str) -> Result<String, String> {
+    match &entry.commands {
+        Commands::Any => {
+            if argv0.starts_with('/') {
+                Ok(argv0.to_string())
+            } else {
+                Err("use an absolute path; this sandbox has no PATH lookup".to_string())
+            }
+        }
+        Commands::Allowlist(allow) => {
+            if allow.iter().any(|a| a == argv0) {
+                return Ok(argv0.to_string());
+            }
+            let listing = list_commands(allow);
+            if argv0.contains('/') || argv0.is_empty() {
+                return Err(format!("`{argv0}` is not an allowed command in sandbox {}; allowed commands: {listing}", entry.name));
+            }
+            let matches: Vec<&String> = allow.iter().filter(|a| basename(a) == argv0).collect();
+            match matches.as_slice() {
+                [one] => Ok((*one).clone()),
+                [] => Err(format!("`{argv0}` is not an allowed command in sandbox {}; allowed commands: {listing}", entry.name)),
+                several => Err(format!(
+                    "`{argv0}` matches several allowed commands in sandbox {} ({}); use one absolute path; allowed commands: {listing}",
+                    entry.name,
+                    several.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
+                )),
+            }
+        }
+    }
+}
+
+/// S8: a `cwd` is absolute, lexically under `/work` or `/tmp`, with no `..` segment.
+fn check_cwd(cwd: &str) -> Result<(), String> {
+    if cwd.contains('\0') {
+        return Err("cwd may not contain a NUL byte".into());
+    }
+    if !cwd.starts_with('/') {
+        return Err("cwd must be an absolute path under /work or /tmp".into());
+    }
+    if cwd.split('/').any(|seg| seg == "..") {
+        return Err("cwd may not contain a \"..\" segment".into());
+    }
+    let under = |root: &str| cwd == root || cwd.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'));
+    if !(under("/work") || under("/tmp")) {
+        return Err("cwd must be under /work or /tmp".into());
+    }
+    Ok(())
+}
+
+/// S4, S8, S9 on the FINAL arguments (after the schema check and any guard rewrite). `Err` is the model-visible refusal text; nothing has
+/// been approved or started when it returns.
+pub fn prepare(entry: &SandboxEntry, arguments: &Value) -> Result<Prepared, String> {
+    let argv_in = arguments
+        .get("argv")
+        .and_then(Value::as_array)
+        .ok_or("argv must be an array of strings")?;
+    if argv_in.is_empty() || argv_in.len() > et::MAX_ARGV_ITEMS {
+        return Err(format!("argv must have between 1 and {} elements", et::MAX_ARGV_ITEMS));
+    }
+    let mut argv = Vec::with_capacity(argv_in.len());
+    let mut total = 0usize;
+    for (i, v) in argv_in.iter().enumerate() {
+        let s = v.as_str().ok_or("argv must be an array of strings")?;
+        if s.contains('\0') {
+            return Err(format!("argv[{i}] may not contain a NUL byte"));
+        }
+        if s.len() > et::MAX_ARG_BYTES {
+            return Err(format!("argv[{i}] is {} bytes; the limit is {}", s.len(), et::MAX_ARG_BYTES));
+        }
+        total += s.len();
+        argv.push(s.to_string());
+    }
+    if total > et::MAX_ARGV_BYTES {
+        return Err(format!("argv is {total} bytes in total; the limit is {}", et::MAX_ARGV_BYTES));
+    }
+    argv[0] = resolve_argv0(entry, &argv[0])?;
+
+    let stdin = match arguments.get("stdin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.contains('\0') {
+                return Err("stdin may not contain a NUL byte".into());
+            }
+            if s.len() > et::MAX_STDIN_BYTES {
+                return Err(format!("stdin is {} bytes; the limit is {}", s.len(), et::MAX_STDIN_BYTES));
+            }
+            Some(s.clone())
+        }
+        Some(_) => return Err("stdin must be a string".into()),
+    };
+    let cwd = match arguments.get("cwd") {
+        None | Some(Value::Null) => DEFAULT_CWD.to_string(),
+        Some(Value::String(c)) => {
+            check_cwd(c)?;
+            c.clone()
+        }
+        Some(_) => return Err("cwd must be a string".into()),
+    };
+    let timeout_seconds = match arguments.get("timeout_seconds") {
+        None | Some(Value::Null) => entry.limits.timeout_seconds,
+        Some(v) => {
+            let t = v.as_u64().filter(|t| *t >= 1).ok_or("timeout_seconds must be a positive integer")?;
+            u32::try_from(t).unwrap_or(u32::MAX).min(entry.limits.timeout_seconds)
+        }
+    };
+    let prepared = Prepared { argv, stdin, cwd, timeout_seconds };
+    et::check_spec_size(&executor_spec(entry, &prepared)).map_err(|e| e.0)?;
+    Ok(prepared)
+}
+
+/// The Job deadline of a call: the effective timeout, at least the 2 seconds an executor needs to report a timeout (E12).
+pub fn job_timeout_seconds(p: &Prepared) -> u32 {
+    p.timeout_seconds.max(2)
+}
+
+/// E12 applied to the Job deadline: the executor's own timeout leaves `max(5 s, 10 %)` for it to report.
+pub fn exec_timeout_seconds(job_deadline: u32) -> u64 {
+    let d = u64::from(job_deadline);
+    d.saturating_sub((d / 10).max(5)).max(1)
+}
+
+/// The executor spec document (v1, E9) of a call.
+pub fn executor_spec(entry: &SandboxEntry, p: &Prepared) -> Value {
+    et::executor_spec(&et::Rendered {
+        argv: p.argv.clone(),
+        stdin: p.stdin.clone(),
+        cwd: p.cwd.clone(),
+        timeout_ms: exec_timeout_seconds(job_timeout_seconds(p)).saturating_mul(1000),
+        output_max_bytes: entry.limits.output_max_bytes,
+    })
+}
+
+/// S15: the canonical string the approval gate digests and shows.
+pub fn canonical(entry: &SandboxEntry, p: &Prepared) -> String {
+    super::approval::canonical_args(&json!({
+        "sandbox": entry.name,
+        "argv": p.argv,
+        "stdin": p.stdin,
+        "cwd": p.cwd,
+        "timeout_seconds": p.timeout_seconds,
+        "settings": {
+            "image": entry.image,
+            "network": entry.network.as_str(),
+            "credentials": entry.credentials,
+            "runtime_class": entry.runtime_class,
+            "approval": entry.approval_mode(),
+        },
+    }))
+}
+
+/// `arguments.sandbox` as a string, whatever else the arguments are (S17: authorization reads it before the schema check).
+pub fn named(arguments: &Value) -> Option<&str> {
+    arguments.get("sandbox").and_then(Value::as_str)
+}
+
+// ---------- the offer ----------
+
+/// What the listing needs besides the turn's context: the `KUBECLAW_SANDBOX_EXEC` switch and the runner (network readiness, egress).
+#[derive(Clone, Copy)]
+pub struct SandboxOffer<'a> {
+    pub enabled: bool,
+    /// An approval is reachable for the context being listed (S2): `user_present` for a turn; for a background run's restart the value
+    /// decided once at admission (the run's own context has no user, but its parked approvals reach the one who started it).
+    pub approval_reachable: bool,
+    pub jobs: &'a dyn JobRunner,
+}
+
+fn input_schema(names: &[String]) -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "sandbox": {"type": "string", "enum": names, "description": "Which sandbox to run the command in."},
+            "argv": {
+                "type": "array",
+                "items": {"type": "string"},
+                "minItems": 1,
+                "maxItems": et::MAX_ARGV_ITEMS,
+                "description": "The program and its arguments, one element each. There is no shell: pipes, redirects and expansions do not exist unless you run a shell yourself.",
+            },
+            "stdin": {"type": "string", "description": "Text fed to the program's standard input."},
+            "cwd": {"type": "string", "description": "Working directory: an absolute path under /work or /tmp. Default /work."},
+            "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "description": "Lower than the sandbox's own limit, never higher."},
+        },
+        "required": ["sandbox", "argv"],
+        "additionalProperties": false,
+    })
+}
+
+fn description(entries: &BTreeMap<String, SandboxEntry>) -> String {
+    let mut out = String::from(
+        "Run a command in one of the sandboxes below. Every call starts a fresh container: files written to /work are lost when the call ends, only \
+         standard output and error come back, and a non-zero exit is reported as an error. There is no shell.\nSandboxes:\n",
+    );
+    for e in entries.values() {
+        let commands = match &e.commands {
+            Commands::Any => "any program in the image (absolute paths)".to_string(),
+            Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
+        };
+        out.push_str(&format!("- {} (network: {}): {} -- {}\n", e.name, e.network.as_str(), e.description, commands));
+    }
+    out
+}
+
+/// The listing of S18, after the `KUBECLAW_SANDBOX_EXEC` switch and the approval-reachable rule, in this order: per-sandbox authorization
+/// in name order, stopping once `MAX_OFFERED` are granted, then network readiness for the `none` ones. `None` when nothing remains.
+pub async fn offer(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    offer: SandboxOffer<'_>,
+) -> anyhow::Result<Option<VisibleTool>> {
+    if !offer.enabled || !offer.approval_reachable {
+        return Ok(None);
+    }
+    let mut granted = Vec::new();
+    for row in kubeclaw_store::sandbox::list(pool).await? {
+        if granted.len() >= MAX_OFFERED {
+            break;
+        }
+        if authorize_sandbox(policy, ctx, &row.name, None).await? {
+            granted.push(row);
+        }
+    }
+    if granted.is_empty() {
+        return Ok(None);
+    }
+    let mut ready: Option<bool> = None;
+    let mut entries = BTreeMap::new();
+    for row in &granted {
+        let mut entry = match SandboxEntry::from_manifest(row) {
+            Ok(e) => e,
+            Err(why) => {
+                tracing::warn!(sandbox = %row.name, error = %why, "a stored sandbox does not parse: it is not offered");
+                continue;
+            }
+        };
+        if entry.network == SandboxNetwork::None {
+            let up = match ready {
+                Some(r) => r,
+                None => {
+                    let r = offer.jobs.sandbox_network_ready().await;
+                    ready = Some(r);
+                    r
+                }
+            };
+            if !up {
+                continue;
+            }
+        }
+        if entry.network == SandboxNetwork::Profile {
+            if let crate::egress::EgressGate::Bound { requires_approval, .. } = offer.jobs.egress_gate(&entry.job_row("/", 2)) {
+                entry.profile_requires_approval = requires_approval;
+            }
+        }
+        entries.insert(entry.name.clone(), entry);
+    }
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let names: Vec<String> = entries.keys().cloned().collect();
+    Ok(Some(VisibleTool {
+        name: SANDBOX_EXEC_TOOL.to_string(),
+        description: description(&entries),
+        input_schema: input_schema(&names),
+        source: ToolSource::Sandbox(SandboxSnapshot { entries }),
+        args_check: ToolArgsCheck::default(),
+    }))
+}
+
+// ---------- the metric ----------
+
+static EXEC_TOTAL: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
+
+/// `kubeclaw_sandbox_exec_total{sandbox,outcome}`: `outcome` is `ok`, `nonzero`, `timeout`, `refused` (before a Job: a rule of the
+/// platform) or `denied` (a decision about this principal: authorization, a guard, the approval gate). `sandbox` is a registered name,
+/// or `unknown` for a name that is not one (a model-chosen name is never a label).
+pub fn record(sandbox: &str, outcome: &'static str) {
+    *EXEC_TOTAL.lock().unwrap_or_else(|p| p.into_inner()).entry((sandbox.to_string(), outcome)).or_insert(0) += 1;
+}
+
+/// The counter for one label set.
+pub fn exec_total(sandbox: &str, outcome: &str) -> u64 {
+    EXEC_TOTAL
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .filter(|((s, o), _)| s == sandbox && *o == outcome)
+        .map(|(_, n)| *n)
+        .sum()
+}
+
+/// The Prometheus text exposition of `kubeclaw_sandbox_exec_total`.
+pub fn render() -> String {
+    let mut out = String::from(
+        "# HELP kubeclaw_sandbox_exec_total kubeclaw/sandbox_exec calls by sandbox and outcome.\n# TYPE kubeclaw_sandbox_exec_total counter\n",
+    );
+    for ((sandbox, outcome), n) in EXEC_TOTAL.lock().unwrap_or_else(|p| p.into_inner()).iter() {
+        let sandbox = super::agent::run_metrics::escape_label_value(sandbox);
+        out.push_str(&format!("kubeclaw_sandbox_exec_total{{sandbox=\"{sandbox}\",outcome=\"{outcome}\"}} {n}\n"));
+    }
+    out
+}
+
+/// How a dispatched result counts: a timeout (the executor's `timed_out`, or the Job's), a non-zero exit or any error result, or ok.
+pub fn result_outcome(result: &crate::jobs::JobResult) -> &'static str {
+    use crate::jobs::JobResult;
+    match result {
+        JobResult::Timeout => "timeout",
+        JobResult::Error { .. } => "nonzero",
+        JobResult::Ok(v) => {
+            let facts = v.get("_meta").and_then(|m| m.get("kubeclaw/exec"));
+            if facts.and_then(|f| f.get("timed_out")).and_then(Value::as_bool) == Some(true) {
+                "timeout"
+            } else if super::hooks::result_is_error(v) || facts.and_then(|f| f.get("exit_code")).and_then(Value::as_i64).is_some_and(|c| c != 0) {
+                "nonzero"
+            } else {
+                "ok"
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(commands: Commands) -> SandboxEntry {
+        SandboxEntry {
+            name: "box".into(),
+            description: "a box".into(),
+            approval_always: true,
+            network: SandboxNetwork::None,
+            credentials: vec![],
+            runtime_class: None,
+            image: "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            commands,
+            limits: Limits { timeout_seconds: 60, cpu: "1".into(), memory: "512Mi".into(), output_max_bytes: 262_144, work_mib: 256 },
+            run_as: None,
+            profile_requires_approval: false,
+        }
+    }
+
+    fn allow(items: &[&str]) -> SandboxEntry {
+        entry(Commands::Allowlist(items.iter().map(|s| s.to_string()).collect()))
+    }
+
+    fn argv(e: &SandboxEntry, a: Value) -> Result<Vec<String>, String> {
+        prepare(e, &json!({"sandbox": "box", "argv": a})).map(|p| p.argv)
+    }
+
+    #[test]
+    fn an_exact_entry_and_a_unique_basename_resolve_to_the_absolute_path() {
+        let e = allow(&["/bin/cat", "/usr/bin/jq"]);
+        assert_eq!(argv(&e, json!(["/bin/cat", "-n"])).unwrap(), ["/bin/cat", "-n"]);
+        assert_eq!(argv(&e, json!(["jq", ".a"])).unwrap(), ["/usr/bin/jq", ".a"]);
+    }
+
+    #[test]
+    fn a_disallowed_ambiguous_or_relative_command_is_refused_with_the_allowed_list() {
+        let e = allow(&["/bin/cat", "/usr/bin/cat", "/usr/bin/jq"]);
+        let none = argv(&e, json!(["rm"])).unwrap_err();
+        assert!(none.contains("not an allowed command") && none.contains("/usr/bin/jq"), "{none}");
+        let several = argv(&e, json!(["cat"])).unwrap_err();
+        assert!(several.contains("matches several") && several.contains("/bin/cat, /usr/bin/cat"), "{several}");
+        assert!(argv(&e, json!(["/bin/rm"])).is_err());
+        assert!(argv(&e, json!(["bin/cat"])).is_err(), "a relative path with a slash is not a basename");
+        assert!(argv(&e, json!([""])).is_err());
+    }
+
+    #[test]
+    fn the_allowed_list_in_a_refusal_is_capped() {
+        let many: Vec<String> = (0..25).map(|i| format!("/bin/c{i}")).collect();
+        let e = entry(Commands::Allowlist(many));
+        let err = argv(&e, json!(["nope"])).unwrap_err();
+        assert!(err.contains("/bin/c19") && !err.contains("/bin/c20") && err.contains("and 5 more"), "{err}");
+    }
+
+    #[test]
+    fn any_mode_requires_an_absolute_path() {
+        let e = entry(Commands::Any);
+        assert_eq!(argv(&e, json!(["/anything/at/all", "x"])).unwrap()[0], "/anything/at/all");
+        assert_eq!(argv(&e, json!(["ls"])).unwrap_err(), "use an absolute path; this sandbox has no PATH lookup");
+        assert_eq!(argv(&e, json!(["./ls"])).unwrap_err(), "use an absolute path; this sandbox has no PATH lookup");
+    }
+
+    #[test]
+    fn nul_and_the_size_bounds_are_refused() {
+        let e = entry(Commands::Any);
+        assert!(argv(&e, json!(["/bin/x", "a\u{0}b"])).unwrap_err().contains("NUL"));
+        assert!(argv(&e, json!(["/bin/x", "a".repeat(et::MAX_ARG_BYTES + 1)])).unwrap_err().contains("limit"));
+        let big: Vec<String> = std::iter::once("/bin/x".to_string()).chain((0..9).map(|_| "a".repeat(et::MAX_ARG_BYTES))).collect();
+        assert!(argv(&e, json!(big)).unwrap_err().contains("in total"));
+        assert!(argv(&e, json!([])).is_err());
+        let too_many: Vec<String> = (0..257).map(|_| "/bin/x".to_string()).collect();
+        assert!(argv(&e, json!(too_many)).is_err());
+        let stdin = |s: String| prepare(&e, &json!({"sandbox": "box", "argv": ["/bin/x"], "stdin": s}));
+        assert!(stdin("a".repeat(et::MAX_STDIN_BYTES + 1)).unwrap_err().contains("stdin"));
+        assert!(stdin("a\u{0}".into()).is_err());
+        assert!(stdin("ok".into()).is_ok());
+    }
+
+    #[test]
+    fn cwd_is_absolute_lexically_under_work_or_tmp_and_free_of_dotdot() {
+        let e = entry(Commands::Any);
+        let cwd = |c: &str| prepare(&e, &json!({"sandbox": "box", "argv": ["/bin/x"], "cwd": c})).map(|p| p.cwd);
+        assert_eq!(prepare(&e, &json!({"sandbox": "box", "argv": ["/bin/x"]})).unwrap().cwd, "/work");
+        for ok in ["/work", "/work/a/b", "/tmp", "/tmp/x"] {
+            assert_eq!(cwd(ok).unwrap(), ok);
+        }
+        for bad in ["work", "/", "/etc", "/workfoo", "/work/../etc", "/tmp/..", "/tmpx", "relative/x", "/work/a\u{0}"] {
+            assert!(cwd(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_call_timeout_lowers_but_never_raises() {
+        let e = entry(Commands::Any);
+        let t = |v: Value| prepare(&e, &json!({"sandbox": "box", "argv": ["/bin/x"], "timeout_seconds": v})).map(|p| p.timeout_seconds);
+        assert_eq!(prepare(&e, &json!({"sandbox": "box", "argv": ["/bin/x"]})).unwrap().timeout_seconds, 60);
+        assert_eq!(t(json!(10)).unwrap(), 10);
+        assert_eq!(t(json!(3600)).unwrap(), 60);
+        assert!(t(json!(0)).is_err());
+        assert!(t(json!("x")).is_err());
+    }
+
+    #[test]
+    fn the_executor_timeout_follows_the_exec_template_rule() {
+        assert_eq!(exec_timeout_seconds(60), 54);
+        assert_eq!(exec_timeout_seconds(30), 25);
+        assert_eq!(exec_timeout_seconds(2), 1);
+        assert_eq!(exec_timeout_seconds(3600), 3240);
+        let e = entry(Commands::Any);
+        let p = prepare(&e, &json!({"sandbox": "box", "argv": ["/bin/x"], "timeout_seconds": 1})).unwrap();
+        assert_eq!(job_timeout_seconds(&p), 2);
+        assert_eq!(executor_spec(&e, &p)["timeout_ms"], 1000);
+    }
+
+    #[test]
+    fn the_canonical_string_shows_the_resolved_argv_and_the_settings() {
+        let e = allow(&["/usr/bin/jq"]);
+        let p = prepare(&e, &json!({"sandbox": "box", "argv": ["jq", "."], "stdin": "{}"})).unwrap();
+        let c = canonical(&e, &p);
+        assert!(c.contains("\"argv\":[\"/usr/bin/jq\",\".\"]") && c.contains("\"cwd\":\"/work\"") && c.contains("\"stdin\":\"{}\""), "{c}");
+        assert!(c.contains("\"settings\":{\"approval\":\"always\",\"credentials\":[],\"image\":") && c.contains("\"network\":\"none\""), "{c}");
+        assert!(c.contains("\"timeout_seconds\":60"), "{c}");
+    }
+
+    #[test]
+    fn the_fingerprint_moves_with_every_setting_but_not_with_the_description() {
+        let base = allow(&["/bin/cat"]);
+        let f = base.fingerprint();
+        let mut d = base.clone();
+        d.description = "other".into();
+        assert_eq!(d.fingerprint(), f);
+        let mut mutated: Vec<SandboxEntry> = Vec::new();
+        for edit in 0..8 {
+            let mut m = base.clone();
+            match edit {
+                0 => m.image.push('x'),
+                1 => m.network = SandboxNetwork::Broker,
+                2 => m.credentials = vec!["c".into()],
+                3 => m.runtime_class = Some("gvisor".into()),
+                4 => m.approval_always = false,
+                5 => m.commands = Commands::Any,
+                6 => m.limits.memory = "1Gi".into(),
+                _ => m.run_as = Some(RunAs { uid: 1, gid: 1 }),
+            }
+            mutated.push(m);
+        }
+        for m in mutated {
+            assert_ne!(m.fingerprint(), f);
+        }
+    }
+
+    #[test]
+    fn the_job_row_is_label_safe_workspace_free_and_credential_free_for_none() {
+        let mut e = allow(&["/bin/cat"]);
+        e.credentials = vec!["cred".into()];
+        let row = e.job_row("/bin/cat", 60);
+        assert_eq!(row.name, "sandbox-box");
+        assert!(row.credentials.is_empty() && !row.needs_workspace && row.exec.is_some());
+        assert_eq!(row.sandbox.as_ref().unwrap().egress_name, "sandbox:box");
+        e.network = SandboxNetwork::Broker;
+        assert_eq!(e.job_row("/bin/cat", 60).credentials, ["cred"]);
+        assert_eq!(row.resources["limits"], json!({"cpu": "1", "memory": "512Mi"}));
+    }
+
+    #[test]
+    fn result_outcomes() {
+        use crate::jobs::JobResult;
+        let ok = |code: i64, timed_out: bool, is_error: bool| {
+            JobResult::Ok(json!({"content": [], "isError": is_error, "_meta": {"kubeclaw/exec": {"exit_code": code, "timed_out": timed_out}}}))
+        };
+        assert_eq!(result_outcome(&ok(0, false, false)), "ok");
+        assert_eq!(result_outcome(&ok(3, false, true)), "nonzero");
+        assert_eq!(result_outcome(&ok(-1, true, true)), "timeout");
+        assert_eq!(result_outcome(&JobResult::Timeout), "timeout");
+        assert_eq!(result_outcome(&JobResult::Error { exit_code: 1, stderr_tail: String::new() }), "nonzero");
+    }
+}
