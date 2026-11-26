@@ -642,7 +642,7 @@ An `argv` item is one of:
 - exactly `{workspace}`: the invocation workspace (only with `needs_workspace`; `workspace` is a reserved slot name, so no property may be called that);
 - `{"if": "<slot>", "then": ["--flag", ...]}`: the strings in `then` are included only when the slot is present. No nesting.
 
-There is no partial interpolation: `--x={y}` is refused at registration. Write `["--x", "{y}"]`.
+There is no partial interpolation: `--x={y}` is refused at registration. Write `["--x", "{y}"]`. A literal containing `<workspace>` (in argv, stdin or cwd) is refused at registration.
 
 Slots are top-level `args_json_schema` properties of type string, integer, number, boolean (only as an `if` slot) or array of string, integer or number (only with `...`). A slot used outside an `if` must be `required`; a slot inside `then` must be the `if` slot itself or `required`.
 
@@ -676,11 +676,11 @@ The executor returns one MCP result and the program's own output only ever lands
 
 ### Timeouts
 
-The executor sends SIGTERM to the command's process group at its timeout and SIGKILL 2 s later. `activeDeadlineSeconds` counts image pull and init time, so partial output before the Job deadline is best effort; the default `exec.timeout_seconds` leaves D - max(5, D/10) for the command. Orphans the command leaves behind are reaped or killed when it exits.
+The executor sends SIGTERM to the command's process group at its timeout and SIGKILL 2 s later. `activeDeadlineSeconds` counts image pull and init time, so partial output before the Job deadline is best effort; the default `exec.timeout_seconds` leaves D - max(5, D/10) for the command. An exec tool needs a Job deadline of at least 2 seconds (`timeout_seconds`, or the background deadline). Orphans the command leaves behind are reaped or killed when it exits.
 
 ### Approval
 
-For a tool with `requires_approval` (or a guard ask) the prompt, the parked notice and `/v1/approvals` show the command, not just the arguments: `arguments` becomes `{"args": <the arguments>, "command": [<the rendered argv>], "stdin_sha256": "<hex>" | null}`. The workspace appears as the literal `<workspace>`, so the digest is stable across turns. The whole string counts against `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000), which an exec call reaches sooner; raise it for gated exec tools. A changed template changes the digest, so an old approval cannot cover it.
+For a tool with `requires_approval` (or a guard ask) the prompt, the parked notice and `/v1/approvals` show the command, not just the arguments: `arguments` becomes `{"args": <the arguments>, "command": [<the rendered argv>], "stdin_sha256": "<hex>" | null}`. The workspace appears as the literal `<workspace>`, so the digest is stable across turns. The whole string counts against `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` (default 4000), which an exec call reaches sooner; raise it for gated exec tools. The size bounds are checked at admission on the command with the `<workspace>` placeholder and again when the Job starts on the real path, so a call within a few bytes of a bound can be approved and then refused. A changed template changes the digest, so an old approval cannot cover it.
 
 ### Choosing what to expose
 
