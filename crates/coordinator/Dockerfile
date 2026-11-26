@@ -11,7 +11,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY reference ./reference
 COPY conformance ./conformance
-RUN cargo build --release -p kubeclaw-coordinator
+RUN cargo build --release -p kubeclaw-coordinator -p kubeclaw-exec
 
 # distroless static + :nonroot - no shell, no package manager, non-root UID
 # by default. The coordinator holds no plaintext secret (it only ever
@@ -20,5 +20,6 @@ RUN cargo build --release -p kubeclaw-coordinator
 # no-shell posture as the broker applies.
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=builder /build/target/release/kubeclaw-coordinator /usr/local/bin/kubeclaw-coordinator
+COPY --from=builder /build/target/release/kubeclaw-exec /usr/local/bin/kubeclaw-exec
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/kubeclaw-coordinator"]

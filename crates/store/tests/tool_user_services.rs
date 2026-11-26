@@ -23,6 +23,7 @@ fn tool(name: &str, user_services: bool) -> ToolManifest {
         run_as: None,
         shm_mib: None,
         user_services,
+        exec: None,
     }
 }
 

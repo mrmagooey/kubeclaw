@@ -43,17 +43,17 @@ RUN --mount=type=cache,id=kubeclaw-e2e-cargo-registry,sharing=locked,target=/usr
     --mount=type=cache,id=kubeclaw-e2e-target-musl,sharing=locked,target=/build/target \
     cargo-fresh.sh prepare \
  && cargo build --profile "${KUBECLAW_E2E_CARGO_PROFILE}" \
-      -p kubeclaw-broker -p kubeclaw-coordinator \
+      -p kubeclaw-broker -p kubeclaw-coordinator -p kubeclaw-exec \
       -p capability-echo -p capability-summarise -p capability-external \
       -p capability-auth-proxy \
-      -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p fake-llm \
+      -p tool-http-get -p tool-http-request -p tool-workspace-read -p tool-slow -p echo-args -p fake-llm \
       -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability \
  && cargo-fresh.sh commit \
  && case "${KUBECLAW_E2E_CARGO_PROFILE}" in dev) PROFILE_DIR=debug ;; *) PROFILE_DIR="${KUBECLAW_E2E_CARGO_PROFILE}" ;; esac \
  && mkdir /out \
- && for b in kubeclaw-broker kubeclaw-coordinator capability-echo capability-summarise capability-external \
+ && for b in kubeclaw-broker kubeclaw-coordinator kubeclaw-exec capability-echo capability-summarise capability-external \
              capability-auth-proxy fake-upstream-mcp \
-             tool-http-get tool-http-request tool-workspace-read tool-slow fake-llm \
+             tool-http-get tool-http-request tool-workspace-read tool-slow echo-args fake-llm \
              kubeclaw-conformance-channel kubeclaw-conformance-capability; do \
       cp "target/${PROFILE_DIR}/$b" /out/; \
     done
@@ -89,6 +89,7 @@ ENTRYPOINT ["/usr/local/bin/kubeclaw-broker"]
 
 FROM gcr.io/distroless/static-debian12:nonroot AS coordinator
 COPY --from=builder-musl /out/kubeclaw-coordinator /usr/local/bin/kubeclaw-coordinator
+COPY --from=builder-musl /out/kubeclaw-exec /usr/local/bin/kubeclaw-exec
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/kubeclaw-coordinator"]
 
@@ -132,6 +133,11 @@ FROM gcr.io/distroless/static-debian12:nonroot AS tool-slow
 COPY --from=builder-musl /out/tool-slow /usr/local/bin/tool-slow
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/tool-slow"]
+
+# The command-template fixture (docs/specs/2026-11-26-v2-exec-templates.md): one static binary, no shell (the executor uses /proc only when present).
+# The executor is copied in by the kubeclaw-exec-install init container and runs /echo-args directly.
+FROM scratch AS tool-exec-fixture
+COPY --from=builder-musl /out/echo-args /echo-args
 
 FROM gcr.io/distroless/static-debian12:nonroot AS fake-llm
 COPY --from=builder-musl /out/fake-llm /usr/local/bin/fake-llm

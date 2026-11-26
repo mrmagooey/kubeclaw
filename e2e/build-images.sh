@@ -49,6 +49,7 @@ IMAGES=(
   "tool-http-request:e2e=tool-http-request"
   "tool-workspace-read:e2e=tool-workspace-read"
   "tool-slow:e2e=tool-slow"
+  "tool-exec-fixture:e2e=tool-exec-fixture"
   "fake-llm:e2e=fake-llm"
   "capability-echo:e2e=capability-echo"
   "capability-summarise:e2e=capability-summarise"

@@ -349,6 +349,21 @@ fn validate_tool_manifest(
     // before this ever reaches the Anthropic API's `input_schema` (see
     // `kubeclaw_proto::validate_args_json_schema`'s doc comment).
     validate_args_json_schema(&manifest.args_json_schema)?;
+    if let Some(exec) = &manifest.exec {
+        // The deadline the Job will have: the background lifetime as requested (the operator ceiling is applied at start and is not
+        // known here), else `timeout_seconds` (docs/specs/2026-11-26-v2-exec-templates.md E12).
+        let deadline = manifest
+            .background
+            .map(|b| i64::from(b.deadline_seconds))
+            .unwrap_or_else(|| i64::from(manifest.timeout_seconds));
+        let t = crate::jobs::exec_template::validate(exec, &manifest.args_json_schema, manifest.needs_workspace, deadline)?;
+        if !t.allow_dash.is_empty() {
+            tracing::warn!(
+                kind = "tool", name = %manifest.name, allow_dash = ?t.allow_dash,
+                "an exec tool allows argument values that start with \"-\"; the command it runs must treat them as values, not options"
+            );
+        }
+    }
     Ok(manifest)
 }
 

@@ -283,6 +283,10 @@ pub struct ToolManifest {
     /// operator ceiling is applied at dispatch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shm_mib: Option<u32>,
+    /// `exec` (docs/specs/2026-11-26-v2-exec-templates.md E2/E3): a command template. Absent = a wrapper tool exactly as before.
+    /// Stored as submitted JSON; the coordinator validates it at registration and parses it where it loads the row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec: Option<serde_json::Value>,
 }
 
 /// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
@@ -581,8 +585,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             .await?;
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe, exec)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -593,7 +597,8 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             user_services = EXCLUDED.user_services, requires_approval = EXCLUDED.requires_approval,
             scratch_mib = EXCLUDED.scratch_mib, run_as_uid = EXCLUDED.run_as_uid,
             run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib,
-            background_reporting = EXCLUDED.background_reporting, parallel_safe = EXCLUDED.parallel_safe",
+            background_reporting = EXCLUDED.background_reporting, parallel_safe = EXCLUDED.parallel_safe,
+            exec = EXCLUDED.exec",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -614,6 +619,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(m.shm_mib.map(i32::try_from).transpose()?)
     .bind(m.background.map(|b| b.reporting).unwrap_or(false))
     .bind(m.parallel_safe)
+    .bind(&m.exec)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -629,27 +635,30 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     })
 }
 
-type ToolRow = (
-    String,
-    String,
-    String,
-    serde_json::Value,
-    Vec<String>,
-    serde_json::Value,
-    i32,
-    bool,
-    serde_json::Value,
-    Option<serde_json::Value>,
-    Option<serde_json::Value>,
-    bool,
-    serde_json::Value,
-    Option<i32>,
-    Option<serde_json::Value>,
-    Option<i32>,
-);
+/// One `tool_manifest` row as `TOOL_COLUMNS` selects it. A struct, not a tuple: the columns are past sqlx's 16-tuple limit.
+#[derive(sqlx::FromRow)]
+struct ToolRow {
+    name: String,
+    image: String,
+    description: String,
+    args_json_schema: serde_json::Value,
+    credentials: Vec<String>,
+    resources: serde_json::Value,
+    timeout_seconds: i32,
+    needs_workspace: bool,
+    uses: serde_json::Value,
+    identity_claims: Option<serde_json::Value>,
+    background: Option<serde_json::Value>,
+    user_services: bool,
+    gates: serde_json::Value,
+    scratch_mib: Option<i32>,
+    run_as: Option<serde_json::Value>,
+    shm_mib: Option<i32>,
+    exec: Option<serde_json::Value>,
+}
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
-    let (
+    let ToolRow {
         name,
         image,
         description,
@@ -666,7 +675,8 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         scratch_mib,
         run_as,
         shm_mib,
-    ) = row;
+        exec,
+    } = row;
     let (requires_approval, parallel_safe) = tool_gates_from_db(&name, gates);
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
@@ -706,6 +716,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         scratch_mib,
         run_as,
         shm_mib,
+        exec,
     }
 }
 
@@ -737,12 +748,12 @@ pub fn tool_gates_from_db(tool: &str, value: serde_json::Value) -> (bool, bool) 
 }
 
 // run_as_uid and run_as_gid are folded into one jsonb value, as are the background pair and the two boolean gates
-// (requires_approval, parallel_safe): the columns would otherwise pass sqlx's 16-tuple limit, so the folds keep `ToolRow` at 16.
+// (requires_approval, parallel_safe) to keep the select list short.
 const TOOL_COLUMNS: &str =
     "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, \
      CASE WHEN background_deadline_seconds IS NULL THEN NULL ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds, 'reporting', background_reporting) END AS background, user_services, \
      jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe) AS gates, scratch_mib, \
-     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib";
+     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib, exec";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(

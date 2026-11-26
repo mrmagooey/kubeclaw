@@ -58,6 +58,7 @@ mod tests {
         }))
         .unwrap();
         let inv = ToolInvocation {
+            exec_spec: None,
             tool: "t".into(),
             arguments: serde_json::json!({}),
             turn_id: "turn".into(),

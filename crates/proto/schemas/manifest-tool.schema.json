@@ -30,6 +30,31 @@
       "type": "integer", "minimum": 1, "maximum": 65536,
       "description": "MiB of memory-backed /dev/shm. Default: the runtime's 64 MiB. Capped by the operator's KUBECLAW_TOOL_SHM_MAX_MIB."
     },
+    "exec": {
+      "type": "object", "additionalProperties": false, "required": ["argv"],
+      "description": "A command template: the tool runs argv directly (no shell, no wrapper) inside the image through the coordinator-owned executor. argv[0] is a literal absolute path; every other item is a literal, exactly {slot} (one element), exactly {slot...} (one element per array item), exactly {workspace} (needs_workspace), or an {\"if\": slot, \"then\": [...]} group. {{ and }} escape braces. See the tool author guide, Command-template tools.",
+      "properties": {
+        "argv": {
+          "type": "array", "minItems": 1, "maxItems": 256,
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "object", "additionalProperties": false, "required": ["if", "then"],
+                "properties": {
+                  "if": { "type": "string" },
+                  "then": { "type": "array", "items": { "type": "string" } }
+                } }
+            ]
+          }
+        },
+        "stdin": { "type": "string", "description": "A literal or exactly {slot} (a string slot). Default empty." },
+        "cwd": { "type": "string", "description": "A literal absolute path. Default: the workspace when needs_workspace, else /tmp." },
+        "timeout_seconds": { "type": "integer", "minimum": 1, "description": "Must be below the Job deadline. Default: the deadline minus max(5, deadline/10)." },
+        "output_max_bytes": { "type": "integer", "minimum": 1, "maximum": 1048576, "description": "Default 262144." },
+        "allow_dash": { "type": "array", "items": { "type": "string" }, "description": "String slots whose values may start with \"-\"." },
+        "paths": { "type": "object", "additionalProperties": { "const": "workspace" }, "description": "Slots confined to the workspace (relative, no .. segment). Requires needs_workspace." }
+      }
+    },
     "user_services": {
       "type": "boolean",
       "description": "The tool's own args_json_schema declares a string parameter `service`; at dispatch the coordinator resolves that name among the calling user's own services (and per-user templates the tool does not already name) and gives the Job one KUBECLAW_SERVICE_URL. Requires args_json_schema.properties.service.type == \"string\"."
