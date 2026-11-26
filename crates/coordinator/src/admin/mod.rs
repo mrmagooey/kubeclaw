@@ -53,7 +53,7 @@ mod registry_routes;
 #[doc(hidden)]
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
-mod sandbox_routes;
+pub(crate) mod sandbox_routes;
 mod schedule_routes;
 mod secret_routes;
 pub use channel_instance_routes::ChannelVerifiers;

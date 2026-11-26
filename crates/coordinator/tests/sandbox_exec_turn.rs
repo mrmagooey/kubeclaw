@@ -189,6 +189,8 @@ struct Opts {
     extra_grants: Vec<&'static str>,
     /// An `on_tool_call` guard that answers with this `_meta`.
     guard: Option<Value>,
+    /// `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`.
+    max_args: Option<usize>,
 }
 
 async fn world(script: Vec<Vec<StreamEvent>>, sandboxes: Vec<Sb>, opts: Opts) -> W {
@@ -218,7 +220,11 @@ async fn world(script: Vec<Vec<StreamEvent>>, sandboxes: Vec<Sb>, opts: Opts) ->
     let flip = Arc::new(Flip { inner: llm.clone(), jobs: jobs.clone(), pool: pool.clone(), action: Mutex::new(None) });
     let mut d = rich_deps(pool.clone(), flip.clone(), Arc::new(cap), sink.clone());
     d.jobs = jobs.clone();
-    d.turn_control = Arc::new(TurnControl::default().with_sandbox_exec(!opts.disabled).with_approval_timeout(Duration::from_secs(60)));
+    let mut control = TurnControl::default().with_sandbox_exec(!opts.disabled).with_approval_timeout(Duration::from_secs(60));
+    if let Some(n) = opts.max_args {
+        control = control.with_approval_max_args_bytes(n);
+    }
+    d.turn_control = Arc::new(control);
     W { pool, _g: g, alice, sink, llm, flip, jobs, deps: Arc::new(d) }
 }
 
@@ -412,6 +418,43 @@ async fn at_most_sixteen_sandboxes_are_offered_by_name_order_counting_only_grant
     assert_eq!((names.len(), names[0].as_str(), names[15].as_str()), (16, "lat03", "lat18"));
 }
 
+#[tokio::test]
+async fn at_most_sixty_four_authorizations_are_checked_per_listing() {
+    // 70 registered, only the 65th granted: the scan stops after 64 checks, so nothing is offered.
+    let many = |granted: usize| -> Vec<Sb> {
+        (1..=70).map(|i| { let s = sb(&format!("chk{i:02}"), "always", any()); if i == granted { s } else { s.ungranted() } }).collect()
+    };
+    let w = world(vec![done()], many(65), Opts::default()).await;
+    run(&w).await;
+    assert!(offered(&w, 0).is_none(), "the 65th sandbox is never checked");
+    // The 64th is the last one checked.
+    let w = world(vec![done()], many(64), Opts::default()).await;
+    run(&w).await;
+    assert_eq!(enum_of(&offered(&w, 0).unwrap()), ["chk64"]);
+}
+
+#[tokio::test]
+async fn a_failing_sandbox_listing_leaves_the_turn_alone() {
+    let w = world(vec![done()], vec![sb("brk_a", "always", any())], Opts::default()).await;
+    sqlx::query("ALTER TABLE sandbox_manifest RENAME TO sandbox_manifest_broken").execute(&w.pool).await.unwrap();
+    run(&w).await;
+    assert!(offered(&w, 0).is_none(), "no sandbox tool when the listing fails");
+    assert_eq!(w.llm.requests().len(), 1, "the turn still reached the model");
+}
+
+#[tokio::test]
+async fn a_gated_call_too_large_to_show_says_how_to_fix_it() {
+    let big = json!({"sandbox": "big_a", "argv": ["/bin/cat"], "stdin": "x".repeat(3000)});
+    let w = world(vec![batch(vec![call("c1", big)]), done()], vec![sb("big_a", "always", any())], Opts { max_args: Some(1000), ..Default::default() }).await;
+    run(&w).await;
+    assert_eq!(prompts(&w), 0);
+    assert_eq!(
+        seen(&w, "c1"),
+        ("this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)".to_string(), true)
+    );
+    assert!(w.jobs.received().is_empty());
+}
+
 // ---------- argv resolution: nothing that is refused reaches the runner ----------
 
 #[tokio::test]
@@ -482,7 +525,8 @@ async fn approval_always_prompts_with_the_resolved_argv_and_runs_after_approve_w
     assert!(text.contains("kubeclaw/sandbox_exec"), "{text}");
     assert!(text.contains("\"argv\":[\"/usr/bin/jq\",\".a\"]"), "the basename was resolved to the absolute path in what is shown: {text}");
     assert!(text.contains("\"stdin\":\"{\\\"a\\\":1}\"") && text.contains("\"cwd\":\"/work\"") && text.contains("\"timeout_seconds\":60"), "{text}");
-    assert!(text.contains("\"settings\":{\"approval\":\"always\",\"credentials\":[],\"image\":") && text.contains("\"network\":\"none\""), "{text}");
+    assert!(text.contains("\"settings\":{\"approval\":\"always\",\"commands\":{\"allow\":[\"/bin/cat\",\"/usr/bin/jq\"],\"mode\":\"allowlist\"},\"credentials\":[],\"image\":") && text.contains("\"network\":\"none\""), "{text}");
+    assert!(text.contains("\"limits\":{\"cpu\":\"1\",\"memory\":\"512Mi\",\"output_max_bytes\":262144,\"timeout_seconds\":60,\"work_mib\":256}") && text.contains("\"run_as\":null"), "{text}");
     decide(&w, "c1", &code, Decision::Approve);
     finish(r).await;
 

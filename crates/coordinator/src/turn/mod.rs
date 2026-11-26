@@ -879,7 +879,7 @@ async fn approval_gate(
     let refuse_resolved = |r: Refusal| {
         log_refusal(r.reason());
         approvals.record(key, r);
-        GateOutcome::Refused(failure::from_approval_refusal(r), error_result(r.text()))
+        GateOutcome::Refused(failure::from_approval_refusal(r), error_result(approval_refusal_text(source, r.text())))
     };
     let metric_ref = &metric;
     let refuse = |r: Refusal| async move {
@@ -893,7 +893,7 @@ async fn approval_gate(
     if let Some(text) = approvals.recorded(key) {
         metric.set("refused");
         note_refusal("repeat_declined").await;
-        return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(text));
+        return GateOutcome::Refused(failure::FailureCode::ApprovalDeclined, error_result(approval_refusal_text(source, text)));
     }
     // P3, P15: a run's call waits only with a user present (`Wait`) and parks only in a background run (`Park`). A turn's own call, and a
     // context of kind `AgentRun` that no run drives, keep the `Inbound` check. A foreground `Refuse` is the `NoUser` refusal, decided
@@ -1531,8 +1531,13 @@ async fn admit_tool_call<'a>(
         _ => None,
     });
     let outcome = admit_tool_call_steps(deps, ctx, visible, name, arguments, tool_use_id, rationale, approvals, guard_authz, run_gate, parked, &mut slot).await;
-    if let (Some(label), Ok(Err(AdmitStop::Refused((kind, ..))))) = (&sandbox_label, &outcome) {
-        sandbox::record(label, if *kind == metrics::RefusalKind::Policy { "denied" } else { "refused" });
+    if let Some(label) = &sandbox_label {
+        match &outcome {
+            Ok(Err(AdmitStop::Refused((kind, ..)))) => sandbox::record(label, if *kind == metrics::RefusalKind::Policy { "denied" } else { "refused" }),
+            // An internal failure of the admission (a database or policy error) ends the call as an error: it is counted too.
+            Err(_) => sandbox::record(label, "refused"),
+            _ => {}
+        }
     }
     if let Some(mut admission) = slot {
         // Still here: the steps did not hand it to dispatch (a refusal or an error).
@@ -1744,42 +1749,13 @@ async fn admit_tool_call_steps<'a>(
     // egress decision, approval or Job. The gate sees the snapshot narrowed to this call's sandbox (S16).
     let mut sandbox_gate: Option<(ToolSource, bool)> = None;
     if let ToolSource::Sandbox(snapshot) = &tool.source {
-        let Some(entry) = sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)) else {
-            return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(sandbox::NO_SUCH_SANDBOX), failure::FailureCode::InvalidCall))));
-        };
-        let prepared = match sandbox::prepare(entry, &arguments) {
-            Ok(p) => p,
-            Err(text) => {
-                return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), failure::FailureCode::InvalidCall))));
+        match admit_sandbox(deps, ctx, snapshot, &arguments).await {
+            Ok((canon, narrowed, requires)) => {
+                exec_gate_canon_sandbox = Some(canon);
+                sandbox_gate = Some((narrowed, requires));
             }
-        };
-        if entry.network == crate::jobs::SandboxNetwork::None && !deps.jobs.sandbox_network_ready().await {
-            tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
-            return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(sandbox::POLICY_MISSING), failure::FailureCode::ToolUnavailable))));
+            Err(stop) => return Ok(Err(stop)),
         }
-        // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
-        let mut profile_requires = entry.profile_requires_approval;
-        if entry.network == crate::jobs::SandboxNetwork::Profile {
-            let row = entry.job_row(&prepared.argv[0], sandbox::job_timeout_seconds(&prepared));
-            let key = format!("sandbox:{}", entry.name);
-            match deps.jobs.egress_gate(&row) {
-                crate::egress::EgressGate::Bound { requires_approval, .. } => profile_requires |= requires_approval,
-                crate::egress::EgressGate::Unbound => {
-                    let text = format!("sandbox {} has network: profile but no egress profile binds {key}", entry.name);
-                    return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), failure::FailureCode::ToolUnavailable))));
-                }
-                crate::egress::EgressGate::ImageMismatch { profile } => {
-                    tracing::warn!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, profile = %profile, "egress profile image mismatch: sandbox call refused");
-                    return Ok(Err(AdmitStop::Refused((
-                        metrics::RefusalKind::Policy,
-                        error_result(&crate::egress::mismatch_message(&key, &profile)),
-                        failure::FailureCode::NotPermitted,
-                    ))));
-                }
-            }
-        }
-        exec_gate_canon_sandbox = Some(sandbox::canonical(entry, &prepared));
-        sandbox_gate = Some((ToolSource::Sandbox(snapshot.only(&entry.name)), profile_requires));
     }
 
     // docs/specs/2026-11-26-v2-exec-templates.md E13: a command-template tool is validated and rendered on the FINAL arguments (after the
@@ -1837,6 +1813,55 @@ async fn admit_tool_call_steps<'a>(
         }
     }
     Ok(Ok(Admitted { tool, arguments, rewritten_by, agent: admission_slot.take() }))
+}
+
+/// The model-visible refusal text of the approval gate. A sandbox call's canonical string carries its stdin and settings, so the generic
+/// "arguments too large" text is replaced by one that names the knob and the usual cause.
+fn approval_refusal_text<'t>(source: &ToolSource, text: &'t str) -> &'t str {
+    if matches!(source, ToolSource::Sandbox(_)) && text == approval::Refusal::ArgsTooLarge.text() {
+        sandbox::CALL_TOO_LARGE
+    } else {
+        text
+    }
+}
+
+/// S4, S8, S9, S18 for a sandbox call on its FINAL arguments: resolves the argv against the listing's entry, checks the network policy and
+/// the egress binding, and returns the canonical string for the approval gate, the snapshot narrowed to this call's sandbox and whether a
+/// bound egress profile requires approval. `Err` is the refusal; nothing has been approved or started.
+async fn admit_sandbox(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    snapshot: &sandbox::SandboxSnapshot,
+    arguments: &serde_json::Value,
+) -> Result<(String, ToolSource, bool), AdmitStop> {
+    let refused = |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code));
+    let Some(entry) = sandbox::named(arguments).and_then(|n| snapshot.entries.get(n)) else {
+        return Err(refused(metrics::RefusalKind::Platform, sandbox::NO_SUCH_SANDBOX, failure::FailureCode::InvalidCall));
+    };
+    let prepared = sandbox::prepare(entry, arguments).map_err(|text| refused(metrics::RefusalKind::Platform, &text, failure::FailureCode::InvalidCall))?;
+    if entry.network == crate::jobs::SandboxNetwork::None && !deps.jobs.sandbox_network_ready().await {
+        tracing::error!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, "the sandbox network policy is missing or unreadable: the call is refused");
+        return Err(refused(metrics::RefusalKind::Platform, sandbox::POLICY_MISSING, failure::FailureCode::ToolUnavailable));
+    }
+    // P9 for a profile sandbox: the binding under `sandbox:<name>` must exist and match the image, before any prompt or Job.
+    let mut profile_requires = entry.profile_requires_approval;
+    if entry.network == crate::jobs::SandboxNetwork::Profile {
+        let row = entry.job_row(&prepared.argv[0], sandbox::job_timeout_seconds(&prepared));
+        let key = format!("sandbox:{}", entry.name);
+        match deps.jobs.egress_gate(&row) {
+            crate::egress::EgressGate::Bound { requires_approval, .. } => profile_requires |= requires_approval,
+            crate::egress::EgressGate::Unbound => {
+                let text = format!("sandbox {} has network: profile but no egress profile binds {key}", entry.name);
+                return Err(refused(metrics::RefusalKind::Platform, &text, failure::FailureCode::ToolUnavailable));
+            }
+            crate::egress::EgressGate::ImageMismatch { profile } => {
+                tracing::warn!(turn_id = %ctx.turn_id.0, sandbox = %entry.name, profile = %profile, "egress profile image mismatch: sandbox call refused");
+                // A configuration fault (the operator's binding), not a decision about this principal: counted `refused`, not `denied`.
+                return Err(refused(metrics::RefusalKind::Platform, &crate::egress::mismatch_message(&key, &profile), failure::FailureCode::NotPermitted));
+            }
+        }
+    }
+    Ok((sandbox::canonical(entry, &prepared), ToolSource::Sandbox(snapshot.only(&entry.name)), profile_requires))
 }
 
 /// The `_meta` key the executor writes its run facts under (E11).
@@ -1990,6 +2015,7 @@ async fn dispatch_sandbox(
         return refused("unknown", "refused", failure::FailureCode::InvalidCall, sandbox::NO_SUCH_SANDBOX);
     };
     match kubeclaw_store::sandbox::get(&deps.pool, &entry.name).await {
+        // Deleted: the name is no longer a registered one, so it counts under `unknown`; changed: the name is still registered, so it is the label.
         Ok(None) => return refused("unknown", "refused", failure::FailureCode::ToolUnavailable, sandbox::NO_SUCH_SANDBOX),
         Ok(Some(stored)) => match sandbox::SandboxEntry::from_manifest(&stored) {
             Ok(now) if now.fingerprint() == entry.fingerprint() => {}
@@ -2012,8 +2038,13 @@ async fn dispatch_sandbox(
         declared.dedup();
         let mut denied: Vec<&str> = Vec::new();
         for credential_id in declared {
-            if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
-                denied.push(credential_id.as_str());
+            match authorize_credential(deps.policy.as_ref(), ctx, credential_id).await {
+                Ok(true) => {}
+                Ok(false) => denied.push(credential_id.as_str()),
+                Err(e) => {
+                    sandbox::record(&entry.name, "refused");
+                    return Err(e);
+                }
             }
         }
         if !denied.is_empty() {

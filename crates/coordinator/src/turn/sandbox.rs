@@ -22,12 +22,15 @@ use crate::jobs::{JobRunner, SandboxJob, SandboxNetwork, ToolManifestRow};
 pub const SANDBOX_EXEC_TOOL: &str = "kubeclaw/sandbox_exec";
 /// At most this many sandboxes are offered per turn (S2).
 pub const MAX_OFFERED: usize = 16;
+/// At most this many per-sandbox authorization checks run per listing (name order), whatever is granted.
+pub const MAX_AUTHORIZATION_CHECKS: usize = 64;
 /// At most this many allowed commands are listed per sandbox in the tool description (S2).
 pub const MAX_LISTED_COMMANDS: usize = 20;
 /// Refusal texts (model-visible).
 pub const NO_SUCH_SANDBOX: &str = "no such sandbox";
 pub const SANDBOX_CHANGED: &str = "the sandbox changed; ask again";
 pub const GUARD_CHANGED_SANDBOX: &str = "a guard may not change the sandbox";
+pub const CALL_TOO_LARGE: &str = "this call is too large to show for approval (raise KUBECLAW_APPROVAL_MAX_ARGS_BYTES or send less stdin)";
 pub const POLICY_MISSING: &str = "the sandbox network policy is missing";
 /// The default working directory (S8).
 pub const DEFAULT_CWD: &str = "/work";
@@ -112,6 +115,10 @@ impl SandboxEntry {
                 if allow.is_empty() {
                     return Err("commands.allow is empty".into());
                 }
+                // A hand-edited row is re-checked with the admin route's rule: it fails closed.
+                if let Some(bad) = allow.iter().find(|p| !crate::admin::sandbox_routes::is_command_path(p)) {
+                    return Err(format!("commands.allow entry {bad:?} is not a valid absolute command path"));
+                }
                 Commands::Allowlist(allow)
             }
             _ => return Err("commands.mode is missing or unknown".into()),
@@ -145,10 +152,6 @@ impl SandboxEntry {
     /// Everything a stored sandbox contributes to what a call may do and run as (S15), except its description and the operator's egress
     /// binding. Equal fingerprints mean the sandbox the call was approved against is the sandbox that would run it.
     pub fn fingerprint(&self) -> String {
-        let commands = match &self.commands {
-            Commands::Any => json!({"mode": "any"}),
-            Commands::Allowlist(a) => json!({"mode": "allowlist", "allow": a}),
-        };
         super::approval::canonical_args(&json!({
             "name": self.name,
             "image": self.image,
@@ -156,16 +159,31 @@ impl SandboxEntry {
             "credentials": self.credentials,
             "runtime_class": self.runtime_class,
             "approval": self.approval_mode(),
-            "commands": commands,
-            "limits": {
-                "timeout_seconds": self.limits.timeout_seconds,
-                "cpu": self.limits.cpu,
-                "memory": self.limits.memory,
-                "output_max_bytes": self.limits.output_max_bytes,
-                "work_mib": self.limits.work_mib,
-            },
-            "run_as": self.run_as.map(|r| json!({"uid": r.uid, "gid": r.gid})),
+            "commands": self.commands_json(),
+            "limits": self.limits_json(),
+            "run_as": self.run_as_json(),
         }))
+    }
+
+    fn commands_json(&self) -> Value {
+        match &self.commands {
+            Commands::Any => json!({"mode": "any"}),
+            Commands::Allowlist(a) => json!({"mode": "allowlist", "allow": a}),
+        }
+    }
+
+    fn limits_json(&self) -> Value {
+        json!({
+            "timeout_seconds": self.limits.timeout_seconds,
+            "cpu": self.limits.cpu,
+            "memory": self.limits.memory,
+            "output_max_bytes": self.limits.output_max_bytes,
+            "work_mib": self.limits.work_mib,
+        })
+    }
+
+    fn run_as_json(&self) -> Value {
+        self.run_as.map(|r| json!({"uid": r.uid, "gid": r.gid})).unwrap_or(Value::Null)
     }
 
     fn approval_mode(&self) -> &'static str {
@@ -234,6 +252,14 @@ fn list_commands(allow: &[String]) -> String {
     s
 }
 
+/// The model's argv[0] as echoed in a refusal: at most 200 characters, then `…`.
+fn echo(s: &str) -> String {
+    match s.char_indices().nth(200) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
 fn basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
@@ -254,15 +280,16 @@ fn resolve_argv0(entry: &SandboxEntry, argv0: &str) -> Result<String, String> {
                 return Ok(argv0.to_string());
             }
             let listing = list_commands(allow);
+            let shown = echo(argv0);
             if argv0.contains('/') || argv0.is_empty() {
-                return Err(format!("`{argv0}` is not an allowed command in sandbox {}; allowed commands: {listing}", entry.name));
+                return Err(format!("`{shown}` is not an allowed command in sandbox {}; allowed commands: {listing}", entry.name));
             }
             let matches: Vec<&String> = allow.iter().filter(|a| basename(a) == argv0).collect();
             match matches.as_slice() {
                 [one] => Ok((*one).clone()),
-                [] => Err(format!("`{argv0}` is not an allowed command in sandbox {}; allowed commands: {listing}", entry.name)),
+                [] => Err(format!("`{shown}` is not an allowed command in sandbox {}; allowed commands: {listing}", entry.name)),
                 several => Err(format!(
-                    "`{argv0}` matches several allowed commands in sandbox {} ({}); use one absolute path; allowed commands: {listing}",
+                    "`{shown}` matches several allowed commands in sandbox {} ({}); use one absolute path; allowed commands: {listing}",
                     entry.name,
                     several.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")
                 )),
@@ -386,6 +413,10 @@ pub fn canonical(entry: &SandboxEntry, p: &Prepared) -> String {
             "credentials": entry.credentials,
             "runtime_class": entry.runtime_class,
             "approval": entry.approval_mode(),
+            // Everything else a call runs with: an operator widening any of it after the approval forces a fresh approval.
+            "run_as": entry.run_as_json(),
+            "limits": entry.limits_json(),
+            "commands": entry.commands_json(),
         },
     }))
 }
@@ -451,12 +482,32 @@ pub async fn offer(
     ctx: &TurnContext,
     offer: SandboxOffer<'_>,
 ) -> anyhow::Result<Option<VisibleTool>> {
+    // A failing listing (the store, a policy error) must never fail the turn's whole tool list: no sandbox tool, the other tools stay.
+    match offer_inner(pool, policy, ctx, offer).await {
+        Ok(tool) => Ok(tool),
+        Err(e) => {
+            tracing::error!(error = ?e, "listing the sandbox tool failed: it is not offered");
+            Ok(None)
+        }
+    }
+}
+
+async fn offer_inner(
+    pool: &sqlx::PgPool,
+    policy: &dyn PolicyEngine,
+    ctx: &TurnContext,
+    offer: SandboxOffer<'_>,
+) -> anyhow::Result<Option<VisibleTool>> {
     if !offer.enabled || !offer.approval_reachable {
         return Ok(None);
     }
     let mut granted = Vec::new();
-    for row in kubeclaw_store::sandbox::list(pool).await? {
+    for (checks, row) in kubeclaw_store::sandbox::list(pool).await?.into_iter().enumerate() {
         if granted.len() >= MAX_OFFERED {
+            break;
+        }
+        if checks >= MAX_AUTHORIZATION_CHECKS {
+            tracing::warn!("sandbox listing stopped after {MAX_AUTHORIZATION_CHECKS} checks");
             break;
         }
         if authorize_sandbox(policy, ctx, &row.name, None).await? {
@@ -678,13 +729,55 @@ mod tests {
     }
 
     #[test]
-    fn the_canonical_string_shows_the_resolved_argv_and_the_settings() {
-        let e = allow(&["/usr/bin/jq"]);
+    fn the_canonical_string_shows_the_resolved_argv_and_every_setting() {
+        let mut e = allow(&["/usr/bin/jq"]);
+        e.runtime_class = Some("gvisor".into());
+        e.credentials = vec!["cred".into()];
+        e.run_as = Some(RunAs { uid: 1000, gid: 2000 });
         let p = prepare(&e, &json!({"sandbox": "box", "argv": ["jq", "."], "stdin": "{}"})).unwrap();
-        let c = canonical(&e, &p);
-        assert!(c.contains("\"argv\":[\"/usr/bin/jq\",\".\"]") && c.contains("\"cwd\":\"/work\"") && c.contains("\"stdin\":\"{}\""), "{c}");
-        assert!(c.contains("\"settings\":{\"approval\":\"always\",\"credentials\":[],\"image\":") && c.contains("\"network\":\"none\""), "{c}");
-        assert!(c.contains("\"timeout_seconds\":60"), "{c}");
+        let v: Value = serde_json::from_str(&canonical(&e, &p)).unwrap();
+        assert_eq!(v["argv"], json!(["/usr/bin/jq", "."]));
+        assert_eq!((v["cwd"].as_str(), v["stdin"].as_str(), v["sandbox"].as_str(), v["timeout_seconds"].as_u64()), (Some("/work"), Some("{}"), Some("box"), Some(60)));
+        assert_eq!(
+            v["settings"],
+            json!({
+                "image": e.image,
+                "network": "none",
+                "credentials": ["cred"],
+                "runtime_class": "gvisor",
+                "approval": "always",
+                "run_as": {"uid": 1000, "gid": 2000},
+                "limits": {"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 262_144, "work_mib": 256},
+                "commands": {"mode": "allowlist", "allow": ["/usr/bin/jq"]},
+            })
+        );
+        // The unset options are explicit, so dropping one is a change too.
+        let plain = allow(&["/bin/cat"]);
+        let v: Value = serde_json::from_str(&canonical(&plain, &prepare(&plain, &json!({"sandbox": "box", "argv": ["cat"]})).unwrap())).unwrap();
+        assert_eq!((&v["settings"]["run_as"], &v["settings"]["runtime_class"]), (&Value::Null, &Value::Null));
+    }
+
+    /// Every field a call is approved or dispatched against, each mutated alone: the fingerprint AND the canonical settings must move.
+    type Edit = Box<dyn Fn(&mut SandboxEntry)>;
+
+    fn mutations() -> Vec<(&'static str, Edit)> {
+        vec![
+            ("name", Box::new(|m| m.name = "other".into())),
+            ("image", Box::new(|m| m.image.push('x'))),
+            ("network", Box::new(|m| m.network = SandboxNetwork::Broker)),
+            ("credentials", Box::new(|m| m.credentials = vec!["c".into()])),
+            ("runtime_class", Box::new(|m| m.runtime_class = Some("gvisor".into()))),
+            ("approval", Box::new(|m| m.approval_always = false)),
+            ("commands mode", Box::new(|m| m.commands = Commands::Any)),
+            ("commands allowlist", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/sh".into()]))),
+            ("commands allowlist extra", Box::new(|m| m.commands = Commands::Allowlist(vec!["/bin/cat".into(), "/bin/ls".into()]))),
+            ("limits.timeout_seconds", Box::new(|m| m.limits.timeout_seconds += 1)),
+            ("limits.cpu", Box::new(|m| m.limits.cpu = "2".into())),
+            ("limits.memory", Box::new(|m| m.limits.memory = "1Gi".into())),
+            ("limits.output_max_bytes", Box::new(|m| m.limits.output_max_bytes += 1)),
+            ("limits.work_mib", Box::new(|m| m.limits.work_mib += 1)),
+            ("run_as", Box::new(|m| m.run_as = Some(RunAs { uid: 1, gid: 1 }))),
+        ]
     }
 
     #[test]
@@ -694,37 +787,83 @@ mod tests {
         let mut d = base.clone();
         d.description = "other".into();
         assert_eq!(d.fingerprint(), f);
-        let mut mutated: Vec<SandboxEntry> = Vec::new();
-        for edit in 0..8 {
+        for (field, edit) in mutations() {
             let mut m = base.clone();
-            match edit {
-                0 => m.image.push('x'),
-                1 => m.network = SandboxNetwork::Broker,
-                2 => m.credentials = vec!["c".into()],
-                3 => m.runtime_class = Some("gvisor".into()),
-                4 => m.approval_always = false,
-                5 => m.commands = Commands::Any,
-                6 => m.limits.memory = "1Gi".into(),
-                _ => m.run_as = Some(RunAs { uid: 1, gid: 1 }),
-            }
-            mutated.push(m);
+            edit(&mut m);
+            assert_ne!(m.fingerprint(), f, "{field} must move the fingerprint");
         }
-        for m in mutated {
-            assert_ne!(m.fingerprint(), f);
-        }
+        let mut uid = base.clone();
+        uid.run_as = Some(RunAs { uid: 1, gid: 1 });
+        let mut gid = uid.clone();
+        gid.run_as = Some(RunAs { uid: 1, gid: 2 });
+        assert_ne!(uid.fingerprint(), gid.fingerprint(), "run_as.gid");
     }
 
     #[test]
-    fn the_job_row_is_label_safe_workspace_free_and_credential_free_for_none() {
+    fn the_canonical_string_moves_with_every_setting_but_not_the_description() {
+        let base = allow(&["/bin/cat"]);
+        let call = Prepared { argv: vec!["/bin/cat".into()], stdin: None, cwd: "/work".into(), timeout_seconds: 60 };
+        let canon = |e: &SandboxEntry| canonical(e, &call);
+        let c = canon(&base);
+        for (field, edit) in mutations() {
+            let mut m = base.clone();
+            edit(&mut m);
+            assert_ne!(canon(&m), c, "{field} must move the approval digest");
+        }
+        let mut d = base.clone();
+        d.description = "other".into();
+        assert_eq!(canon(&d), c, "the description is not part of what is approved");
+    }
+
+    #[test]
+    fn the_job_row_has_a_dns_label_name_no_workspace_and_no_credentials_for_none() {
         let mut e = allow(&["/bin/cat"]);
         e.credentials = vec!["cred".into()];
         let row = e.job_row("/bin/cat", 60);
         assert_eq!(row.name, "sandbox-box");
+        assert!(row.name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-') && row.name.len() <= 63);
         assert!(row.credentials.is_empty() && !row.needs_workspace && row.exec.is_some());
         assert_eq!(row.sandbox.as_ref().unwrap().egress_name, "sandbox:box");
         e.network = SandboxNetwork::Broker;
         assert_eq!(e.job_row("/bin/cat", 60).credentials, ["cred"]);
         assert_eq!(row.resources["limits"], json!({"cpu": "1", "memory": "512Mi"}));
+    }
+
+    #[test]
+    fn an_echoed_argv0_is_cut_at_two_hundred_characters() {
+        let e = allow(&["/bin/cat"]);
+        let err = argv(&e, json!(["x".repeat(500)])).unwrap_err();
+        assert!(err.contains(&format!("`{}…`", "x".repeat(200))) && !err.contains(&"x".repeat(201)), "{err}");
+        let multibyte = argv(&e, json!(["é".repeat(300)])).unwrap_err();
+        assert!(multibyte.contains(&format!("`{}…`", "é".repeat(200))), "{multibyte}");
+        let short = argv(&e, json!(["nope"])).unwrap_err();
+        assert!(short.contains("`nope`") && !short.contains('…'), "{short}");
+    }
+
+    #[test]
+    fn a_hand_edited_allowlist_row_fails_closed() {
+        let good = || kubeclaw_store::sandbox::SandboxManifest {
+            name: "box".into(),
+            image: "img".into(),
+            description: "d".into(),
+            commands: allow_json(&["/bin/cat"]),
+            network: "none".into(),
+            credentials: vec![],
+            runtime_class: None,
+            limits: json!({"timeout_seconds": 60, "cpu": "1", "memory": "512Mi", "output_max_bytes": 1024, "work_mib": 16}),
+            approval: "always".into(),
+            run_as: None,
+        };
+        assert!(SandboxEntry::from_manifest(&good()).is_ok());
+        for bad in ["bin/cat", "/bin/cat/", "/bin//cat", "/bin/./cat", "/bin/../cat", "/bin/c at", "/bin/c\tat", "/bin/c\u{0}at", "/bin/c\u{200b}at", "/", ""] {
+            let mut m = good();
+            m.commands = allow_json(&["/bin/ls", bad]);
+            assert!(SandboxEntry::from_manifest(&m).is_err(), "{bad:?}");
+        }
+    }
+
+    fn allow_json(items: &[&str]) -> Value {
+        json!({"mode": "allowlist", "allow": items})
     }
 
     #[test]
