@@ -739,7 +739,7 @@ const EXEC_INSTALL_DEST: &str = "/.kubeclaw/exec";
 // `DEFAULT_TOOL_SCRATCH_MAX_MIB`) is unchanged. Revisit if a params struct
 // becomes worth it.
 #[allow(clippy::too_many_arguments)]
-pub fn build_job_spec_with(
+fn build_job_json(
     namespace: &str,
     job_id: &str,
     tool: &ToolManifestRow,
@@ -793,7 +793,11 @@ pub fn build_job_spec_with(
     broker_proxy: Option<&str>,
     // P6: the operator's egress profile for this tool, already resolved (None = today's spec, byte for byte).
     egress: Option<&crate::egress::Profile>,
-) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
+    // W14: where a sandbox's `/work` comes from.
+    work: &crate::jobs::WorkSource,
+    // W3: a warm pod carries no token (no credentials with warm, no long-lived tokens), whatever the network mode.
+    omit_token: bool,
+) -> anyhow::Result<serde_json::Value> {
     let name = match bg {
         Some(b) => format!("kubeclaw-bg-{}", b.task_id),
         None => job_name(&tool.name, &inv.turn_id, job_id),
@@ -803,7 +807,7 @@ pub fn build_job_spec_with(
     });
     // S6: a `network: none` sandbox has no token at all (no volume, mounts or env), and only `network: profile` may run under a
     // profile. Decided here too, so a caller that passes more than a sandbox may have is ignored, never obeyed.
-    let no_token = sandbox_no_network(tool);
+    let no_token = sandbox_no_network(tool) || omit_token;
     let (delegation_mounted, identity_mounted, broker_proxy) = if no_token {
         (false, false, None)
     } else {
@@ -988,10 +992,7 @@ pub fn build_job_spec_with(
     }
     // S8: a sandbox's `/work` (disk-backed emptyDir, read-write; clamped to the operator scratch ceiling like `/tmp`), after every existing volume so no index moves.
     if let Some(sb) = &tool.sandbox {
-        volumes.push(serde_json::json!({
-            "name": SANDBOX_WORK_VOLUME_NAME,
-            "emptyDir": { "sizeLimit": format!("{}Mi", sb.work_mib.min(scratch_max_mib)) }
-        }));
+        volumes.push(work_volume_json(work, sb.work_mib.min(scratch_max_mib)));
         volume_mounts.push(serde_json::json!({ "name": SANDBOX_WORK_VOLUME_NAME, "mountPath": SANDBOX_WORK_PATH }));
     }
     // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
@@ -1114,7 +1115,125 @@ pub fn build_job_spec_with(
         job_json["spec"]["ttlSecondsAfterFinished"] = serde_json::json!(BACKGROUND_JOB_TTL_SECONDS);
     }
 
-    serde_json::from_value(job_json).context("building Job spec")
+    Ok(job_json)
+}
+
+/// S8/W14: the `work` volume of a sandbox pod.
+fn work_volume_json(work: &crate::jobs::WorkSource, size_mib: u32) -> serde_json::Value {
+    match work {
+        crate::jobs::WorkSource::EmptyDir => serde_json::json!({
+            "name": SANDBOX_WORK_VOLUME_NAME,
+            "emptyDir": { "sizeLimit": format!("{size_mib}Mi") }
+        }),
+    }
+}
+
+/// The per-call Job spec (foreground or background): `build_job_json` as a typed `Job`, `/work` an emptyDir.
+#[allow(clippy::too_many_arguments)]
+pub fn build_job_spec_with(
+    namespace: &str,
+    job_id: &str,
+    tool: &ToolManifestRow,
+    inv: &ToolInvocation,
+    token_secret_name: &str,
+    base_url_envs: &BTreeMap<String, String>,
+    dns_ip: &str,
+    workspace_init_image: &str,
+    workspace_attachments_total_bytes: Option<u64>,
+    delegation_mounted: bool,
+    identity_mounted: bool,
+    bg: Option<&BackgroundSpec>,
+    scratch_max_mib: u32,
+    shm_max_mib: u32,
+    broker_proxy: Option<&str>,
+    egress: Option<&crate::egress::Profile>,
+) -> anyhow::Result<k8s_openapi::api::batch::v1::Job> {
+    let json = build_job_json(
+        namespace,
+        job_id,
+        tool,
+        inv,
+        token_secret_name,
+        base_url_envs,
+        dns_ip,
+        workspace_init_image,
+        workspace_attachments_total_bytes,
+        delegation_mounted,
+        identity_mounted,
+        bg,
+        scratch_max_mib,
+        shm_max_mib,
+        broker_proxy,
+        egress,
+        &crate::jobs::WorkSource::EmptyDir,
+        false,
+    )?;
+    serde_json::from_value(json).context("building Job spec")
+}
+
+/// W3: the warm sandbox Pod for `spec`: the per-call sandbox Job's pod template (same builder, so the two cannot drift) as an
+/// ownerless Pod. Differences from the per-call template: the main container runs `/.kubeclaw/exec serve` with no stdin, the pod has
+/// `activeDeadlineSeconds = lifetime`, the labels `kubeclaw.io/warm` and `kubeclaw.io/warm-id`, and NO token volume, env or proxy
+/// in any network mode (a warm pod holds no credential; the per-call template mounts a token for `broker` and `profile`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_warm_pod(
+    namespace: &str,
+    spec: &crate::jobs::WarmPodSpec,
+    dns_ip: &str,
+    workspace_init_image: &str,
+    scratch_max_mib: u32,
+    shm_max_mib: u32,
+    egress: Option<&crate::egress::Profile>,
+) -> anyhow::Result<Pod> {
+    anyhow::ensure!(spec.tool.sandbox.is_some(), "a warm pod is built from a sandbox row");
+    let inv = ToolInvocation {
+        tool: spec.tool.name.clone(),
+        arguments: serde_json::json!({}),
+        turn_id: "warm".into(),
+        workspace: "/workspace".into(),
+        exec_spec: None,
+    };
+    let mut job = build_job_json(
+        namespace,
+        &spec.warm_id.to_string(),
+        &spec.tool,
+        &inv,
+        "",
+        &BTreeMap::new(),
+        dns_ip,
+        workspace_init_image,
+        None,
+        false,
+        false,
+        None,
+        scratch_max_mib,
+        shm_max_mib,
+        None,
+        egress,
+        &spec.work,
+        true,
+    )?;
+    let mut template = job["spec"]["template"].take();
+    let mut pod_spec = template["spec"].take();
+    let mut labels = template["metadata"]["labels"].take();
+    // No stdin: nothing attaches to a warm pod; the calls come through `pods/exec`.
+    let main = &mut pod_spec["containers"][0];
+    main["command"] = serde_json::json!([format!("{EXEC_MOUNT_PATH}/exec"), "serve"]);
+    main["args"] = serde_json::json!([]);
+    let m = main.as_object_mut().context("container is an object")?;
+    m.remove("stdin");
+    m.remove("stdinOnce");
+    m.remove("tty");
+    pod_spec["activeDeadlineSeconds"] = serde_json::json!(spec.lifetime.as_secs());
+    labels["kubeclaw.io/warm"] = serde_json::json!("true");
+    labels["kubeclaw.io/warm-id"] = serde_json::json!(spec.warm_id.to_string());
+    let pod = serde_json::json!({
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": { "name": spec.pod_name, "namespace": namespace, "labels": labels },
+        "spec": pod_spec
+    });
+    serde_json::from_value(pod).context("building warm Pod")
 }
 
 /// The foreground Job spec: `build_job_spec_with` without a background part.
@@ -1508,6 +1627,8 @@ pub struct K8sJobRunner {
     egress: std::sync::Arc<crate::egress::EgressProfiles>,
     /// S18: the cached existence check of the base `kubeclaw-sandbox-deny` NetworkPolicy.
     sandbox_ready: ReadyCache,
+    /// W4: the startup `create pods/exec` probe's answer (`probe_warm_exec`); false until it ran and was allowed.
+    warm_exec_allowed: std::sync::atomic::AtomicBool,
 }
 
 /// S6/S18: the base NetworkPolicy that denies all traffic of `kubeclaw.io/sandbox: "none"` pods.
@@ -1560,6 +1681,50 @@ impl ReadyCache {
     }
 }
 
+/// W4: reads `r` to EOF, failing with `OutputTooLarge` as soon as more than `cap` bytes arrived (the rest is never buffered).
+pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = r
+            .read(&mut buf)
+            .await
+            .map_err(|e| crate::jobs::WarmExecError::Connection(anyhow::Error::new(e).context("reading exec stdout")))?;
+        if n == 0 {
+            return Ok(out);
+        }
+        if out.len() + n > cap {
+            return Err(crate::jobs::WarmExecError::OutputTooLarge);
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+}
+
+/// A listed pod as a `WarmPod`.
+fn warm_pod_of(p: &Pod) -> crate::jobs::WarmPod {
+    use crate::jobs::WarmPhase;
+    let phase = match p.status.as_ref().and_then(|s| s.phase.as_deref()) {
+        Some("Pending") => WarmPhase::Pending,
+        Some("Running") => WarmPhase::Running,
+        Some("Succeeded") => WarmPhase::Succeeded,
+        Some("Failed") => WarmPhase::Failed,
+        _ => WarmPhase::Unknown,
+    };
+    crate::jobs::WarmPod {
+        name: p.metadata.name.clone().unwrap_or_default(),
+        warm_id: p
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("kubeclaw.io/warm-id"))
+            .and_then(|v| uuid::Uuid::parse_str(v).ok()),
+        created: p.metadata.creation_timestamp.as_ref().map_or_else(chrono::Utc::now, |t| t.0),
+        phase,
+        deleting: p.metadata.deletion_timestamp.is_some(),
+    }
+}
+
 /// Upper bound on awaiting the attach websocket task after stdin is closed (see `attach_and_feed_stdin`).
 const STDIN_DELIVERY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -1584,7 +1749,48 @@ impl K8sJobRunner {
             broker_proxy: None,
             egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
             sandbox_ready: ReadyCache::default(),
+            warm_exec_allowed: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// W4: asks the API server (a `SelfSubjectAccessReview`, which needs no RBAC of its own) whether the coordinator may
+    /// `create pods/exec` in its namespace, logs the answer once and caches it for `warm_available`. `main` calls this once at
+    /// startup. Ws exec is a GET upgrade, so the Role also needs `get` on `pods/exec` (the `warm-sandboxes` component grants both);
+    /// only `create` is probed.
+    pub async fn probe_warm_exec(&self) -> bool {
+        use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
+        let review = SelfSubjectAccessReview {
+            spec: SelfSubjectAccessReviewSpec {
+                resource_attributes: Some(ResourceAttributes {
+                    namespace: Some(self.namespace.clone()),
+                    verb: Some("create".into()),
+                    resource: Some("pods".into()),
+                    subresource: Some("exec".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let api: Api<SelfSubjectAccessReview> = Api::all(self.client.clone());
+        let allowed = match timeout(SANDBOX_GET_TIMEOUT, api.create(&PostParams::default(), &review)).await {
+            Ok(Ok(r)) => r.status.is_some_and(|s| s.allowed),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "could not check whether the coordinator may exec into pods; warm sandboxes are unavailable");
+                false
+            }
+            Err(_) => {
+                tracing::warn!("timed out checking whether the coordinator may exec into pods; warm sandboxes are unavailable");
+                false
+            }
+        };
+        if allowed {
+            tracing::info!(namespace = %self.namespace, "the coordinator may create pods/exec; warm sandboxes are available");
+        } else {
+            tracing::warn!(namespace = %self.namespace, "the coordinator may not create pods/exec (the warm-sandboxes component is not installed?); warm sandboxes are unavailable");
+        }
+        self.warm_exec_allowed.store(allowed, std::sync::atomic::Ordering::SeqCst);
+        allowed
     }
 
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port` (`config.broker_proxy_url`); `None` = no injection.
@@ -2533,6 +2739,131 @@ impl K8sJobRunner {
 impl JobRunner for K8sJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
         egress_gate_of(&self.egress, tool)
+    }
+
+    async fn warm_start(&self, spec: &crate::jobs::WarmPodSpec) -> anyhow::Result<()> {
+        let tool = &spec.tool;
+        // The runner's own locks, as for a per-call sandbox Job.
+        crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
+        if sandbox_no_network(tool) && !self.sandbox_network_ready().await {
+            anyhow::bail!("the sandbox network policy is not ready");
+        }
+        let egress = self.egress_for(tool)?;
+        let pod = build_warm_pod(
+            &self.namespace,
+            spec,
+            &self.dns_ip,
+            &self.workspace_init_image,
+            self.scratch_max_mib,
+            self.shm_max_mib,
+            egress,
+        )?;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        pods.create(&PostParams::default(), &pod).await.context("creating the warm sandbox pod")?;
+        Ok(())
+    }
+
+    async fn warm_wait_running(&self, pod: &str, wait: Duration) -> anyhow::Result<()> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let poll = async {
+            loop {
+                let p = pods.get(pod).await.context("reading the warm sandbox pod")?;
+                match p.status.as_ref().and_then(|s| s.phase.as_deref()) {
+                    Some("Running") => return Ok(()),
+                    Some(ph @ ("Failed" | "Succeeded")) => anyhow::bail!("the warm sandbox pod ended before it was running ({ph})"),
+                    _ => {}
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        };
+        match timeout(wait, poll).await {
+            Ok(r) => r,
+            Err(_) => anyhow::bail!("the warm sandbox pod was not running within {}s", wait.as_secs()),
+        }
+    }
+
+    async fn warm_exec(
+        &self,
+        pod: &str,
+        spec: Vec<u8>,
+        deadline: Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
+        use crate::jobs::WarmExecError as E;
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let call = async {
+            let ap = AttachParams::default()
+                .container(super::TOOL_CONTAINER_NAME)
+                .stdin(true)
+                .stdout(true)
+                .stderr(false)
+                .tty(false);
+            let mut attached = pods
+                .exec(pod, [format!("{EXEC_MOUNT_PATH}/exec")], &ap)
+                .await
+                .map_err(|e| E::Connection(anyhow::Error::new(e).context("opening pods/exec")))?;
+            let mut stdin = attached.stdin().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdin writer")))?;
+            let stdout = attached.stdout().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdout reader")))?;
+            let status = attached.take_status().ok_or_else(|| E::Connection(anyhow::anyhow!("no status channel")))?;
+            // Write and read concurrently: a program that answers before it has read everything must not stall on a full pipe.
+            let write = async {
+                stdin.write_all(&spec).await?;
+                stdin.shutdown().await?;
+                drop(stdin);
+                Ok::<(), std::io::Error>(())
+            };
+            let read = read_capped(stdout, cap);
+            let (w, out) = tokio::join!(write, read);
+            let out = match out {
+                Err(E::OutputTooLarge) => {
+                    attached.abort();
+                    return Err(E::OutputTooLarge);
+                }
+                other => other?,
+            };
+            w.map_err(|e| E::Connection(anyhow::Error::new(e).context("writing the spec to stdin")))?;
+            match status.await {
+                Some(st) if st.status.as_deref() == Some("Success") => {}
+                Some(st) => return Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
+                None => return Err(E::Status("no exec status was reported".into())),
+            }
+            Ok(out)
+        };
+        match timeout(deadline, call).await {
+            Ok(r) => r,
+            Err(_) => Err(E::Deadline),
+        }
+    }
+
+    async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let dp = DeleteParams { grace_period_seconds: Some(5), ..DeleteParams::default() };
+        match pods.delete(pod, &dp).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(e)) if e.code == 404 => Ok(()),
+            Err(e) => Err(anyhow::Error::new(e).context("deleting the warm sandbox pod")),
+        }
+    }
+
+    async fn warm_pod_exists(&self, pod: &str) -> anyhow::Result<bool> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        match pods.get_opt(pod).await {
+            Ok(p) => Ok(p.is_some()),
+            Err(e) => Err(anyhow::Error::new(e).context("reading the warm sandbox pod")),
+        }
+    }
+
+    async fn warm_pods(&self) -> anyhow::Result<Vec<crate::jobs::WarmPod>> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let list = pods
+            .list(&ListParams::default().labels(crate::jobs::WARM_POD_SELECTOR))
+            .await
+            .context("listing warm sandbox pods")?;
+        Ok(list.items.iter().map(warm_pod_of).collect())
+    }
+
+    fn warm_available(&self) -> bool {
+        self.warm_exec_allowed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn sandbox_network_ready(&self) -> bool {
@@ -7281,9 +7612,9 @@ mod background_tests {
     use http_body_util::{BodyExt, Full};
     use std::sync::Arc;
 
-    type Seen = Arc<std::sync::Mutex<Vec<(String, String, Bytes)>>>;
+    pub(super) type Seen = Arc<std::sync::Mutex<Vec<(String, String, Bytes)>>>;
 
-    fn route_client(
+    pub(super) fn route_client(
         handler: impl Fn(&str, &str, &Bytes) -> (u16, String) + Send + Sync + 'static,
     ) -> (kube::Client, Seen) {
         let seen: Seen = Arc::default();
@@ -7320,7 +7651,7 @@ mod background_tests {
         (kube::Client::new(svc, "kubeclaw".to_string()), seen)
     }
 
-    fn runner(client: kube::Client) -> K8sJobRunner {
+    pub(super) fn runner(client: kube::Client) -> K8sJobRunner {
         runner_with(client, KeyRing::generate("k1"))
     }
 
@@ -7335,7 +7666,7 @@ mod background_tests {
         )
     }
 
-    fn status_json(code: u16) -> String {
+    pub(super) fn status_json(code: u16) -> String {
         json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure", "message": "x", "reason": "r", "code": code}).to_string()
     }
 
@@ -7366,7 +7697,7 @@ mod background_tests {
         }
     }
 
-    fn path_of(p: &str) -> &str {
+    pub(super) fn path_of(p: &str) -> &str {
         p.split('?').next().unwrap()
     }
 
@@ -8322,7 +8653,7 @@ mod sandbox_tests {
     use super::background_tests::global_log;
     use serde_json::{json, Value};
 
-    fn sandbox_row(network: SandboxNetwork, runtime_class: Option<&str>) -> ToolManifestRow {
+    pub(super) fn sandbox_row(network: SandboxNetwork, runtime_class: Option<&str>) -> ToolManifestRow {
         ToolManifestRow {
             name: "sandbox-box".to_string(),
             image: "example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string(),
@@ -8716,5 +9047,291 @@ mod sandbox_tests {
         f.set_sandbox_network_ready(true);
         assert!(f.sandbox_network_ready().await);
         assert!(!DisabledJobRunner.sandbox_network_ready().await, "fail closed");
+    }
+}
+
+#[cfg(test)]
+mod warm_tests {
+    use super::sandbox_tests::sandbox_row;
+    use super::*;
+    use crate::jobs::{SandboxNetwork, WarmPodSpec, WorkSource};
+    use serde_json::{json, Value};
+
+    fn spec(network: SandboxNetwork) -> WarmPodSpec {
+        WarmPodSpec {
+            pod_name: "kc-warm-1".into(),
+            warm_id: uuid::Uuid::from_u128(7),
+            tool: sandbox_row(network, Some("gvisor")),
+            lifetime: Duration::from_secs(3600),
+            work: WorkSource::EmptyDir,
+        }
+    }
+
+    fn inv() -> ToolInvocation {
+        ToolInvocation {
+            exec_spec: None,
+            tool: "sandbox-box".into(),
+            arguments: json!({}),
+            turn_id: "turn-1".into(),
+            workspace: "/workspace/turn-1".into(),
+        }
+    }
+
+    fn per_call_job(t: &ToolManifestRow) -> Value {
+        let j = build_job_spec_with(
+            "ns",
+            "job-1",
+            t,
+            &inv(),
+            "tok",
+            &BTreeMap::new(),
+            "10.96.0.53",
+            "img:init",
+            None,
+            false,
+            false,
+            None,
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
+            None,
+            None,
+        )
+        .unwrap();
+        serde_json::to_value(j).unwrap()
+    }
+
+    fn warm_pod(s: &WarmPodSpec) -> Value {
+        let p = build_warm_pod(
+            "ns",
+            s,
+            "10.96.0.53",
+            "img:init",
+            crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
+            crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
+            None,
+        )
+        .unwrap();
+        serde_json::to_value(p).unwrap()
+    }
+
+    fn drop_token(pod_spec: &mut Value) {
+        let vols = pod_spec["volumes"].as_array_mut().unwrap();
+        vols.retain(|v| v["name"] != "token");
+        let mounts = pod_spec["containers"][0]["volumeMounts"].as_array_mut().unwrap();
+        mounts.retain(|m| m["name"] != "token");
+    }
+
+    #[test]
+    fn the_warm_pod_is_the_per_call_sandbox_template_except_the_documented_differences() {
+        for network in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let s = spec(network);
+            let job = per_call_job(&s.tool);
+            let pod = warm_pod(&s);
+            assert_eq!(pod["kind"], "Pod");
+            assert_eq!(pod["apiVersion"], "v1");
+            assert!(pod["metadata"].get("ownerReferences").is_none(), "ownerless");
+            assert_eq!(pod["metadata"]["name"], "kc-warm-1");
+
+            // Expected = the per-call template with exactly the documented differences applied.
+            let mut expect_spec = job["spec"]["template"]["spec"].clone();
+            if network != SandboxNetwork::None {
+                drop_token(&mut expect_spec);
+            }
+            expect_spec["containers"][0]["command"] = json!(["/.kubeclaw/exec", "serve"]);
+            let c = expect_spec["containers"][0].as_object_mut().unwrap();
+            for k in ["stdin", "stdinOnce", "tty"] {
+                c.remove(k);
+            }
+            expect_spec["activeDeadlineSeconds"] = json!(3600);
+            assert_eq!(pod["spec"], expect_spec, "{network:?}");
+
+            let mut expect_labels = job["spec"]["template"]["metadata"]["labels"].clone();
+            expect_labels["kubeclaw.io/warm"] = json!("true");
+            expect_labels["kubeclaw.io/warm-id"] = json!(uuid::Uuid::from_u128(7).to_string());
+            assert_eq!(pod["metadata"]["labels"], expect_labels, "{network:?}");
+        }
+    }
+
+    #[test]
+    fn labels_deadline_command_and_restrictions_of_the_warm_pod() {
+        for network in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let pod = warm_pod(&spec(network));
+            let l = &pod["metadata"]["labels"];
+            assert_eq!(l["kubeclaw.io/source"], "sandbox");
+            assert_eq!(l["kubeclaw.io/sandbox"], network.as_str());
+            assert_eq!(l["kubeclaw.io/warm"], "true");
+            assert_eq!(l["kubeclaw.io/warm-id"], "00000000-0000-0000-0000-000000000007");
+            assert_eq!(pod["spec"]["activeDeadlineSeconds"], 3600);
+            assert_eq!(pod["spec"]["restartPolicy"], "Never");
+            assert_eq!(pod["spec"]["enableServiceLinks"], false);
+            assert_eq!(pod["spec"]["automountServiceAccountToken"], false);
+            assert_eq!(pod["spec"]["runtimeClassName"], "gvisor");
+            assert_eq!(pod["spec"]["containers"][0]["command"], json!(["/.kubeclaw/exec", "serve"]));
+            assert_eq!(pod["spec"]["containers"][0]["name"], crate::jobs::TOOL_CONTAINER_NAME);
+            assert!(pod["spec"]["containers"][0].get("stdin").is_none());
+            // The install init container is still there, writing /.kubeclaw/exec.
+            assert_eq!(pod["spec"]["initContainers"][0]["args"], json!(["install", "/.kubeclaw/exec"]));
+            // /work comes from the WorkSource (emptyDir, clamped).
+            let work = pod["spec"]["volumes"].as_array().unwrap().iter().find(|v| v["name"] == "work").unwrap();
+            assert_eq!(work["emptyDir"]["sizeLimit"], "128Mi");
+            // No token anywhere, in any mode.
+            assert!(!pod.to_string().contains("\"token\""), "{network:?}");
+            // `none`: no workload label (the deny policy selects it by the sandbox label).
+            assert_eq!(l.get("kubeclaw.io/workload").is_none(), network == SandboxNetwork::None);
+        }
+    }
+
+    #[test]
+    fn a_non_sandbox_row_is_refused_and_the_per_call_job_is_the_builder_output() {
+        let mut s = spec(SandboxNetwork::None);
+        s.tool.sandbox = None;
+        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
+        for network in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let t = sandbox_row(network, None);
+            let job = per_call_job(&t);
+            assert_eq!(job["kind"], "Job");
+            assert_eq!(job["spec"]["template"]["spec"]["containers"][0]["stdin"], true);
+            assert_eq!(job["spec"]["template"]["spec"]["containers"][0]["command"], json!(["/.kubeclaw/exec"]));
+            assert_eq!(job["spec"]["template"]["spec"]["restartPolicy"], "Never");
+            assert_eq!(job["spec"]["activeDeadlineSeconds"], 30);
+            let direct = build_job_json(
+                "ns", "job-1", &t, &inv(), "tok", &BTreeMap::new(), "10.96.0.53", "img:init", None, false, false, None,
+                crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
+                &WorkSource::EmptyDir, false,
+            )
+            .unwrap();
+            assert_eq!(job, direct, "the per-call Job is the shared builder's output, unchanged");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_capped_returns_the_bytes_up_to_the_cap_and_aborts_beyond_it() {
+        let data = vec![7u8; 20_000];
+        assert_eq!(read_capped(&data[..], 20_000).await.unwrap(), data);
+        assert_eq!(read_capped(&b""[..], 0).await.unwrap(), Vec::<u8>::new());
+        assert!(matches!(read_capped(&data[..], 19_999).await, Err(crate::jobs::WarmExecError::OutputTooLarge)));
+        assert!(matches!(read_capped(&data[..], 0).await, Err(crate::jobs::WarmExecError::OutputTooLarge)));
+        // An endless reader is cut off at the cap (never buffered without bound).
+        let r = tokio::io::repeat(1u8);
+        assert!(matches!(read_capped(r, 100_000).await, Err(crate::jobs::WarmExecError::OutputTooLarge)));
+    }
+
+    #[test]
+    fn warm_pod_of_maps_phase_labels_and_deletion() {
+        let p: Pod = serde_json::from_value(json!({
+            "metadata": {"name": "p", "creationTimestamp": "2026-11-26T10:00:00Z",
+                "labels": {"kubeclaw.io/warm-id": "00000000-0000-0000-0000-000000000007"},
+                "deletionTimestamp": "2026-11-26T11:00:00Z"},
+            "status": {"phase": "Running"}
+        }))
+        .unwrap();
+        let w = warm_pod_of(&p);
+        assert_eq!(w.phase, crate::jobs::WarmPhase::Running);
+        assert_eq!(w.warm_id, Some(uuid::Uuid::from_u128(7)));
+        assert!(w.deleting);
+        assert_eq!(w.created.to_rfc3339(), "2026-11-26T10:00:00+00:00");
+        let q: Pod = serde_json::from_value(json!({"metadata": {"name": "q", "labels": {"kubeclaw.io/warm-id": "nope"}}})).unwrap();
+        let w = warm_pod_of(&q);
+        assert_eq!((w.phase, w.warm_id, w.deleting), (crate::jobs::WarmPhase::Unknown, None, false));
+    }
+
+    #[tokio::test]
+    async fn warm_pod_calls_hit_the_namespaced_pod_api() {
+        use super::background_tests::{path_of, route_client, runner, status_json};
+        use crate::jobs::JobRunner;
+        let not_found = json!({"apiVersion": "v1", "kind": "Status", "status": "Failure", "reason": "NotFound", "code": 404, "message": "pods \"gone\" not found"}).to_string();
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/namespaces/kubeclaw/pods") => (201, json!({"metadata": {"name": "kc-warm-1"}}).to_string()),
+            ("DELETE", p) if p.ends_with("/pods/gone") => (404, not_found.clone()),
+            ("GET", p) if p.ends_with("/pods/gone") => (404, not_found.clone()),
+            ("DELETE", p) if p.ends_with("/pods/there") => (200, json!({"metadata": {"name": "there"}}).to_string()),
+            ("GET", p) if p.ends_with("/pods/there") => (200, json!({"metadata": {"name": "there"}, "status": {"phase": "Running"}}).to_string()),
+            ("GET", p) if p.ends_with("/pods/pending") => (200, json!({"metadata": {"name": "pending"}, "status": {"phase": "Failed"}}).to_string()),
+            ("GET", p) if p.ends_with("/pods") => (200, json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [
+                {"metadata": {"name": "a", "creationTimestamp": "2026-11-26T10:00:00Z", "labels": {"kubeclaw.io/warm-id": "00000000-0000-0000-0000-000000000007"}}, "status": {"phase": "Pending"}}
+            ]}).to_string()),
+            _ => (404, status_json(404)),
+        });
+        let r = runner(client);
+        assert!(!r.warm_available(), "unavailable until the probe allowed it");
+        r.warm_start(&spec(SandboxNetwork::Broker)).await.unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            let (_, _, body) = seen.iter().find(|(m, _, _)| m == "POST").unwrap();
+            let pod: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(pod["kind"], "Pod");
+            assert_eq!(pod["metadata"]["labels"]["kubeclaw.io/warm"], "true");
+        }
+        r.warm_delete("there").await.unwrap();
+        r.warm_delete("gone").await.unwrap();
+        {
+            let seen = seen.lock().unwrap();
+            let (_, p, body) = seen.iter().find(|(m, p, _)| m == "DELETE" && p.contains("/pods/there")).unwrap();
+            let v: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(v["gracePeriodSeconds"], 5, "{p}");
+        }
+        assert!(r.warm_pod_exists("there").await.unwrap());
+        assert!(!r.warm_pod_exists("gone").await.unwrap());
+        r.warm_wait_running("there", Duration::from_secs(2)).await.unwrap();
+        assert!(r.warm_wait_running("pending", Duration::from_secs(2)).await.is_err(), "Failed ends the wait");
+        let pods = r.warm_pods().await.unwrap();
+        assert_eq!(pods.len(), 1);
+        assert_eq!(pods[0].phase, crate::jobs::WarmPhase::Pending);
+        let seen = seen.lock().unwrap();
+        let list = seen.iter().find(|(m, p, _)| m == "GET" && p.contains("labelSelector")).expect("a label-selected list");
+        assert!(list.1.contains("kubeclaw.io%2Fsource%3Dsandbox%2Ckubeclaw.io%2Fwarm%3Dtrue") || list.1.contains("kubeclaw.io/source=sandbox,kubeclaw.io/warm=true"), "{}", list.1);
+    }
+
+    #[tokio::test]
+    async fn the_probe_caches_the_access_review_answer() {
+        use super::background_tests::{path_of, route_client, runner};
+        use crate::jobs::JobRunner;
+        for allowed in [true, false] {
+            let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+                ("POST", p) if p.ends_with("/selfsubjectaccessreviews") => (201, json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "metadata": {}, "spec": {}, "status": {"allowed": allowed}}).to_string()),
+                _ => (500, String::new()),
+            });
+            let r = runner(client);
+            assert_eq!(r.probe_warm_exec().await, allowed);
+            assert_eq!(r.warm_available(), allowed);
+            let seen = seen.lock().unwrap();
+            let body: Value = serde_json::from_slice(&seen[0].2).unwrap();
+            assert_eq!(body["spec"]["resourceAttributes"], json!({"namespace": "kubeclaw", "verb": "create", "resource": "pods", "subresource": "exec"}));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_runner_methods_refuse_and_the_fake_keeps_state() {
+        use crate::jobs::{DisabledJobRunner, FakeJobRunner, JobRunner, WarmExecError};
+        let d = DisabledJobRunner;
+        let s = spec(SandboxNetwork::None);
+        assert!(!d.warm_available());
+        assert!(d.warm_start(&s).await.unwrap_err().to_string().contains("warm sandboxes are not available"));
+        assert!(d.warm_pods().await.is_err() && d.warm_delete("p").await.is_err() && d.warm_pod_exists("p").await.is_err());
+        assert!(matches!(d.warm_exec("p", vec![], Duration::from_secs(1), 10).await, Err(WarmExecError::Connection(_))));
+
+        let f = FakeJobRunner::new(Default::default());
+        assert!(f.warm_available());
+        f.warm_start(&s).await.unwrap();
+        f.warm_wait_running("kc-warm-1", Duration::from_secs(1)).await.unwrap();
+        assert!(f.warm_pod_exists("kc-warm-1").await.unwrap());
+        assert_eq!(f.warm_pods().await.unwrap().len(), 1);
+        let out = f.warm_exec("kc-warm-1", br#"{"v":1,"argv":["/bin/ls","/work"]}"#.to_vec(), Duration::from_secs(1), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["content"][0]["text"], "/bin/ls /work");
+        assert_eq!(v["_meta"]["kubeclaw/exec"]["exit_code"], 0);
+        f.script_warm_exec(Err(WarmExecError::Deadline));
+        assert!(matches!(f.warm_exec("kc-warm-1", vec![], Duration::from_secs(1), 4096).await, Err(WarmExecError::Deadline)));
+        assert!(matches!(f.warm_exec("kc-warm-1", br#"{"argv":["a"]}"#.to_vec(), Duration::from_secs(1), 5).await, Err(WarmExecError::OutputTooLarge)));
+        assert_eq!((f.warm_starts(), f.warm_execs()), (1, 3));
+        f.warm_delete("kc-warm-1").await.unwrap();
+        f.warm_delete("kc-warm-1").await.unwrap();
+        assert_eq!((f.warm_deletes(), f.warm_pod_exists("kc-warm-1").await.unwrap()), (2, false));
+        f.set_warm_start_fails(true);
+        assert!(f.warm_start(&s).await.is_err());
+        f.set_warm_start_fails(false);
+        f.set_warm_wait_fails(true);
+        f.warm_start(&s).await.unwrap();
+        assert!(f.warm_wait_running("kc-warm-1", Duration::from_secs(1)).await.is_err());
     }
 }

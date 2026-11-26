@@ -5,6 +5,7 @@
 //! only reachable by actually waiting out a real deadline.
 
 use super::{
+    WarmExecError, WarmPhase, WarmPod, WarmPodSpec,
     BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, ServiceGrant,
     StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
@@ -89,6 +90,47 @@ struct Bg {
     deleted: Vec<TaskId>,
 }
 
+/// One in-memory warm pod of the fake.
+#[derive(Debug, Clone)]
+pub struct FakeWarmPod {
+    pub spec: WarmPodSpec,
+    pub phase: WarmPhase,
+    pub created: chrono::DateTime<chrono::Utc>,
+    pub deleting: bool,
+}
+
+/// The fake's warm state: pods by name, counters, scripts and failure toggles.
+#[derive(Default)]
+struct Warm {
+    pods: HashMap<String, FakeWarmPod>,
+    starts: usize,
+    deletes: usize,
+    /// (pod, the spec bytes written to stdin, in order).
+    execs: Vec<(String, Vec<u8>)>,
+    exec_script: VecDeque<Result<Vec<u8>, WarmExecError>>,
+    fail_start: bool,
+    fail_wait: bool,
+    unavailable: bool,
+}
+
+/// A valid executor result line: the argv of the v1 spec echoed as text, exit 0 (the shape `crates/exec` prints).
+pub fn echo_exec_result(spec: &[u8]) -> Vec<u8> {
+    let argv = serde_json::from_slice::<serde_json::Value>(spec)
+        .ok()
+        .and_then(|v| v.get("argv").and_then(|a| a.as_array()).cloned())
+        .map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let mut line = serde_json::json!({
+        "content": [{"type": "text", "text": argv}],
+        "isError": false,
+        "_meta": {"kubeclaw/exec": {"exit_code": 0, "timed_out": false}}
+    })
+    .to_string()
+    .into_bytes();
+    line.push(b'\n');
+    line
+}
+
 /// A scriptable in-memory `JobRunner`: `run` answers from `canned` results; the four background methods answer from
 /// per-task scripts (the LAST scripted value repeats) and record every call, so integration tests assert against what the
 /// turn loop handed the runner with no cluster. Unscripted: start `Fed`, observe `Running{fed:true}`, delete `Deleted`,
@@ -125,9 +167,70 @@ pub struct FakeJobRunner {
     opens: HashMap<String, Arc<Gate>>,
     /// Per tool name: `run` stays in flight this long (after its rendezvous and gate) before it answers.
     holds: HashMap<String, std::time::Duration>,
+    /// Warm sandbox pods (W3/W4).
+    warm: Mutex<Warm>,
 }
 
 impl FakeJobRunner {
+    /// Scripts the next `warm_exec` result (consumed in order; once the queue is empty the default echoes the spec's argv).
+    pub fn script_warm_exec(&self, r: Result<Vec<u8>, WarmExecError>) {
+        self.warm.lock().unwrap().exec_script.push_back(r);
+    }
+    /// `warm_start` fails from now on (until reset).
+    pub fn set_warm_start_fails(&self, fail: bool) {
+        self.warm.lock().unwrap().fail_start = fail;
+    }
+    /// `warm_wait_running` fails from now on (until reset).
+    pub fn set_warm_wait_fails(&self, fail: bool) {
+        self.warm.lock().unwrap().fail_wait = fail;
+    }
+    /// What `warm_available` answers (default true).
+    pub fn set_warm_available(&self, available: bool) {
+        self.warm.lock().unwrap().unavailable = !available;
+    }
+    /// Test hook: sets a pod's phase (e.g. `Failed`, to exercise the sweep).
+    pub fn set_warm_phase(&self, pod: &str, phase: WarmPhase) {
+        if let Some(p) = self.warm.lock().unwrap().pods.get_mut(pod) {
+            p.phase = phase;
+        }
+    }
+    /// Test hook: backdates a pod's creation time.
+    pub fn set_warm_created(&self, pod: &str, created: chrono::DateTime<chrono::Utc>) {
+        if let Some(p) = self.warm.lock().unwrap().pods.get_mut(pod) {
+            p.created = created;
+        }
+    }
+    /// Test hook: adds a pod as if it had been created out of band (no start counted).
+    pub fn insert_warm_pod(&self, spec: WarmPodSpec, phase: WarmPhase, created: chrono::DateTime<chrono::Utc>) {
+        self.warm.lock().unwrap().pods.insert(spec.pod_name.clone(), FakeWarmPod { spec, phase, created, deleting: false });
+    }
+    /// Names of the pods that exist now, sorted.
+    pub fn warm_pod_names(&self) -> Vec<String> {
+        let mut v: Vec<String> = self.warm.lock().unwrap().pods.keys().cloned().collect();
+        v.sort();
+        v
+    }
+    /// The spec a pod was started from.
+    pub fn warm_pod_spec(&self, pod: &str) -> Option<WarmPodSpec> {
+        self.warm.lock().unwrap().pods.get(pod).map(|p| p.spec.clone())
+    }
+    /// Successful `warm_start` calls.
+    pub fn warm_starts(&self) -> usize {
+        self.warm.lock().unwrap().starts
+    }
+    /// `warm_delete` calls (including ones for pods that did not exist).
+    pub fn warm_deletes(&self) -> usize {
+        self.warm.lock().unwrap().deletes
+    }
+    /// `warm_exec` calls.
+    pub fn warm_execs(&self) -> usize {
+        self.warm.lock().unwrap().execs.len()
+    }
+    /// The (pod, stdin bytes) of every `warm_exec` call.
+    pub fn warm_exec_log(&self) -> Vec<(String, Vec<u8>)> {
+        self.warm.lock().unwrap().execs.clone()
+    }
+
     pub fn new(canned: HashMap<String, JobResult>) -> Self {
         FakeJobRunner {
             bg: Mutex::new(Bg::default()),
@@ -144,6 +247,7 @@ impl FakeJobRunner {
             waits: HashMap::new(),
             opens: HashMap::new(),
             holds: HashMap::new(),
+            warm: Mutex::new(Warm::default()),
         }
     }
 
@@ -346,6 +450,90 @@ impl FakeJobRunner {
 impl JobRunner for FakeJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
         crate::jobs::k8s::egress_gate_of(&self.egress.lock().unwrap(), tool)
+    }
+
+    async fn warm_start(&self, spec: &WarmPodSpec) -> anyhow::Result<()> {
+        crate::jobs::check_sandbox_row(&spec.tool, &ServiceGrant::default())?;
+        self.require_sandbox_ready(&spec.tool).await?;
+        let mut w = self.warm.lock().unwrap();
+        if w.fail_start {
+            anyhow::bail!("FakeJobRunner: warm_start is scripted to fail");
+        }
+        if w.pods.contains_key(&spec.pod_name) {
+            anyhow::bail!("FakeJobRunner: pod '{}' already exists", spec.pod_name);
+        }
+        w.starts += 1;
+        w.pods.insert(
+            spec.pod_name.clone(),
+            FakeWarmPod { spec: spec.clone(), phase: WarmPhase::Running, created: chrono::Utc::now(), deleting: false },
+        );
+        Ok(())
+    }
+
+    async fn warm_wait_running(&self, pod: &str, _timeout: std::time::Duration) -> anyhow::Result<()> {
+        let w = self.warm.lock().unwrap();
+        if w.fail_wait {
+            anyhow::bail!("FakeJobRunner: warm_wait_running is scripted to fail");
+        }
+        match w.pods.get(pod).map(|p| p.phase) {
+            Some(WarmPhase::Running) => Ok(()),
+            Some(ph) => anyhow::bail!("FakeJobRunner: pod '{pod}' is {ph:?}"),
+            None => anyhow::bail!("FakeJobRunner: no pod '{pod}'"),
+        }
+    }
+
+    async fn warm_exec(
+        &self,
+        pod: &str,
+        spec: Vec<u8>,
+        _deadline: std::time::Duration,
+        cap: usize,
+    ) -> Result<Vec<u8>, WarmExecError> {
+        let mut w = self.warm.lock().unwrap();
+        w.execs.push((pod.to_string(), spec.clone()));
+        if !w.pods.contains_key(pod) {
+            return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no pod '{pod}'")));
+        }
+        let out = match w.exec_script.pop_front() {
+            Some(r) => r?,
+            None => echo_exec_result(&spec),
+        };
+        if out.len() > cap {
+            return Err(WarmExecError::OutputTooLarge);
+        }
+        Ok(out)
+    }
+
+    async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {
+        let mut w = self.warm.lock().unwrap();
+        w.deletes += 1;
+        w.pods.remove(pod);
+        Ok(())
+    }
+
+    async fn warm_pod_exists(&self, pod: &str) -> anyhow::Result<bool> {
+        Ok(self.warm.lock().unwrap().pods.contains_key(pod))
+    }
+
+    async fn warm_pods(&self) -> anyhow::Result<Vec<WarmPod>> {
+        let w = self.warm.lock().unwrap();
+        let mut v: Vec<WarmPod> = w
+            .pods
+            .values()
+            .map(|p| WarmPod {
+                name: p.spec.pod_name.clone(),
+                warm_id: Some(p.spec.warm_id),
+                created: p.created,
+                phase: p.phase,
+                deleting: p.deleting,
+            })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(v)
+    }
+
+    fn warm_available(&self) -> bool {
+        !self.warm.lock().unwrap().unavailable
     }
 
     async fn sandbox_network_ready(&self) -> bool {

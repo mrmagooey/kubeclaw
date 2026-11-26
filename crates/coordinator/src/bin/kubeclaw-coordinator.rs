@@ -552,21 +552,22 @@ async fn run_server_inner(
                 .context("building a Kubernetes client (reads in-cluster config or KUBECONFIG)")?;
             // The gateway's TokenReview client (the workload-identity exchange) shares the connection.
             let review_client = kube_client.clone();
+            let k8s_runner = K8sJobRunner::new(
+                kube_client,
+                config.namespace.clone(),
+                keyring.clone(),
+                catalog.clone(),
+                config.restricted_dns_ip.clone(),
+                config.workspace_init_image.clone(),
+            )
+            .with_scratch_max_mib(config.background.scratch_max_mib)
+            .with_shm_max_mib(config.background.shm_max_mib)
+            .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
+            .with_egress_profiles(egress_profiles.clone());
+            // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
+            k8s_runner.probe_warm_exec().await;
             (
-                Arc::new(
-                    K8sJobRunner::new(
-                        kube_client,
-                        config.namespace.clone(),
-                        keyring.clone(),
-                        catalog.clone(),
-                        config.restricted_dns_ip.clone(),
-                        config.workspace_init_image.clone(),
-                    )
-                    .with_scratch_max_mib(config.background.scratch_max_mib)
-                    .with_shm_max_mib(config.background.shm_max_mib)
-                    .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
-                    .with_egress_profiles(egress_profiles.clone()),
-                ),
+                Arc::new(k8s_runner),
                 Arc::new(
                     kubeclaw_coordinator::gateway::token_review::K8sTokenReviewer::new(
                         review_client,
