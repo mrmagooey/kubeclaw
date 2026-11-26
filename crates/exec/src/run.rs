@@ -81,6 +81,28 @@ pub fn silence_stdio() {
     }
 }
 
+/// Take the pending termination signal, if any (clears it).
+pub fn take_signal() -> i32 {
+    PENDING_SIGNAL.swap(0, Ordering::SeqCst)
+}
+
+/// Reap every exited child without blocking; returns how many were reaped.
+pub fn reap_all() -> usize {
+    let mut n = 0;
+    loop {
+        let mut st = 0;
+        // SAFETY: waitpid with a valid out pointer.
+        let r = unsafe { libc::waitpid(-1, &mut st, libc::WNOHANG) };
+        if r > 0 {
+            n += 1;
+        } else if r < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            return n;
+        }
+    }
+}
+
 pub fn signalled() -> bool {
     PENDING_SIGNAL.load(Ordering::SeqCst) != 0
 }
@@ -239,7 +261,7 @@ fn reap(child: i32, status_out: &mut Option<i32>) -> Reaped {
 }
 
 /// SIGKILL every process whose parent is us (escaped descendants adopted as subreaper or PID 1).
-fn kill_adopted() {
+pub fn kill_adopted() {
     let me = std::process::id();
     // Only trust /proc when it is this PID namespace's procfs (a container may mount the host's).
     let own = std::fs::read_link("/proc/self")
