@@ -11,6 +11,5 @@ name = "kubeclaw-exec"
 path = "src/main.rs"
 
 [dependencies]
-serde = { workspace = true }
 serde_json = { workspace = true }
 libc = "0.2"

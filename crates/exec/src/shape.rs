@@ -139,13 +139,19 @@ fn finish(text: String, is_error: bool, meta: Option<Value>) -> String {
 
 /// An `isError` result for a spec this executor cannot run.
 pub fn version_mismatch(v: &str) -> String {
-    finish(
-        format!(
-            "the executor in the install image does not understand spec v{v} (coordinator and install image versions differ)"
-        ),
-        true,
-        None,
-    )
+    error_result(format!(
+        "the executor in the install image does not understand spec v{v} (coordinator and install image versions differ)"
+    ))
+}
+
+/// A termination signal arrived before anything was started.
+pub fn cancelled() -> String {
+    error_result("cancelled before start".into())
+}
+
+fn error_result(text: String) -> String {
+    let meta = json!({"exit_code":null,"signal":null,"timed_out":false,"stdout_truncated":false,"duration_ms":0});
+    finish(text, true, Some(meta))
 }
 
 pub fn spawn_failure(argv0: &str, err: &str, duration_ms: u64) -> String {
@@ -216,8 +222,11 @@ pub fn result_line(o: &Outcome, mut out: Parts, err: &Parts) -> String {
         if line.len() <= LINE_MAX || (out.head.is_empty() && out.tail.is_empty()) {
             return line;
         }
-        // Control characters encode as 6 bytes; cut at least 1/6 of the excess (rounded up) each round.
-        out.shrink_head(((line.len() - LINE_MAX) / 6).max(1024));
+        // Cut the whole excess in encoded terms, converted to raw bytes with this text's own expansion
+        // ratio (control characters encode as 6 bytes), then measure again.
+        let raw = (out.head.len() + out.tail.len()).max(1);
+        let excess = line.len() - LINE_MAX;
+        out.shrink_head((excess as u128 * raw as u128 / line.len() as u128) as usize + 16);
     }
 }
 
@@ -386,6 +395,8 @@ mod tests {
     fn version_mismatch_message() {
         let v = parse(&version_mismatch("7"));
         assert_eq!(v["isError"], true);
+        assert_eq!(v["_meta"]["kubeclaw/exec"]["timed_out"], false);
+        assert!(v["_meta"]["kubeclaw/exec"]["exit_code"].is_null());
         assert_eq!(
             text(&v),
             "the executor in the install image does not understand spec v7 (coordinator and install image versions differ)"

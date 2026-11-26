@@ -348,7 +348,7 @@ fn child_cannot_reach_the_result_stream_through_proc() {
     // The executor's own fds 1 and 2 are /dev/null; the child sees only pipes.
     let v = run_spec(&spec(&["/bin/sh", "-c", "ls -l /proc/$PPID/fd/1 /proc/$PPID/fd/2 2>&1; echo '{\"forged\":1}' > /proc/$PPID/fd/1"], json!({})));
     let t = text(&v);
-    assert!(t.contains("/dev/null"), "{t}");
+    assert!(t.contains("Permission denied"), "{t}");
     assert!(v.get("forged").is_none());
 }
 
@@ -480,4 +480,85 @@ fn pid1_reaps_orphans_and_the_group() {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(text(&v), "started\n");
+}
+
+fn wait_for_file(p: &std::path::Path) -> String {
+    let t0 = Instant::now();
+    loop {
+        if let Ok(s) = std::fs::read_to_string(p) {
+            if s.ends_with('\n') {
+                return s;
+            }
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(10),
+            "timed out waiting for {}",
+            p.display()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn child_cannot_write_to_any_executor_fd() {
+    // run_raw asserts the output is exactly one line; a forged line written to the private result fd
+    // (or any other) through /proc would break that.
+    let script = "i=3; while [ $i -le 64 ]; do echo '{\"forged\":1}' > /proc/$PPID/fd/$i 2>/dev/null; i=$((i+1)); done; echo finished";
+    let v = run_spec(&spec(&["/bin/sh", "-c", script], json!({})));
+    assert_eq!(text(&v), "finished\n");
+    assert!(v.get("forged").is_none());
+}
+
+#[test]
+fn broken_result_pipe_kills_the_group() {
+    let dir = std::env::temp_dir().join(format!("kc-exec-brk-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("pid");
+    let script = format!("echo $$ > {}; exec sleep 300", pidfile.display());
+    let mut c = Command::new(BIN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin
+        .take()
+        .unwrap()
+        .write_all(
+            spec(&["/bin/sh", "-c", &script], json!({}))
+                .to_string()
+                .as_bytes(),
+        )
+        .unwrap();
+    let pid: i32 = wait_for_file(&pidfile).trim().parse().unwrap();
+    drop(c.stdout.take());
+    let t0 = Instant::now();
+    c.wait().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!alive(pid));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn escaped_writer_cannot_hold_the_drain_forever() {
+    let dir = std::env::temp_dir().join(format!("kc-exec-esc-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let pidfile = dir.join("pid");
+    let script = format!(
+        "setsid sh -c 'echo $$ > {}; while :; do echo x; sleep 0.05; done' & sleep 0.5; echo parent-done",
+        pidfile.display()
+    );
+    let started = Instant::now();
+    let v = run_spec(&spec(&["/bin/sh", "-c", &script], json!({})));
+    let took = started.elapsed();
+    let pid: i32 = std::fs::read_to_string(&pidfile)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // SAFETY: cleaning up our own test process.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    assert!(text(&v).contains("parent-done\n"));
+    assert!(took < Duration::from_secs(5), "{took:?}");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -7,7 +7,6 @@ mod run;
 mod shape;
 mod spec;
 
-use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 
@@ -57,11 +56,23 @@ fn install(dest: &str) -> ExitCode {
 }
 
 fn exec_stdin() -> ExitCode {
-    let mut input = Vec::new();
-    if let Err(e) = std::io::stdin().lock().read_to_end(&mut input) {
-        eprintln!("kubeclaw-exec: cannot read the spec from stdin: {e}");
-        return ExitCode::from(1);
-    }
+    run::harden();
+    run::install_handlers();
+    let out = match run::private_stdout() {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("kubeclaw-exec: cannot set up output: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let input = match run::read_stdin() {
+        Ok(Some(i)) => i,
+        Ok(None) => return cancelled(out),
+        Err(e) => {
+            eprintln!("kubeclaw-exec: cannot read the spec from stdin: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let parsed = match spec::parse(&input) {
         Ok(p) => p,
         Err(e) => {
@@ -70,17 +81,19 @@ fn exec_stdin() -> ExitCode {
         }
     };
     drop(input);
-    let out = match run::detach_stdio() {
-        Ok(fd) => fd,
-        Err(e) => {
-            eprintln!("kubeclaw-exec: cannot set up output: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    run::silence_stdio();
+    if run::signalled() {
+        return cancelled(out);
+    }
     let line = match parsed {
         spec::Parsed::UnknownVersion(v) => shape::version_mismatch(&v),
-        spec::Parsed::Spec(s) => run::run(&s),
+        spec::Parsed::Spec(s) => run::run(&s, &out),
     };
     run::emit(out, &line);
+    ExitCode::SUCCESS
+}
+
+fn cancelled(out: std::os::fd::OwnedFd) -> ExitCode {
+    run::emit(out, &shape::cancelled());
     ExitCode::SUCCESS
 }

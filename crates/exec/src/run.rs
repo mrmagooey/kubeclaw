@@ -3,7 +3,7 @@
 use crate::shape::{self, Capture, Outcome, TAIL_BYTES};
 use crate::spec::Spec;
 use std::io;
-use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -18,7 +18,7 @@ extern "C" fn on_signal(sig: libc::c_int) {
     PENDING_SIGNAL.store(sig, Ordering::SeqCst);
 }
 
-fn install_handlers() {
+pub fn install_handlers() {
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
         // SAFETY: plain sigaction with an async-signal-safe handler (one atomic store); no SA_RESTART so
         // poll() is interrupted.
@@ -32,24 +32,79 @@ fn install_handlers() {
     }
 }
 
-/// Keep a private (close-on-exec) duplicate of our stdout for the result, then point fds 1 and 2 at
-/// /dev/null so nothing a child does through /proc/<pid>/fd can reach the log stream.
-pub fn detach_stdio() -> io::Result<OwnedFd> {
-    // SAFETY: fcntl/open/dup2 on fds we own.
+/// Not dumpable: same-uid processes (the child) cannot open /proc/<executor>/fd/*, so they cannot reach the
+/// private result fd. A child's own execve resets its dumpable flag.
+pub fn harden() {
+    // SAFETY: prctl with integer arguments.
+    unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+}
+
+/// A private (close-on-exec) duplicate of our stdout, for the result.
+pub fn private_stdout() -> io::Result<OwnedFd> {
+    // SAFETY: fcntl on fd 1.
     unsafe {
         let private = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 10);
         if private < 0 {
             return Err(io::Error::last_os_error());
         }
-        let private = OwnedFd::from_raw_fd(private);
+        Ok(OwnedFd::from_raw_fd(private))
+    }
+}
+
+/// Point fds 1 and 2 at /dev/null so nothing a child does through /proc/<pid>/fd can reach the log stream.
+pub fn silence_stdio() {
+    // SAFETY: open/dup2/close on fds we own.
+    unsafe {
         let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
-        if null < 0 {
-            return Err(io::Error::last_os_error());
+        if null >= 0 {
+            libc::dup2(null, 1);
+            libc::dup2(null, 2);
+            libc::close(null);
         }
-        libc::dup2(null, 1);
-        libc::dup2(null, 2);
-        libc::close(null);
-        Ok(private)
+    }
+}
+
+pub fn signalled() -> bool {
+    PENDING_SIGNAL.load(Ordering::SeqCst) != 0
+}
+
+/// Read all of stdin, giving up (None) as soon as a termination signal arrives.
+pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        if signalled() {
+            return Ok(None);
+        }
+        let mut pf = libc::pollfd {
+            fd: 0,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let n = unsafe { libc::poll(&mut pf, 1, 100) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            continue;
+        }
+        // SAFETY: read into a local buffer.
+        let r = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
+        match r {
+            0 => return Ok(Some(data)),
+            r if r > 0 => data.extend_from_slice(&buf[..r as usize]),
+            _ => {
+                let e = io::Error::last_os_error();
+                if e.kind() != io::ErrorKind::Interrupted && e.kind() != io::ErrorKind::WouldBlock {
+                    return Err(e);
+                }
+            }
+        }
     }
 }
 
@@ -143,6 +198,9 @@ struct Pipes {
     err: RawFd,
     input: Vec<u8>,
     written: usize,
+    result: RawFd,
+    /// The reader of the result stream went away.
+    broken: bool,
 }
 
 impl Pipes {
@@ -178,7 +236,15 @@ impl Pipes {
             });
             which.push(2);
         }
-        if fds.is_empty() {
+        if self.result >= 0 {
+            fds.push(libc::pollfd {
+                fd: self.result,
+                events: 0,
+                revents: 0,
+            });
+            which.push(3);
+        }
+        if fds.iter().all(|f| f.fd == self.result) {
             std::thread::sleep(Duration::from_millis(timeout_ms as u64));
             return false;
         }
@@ -193,6 +259,7 @@ impl Pipes {
                 continue;
             }
             match w {
+                3 => self.broken = true,
                 0 => {
                     if pf.revents & (libc::POLLERR | libc::POLLHUP) != 0 {
                         close(&mut self.stdin);
@@ -239,7 +306,7 @@ impl Pipes {
 }
 
 /// Run the spec; returns the one-line JSON result.
-pub fn run(spec: &Spec) -> String {
+pub fn run(spec: &Spec, result_fd: &OwnedFd) -> String {
     let started = Instant::now();
     let ms = |s: Instant| s.elapsed().as_millis() as u64;
     let argv0 = &spec.argv[0];
@@ -268,7 +335,6 @@ pub fn run(spec: &Spec) -> String {
         }
     }
 
-    install_handlers();
     let mut cmd = Command::new(argv0);
     cmd.arg0(argv0).args(&spec.argv[1..]);
     if let Some(cwd) = &spec.cwd {
@@ -305,6 +371,8 @@ pub fn run(spec: &Spec) -> String {
             .unwrap_or(-1),
         input: spec.stdin.clone().unwrap_or_default().into_bytes(),
         written: 0,
+        result: result_fd.as_raw_fd(),
+        broken: false,
     };
     drop(child); // no wait on drop; we use waitpid directly
     for fd in [pipes.stdin, pipes.out, pipes.err] {
@@ -324,6 +392,12 @@ pub fn run(spec: &Spec) -> String {
     let mut killed = false;
     while status.is_none() {
         pipes.service(TICK_MS, &mut out, &mut err);
+        if pipes.broken {
+            // Nobody can read the result: do not leave the call running.
+            killpg(pid, libc::SIGKILL);
+            reap(pid, pid1, &mut status);
+            std::process::exit(0);
+        }
         reap(pid, pid1, &mut status);
         if status.is_some() {
             break;
@@ -365,8 +439,12 @@ pub fn run(spec: &Spec) -> String {
     }
     // Drain what the child wrote; stop when the pipes close or stay quiet (a process that escaped the
     // group may still hold them).
-    let mut idle = Instant::now();
-    while pipes.open() && idle.elapsed() < Duration::from_millis(300) {
+    let drain_start = Instant::now();
+    let mut idle = drain_start;
+    while pipes.open()
+        && idle.elapsed() < Duration::from_millis(300)
+        && drain_start.elapsed() < Duration::from_secs(2)
+    {
         if pipes.service(50, &mut out, &mut err) {
             idle = Instant::now();
         }
