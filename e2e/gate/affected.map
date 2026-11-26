@@ -9,8 +9,9 @@ e2e/tests/support/* @full
 e2e/gate.sh @none
 e2e/gate/* @none
 ~e2e/*.sh install_e2e harness_safety keyring_adoption
-e2e/images.Dockerfile install_e2e harness_safety exec_templates
+e2e/images.Dockerfile install_e2e harness_safety exec_templates sandbox_exec
 e2e/manifests/* install_e2e harness_safety
+e2e/manifests/kustomization.yaml sandbox_exec
 e2e/manifests/fake-llm.yaml turn context findings websocket
 e2e/manifests/capability-*.yaml capability capability_conformance capability_credentials hook_extensions guard_hooks mandatory_hook_scope capability_tools
 e2e/manifests/vault.yaml secret_backends
@@ -85,7 +86,7 @@ reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel at
 reference/echo-args/* exec_templates
 crates/exec/* exec_templates
 crates/coordinator/src/jobs/exec_template.rs exec_templates
-crates/coordinator/src/jobs/k8s.rs exec_templates
+crates/coordinator/src/jobs/k8s.rs exec_templates sandbox_exec
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
@@ -97,3 +98,7 @@ crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
 crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
+crates/coordinator/src/turn/sandbox.rs sandbox_exec
+crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec
+crates/store/src/sandbox.rs sandbox_exec
+deploy/base/networkpolicy.yaml sandbox_exec
