@@ -241,6 +241,13 @@ fn reap(child: i32, status_out: &mut Option<i32>) -> Reaped {
 /// SIGKILL every process whose parent is us (escaped descendants adopted as subreaper or PID 1).
 fn kill_adopted() {
     let me = std::process::id();
+    // Only trust /proc when it is this PID namespace's procfs (a container may mount the host's).
+    let own = std::fs::read_link("/proc/self")
+        .ok()
+        .and_then(|l| l.to_str().and_then(|n| n.parse::<u32>().ok()));
+    if own != Some(me) {
+        return;
+    }
     let Ok(dir) = std::fs::read_dir("/proc") else {
         return;
     };
@@ -260,6 +267,19 @@ fn kill_adopted() {
             // SAFETY: kill(2).
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
+    }
+}
+
+/// Kill and reap everything left of the call (escaped trees included) for up to a second; `pause` waits a
+/// moment between rounds.
+fn sweep(pid: i32, status: &mut Option<i32>, mut pause: impl FnMut(())) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        kill_adopted();
+        if matches!(reap(pid, status), Reaped::NoChildren) || Instant::now() >= deadline {
+            return;
+        }
+        pause(());
     }
 }
 
@@ -470,7 +490,9 @@ pub fn run(mut spec: Spec, result_fd: &OwnedFd) -> String {
         if pipes.broken {
             // Nobody can read the result: do not leave the call running.
             killpg(pid, libc::SIGKILL);
-            kill_adopted();
+            sweep(pid, &mut status, |_| {
+                std::thread::sleep(Duration::from_millis(5))
+            });
             std::process::exit(0);
         }
         reap(pid, &mut status);
@@ -496,14 +518,9 @@ pub fn run(mut spec: Spec, result_fd: &OwnedFd) -> String {
     }
     // The direct child is gone: nothing else in its group may outlive the call.
     killpg(pid, libc::SIGKILL);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        kill_adopted();
-        if matches!(reap(pid, &mut status), Reaped::NoChildren) || Instant::now() >= deadline {
-            break;
-        }
+    sweep(pid, &mut status, |_| {
         pipes.service(5, &mut out, &mut err);
-    }
+    });
     // Drain what the child wrote; stop when the pipes close or stay quiet (a process that escaped the
     // group may still hold them).
     let drain_start = Instant::now();

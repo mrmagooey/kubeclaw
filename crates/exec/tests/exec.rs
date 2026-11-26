@@ -404,6 +404,8 @@ fn huge_output_is_capped_and_line_is_bounded() {
 
 #[test]
 fn timeout_kills_the_whole_group() {
+    // The real timeout path with a generous value: the script's readiness is awaited before the outcome is
+    // checked, so shell startup cannot race the timeout.
     let sc = Scratch::new("to");
     let (f, tmp) = (sc.path("pids"), sc.path("pids.tmp"));
     let script = format!(
@@ -411,17 +413,20 @@ fn timeout_kills_the_whole_group() {
         t = tmp.display(),
         f = f.display()
     );
-    let started = Instant::now();
-    let v = run_spec(&spec(
+    let c = spawn_exec(&spec(
         &["/bin/sh", "-c", &script],
-        json!({"timeout_ms": 3000}),
+        json!({"timeout_ms": 8000}),
     ));
-    assert!(started.elapsed() < Duration::from_secs(20));
+    wait_for_file(&f);
+    let started = Instant::now();
+    let o = c.wait_with_output().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(25));
+    let v: Value = serde_json::from_slice(&o.stdout).unwrap();
     assert_eq!(v["isError"], true);
-    assert!(text(&v).starts_with("timed out after 3 s"), "{}", text(&v));
+    assert!(text(&v).starts_with("timed out after 8 s"), "{}", text(&v));
     assert_eq!(meta(&v)["timed_out"], true);
     let pids = sc.pids("pids");
-    assert_eq!(pids.len(), 2, "script did not start in time");
+    assert_eq!(pids.len(), 2);
     assert_gone(&pids);
 }
 
