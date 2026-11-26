@@ -5621,6 +5621,7 @@ mod claims_site_tests {
 
     fn gated_source() -> ToolSource {
         ToolSource::Registry(crate::jobs::ToolManifestRow {
+                                 sandbox: None,
             requires_approval: true,
             parallel_safe: false,
             user_services: false,
@@ -5946,6 +5947,7 @@ mod claims_site_tests {
         timeout: i32,
     ) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
+            sandbox: None,
             requires_approval: false,
             parallel_safe: false,
             user_services: false,
