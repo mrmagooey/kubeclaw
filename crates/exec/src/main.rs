@@ -2,6 +2,7 @@
 //!
 //!   kubeclaw-exec install <dest>   copy this binary to <dest> (mode 0555)
 //!   kubeclaw-exec serve            long-lived warm-sandbox main process: kill and reap escaped leftovers
+//!   kubeclaw-exec line             like the bare form, but the spec is one line (newline-terminated); stdin need not reach EOF
 //!   kubeclaw-exec                  read one JSON spec on stdin, run it, print one JSON result line
 
 mod run;
@@ -12,12 +13,13 @@ mod spec;
 use std::os::unix::fs::PermissionsExt;
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: kubeclaw-exec [install <dest> | serve]\n  (no arguments)  read one JSON spec on stdin and run it\n  install <dest>  copy this executable to <dest> with mode 0555\n  serve           run as a warm sandbox's main process until SIGTERM/SIGINT";
+const USAGE: &str = "usage: kubeclaw-exec [install <dest> | serve | line]\n  (no arguments)  read one JSON spec on stdin and run it\n  install <dest>  copy this executable to <dest> with mode 0555\n  line            read one JSON spec line on stdin (up to the first newline) and run it\n  serve           run as a warm sandbox's main process until SIGTERM/SIGINT";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
-        None => exec_stdin(),
+        None => exec_stdin(false),
+        Some("line") if args.len() == 1 => exec_stdin(true),
         Some("install") if args.len() == 2 => install(&args[1]),
         Some("serve") if args.len() == 1 => serve::main(),
         Some(_) => {
@@ -58,7 +60,7 @@ fn install(dest: &str) -> ExitCode {
     }
 }
 
-fn exec_stdin() -> ExitCode {
+fn exec_stdin(line: bool) -> ExitCode {
     run::harden();
     run::install_handlers();
     let out = match run::private_stdout() {
@@ -68,7 +70,8 @@ fn exec_stdin() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let input = match run::read_stdin() {
+    let read = if line { run::read_stdin_line() } else { run::read_stdin() };
+    let input = match read {
         Ok(Some(i)) => i,
         Ok(None) => return cancelled(out),
         Err(e) => {

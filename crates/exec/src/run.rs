@@ -115,6 +115,16 @@ pub fn signalled() -> bool {
 
 /// Read all of stdin, giving up (None) as soon as a termination signal arrives.
 pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
+    read_input(false)
+}
+
+/// Read stdin up to and including the first newline (returned without it), without waiting for EOF.
+/// EOF before a newline is an error, like any unreadable spec.
+pub fn read_stdin_line() -> io::Result<Option<Vec<u8>>> {
+    read_input(true)
+}
+
+fn read_input(line: bool) -> io::Result<Option<Vec<u8>>> {
     let mut data = Vec::new();
     let mut buf = [0u8; 65536];
     loop {
@@ -141,9 +151,25 @@ pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
         // SAFETY: read into a local buffer.
         let r = unsafe { libc::read(0, buf.as_mut_ptr().cast(), buf.len()) };
         match r {
+            0 if line => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "stdin ended before the spec line's newline",
+                ))
+            }
             0 => return Ok(Some(data)),
             r if r > 0 => {
-                data.extend_from_slice(&buf[..r as usize]);
+                let chunk = &buf[..r as usize];
+                if line {
+                    if let Some(i) = chunk.iter().position(|&b| b == b'\n') {
+                        data.extend_from_slice(&chunk[..i]);
+                        if data.len() > SPEC_MAX_BYTES {
+                            return Err(io::Error::other("spec document exceeds 64 MiB"));
+                        }
+                        return Ok(Some(data));
+                    }
+                }
+                data.extend_from_slice(chunk);
                 if data.len() > SPEC_MAX_BYTES {
                     return Err(io::Error::other("spec document exceeds 64 MiB"));
                 }

@@ -1682,6 +1682,18 @@ impl ReadyCache {
 }
 
 /// W4: reads `r` to EOF, failing with `OutputTooLarge` as soon as more than `cap` bytes arrived (the rest is never buffered).
+/// The wire form of a v1 spec for `kubeclaw-exec line`: exactly one line. A trailing newline is normalised;
+/// a newline inside is refused (compact serde_json never emits one: it escapes `\n` in strings).
+pub(crate) fn warm_exec_line(spec: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let body = spec.strip_suffix(b"\n").unwrap_or(spec);
+    if body.contains(&b'\n') {
+        anyhow::bail!("the exec spec must be one compact JSON line");
+    }
+    let mut v = body.to_vec();
+    v.push(b'\n');
+    Ok(v)
+}
+
 pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
     use tokio::io::AsyncReadExt;
     let mut out = Vec::new();
@@ -2799,17 +2811,21 @@ impl JobRunner for K8sJobRunner {
                 .stderr(false)
                 .tty(false);
             let mut attached = pods
-                .exec(pod, [format!("{EXEC_MOUNT_PATH}/exec")], &ap)
+                .exec(pod, [format!("{EXEC_MOUNT_PATH}/exec"), "line".to_string()], &ap)
                 .await
                 .map_err(|e| E::Connection(anyhow::Error::new(e).context("opening pods/exec")))?;
             let mut stdin = attached.stdin().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdin writer")))?;
+            let line = warm_exec_line(&spec).map_err(E::Connection)?;
             let stdout = attached.stdout().ok_or_else(|| E::Connection(anyhow::anyhow!("no stdout reader")))?;
             let status = attached.take_status().ok_or_else(|| E::Connection(anyhow::anyhow!("no status channel")))?;
             // Write and read concurrently: a program that answers before it has read everything must not stall on a full pipe.
+            // stdin is deliberately NOT shut down or dropped: kube-client ends its message loop (closing the whole
+            // websocket, so stdout and the status are never read) on stdin EOF. The executor's `line` form reads
+            // up to the newline and does not wait for EOF; the writer lives until the status arrives (`stdin` is
+            // dropped only when this block ends).
             let write = async {
-                stdin.write_all(&spec).await?;
-                stdin.shutdown().await?;
-                drop(stdin);
+                stdin.write_all(&line).await?;
+                stdin.flush().await?;
                 Ok::<(), std::io::Error>(())
             };
             let read = read_capped(stdout, cap);
@@ -9121,6 +9137,15 @@ mod warm_tests {
         mounts.retain(|m| m["name"] != "token");
     }
 
+    /// Golden: the per-call Job for a none-mode sandbox, captured from `build_job_spec_with` BEFORE the shared
+    /// builder refactor (daa8fe06~1). Guards the shared builder against drift the self-comparison cannot see.
+    #[test]
+    fn the_per_call_none_mode_job_is_byte_for_byte_the_pre_refactor_output() {
+        let golden: Value = serde_json::from_str(r#"{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"kubeclaw-tool-sandbox-box-turn1-job1","namespace":"ns"},"spec":{"activeDeadlineSeconds":30,"backoffLimit":0,"template":{"metadata":{"labels":{"kubeclaw.io/sandbox":"none","kubeclaw.io/source":"sandbox","kubeclaw.io/tier":"t3","kubeclaw.io/tool":"sandbox-box"}},"spec":{"automountServiceAccountToken":false,"containers":[{"args":[],"command":["/.kubeclaw/exec"],"env":[{"name":"TMPDIR","value":"/tmp"},{"name":"HOME","value":"/work"}],"image":"example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111","name":"tool","resources":{},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true},"stdin":true,"stdinOnce":true,"tty":false,"volumeMounts":[{"mountPath":"/tmp","name":"scratch"},{"mountPath":"/.kubeclaw","name":"kubeclaw-exec","readOnly":true},{"mountPath":"/work","name":"work"}]}],"dnsConfig":{"nameservers":["10.96.0.53"]},"dnsPolicy":"None","enableServiceLinks":false,"initContainers":[{"args":["install","/.kubeclaw/exec"],"command":["/usr/local/bin/kubeclaw-exec"],"image":"img:init","name":"kubeclaw-exec-install","resources":{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"200m","memory":"128Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true},"volumeMounts":[{"mountPath":"/.kubeclaw","name":"kubeclaw-exec"}]}],"restartPolicy":"Never","runtimeClassName":"gvisor","securityContext":{"fsGroup":65532,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}},"volumes":[{"emptyDir":{"sizeLimit":"256Mi"},"name":"scratch"},{"emptyDir":{"sizeLimit":"16Mi"},"name":"kubeclaw-exec"},{"emptyDir":{"sizeLimit":"128Mi"},"name":"work"}]}}}}"#).unwrap();
+        let t = sandbox_row(SandboxNetwork::None, Some("gvisor"));
+        assert_eq!(per_call_job(&t), golden);
+    }
+
     #[test]
     fn the_warm_pod_is_the_per_call_sandbox_template_except_the_documented_differences() {
         for network in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
@@ -9202,6 +9227,21 @@ mod warm_tests {
             .unwrap();
             assert_eq!(job, direct, "the per-call Job is the shared builder's output, unchanged");
         }
+    }
+
+    #[test]
+    fn warm_exec_line_is_one_newline_terminated_line() {
+        // Compact serde_json escapes newlines inside strings, so a serialised spec never holds a raw one.
+        let spec = json!({"v":1,"argv":["/bin/sh","-c","a\nb\r\nc"],"stdin":"x\ny\n","cwd":"/work","env":{"K":"l1\nl2"}});
+        let bytes = serde_json::to_vec(&spec).unwrap();
+        assert!(!bytes.contains(&b'\n'), "compact JSON has no raw newline");
+        let line = warm_exec_line(&bytes).unwrap();
+        assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(line.last(), Some(&b'\n'));
+        assert_eq!(serde_json::from_slice::<Value>(&line).unwrap(), spec);
+        // A caller-supplied trailing newline is not doubled; an embedded one is refused.
+        assert_eq!(warm_exec_line(&line).unwrap(), line);
+        assert!(warm_exec_line(b"{\"v\":\n1}").is_err());
     }
 
     #[tokio::test]

@@ -717,3 +717,94 @@ fn serve_kills_adopted_orphans_and_exits_on_term() {
     };
     assert_eq!(status.code(), Some(0));
 }
+
+#[test]
+fn line_form_returns_without_stdin_eof() {
+    let mut c = Command::new(BIN)
+        .arg("line")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The writer stays open for the whole test: the result must arrive anyway.
+    let mut w = c.stdin.take().unwrap();
+    let line = format!("{}\n", spec(&["/bin/echo", "hi"], json!({})));
+    w.write_all(line.as_bytes()).unwrap();
+    w.flush().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    let mut got = Vec::new();
+    let mut b = [0u8; 4096];
+    let t = Instant::now();
+    while !got.ends_with(b"\n") {
+        assert!(t.elapsed() < Duration::from_secs(20), "no result while stdin is open");
+        let n = out.read(&mut b).unwrap();
+        assert!(n > 0, "stdout closed early");
+        got.extend_from_slice(&b[..n]);
+    }
+    let v: Value = serde_json::from_slice(&got).unwrap();
+    assert_eq!(text(&v).trim(), "hi");
+    drop(w);
+    assert!(c.wait().unwrap().success());
+}
+
+#[test]
+fn line_form_eof_before_newline_is_malformed() {
+    let valid = spec(&["/bin/echo", "hi"], json!({})).to_string();
+    for bad in ["", "garbage", valid.as_str()] {
+        let mut c = Command::new(BIN)
+            .arg("line")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all(bad.as_bytes()).unwrap();
+        let o = c.wait_with_output().unwrap();
+        assert_eq!(o.status.code(), Some(1), "{bad:?}");
+        assert!(o.stdout.is_empty());
+        assert!(!o.stderr.is_empty());
+    }
+    // A malformed line is rejected exactly like the bare form.
+    let mut c = Command::new(BIN)
+        .arg("line")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(b"garbage\n").unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty() && !o.stderr.is_empty());
+}
+
+#[test]
+fn line_form_oversize_is_rejected_like_bare() {
+    // 65 MiB without a newline: same size error as the bare form.
+    let mut c = Command::new(BIN)
+        .arg("line")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut w = c.stdin.take().unwrap();
+    let chunk = vec![b'x'; 1 << 20];
+    for _ in 0..65 {
+        if w.write_all(&chunk).is_err() {
+            break;
+        }
+    }
+    drop(w);
+    let o = c.wait_with_output().unwrap();
+    assert_eq!(o.status.code(), Some(1));
+    assert!(o.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("64 MiB"));
+}
+
+#[test]
+fn line_with_extra_args_is_a_usage_error() {
+    let o = Command::new(BIN).args(["line", "x"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+}
