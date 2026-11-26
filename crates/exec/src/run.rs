@@ -118,7 +118,8 @@ pub fn read_stdin() -> io::Result<Option<Vec<u8>>> {
     read_input(false)
 }
 
-/// Read stdin up to and including the first newline (returned without it), without waiting for EOF.
+/// Read stdin up to and including the first newline (returned without it), without waiting for EOF. Bytes after the
+/// newline (in the same read or later) are ignored.
 /// EOF before a newline is an error, like any unreadable spec.
 pub fn read_stdin_line() -> io::Result<Option<Vec<u8>>> {
     read_input(true)

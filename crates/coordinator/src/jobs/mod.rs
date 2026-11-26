@@ -166,6 +166,7 @@ pub enum WarmPhase {
     Running,
     Succeeded,
     Failed,
+    /// Any other phase, and a pod whose status carries no phase yet.
     Unknown,
 }
 
@@ -408,11 +409,14 @@ pub trait JobRunner: Send + Sync {
         false
     }
 
-    /// W3: create the warm pod (no wait).
+    /// W3: create the warm pod (no wait; bounded by a 10 s timeout). A 403 from the API server (the `warm-sandboxes`
+    /// component is not installed) is an `anyhow` chain for which `k8s::warm_forbidden` is true: the turn layer maps it
+    /// to "warm sandboxes are not enabled on this install".
     async fn warm_start(&self, _spec: &WarmPodSpec) -> anyhow::Result<()> {
         anyhow::bail!(WARM_NOT_AVAILABLE)
     }
-    /// Wait until the pod is `Running`; an error on `Failed`/`Succeeded` or when `timeout` elapses.
+    /// Wait until the pod is `Running`; an error on `Failed`/`Succeeded`, a pod being deleted or missing, 4 consecutive
+    /// API errors, or when `timeout` elapses.
     async fn warm_wait_running(&self, _pod: &str, _timeout: std::time::Duration) -> anyhow::Result<()> {
         anyhow::bail!(WARM_NOT_AVAILABLE)
     }

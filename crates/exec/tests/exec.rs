@@ -808,3 +808,40 @@ fn line_with_extra_args_is_a_usage_error() {
     let o = Command::new(BIN).args(["line", "x"]).stdin(Stdio::null()).output().unwrap();
     assert_eq!(o.status.code(), Some(2));
 }
+
+#[test]
+fn line_form_newline_in_a_later_chunk_and_trailing_bytes_are_ignored() {
+    let mut c = Command::new(BIN)
+        .arg("line")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut w = c.stdin.take().unwrap();
+    let doc = spec(&["/bin/echo", "chunked"], json!({})).to_string();
+    let (a, b) = doc.split_at(doc.len() / 2);
+    w.write_all(a.as_bytes()).unwrap();
+    w.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    w.write_all(b.as_bytes()).unwrap();
+    w.flush().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // The newline arrives alone, followed by bytes that must be ignored.
+    w.write_all(b"\n{not json").unwrap();
+    w.flush().unwrap();
+    let mut out = c.stdout.take().unwrap();
+    let mut got = Vec::new();
+    let mut buf = [0u8; 4096];
+    let t = Instant::now();
+    while !got.ends_with(b"\n") {
+        assert!(t.elapsed() < Duration::from_secs(20), "no result");
+        let n = out.read(&mut buf).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&buf[..n]);
+    }
+    let v: Value = serde_json::from_slice(&got).unwrap();
+    assert_eq!(text(&v), "chunked\n");
+    drop(w);
+    assert!(c.wait().unwrap().success());
+}

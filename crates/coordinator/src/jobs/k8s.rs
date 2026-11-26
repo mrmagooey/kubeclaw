@@ -1186,6 +1186,7 @@ pub fn build_warm_pod(
     egress: Option<&crate::egress::Profile>,
 ) -> anyhow::Result<Pod> {
     anyhow::ensure!(spec.tool.sandbox.is_some(), "a warm pod is built from a sandbox row");
+    anyhow::ensure!(spec.lifetime >= Duration::from_secs(1), "a warm pod's lifetime must be at least 1 second");
     let inv = ToolInvocation {
         tool: spec.tool.name.clone(),
         arguments: serde_json::json!({}),
@@ -1627,8 +1628,76 @@ pub struct K8sJobRunner {
     egress: std::sync::Arc<crate::egress::EgressProfiles>,
     /// S18: the cached existence check of the base `kubeclaw-sandbox-deny` NetworkPolicy.
     sandbox_ready: ReadyCache,
-    /// W4: the startup `create pods/exec` probe's answer (`probe_warm_exec`); false until it ran and was allowed.
-    warm_exec_allowed: std::sync::atomic::AtomicBool,
+    /// W4: the `create pods/exec` probe's answer; see `WarmProbe`.
+    warm_probe: std::sync::Arc<WarmProbe>,
+}
+
+/// W4: the cached `create pods/exec` access answer. Only a definitive answer from the review's status is kept
+/// (allowed or denied); a timeout or API error leaves it unknown, and `warm_available` then re-probes in the
+/// background at most every `WARM_REPROBE_EVERY`.
+#[derive(Default)]
+struct WarmProbe {
+    /// 0 = unknown, 1 = allowed, 2 = denied.
+    state: std::sync::atomic::AtomicU8,
+    last_attempt: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+const WARM_CREATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// True when `e` (from `warm_start`) is the API server refusing the pod create with 403: the `warm-sandboxes`
+/// component is not installed. The turn layer maps it to "warm sandboxes are not enabled on this install".
+pub fn warm_forbidden(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| matches!(c.downcast_ref::<kube::Error>(), Some(kube::Error::Api(a)) if a.code == 403))
+}
+
+const WARM_REPROBE_EVERY: Duration = Duration::from_secs(30);
+
+/// One `SelfSubjectAccessReview` for `create pods/exec` in `namespace`: `Some(answer)` only when the API server answered.
+async fn probe_exec_access(client: kube::Client, namespace: &str) -> Option<bool> {
+    use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
+    let review = SelfSubjectAccessReview {
+        spec: SelfSubjectAccessReviewSpec {
+            resource_attributes: Some(ResourceAttributes {
+                namespace: Some(namespace.to_string()),
+                verb: Some("create".into()),
+                resource: Some("pods".into()),
+                subresource: Some("exec".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let api: Api<SelfSubjectAccessReview> = Api::all(client);
+    match timeout(SANDBOX_GET_TIMEOUT, api.create(&PostParams::default(), &review)).await {
+        Ok(Ok(r)) => r.status.map(|s| s.allowed),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "could not check whether the coordinator may exec into pods; warm sandboxes are unavailable until a check succeeds");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("timed out checking whether the coordinator may exec into pods; warm sandboxes are unavailable until a check succeeds");
+            None
+        }
+    }
+}
+
+impl WarmProbe {
+    fn record(&self, answer: Option<bool>, namespace: &str) {
+        use std::sync::atomic::Ordering::SeqCst;
+        *self.last_attempt.lock().unwrap() = Some(std::time::Instant::now());
+        match answer {
+            Some(true) => {
+                tracing::info!(namespace, "the coordinator may create pods/exec; warm sandboxes are available");
+                self.state.store(1, SeqCst);
+            }
+            Some(false) => {
+                tracing::warn!(namespace, "the coordinator may not create pods/exec (the warm-sandboxes component is not installed?); warm sandboxes are unavailable");
+                self.state.store(2, SeqCst);
+            }
+            None => {}
+        }
+    }
 }
 
 /// S6/S18: the base NetworkPolicy that denies all traffic of `kubeclaw.io/sandbox: "none"` pods.
@@ -1681,7 +1750,6 @@ impl ReadyCache {
     }
 }
 
-/// W4: reads `r` to EOF, failing with `OutputTooLarge` as soon as more than `cap` bytes arrived (the rest is never buffered).
 /// The wire form of a v1 spec for `kubeclaw-exec line`: exactly one line. A trailing newline is normalised;
 /// a newline inside is refused (compact serde_json never emits one: it escapes `\n` in strings).
 pub(crate) fn warm_exec_line(spec: &[u8]) -> anyhow::Result<Vec<u8>> {
@@ -1694,6 +1762,7 @@ pub(crate) fn warm_exec_line(spec: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(v)
 }
 
+/// W4: reads `r` to EOF, failing with `OutputTooLarge` as soon as more than `cap` bytes arrived (the rest is never buffered).
 pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> Result<Vec<u8>, crate::jobs::WarmExecError> {
     use tokio::io::AsyncReadExt;
     let mut out = Vec::new();
@@ -1761,48 +1830,19 @@ impl K8sJobRunner {
             broker_proxy: None,
             egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
             sandbox_ready: ReadyCache::default(),
-            warm_exec_allowed: std::sync::atomic::AtomicBool::new(false),
+            warm_probe: Default::default(),
         }
     }
 
     /// W4: asks the API server (a `SelfSubjectAccessReview`, which needs no RBAC of its own) whether the coordinator may
-    /// `create pods/exec` in its namespace, logs the answer once and caches it for `warm_available`. `main` calls this once at
+    /// `create pods/exec` in its namespace, logs the answer and caches it for `warm_available`. `main` calls this once at
     /// startup. Ws exec is a GET upgrade, so the Role also needs `get` on `pods/exec` (the `warm-sandboxes` component grants both);
-    /// only `create` is probed.
+    /// only `create` is probed. A timeout or API error is NOT cached (the answer stays unknown and returns false here);
+    /// `warm_available` re-probes lazily.
     pub async fn probe_warm_exec(&self) -> bool {
-        use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
-        let review = SelfSubjectAccessReview {
-            spec: SelfSubjectAccessReviewSpec {
-                resource_attributes: Some(ResourceAttributes {
-                    namespace: Some(self.namespace.clone()),
-                    verb: Some("create".into()),
-                    resource: Some("pods".into()),
-                    subresource: Some("exec".into()),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let api: Api<SelfSubjectAccessReview> = Api::all(self.client.clone());
-        let allowed = match timeout(SANDBOX_GET_TIMEOUT, api.create(&PostParams::default(), &review)).await {
-            Ok(Ok(r)) => r.status.is_some_and(|s| s.allowed),
-            Ok(Err(e)) => {
-                tracing::warn!(error = %e, "could not check whether the coordinator may exec into pods; warm sandboxes are unavailable");
-                false
-            }
-            Err(_) => {
-                tracing::warn!("timed out checking whether the coordinator may exec into pods; warm sandboxes are unavailable");
-                false
-            }
-        };
-        if allowed {
-            tracing::info!(namespace = %self.namespace, "the coordinator may create pods/exec; warm sandboxes are available");
-        } else {
-            tracing::warn!(namespace = %self.namespace, "the coordinator may not create pods/exec (the warm-sandboxes component is not installed?); warm sandboxes are unavailable");
-        }
-        self.warm_exec_allowed.store(allowed, std::sync::atomic::Ordering::SeqCst);
-        allowed
+        let answer = probe_exec_access(self.client.clone(), &self.namespace).await;
+        self.warm_probe.record(answer, &self.namespace);
+        answer == Some(true)
     }
 
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port` (`config.broker_proxy_url`); `None` = no injection.
@@ -2771,21 +2811,40 @@ impl JobRunner for K8sJobRunner {
             egress,
         )?;
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
-        pods.create(&PostParams::default(), &pod).await.context("creating the warm sandbox pod")?;
-        Ok(())
+        match timeout(WARM_CREATE_TIMEOUT, pods.create(&PostParams::default(), &pod)).await {
+            Ok(r) => r.map(|_| ()).context("creating the warm sandbox pod"),
+            Err(_) => anyhow::bail!("creating the warm sandbox pod timed out after {}s", WARM_CREATE_TIMEOUT.as_secs()),
+        }
     }
 
     async fn warm_wait_running(&self, pod: &str, wait: Duration) -> anyhow::Result<()> {
         let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
         let poll = async {
+            let (mut delay, mut errors) = (POLL_INTERVAL, 0u32);
             loop {
-                let p = pods.get(pod).await.context("reading the warm sandbox pod")?;
-                match p.status.as_ref().and_then(|s| s.phase.as_deref()) {
-                    Some("Running") => return Ok(()),
-                    Some(ph @ ("Failed" | "Succeeded")) => anyhow::bail!("the warm sandbox pod ended before it was running ({ph})"),
-                    _ => {}
+                match pods.get(pod).await {
+                    Ok(p) => {
+                        errors = 0;
+                        if p.metadata.deletion_timestamp.is_some() {
+                            anyhow::bail!("the warm sandbox pod is being deleted");
+                        }
+                        match p.status.as_ref().and_then(|s| s.phase.as_deref()) {
+                            Some("Running") => return Ok(()),
+                            Some(ph @ ("Failed" | "Succeeded")) => anyhow::bail!("the warm sandbox pod ended before it was running ({ph})"),
+                            _ => {}
+                        }
+                    }
+                    // A missing pod is fatal; up to 3 consecutive other errors are tolerated.
+                    Err(kube::Error::Api(e)) if e.code == 404 => anyhow::bail!("the warm sandbox pod does not exist"),
+                    Err(e) => {
+                        errors += 1;
+                        if errors > 3 {
+                            return Err(anyhow::Error::new(e).context("reading the warm sandbox pod"));
+                        }
+                    }
                 }
-                sleep(POLL_INTERVAL).await;
+                sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_secs(2));
             }
         };
         match timeout(wait, poll).await {
@@ -2794,6 +2853,8 @@ impl JobRunner for K8sJobRunner {
         }
     }
 
+    /// On an error or timeout the remote executor is NOT killed: it stops by its own `timeout_ms` (and W11 stops the
+    /// row). With stderr off, only the kube status message is available to explain a failure.
     async fn warm_exec(
         &self,
         pod: &str,
@@ -2837,12 +2898,16 @@ impl JobRunner for K8sJobRunner {
                 }
                 other => other?,
             };
-            w.map_err(|e| E::Connection(anyhow::Error::new(e).context("writing the spec to stdin")))?;
-            match status.await {
+            // The status is awaited (within the deadline) before a write error is reported: when the executor refused
+            // or died, the kube status message says why, and it is more useful than "broken pipe".
+            let st = status.await;
+            match st {
                 Some(st) if st.status.as_deref() == Some("Success") => {}
                 Some(st) => return Err(E::Status(st.message.unwrap_or_else(|| st.reason.unwrap_or_default()))),
-                None => return Err(E::Status("no exec status was reported".into())),
+                None if w.is_ok() => return Err(E::Status("no exec status was reported".into())),
+                None => {}
             }
+            w.map_err(|e| E::Connection(anyhow::Error::new(e).context("writing the spec to stdin")))?;
             Ok(out)
         };
         match timeout(deadline, call).await {
@@ -2879,7 +2944,32 @@ impl JobRunner for K8sJobRunner {
     }
 
     fn warm_available(&self) -> bool {
-        self.warm_exec_allowed.load(std::sync::atomic::Ordering::SeqCst)
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.warm_probe.state.load(SeqCst) {
+            1 => true,
+            2 => false,
+            _ => {
+                // Unknown (the probe failed transiently): re-probe in the background, at most every 30 s.
+                let due = {
+                    let mut last = self.warm_probe.last_attempt.lock().unwrap();
+                    let due = last.is_none_or(|t| t.elapsed() >= WARM_REPROBE_EVERY);
+                    if due {
+                        *last = Some(std::time::Instant::now());
+                    }
+                    due
+                };
+                if due {
+                    if let Ok(h) = tokio::runtime::Handle::try_current() {
+                        let (probe, client, ns) = (self.warm_probe.clone(), self.client.clone(), self.namespace.clone());
+                        h.spawn(async move {
+                            let answer = probe_exec_access(client, &ns).await;
+                            probe.record(answer, &ns);
+                        });
+                    }
+                }
+                false
+            }
+        }
     }
 
     async fn sandbox_network_ready(&self) -> bool {
@@ -9137,13 +9227,19 @@ mod warm_tests {
         mounts.retain(|m| m["name"] != "token");
     }
 
-    /// Golden: the per-call Job for a none-mode sandbox, captured from `build_job_spec_with` BEFORE the shared
-    /// builder refactor (daa8fe06~1). Guards the shared builder against drift the self-comparison cannot see.
+    /// Goldens: the per-call Job of each sandbox mode, captured from `build_job_spec_with` BEFORE the shared builder
+    /// refactor (daa8fe06~1), with the arguments of `per_call_job`. They catch drift the shared builder could otherwise
+    /// introduce unseen. Update them only for a deliberate change to the per-call Job.
     #[test]
-    fn the_per_call_none_mode_job_is_byte_for_byte_the_pre_refactor_output() {
-        let golden: Value = serde_json::from_str(r#"{"apiVersion":"batch/v1","kind":"Job","metadata":{"name":"kubeclaw-tool-sandbox-box-turn1-job1","namespace":"ns"},"spec":{"activeDeadlineSeconds":30,"backoffLimit":0,"template":{"metadata":{"labels":{"kubeclaw.io/sandbox":"none","kubeclaw.io/source":"sandbox","kubeclaw.io/tier":"t3","kubeclaw.io/tool":"sandbox-box"}},"spec":{"automountServiceAccountToken":false,"containers":[{"args":[],"command":["/.kubeclaw/exec"],"env":[{"name":"TMPDIR","value":"/tmp"},{"name":"HOME","value":"/work"}],"image":"example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111","name":"tool","resources":{},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true},"stdin":true,"stdinOnce":true,"tty":false,"volumeMounts":[{"mountPath":"/tmp","name":"scratch"},{"mountPath":"/.kubeclaw","name":"kubeclaw-exec","readOnly":true},{"mountPath":"/work","name":"work"}]}],"dnsConfig":{"nameservers":["10.96.0.53"]},"dnsPolicy":"None","enableServiceLinks":false,"initContainers":[{"args":["install","/.kubeclaw/exec"],"command":["/usr/local/bin/kubeclaw-exec"],"image":"img:init","name":"kubeclaw-exec-install","resources":{"limits":{"cpu":"200m","memory":"128Mi"},"requests":{"cpu":"200m","memory":"128Mi"}},"securityContext":{"allowPrivilegeEscalation":false,"capabilities":{"drop":["ALL"]},"readOnlyRootFilesystem":true},"volumeMounts":[{"mountPath":"/.kubeclaw","name":"kubeclaw-exec"}]}],"restartPolicy":"Never","runtimeClassName":"gvisor","securityContext":{"fsGroup":65532,"runAsGroup":65532,"runAsNonRoot":true,"runAsUser":65532,"seccompProfile":{"type":"RuntimeDefault"}},"volumes":[{"emptyDir":{"sizeLimit":"256Mi"},"name":"scratch"},{"emptyDir":{"sizeLimit":"16Mi"},"name":"kubeclaw-exec"},{"emptyDir":{"sizeLimit":"128Mi"},"name":"work"}]}}}}"#).unwrap();
-        let t = sandbox_row(SandboxNetwork::None, Some("gvisor"));
-        assert_eq!(per_call_job(&t), golden);
+    fn the_per_call_jobs_are_byte_for_byte_the_pre_refactor_output() {
+        for (network, golden) in [
+            (SandboxNetwork::None, include_str!("testdata/per_call_job_none.json")),
+            (SandboxNetwork::Broker, include_str!("testdata/per_call_job_broker.json")),
+            (SandboxNetwork::Profile, include_str!("testdata/per_call_job_profile.json")),
+        ] {
+            let golden: Value = serde_json::from_str(golden).unwrap();
+            assert_eq!(per_call_job(&spec(network).tool), golden, "{network:?}");
+        }
     }
 
     #[test]
@@ -9207,7 +9303,7 @@ mod warm_tests {
     }
 
     #[test]
-    fn a_non_sandbox_row_is_refused_and_the_per_call_job_is_the_builder_output() {
+    fn a_non_sandbox_row_is_refused_and_the_per_call_job_keeps_its_shape() {
         let mut s = spec(SandboxNetwork::None);
         s.tool.sandbox = None;
         assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
@@ -9219,13 +9315,6 @@ mod warm_tests {
             assert_eq!(job["spec"]["template"]["spec"]["containers"][0]["command"], json!(["/.kubeclaw/exec"]));
             assert_eq!(job["spec"]["template"]["spec"]["restartPolicy"], "Never");
             assert_eq!(job["spec"]["activeDeadlineSeconds"], 30);
-            let direct = build_job_json(
-                "ns", "job-1", &t, &inv(), "tok", &BTreeMap::new(), "10.96.0.53", "img:init", None, false, false, None,
-                crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB, crate::config::DEFAULT_TOOL_SHM_MAX_MIB, None, None,
-                &WorkSource::EmptyDir, false,
-            )
-            .unwrap();
-            assert_eq!(job, direct, "the per-call Job is the shared builder's output, unchanged");
         }
     }
 
@@ -9297,7 +9386,7 @@ mod warm_tests {
         r.warm_start(&spec(SandboxNetwork::Broker)).await.unwrap();
         {
             let seen = seen.lock().unwrap();
-            let (_, _, body) = seen.iter().find(|(m, _, _)| m == "POST").unwrap();
+            let (_, _, body) = seen.iter().find(|(m, p, _)| m == "POST" && p.contains("/namespaces/kubeclaw/pods")).unwrap();
             let pod: Value = serde_json::from_slice(body).unwrap();
             assert_eq!(pod["kind"], "Pod");
             assert_eq!(pod["metadata"]["labels"]["kubeclaw.io/warm"], "true");
@@ -9373,5 +9462,130 @@ mod warm_tests {
         f.set_warm_wait_fails(true);
         f.warm_start(&s).await.unwrap();
         assert!(f.warm_wait_running("kc-warm-1", Duration::from_secs(1)).await.is_err());
+    }
+
+    use super::background_tests::status_json;
+
+    fn access_review(allowed: bool) -> (u16, String) {
+        (201, json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "metadata": {}, "spec": {}, "status": {"allowed": allowed}}).to_string())
+    }
+
+    #[tokio::test]
+    async fn a_transient_probe_failure_is_not_cached_and_a_later_probe_decides() {
+        use super::background_tests::{path_of, route_client, runner};
+        use crate::jobs::JobRunner;
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let c = calls.clone();
+        let (client, _seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/selfsubjectaccessreviews") => {
+                if c.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 { (500, status_json(500)) } else { access_review(true) }
+            }
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        assert!(!r.probe_warm_exec().await, "the first probe failed");
+        assert!(!r.warm_available(), "unknown counts as unavailable, and is not a cached denial");
+        assert_eq!(r.warm_probe.state.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(r.probe_warm_exec().await, "the next probe is allowed");
+        assert!(r.warm_available());
+    }
+
+    #[tokio::test]
+    async fn warm_available_reprobes_in_the_background_while_the_answer_is_unknown() {
+        use super::background_tests::{path_of, route_client, runner};
+        use crate::jobs::JobRunner;
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/selfsubjectaccessreviews") => access_review(true),
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        assert!(!r.warm_available(), "the first call answers false and starts a probe");
+        let t = std::time::Instant::now();
+        while !r.warm_available() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the background probe never landed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").count(), 1, "one probe, not one per call");
+    }
+
+    #[tokio::test]
+    async fn wait_running_tolerates_three_transient_errors_but_not_a_missing_or_deleting_pod() {
+        use super::background_tests::{path_of, route_client, runner};
+        use crate::jobs::JobRunner;
+        let n = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (n1, n2) = (n.clone(), n.clone());
+        let (client, _s) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods/flaky") => {
+                if n1.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 { (500, status_json(500)) } else { (200, json!({"metadata": {"name": "flaky"}, "status": {"phase": "Running"}}).to_string()) }
+            }
+            ("GET", p) if p.ends_with("/pods/down") => {
+                n2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (500, status_json(500))
+            }
+            ("GET", p) if p.ends_with("/pods/dying") => (200, json!({"metadata": {"name": "dying", "deletionTimestamp": "2026-11-26T10:00:00Z"}, "status": {"phase": "Running"}}).to_string()),
+            _ => (404, status_json(404)),
+        });
+        let r = runner(client);
+        r.warm_wait_running("flaky", Duration::from_secs(20)).await.unwrap();
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 4);
+        n.store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(r.warm_wait_running("down", Duration::from_secs(20)).await.is_err());
+        assert_eq!(n.load(std::sync::atomic::Ordering::SeqCst), 4, "the 4th consecutive error is fatal");
+        let e = r.warm_wait_running("dying", Duration::from_secs(20)).await.unwrap_err();
+        assert!(e.to_string().contains("deleted"), "{e}");
+        let e = r.warm_wait_running("missing", Duration::from_secs(20)).await.unwrap_err();
+        assert!(e.to_string().contains("does not exist"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_403_on_create_is_recognised_as_not_enabled_and_other_errors_are_not() {
+        use super::background_tests::{path_of, route_client, runner};
+        use crate::jobs::JobRunner;
+        for (code, forbidden) in [(403u16, true), (500, false)] {
+            let (client, _s) = route_client(move |method, path, _| match (method, path_of(path)) {
+                ("POST", p) if p.ends_with("/namespaces/kubeclaw/pods") => (code, status_json(code)),
+                _ => (404, status_json(404)),
+            });
+            let e = runner(client).warm_start(&spec(SandboxNetwork::Broker)).await.unwrap_err();
+            assert_eq!(warm_forbidden(&e), forbidden, "{e:#}");
+        }
+        assert!(!warm_forbidden(&anyhow::anyhow!("plain")));
+    }
+
+    #[test]
+    fn a_warm_pod_needs_a_lifetime_of_at_least_a_second() {
+        let mut s = spec(SandboxNetwork::None);
+        s.lifetime = Duration::from_millis(900);
+        assert!(build_warm_pod("ns", &s, "d", "i", 256, 64, None).is_err());
+        s.lifetime = Duration::from_secs(1);
+        assert_eq!(warm_pod(&s)["spec"]["activeDeadlineSeconds"], 1);
+    }
+
+    #[tokio::test]
+    async fn the_fake_enforces_running_pods_one_line_specs_and_models_a_slow_delete() {
+        use crate::jobs::{FakeJobRunner, JobRunner, WarmExecError, WarmPhase};
+        let f = FakeJobRunner::new(Default::default());
+        let s = spec(SandboxNetwork::None);
+        f.warm_start(&s).await.unwrap();
+        let ok = br#"{"v":1,"argv":["/bin/true"]}"#.to_vec();
+        f.set_warm_phase("kc-warm-1", WarmPhase::Pending);
+        assert!(matches!(f.warm_exec("kc-warm-1", ok.clone(), Duration::from_secs(1), 4096).await, Err(WarmExecError::Connection(_))));
+        f.set_warm_phase("kc-warm-1", WarmPhase::Running);
+        assert!(f.warm_exec("kc-warm-1", ok.clone(), Duration::from_secs(1), 4096).await.is_ok());
+        let multi = b"{\"v\":1,\n\"argv\":[]}".to_vec();
+        assert!(matches!(f.warm_exec("kc-warm-1", multi, Duration::from_secs(1), 4096).await, Err(WarmExecError::Connection(_))));
+
+        f.set_warm_id_hidden("kc-warm-1", true);
+        assert_eq!(f.warm_pods().await.unwrap()[0].warm_id, None);
+        f.set_warm_id_hidden("kc-warm-1", false);
+        assert_eq!(f.warm_pods().await.unwrap()[0].warm_id, Some(s.warm_id));
+
+        f.set_warm_delete_leaves_pod(true);
+        f.warm_delete("kc-warm-1").await.unwrap();
+        assert!(f.warm_pod_exists("kc-warm-1").await.unwrap());
+        assert!(f.warm_pods().await.unwrap()[0].deleting);
+        f.set_warm_delete_leaves_pod(false);
+        f.warm_delete("kc-warm-1").await.unwrap();
+        assert!(!f.warm_pod_exists("kc-warm-1").await.unwrap());
     }
 }

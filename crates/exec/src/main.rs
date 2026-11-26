@@ -91,11 +91,11 @@ fn exec_stdin(line: bool) -> ExitCode {
     if run::signalled() {
         return cancelled(out);
     }
-    let line = match parsed {
+    let result_line = match parsed {
         spec::Parsed::UnknownVersion(v) => shape::version_mismatch(&v),
         spec::Parsed::Spec(s) => run::run(s, &out),
     };
-    run::emit(out, &line);
+    run::emit(out, &result_line);
     ExitCode::SUCCESS
 }
 

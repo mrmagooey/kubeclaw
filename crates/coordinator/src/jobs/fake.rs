@@ -97,6 +97,8 @@ pub struct FakeWarmPod {
     pub phase: WarmPhase,
     pub created: chrono::DateTime<chrono::Utc>,
     pub deleting: bool,
+    /// `warm_pods` reports `warm_id: None` for this pod (a pod whose label is missing).
+    pub hide_warm_id: bool,
 }
 
 /// The fake's warm state: pods by name, counters, scripts and failure toggles.
@@ -111,6 +113,8 @@ struct Warm {
     fail_start: bool,
     fail_wait: bool,
     unavailable: bool,
+    /// `warm_delete` marks the pod `deleting` and leaves it present ("stopping but not yet gone").
+    delete_leaves_pod: bool,
 }
 
 /// A valid executor result line: the argv of the v1 spec echoed as text, exit 0 (the shape `crates/exec` prints).
@@ -184,6 +188,16 @@ impl FakeJobRunner {
     pub fn set_warm_wait_fails(&self, fail: bool) {
         self.warm.lock().unwrap().fail_wait = fail;
     }
+    /// From now on `warm_delete` leaves the pod present with `deleting = true` instead of removing it.
+    pub fn set_warm_delete_leaves_pod(&self, leave: bool) {
+        self.warm.lock().unwrap().delete_leaves_pod = leave;
+    }
+    /// `warm_pods` reports `warm_id: None` for `pod` (or the id again with `false`).
+    pub fn set_warm_id_hidden(&self, pod: &str, hidden: bool) {
+        if let Some(p) = self.warm.lock().unwrap().pods.get_mut(pod) {
+            p.hide_warm_id = hidden;
+        }
+    }
     /// What `warm_available` answers (default true).
     pub fn set_warm_available(&self, available: bool) {
         self.warm.lock().unwrap().unavailable = !available;
@@ -202,7 +216,7 @@ impl FakeJobRunner {
     }
     /// Test hook: adds a pod as if it had been created out of band (no start counted).
     pub fn insert_warm_pod(&self, spec: WarmPodSpec, phase: WarmPhase, created: chrono::DateTime<chrono::Utc>) {
-        self.warm.lock().unwrap().pods.insert(spec.pod_name.clone(), FakeWarmPod { spec, phase, created, deleting: false });
+        self.warm.lock().unwrap().pods.insert(spec.pod_name.clone(), FakeWarmPod { spec, phase, created, deleting: false, hide_warm_id: false });
     }
     /// Names of the pods that exist now, sorted.
     pub fn warm_pod_names(&self) -> Vec<String> {
@@ -465,7 +479,7 @@ impl JobRunner for FakeJobRunner {
         w.starts += 1;
         w.pods.insert(
             spec.pod_name.clone(),
-            FakeWarmPod { spec: spec.clone(), phase: WarmPhase::Running, created: chrono::Utc::now(), deleting: false },
+            FakeWarmPod { spec: spec.clone(), phase: WarmPhase::Running, created: chrono::Utc::now(), deleting: false, hide_warm_id: false },
         );
         Ok(())
     }
@@ -491,9 +505,13 @@ impl JobRunner for FakeJobRunner {
     ) -> Result<Vec<u8>, WarmExecError> {
         let mut w = self.warm.lock().unwrap();
         w.execs.push((pod.to_string(), spec.clone()));
-        if !w.pods.contains_key(pod) {
-            return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no pod '{pod}'")));
+        match w.pods.get(pod).map(|p| p.phase) {
+            None => return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: no pod '{pod}'"))),
+            Some(WarmPhase::Running) => {}
+            Some(ph) => return Err(WarmExecError::Connection(anyhow::anyhow!("FakeJobRunner: pod '{pod}' is {ph:?}, not Running"))),
         }
+        // The same single-line invariant as the real runner (`kubeclaw-exec line`).
+        crate::jobs::k8s::warm_exec_line(&spec).map_err(WarmExecError::Connection)?;
         let out = match w.exec_script.pop_front() {
             Some(r) => r?,
             None => echo_exec_result(&spec),
@@ -507,7 +525,13 @@ impl JobRunner for FakeJobRunner {
     async fn warm_delete(&self, pod: &str) -> anyhow::Result<()> {
         let mut w = self.warm.lock().unwrap();
         w.deletes += 1;
-        w.pods.remove(pod);
+        if w.delete_leaves_pod {
+            if let Some(p) = w.pods.get_mut(pod) {
+                p.deleting = true;
+            }
+        } else {
+            w.pods.remove(pod);
+        }
         Ok(())
     }
 
@@ -522,7 +546,7 @@ impl JobRunner for FakeJobRunner {
             .values()
             .map(|p| WarmPod {
                 name: p.spec.pod_name.clone(),
-                warm_id: Some(p.spec.warm_id),
+                warm_id: (!p.hide_warm_id).then_some(p.spec.warm_id),
                 created: p.created,
                 phase: p.phase,
                 deleting: p.deleting,
