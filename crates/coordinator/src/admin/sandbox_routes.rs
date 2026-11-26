@@ -59,7 +59,7 @@ pub const DEFAULT_MEMORY: &str = "512Mi";
 pub const DEFAULT_OUTPUT_MAX_BYTES: u64 = 262_144;
 pub const DEFAULT_WORK_MIB: u64 = 256;
 /// Defaults of a `warm` block (docs/specs/2026-11-26-v2-warm-sandboxes.md W1) and its lower bounds.
-pub const DEFAULT_WARM_IDLE_SECONDS: u64 = 900;
+pub use kubeclaw_store::warm_sandbox::DEFAULT_IDLE_SECONDS as DEFAULT_WARM_IDLE_SECONDS;
 pub const DEFAULT_WARM_MAX_SECONDS: u64 = 3600;
 pub const MIN_WARM_IDLE_SECONDS: u64 = 60;
 pub const MIN_WARM_MAX_SECONDS: u64 = 300;

@@ -2,7 +2,7 @@
 //! (docs/specs/2026-11-26-v2-warm-sandboxes.md W5, W6, W8).
 
 use kubeclaw_store::warm_sandbox::{
-    self as warm, CapKind, Caps, Claim, NewWarm, StartError, WarmRow,
+    self as warm, CapKind, Caps, Claim, NewWarm, StartError, Stopped, WarmRow,
 };
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::PgPool;
@@ -39,6 +39,33 @@ async fn world() -> World {
     }
 }
 
+/// A conversation row with this id (start_row refuses an unknown conversation).
+async fn ensure_conv(pool: &PgPool, id: Uuid) {
+    sqlx::query(
+        "INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES ($1, 'c1', $1::text) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn stopped(id: Uuid, reason: &str) -> Stopped {
+    Stopped {
+        id,
+        sandbox: "box".into(),
+        reason: reason.into(),
+    }
+}
+
+async fn backdate_lease(pool: &PgPool, id: Uuid) {
+    sqlx::query("UPDATE warm_sandbox SET lease_until = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
 async fn start_with(
     w: &World,
     sandbox: &str,
@@ -46,6 +73,7 @@ async fn start_with(
     conv: Uuid,
     caps: Caps,
 ) -> Result<WarmRow, StartError> {
+    ensure_conv(&w.pool, conv).await;
     let id = Uuid::new_v4();
     let pod = format!("warm-{id}");
     warm::start_row(
@@ -72,7 +100,8 @@ async fn start(w: &World, conv: Uuid) -> WarmRow {
 
 async fn ready(w: &World, conv: Uuid) -> WarmRow {
     let r = start(w, conv).await;
-    assert!(warm::mark_ready(&w.pool, r.id, w.me).await.unwrap());
+    assert!(warm::mark_busy(&w.pool, r.id, w.me, LEASE).await.unwrap());
+    assert!(warm::release(&w.pool, r.id, w.me, None).await.unwrap());
     r
 }
 
@@ -152,7 +181,7 @@ async fn caps_count_every_row_including_stopping() {
     .is_ok());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn concurrent_starts_cannot_exceed_the_caps() {
     let (pool, _g) = kubeclaw_test_support::fresh_db_with(
         sqlx::postgres::PgPoolOptions::new().max_connections(32),
@@ -165,6 +194,8 @@ async fn concurrent_starts_cannot_exceed_the_caps() {
         let pool = pool.clone();
         tasks.push(tokio::spawn(async move {
             let id = Uuid::new_v4();
+            let conv = Uuid::new_v4();
+            ensure_conv(&pool, conv).await;
             let pod = format!("warm-{id}");
             warm::start_row(
                 &pool,
@@ -172,7 +203,7 @@ async fn concurrent_starts_cannot_exceed_the_caps() {
                     id,
                     sandbox: "box",
                     principal: user,
-                    conversation_id: Uuid::new_v4(),
+                    conversation_id: conv,
                     pod_name: &pod,
                     fingerprint: "f",
                     lifetime: LIFE,
@@ -209,6 +240,8 @@ async fn concurrent_starts_cannot_exceed_the_caps() {
         let p = insert_user(&pool, &format!("u{i}"), None, "active").await;
         tasks.push(tokio::spawn(async move {
             let id = Uuid::new_v4();
+            let conv = Uuid::new_v4();
+            ensure_conv(&pool, conv).await;
             let pod = format!("warm-{id}");
             warm::start_row(
                 &pool,
@@ -216,7 +249,7 @@ async fn concurrent_starts_cannot_exceed_the_caps() {
                     id,
                     sandbox: "box",
                     principal: p,
-                    conversation_id: Uuid::new_v4(),
+                    conversation_id: conv,
                     pod_name: &pod,
                     fingerprint: "f",
                     lifetime: LIFE,
@@ -260,7 +293,7 @@ async fn generation_survives_row_deletion() {
     assert!(!warm::delete_row(&w.pool, r3.id).await.unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread")]
 async fn claim_flips_ready_to_busy_and_reports_busy_none_and_mismatch() {
     let w = world().await;
     let conv = Uuid::new_v4();
@@ -270,11 +303,12 @@ async fn claim_flips_ready_to_busy_and_reports_busy_none_and_mismatch() {
         matches!(claim(&w, conv).await, Claim::Busy(b) if b.state == "starting"),
         "a starting row is not claimable"
     );
-    assert!(warm::mark_ready(&w.pool, r.id, w.me).await.unwrap());
+    assert!(warm::mark_busy(&w.pool, r.id, w.me, LEASE).await.unwrap());
     assert!(
-        !warm::mark_ready(&w.pool, r.id, w.me).await.unwrap(),
-        "only starting -> ready"
+        matches!(claim(&w, conv).await, Claim::Busy(b) if b.state == "busy"),
+        "still busy after mark_busy"
     );
+    assert!(warm::release(&w.pool, r.id, w.me, None).await.unwrap());
     let mismatch = warm::claim(&w.pool, "box", w.user, conv, "other", w.me, LEASE)
         .await
         .unwrap();
@@ -384,7 +418,8 @@ async fn heartbeat_and_release_after_mark_stopping_return_false() {
         warm::heartbeat(&w.pool, r.id, w.me, LEASE).await.unwrap(),
         "starting rows heartbeat"
     );
-    assert!(warm::mark_ready(&w.pool, r.id, w.me).await.unwrap());
+    assert!(warm::mark_busy(&w.pool, r.id, w.me, LEASE).await.unwrap());
+    assert!(warm::release(&w.pool, r.id, w.me, None).await.unwrap());
     assert!(
         !warm::heartbeat(&w.pool, r.id, w.me, LEASE).await.unwrap(),
         "ready rows have no lease"
@@ -438,21 +473,29 @@ async fn lapsed_leases_stop_starting_and_busy_rows_only() {
     };
     let idle = ready(&w, c).await;
     assert!(
-        warm::lapse_leases(&w.pool, chrono::Utc::now())
-            .await
-            .unwrap()
-            .is_empty(),
+        warm::lapse_leases(&w.pool).await.unwrap().is_empty(),
         "leases are fresh"
     );
-    let later = chrono::Utc::now() + chrono::Duration::seconds(120);
-    let mut lapsed = warm::lapse_leases(&w.pool, later).await.unwrap();
-    lapsed.sort();
-    let mut expect = vec![
-        (starting.id, "box".to_string()),
-        (busy.id, "box".to_string()),
-    ];
-    expect.sort();
+    backdate_lease(&w.pool, starting.id).await;
+    backdate_lease(&w.pool, busy.id).await;
+    assert!(
+        warm::heartbeat(&w.pool, busy.id, w.me, LEASE)
+            .await
+            .unwrap(),
+        "a lapsed but unswept row can still be renewed"
+    );
+    backdate_lease(&w.pool, busy.id).await;
+    let mut lapsed = warm::lapse_leases(&w.pool).await.unwrap();
+    lapsed.sort_by_key(|s| s.id);
+    let mut expect = vec![stopped(starting.id, "lease"), stopped(busy.id, "lease")];
+    expect.sort_by_key(|s| s.id);
     assert_eq!(lapsed, expect);
+    assert!(
+        !warm::heartbeat(&w.pool, busy.id, w.me, LEASE)
+            .await
+            .unwrap(),
+        "false once swept"
+    );
     for id in [starting.id, busy.id] {
         let r = warm::get(&w.pool, id).await.unwrap().unwrap();
         assert_eq!(
@@ -465,7 +508,7 @@ async fn lapsed_leases_stop_starting_and_busy_rows_only() {
         "ready"
     );
     assert!(
-        warm::lapse_leases(&w.pool, later).await.unwrap().is_empty(),
+        warm::lapse_leases(&w.pool).await.unwrap().is_empty(),
         "idempotent"
     );
 }
@@ -499,14 +542,11 @@ async fn sweep_queries() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let mut stopped = warm::stop_idle_and_expired(&w.pool, LIFE).await.unwrap();
-    stopped.sort_by_key(|s| s.2.clone());
-    let mut expect = vec![
-        (old.id, "box".to_string(), "expired".to_string()),
-        (idle.id, "box".to_string(), "idle".to_string()),
-    ];
-    expect.sort_by_key(|s| s.2.clone());
-    assert_eq!(stopped, expect);
+    let mut swept: Vec<Stopped> = warm::stop_idle_and_expired(&w.pool, LIFE).await.unwrap();
+    swept.sort_by_key(|s| s.reason.clone());
+    let mut expect = vec![stopped(old.id, "expired"), stopped(idle.id, "idle")];
+    expect.sort_by_key(|s| s.reason.clone());
+    assert_eq!(swept, expect);
     assert_eq!(
         warm::get(&w.pool, fresh.id).await.unwrap().unwrap().state,
         "ready"
@@ -521,7 +561,7 @@ async fn sweep_queries() {
         .await
         .unwrap();
     assert_eq!(n.len(), 1);
-    assert_eq!((n[0].0, n[0].2.as_str()), (fresh.id, "expired"));
+    assert_eq!(n, vec![stopped(fresh.id, "expired")]);
     let stopping: Vec<Uuid> = warm::stopping_rows(&w.pool)
         .await
         .unwrap()
@@ -547,7 +587,7 @@ async fn sweep_queries() {
         .unwrap();
     assert_eq!(
         warm::stop_disabled_principals(&w.pool).await.unwrap(),
-        vec![(ro.id, "box".to_string())]
+        vec![stopped(ro.id, "principal")]
     );
     assert_eq!(
         warm::get(&w.pool, ro.id)
@@ -583,7 +623,11 @@ async fn sweep_queries() {
         warm::stop_all_live(&w.pool, "disabled", false)
             .await
             .unwrap(),
-        vec![(r.id, "gone-manifest".to_string())]
+        vec![Stopped {
+            id: r.id,
+            sandbox: "gone-manifest".into(),
+            reason: "disabled".into()
+        }]
     );
 }
 
@@ -702,4 +746,228 @@ async fn stale_scopes_are_dropped_only_without_a_row() {
     assert_eq!(left, vec![a]);
     // after the drop the generation restarts at 1
     assert_eq!(start(&w, b).await.generation, 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_starts_of_one_scope_create_exactly_one_row() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db_with(
+        sqlx::postgres::PgPoolOptions::new().max_connections(16),
+    )
+    .await;
+    insert_channel(&pool, "c1", "none").await;
+    let user = insert_user(&pool, "alice", None, "active").await;
+    let conv = Uuid::new_v4();
+    ensure_conv(&pool, conv).await;
+    let mut tasks = Vec::new();
+    for _ in 0..10 {
+        let pool = pool.clone();
+        tasks.push(tokio::spawn(async move {
+            let id = Uuid::new_v4();
+            let pod = format!("warm-{id}");
+            warm::start_row(
+                &pool,
+                &NewWarm {
+                    id,
+                    sandbox: "box",
+                    principal: user,
+                    conversation_id: conv,
+                    pod_name: &pod,
+                    fingerprint: "f",
+                    lifetime: LIFE,
+                },
+                CAPS,
+                Uuid::new_v4(),
+                LEASE,
+            )
+            .await
+        }));
+    }
+    let (mut ok, mut exists) = (0, 0);
+    for t in tasks {
+        match t.await.unwrap() {
+            Ok(_) => ok += 1,
+            Err(StartError::Exists) => exists += 1,
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert_eq!((ok, exists), (1, 9));
+    let g: i32 = sqlx::query_scalar("SELECT generation FROM warm_sandbox_scope")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(g, 1, "failed starts roll the scope bump back");
+}
+
+#[tokio::test]
+async fn start_refuses_an_erased_conversation_or_a_disabled_principal() {
+    let w = world().await;
+    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', 'room') RETURNING id")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    start(&w, conv).await;
+    kubeclaw_store::conversation::erase(&w.pool, "c1", "room")
+        .await
+        .unwrap()
+        .unwrap();
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation WHERE id = $1")
+        .bind(conv)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "erase deleted the conversation");
+    let id = Uuid::new_v4();
+    let r = warm::start_row(
+        &w.pool,
+        &NewWarm {
+            id,
+            sandbox: "box",
+            principal: w.user,
+            conversation_id: conv,
+            pod_name: "p",
+            fingerprint: "f",
+            lifetime: LIFE,
+        },
+        CAPS,
+        w.me,
+        LEASE,
+    )
+    .await;
+    assert!(matches!(r, Err(StartError::Gone)), "{r:?}");
+    assert!(warm::get(&w.pool, id).await.unwrap().is_none());
+
+    let other = insert_user(&w.pool, "bob", None, "active").await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(other)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let r = start_with(&w, "box", other, Uuid::new_v4(), CAPS).await;
+    assert!(matches!(r, Err(StartError::Gone)), "{r:?}");
+    let r = start_with(&w, "box", Uuid::new_v4(), Uuid::new_v4(), CAPS).await;
+    assert!(
+        matches!(r, Err(StartError::Gone)),
+        "an unknown principal: {r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_racing_a_conversation_erase_leaves_no_live_row() {
+    let w = world().await;
+    for i in 0..10 {
+        let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (id, channel_instance_id, conversation_ref) VALUES (gen_random_uuid(), 'c1', $1) RETURNING id")
+            .bind(format!("room{i}"))
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+        let (pool, user, me) = (w.pool.clone(), w.user, w.me);
+        let starter = tokio::spawn(async move {
+            let id = Uuid::new_v4();
+            warm::start_row(
+                &pool,
+                &NewWarm {
+                    id,
+                    sandbox: "box",
+                    principal: user,
+                    conversation_id: conv,
+                    pod_name: "p",
+                    fingerprint: "f",
+                    lifetime: LIFE,
+                },
+                CAPS,
+                me,
+                LEASE,
+            )
+            .await
+        });
+        kubeclaw_store::conversation::erase(&w.pool, "c1", &format!("room{i}"))
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = starter.await.unwrap();
+        let live: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM warm_sandbox WHERE conversation_id = $1 AND state <> 'stopping'",
+        )
+        .bind(conv)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+        assert_eq!(live, 0, "round {i}");
+    }
+}
+
+#[tokio::test]
+async fn stop_orphaned_stops_live_rows_of_vanished_conversations() {
+    let w = world().await;
+    let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+    let orphan = start(&w, a).await;
+    let kept = start(&w, b).await;
+    assert!(warm::stop_orphaned(&w.pool).await.unwrap().is_empty());
+    sqlx::query("DELETE FROM conversation WHERE id = $1")
+        .bind(a)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        warm::stop_orphaned(&w.pool).await.unwrap(),
+        vec![stopped(orphan.id, "erased")]
+    );
+    assert_eq!(
+        warm::get(&w.pool, kept.id).await.unwrap().unwrap().state,
+        "starting"
+    );
+    assert!(
+        warm::stop_orphaned(&w.pool).await.unwrap().is_empty(),
+        "stopping rows are not reported again"
+    );
+}
+
+#[tokio::test]
+async fn a_non_numeric_idle_seconds_does_not_abort_the_sweep() {
+    let w = world().await;
+    sqlx::query(
+        "INSERT INTO sandbox_manifest (name, image, description, commands, network, limits, approval, warm) \
+         VALUES ('box', 'i@sha256:' || repeat('a', 64), 'd', '{\"mode\":\"any\"}', 'none', '{}', 'always', '{\"idle_seconds\": \"x\"}')",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let r = ready(&w, Uuid::new_v4()).await;
+    sqlx::query("UPDATE warm_sandbox SET last_used_at = now() - interval '901 seconds'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        warm::stop_idle_and_expired(&w.pool, LIFE).await.unwrap(),
+        vec![stopped(r.id, "idle")],
+        "falls back to the 900 s default"
+    );
+}
+
+#[tokio::test]
+async fn mark_busy_is_conditional_on_owner_and_starting() {
+    let w = world().await;
+    let r = start(&w, Uuid::new_v4()).await;
+    assert!(
+        !warm::mark_busy(&w.pool, r.id, Uuid::new_v4(), LEASE)
+            .await
+            .unwrap(),
+        "wrong owner"
+    );
+    assert!(warm::mark_busy(&w.pool, r.id, w.me, LEASE).await.unwrap());
+    assert!(
+        !warm::mark_busy(&w.pool, r.id, w.me, LEASE).await.unwrap(),
+        "busy is not starting"
+    );
+    assert!(warm::release(&w.pool, r.id, w.me, None).await.unwrap());
+    assert!(
+        !warm::mark_busy(&w.pool, r.id, w.me, LEASE).await.unwrap(),
+        "ready is not starting"
+    );
+    let s = start(&w, Uuid::new_v4()).await;
+    assert!(warm::mark_stopping(&w.pool, s.id, "failed").await.unwrap());
+    assert!(
+        !warm::mark_busy(&w.pool, s.id, w.me, LEASE).await.unwrap(),
+        "stopping"
+    );
 }

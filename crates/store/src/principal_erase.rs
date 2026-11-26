@@ -39,6 +39,15 @@ pub struct PrincipalEraseCounts {
     pub audited: bool,
 }
 
+impl PrincipalEraseCounts {
+    /// True when any count other than `warm_pods` is set: the pods to delete are not "something erased" (a re-run still lists rows
+    /// awaiting their pod's deletion and must stay audit-free).
+    pub fn erased_something(&self) -> bool {
+        let without_pods = PrincipalEraseCounts { warm_pods: Vec::new(), ..self.clone() };
+        without_pods != PrincipalEraseCounts::default()
+    }
+}
+
 #[derive(Debug)]
 pub enum PrincipalEraseError {
     NotDisabled,
@@ -230,7 +239,7 @@ pub async fn erase_principal_rows(
     }
     // One audit row; the user's UUID only, never username or email. A no-op re-run writes none.
     // The pods to delete are not "something erased": a re-run still lists rows awaiting their pod's deletion, and stays audit-free.
-    if (PrincipalEraseCounts { warm_pods: Vec::new(), ..c.clone() }) != PrincipalEraseCounts::default() {
+    if c.erased_something() {
         c.audited = true;
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \

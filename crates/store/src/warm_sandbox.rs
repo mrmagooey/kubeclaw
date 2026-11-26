@@ -11,9 +11,12 @@ use std::time::Duration;
 use uuid::Uuid;
 
 /// The default `idle_seconds` of a warm block, used by the idle sweep when a manifest has no (or an unreadable) value.
-pub const DEFAULT_IDLE_SECONDS: i64 = 900;
+pub const DEFAULT_IDLE_SECONDS: u64 = 900;
 
 /// The transaction advisory lock key serialising the cap check and the insert of `start_row`.
+/// The partial unique index behind `StartError::Exists`.
+const LIVE_INDEX: &str = "warm_sandbox_live_idx";
+
 const CAP_LOCK_KEY: &str = "warm_sandbox:caps";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
@@ -39,6 +42,14 @@ pub struct WarmRow {
 const COLUMNS: &str = "id, sandbox, principal, conversation_id, pod_name, fingerprint, state, owner_instance, lease_until, stop_reason, \
     created_at, last_used_at, expires_at, generation, approved_commands";
 
+/// A row a sweep or lapse moved to `stopping`.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct Stopped {
+    pub id: Uuid,
+    pub sandbox: String,
+    pub reason: String,
+}
+
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
 }
@@ -61,6 +72,8 @@ pub enum StartError {
     CapExceeded(CapKind),
     /// A non-stopping row already exists for the scope (a concurrent start won).
     Exists,
+    /// The conversation was erased or the principal is disabled or erased: no row is created.
+    Gone,
     Db(anyhow::Error),
 }
 
@@ -74,6 +87,7 @@ impl std::fmt::Display for StartError {
                 write!(f, "the total warm sandbox cap is reached")
             }
             StartError::Exists => write!(f, "a warm sandbox already exists for this scope"),
+            StartError::Gone => write!(f, "the conversation or the principal is gone"),
             StartError::Db(e) => write!(f, "{e:#}"),
         }
     }
@@ -83,7 +97,10 @@ impl std::error::Error for StartError {}
 
 impl From<sqlx::Error> for StartError {
     fn from(e: sqlx::Error) -> Self {
-        if e.as_database_error().and_then(|d| d.code()).as_deref() == Some("23505") {
+        let live_idx = e.as_database_error().is_some_and(|d| {
+            d.code().as_deref() == Some("23505") && d.constraint() == Some(LIVE_INDEX)
+        });
+        if live_idx {
             StartError::Exists
         } else {
             StartError::Db(e.into())
@@ -115,6 +132,25 @@ pub async fn start_row(
     lease: Duration,
 ) -> Result<WarmRow, StartError> {
     let mut tx = pool.begin().await?;
+    // Serialise against erase (W8): principal erase locks the user row FOR UPDATE (then conversations), conversation erase locks the
+    // conversation FOR UPDATE. Same order as principal erase (user, then conversation); taken before the global cap lock so a start
+    // waiting behind an erase does not stall other starts. After the erase commits the row is gone or disabled: no row, no pod.
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM \"user\" WHERE id = $1 FOR SHARE")
+            .bind(n.principal)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if status.as_deref() != Some("active") {
+        return Err(StartError::Gone);
+    }
+    let conv: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+            .bind(n.conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if conv.is_none() {
+        return Err(StartError::Gone);
+    }
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(CAP_LOCK_KEY)
         .execute(&mut *tx)
@@ -162,14 +198,21 @@ pub async fn start_row(
     Ok(row)
 }
 
-/// `starting` -> `ready` (the pod is Running): conditional on id, owner and state; the row becomes unowned. False = it was stopped meanwhile.
-pub async fn mark_ready(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
+/// `starting` -> `busy` for the call that created the pod (so no other call claims the fresh pod first): conditional on id, owner and
+/// state `starting`; refreshes the lease and `last_used_at`. False = the row was stopped or lapsed meanwhile.
+pub async fn mark_busy(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Uuid,
+    lease: Duration,
+) -> anyhow::Result<bool> {
     let res = sqlx::query(
-        "UPDATE warm_sandbox SET state = 'ready', owner_instance = NULL, lease_until = NULL \
+        "UPDATE warm_sandbox SET state = 'busy', lease_until = now() + make_interval(secs => $3), last_used_at = now() \
          WHERE id = $1 AND owner_instance = $2 AND state = 'starting'",
     )
     .bind(id)
     .bind(owner)
+    .bind(secs(lease))
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -188,8 +231,12 @@ pub enum Claim {
     None,
 }
 
-/// Short transaction: `SELECT ... FOR UPDATE` of the scope's non-stopping row, then `ready` -> `busy` with owner, lease and `last_used_at`.
-/// No lock outlives the call. A busy or starting row is reported, never waited for.
+/// Short transaction: `SELECT ... FOR NO KEY UPDATE` of the scope's non-stopping row, then `ready` -> `busy` with owner, lease and
+/// `last_used_at`. No lock outlives the call. A busy or starting row is reported, never waited for.
+///
+/// Callers claim BEFORE `start_row`: `None` (or a stopped `Mismatch`) is what sends them to start a pod. `Mismatch` returns the row
+/// still `ready`; the caller then calls `mark_stopping(id, "changed")`, and a `false` from that call is success too (another caller
+/// racing on the same row stopped it first).
 pub async fn claim(
     pool: &PgPool,
     sandbox: &str,
@@ -201,7 +248,7 @@ pub async fn claim(
 ) -> anyhow::Result<Claim> {
     let mut tx = pool.begin().await?;
     let row: Option<WarmRow> = sqlx::query_as(&format!(
-        "SELECT {COLUMNS} FROM warm_sandbox WHERE sandbox = $1 AND principal = $2 AND conversation_id = $3 AND state <> 'stopping' FOR UPDATE"
+        "SELECT {COLUMNS} FROM warm_sandbox WHERE sandbox = $1 AND principal = $2 AND conversation_id = $3 AND state <> 'stopping' FOR NO KEY UPDATE"
     ))
     .bind(sandbox)
     .bind(principal)
@@ -313,33 +360,29 @@ pub async fn mark_stopping(pool: &PgPool, id: Uuid, reason: &str) -> anyhow::Res
     Ok(res.rows_affected() == 1)
 }
 
-/// `starting`/`busy` rows whose lease lapsed before `now` -> `stopping` (`lease`). Returns `(id, sandbox)` of each (the pod dies with the row).
-pub async fn lapse_leases(
-    pool: &PgPool,
-    now: DateTime<Utc>,
-) -> anyhow::Result<Vec<(Uuid, String)>> {
+/// `starting`/`busy` rows whose lease lapsed (database clock) -> `stopping` (`lease`). The pod dies with the row.
+pub async fn lapse_leases(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox SET state = 'stopping', stop_reason = 'lease', owner_instance = NULL, lease_until = NULL \
-         WHERE state IN ('starting', 'busy') AND lease_until < $1 RETURNING id, sandbox",
+         WHERE state IN ('starting', 'busy') AND lease_until < now() RETURNING id, sandbox, stop_reason AS reason",
     )
-    .bind(now)
     .fetch_all(pool)
     .await?)
 }
 
 /// Sweep step 2: `ready` rows idle past the manifest's `idle_seconds` (900 without a manifest) -> `stopping` (`idle`); `ready` rows past
-/// `expires_at` or older than `ceiling` -> `stopping` (`expired`). Returns `(id, sandbox, reason)`.
+/// `expires_at` or older than `ceiling` -> `stopping` (`expired`). Returns each as `Stopped`.
 pub async fn stop_idle_and_expired(
     pool: &PgPool,
     ceiling: Duration,
-) -> anyhow::Result<Vec<(Uuid, String, String)>> {
+) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox w SET state = 'stopping', owner_instance = NULL, lease_until = NULL, \
             stop_reason = CASE WHEN w.expires_at < now() OR w.created_at + make_interval(secs => $1) < now() THEN 'expired' ELSE 'idle' END \
          WHERE w.state = 'ready' AND ( \
                w.expires_at < now() OR w.created_at + make_interval(secs => $1) < now() \
-            OR w.last_used_at + make_interval(secs => COALESCE((SELECT (m.warm->>'idle_seconds')::float8 FROM sandbox_manifest m WHERE m.name = w.sandbox), $2)) < now()) \
-         RETURNING w.id, w.sandbox, w.stop_reason",
+            OR w.last_used_at + make_interval(secs => COALESCE((SELECT CASE WHEN jsonb_typeof(m.warm->'idle_seconds') = 'number' THEN (m.warm->>'idle_seconds')::float8 END FROM sandbox_manifest m WHERE m.name = w.sandbox), $2)) < now()) \
+         RETURNING w.id, w.sandbox, w.stop_reason AS reason",
     )
     .bind(secs(ceiling))
     .bind(DEFAULT_IDLE_SECONDS as f64)
@@ -348,11 +391,22 @@ pub async fn stop_idle_and_expired(
 }
 
 /// Sweep step 5: live rows of principals whose user is not `active` (disabled, erased) -> `stopping` (`principal`).
-pub async fn stop_disabled_principals(pool: &PgPool) -> anyhow::Result<Vec<(Uuid, String)>> {
+pub async fn stop_disabled_principals(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = 'principal', owner_instance = NULL, lease_until = NULL \
          WHERE w.state <> 'stopping' AND EXISTS (SELECT 1 FROM \"user\" u WHERE u.id = w.principal AND u.status <> 'active') \
-         RETURNING w.id, w.sandbox",
+         RETURNING w.id, w.sandbox, w.stop_reason AS reason",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Backstop for the erase race: live rows whose conversation no longer exists -> `stopping` (`erased`).
+pub async fn stop_orphaned(pool: &PgPool) -> anyhow::Result<Vec<Stopped>> {
+    Ok(sqlx::query_as(
+        "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = 'erased', owner_instance = NULL, lease_until = NULL \
+         WHERE w.state <> 'stopping' AND NOT EXISTS (SELECT 1 FROM conversation c WHERE c.id = w.conversation_id) \
+         RETURNING w.id, w.sandbox, w.stop_reason AS reason",
     )
     .fetch_all(pool)
     .await?)
@@ -381,11 +435,11 @@ pub async fn stop_all_live(
     pool: &PgPool,
     reason: &str,
     only_network_none: bool,
-) -> anyhow::Result<Vec<(Uuid, String)>> {
+) -> anyhow::Result<Vec<Stopped>> {
     Ok(sqlx::query_as(
         "UPDATE warm_sandbox w SET state = 'stopping', stop_reason = $1, owner_instance = NULL, lease_until = NULL \
          WHERE w.state <> 'stopping' AND ($2 = false OR EXISTS (SELECT 1 FROM sandbox_manifest m WHERE m.name = w.sandbox AND m.network = 'none')) \
-         RETURNING w.id, w.sandbox",
+         RETURNING w.id, w.sandbox, w.stop_reason AS reason",
     )
     .bind(reason)
     .bind(only_network_none)
@@ -443,7 +497,8 @@ pub async fn erase_principal(
     Ok(pods)
 }
 
-/// Drops scope rows untouched for `age` that no `warm_sandbox` row refers to (the sweep uses 30 days). Returns how many.
+/// Drops scope rows untouched for `age` that no `warm_sandbox` row refers to (the sweep uses 30 days). Returns how many. The scan is sequential, which is fine: both tables are bounded by the caps
+/// (rows) and by 30 days of distinct scopes.
 pub async fn drop_stale_scopes(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
     let res = sqlx::query(
         "DELETE FROM warm_sandbox_scope s WHERE s.touched_at < now() - make_interval(secs => $1) \
