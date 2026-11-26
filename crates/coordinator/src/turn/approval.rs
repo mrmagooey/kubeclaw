@@ -1635,6 +1635,7 @@ mod tests {
 
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
+            sandbox: None,
             requires_approval,
             parallel_safe: false,
             user_services: false,
@@ -1947,6 +1948,7 @@ mod tests {
     #[test]
     fn source_and_reasons_follow_the_spec() {
         let src = ToolSource::Registry(crate::jobs::ToolManifestRow {
+                                           sandbox: None,
             requires_approval: false,
             parallel_safe: false,
             user_services: false,

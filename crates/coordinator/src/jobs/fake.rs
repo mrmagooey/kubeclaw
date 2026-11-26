@@ -115,6 +115,8 @@ pub struct FakeJobRunner {
     grants: Mutex<Vec<(String, ServiceGrant)>>,
     /// The operator egress profiles this fake resolves tool calls against (default: none).
     egress: Mutex<std::sync::Arc<crate::egress::EgressProfiles>>,
+    /// What `sandbox_network_ready` answers (default true; S18).
+    sandbox_network_ready: std::sync::atomic::AtomicBool,
     /// Per tool name: `run` enters each rendezvous in registration order (a `target` of 1 is a pure tracker); the last waits for its target.
     rendezvous: HashMap<String, Vec<Arc<Rendezvous>>>,
     /// Per tool name: `run` answers only after the gate opened.
@@ -137,6 +139,7 @@ impl FakeJobRunner {
             identities: Mutex::new(Vec::new()),
             grants: Mutex::new(Vec::new()),
             egress: Mutex::new(Default::default()),
+            sandbox_network_ready: std::sync::atomic::AtomicBool::new(true),
             rendezvous: HashMap::new(),
             waits: HashMap::new(),
             opens: HashMap::new(),
@@ -175,6 +178,11 @@ impl FakeJobRunner {
     }
 
     /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
+    /// Test hook: what `sandbox_network_ready` answers from now on.
+    pub fn set_sandbox_network_ready(&self, ready: bool) {
+        self.sandbox_network_ready.store(ready, std::sync::atomic::Ordering::SeqCst);
+    }
+
     pub fn set_egress_profiles(&self, p: std::sync::Arc<crate::egress::EgressProfiles>) {
         *self.egress.lock().unwrap() = p;
     }
@@ -327,7 +335,11 @@ impl FakeJobRunner {
 #[async_trait]
 impl JobRunner for FakeJobRunner {
     fn egress_gate(&self, tool: &ToolManifestRow) -> crate::egress::EgressGate {
-        self.egress.lock().unwrap().gate(&tool.name, &tool.image)
+        crate::jobs::k8s::egress_gate_of(&self.egress.lock().unwrap(), tool)
+    }
+
+    async fn sandbox_network_ready(&self) -> bool {
+        self.sandbox_network_ready.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     async fn run(
@@ -489,6 +501,7 @@ mod tests {
 
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,

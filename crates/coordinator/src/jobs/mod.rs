@@ -91,6 +91,44 @@ pub struct ToolManifestRow {
     /// of falling back to the wrapper path.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<serde_json::Value>,
+    /// docs/specs/2026-11-26-v2-sandbox-exec.md S11: `Some` = the in-memory synthetic row of a sandbox call (never stored). A
+    /// sandbox Job is an exec Job (`exec` is also set) plus the sandbox behaviour in `jobs/k8s.rs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxJob>,
+}
+
+/// S6: the network mode of a sandbox Job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxNetwork {
+    None,
+    Broker,
+    Profile,
+}
+
+impl SandboxNetwork {
+    /// The `kubeclaw.io/sandbox` label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SandboxNetwork::None => "none",
+            SandboxNetwork::Broker => "broker",
+            SandboxNetwork::Profile => "profile",
+        }
+    }
+}
+
+/// S11/S18: what the runner needs to know about a sandbox call beyond the exec row. The row's `name` is the label-safe
+/// `sandbox-<name>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxJob {
+    /// The sandbox's registered name.
+    pub name: String,
+    pub network: SandboxNetwork,
+    /// `sandbox:<name>`: the name `egress_for`/`egress_gate` resolve against (never a tool name).
+    pub egress_name: String,
+    pub runtime_class: Option<String>,
+    /// MiB of the `/work` emptyDir.
+    pub work_mib: u32,
 }
 
 /// The JSON piped to the tool's stdin — same shape as
@@ -257,6 +295,12 @@ pub trait JobRunner: Send + Sync {
     /// `drive_parallel_segment` in `turn/mod.rs` polls several `run()`
     /// futures at once (bounded by `KUBECLAW_TURN_TOOL_CONCURRENCY`), with
     /// nothing in this trait managing a pool.
+    /// S18: whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
+    /// `false` (fail closed) for any runner that does not implement it.
+    async fn sandbox_network_ready(&self) -> bool {
+        false
+    }
+
     async fn run(
         &self,
         tool: &ToolManifestRow,
@@ -449,6 +493,7 @@ mod tests {
 
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,

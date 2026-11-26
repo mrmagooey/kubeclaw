@@ -607,6 +607,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 }
                 Ok(ToolManifestRow {
                     exec,
+                    sandbox: None,
                     user_services,
                     requires_approval,
                     parallel_safe,
@@ -1116,6 +1117,7 @@ mod description_tests {
 
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
+            sandbox: None,
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -1771,6 +1773,7 @@ mod parallel_eligible_tests {
             description: "d".to_string(),
             input_schema: serde_json::json!({}),
             source: ToolSource::Registry(ToolManifestRow {
+                                             sandbox: None,
                 requires_approval,
                 parallel_safe,
                 user_services: false,
