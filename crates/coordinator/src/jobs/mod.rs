@@ -244,6 +244,33 @@ pub struct ServiceGrant {
     pub per_user_names: Vec<String>,
 }
 
+/// S6/S11: the checks every runner makes on a sandbox row before spawning. A sandbox is an exec Job with no workspace; a
+/// `network: none` sandbox carries no credentials, delegation, identity, services or gateway access at all. The turn layer builds
+/// such rows empty, so this is the runner's own enforcement, not a convention.
+pub(crate) fn check_sandbox_row(tool: &ToolManifestRow, services: &ServiceGrant) -> anyhow::Result<()> {
+    let Some(sb) = &tool.sandbox else { return Ok(()) };
+    if tool.exec.is_none() {
+        anyhow::bail!("sandbox '{}' has no executor marker (exec); a sandbox row is always an exec row", sb.name);
+    }
+    if tool.needs_workspace {
+        anyhow::bail!("sandbox '{}' asks for a workspace; sandbox rows never have one", sb.name);
+    }
+    if sb.network == SandboxNetwork::None {
+        let offending = [
+            (!tool.credentials.is_empty(), "credentials"),
+            (tool.uses != Default::default(), "uses"),
+            (tool.user_services, "user_services"),
+            (tool.background_reporting, "background_reporting"),
+            (!services.is_empty() || !services.per_user_names.is_empty(), "services"),
+            (tool.identity_claims.is_some(), "identity_claims"),
+        ];
+        if let Some((_, what)) = offending.iter().find(|(bad, _)| *bad) {
+            anyhow::bail!("sandbox '{}' has network: none but declares {what}; a none sandbox has no token or gateway access", sb.name);
+        }
+    }
+    Ok(())
+}
+
 impl ServiceGrant {
     pub fn is_empty(&self) -> bool {
         self.descriptors.is_empty() && self.service_ids.is_empty() && self.envs.is_empty()
@@ -289,18 +316,18 @@ pub enum DeleteOutcome {
 
 #[async_trait]
 pub trait JobRunner: Send + Sync {
-    /// A plain `async fn`, not something that reserves a thread: the
-    /// concurrency model is that the calls of a turn run one after another
-    /// unless the operator opted them in (`parallel_safe`), in which case
-    /// `drive_parallel_segment` in `turn/mod.rs` polls several `run()`
-    /// futures at once (bounded by `KUBECLAW_TURN_TOOL_CONCURRENCY`), with
-    /// nothing in this trait managing a pool.
     /// S18: whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
     /// `false` (fail closed) for any runner that does not implement it.
     async fn sandbox_network_ready(&self) -> bool {
         false
     }
 
+    /// A plain `async fn`, not something that reserves a thread: the
+    /// concurrency model is that the calls of a turn run one after another
+    /// unless the operator opted them in (`parallel_safe`), in which case
+    /// `drive_parallel_segment` in `turn/mod.rs` polls several `run()`
+    /// futures at once (bounded by `KUBECLAW_TURN_TOOL_CONCURRENCY`), with
+    /// nothing in this trait managing a pool.
     async fn run(
         &self,
         tool: &ToolManifestRow,

@@ -177,12 +177,12 @@ impl FakeJobRunner {
         self.rendezvous.get(tool).and_then(|v| v.first()).map_or(0, |rv| rv.peak())
     }
 
-    /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
     /// Test hook: what `sandbox_network_ready` answers from now on.
     pub fn set_sandbox_network_ready(&self, ready: bool) {
         self.sandbox_network_ready.store(ready, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Gives the fake operator egress profiles, so the turn loop's P9 gate sees them.
     pub fn set_egress_profiles(&self, p: std::sync::Arc<crate::egress::EgressProfiles>) {
         *self.egress.lock().unwrap() = p;
     }
@@ -351,6 +351,7 @@ impl JobRunner for FakeJobRunner {
         delegation: Option<&str>,
         identity: Option<&str>,
     ) -> anyhow::Result<JobResult> {
+        crate::jobs::check_sandbox_row(tool, &ServiceGrant::default())?;
         let document = match (&tool.exec, &inv.exec_spec) {
             (Some(_), Some(spec)) => spec.clone(),
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
@@ -402,6 +403,7 @@ impl JobRunner for FakeJobRunner {
         identity: Option<&str>,
         services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
+        crate::jobs::check_sandbox_row(tool, services)?;
         self.grants
             .lock()
             .unwrap()

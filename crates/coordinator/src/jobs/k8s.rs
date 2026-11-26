@@ -384,6 +384,7 @@ fn stdin_document(tool: &ToolManifestRow, inv: &ToolInvocation) -> anyhow::Resul
     match (&tool.exec, &inv.exec_spec) {
         (Some(_), Some(spec)) => Ok(serde_json::to_vec(spec)?),
         (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
+        (None, _) if tool.sandbox.is_some() => anyhow::bail!("a sandbox row without its executor marker cannot be fed"),
         (None, _) => Ok(serde_json::to_vec(inv)?),
     }
 }
@@ -808,6 +809,9 @@ pub fn build_job_spec_with(
     } else {
         (delegation_mounted, identity_mounted, broker_proxy)
     };
+    // ... and no gateway or service env either, whatever the caller resolved.
+    let no_envs = BTreeMap::new();
+    let base_url_envs = if no_token { &no_envs } else { base_url_envs };
     let egress = if tool.sandbox.as_ref().is_some_and(|s| s.network != crate::jobs::SandboxNetwork::Profile) { None } else { egress };
 
     let mut volumes = if no_token { Vec::new() } else { vec![serde_json::json!({
@@ -1498,10 +1502,14 @@ pub struct K8sJobRunner {
 pub(crate) const SANDBOX_DENY_POLICY: &str = "kubeclaw-sandbox-deny";
 /// How long a positive or negative readiness answer is reused.
 pub(crate) const SANDBOX_READY_TTL: Duration = Duration::from_secs(30);
+/// A negative answer (missing policy or a failed check) is reused only this long, so recovery is noticed quickly.
+pub(crate) const SANDBOX_NOT_READY_TTL: Duration = Duration::from_secs(5);
+/// The API `get` is abandoned (and counted as an error) after this long.
+pub(crate) const SANDBOX_GET_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// A time-boxed cache of one boolean check. The clock and the check are parameters so the behaviour is unit-testable. A check
-/// error counts as "not ready", is cached like any negative answer (so it is retried, and logged at ERROR, at most once per
-/// TTL) and is never propagated.
+/// A time-boxed cache of one boolean check (positives 30 s, negatives 5 s). The clock and the check are parameters so the
+/// behaviour is unit-testable. A check error counts as "not ready", is cached like any negative answer and is never propagated.
+/// A missing policy and a failed check are both logged at ERROR, so at most once per negative TTL.
 #[derive(Default)]
 pub(crate) struct ReadyCache {
     state: tokio::sync::Mutex<Option<(std::time::Instant, bool)>>,
@@ -1516,12 +1524,17 @@ impl ReadyCache {
         // Held across the check: concurrent callers wait for one `get` instead of each issuing their own.
         let mut st = self.state.lock().await;
         if let Some((at, v)) = *st {
-            if now.saturating_duration_since(at) < SANDBOX_READY_TTL {
+            let ttl = if v { SANDBOX_READY_TTL } else { SANDBOX_NOT_READY_TTL };
+            if now.saturating_duration_since(at) < ttl {
                 return v;
             }
         }
         let v = match check().await {
-            Ok(v) => v,
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::error!(policy = SANDBOX_DENY_POLICY, "the sandbox network policy is missing; network: none sandboxes are refused");
+                false
+            }
             Err(e) => {
                 tracing::error!(error = %e, policy = SANDBOX_DENY_POLICY, "could not check the sandbox network policy; network: none sandboxes are refused");
                 false
@@ -1720,6 +1733,9 @@ impl K8sJobRunner {
         // fixture with an empty `credential_id` making dispatch fail with
         // "no catalog entry") -- before this fix, that killed the whole
         // turn instead of just this one tool call.
+        if let Err(e) = crate::jobs::check_sandbox_row(tool, services) {
+            return Ok(tool_job_failed(&job_name_for_log, tool, inv, e));
+        }
         let base_url_envs = match self.resolved_envs(tool, services) {
             Ok(envs) => envs,
             Err(e) => return Ok(tool_job_failed(&job_name_for_log, tool, inv, e)),
@@ -2301,6 +2317,9 @@ impl K8sJobRunner {
         let fail = |e: anyhow::Error| -> anyhow::Result<StartOutcome> {
             Ok(StartOutcome::Failed(tool_job_failed(&name, tool, inv, e)))
         };
+        if let Err(e) = crate::jobs::check_sandbox_row(tool, &req.services) {
+            return fail(e);
+        }
         let base_url_envs = match self.resolved_envs(tool, &req.services) {
             Ok(e) => e,
             Err(e) => return fail(e),
@@ -2485,7 +2504,10 @@ impl JobRunner for K8sJobRunner {
         self.sandbox_ready
             .get(now, || async {
                 let api: Api<NetworkPolicy> = Api::namespaced(self.client.clone(), &self.namespace);
-                api.get_opt(SANDBOX_DENY_POLICY).await.map(|p| p.is_some()).map_err(|e| e.to_string())
+                match timeout(SANDBOX_GET_TIMEOUT, api.get_opt(SANDBOX_DENY_POLICY)).await {
+                    Ok(r) => r.map(|p| p.is_some()).map_err(|e| e.to_string()),
+                    Err(_) => Err(format!("timed out after {SANDBOX_GET_TIMEOUT:?}")),
+                }
             })
             .await
     }
@@ -6547,7 +6569,7 @@ mod background_tests {
 
     /// A captured-log writer for the P11 spawn line (same `MakeWriter` pattern as `tests/catalog_drift.rs`).
     #[derive(Clone, Default)]
-    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    pub(super) struct LogBuf(pub(super) std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
 
     impl std::io::Write for LogBuf {
         fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
@@ -6569,7 +6591,7 @@ mod background_tests {
     /// The process-wide capture buffer. A scoped `set_default` is unreliable in this many-threaded lib test binary (the
     /// callsite interest cache races other threads and the INFO line is intermittently dropped), so one global
     /// subscriber is installed once; each assertion filters by its own unique tool name.
-    fn global_log() -> LogBuf {
+    pub(super) fn global_log() -> LogBuf {
         static LOG: std::sync::OnceLock<LogBuf> = std::sync::OnceLock::new();
         LOG.get_or_init(|| {
             let buf = LogBuf::default();
@@ -7796,6 +7818,30 @@ mod background_tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_none_sandbox_with_credentials_uses_or_services_is_refused_before_anything_is_sent() {
+        let (client, seen) = created_api();
+        let r = runner(client);
+        let mut t = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        t.uses.attachments = true;
+        t.credentials = vec!["web".into()];
+        let who = PrincipalId(uuid::Uuid::new_v4());
+        let res = r.attempt(&t, &inv(), &who, &[], None, None).await.unwrap();
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
+        let mut grant = crate::jobs::ServiceGrant::default();
+        grant.envs.insert("SVC_URL".into(), "http://s".into());
+        let t2 = sandbox_tool(crate::jobs::SandboxNetwork::None);
+        let res = r.attempt_with(&t2, &inv(), &who, &[], None, None, &grant).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }));
+        let mut t3 = sandbox_tool(crate::jobs::SandboxNetwork::Broker);
+        t3.exec = None;
+        assert!(matches!(r.attempt(&t3, &inv(), &who, &[], None, None).await.unwrap(), JobResult::Error { .. }));
+        let mut req = start_req();
+        req.tool = t;
+        assert!(matches!(r.start_background(&req).await.unwrap(), StartOutcome::Failed(_)));
+        assert!(seen.lock().unwrap().is_empty(), "nothing reached the apiserver");
+    }
+
     fn policy_api(code: u16) -> (kube::Client, Seen) {
         route_client(move |method, path, _| match (method, path_of(path)) {
             ("GET", p) if p.ends_with("/networkpolicies/kubeclaw-sandbox-deny") => {
@@ -8172,6 +8218,7 @@ mod exec_tests {
 mod sandbox_tests {
     use super::*;
     use crate::jobs::{SandboxJob, SandboxNetwork, ToolInvocation, ToolManifestRow};
+    use super::background_tests::global_log;
     use serde_json::{json, Value};
 
     fn sandbox_row(network: SandboxNetwork, runtime_class: Option<&str>) -> ToolManifestRow {
@@ -8398,8 +8445,8 @@ mod sandbox_tests {
     // ----- ReadyCache -----
 
     #[tokio::test]
-    async fn the_ready_cache_reuses_positive_and_negative_answers_for_thirty_seconds() {
-        for answer in [true, false] {
+    async fn the_ready_cache_keeps_positives_thirty_seconds_and_negatives_five() {
+        for (answer, ttl) in [(true, 30), (false, 5)] {
             let c = ReadyCache::default();
             let calls = std::sync::atomic::AtomicUsize::new(0);
             let t0 = std::time::Instant::now();
@@ -8408,21 +8455,111 @@ mod sandbox_tests {
                 Ok::<bool, String>(answer)
             };
             assert_eq!(c.get(t0, chk).await, answer);
-            assert_eq!(c.get(t0 + Duration::from_secs(29), chk).await, answer);
+            assert_eq!(c.get(t0 + Duration::from_secs(ttl - 1), chk).await, answer);
             assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "answer={answer}: cached");
-            assert_eq!(c.get(t0 + Duration::from_secs(30), chk).await, answer);
-            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "answer={answer}: refreshed at the TTL");
+            assert_eq!(c.get(t0 + Duration::from_secs(ttl), chk).await, answer);
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2, "answer={answer}: refreshed at {ttl} s");
         }
     }
 
     #[tokio::test]
-    async fn the_ready_cache_turns_an_error_into_not_ready_cached_like_a_negative_and_recovers() {
+    async fn the_ready_cache_turns_an_error_into_not_ready_cached_five_seconds_and_recovers() {
         let c = ReadyCache::default();
         let t0 = std::time::Instant::now();
         assert!(!c.get(t0, || async { Err::<bool, _>("boom".to_string()) }).await);
-        // Within the TTL the (now true) check is not even asked: one error log per window at most.
-        assert!(!c.get(t0 + Duration::from_secs(5), || async { Ok::<_, String>(true) }).await);
-        assert!(c.get(t0 + Duration::from_secs(31), || async { Ok::<_, String>(true) }).await);
+        // Within the negative TTL the (now true) check is not even asked.
+        assert!(!c.get(t0 + Duration::from_secs(4), || async { Ok::<_, String>(true) }).await);
+        assert!(c.get(t0 + Duration::from_secs(5), || async { Ok::<_, String>(true) }).await, "recovers after 5 s");
+        // A positive then survives until 30 s after ITS check.
+        assert!(c.get(t0 + Duration::from_secs(34), || async { Ok::<_, String>(false) }).await);
+        assert!(!c.get(t0 + Duration::from_secs(35), || async { Ok::<_, String>(false) }).await);
+    }
+
+    #[tokio::test]
+    async fn a_missing_policy_is_logged_at_error() {
+        let log = global_log();
+        let c = ReadyCache::default();
+        assert!(!c.get(std::time::Instant::now(), || async { Ok::<_, String>(false) }).await);
+        let text = String::from_utf8_lossy(&log.0.lock().unwrap()).to_string();
+        assert!(text.contains("ERROR") && text.contains("sandbox network policy is missing"), "{text}");
+    }
+
+    fn gateway_none_row() -> ToolManifestRow {
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.uses.attachments = true;
+        t.credentials = vec!["web".into()];
+        t
+    }
+
+    #[test]
+    fn a_none_row_gets_no_gateway_or_service_envs_even_if_the_caller_resolved_some() {
+        let envs: BTreeMap<String, String> = [("KUBECLAW_GATEWAY_URL", "http://gw"), ("WEB_BASE_URL", "http://x")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let t = gateway_none_row();
+        let j = build_job_spec_with("ns", "job-1", &t, &inv(), "tok", &envs, "10.96.0.53", "img", None, true, true, None, 256, 64, Some("b:1"), None).unwrap();
+        let s = serde_json::to_string(&j).unwrap();
+        assert!(!s.contains("KUBECLAW_") && !s.contains("WEB_BASE_URL"), "{s}");
+        // A broker row keeps them.
+        let mut b = t.clone();
+        b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
+        let j = build_job_spec_with("ns", "job-1", &b, &inv(), "tok", &envs, "10.96.0.53", "img", None, false, false, None, 256, 64, None, None).unwrap();
+        assert!(serde_json::to_string(&j).unwrap().contains("KUBECLAW_GATEWAY_URL"));
+    }
+
+    #[test]
+    fn check_sandbox_row_refuses_what_a_sandbox_may_not_carry() {
+        use crate::jobs::{check_sandbox_row, ServiceGrant};
+        let none = ServiceGrant::default();
+        assert!(check_sandbox_row(&sandbox_row(SandboxNetwork::None, None), &none).is_ok());
+        let mut plain = sandbox_row(SandboxNetwork::None, None);
+        plain.sandbox = None;
+        plain.exec = None;
+        plain.needs_workspace = true;
+        assert!(check_sandbox_row(&plain, &none).is_ok(), "a non-sandbox row is not this check's business");
+        assert!(check_sandbox_row(&gateway_none_row(), &none).unwrap_err().to_string().contains("credentials"));
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.uses.attachments = true;
+        assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("uses"));
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.background_reporting = true;
+        assert!(check_sandbox_row(&t, &none).is_err());
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.user_services = true;
+        assert!(check_sandbox_row(&t, &none).is_err());
+        let mut grant = ServiceGrant::default();
+        grant.envs.insert("SVC_URL".into(), "http://s".into());
+        assert!(check_sandbox_row(&sandbox_row(SandboxNetwork::None, None), &grant).unwrap_err().to_string().contains("services"));
+        // A broker sandbox may carry credentials and uses.
+        let mut b = gateway_none_row();
+        b.sandbox.as_mut().unwrap().network = SandboxNetwork::Broker;
+        assert!(check_sandbox_row(&b, &none).is_ok());
+        // Every network: no exec marker, or a workspace.
+        for n in [SandboxNetwork::None, SandboxNetwork::Broker, SandboxNetwork::Profile] {
+            let mut t = sandbox_row(n, None);
+            t.exec = None;
+            assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("exec"), "{n:?}");
+            assert!(stdin_document(&t, &inv()).is_err(), "{n:?}: never fed the plain invocation");
+            let mut t = sandbox_row(n, None);
+            t.needs_workspace = true;
+            assert!(check_sandbox_row(&t, &none).unwrap_err().to_string().contains("workspace"), "{n:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fake_runner_refuses_malformed_sandbox_rows_too() {
+        use crate::jobs::{FakeJobRunner, JobRunner};
+        let f = FakeJobRunner::new([("sandbox-box".to_string(), JobResult::Ok(json!({})))].into_iter().collect());
+        let who = kubeclaw_store::PrincipalId(uuid::Uuid::new_v4());
+        let mut t = sandbox_row(SandboxNetwork::None, None);
+        t.exec = None;
+        assert!(f.run(&t, &inv(), &who, &[], None, None).await.is_err());
+        assert!(f.run(&gateway_none_row(), &inv(), &who, &[], None, None).await.is_err());
+        let ok = sandbox_row(SandboxNetwork::None, None);
+        let mut i = inv();
+        i.exec_spec = Some(json!({"v": 1}));
+        assert!(f.run(&ok, &i, &who, &[], None, None).await.is_ok());
     }
 
     #[tokio::test]
