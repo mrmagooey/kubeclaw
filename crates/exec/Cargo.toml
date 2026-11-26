@@ -1,0 +1,16 @@
+[package]
+name = "kubeclaw-exec"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Static command-template executor: runs one argv spec with bounded output"
+
+[[bin]]
+name = "kubeclaw-exec"
+path = "src/main.rs"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+libc = "0.2"

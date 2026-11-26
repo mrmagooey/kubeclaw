@@ -1,0 +1,86 @@
+//! kubeclaw-exec: the static command-template executor.
+//!
+//!   kubeclaw-exec install <dest>   copy this binary to <dest> (mode 0555)
+//!   kubeclaw-exec                  read one JSON spec on stdin, run it, print one JSON result line
+
+mod run;
+mod shape;
+mod spec;
+
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::process::ExitCode;
+
+const USAGE: &str = "usage: kubeclaw-exec [install <dest>]\n  (no arguments)  read one JSON spec on stdin and run it\n  install <dest>  copy this executable to <dest> with mode 0555";
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        None => exec_stdin(),
+        Some("install") if args.len() == 2 => install(&args[1]),
+        Some(_) => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn install(dest: &str) -> ExitCode {
+    let dest = std::path::Path::new(dest);
+    let go = || -> Result<(), String> {
+        if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create directory {}: {e}", dir.display()))?;
+        }
+        let tmp = dest.with_extension(format!("tmp{}", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::copy("/proc/self/exe", &tmp)
+            .map_err(|e| format!("cannot copy /proc/self/exe to {}: {e}", tmp.display()))?;
+        let finish = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o555))
+            .map_err(|e| format!("cannot chmod {}: {e}", tmp.display()))
+            .and_then(|_| {
+                std::fs::rename(&tmp, dest)
+                    .map_err(|e| format!("cannot move into place at {}: {e}", dest.display()))
+            });
+        if finish.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        finish
+    };
+    match go() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("kubeclaw-exec install: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn exec_stdin() -> ExitCode {
+    let mut input = Vec::new();
+    if let Err(e) = std::io::stdin().lock().read_to_end(&mut input) {
+        eprintln!("kubeclaw-exec: cannot read the spec from stdin: {e}");
+        return ExitCode::from(1);
+    }
+    let parsed = match spec::parse(&input) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kubeclaw-exec: bad spec: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    drop(input);
+    let out = match run::detach_stdio() {
+        Ok(fd) => fd,
+        Err(e) => {
+            eprintln!("kubeclaw-exec: cannot set up output: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let line = match parsed {
+        spec::Parsed::UnknownVersion(v) => shape::version_mismatch(&v),
+        spec::Parsed::Spec(s) => run::run(&s),
+    };
+    run::emit(out, &line);
+    ExitCode::SUCCESS
+}
