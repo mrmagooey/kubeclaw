@@ -13,10 +13,10 @@ use uuid::Uuid;
 /// The default `idle_seconds` of a warm block, used by the idle sweep when a manifest has no (or an unreadable) value.
 pub const DEFAULT_IDLE_SECONDS: u64 = 900;
 
-/// The transaction advisory lock key serialising the cap check and the insert of `start_row`.
 /// The partial unique index behind `StartError::Exists`.
 const LIVE_INDEX: &str = "warm_sandbox_live_idx";
 
+/// The transaction advisory lock key serialising the cap check and the insert of `start_row`.
 const CAP_LOCK_KEY: &str = "warm_sandbox:caps";
 
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
