@@ -82,6 +82,10 @@ reference/capability-external/* capability_credentials capability_user_credentia
 reference/capability-auth-proxy/* capability_auth_proxy capability_upstream
 reference/capability-summarise/* capability capability_conformance mandatory_hook_scope
 reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel attachment_handles task_progress_output task_join
+reference/echo-args/* exec_templates
+crates/exec/* exec_templates
+crates/coordinator/src/jobs/exec_template.rs exec_templates
+crates/coordinator/src/jobs/k8s.rs exec_templates
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
