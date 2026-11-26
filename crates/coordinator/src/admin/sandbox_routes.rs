@@ -23,8 +23,16 @@ const RESOURCE: &str = "admin:sandboxes";
 
 /// Shells and interpreters: an allowlist holding one is effectively arbitrary code (S5). Matched on the entry's basename.
 pub const INTERPRETERS: &[&str] = &[
-    "sh", "bash", "dash", "ash", "zsh", "busybox", "python", "python3", "perl", "ruby", "node", "lua", "php",
+    "sh", "bash", "dash", "ash", "zsh", "busybox", "python", "python3", "pypy", "perl", "ruby",
+    "node", "lua", "php", "env", "xargs",
 ];
+
+/// True when the entry's basename, minus a trailing version suffix (`python3.11`, `node18`, `lua5.4`, `perl-5.36`), is a shell or interpreter.
+pub fn is_interpreter(path: &str) -> bool {
+    let base = basename(path);
+    let stem = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').trim_end_matches(['-', '_']);
+    INTERPRETERS.contains(&base) || INTERPRETERS.contains(&stem)
+}
 
 /// The model is offered at most this many sandboxes per turn (S2); a bigger registry is warned about.
 pub const OFFERED_PER_TURN: usize = 16;
@@ -156,10 +164,13 @@ pub fn validate_sandbox(
             .unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
         for p in &allow {
-            if p.contains('\0') || p.ends_with('/') || p.split('/').any(|s| s == "..") {
+            let bad = p.chars().any(|c| c.is_ascii_control() || c == ' ')
+                || p.ends_with('/')
+                || p.split('/').skip(1).any(|s| s.is_empty() || s == "." || s == "..");
+            if bad {
                 return Err(invalid(
                     "commands.allow",
-                    format!("commands.allow entry {p:?} must be an absolute path to a program, without a trailing slash or a `..` segment"),
+                    format!("commands.allow entry {p:?} must be an absolute path to a program, without spaces, control characters, a trailing slash, or an empty, `.` or `..` segment"),
                 ));
             }
             if !seen.insert(*p) {
@@ -167,7 +178,7 @@ pub fn validate_sandbox(
             }
         }
         if approval == "never" && runtime_class.is_none() {
-            let risky: Vec<&str> = allow.iter().copied().filter(|p| INTERPRETERS.contains(&basename(p))).collect();
+            let risky: Vec<&str> = allow.iter().copied().filter(|p| is_interpreter(p)).collect();
             if !risky.is_empty() {
                 return Err(invalid(
                     "commands.allow",
@@ -252,11 +263,11 @@ pub fn sandbox_warnings(
             .commands
             .get("allow")
             .and_then(|a| a.as_array())
-            .map(|a| a.iter().filter_map(|p| p.as_str()).filter(|p| INTERPRETERS.contains(&basename(p))).collect())
+            .map(|a| a.iter().filter_map(|p| p.as_str()).filter(|p| is_interpreter(p)).collect())
             .unwrap_or_default();
         if !risky.is_empty() {
             out.push(format!(
-                "commands.allow holds a shell or interpreter {risky:?}: an allowlisted interpreter defeats the allowlist, so the approval prompt is the only control"
+                "commands.allow holds a shell or interpreter {risky:?}: an allowlisted interpreter defeats the allowlist, so the approval prompt is the only control (find, awk, sed and git can also run other programs)"
             ));
         }
     }
@@ -269,7 +280,10 @@ pub fn sandbox_warnings(
     }
     // S18: the egress-profile binding of a sandbox is named `sandbox:<name>`.
     let binding = format!("sandbox:{}", m.name);
-    if let Some((p, b)) = profiles.binding_for(&binding) {
+    if m.network == "profile" && profiles.binding_for(&binding).is_none() {
+        out.push(format!("network is profile but no egress profile binds {binding}; calls will be refused until one does"));
+    }
+    if let (true, Some((p, b))) = (m.network == "profile", profiles.binding_for(&binding)) {
         if b.image != m.image {
             out.push(format!(
                 "sandbox '{}' is bound to egress profile '{}' with image '{}'; this registration's image differs, so calls fail with an \

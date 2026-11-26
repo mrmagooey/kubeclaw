@@ -314,6 +314,11 @@ async fn command_rules() {
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", "/bin/cat"]}), "duplicate"),
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin/../bin/cat"]}), "dotdot"),
         (serde_json::json!({"mode": "allowlist", "allow": ["/bin/"]}), "trailing slash"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\nt"]}), "newline"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/ca\tt"]}), "tab"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/my prog"]}), "space"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin/./cat"]}), "dot segment"),
+        (serde_json::json!({"mode": "allowlist", "allow": ["/bin//cat"]}), "empty segment"),
         (serde_json::json!({"mode": "any", "allow": ["/bin/cat"]}), "any with allow"),
         (serde_json::json!({"mode": "regex"}), "unknown mode"),
         (serde_json::json!("any"), "not an object"),
@@ -351,7 +356,7 @@ async fn any_mode_needs_approval_always_or_a_runtime_class() {
 #[tokio::test]
 async fn interpreters_are_refused_under_never_and_warned_under_always() {
     let f = Fixture::new().await;
-    for interp in ["/bin/sh", "/usr/bin/bash", "/bin/dash", "/bin/ash", "/bin/zsh", "/bin/busybox", "/usr/bin/python", "/usr/bin/python3", "/usr/bin/perl", "/usr/bin/ruby", "/usr/bin/node", "/usr/bin/lua", "/usr/bin/php"] {
+    for interp in ["/bin/sh", "/usr/bin/bash", "/bin/dash", "/bin/ash", "/bin/zsh", "/bin/busybox", "/usr/bin/python", "/usr/bin/python3", "/usr/bin/perl", "/usr/bin/ruby", "/usr/bin/node", "/usr/bin/lua", "/usr/bin/php", "/usr/bin/python3.11", "/usr/bin/perl5.36", "/usr/bin/node18", "/usr/bin/lua5.4", "/usr/bin/pypy3", "/usr/bin/ruby3.2", "/usr/bin/env", "/usr/bin/xargs", "/bin/dash"] {
         let mut b = box_json("shells");
         b["commands"] = serde_json::json!({"mode": "allowlist", "allow": ["/bin/cat", interp]});
         b["approval"] = "never".into();
@@ -369,6 +374,19 @@ async fn interpreters_are_refused_under_never_and_warned_under_always() {
         assert_eq!(v["warnings"], serde_json::json!([]), "no interpreter warning under never");
         f.client.delete(format!("http://{}/admin/sandboxes/shells", f.addr)).bearer_auth(&f.token).send().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn non_interpreters_are_not_caught_by_the_version_normalisation() {
+    let f = Fixture::new().await;
+    let mut b = box_json("plain");
+    b["commands"] = serde_json::json!({"mode": "allowlist", "allow": ["/usr/bin/jq", "/bin/cat", "/usr/bin/python-config", "/usr/bin/find"]});
+    b["approval"] = "never".into();
+    let (status, v) = f.put("plain", &b).await;
+    assert_eq!(status, 201, "{v}");
+    b["approval"] = "always".into();
+    let (_, v) = f.put("plain", &b).await;
+    assert_eq!(v["warnings"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -498,15 +516,25 @@ async fn a_sandbox_egress_binding_with_another_image_warns() {
     ))
     .unwrap();
     let f = Fixture::with(catalog_with(&[]), profiles).await;
+    let profile_box = |name: &str| {
+        let mut b = box_json(name);
+        b["network"] = "profile".into();
+        b
+    };
+    // network none: the binding is irrelevant, no warning
     let (_, v) = f.put("box", &box_json("box")).await;
+    assert_eq!(v["warnings"], serde_json::json!([]));
+    let (_, v) = f.put("box", &profile_box("box")).await;
     let w = v["warnings"].as_array().unwrap();
     assert_eq!(w.len(), 1, "{v}");
     let w = w[0].as_str().unwrap();
     assert!(w.contains("sandbox 'box' is bound to egress profile 'scan'") && w.contains(&other), "{w}");
     // another name is unaffected; the bound image is silent
-    let (_, v) = f.put("tool_like", &box_json("tool_like")).await;
-    assert_eq!(v["warnings"], serde_json::json!([]));
-    let mut b = box_json("box");
+    let (_, v) = f.put("tool_like", &profile_box("tool_like")).await;
+    let w = v["warnings"].as_array().unwrap();
+    assert_eq!(w.len(), 1, "{v}");
+    assert!(w[0].as_str().unwrap().contains("no egress profile binds sandbox:tool_like"), "{w:?}");
+    let mut b = profile_box("box");
     b["image"] = other.into();
     let (_, v) = f.put("box", &b).await;
     assert_eq!(v["warnings"], serde_json::json!([]));
