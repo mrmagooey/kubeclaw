@@ -6,11 +6,11 @@
 //! deploy/components/warm-sandboxes (the Role: pods create/delete, pods/exec create+get) and sets `KUBECLAW_SANDBOX_WARM=true`, so a
 //! passing first test also proves the RBAC, including `get` on pods/exec. Both sandboxes are granted `invoke sandbox:<name>`.
 //!
-//! Not covered here: that a BACKGROUND process does not survive a call. Every allowlisted fixture program is a plain busybox applet
-//! and starting a background process needs an interpreter (`/bin/sh -c 'sleep 60 &'`), which `approval: never` refuses (the S5 guard)
-//! and which `first_use` forbids by design; the executor's subreaper and `serve`'s orphan rule are unit-tested (crates/exec). A
-//! `sleep` killed by the call timeout is checked instead. A Drop guard deletes rows, scope rows, grants, conversations and pods. The
-//! idle reap needs one idle window (60 s) plus one sweep tick (30 s), so this file is slow (about 3 minutes).
+//! A third sandbox, `box-warm-bg` (`approval: always`, allowlist `/usr/bin/setsid /bin/sleep /bin/ps`), checks that a BACKGROUND process does
+//! not survive its call: `setsid sleep 300` (busybox's setsid forks when it is a group leader, which the executor's child is after its own
+//! `setsid`) leaves a `sleep` in a new session that only the executor's subreaper sweep can kill, and the next call's `ps` must not list it.
+//! No shell is needed. A `sleep` killed by the call timeout is checked on `box-warm`. A Drop guard deletes rows, scope rows, grants,
+//! conversations and pods. The idle reap needs one idle window (60 s) plus one sweep tick (30 s), so this file is slow (about 3 minutes).
 mod support;
 
 use std::sync::Mutex;
@@ -28,6 +28,7 @@ const CHANNEL: &str = "warm-http";
 const IMAGE: &str = "tool-sandbox-fixture:e2e";
 const WARM: &str = "box-warm";
 const FIRST: &str = "box-first";
+const BG: &str = "box-warm-bg";
 const TOOL: &str = "kubeclaw/sandbox_exec";
 const RESET_NOTE: &str = "(a new sandbox was started; earlier files in /work are gone)";
 const BUDGET: Duration = Duration::from_secs(60);
@@ -43,11 +44,11 @@ impl Restore {
             eprintln!("warm_sandboxes cleanup of pods failed: {e:#}");
         }
         for sql in [
-            format!("DELETE FROM warm_sandbox WHERE sandbox IN ('{WARM}', '{FIRST}')"),
-            format!("DELETE FROM warm_sandbox_scope WHERE sandbox IN ('{WARM}', '{FIRST}')"),
-            format!("DELETE FROM sandbox_manifest WHERE name IN ('{WARM}', '{FIRST}')"),
-            format!("DELETE FROM role WHERE name LIKE 'e2e-fixture-sandbox:{WARM}-%' OR name LIKE 'e2e-fixture-sandbox:{FIRST}-%'"),
-            format!("DELETE FROM role_permission WHERE verb = 'invoke' AND resource IN ('sandbox:{WARM}', 'sandbox:{FIRST}')"),
+            format!("DELETE FROM warm_sandbox WHERE sandbox IN ('{WARM}', '{FIRST}', '{BG}')"),
+            format!("DELETE FROM warm_sandbox_scope WHERE sandbox IN ('{WARM}', '{FIRST}', '{BG}')"),
+            format!("DELETE FROM sandbox_manifest WHERE name IN ('{WARM}', '{FIRST}', '{BG}')"),
+            format!("DELETE FROM role WHERE name LIKE 'e2e-fixture-sandbox:{WARM}-%' OR name LIKE 'e2e-fixture-sandbox:{FIRST}-%' OR name LIKE 'e2e-fixture-sandbox:{BG}-%'"),
+            format!("DELETE FROM role_permission WHERE verb = 'invoke' AND resource IN ('sandbox:{WARM}', 'sandbox:{FIRST}', 'sandbox:{BG}')"),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
@@ -88,8 +89,9 @@ impl Env {
         let _ring = shared_ring();
         let restore = Restore;
         restore.sweep();
-        let credential = seed_e2e_fixture_with_capability(CHANNEL, USER, &[&format!("sandbox:{WARM}"), &format!("sandbox:{FIRST}")], &[])?;
+        let credential = seed_e2e_fixture_with_capability(CHANNEL, USER, &[&format!("sandbox:{WARM}"), &format!("sandbox:{FIRST}"), &format!("sandbox:{BG}")], &[])?;
         seed(WARM, &["/bin/touch", "/bin/ls", "/bin/sleep"], "never", &json!({"idle_seconds": 60, "max_seconds": 600}))?;
+        seed(BG, &["/usr/bin/setsid", "/bin/sleep", "/bin/ps"], "always", &json!({"idle_seconds": 300, "max_seconds": 600}))?;
         seed(FIRST, &["/bin/cat", "/bin/echo"], "first_use", &json!({"idle_seconds": 300, "max_seconds": 600}))?;
         let credential_file = write_temp_credential("warm-sandboxes", &credential);
         let binary = channel_http_binary()?;
@@ -240,5 +242,19 @@ fn first_use_approves_each_command_once_per_pod() -> Result<()> {
     ensure!(rows.len() == 1, "expected one live warm row for {FIRST}: {rows:?}");
     let approved = psql_scalar(&format!("SELECT array_to_string(approved_commands, ',') FROM warm_sandbox WHERE id = '{}'", rows[0].0)).context("approved_commands")?;
     ensure!(approved.contains("/bin/cat") && approved.contains("/bin/echo"), "the row should record the approved commands: {approved:?}");
+    Ok(())
+}
+
+#[test]
+fn a_background_process_does_not_survive_its_call() -> Result<()> {
+    let env = Env::start()?;
+    let conv = unique("warm-conv");
+    // The call itself is not asserted on: setsid forks and returns at once, or (if it did not fork) is cut by the short timeout.
+    let _ = env.approved(&conv, &call(BG, &["setsid", "sleep", "300"], None, Some(8)))?;
+    let (_p, ps) = env.approved(&conv, &call(BG, &["ps"], None, None))?;
+    ensure!(ps.contains("ps"), "ps should list at least itself (is the pod's process table visible?): {ps:?}");
+    ensure!(!ps.contains("sleep 300"), "the background sleep survived the call that started it: {ps:?}");
+    let rows = live_rows(BG)?;
+    ensure!(rows.len() == 1, "both calls should have used one warm pod: {rows:?}");
     Ok(())
 }

@@ -27,7 +27,7 @@ fn the_tool_author_guide_documents_warm_sandboxes_and_first_use() {
             "docs/specs/2026-11-26-v2-warm-sandboxes.md",
             "`KUBECLAW_SANDBOX_WARM=true`",
             "`deploy/components/warm-sandboxes`",
-            "files in /work persist between calls in this conversation (up to <idle> idle, <lifetime> total); processes do not",
+            "Files in /work persist between calls in this conversation (up to 15 min idle, 1 h total); processes do not.",
             "**processes do not**",
             "`idle_seconds` (default 900, `60` to `max_seconds`)",
             "`max_seconds` (default 3600, `300` to the operator ceiling `KUBECLAW_SANDBOX_WARM_MAX_SECONDS`",
