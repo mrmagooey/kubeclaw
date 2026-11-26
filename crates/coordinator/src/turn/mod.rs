@@ -1709,11 +1709,12 @@ async fn admit_tool_call_steps<'a>(
     let mut exec_gate_canon = None;
     if let ToolSource::Registry(manifest) = &tool.source {
         if let Some(raw) = &manifest.exec {
-            match prepare_exec(deps, ctx, manifest, raw, &arguments) {
-                Ok(p) => exec_gate_canon = Some(p.gate_canon),
+            match prepare_exec_gate(deps, manifest, raw, &arguments) {
+                Ok(canon) => exec_gate_canon = Some(canon),
                 Err(refusal) => {
-                    let (text, code) = refusal.text_and_code(name);
-                    return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Platform, error_result(&text), code))));
+                    refusal.warn(name);
+                    let (text, code) = refusal.text_and_code();
+                    return Ok(Err(AdmitStop::Refused((refusal.kind(), error_result(&text), code))));
                 }
             }
         }
@@ -1758,24 +1759,28 @@ async fn admit_tool_call_steps<'a>(
 /// The `_meta` key the executor writes its run facts under (E11).
 const EXEC_META_KEY: &str = "kubeclaw/exec";
 
-/// E11, E13: run first on a foreground registry result, before anything else sees it. A WRAPPER tool's `_meta."kubeclaw/exec"` is removed
-/// (only the executor may write it). A command-template tool's is read (absent is tolerated) for the one `exec tool` log line: tool,
-/// `argv[0]` (a literal path of the validated template), the argv length and the run facts, never an argument value.
-fn handle_exec_meta(tool: &str, is_exec: bool, spec: Option<&serde_json::Value>, result: &mut JobResult) {
-    let JobResult::Ok(value) = result else { return };
-    if !is_exec {
-        if let Some(meta) = value.get_mut("_meta").and_then(serde_json::Value::as_object_mut) {
-            meta.remove(EXEC_META_KEY);
+/// E11, E13: run first on a registry result (foreground, or a background Job's on completion), before anything else sees it. A WRAPPER
+/// tool's `_meta."kubeclaw/exec"` is removed (only the executor may write it). A command-template tool's is read (absent is tolerated, and
+/// so is any non-`Ok` result) for the one `exec tool` log line: tool, `argv[0]` (a literal path of the validated template), the argv
+/// length and the run facts, never an argument value. `exec` is `Some((argv0, argv_len))` for an exec tool.
+pub(crate) fn handle_exec_meta_shape(tool: &str, exec: Option<(&str, usize)>, result: &mut JobResult) {
+    let Some((argv0, argv_len)) = exec else {
+        if let JobResult::Ok(value) = result {
+            if let Some(meta) = value.get_mut("_meta").and_then(serde_json::Value::as_object_mut) {
+                meta.remove(EXEC_META_KEY);
+            }
         }
         return;
-    }
-    let facts = value.get("_meta").and_then(|m| m.get(EXEC_META_KEY));
+    };
+    let facts = match result {
+        JobResult::Ok(value) => value.get("_meta").and_then(|m| m.get(EXEC_META_KEY)),
+        _ => None,
+    };
     let field = |k: &str| facts.and_then(|f| f.get(k)).cloned().unwrap_or(serde_json::Value::Null).to_string();
-    let argv = spec.and_then(|s| s.get("argv")).and_then(serde_json::Value::as_array);
     tracing::info!(
         tool = %tool,
-        argv0 = %argv.and_then(|a| a.first()).and_then(serde_json::Value::as_str).unwrap_or(""),
-        argv_len = argv.map_or(0, Vec::len),
+        argv0 = %argv0,
+        argv_len = argv_len,
         exit_code = %field("exit_code"),
         signal = %field("signal"),
         timed_out = %field("timed_out"),
@@ -1784,12 +1789,11 @@ fn handle_exec_meta(tool: &str, is_exec: bool, spec: Option<&serde_json::Value>,
     );
 }
 
-/// A command-template tool call, validated and rendered (E13).
-struct ExecPrepared {
-    /// The composite canonical string the approval gate digests (workspace rendered symbolically).
-    gate_canon: String,
-    /// The executor spec document (real workspace path).
-    spec: serde_json::Value,
+/// The foreground form of `handle_exec_meta_shape`: the shape comes from the rendered executor spec.
+fn handle_exec_meta(tool: &str, is_exec: bool, spec: Option<&serde_json::Value>, result: &mut JobResult) {
+    let argv = spec.and_then(|s| s.get("argv")).and_then(serde_json::Value::as_array);
+    let argv0 = argv.and_then(|a| a.first()).and_then(serde_json::Value::as_str).unwrap_or("");
+    handle_exec_meta_shape(tool, is_exec.then_some((argv0, argv.map_or(0, Vec::len))), result);
 }
 
 enum ExecRefusal {
@@ -1800,50 +1804,90 @@ enum ExecRefusal {
 }
 
 impl ExecRefusal {
-    /// The model-visible text and the failure classification; the stored-template failure is also logged.
-    fn text_and_code(&self, tool: &str) -> (String, failure::FailureCode) {
+    /// The model-visible text and the failure classification (pure; the call site logs).
+    fn text_and_code(&self) -> (String, failure::FailureCode) {
         match self {
             ExecRefusal::Template(msg) => {
-                tracing::warn!(tool = %tool, error = %msg, "a command-template tool's stored template is invalid: the call is refused");
                 (format!("this tool's command template is invalid: {msg}"), failure::FailureCode::ToolUnavailable)
             }
             ExecRefusal::Render(msg) => (msg.clone(), failure::FailureCode::InvalidCall),
         }
     }
+
+    /// The refusal kind for the metrics: the same one the neighbouring argument-schema refusal uses (`Platform`) for both a render
+    /// refusal (the model's arguments) and a stored-template failure (the tool is unusable).
+    fn kind(&self) -> metrics::RefusalKind {
+        metrics::RefusalKind::Platform
+    }
+
+    /// Logs a stored-template failure once per refused call (a render refusal is the model's own mistake and is not logged).
+    fn warn(&self, tool: &str) {
+        if let ExecRefusal::Template(msg) = self {
+            tracing::warn!(tool = %tool, error = %msg, "a command-template tool's stored template is invalid: the call is refused");
+        }
+    }
 }
 
-/// E4-E13 for one call: re-validate the raw stored template with the EFFECTIVE deadline (the manifest timeout, or for a background tool the
-/// declared deadline clamped to the operator cap), then render symbolically for the gate and for real for the executor. Pure in its inputs, so
-/// admission and dispatch agree and a resumed run (new turn id) gets the same gate string.
-fn prepare_exec(
+/// The effective Job deadline the template is validated against: the manifest timeout, or for a background tool the declared deadline
+/// clamped to the operator cap.
+fn exec_deadline(deps: &TurnDeps, manifest: &crate::jobs::ToolManifestRow) -> i64 {
+    match manifest.background_deadline_seconds {
+        Some(d) => u32::try_from(d).map_or(i64::from(d), |d| deps.background.config.effective_deadline(d) as i64),
+        None => i64::from(manifest.timeout_seconds),
+    }
+}
+
+/// E4-E13 at ADMISSION: re-validate the raw stored template with the effective deadline, render symbolically and return the string the
+/// approval gate digests. Only the symbolic rendering is built (the real executor spec is dispatch's); the 6 MiB bound is checked on its
+/// document, so an over-size call is refused before any approval prompt exists (dispatch re-checks the real spec, whose workspace prefix
+/// is a few bytes longer). Pure in its inputs, so a resumed run (new turn id) gets the same string.
+fn prepare_exec_gate(
+    deps: &TurnDeps,
+    manifest: &crate::jobs::ToolManifestRow,
+    raw: &serde_json::Value,
+    arguments: &serde_json::Value,
+) -> Result<String, ExecRefusal> {
+    prepare_exec_gate_with(manifest, raw, arguments, exec_deadline(deps, manifest))
+}
+
+fn prepare_exec_gate_with(
+    manifest: &crate::jobs::ToolManifestRow,
+    raw: &serde_json::Value,
+    arguments: &serde_json::Value,
+    deadline: i64,
+) -> Result<String, ExecRefusal> {
+    use crate::jobs::exec_template as et;
+    let template = et::validate(raw, &manifest.args_json_schema, manifest.needs_workspace, deadline).map_err(ExecRefusal::Template)?;
+    let symbolic = et::render(&template, arguments, et::Workspace::Symbolic).map_err(|e| ExecRefusal::Render(e.0))?;
+    et::check_spec_size(&et::executor_spec(&symbolic)).map_err(|e| ExecRefusal::Render(e.0))?;
+    Ok(et::gate_canonical(arguments, &symbolic))
+}
+
+/// E4-E13 at DISPATCH: the executor spec document with the real workspace path.
+fn prepare_exec_spec(
     deps: &TurnDeps,
     ctx: &TurnContext,
     manifest: &crate::jobs::ToolManifestRow,
     raw: &serde_json::Value,
     arguments: &serde_json::Value,
-) -> Result<ExecPrepared, ExecRefusal> {
-    let deadline = match manifest.background_deadline_seconds {
-        Some(d) => u32::try_from(d).map_or(i64::from(d), |d| deps.background.config.effective_deadline(d) as i64),
-        None => i64::from(manifest.timeout_seconds),
-    };
-    prepare_exec_with(manifest, raw, arguments, &ctx.turn_id.0, deadline)
+) -> Result<serde_json::Value, ExecRefusal> {
+    prepare_exec_spec_with(manifest, raw, arguments, &ctx.turn_id.0, exec_deadline(deps, manifest))
 }
 
-fn prepare_exec_with(
+fn prepare_exec_spec_with(
     manifest: &crate::jobs::ToolManifestRow,
     raw: &serde_json::Value,
     arguments: &serde_json::Value,
     turn_id: &str,
     deadline: i64,
-) -> Result<ExecPrepared, ExecRefusal> {
+) -> Result<serde_json::Value, ExecRefusal> {
     use crate::jobs::exec_template as et;
     let template = et::validate(raw, &manifest.args_json_schema, manifest.needs_workspace, deadline).map_err(ExecRefusal::Template)?;
-    let symbolic = et::render(&template, arguments, et::Workspace::Symbolic).map_err(|e| ExecRefusal::Render(e.0))?;
     let workspace = format!("/workspace/{turn_id}");
     let real = et::render(&template, arguments, et::Workspace::Real(&workspace)).map_err(|e| ExecRefusal::Render(e.0))?;
     let spec = et::executor_spec(&real);
     et::check_spec_size(&spec).map_err(|e| ExecRefusal::Render(e.0))?;
-    Ok(ExecPrepared { gate_canon: et::gate_canonical(arguments, &symbolic), spec })
+    Ok(spec)
 }
 
 /// The dispatch itself: returns the raw MCP result of a dispatched call (builtin, registry or capability).
@@ -1982,10 +2026,11 @@ async fn dispatch_external_tool_call(
             // same inputs successfully; a failure here is still a refusal, never a wrapper run.
             let exec_spec = match &manifest.exec {
                 None => None,
-                Some(raw) => match prepare_exec(deps, ctx, manifest, raw, &arguments) {
-                    Ok(p) => Some(p.spec),
+                Some(raw) => match prepare_exec_spec(deps, ctx, manifest, raw, &arguments) {
+                    Ok(spec) => Some(spec),
                     Err(refusal) => {
-                        let (text, code) = refusal.text_and_code(name);
+                        refusal.warn(name);
+                        let (text, code) = refusal.text_and_code();
                         return Ok(DispatchResult::failed(code, error_result(&text)));
                     }
                 },
@@ -5618,17 +5663,17 @@ mod claims_site_tests {
         let raw = serde_json::json!({"argv": ["/bin/tool", "{name}", "{file}"], "paths": {"file": "workspace"}});
         let m = exec_manifest(raw.clone());
         let args = serde_json::json!({"name": "a", "file": "d/x"});
-        let one = prepare_exec_with(&m, &raw, &args, "turn-1", 30).ok().unwrap();
-        let two = prepare_exec_with(&m, &raw, &args, "turn-2", 30).ok().unwrap();
-        assert_eq!(one.gate_canon, two.gate_canon);
-        assert!(one.gate_canon.contains("<workspace>/d/x"), "{}", one.gate_canon);
-        assert_eq!(one.spec["argv"][2], "/workspace/turn-1/d/x");
-        assert_eq!(two.spec["argv"][2], "/workspace/turn-2/d/x");
-        assert_eq!(one.spec["cwd"], "/workspace/turn-1");
+        let gate = |raw: &serde_json::Value| prepare_exec_gate_with(&m, raw, &args, 30).ok().unwrap();
+        let one = prepare_exec_spec_with(&m, &raw, &args, "turn-1", 30).ok().unwrap();
+        let two = prepare_exec_spec_with(&m, &raw, &args, "turn-2", 30).ok().unwrap();
+        let canon = gate(&raw);
+        assert!(canon.contains("<workspace>/d/x"), "{canon}");
+        assert_eq!(one["argv"][2], "/workspace/turn-1/d/x");
+        assert_eq!(two["argv"][2], "/workspace/turn-2/d/x");
+        assert_eq!(one["cwd"], "/workspace/turn-1");
         // A changed template is a different string (a parked approval does not cover it).
         let other = serde_json::json!({"argv": ["/bin/tool", "-x", "{name}", "{file}"], "paths": {"file": "workspace"}});
-        let three = prepare_exec_with(&m, &other, &args, "turn-1", 30).ok().unwrap();
-        assert_ne!(one.gate_canon, three.gate_canon);
+        assert_ne!(canon, gate(&other));
     }
 
     #[test]
@@ -5636,20 +5681,21 @@ mod claims_site_tests {
         let raw = serde_json::json!({"argv": ["/bin/tool", "{name}"]});
         let m = exec_manifest(raw.clone());
         // `name` is required, `file` is not used: renders. A dash is a render refusal.
-        let err = prepare_exec_with(&m, &raw, &serde_json::json!({"name": "-x", "file": "f"}), "t", 30).err().unwrap();
+        let err = prepare_exec_gate_with(&m, &raw, &serde_json::json!({"name": "-x", "file": "f"}), 30).err().unwrap();
         assert!(matches!(&err, ExecRefusal::Render(t) if t == "argument name may not start with \"-\""));
-        assert_eq!(err.text_and_code("xtool").1, failure::FailureCode::InvalidCall);
+        assert_eq!(err.text_and_code().1, failure::FailureCode::InvalidCall);
         // A stored template that no longer validates is a template refusal, with the fixed prefix.
         for bad in [serde_json::json!("garbage"), serde_json::json!({"argv": ["rel"]}), serde_json::json!({"argv": ["/bin/x", "{zzz}"]})] {
-            let err = prepare_exec_with(&m, &bad, &serde_json::json!({"name": "a", "file": "f"}), "t", 30).err().unwrap();
-            let (text, code) = err.text_and_code("xtool");
+            let err = prepare_exec_gate_with(&m, &bad, &serde_json::json!({"name": "a", "file": "f"}), 30).err().unwrap();
+            assert!(matches!(prepare_exec_spec_with(&m, &bad, &serde_json::json!({"name": "a", "file": "f"}), "t", 30), Err(ExecRefusal::Template(_))));
+            let (text, code) = err.text_and_code();
             assert!(text.starts_with("this tool's command template is invalid: "), "{text}");
             assert_eq!(code, failure::FailureCode::ToolUnavailable);
         }
         // The deadline decides validity: an explicit timeout at or above it is refused.
         let tight = serde_json::json!({"argv": ["/bin/tool"], "timeout_seconds": 30});
-        assert!(matches!(prepare_exec_with(&m, &tight, &serde_json::json!({}), "t", 30), Err(ExecRefusal::Template(_))));
-        assert!(prepare_exec_with(&m, &tight, &serde_json::json!({}), "t", 31).is_ok());
+        assert!(matches!(prepare_exec_gate_with(&m, &tight, &serde_json::json!({}), 30), Err(ExecRefusal::Template(_))));
+        assert!(prepare_exec_gate_with(&m, &tight, &serde_json::json!({}), 31).is_ok());
     }
 
     #[test]
@@ -5664,10 +5710,13 @@ mod claims_site_tests {
         let q = "\u{1}".repeat(100_000); // 100 000 bytes, 600 000 escaped
         let big = "\u{1}".repeat(131_072);
         let args = serde_json::json!({"a": big, "b": big, "c": big, "d": big, "e": "\u{1}".repeat(4 << 20)});
-        let err = prepare_exec_with(&m, &raw, &args, "t", 30).err().unwrap();
-        assert!(matches!(&err, ExecRefusal::Render(t) if t.contains("encoded command")), "{}", err.text_and_code("x").0);
+        // Refused at admission (before any approval prompt) AND at dispatch.
+        let err = prepare_exec_gate_with(&m, &raw, &args, 30).err().unwrap();
+        assert!(matches!(&err, ExecRefusal::Render(t) if t.contains("encoded command")), "{}", err.text_and_code().0);
         let small = serde_json::json!({"a": q, "b": "b", "c": "c", "d": "d", "e": "e"});
-        assert!(prepare_exec_with(&m, &raw, &small, "t", 30).is_ok());
+        assert!(matches!(prepare_exec_spec_with(&m, &raw, &args, "t", 30), Err(ExecRefusal::Render(_))));
+        assert!(prepare_exec_gate_with(&m, &raw, &small, 30).is_ok());
+        assert!(prepare_exec_spec_with(&m, &raw, &small, "t", 30).is_ok());
     }
 
     /// E11: only the executor may write `_meta."kubeclaw/exec"`; a wrapper tool's is removed before anything else sees it, other keys stay.
@@ -5688,6 +5737,17 @@ mod claims_site_tests {
         handle_exec_meta("x", true, Some(&serde_json::json!({"argv": ["/bin/t", "a"]})), &mut exec);
         let JobResult::Ok(v) = exec else { unreachable!() };
         assert!(v["_meta"].get("kubeclaw/exec").is_some());
+
+        // The shape form (used by the background completion path) strips for a wrapper and tolerates every result variant for an exec tool.
+        let mut bg = with_meta();
+        handle_exec_meta_shape("w", None, &mut bg);
+        let JobResult::Ok(v) = bg else { unreachable!() };
+        assert!(v["_meta"].get("kubeclaw/exec").is_none());
+        for r in [JobResult::Timeout, JobResult::Error { exit_code: 3, stderr_tail: "x".into() }, with_meta()] {
+            let mut r2 = r.clone();
+            handle_exec_meta_shape("x", Some(("/bin/t", 2)), &mut r2);
+            assert_eq!(format!("{r:?}"), format!("{r2:?}"), "an exec result is never altered");
+        }
 
         // Absent meta, a non-object `_meta`, an error and a timeout are all tolerated.
         for r in [

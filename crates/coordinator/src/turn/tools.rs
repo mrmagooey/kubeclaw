@@ -589,7 +589,13 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                     background_text.as_deref().map(background_pair).unwrap_or((None, false));
                 // `exec::text` of a `jsonb` column is always valid JSON. A stored value that does not validate (a string, say) stays an
                 // exec tool that cannot run (the call path re-validates and refuses it), never a wrapper tool.
-                let exec = exec_text.map(|t| serde_json::from_str(&t)).transpose()?;
+                // One row's unparseable text never fails the whole load: it is kept as a JSON string, which validate refuses at call time.
+                let exec = exec_text.map(|t| {
+                    serde_json::from_str(&t).unwrap_or_else(|e| {
+                        tracing::warn!(tool = ?name, error = %e, "a tool row's exec column is not valid JSON; calls to it will be refused");
+                        serde_json::Value::String(t)
+                    })
+                });
                 if let Some(e) = &exec {
                     let deadline = i64::from(background_deadline_seconds.unwrap_or(timeout_seconds));
                     let args_schema = serde_json::from_str(&schema_text).unwrap_or(serde_json::Value::Null);

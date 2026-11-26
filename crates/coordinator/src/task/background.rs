@@ -589,6 +589,19 @@ pub async fn finish_with(
     result: JobResult,
     backoffs: &[Duration],
 ) -> bool {
+    let mut result = result;
+    // E11, E13: the same `_meta."kubeclaw/exec"` handling as a foreground result, on every variant. The tool is looked up by name (an
+    // adopted or reconciled Job has no manifest in hand); an unknown tool or a failed lookup is treated as a wrapper (the key is stripped).
+    let exec = match kubeclaw_store::registry::get_tool(pool, &row.capability).await {
+        Ok(found) => found.and_then(|m| m.exec),
+        Err(e) => {
+            tracing::warn!(task = %row.id.0, error = ?e, "looking up a background tool for its exec shape failed");
+            None
+        }
+    };
+    let argv = exec.as_ref().and_then(|e| e.get("argv")).and_then(serde_json::Value::as_array);
+    let argv0 = argv.and_then(|a| a.first()).and_then(serde_json::Value::as_str).unwrap_or("");
+    crate::turn::handle_exec_meta_shape(&row.capability, exec.as_ref().map(|_| (argv0, argv.map_or(0, Vec::len))), &mut result);
     // Before `job_result_to_content` consumes the result: the replacement a finished output earns (spec 4.6).
     let replacement = output_replacement(&result);
     // job_result_to_content is MCP-shaped; the task row stores the block ARRAY and the flag separately (as G5b's completion does).

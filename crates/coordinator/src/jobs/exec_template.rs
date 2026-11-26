@@ -156,6 +156,12 @@ fn parse_elem(s: &str) -> Result<Elem, String> {
             c => out.push(c),
         }
     }
+    // The gate's canonical string renders `{workspace}` as `<workspace>`; a literal with that text would digest the same.
+    if out.contains(SYMBOLIC_WORKSPACE) {
+        return Err(format!(
+            "{s:?}: a literal may not contain the text {SYMBOLIC_WORKSPACE} (it is reserved for the symbolic workspace in the approval digest; use {{workspace}} for the workspace path)"
+        ));
+    }
     Ok(Elem::Lit(out))
 }
 
@@ -1040,6 +1046,10 @@ mod tests {
                 json!({"argv": ["/bin/x"], "cwd": "{workspace}"}),
                 "exec.cwd must be a literal absolute path ({workspace} is not allowed",
             ),
+            (json!({"argv": ["/bin/x", "<workspace>/a"]}), "a literal may not contain the text <workspace>"),
+            (json!({"argv": ["/bin/x", {"if": "name", "then": ["x<workspace>"]}]}), "a literal may not contain the text <workspace>"),
+            (json!({"argv": ["/bin/x"], "stdin": "in <workspace>"}), "a literal may not contain the text <workspace>"),
+            (json!({"argv": ["/bin/x"], "cwd": "/tmp/<workspace>"}), "a literal may not contain the text <workspace>"),
             (
                 json!({"argv": ["/bin/x"], "timeout_seconds": "9"}),
                 "must be an integer",

@@ -304,11 +304,10 @@ fn init_container_status<'a>(
         .find(|cs| cs.name == name)
 }
 
-/// Kubelet waiting reasons that mean the executor install container will not start (an image that cannot be pulled, or one whose
-/// `/usr/local/bin/kubeclaw-exec` cannot be run); they fail fast like a terminated init container.
+/// Kubelet waiting reasons that mean the executor install container will not start (a malformed image name, or one whose
+/// `/usr/local/bin/kubeclaw-exec` cannot be run); they fail fast like a terminated init container. A pull failure
+/// (`ErrImagePull`, `ImagePullBackOff`) is NOT here: the kubelet retries pulls, so the call times out as for any other image.
 const INSTALL_WAITING_FAILURES: &[&str] = &[
-    "ErrImagePull",
-    "ImagePullBackOff",
     "InvalidImageName",
     "CreateContainerError",
     "CreateContainerConfigError",
@@ -322,7 +321,9 @@ fn install_failure(pod: &k8s_openapi::api::core::v1::Pod) -> Option<String> {
         .state
         .as_ref()?;
     if let Some(t) = &state.terminated {
-        if t.exit_code != 0 {
+        // `started_at` discriminates a container that ran from one killed before it started (a synthetic `ContainerStatusUnknown`/137 at
+        // the Job deadline): that one is a timeout for `run()`, not an install failure (see `classify_pod_wait`).
+        if t.exit_code != 0 && t.started_at.is_some() {
             return Some(match &t.reason {
                 Some(r) => format!("{r}, exit code {}", t.exit_code),
                 None => format!("exit code {}", t.exit_code),
@@ -7806,13 +7807,23 @@ mod exec_tests {
 
     #[test]
     fn install_failures_are_read_by_container_name() {
+        const STARTED: &str = "2026-11-26T10:00:00Z";
         let n = "kubeclaw-exec-install";
         let reason = |state: Value| install_failure(&pod_with(status(n, state)));
-        assert_eq!(reason(json!({"terminated": {"exitCode": 1, "reason": "Error"}})).as_deref(), Some("Error, exit code 1"));
-        assert_eq!(reason(json!({"terminated": {"exitCode": 128}})).as_deref(), Some("exit code 128"));
-        for w in ["ErrImagePull", "ImagePullBackOff", "InvalidImageName", "CreateContainerError", "RunContainerError"] {
+        assert_eq!(reason(json!({"terminated": {"exitCode": 1, "reason": "Error", "startedAt": STARTED}})).as_deref(), Some("Error, exit code 1"));
+        assert_eq!(reason(json!({"terminated": {"exitCode": 128, "startedAt": STARTED}})).as_deref(), Some("exit code 128"));
+        for w in ["InvalidImageName", "CreateContainerError", "CreateContainerConfigError", "RunContainerError"] {
             assert_eq!(reason(json!({"waiting": {"reason": w}})).as_deref(), Some(w));
         }
+        // The kubelet retries pulls; the call times out as for any image.
+        for w in ["ErrImagePull", "ImagePullBackOff"] {
+            assert_eq!(reason(json!({"waiting": {"reason": w}})), None, "{w}");
+        }
+        // Killed at the Job deadline before it ever started (synthetic terminated state, no startedAt): not an install failure.
+        assert_eq!(
+            reason(json!({"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown", "message": "The container could not be located when the pod was terminated"}})),
+            None
+        );
         assert_eq!(reason(json!({"terminated": {"exitCode": 0, "reason": "Completed"}})), None, "success is not a failure");
         assert_eq!(reason(json!({"waiting": {"reason": "PodInitializing"}})), None);
         assert_eq!(reason(json!({"running": {}})), None);
@@ -7823,11 +7834,33 @@ mod exec_tests {
 
     #[test]
     fn a_failed_install_ends_the_pod_wait_and_reads_as_tool_exited_1() {
-        let failed = pod_with(status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 1, "reason": "Error"}})));
+        let failed = pod_with(status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 1, "reason": "Error", "startedAt": "2026-11-26T10:00:00Z"}})));
         match classify_pod_wait(&failed, "kubeclaw-workspace-init").unwrap() {
             Some(PodWait::InstallFailed(r)) => assert_eq!(r, "Error, exit code 1"),
             _ => panic!("an install failure must end the wait"),
         }
+        // Killed before it ever started (deadline): keep waiting, so `run()`'s own timeout reports it.
+        let never = pod_with(status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 137, "reason": "ContainerStatusUnknown"}})));
+        assert!(classify_pod_wait(&never, "kubeclaw-workspace-init").unwrap().is_none());
+
+        // Ordering: the install failure wins over a failing workspace init (the install runs first)...
+        let both: Pod = serde_json::from_value(json!({"metadata": {"name": "p1"}, "status": {"phase": "Pending", "initContainerStatuses": [
+            status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 1, "reason": "Error", "startedAt": "2026-11-26T10:00:00Z"}})),
+            status("kubeclaw-workspace-init", json!({"terminated": {"exitCode": 2, "reason": "Error", "startedAt": "2026-11-26T10:00:00Z"}})),
+        ]}})).unwrap();
+        assert!(matches!(classify_pod_wait(&both, "kubeclaw-workspace-init").unwrap(), Some(PodWait::InstallFailed(_))));
+        // ...and a workspace-init failure alone is still InitFailedAfterFeed.
+        let ws_only: Pod = serde_json::from_value(json!({"metadata": {"name": "p1"}, "status": {"phase": "Pending", "initContainerStatuses": [
+            status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 0, "reason": "Completed", "startedAt": "2026-11-26T10:00:00Z"}})),
+            status("kubeclaw-workspace-init", json!({"terminated": {"exitCode": 2, "reason": "Error", "startedAt": "2026-11-26T10:00:00Z"}})),
+        ]}})).unwrap();
+        assert!(matches!(classify_pod_wait(&ws_only, "kubeclaw-workspace-init").unwrap(), Some(PodWait::InitFailedAfterFeed { exit_code: 2, .. })));
+        // An install failure with the main container already running: the running container wins (the check order).
+        let running: Pod = serde_json::from_value(json!({"metadata": {"name": "p1"}, "status": {"phase": "Running",
+            "initContainerStatuses": [status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 1, "reason": "Error", "startedAt": "2026-11-26T10:00:00Z"}}))],
+            "containerStatuses": [{"name": "tool", "image": "i", "imageID": "", "ready": true, "restartCount": 0, "started": true, "state": {"running": {"startedAt": "2026-11-26T10:00:01Z"}}}]
+        }})).unwrap();
+        assert!(matches!(classify_pod_wait(&running, "kubeclaw-workspace-init").unwrap(), Some(PodWait::Running(_))));
         let ok = pod_with(status("kubeclaw-exec-install", json!({"terminated": {"exitCode": 0, "reason": "Completed"}})));
         assert!(classify_pod_wait(&ok, "kubeclaw-workspace-init").unwrap().is_none(), "a finished install keeps the wait going");
 

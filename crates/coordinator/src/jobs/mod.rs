@@ -157,10 +157,10 @@ pub const OOM_KILLED_REASON: &str = "OOMKilled";
 pub const KILLED_OOM_PREFIX: &str = "killed: OOMKilled";
 pub const KILLED_EVICTED_PREFIX: &str = "killed: evicted";
 /// Fixed `JobResult::Error` tails of platform failures (the tool never ran, or its output was unusable).
-/// A `JobResult::Error` tail starting with this is the executor install init container failing (E1): the platform, not the tool.
-pub const EXEC_NOT_INSTALLED_PREFIX: &str = "the command-template executor could not be installed";
 pub const WORKSPACE_NOT_PREPARED: &str = "the tool's workspace could not be prepared";
 pub const TOOL_OUTPUT_NOT_UTF8: &str = "tool output was not valid UTF-8";
+/// A `JobResult::Error` tail starting with this is the executor install init container failing (E1): the platform, not the tool.
+pub const EXEC_NOT_INSTALLED_PREFIX: &str = "the command-template executor could not be installed";
 
 /// The error every defaulted background method returns (spec §7.1, SD3): a runner that only implements `run` must
 /// fail a background request loudly, never succeed vacuously.

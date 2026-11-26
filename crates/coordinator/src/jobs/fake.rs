@@ -300,8 +300,6 @@ impl FakeJobRunner {
         }
     }
 
-    /// Convenience filter: just the attachment lists this runner saw
-    /// for calls to `tool_name`, in call order.
     /// The documents fed to `tool_name`'s container on stdin, in call order.
     pub fn fed_for(&self, tool_name: &str) -> Vec<serde_json::Value> {
         self.fed
@@ -313,6 +311,8 @@ impl FakeJobRunner {
             .collect()
     }
 
+    /// Convenience filter: just the attachment lists this runner saw
+    /// for calls to `tool_name`, in call order.
     pub fn received_for(&self, tool_name: &str) -> Vec<Vec<WorkspaceAttachment>> {
         self.received
             .lock()
