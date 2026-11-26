@@ -140,6 +140,75 @@ pub struct SandboxJob {
     pub work_mib: u32,
 }
 
+/// W14: where a warm pod's `/work` volume comes from. A builder input so a later cycle can add a managed volume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkSource {
+    /// A disk-backed emptyDir sized by the sandbox's `work_mib` (clamped to the operator scratch ceiling).
+    EmptyDir,
+}
+
+/// W3: what `JobRunner::warm_start` builds one warm sandbox pod from.
+#[derive(Debug, Clone)]
+pub struct WarmPodSpec {
+    pub pod_name: String,
+    /// The `warm_sandbox` row id; carried on the pod as `kubeclaw.io/warm-id`.
+    pub warm_id: uuid::Uuid,
+    /// The synthetic sandbox row, built as for a per-call sandbox.
+    pub tool: ToolManifestRow,
+    /// The pod's `activeDeadlineSeconds`.
+    pub lifetime: std::time::Duration,
+    pub work: WorkSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmPhase {
+    Pending,
+    Running,
+    Succeeded,
+    Failed,
+    /// Any other phase, and a pod whose status carries no phase yet.
+    Unknown,
+}
+
+/// One warm pod as listed by its label selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmPod {
+    pub name: String,
+    /// `None` when the label is missing or not a UUID.
+    pub warm_id: Option<uuid::Uuid>,
+    pub created: DateTime<Utc>,
+    pub phase: WarmPhase,
+    /// A deletion timestamp is set.
+    pub deleting: bool,
+}
+
+/// W4/W11: why a `pods/exec` call failed. All of them are the same `the sandbox connection failed` to the model; the variants
+/// are for logs and tests.
+#[derive(Debug)]
+pub enum WarmExecError {
+    Connection(anyhow::Error),
+    OutputTooLarge,
+    Deadline,
+    Status(String),
+}
+
+impl std::fmt::Display for WarmExecError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WarmExecError::Connection(e) => write!(f, "exec connection failed: {e:#}"),
+            WarmExecError::OutputTooLarge => write!(f, "exec output exceeded the cap"),
+            WarmExecError::Deadline => write!(f, "exec deadline exceeded"),
+            WarmExecError::Status(s) => write!(f, "exec ended with a non-success status: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for WarmExecError {}
+
+pub(crate) const WARM_NOT_AVAILABLE: &str = "warm sandboxes are not available";
+/// The pod label selector of warm sandbox pods (W6).
+pub const WARM_POD_SELECTOR: &str = "kubeclaw.io/source=sandbox,kubeclaw.io/warm=true";
+
 /// The JSON piped to the tool's stdin — same shape as
 /// `crates/proto/schemas/tool-invocation.schema.json`, which
 /// `reference/tool-http-get` and `conformance/tool` already speak against.
@@ -337,6 +406,44 @@ pub trait JobRunner: Send + Sync {
     /// S18: whether the base `kubeclaw-sandbox-deny` NetworkPolicy exists, so a `network: none` sandbox may run. Defaulted to
     /// `false` (fail closed) for any runner that does not implement it.
     async fn sandbox_network_ready(&self) -> bool {
+        false
+    }
+
+    /// W3: create the warm pod (no wait; bounded by a 10 s timeout). A 403 from the API server (the `warm-sandboxes`
+    /// component is not installed) is an `anyhow` chain for which `k8s::warm_forbidden` is true: the turn layer maps it
+    /// to "warm sandboxes are not enabled on this install".
+    async fn warm_start(&self, _spec: &WarmPodSpec) -> anyhow::Result<()> {
+        anyhow::bail!(WARM_NOT_AVAILABLE)
+    }
+    /// Wait until the pod is `Running`; an error on `Failed`/`Succeeded`, a pod being deleted or missing, 4 consecutive
+    /// API errors, or when `timeout` elapses.
+    async fn warm_wait_running(&self, _pod: &str, _timeout: std::time::Duration) -> anyhow::Result<()> {
+        anyhow::bail!(WARM_NOT_AVAILABLE)
+    }
+    /// W4: run `/.kubeclaw/exec` in the pod with `spec` on stdin and return its stdout (at most `cap` bytes).
+    async fn warm_exec(
+        &self,
+        _pod: &str,
+        _spec: Vec<u8>,
+        _deadline: std::time::Duration,
+        _cap: usize,
+    ) -> Result<Vec<u8>, WarmExecError> {
+        Err(WarmExecError::Connection(anyhow::anyhow!(WARM_NOT_AVAILABLE)))
+    }
+    /// Delete the pod with a 5 s grace period; a 404 is `Ok`.
+    async fn warm_delete(&self, _pod: &str) -> anyhow::Result<()> {
+        anyhow::bail!(WARM_NOT_AVAILABLE)
+    }
+    /// `false` only on a 404.
+    async fn warm_pod_exists(&self, _pod: &str) -> anyhow::Result<bool> {
+        anyhow::bail!(WARM_NOT_AVAILABLE)
+    }
+    /// The namespace's warm pods, by `WARM_POD_SELECTOR`.
+    async fn warm_pods(&self) -> anyhow::Result<Vec<WarmPod>> {
+        anyhow::bail!(WARM_NOT_AVAILABLE)
+    }
+    /// Whether warm operations can work here (K8s: the startup `create pods/exec` probe).
+    fn warm_available(&self) -> bool {
         false
     }
 
