@@ -107,6 +107,7 @@ mod tests {
     fn registry_tool(name: &str, parallel_safe: bool) -> VisibleTool {
         let row = ToolManifestRow {
                       sandbox: None,
+                      volumes: Vec::new(),
             requires_approval: false,
             parallel_safe,
             user_services: false,

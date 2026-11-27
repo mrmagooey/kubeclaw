@@ -109,6 +109,8 @@ pub struct BackgroundJobs {
     heartbeat_paused: std::sync::atomic::AtomicBool,
     /// When this process last ran the warm sandbox sweep (`task::warm_sweep::tick` runs it at most every 30 s).
     warm_sweep_last: Mutex<Option<std::time::Instant>>,
+    /// When this process last ran the managed volume sweep (`task::volume_sweep::tick` runs it at most every 60 s).
+    volume_sweep_last: Mutex<Option<std::time::Instant>>,
     /// Test seam: while set the runs' self-stop timers never fire (a process frozen as a whole cannot stop itself either; it finds out
     /// it was fenced when it wakes and its heartbeat comes back without the id).
     self_stop_disabled: Arc<std::sync::atomic::AtomicBool>,
@@ -279,6 +281,7 @@ impl BackgroundJobs {
             confirmed: tokio::sync::watch::channel(MonoInstant::now()).0,
             heartbeat_paused: std::sync::atomic::AtomicBool::new(false),
             warm_sweep_last: Mutex::new(None),
+            volume_sweep_last: Mutex::new(None),
             self_stop_disabled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stopping: std::sync::atomic::AtomicBool::new(false),
             heartbeat_gate: tokio::sync::Mutex::new(()),
@@ -347,6 +350,17 @@ impl BackgroundJobs {
     /// True (and the clock restarts) when `every` has passed since this process's last warm sandbox sweep.
     pub fn warm_sweep_due(&self, every: Duration) -> bool {
         let mut last = self.warm_sweep_last.lock().unwrap();
+        let now = std::time::Instant::now();
+        if last.is_some_and(|t| now.duration_since(t) < every) {
+            return false;
+        }
+        *last = Some(now);
+        true
+    }
+
+    /// True (and the clock restarts) when `every` has passed since this process's last managed volume sweep.
+    pub fn volume_sweep_due(&self, every: Duration) -> bool {
+        let mut last = self.volume_sweep_last.lock().unwrap();
         let now = std::time::Instant::now();
         if last.is_some_and(|t| now.duration_since(t) < every) {
             return false;

@@ -1328,6 +1328,7 @@ mod tests {
             limits: Limits { timeout_seconds: 60, cpu: "1".into(), memory: "1Gi".into(), output_max_bytes: 1, work_mib: 1 },
             run_as: None,
             profile_requires_approval: false,
+            volumes: vec![],
         };
         ToolSource::Sandbox(SandboxSnapshot { entries: [("box".to_string(), entry)].into() })
     }
@@ -1705,6 +1706,7 @@ mod tests {
     fn manifest(requires_approval: bool) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
             requires_approval,
             parallel_safe: false,
             user_services: false,
@@ -2018,6 +2020,7 @@ mod tests {
     fn source_and_reasons_follow_the_spec() {
         let src = ToolSource::Registry(crate::jobs::ToolManifestRow {
                                            sandbox: None,
+                                           volumes: Vec::new(),
             requires_approval: false,
             parallel_safe: false,
             user_services: false,

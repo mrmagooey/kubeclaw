@@ -146,6 +146,7 @@ pub async fn delete_conversation_route(
             crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
             if let Some(jobs) = &state.jobs {
                 crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
+                crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
             }
             tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)

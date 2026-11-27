@@ -517,6 +517,7 @@ mod tests {
     fn tool_with(credentials: Vec<String>) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
             requires_approval: false,
             parallel_safe: false,
             user_services: false,

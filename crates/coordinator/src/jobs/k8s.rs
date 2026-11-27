@@ -3447,6 +3447,7 @@ mod spec_tests {
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -6071,6 +6072,7 @@ mod workspace_failed_tests {
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -6144,6 +6146,7 @@ mod tool_job_failed_tests {
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -6280,6 +6283,7 @@ mod mock_apiserver_tests {
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -7167,6 +7171,7 @@ mod background_tests {
     fn tool() -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -8862,6 +8867,7 @@ mod exec_tests {
     fn tool(exec: Option<Value>, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
             requires_approval: false,
             parallel_safe: false,
             user_services: false,
@@ -9138,6 +9144,7 @@ mod sandbox_tests {
                 runtime_class: runtime_class.map(str::to_string),
                 work_mib: 128,
             }),
+            volumes: Vec::new(),
         }
     }
 

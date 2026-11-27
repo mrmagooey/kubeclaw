@@ -100,6 +100,10 @@ pub struct ToolManifestRow {
     /// sandbox Job is an exec Job (`exec` is also set) plus the sandbox behaviour in `jobs/k8s.rs`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxJob>,
+    /// `tool_manifest.volumes` (docs/specs/2026-11-26-v2-managed-volumes.md V4): the managed volumes this tool mounts. Read by the turn
+    /// layer (`turn::volume`), which resolves them to `ToolInvocation::mounts`; the runner itself never looks at it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<kubeclaw_store::volume::VolumeDecl>,
 }
 
 /// S6: the network mode of a sandbox Job.
@@ -823,6 +827,7 @@ mod tests {
     fn manifest(name: &str, credentials: Vec<&str>) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,

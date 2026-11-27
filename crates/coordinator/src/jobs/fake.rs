@@ -156,6 +156,7 @@ struct Vols {
     pods: HashMap<uuid::Uuid, (usize, Option<u32>)>,
     unavailable: bool,
     fail_delete: bool,
+    fail_create: bool,
     creates: usize,
     deletes: Vec<String>,
     jobs: Vec<RecordedMounts>,
@@ -345,6 +346,10 @@ impl FakeJobRunner {
     /// `volume_delete` fails (after its guards) while set.
     pub fn set_volume_delete_fails(&self, fail: bool) {
         self.vols.lock().unwrap().fail_delete = fail;
+    }
+    /// `volume_create` fails while set.
+    pub fn set_volume_create_fails(&self, fail: bool) {
+        self.vols.lock().unwrap().fail_create = fail;
     }
     /// Scripts `volume_claim_info(name)` (`None` = a 404); unscripted names fall back to the fake's PVCs.
     pub fn script_claim_info(&self, name: &str, info: Option<ClaimInfo>) {
@@ -740,6 +745,7 @@ impl JobRunner for FakeJobRunner {
             spec.volume_id
         );
         let mut v = self.vols.lock().unwrap();
+        anyhow::ensure!(!v.fail_create, "FakeJobRunner: volume_create is scripted to fail");
         if let Some(existing) = v.pvcs.get(&spec.pvc_name) {
             let id = spec.volume_id.to_string();
             anyhow::ensure!(
@@ -1068,6 +1074,7 @@ mod tests {
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
