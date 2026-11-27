@@ -1265,20 +1265,15 @@ pub const INHERITED_THINKING_WARNING: &str =
     "this profile inherits a thinking budget that does not fit its max_output_tokens; its runs will not think";
 
 /// A profile's effective output limit exactly as a run computes it: its own `max_output_tokens` (when a valid positive
-/// integer) min the deployment limit, else the deployment limit.
-fn effective_max_output_tokens(field: Option<&serde_json::Value>, limits: &AgentLimits) -> u32 {
-    field
-        .and_then(serde_json::Value::as_i64)
-        .and_then(|n| u32::try_from(n).ok())
-        .filter(|n| *n >= 1)
-        .map_or(limits.max_output_tokens, |n| n.min(limits.max_output_tokens))
+/// integer) min the deployment limit, else the deployment limit. The one helper behind validation and the put-time warning.
+fn effective_max_output_tokens(own: Option<i64>, deployment: u32) -> u32 {
+    own.and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1).map_or(deployment, |n| n.min(deployment))
 }
 
 /// Put-time warning: the profile inherits (`thinking_budget_tokens` null), the deployment budget is set, and it is not below the
 /// profile's effective max output tokens (so its runs will not think). `max_output_tokens` is the profile's stored value.
 pub fn agent_profile_thinking_warnings(thinking_budget_tokens: Option<i32>, max_output_tokens: Option<i32>, limits: &AgentLimits) -> Vec<String> {
-    let deployment = limits.max_output_tokens;
-    let effective = max_output_tokens.and_then(|n| u32::try_from(n).ok()).map_or(deployment, |n| n.min(deployment));
+    let effective = effective_max_output_tokens(max_output_tokens.map(i64::from), limits.max_output_tokens);
     match (thinking_budget_tokens, limits.thinking_budget_tokens) {
         (None, Some(b)) if b >= effective => vec![INHERITED_THINKING_WARNING.to_string()],
         _ => Vec::new(),
@@ -1420,10 +1415,14 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
     match obj.get("thinking_budget_tokens") {
         None | Some(Value::Null) => {}
         Some(v) => {
-            let effective_max = effective_max_output_tokens(obj.get("max_output_tokens"), limits);
+            let effective_max = effective_max_output_tokens(obj.get("max_output_tokens").and_then(Value::as_i64), limits.max_output_tokens);
             match v.as_i64() {
                 Some(0) => {}
                 Some(n) if n >= 1024 && n < i64::from(effective_max) => {}
+                _ if effective_max <= 1024 => errs.push((
+                    "thinking_budget_tokens",
+                    format!("thinking_budget_tokens must be null (inherit the deployment budget) or 0 (off): the profile's max output tokens ({effective_max}) leave no room for a thinking budget (1024 or more, below it)"),
+                )),
                 _ => errs.push((
                     "thinking_budget_tokens",
                     format!(
@@ -4125,6 +4124,26 @@ mod agent_profile_tests {
         assert_eq!(t(json!(1024), Some(1024)), bad);
         // An invalid max_output_tokens (reported on its own field) falls back to the deployment limit for this bound.
         assert_eq!(t(json!(2000), Some(0)), vec!["max_output_tokens"]);
+    }
+
+    #[test]
+    fn thinking_budget_message_has_no_impossible_range() {
+        let msg = |max: i64| {
+            let mut b = good();
+            b["thinking_budget_tokens"] = json!(2000);
+            b["max_output_tokens"] = json!(max);
+            agent_profile_errors("p", &b, &AgentLimits { max_output_tokens: 8000, thinking_budget_tokens: None, ..limits() })
+                .into_iter()
+                .find(|(f, _)| *f == "thinking_budget_tokens")
+                .map(|(_, m)| m)
+                .unwrap()
+        };
+        for max in [1, 1024] {
+            let m = msg(max);
+            assert!(m.contains("null (inherit the deployment budget) or 0 (off)") && !m.contains("1024 to"), "{max}: {m}");
+        }
+        assert!(msg(1025).contains("an integer from 1024 to 1024"));
+        assert!(msg(1500).contains("an integer from 1024 to 1499"));
     }
 
     #[test]

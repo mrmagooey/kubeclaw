@@ -523,6 +523,16 @@ async fn thinking_budget_is_validated_stored_viewed_and_warned() {
     }
     let (st, v) = put("p", with(json!(2000), Some(2000))).await;
     assert_eq!((st, v["field"].as_str()), (400, Some("thinking_budget_tokens")), "{v}");
+    // A profile limit of 1024 or less leaves no valid positive budget: the message says only null or 0 are allowed, never an empty range.
+    for max in [1024, 100] {
+        let (st, v) = put("p", with(json!(2000), Some(max))).await;
+        assert_eq!((st, v["field"].as_str()), (400, Some("thinking_budget_tokens")), "{max}: {v}");
+        let text = v.to_string();
+        assert!(text.contains("must be null (inherit the deployment budget) or 0 (off)") && !text.contains("from 1024 to"), "{max}: {v}");
+    }
+    // With room, the message names the range.
+    let (_, v) = put("p", with(json!(2000), Some(2000))).await;
+    assert!(v.to_string().contains("an integer from 1024 to 1999"), "{v}");
     // Inherit with a deployment budget that does not fit the profile's own limit: the exact warning.
     let (st, v) = put("small", with(json!(null), Some(4000))).await;
     assert_eq!(st, 201);

@@ -34,6 +34,23 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+/// The deployment thinking budget of every instance built while it is set (0 = none); the test holds `Think` for its whole run.
+static DEPLOY_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static THINK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct Think;
+impl Think {
+    fn set(n: u32) -> Think {
+        DEPLOY_BUDGET.store(n, std::sync::atomic::Ordering::SeqCst);
+        Think
+    }
+}
+impl Drop for Think {
+    fn drop(&mut self) {
+        DEPLOY_BUDGET.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 const START: &str = "kubeclaw/start_agent";
 const WAIT: Duration = Duration::from_secs(30);
 const GUARD_URL: &str = "http://guard.test/mcp";
@@ -201,6 +218,7 @@ async fn instance_holding(pool: &PgPool, router: Arc<Router>, ttl: Duration, gua
     let turns = Arc::new(TurnControl::default().with_agent_run_approval(ttl));
     let mut d = rich_deps(pool.clone(), router.clone(), cap.clone(), Arc::new(Sink::default()));
     d.jobs = jobs.clone();
+    d.thinking_budget = Some(DEPLOY_BUDGET.load(std::sync::atomic::Ordering::SeqCst)).filter(|n| *n > 0);
     d.turn_control = turns.clone();
     d.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         poll_interval: Duration::from_millis(25),
@@ -1214,4 +1232,27 @@ async fn a_changed_template_between_park_and_resume_refuses_the_old_approval() {
     assert_ne!(r[0].3, r[1].3, "the new request carries the new digest");
     let (_, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{}", r[1].0), None).await;
     assert_eq!(one["arguments"]["command"], json!(["/bin/tool", "--extra", "alpha", "<workspace>/dir/a.txt"]));
+}
+
+/// Subagent thinking S4: a call that thought and then parked on an approval keeps its signed block in the stored rows, and the resume
+/// sends it back unchanged, with the run's budget, together with the approved call's real result.
+#[tokio::test]
+async fn a_parked_approval_resume_keeps_the_signed_thinking_block() {
+    let _l = THINK_LOCK.lock().await;
+    let _t = Think::set(2000);
+    let block = json!({"type": "thinking", "thinking": "secret-thought-P1", "signature": "P1"});
+    let Script::Events(mut first) = park_batch("x@y") else { unreachable!() };
+    first.insert(0, StreamEvent::ThinkingBlock(block.clone()));
+    let w = world("rs_think", vec![Script::Events(first), text("REPORT")], Duration::from_secs(3600), 0).await;
+    let rows = stored(&w.pool).await;
+    assert_eq!(rows[0].2[0], block, "the parked step's assistant row leads with the thinking block: {rows:?}");
+    let (id, sha) = the_request(&w.pool).await;
+    let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
+    assert_eq!(code, 200, "{v}");
+    resume(&w.a).await;
+    assert_eq!(run_status(&w.pool).await, "completed");
+    let reqs = w.a.router.requests();
+    assert_eq!(reqs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2000), Some(2000)]);
+    assert_eq!(reqs[1].messages[1].content[0], block, "the resume replays the signed block unchanged");
+    assert_eq!(request_results(&reqs[1], "g"), vec!["mail-sent".to_string()]);
 }

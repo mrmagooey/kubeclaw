@@ -445,15 +445,17 @@ fn decode_sse_event(
                 None => return Ok(None),
                 Some(BlockState::Tool(state)) => state,
                 // only a complete block is ever emitted: an unsigned / empty one is dropped silently
+                // a NUL anywhere in a block cannot survive the transcript's NUL scrub unchanged, so such a block is dropped too
                 Some(BlockState::Thinking(st)) => {
-                    return Ok((!st.signature.is_empty()).then(|| {
+                    let nul = st.text.contains('\0') || st.signature.contains('\0');
+                    return Ok((!st.signature.is_empty() && !nul).then(|| {
                         StreamEvent::ThinkingBlock(serde_json::json!({
                             "type": "thinking", "thinking": st.text, "signature": st.signature
                         }))
                     }));
                 }
                 Some(BlockState::Redacted(data)) => {
-                    return Ok((!data.is_empty()).then(|| {
+                    return Ok((!data.is_empty() && !data.contains('\0')).then(|| {
                         StreamEvent::ThinkingBlock(
                             serde_json::json!({"type": "redacted_thinking", "data": data}),
                         )
@@ -1653,6 +1655,32 @@ mod tests {
                 end()
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_block_carrying_a_nul_is_dropped() {
+        // text, signature (thinking) and data (redacted): each with U+0000 is dropped; a clean block after them still comes through
+        let got = events_of(&[
+            think_start(0),
+            sig_delta(0, "SIG"),
+            tool_stop(0),
+            think_start(1),
+            sig_delta(1, "S\0IG"),
+            tool_stop(1),
+            think_start(2),
+            think_delta(2, "a\0b"),
+            sig_delta(2, "SIG"),
+            tool_stop(2),
+            (
+                "content_block_start",
+                serde_json::json!({"type": "content_block_start", "index": 3,
+                    "content_block": {"type": "redacted_thinking", "data": "E\0NC"}}),
+            ),
+            tool_stop(3),
+        ])
+        .await;
+        let blocks: Vec<_> = got.iter().filter(|e| matches!(e, StreamEvent::ThinkingBlock(_))).collect();
+        assert_eq!(blocks, vec![&tb(serde_json::json!({"type": "thinking", "thinking": "", "signature": "SIG"}))]);
     }
 
     #[tokio::test]

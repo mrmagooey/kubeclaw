@@ -34,6 +34,22 @@ const POLL: Duration = Duration::from_millis(25);
 /// Run metrics are process-global: every test takes this lock and asserts deltas.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// The deployment thinking budget of every instance built while it is set (0 = none). Tests take SERIAL first; `Budget` resets it.
+static DEPLOY_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+struct Budget;
+impl Budget {
+    fn set(n: u32) -> Budget {
+        DEPLOY_BUDGET.store(n, std::sync::atomic::Ordering::SeqCst);
+        Budget
+    }
+}
+impl Drop for Budget {
+    fn drop(&mut self) {
+        DEPLOY_BUDGET.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 enum Turn {
     Events(Vec<StreamEvent>),
     /// Answers `events` after the gate is signalled.
@@ -175,6 +191,7 @@ fn instance(pool: &PgPool, router: Arc<Router>) -> Arc<TurnDeps> {
 fn instance_with(pool: &PgPool, router: Arc<Router>, jobs: HashMap<String, JobResult>) -> Arc<TurnDeps> {
     let mut deps = rich_deps(pool.clone(), router, Arc::new(FakeCapability::new(vec![], Default::default())), Arc::new(RecordingSink::default()));
     deps.jobs = Arc::new(FakeJobRunner::new(jobs));
+    deps.thinking_budget = Some(DEPLOY_BUDGET.load(std::sync::atomic::Ordering::SeqCst)).filter(|n| *n > 0);
     deps.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(BackgroundConfig {
         poll_interval: POLL,
         agent_run_lease: Duration::from_secs(60),
@@ -684,4 +701,52 @@ async fn an_image_of_a_folded_row_is_not_resent() {
     assert!(json_of(&runs[2]).contains(&img_b), "the tail's image stays");
     assert!(!json_of(&runs[2]).contains(&img_a), "the folded row's image is gone from the next request");
     assert!(!json_of(&w.router.sums()[0]).contains(&img_a), "the summariser gets a placeholder, not the bytes");
+}
+
+// ------------------------------------------------------------------------------------------------ subagent thinking (S3, S4)
+
+/// A tool call preceded by a thinking block of `chars` characters.
+fn think_call(id: &str, sig: &str, chars: usize, measured: Option<u32>) -> (Turn, Value) {
+    let block = json!({"type": "thinking", "thinking": "t".repeat(chars), "signature": sig});
+    let mut ev = vec![StreamEvent::ThinkingBlock(block.clone())];
+    let Turn::Events(rest) = call(id, measured) else { unreachable!() };
+    ev.extend(rest);
+    (Turn::Events(ev), block)
+}
+
+fn thinking_blocks_in(req: &CompletionRequest) -> usize {
+    req.messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .filter(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+        .count()
+}
+
+/// Three thinking steps (about 30 000 tokens of thinking each); the third reply measures a prompt over the trigger. The kept tail is sized
+/// by the render the next prompt carries (thinking kept): two pairs (60 000 tokens) do not fit W/4, so only the last pair is kept; sized
+/// on the stripped render both would fit and the cut would fold only the first. The summariser is fed the stripped render, tool-less,
+/// with no thinking and no budget; the run's next call replays the kept pair's thinking with the budget.
+#[tokio::test]
+async fn compaction_in_a_thinking_run_sizes_the_tail_live_and_feeds_the_summariser_without_thinking() {
+    let _s = SERIAL.lock().await;
+    let _b = Budget::set(2000);
+    let (t1, _) = think_call("r1", "S1", 120_000, None);
+    let (t2, _) = think_call("r2", "S2", 120_000, None);
+    let (t3, b3) = think_call("r3", "S3", 120_000, OVER);
+    let w = world_unclaimed(false, vec![t1, t2, t3, text("DONE")], vec![text("SUMMARY-ONE")]).await;
+    go(&w).await;
+
+    let runs = w.router.runs();
+    assert_eq!(runs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2000); 4], "every loop call thinks");
+    let sums = w.router.sums();
+    assert_eq!(sums.len(), 1);
+    assert_eq!(sums[0].thinking_budget, None);
+    assert_eq!(thinking_blocks_in(&sums[0]), 0, "the summariser never sees thinking");
+    assert_eq!(shape(&sums[0]), ["Assistant:tool_use:r1", "Tool:tool_result:r1", "Assistant:tool_use:r2", "Tool:tool_result:r2", "User:text"]);
+    // the run's next call: task, summary, and the kept pair with its thinking replayed
+    assert_eq!(shape(&runs[3]), ["User:text", "User:text", "Assistant:thinking:", "Tool:tool_result:r3"]);
+    assert_eq!(runs[3].messages[2].content[0], b3);
+    assert_eq!(runs[3].messages[1].content, framed("SUMMARY-ONE"));
+    let r = row(&w.pool).await;
+    assert_eq!(r.status, "completed", "{r:?}");
 }

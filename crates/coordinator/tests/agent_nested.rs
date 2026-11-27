@@ -1030,3 +1030,35 @@ async fn a_background_start_from_a_run_context_is_refused_by_admission() {
     assert_eq!(refused.1["content"][0]["text"], agent::PROFILE_NOT_AVAILABLE);
     assert_eq!(rows(&w.pool).await.len(), before);
 }
+
+/// Subagent thinking S2: every run resolves its own profile's budget. The parent run's profile says 0 (off) and never thinks; its child
+/// inherits the deployment budget and thinks, stores and replays its block; the child's thinking never reaches the parent's tool result.
+#[tokio::test]
+async fn a_nested_run_thinks_per_its_own_profile() {
+    let block = json!({"type": "thinking", "thinking": "secret-thought-C1", "signature": "C1"});
+    let mut c1 = vec![StreamEvent::ThinkingBlock(block.clone())];
+    c1.extend(tool_call("r1", "plain", json!({})));
+    let mut c2 = vec![StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": "secret-thought-C2", "signature": "C2"}))];
+    c2.extend(text_turn("C-report"));
+    let router = Router::new(vec![calls(&[run_call("c1", "nester", "P")]), text_turn("root done")])
+        .run("P", vec![calls(&[run_call("n1", "child", "C")]), text_turn("P-done")])
+        .run("C", vec![c1, c2]);
+    let mut w = world(router, Opt::default()).await;
+    Arc::get_mut(&mut w.deps).expect("no other holder of the deps yet").thinking_budget = Some(2000);
+    add_profile(&w, "nester", &[RUN, "plain"]).await;
+    add_profile(&w, "child", &["*"]).await;
+    sqlx::query("UPDATE agent_profile SET thinking_budget_tokens = 0 WHERE name = 'nester'").execute(&w.pool).await.unwrap();
+    go(&w).await;
+
+    let reqs = w.router.run_requests();
+    let of = |task: &str| reqs.iter().filter(|r| first_message(r) == task).collect::<Vec<_>>();
+    assert_eq!(of("P").iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![None, None], "the profile's 0 turns the parent run off");
+    let c = of("C");
+    assert_eq!(c.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2000), Some(2000)], "the child inherits the deployment budget");
+    assert_eq!(c[1].messages[1].content[0], block, "the child's next call replays its stored block");
+    let child = row_of(&w.pool, "child").await;
+    assert_eq!(child.status, "completed");
+    let seen = run_saw(&w, "P", "n1");
+    assert_eq!(seen, format!("{}\nC-report", header(child.id, "child", "completed", 2, 1)));
+    assert!(!seen.contains("secret-thought"));
+}

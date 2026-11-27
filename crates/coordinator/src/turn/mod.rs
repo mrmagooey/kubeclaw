@@ -3658,7 +3658,7 @@ async fn compact(
         .summary
         .as_ref()
         .map_or(0, |s| context::tokens_of(&context::frame_summary(&s.content, &s.retained_message_ids).content));
-    let cut = context::compaction_cut(&ctxw.messages, &rendered, window, prev_summary_tokens)
+    let cut = context::compaction_cut(&ctxw.messages, &rendered, &rendered, window, prev_summary_tokens)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
     let mut messages: Vec<Message> = ctxw
         .summary

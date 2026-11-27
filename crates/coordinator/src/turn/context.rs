@@ -861,10 +861,12 @@ pub fn front_cut(messages: &[StoredMessage], rendered: &[Message], window: u32, 
 }
 
 /// What `compact` folds: `min(choose_cut, front_cut)`. The W/4 tail rule keeps the kept tail from shrinking below what it allows;
-/// the front cap keeps the summariser input from exceeding `max(W/2, first safe cut)`.
-pub fn compaction_cut(messages: &[StoredMessage], rendered: &[Message], window: u32, prev_summary_tokens: u64) -> Option<usize> {
-    let tail_rule = choose_cut(messages, rendered, window)?;
-    let front = front_cut(messages, rendered, window, prev_summary_tokens)?;
+/// the front cap keeps the summariser input from exceeding `max(W/2, first safe cut)`. Both renders are index-aligned with `messages`:
+/// `live` is the transcript as the next prompt renders it (sizes the kept tail), `stripped` is what the summariser is fed (caps its
+/// input). They are the same render unless the prompt keeps thinking blocks the summariser never sees.
+pub fn compaction_cut(messages: &[StoredMessage], live: &[Message], stripped: &[Message], window: u32, prev_summary_tokens: u64) -> Option<usize> {
+    let tail_rule = choose_cut(messages, live, window)?;
+    let front = front_cut(messages, stripped, window, prev_summary_tokens)?;
     Some(tail_rule.min(front))
 }
 
@@ -1588,7 +1590,7 @@ mod tests {
     fn front_cut_is_none_without_a_safe_cut() {
         let tail = vec![user(1, "only")];
         assert_eq!(front_cut(&tail, &render(&tail, W, false).0, W, 0), None);
-        assert_eq!(compaction_cut(&tail, &render(&tail, W, false).0, W, 0), None);
+        assert_eq!(compaction_cut(&tail, &render(&tail, W, false).0, &render(&tail, W, false).0, W, 0), None);
     }
 
     #[test]
@@ -1618,13 +1620,37 @@ mod tests {
         a.push(user(9, "go"));
         let (ra, _) = render(&a, W, false);
         assert_eq!((choose_cut(&a, &ra, W), front_cut(&a, &ra, W, 0)), (Some(5), Some(6)));
-        assert_eq!(compaction_cut(&a, &ra, W, 0), Some(5), "the kept tail never shrinks below what choose_cut allows");
+        assert_eq!(compaction_cut(&a, &ra, &ra, W, 0), Some(5), "the kept tail never shrinks below what choose_cut allows");
         // 12 big rows + one short: choose_cut says 9, the front cap says 6: the front cap wins
         let mut b = big_rows(12);
         b.push(user(13, "go"));
         let (rb, _) = render(&b, W, false);
         assert_eq!((choose_cut(&b, &rb, W), front_cut(&b, &rb, W, 0)), (Some(9), Some(6)));
-        assert_eq!(compaction_cut(&b, &rb, W, 0), Some(6), "the summariser input never exceeds the cap");
+        assert_eq!(compaction_cut(&b, &rb, &rb, W, 0), Some(6), "the summariser input never exceeds the cap");
+    }
+
+    /// Subagent thinking S4: the kept tail is sized by the render the next prompt will carry (`live`, thinking kept) and the summariser
+    /// input cap by the render it is fed (`stripped`). Identical renders give today's result.
+    #[test]
+    fn compaction_cut_sizes_the_tail_live_and_the_summariser_input_stripped() {
+        let big_think = serde_json::json!({"type": "thinking", "thinking": "t".repeat(20_000), "signature": "S"});
+        let mut rows = vec![user(1, "go")];
+        for i in 0..5i64 {
+            let id = format!("c{i}");
+            rows.push(asst_blocks(2 + 2 * i, serde_json::json!([big_think.clone(), {"type": "tool_use", "id": id, "name": "x", "input": {}}])));
+            rows.push(tool(3 + 2 * i, &id, "r"));
+        }
+        let (live, _) = render(&rows, W, true);
+        let (stripped, _) = render(&rows, W, false);
+        assert!(tokens_of(&live[1].content) > 4_000 && tokens_of(&stripped[1].content) < 100, "precondition: the renders differ");
+        // identical renders: the stripped tail is tiny, so the tail rule keeps everything it may: the earliest safe cut
+        assert_eq!(compaction_cut(&rows, &stripped, &stripped, W, 0), Some(1));
+        // live tail sizing: three thinking rows (about 15 000 tokens) fit W/4 = 16 000, four do not: cut at 5 (the cap, on stripped, allows 9)
+        assert_eq!((choose_cut(&rows, &live, W), front_cut(&rows, &stripped, W, 0)), (Some(5), Some(9)));
+        assert_eq!(compaction_cut(&rows, &live, &stripped, W, 0), Some(5));
+        // the summariser input is capped on the stripped render: the live render would cap earlier (a previous summary leaves 7 000 tokens)
+        assert_eq!(compaction_cut(&rows, &live, &live, W, 25_000), Some(3), "a live-sized cap folds fewer rows than the stripped one");
+        assert_eq!(compaction_cut(&rows, &live, &stripped, W, 25_000), Some(5));
     }
 
     /// The convergence argument of spec 10.3 as a pure simulation (no LLM): each pass folds `compaction_cut` rows into a summary of
@@ -1642,7 +1668,7 @@ mod tests {
                     return cuts;
                 }
                 let (r, _) = render(&rows, W, false);
-                let cut = compaction_cut(&rows, &r, W, summary_tokens).expect("a safe cut exists while more than one row remains");
+                let cut = compaction_cut(&rows, &r, &r, W, summary_tokens).expect("a safe cut exists while more than one row remains");
                 assert!(cut >= 1, "every pass folds at least one row");
                 cuts.push(cut);
                 rows.drain(..cut);

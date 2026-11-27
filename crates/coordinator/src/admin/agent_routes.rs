@@ -152,12 +152,12 @@ pub async fn put_agent_profile_route(
         timeout_seconds: int("timeout_seconds", 300),
         default_deadline_seconds: int("default_deadline_seconds", 3600),
         modes: body.get("modes").and_then(Value::as_str).and_then(AgentMode::parse).unwrap_or(AgentMode::Both),
-        thinking_budget_tokens: match body.get("thinking_budget_tokens").and_then(Value::as_i64) {
-            None => None,
-            Some(n) => Some(i32::try_from(n).map_err(|_| {
-                AdminError::bad_request("invalid_agent_profile", "thinking_budget_tokens is out of range").with_field("thinking_budget_tokens")
-            })?),
-        },
+        thinking_budget_tokens: body
+            .get("thinking_budget_tokens")
+            .and_then(Value::as_i64)
+            .map(i32::try_from)
+            .transpose()
+            .map_err(|_| AdminError::bad_request("invalid_agent_profile", "thinking_budget_tokens is out of range").with_field("thinking_budget_tokens"))?,
         updated_at: chrono::Utc::now(),
     };
     let tool_names: Vec<String> = registry::list_tools(&state.pool)

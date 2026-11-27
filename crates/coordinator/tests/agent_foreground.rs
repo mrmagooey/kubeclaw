@@ -1256,3 +1256,140 @@ async fn parallel_runs_forward_in_call_order() {
     assert!(parent_saw(&w, "c1").ends_with(&placeholder(30)) && parent_saw(&w, "c2").ends_with(&placeholder(31)));
     assert_eq!(delivered(&w), [30, 31], "call order, not finish order");
 }
+
+// ------------------------------------------------------------------------------------------------ subagent thinking (S2-S5)
+
+fn think_block(sig: &str) -> Value {
+    json!({"type": "thinking", "thinking": format!("secret-thought-{sig}"), "signature": sig})
+}
+
+fn think(sig: &str) -> StreamEvent {
+    StreamEvent::ThinkingBlock(think_block(sig))
+}
+
+/// One `http_get` tool step that thinks and speaks first, then a final text turn (thinking again): the run's two model calls.
+fn thinking_script(final_text: &str) -> Vec<Vec<StreamEvent>> {
+    let mut first = vec![think("S1"), StreamEvent::ThinkingDelta("never-shown-delta".into()), StreamEvent::TextDelta("looking".into())];
+    first.extend(tool_call("r1", "http_get", json!({})));
+    let mut second = vec![think("S2")];
+    second.extend(text_turn(final_text));
+    vec![first, second]
+}
+
+/// A world whose run calls `http_get` once, under the deployment budget `deploy` and the profile's `thinking_budget_tokens` /
+/// `max_output_tokens` (a raw SQL update: the admin route's validation is covered elsewhere, run start re-validates).
+async fn thinking_world(deploy: Option<u32>, profile: Option<i32>, max_out: Option<i32>, script: Vec<Vec<StreamEvent>>) -> W {
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("parent final")]).run("go", script);
+    let mut w = world(router, page_jobs(), &["http_get"]).await;
+    w.deps.thinking_budget = deploy;
+    sqlx::query("UPDATE agent_profile SET thinking_budget_tokens = $1, max_output_tokens = $2 WHERE name = 'general'")
+        .bind(profile)
+        .bind(max_out)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    turn(&w).await;
+    w
+}
+
+fn budgets(w: &W) -> Vec<Option<u32>> {
+    w.router.run_requests().iter().map(|r| r.thinking_budget).collect()
+}
+
+fn thinking_in(req: &CompletionRequest) -> usize {
+    req.messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .filter(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+        .count()
+}
+
+#[tokio::test]
+async fn a_run_with_an_inherited_budget_thinks_stores_and_replays_but_never_shows_it() {
+    let w = thinking_world(Some(2000), None, None, thinking_script("REPORT-OK")).await;
+    assert_eq!(budgets(&w), vec![Some(2000), Some(2000)]);
+    let reqs = w.router.run_requests();
+    // the next call carries the row `[thinking, text, tool_use]` unchanged
+    assert_eq!(
+        reqs[1].messages[1].content,
+        json!([think_block("S1"), {"type": "text", "text": "looking"}, {"type": "tool_use", "id": "r1", "name": "http_get", "input": {}}])
+    );
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "completed");
+    // S5: the report, the parent's tool result and the run row's preview carry no thinking
+    let seen = parent_saw(&w, "c1");
+    assert!(seen.ends_with("\nREPORT-OK") && !seen.contains("secret-thought") && !seen.contains("never-shown-delta"), "{seen}");
+    assert!(!row.preview.contains("secret-thought"), "{}", row.preview);
+}
+
+#[tokio::test]
+async fn a_profile_budget_of_zero_turns_run_thinking_off_whatever_the_deployment_says() {
+    let w = thinking_world(Some(2000), Some(0), None, vec![tool_call("r1", "http_get", json!({})), text_turn("OFF")]).await;
+    assert_eq!(budgets(&w), vec![None, None]);
+    assert!(parent_saw(&w, "c1").ends_with("\nOFF"));
+}
+
+#[tokio::test]
+async fn an_inherit_without_a_deployment_budget_never_thinks() {
+    let w = thinking_world(None, None, None, vec![tool_call("r1", "http_get", json!({})), text_turn("PLAIN")]).await;
+    assert_eq!(budgets(&w), vec![None, None]);
+}
+
+#[tokio::test]
+async fn an_explicit_profile_budget_is_the_runs_budget() {
+    // deployment unset: an explicit budget alone turns thinking on; deployment set: the profile's own value wins
+    for deploy in [None, Some(2000)] {
+        let w = thinking_world(deploy, Some(3000), None, thinking_script("EXPLICIT")).await;
+        assert_eq!(budgets(&w), vec![Some(3000), Some(3000)], "deployment {deploy:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_budget_that_does_not_fit_the_runs_output_limit_is_dropped_and_the_run_goes_on() {
+    // inherited budget equal to the run's output limit (the deployment max): dropped
+    let w = thinking_world(Some(4096), None, None, vec![tool_call("r1", "http_get", json!({})), text_turn("INHERITED-DROPPED")]).await;
+    assert_eq!(w.deps.max_output_tokens, 4096);
+    assert_eq!(budgets(&w), vec![None, None]);
+    assert!(parent_saw(&w, "c1").ends_with("\nINHERITED-DROPPED"));
+    // an explicit one the profile's own (smaller) output limit cannot hold: dropped
+    let w = thinking_world(None, Some(3000), Some(2048), vec![tool_call("r1", "http_get", json!({})), text_turn("EXPLICIT-DROPPED")]).await;
+    assert_eq!(budgets(&w), vec![None, None]);
+    // twin: a budget below the profile's limit is kept
+    let w = thinking_world(Some(2000), None, Some(2048), thinking_script("KEPT")).await;
+    assert_eq!(budgets(&w), vec![Some(2000), Some(2000)]);
+}
+
+#[tokio::test]
+async fn a_call_without_a_thinking_block_makes_the_rest_of_the_run_go_without_it() {
+    // the first call produced no thinking block: the sticky fallback keeps every later call of the loop at None
+    let mut second = vec![think("S2")];
+    second.extend(tool_call("r2", "http_get", json!({})));
+    let w = thinking_world(Some(2000), None, None, vec![tool_call("r1", "http_get", json!({})), second, text_turn("FELL-BACK")]).await;
+    assert_eq!(budgets(&w), vec![Some(2000), None, None]);
+    assert!(w.router.run_requests().iter().all(|r| thinking_in(r) == 0), "a fallback call carries no thinking");
+    assert!(parent_saw(&w, "c1").ends_with("\nFELL-BACK"));
+}
+
+#[tokio::test]
+async fn the_final_report_call_never_thinks_and_is_sent_without_the_loops_thinking() {
+    // max_iterations = 1: the one iteration thinks, then the tool-less report call runs
+    let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", {
+        let mut s = thinking_script("FINAL-REPORT");
+        s.truncate(1);
+        s.push(text_turn("FINAL-REPORT"));
+        s
+    });
+    let mut w = world(router, page_jobs(), &["http_get"]).await;
+    w.deps.thinking_budget = Some(2000);
+    sqlx::query("UPDATE agent_profile SET max_iterations = 1 WHERE name = 'general'").execute(&w.pool).await.unwrap();
+    turn(&w).await;
+    let reqs = w.router.run_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(budgets(&w), vec![Some(2000), None]);
+    assert!(reqs[1].tools.is_empty() && reqs[1].messages.last().unwrap().content == json!(FINAL_REPORT_LINE));
+    assert_eq!(thinking_in(&reqs[1]), 0, "the report call is rendered without thinking");
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "max_iterations");
+    let seen = parent_saw(&w, "c1");
+    assert!(seen.ends_with("\nFINAL-REPORT") && !seen.contains("secret-thought"), "{seen}");
+}
