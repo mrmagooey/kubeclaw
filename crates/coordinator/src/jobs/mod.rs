@@ -140,13 +140,12 @@ pub struct SandboxJob {
     pub work_mib: u32,
 }
 
-/// W14: where a warm pod's `/work` volume comes from. A builder input so a later cycle can add a managed volume.
+/// W14: where a warm pod's `/work` volume comes from. A per-call sandbox's `/work` volume comes from `ToolInvocation::mounts` (a mount at
+/// `/work`); warm sandboxes refuse volumes this cycle, so there is deliberately no PVC variant here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkSource {
     /// A disk-backed emptyDir sized by the sandbox's `work_mib` (clamped to the operator scratch ceiling).
     EmptyDir,
-    /// V12: a managed (or any) PVC, mounted at `/work` exactly as the emptyDir is (same name, same mount, `HOME` unchanged).
-    Pvc { claim: String },
 }
 
 /// W3: what `JobRunner::warm_start` builds one warm sandbox pod from.
@@ -229,8 +228,10 @@ pub struct ToolInvocation {
     #[serde(skip)]
     pub mounts: Vec<VolumeMount>,
     /// V7: the id the Job is created with (its name is `k8s::tool_job_name(tool, turn_id, job_id)`). A caller that mounts managed
-    /// volumes MUST set it, so it can name the Job to `JobRunner::volume_release_barrier` without waiting for the call to
-    /// return; `None` (every other call) lets the runner draw a random one. Never serialized.
+    /// volumes MUST set it, to a fresh `Uuid::new_v4()` per call, never reused (a reused id would collide with, and the runner
+    /// would refuse to touch, an earlier call's Job), so it can name the Job to `JobRunner::volume_release_barrier` without
+    /// waiting for the call to return. A managed mount without it is refused before anything is created; `None` for every other
+    /// call lets the runner draw a random one. Never serialized.
     #[serde(skip)]
     pub job_id: Option<uuid::Uuid>,
 }
@@ -600,8 +601,9 @@ pub trait JobRunner: Send + Sync {
     }
     /// V7: the release barrier. Deletes the Job `job_name` with Foreground propagation (idempotent; the Job's own cleanup guard
     /// issues the same delete) and polls every 500 ms until the Job `get` is 404 AND `pods_with_volume` is 0 for every id.
-    /// `Ok(true)` = clear (the caller may release the lease); `Ok(false)` = `timeout` elapsed first (the caller leaves the volume
-    /// `busy`); `Err` = the delete itself failed (treat like `false`).
+    /// `Ok(true)` = clear on two consecutive polls one interval apart (the caller may release the lease); `Ok(false)` = `timeout`
+    /// elapsed first, including when K8s calls kept failing or timing out (the caller leaves the volume `busy`). Implementations
+    /// do not return `Err` for transient K8s errors.
     ///
     /// Task 3 usage: set `ToolInvocation::job_id = Some(id)` and `mounts` on the call; the Job is then named
     /// `k8s::tool_job_name(&tool.name, &inv.turn_id, id)`. As soon as `run` has returned (or been dropped/cancelled/timed out),

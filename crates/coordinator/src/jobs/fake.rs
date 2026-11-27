@@ -159,7 +159,22 @@ struct Vols {
     creates: usize,
     deletes: Vec<String>,
     jobs: Vec<RecordedMounts>,
+    /// Runs in flight with managed mounts (key, ids): their pods count in `pods_with_volume` until `run` returns.
+    inflight: Vec<(u64, Vec<uuid::Uuid>)>,
+    next_inflight: u64,
     barriers: Vec<(String, Vec<uuid::Uuid>)>,
+}
+
+/// Removes a run's in-flight mounts when `run` returns or is dropped.
+struct InFlightMounts<'a> {
+    vols: &'a Mutex<Vols>,
+    key: u64,
+}
+
+impl Drop for InFlightMounts<'_> {
+    fn drop(&mut self) {
+        self.vols.lock().unwrap().inflight.retain(|(k, _)| *k != self.key);
+    }
 }
 
 /// A valid executor result line: the argv of the v1 spec echoed as text, exit 0 (the shape `crates/exec` prints).
@@ -790,28 +805,34 @@ impl JobRunner for FakeJobRunner {
 
     async fn pods_with_volume(&self, id: uuid::Uuid) -> anyhow::Result<usize> {
         let mut v = self.vols.lock().unwrap();
-        let Some((n, left)) = v.pods.get_mut(&id) else { return Ok(0) };
+        let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count();
+        let Some((n, left)) = v.pods.get_mut(&id) else { return Ok(running) };
         let answer = *n;
         match left {
             Some(0) => {
                 *n = 0;
-                Ok(0)
+                Ok(running)
             }
             Some(l) => {
                 *l -= 1;
-                Ok(answer)
+                Ok(answer + running)
             }
-            None => Ok(answer),
+            None => Ok(answer + running),
         }
     }
 
     /// Records the call, then answers `true` as soon as `pods_with_volume` is 0 for every id (polling every 10 ms), `false` when
     /// `timeout` elapses first. The Job itself is not modelled (it is "gone"); a scripted delete failure is an `Err`.
     async fn volume_release_barrier(&self, job_name: &str, ids: &[uuid::Uuid], wait: std::time::Duration) -> anyhow::Result<bool> {
-        {
+        let fail = {
             let mut v = self.vols.lock().unwrap();
             v.barriers.push((job_name.to_string(), ids.to_vec()));
-            anyhow::ensure!(!v.fail_delete, "FakeJobRunner: the barrier's Job delete is scripted to fail");
+            v.fail_delete
+        };
+        // Like the real runner: a failing delete (and any K8s trouble) is "not clear", never an error.
+        if fail {
+            tokio::time::sleep(wait).await;
+            return Ok(false);
         }
         let deadline = tokio::time::Instant::now() + wait;
         loop {
@@ -872,6 +893,25 @@ impl JobRunner for FakeJobRunner {
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
             (None, _) => serde_json::to_value(inv)?,
         };
+        // The runner's own refusals, before anything is recorded or "created".
+        let mut paths = std::collections::BTreeSet::new();
+        anyhow::ensure!(inv.mounts.iter().all(|m| paths.insert(m.path.as_str())), "two volume mounts share a path");
+        let managed_ids: Vec<uuid::Uuid> = inv.mounts.iter().filter_map(|m| m.volume_id).collect();
+        if !managed_ids.is_empty() && inv.job_id.is_none() {
+            return Ok(crate::jobs::k8s::tool_job_failed(
+                "fake",
+                tool,
+                inv,
+                anyhow::anyhow!("a call with managed volume mounts must carry a job_id"),
+            ));
+        }
+        let _inflight = (!managed_ids.is_empty()).then(|| {
+            let mut v = self.vols.lock().unwrap();
+            let key = v.next_inflight;
+            v.next_inflight += 1;
+            v.inflight.push((key, managed_ids.clone()));
+            InFlightMounts { vols: &self.vols, key }
+        });
         if !inv.mounts.is_empty() {
             self.vols.lock().unwrap().jobs.push(RecordedMounts {
                 tool: tool.name.clone(),
@@ -1563,6 +1603,43 @@ mod tests {
         assert_eq!(f.volume_barriers().len(), 2);
         f.set_volume_available(false);
         assert!(!f.volume_available());
+        f.set_volume_available(true);
+        f.set_volume_delete_fails(true);
+        assert!(!f.volume_release_barrier("j", &[vid(2)], std::time::Duration::from_millis(20)).await.unwrap(), "no Err");
+    }
+
+    #[tokio::test]
+    async fn the_fake_barrier_waits_while_the_call_is_still_running() {
+        let mut canned = HashMap::new();
+        canned.insert("t".to_string(), JobResult::Ok(serde_json::json!({})));
+        let f = Arc::new(FakeJobRunner::new(canned).with_hold("t", std::time::Duration::from_millis(300)));
+        let mut inv = invocation("t");
+        let id = vid(4);
+        inv.mounts = vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/d".into(), read_only: false, volume_id: Some(id) }];
+        inv.job_id = Some(vid(8));
+        let f2 = f.clone();
+        let run = tokio::spawn(async move { f2.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!f.volume_release_barrier("j", &[id], std::time::Duration::from_millis(50)).await.unwrap(), "the pod is still there");
+        run.await.unwrap().unwrap();
+        assert!(f.volume_release_barrier("j", &[id], std::time::Duration::from_secs(2)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_fake_refuses_duplicate_paths_and_a_managed_mount_without_a_job_id() {
+        let mut canned = HashMap::new();
+        canned.insert("t".to_string(), JobResult::Ok(serde_json::json!({})));
+        let f = FakeJobRunner::new(canned);
+        let m = |p: &str, n: u128| VolumeMount { claim: "c".into(), path: p.into(), read_only: false, volume_id: Some(vid(n)) };
+        let mut inv = invocation("t");
+        inv.mounts = vec![m("/a", 1), m("/a", 2)];
+        inv.job_id = Some(vid(9));
+        assert!(f.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.is_err());
+        inv.mounts = vec![m("/a", 1)];
+        inv.job_id = None;
+        let r = f.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(r, JobResult::Error { .. }));
+        assert!(f.volume_jobs().is_empty());
     }
 
     #[tokio::test]
