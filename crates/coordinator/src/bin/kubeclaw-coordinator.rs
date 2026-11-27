@@ -566,6 +566,8 @@ async fn run_server_inner(
             .with_egress_profiles(egress_profiles.clone());
             // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
             k8s_runner.probe_warm_exec().await;
+            // V13: likewise whether it may create PVCs (the optional managed-volumes RBAC component); cached for `volume_available`.
+            k8s_runner.probe_volumes().await;
             (
                 Arc::new(k8s_runner),
                 Arc::new(

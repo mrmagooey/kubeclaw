@@ -16,7 +16,7 @@ use super::{
 use anyhow::Context;
 use async_trait::async_trait;
 use k8s_openapi::api::batch::v1::Job as K8sJob;
-use k8s_openapi::api::core::v1::{Event, Pod, Secret};
+use k8s_openapi::api::core::v1::{Event, PersistentVolumeClaim, Pod, Secret};
 use k8s_openapi::api::networking::v1::NetworkPolicy;
 use kube::api::{
     Api, AttachParams, DeleteParams, ListParams, LogParams, Patch, PatchParams, PostParams,
@@ -675,6 +675,11 @@ fn gateway_operation_base_url(catalog: &Catalog, declared: &str) -> anyhow::Resu
 /// budget first and truncating only `tool_part` to whatever's left makes
 /// that impossible: the suffix that guarantees uniqueness is never the
 /// part that gets cut.
+/// V7: the name of the per-call Job a call with `job_id` (`ToolInvocation::job_id`) creates; what `volume_release_barrier` takes.
+pub fn tool_job_name(tool_name: &str, turn_id: &str, job_id: uuid::Uuid) -> String {
+    job_name(tool_name, turn_id, &job_id.to_string())
+}
+
 fn job_name(tool_name: &str, turn_id: &str, job_id: &str) -> String {
     const PREFIX: &str = "kubeclaw-tool-";
     const MAX_LEN: usize = 63;
@@ -995,6 +1000,15 @@ fn build_job_json(
         volumes.push(work_volume_json(work, sb.work_mib.min(scratch_max_mib)));
         volume_mounts.push(serde_json::json!({ "name": SANDBOX_WORK_VOLUME_NAME, "mountPath": SANDBOX_WORK_PATH }));
     }
+    // V12: managed/deployment PVC mounts, after every other volume so no existing index moves (`vol-<n>`, n = position in `mounts`).
+    for (n, m) in inv.mounts.iter().enumerate() {
+        let vname = format!("vol-{n}");
+        volumes.push(serde_json::json!({
+            "name": vname,
+            "persistentVolumeClaim": { "claimName": m.claim, "readOnly": m.read_only }
+        }));
+        volume_mounts.push(serde_json::json!({ "name": vname, "mountPath": m.path, "readOnly": m.read_only }));
+    }
     // Drop a same-named catalog entry rather than emit a duplicate name (admission policies may reject duplicates).
     env.retain(|e| !SCRATCH_ENVS.iter().any(|n| e["name"] == *n));
     for n in SCRATCH_ENVS {
@@ -1046,6 +1060,11 @@ fn build_job_json(
     if !init_containers.is_empty() {
         pod_spec["initContainers"] = serde_json::json!(init_containers);
     }
+    let mount_labels = crate::jobs::mount_pod_labels(&inv.mounts);
+    if !mount_labels.is_empty() {
+        // V16: no recursive chown on every mount of a managed PVC.
+        pod_spec["securityContext"]["fsGroupChangePolicy"] = serde_json::json!("OnRootMismatch");
+    }
     if tool.exec.is_some() {
         // The executor is the container's process (E1); its argv comes from the spec fed on stdin.
         pod_spec["containers"][0]["command"] = serde_json::json!([format!("{EXEC_MOUNT_PATH}/exec")]);
@@ -1091,6 +1110,10 @@ fn build_job_json(
         }
     });
 
+    // V7: the release barrier finds a Job's pods through these (absent without a managed mount, so goldens are unchanged).
+    for (k, v) in &mount_labels {
+        job_json["spec"]["template"]["metadata"]["labels"][k.as_str()] = serde_json::json!(v);
+    }
     if let Some(p) = egress {
         job_json["spec"]["template"]["metadata"]["labels"]["kubeclaw.io/egress-profile"] =
             serde_json::json!(p.name);
@@ -1124,6 +1147,10 @@ fn work_volume_json(work: &crate::jobs::WorkSource, size_mib: u32) -> serde_json
         crate::jobs::WorkSource::EmptyDir => serde_json::json!({
             "name": SANDBOX_WORK_VOLUME_NAME,
             "emptyDir": { "sizeLimit": format!("{size_mib}Mi") }
+        }),
+        crate::jobs::WorkSource::Pvc { claim } => serde_json::json!({
+            "name": SANDBOX_WORK_VOLUME_NAME,
+            "persistentVolumeClaim": { "claimName": claim, "readOnly": false }
         }),
     }
 }
@@ -1193,6 +1220,8 @@ pub fn build_warm_pod(
         turn_id: "warm".into(),
         workspace: "/workspace".into(),
         exec_spec: None,
+        mounts: Vec::new(),
+        job_id: None,
     };
     let mut job = build_job_json(
         namespace,
@@ -1576,12 +1605,19 @@ fn sandbox_refused(job_name: &str, tool: &ToolManifestRow, inv: &ToolInvocation,
 /// discard the `Result`), but now unconditional rather than
 /// happy-path-only. Architecture spec §7.2 requires a timed-out attempt to
 /// end in "Job reaped"; this is what makes that true.
+fn foreground_delete_params() -> DeleteParams {
+    DeleteParams { propagation_policy: Some(PropagationPolicy::Foreground), ..DeleteParams::default() }
+}
+
 struct JobCleanupGuard {
     jobs: Api<K8sJob>,
     secrets: Api<Secret>,
     job_name: Option<String>,
     /// `None` for a Job with no token Secret (a `network: none` sandbox).
     secret_name: Option<String>,
+    /// V7: a Job with a managed mount is deleted with Foreground propagation (the Job object stays until its pods are gone, so
+    /// "Job 404" in the release barrier means the pods are gone); never a Background delete for these.
+    foreground: bool,
 }
 
 impl Drop for JobCleanupGuard {
@@ -1590,13 +1626,14 @@ impl Drop for JobCleanupGuard {
             propagation_policy: Some(PropagationPolicy::Background),
             ..DeleteParams::default()
         };
+        let job_params = if self.foreground { foreground_delete_params() } else { reap_params.clone() };
         let jobs = self.jobs.clone();
         let secrets = self.secrets.clone();
         let job_name = self.job_name.take();
         let secret_name = self.secret_name.take();
         tokio::spawn(async move {
             if let Some(job_name) = job_name {
-                let _ = jobs.delete(&job_name, &reap_params).await;
+                let _ = jobs.delete(&job_name, &job_params).await;
             }
             if let Some(secret_name) = secret_name {
                 let _ = secrets.delete(&secret_name, &reap_params).await;
@@ -1630,6 +1667,8 @@ pub struct K8sJobRunner {
     sandbox_ready: ReadyCache,
     /// W4: the `create pods/exec` probe's answer; see `WarmProbe`.
     warm_probe: std::sync::Arc<WarmProbe>,
+    /// V13: the `create persistentvolumeclaims` probe's answer (same cache rules as `warm_probe`).
+    volume_probe: std::sync::Arc<WarmProbe>,
 }
 
 /// W4: the cached `create pods/exec` access answer. Only a definitive answer from the review's status is kept
@@ -1654,14 +1693,19 @@ const WARM_REPROBE_EVERY: Duration = Duration::from_secs(30);
 
 /// One `SelfSubjectAccessReview` for `create pods/exec` in `namespace`: `Some(answer)` only when the API server answered.
 async fn probe_exec_access(client: kube::Client, namespace: &str) -> Option<bool> {
+    probe_access(client, namespace, "pods", Some("exec")).await
+}
+
+/// One `SelfSubjectAccessReview` for `create <resource>[/<subresource>]` in `namespace`.
+async fn probe_access(client: kube::Client, namespace: &str, resource: &str, subresource: Option<&str>) -> Option<bool> {
     use k8s_openapi::api::authorization::v1::{ResourceAttributes, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec};
     let review = SelfSubjectAccessReview {
         spec: SelfSubjectAccessReviewSpec {
             resource_attributes: Some(ResourceAttributes {
                 namespace: Some(namespace.to_string()),
                 verb: Some("create".into()),
-                resource: Some("pods".into()),
-                subresource: Some("exec".into()),
+                resource: Some(resource.into()),
+                subresource: subresource.map(str::to_string),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1672,11 +1716,11 @@ async fn probe_exec_access(client: kube::Client, namespace: &str) -> Option<bool
     match timeout(SANDBOX_GET_TIMEOUT, api.create(&PostParams::default(), &review)).await {
         Ok(Ok(r)) => r.status.map(|s| s.allowed),
         Ok(Err(e)) => {
-            tracing::warn!(error = %e, "could not check whether the coordinator may exec into pods; warm sandboxes are unavailable until a check succeeds");
+            tracing::warn!(error = %e, resource, "could not check whether the coordinator may create this resource; the feature is unavailable until a check succeeds");
             None
         }
         Err(_) => {
-            tracing::warn!("timed out checking whether the coordinator may exec into pods; warm sandboxes are unavailable until a check succeeds");
+            tracing::warn!(resource, "timed out checking whether the coordinator may create this resource; the feature is unavailable until a check succeeds");
             None
         }
     }
@@ -1696,6 +1740,54 @@ impl WarmProbe {
                 self.state.store(2, SeqCst);
             }
             None => {}
+        }
+    }
+}
+
+impl WarmProbe {
+    /// `record` for the PVC probe (V13).
+    fn record_volumes(&self, answer: Option<bool>, namespace: &str) {
+        use std::sync::atomic::Ordering::SeqCst;
+        *self.last_attempt.lock().unwrap() = Some(std::time::Instant::now());
+        match answer {
+            Some(true) => {
+                tracing::info!(namespace, "the coordinator may create persistentvolumeclaims; managed volumes are available");
+                self.state.store(1, SeqCst);
+            }
+            Some(false) => {
+                tracing::warn!(namespace, "the coordinator may not create persistentvolumeclaims (the managed-volumes component is not installed?); managed volumes are unavailable");
+                self.state.store(2, SeqCst);
+            }
+            None => {}
+        }
+    }
+
+    /// The cached answer; while unknown, re-probes in the background at most every `WARM_REPROBE_EVERY` and answers false.
+    fn available_volumes(self: &std::sync::Arc<Self>, client: &kube::Client, namespace: &str) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.state.load(SeqCst) {
+            1 => true,
+            2 => false,
+            _ => {
+                let due = {
+                    let mut last = self.last_attempt.lock().unwrap();
+                    let due = last.is_none_or(|t| t.elapsed() >= WARM_REPROBE_EVERY);
+                    if due {
+                        *last = Some(std::time::Instant::now());
+                    }
+                    due
+                };
+                if due {
+                    if let Ok(h) = tokio::runtime::Handle::try_current() {
+                        let (probe, client, ns) = (self.clone(), client.clone(), namespace.to_string());
+                        h.spawn(async move {
+                            let answer = probe_access(client, &ns, "persistentvolumeclaims", None).await;
+                            probe.record_volumes(answer, &ns);
+                        });
+                    }
+                }
+                false
+            }
         }
     }
 }
@@ -1795,6 +1887,39 @@ pub(crate) async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: 
 }
 
 /// A listed pod as a `WarmPod`.
+/// `get`, with a 404 (by status code, whatever the Status `reason`) as `None`.
+async fn get_or_none<K>(api: &Api<K>, name: &str) -> Result<Option<K>, kube::Error>
+where
+    K: Clone + serde::de::DeserializeOwned + std::fmt::Debug,
+{
+    match api.get(name).await {
+        Ok(o) => Ok(Some(o)),
+        Err(kube::Error::Api(e)) if e.code == 404 => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// True when any `kubeclaw.io/volume-id-<n>` label of `p` equals `id`.
+fn pod_has_volume(p: &Pod, id: uuid::Uuid) -> bool {
+    let id = id.to_string();
+    p.metadata.labels.iter().flatten().any(|(k, v)| k.starts_with(crate::jobs::VOLUME_ID_POD_LABEL_PREFIX) && *v == id)
+}
+
+fn managed_pvc_of(p: &PersistentVolumeClaim) -> crate::jobs::ManagedPvc {
+    crate::jobs::ManagedPvc {
+        name: p.metadata.name.clone().unwrap_or_default(),
+        volume_id: p
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get(crate::jobs::VOLUME_ID_LABEL))
+            .and_then(|v| uuid::Uuid::parse_str(v).ok()),
+        created: p.metadata.creation_timestamp.as_ref().map_or_else(chrono::Utc::now, |t| t.0),
+        owned: p.metadata.owner_references.as_ref().is_some_and(|o| !o.is_empty()),
+        deleting: p.metadata.deletion_timestamp.is_some(),
+    }
+}
+
 fn warm_pod_of(p: &Pod) -> crate::jobs::WarmPod {
     use crate::jobs::WarmPhase;
     let phase = match p.status.as_ref().and_then(|s| s.phase.as_deref()) {
@@ -1843,6 +1968,7 @@ impl K8sJobRunner {
             egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
             sandbox_ready: ReadyCache::default(),
             warm_probe: Default::default(),
+            volume_probe: Default::default(),
         }
     }
 
@@ -1854,6 +1980,15 @@ impl K8sJobRunner {
     pub async fn probe_warm_exec(&self) -> bool {
         let answer = probe_exec_access(self.client.clone(), &self.namespace).await;
         self.warm_probe.record(answer, &self.namespace);
+        answer == Some(true)
+    }
+
+    /// V13: asks the API server whether the coordinator may `create persistentvolumeclaims` in its namespace, logs the answer
+    /// and caches a definitive one for `volume_available`. `main` calls this once at startup when `KUBECLAW_VOLUMES` is on.
+    /// A timeout or API error is not cached (unknown, false here; `volume_available` re-probes lazily every 30 s).
+    pub async fn probe_volumes(&self) -> bool {
+        let answer = probe_access(self.client.clone(), &self.namespace, "persistentvolumeclaims", None).await;
+        self.volume_probe.record_volumes(answer, &self.namespace);
         answer == Some(true)
     }
 
@@ -1993,8 +2128,9 @@ impl K8sJobRunner {
         identity: Option<&str>,
         services: &ServiceGrant,
     ) -> anyhow::Result<JobResult> {
-        let job_id = uuid::Uuid::new_v4().to_string();
+        let job_id = inv.job_id.unwrap_or_else(uuid::Uuid::new_v4).to_string();
         let secret_name = format!("kubeclaw-tool-token-{job_id}");
+        let managed = inv.mounts.iter().any(|m| m.volume_id.is_some());
         // Fix round 1 (R-G1-2): computed early and independently of
         // `build_job_spec` below, which recomputes the IDENTICAL value
         // from the same three inputs (`job_name` is pure/deterministic) --
@@ -2082,8 +2218,11 @@ impl K8sJobRunner {
         let mut guard = JobCleanupGuard {
             jobs: jobs.clone(),
             secrets: secrets.clone(),
-            job_name: None,
+            // V7: with a managed mount the guard is armed with the deterministic name BEFORE any create request (an ambiguous
+            // create failure must still end in a Foreground delete), and never changes it afterwards.
+            job_name: managed.then(|| job_name_for_log.clone()),
             secret_name: token.is_some().then(|| secret_name.clone()),
+            foreground: managed,
         };
         // Fix round 1 (R-G1-2 #2): the same apiserver Create class as
         // `jobs.create` below -- creating a Secret object is no more
@@ -2984,6 +3123,169 @@ impl JobRunner for K8sJobRunner {
         }
     }
 
+    async fn volume_create(&self, spec: &crate::jobs::VolumeSpec) -> anyhow::Result<()> {
+        use crate::jobs::{VOLUME_CLASS_LABEL, VOLUME_ID_LABEL, VOLUME_LABEL};
+        anyhow::ensure!(
+            spec.pvc_name == crate::jobs::volume_pvc_name(spec.volume_id),
+            "the PVC name '{}' does not match volume id {}",
+            spec.pvc_name,
+            spec.volume_id
+        );
+        let mut pvc_spec = serde_json::json!({
+            "accessModes": ["ReadWriteOnce"],
+            "resources": { "requests": { "storage": format!("{}Mi", spec.size_mib) } }
+        });
+        if let Some(sc) = &spec.storage_class {
+            pvc_spec["storageClassName"] = serde_json::json!(sc);
+        }
+        let pvc: PersistentVolumeClaim = serde_json::from_value(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": spec.pvc_name,
+                "namespace": self.namespace,
+                "labels": {
+                    VOLUME_LABEL: "true",
+                    VOLUME_ID_LABEL: spec.volume_id.to_string(),
+                    VOLUME_CLASS_LABEL: spec.class,
+                }
+            },
+            "spec": pvc_spec
+        }))
+        .context("building the PVC")?;
+        let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), &self.namespace);
+        match timeout(SANDBOX_GET_TIMEOUT, api.create(&PostParams::default(), &pvc)).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(kube::Error::Api(e))) if e.code == 409 => {
+                // Adopt only our own PVC (a crash between PVC create and the row update, or a retry).
+                let existing = timeout(SANDBOX_GET_TIMEOUT, get_or_none(&api, &spec.pvc_name))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("reading the existing PVC timed out"))?
+                    .context("reading the existing PVC")?;
+                let id = spec.volume_id.to_string();
+                match existing {
+                    Some(p) if p.metadata.labels.as_ref().and_then(|l| l.get(VOLUME_ID_LABEL)).map(String::as_str) == Some(id.as_str()) => Ok(()),
+                    Some(_) => anyhow::bail!("a PVC named '{}' exists and belongs to another volume", spec.pvc_name),
+                    // Deleted between the create and the get: let the caller retry.
+                    None => anyhow::bail!("the PVC '{}' vanished while being adopted; retry", spec.pvc_name),
+                }
+            }
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context("creating the PVC")),
+            Err(_) => anyhow::bail!("creating the PVC timed out after {}s", SANDBOX_GET_TIMEOUT.as_secs()),
+        }
+    }
+
+    async fn volume_delete(&self, name: &str) -> anyhow::Result<()> {
+        // Refuse a foreign name before any API call.
+        anyhow::ensure!(
+            crate::jobs::is_managed_pvc_name(name),
+            "refusing to delete '{name}': not a managed volume name"
+        );
+        let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), &self.namespace);
+        let existing = timeout(SANDBOX_GET_TIMEOUT, get_or_none(&api, name))
+            .await
+            .map_err(|_| anyhow::anyhow!("reading the PVC timed out"))?
+            .context("reading the PVC")?;
+        let Some(pvc) = existing else { return Ok(()) };
+        let labels = pvc.metadata.labels.clone().unwrap_or_default();
+        crate::jobs::check_managed_pvc(name, &labels)?;
+        match timeout(SANDBOX_GET_TIMEOUT, api.delete(name, &DeleteParams::default())).await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(kube::Error::Api(e))) if e.code == 404 => Ok(()),
+            Ok(Err(e)) => Err(anyhow::Error::new(e).context("deleting the PVC")),
+            Err(_) => anyhow::bail!("deleting the PVC timed out after {}s", SANDBOX_GET_TIMEOUT.as_secs()),
+        }
+    }
+
+    async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
+        let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), &self.namespace);
+        let r = timeout(SANDBOX_GET_TIMEOUT, get_or_none(&api, name))
+            .await
+            .map_err(|_| anyhow::anyhow!("reading the PVC timed out"))?
+            .context("reading the PVC")?;
+        Ok(r.is_some())
+    }
+
+    async fn volumes(&self) -> anyhow::Result<Vec<crate::jobs::ManagedPvc>> {
+        let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), &self.namespace);
+        let list = timeout(SANDBOX_GET_TIMEOUT, api.list(&ListParams::default().labels("kubeclaw.io/volume=true")))
+            .await
+            .map_err(|_| anyhow::anyhow!("listing PVCs timed out"))?
+            .context("listing managed PVCs")?;
+        Ok(list.items.iter().map(managed_pvc_of).collect())
+    }
+
+    async fn volume_claim_info(&self, name: &str) -> anyhow::Result<Option<crate::jobs::ClaimInfo>> {
+        let api: Api<PersistentVolumeClaim> = Api::namespaced(self.client.clone(), &self.namespace);
+        let r = timeout(SANDBOX_GET_TIMEOUT, get_or_none(&api, name))
+            .await
+            .map_err(|_| anyhow::anyhow!("reading the PVC timed out"))?
+            .context("reading the PVC")?;
+        Ok(r.map(|p| crate::jobs::ClaimInfo {
+            access_modes: p.spec.and_then(|s| s.access_modes).unwrap_or_default(),
+            labels: p.metadata.labels.unwrap_or_default(),
+        }))
+    }
+
+    async fn pods_with_volume(&self, id: uuid::Uuid) -> anyhow::Result<usize> {
+        let pods: Api<Pod> = Api::namespaced(self.client.clone(), &self.namespace);
+        let list = timeout(SANDBOX_GET_TIMEOUT, pods.list(&ListParams::default().labels("kubeclaw.io/volumes=true")))
+            .await
+            .map_err(|_| anyhow::anyhow!("listing pods timed out"))?
+            .context("listing pods with managed volumes")?;
+        Ok(list.items.iter().filter(|p| pod_has_volume(p, id)).count())
+    }
+
+    async fn volume_release_barrier(&self, job_name: &str, ids: &[uuid::Uuid], wait: Duration) -> anyhow::Result<bool> {
+        let jobs: Api<K8sJob> = Api::namespaced(self.client.clone(), &self.namespace);
+        let deadline = tokio::time::Instant::now() + wait;
+        let bounded = |d: tokio::time::Instant| SANDBOX_GET_TIMEOUT.min(d.saturating_duration_since(tokio::time::Instant::now()));
+        // Idempotent: the call's cleanup guard issues the same delete, and a 404 is fine.
+        let delete = || async {
+            match timeout(bounded(deadline).max(Duration::from_millis(1)), jobs.delete(job_name, &foreground_delete_params())).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(kube::Error::Api(e))) if e.code == 404 => {}
+                Ok(Err(e)) => tracing::warn!(error = %e, job = job_name, "release barrier: deleting the Job failed; retrying"),
+                Err(_) => tracing::warn!(job = job_name, "release barrier: deleting the Job timed out; retrying"),
+            }
+        };
+        delete().await;
+        loop {
+            // A failed or timed-out read is "not clear yet", never "clear".
+            let job = timeout(bounded(deadline).max(Duration::from_millis(1)), get_or_none(&jobs, job_name)).await;
+            let mut clear = false;
+            match job {
+                Ok(Ok(None)) => {
+                    clear = true;
+                    for id in ids {
+                        match self.pods_with_volume(*id).await {
+                            Ok(0) => {}
+                            Ok(_) | Err(_) => {
+                                clear = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                // Still there and nobody is deleting it (the first delete failed): ask again.
+                Ok(Ok(Some(j))) if j.metadata.deletion_timestamp.is_none() => delete().await,
+                Ok(Ok(Some(_))) | Ok(Err(_)) | Err(_) => {}
+            }
+            if clear {
+                return Ok(true);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            sleep(POLL_INTERVAL.min(left)).await;
+        }
+    }
+
+    fn volume_available(&self) -> bool {
+        self.volume_probe.available_volumes(&self.client, &self.namespace)
+    }
+
     async fn sandbox_network_ready(&self) -> bool {
         self.sandbox_network_state().await == super::NetworkState::Ready
     }
@@ -3159,6 +3461,8 @@ mod spec_tests {
     fn invocation() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "http_get".to_string(),
             arguments: serde_json::json!({ "path": "/status" }),
             turn_id: "turn-00000001".to_string(),
@@ -3178,6 +3482,8 @@ mod spec_tests {
     ) -> serde_json::Value {
         let inv = ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: tool.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -3723,6 +4029,8 @@ mod spec_tests {
     fn spec_with_ceiling(t: &ToolManifestRow, envs: &BTreeMap<String, String>, ceiling: u32) -> serde_json::Value {
         let inv = ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -3760,6 +4068,8 @@ mod spec_tests {
         let t = tool();
         let inv = ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -3791,6 +4101,8 @@ mod spec_tests {
     ) -> serde_json::Value {
         let inv = ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -4100,6 +4412,8 @@ mod spec_tests {
     fn spec_with_shm_ceiling(t: &ToolManifestRow, shm_ceiling: u32) -> serde_json::Value {
         let inv = ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: t.name.clone(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".into(),
@@ -5771,6 +6085,8 @@ mod workspace_failed_tests {
     fn invocation() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "workspace_tool".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -5842,6 +6158,8 @@ mod tool_job_failed_tests {
     fn invocation() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -5976,6 +6294,8 @@ mod mock_apiserver_tests {
     fn invocation() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "http_get".to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-00000001".to_string(),
@@ -6861,6 +7181,8 @@ mod background_tests {
     fn inv() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "scan_site".into(),
             arguments: json!({}),
             turn_id: "turn-1".into(),
@@ -8554,6 +8876,8 @@ mod exec_tests {
     fn inv(spec: Option<Value>) -> ToolInvocation {
         ToolInvocation {
             exec_spec: spec,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "x_tool".into(),
             arguments: json!({"a": 1}),
             turn_id: "turn-1".into(),
@@ -8809,6 +9133,8 @@ mod sandbox_tests {
     fn inv() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "sandbox-box".into(),
             arguments: json!({}),
             turn_id: "turn-1".into(),
@@ -9204,6 +9530,8 @@ mod warm_tests {
     fn inv() -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "sandbox-box".into(),
             arguments: json!({}),
             turn_id: "turn-1".into(),
@@ -9615,5 +9943,497 @@ mod warm_tests {
         f.set_warm_delete_leaves_pod(false);
         f.warm_delete("kc-warm-1").await.unwrap();
         assert!(!f.warm_pod_exists("kc-warm-1").await.unwrap());
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::background_tests::{path_of, route_client, runner, status_json};
+    use super::*;
+    use crate::jobs::{JobRunner, VolumeMount, VolumeSpec, WorkSource};
+    use serde_json::{json, Value};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn row() -> ToolManifestRow {
+        serde_json::from_value(json!({
+            "name": "voltool", "image": "example.com/x@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+            "description": "d", "args_json_schema": {}, "credentials": [], "resources": {}, "timeout_seconds": 30, "needs_workspace": false
+        }))
+        .unwrap()
+    }
+
+    fn inv(mounts: Vec<VolumeMount>) -> ToolInvocation {
+        ToolInvocation {
+            exec_spec: None,
+            mounts,
+            job_id: None,
+            tool: "voltool".into(),
+            arguments: json!({}),
+            turn_id: "turn-00000001".into(),
+            workspace: "/workspace/turn-00000001".into(),
+        }
+    }
+
+    fn job(t: &ToolManifestRow, i: &ToolInvocation) -> Value {
+        let j = build_job_spec("ns", "job-1", t, i, "tok", &BTreeMap::new(), "10.96.0.53", "img:init", None, false, false).unwrap();
+        serde_json::to_value(j).unwrap()
+    }
+
+    /// An id whose first 12 hex digits (the PVC name suffix) are `n`.
+    fn vid(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n << 80)
+    }
+
+    fn managed(path: &str, ro: bool, id: u128) -> VolumeMount {
+        let id = vid(id);
+        VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: path.into(), read_only: ro, volume_id: Some(id) }
+    }
+
+    fn deployment(path: &str) -> VolumeMount {
+        VolumeMount { claim: "shared-data".into(), path: path.into(), read_only: true, volume_id: None }
+    }
+
+    #[test]
+    fn mounts_append_volumes_and_mounts_after_every_existing_one_in_order() {
+        let t = row();
+        let base = job(&t, &inv(vec![]));
+        let withm = job(&t, &inv(vec![managed("/data", false, 1), deployment("/ref")]));
+        let pod = &withm["spec"]["template"]["spec"];
+        let base_pod = &base["spec"]["template"]["spec"];
+        let names: Vec<&str> = pod["volumes"].as_array().unwrap().iter().map(|v| v["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["token", "scratch", "vol-0", "vol-1"]);
+        assert_eq!(pod["volumes"][2]["persistentVolumeClaim"], json!({"claimName": "kc-vol-000000000001", "readOnly": false}));
+        assert_eq!(pod["volumes"][3]["persistentVolumeClaim"], json!({"claimName": "shared-data", "readOnly": true}));
+        let mounts = pod["containers"][0]["volumeMounts"].as_array().unwrap();
+        let base_mounts = base_pod["containers"][0]["volumeMounts"].as_array().unwrap();
+        assert_eq!(&mounts[..base_mounts.len()], &base_mounts[..], "existing mounts keep their place");
+        assert_eq!(mounts[base_mounts.len()], json!({"name": "vol-0", "mountPath": "/data", "readOnly": false}));
+        assert_eq!(mounts[base_mounts.len() + 1], json!({"name": "vol-1", "mountPath": "/ref", "readOnly": true}));
+        assert_eq!(&pod["volumes"].as_array().unwrap()[..2], &base_pod["volumes"].as_array().unwrap()[..]);
+    }
+
+    #[test]
+    fn labels_and_fs_group_change_policy_appear_only_with_a_managed_mount() {
+        let t = row();
+        let none = job(&t, &inv(vec![]));
+        assert!(none["spec"]["template"]["spec"]["securityContext"].get("fsGroupChangePolicy").is_none());
+        let labels = none["spec"]["template"]["metadata"]["labels"].as_object().unwrap();
+        assert!(!labels.keys().any(|k| k.starts_with("kubeclaw.io/volume")), "{labels:?}");
+
+        // A deployment claim alone is not managed: no labels, no policy.
+        let dep = job(&t, &inv(vec![deployment("/ref")]));
+        assert!(dep["spec"]["template"]["spec"]["securityContext"].get("fsGroupChangePolicy").is_none());
+        assert!(!dep["spec"]["template"]["metadata"]["labels"].as_object().unwrap().keys().any(|k| k.starts_with("kubeclaw.io/volume")));
+
+        let (a, b) = (vid(0xa), vid(0xb));
+        let m = job(&t, &inv(vec![managed("/a", false, 0xa), deployment("/ref"), managed("/b", true, 0xb)]));
+        let sc = &m["spec"]["template"]["spec"]["securityContext"];
+        assert_eq!(sc["fsGroupChangePolicy"], "OnRootMismatch");
+        assert_eq!(sc["fsGroup"], 65532);
+        let l = &m["spec"]["template"]["metadata"]["labels"];
+        assert_eq!(l["kubeclaw.io/volumes"], "true");
+        assert_eq!(l["kubeclaw.io/volume-id-0"], a.to_string());
+        assert_eq!(l["kubeclaw.io/volume-id-2"], b.to_string(), "the label index is the mount's position");
+        assert!(l.get("kubeclaw.io/volume-id-1").is_none(), "a deployment claim carries no id label");
+        // The tier/tool/workload labels are untouched.
+        assert_eq!(l["kubeclaw.io/workload"], "true");
+        assert_eq!(l["kubeclaw.io/tool"], "voltool");
+    }
+
+    #[test]
+    fn a_call_without_mounts_is_unchanged_from_the_golden() {
+        // The goldens themselves (job-unprofiled.json, per_call_job_*.json) are checked by their own tests, which build with
+        // no mounts; here: the mounts field alone changes nothing about the document.
+        let t = row();
+        let plain = job(&t, &inv(vec![]));
+        let text = plain.to_string();
+        assert!(!text.contains("persistentVolumeClaim") && !text.contains("fsGroupChangePolicy") && !text.contains("vol-0"));
+    }
+
+    #[test]
+    fn a_pvc_work_source_replaces_the_work_emptydir_with_the_same_mount_and_home() {
+        let sb = super::sandbox_tests::sandbox_row(crate::jobs::SandboxNetwork::Broker, None);
+        let spec = crate::jobs::WarmPodSpec {
+            pod_name: "kc-warm-1".into(),
+            warm_id: uuid::Uuid::from_u128(7),
+            tool: sb.clone(),
+            lifetime: Duration::from_secs(60),
+            work: WorkSource::Pvc { claim: "kc-vol-aaaaaaaaaaaa".into() },
+        };
+        let pod = serde_json::to_value(build_warm_pod("ns", &spec, "10.96.0.53", "img", 1024, 64, None).unwrap()).unwrap();
+        let vols = pod["spec"]["volumes"].as_array().unwrap();
+        let work = vols.iter().find(|v| v["name"] == "work").unwrap();
+        assert_eq!(work, &json!({"name": "work", "persistentVolumeClaim": {"claimName": "kc-vol-aaaaaaaaaaaa", "readOnly": false}}));
+        let emptydir = WarmPodSpec_with(spec.clone(), WorkSource::EmptyDir);
+        let ed = serde_json::to_value(build_warm_pod("ns", &emptydir, "10.96.0.53", "img", 1024, 64, None).unwrap()).unwrap();
+        // Everything but the work volume is identical (mounts, env incl. HOME=/work, security context).
+        let mut a = pod.clone();
+        let mut b = ed.clone();
+        for p in [&mut a, &mut b] {
+            let v = p["spec"]["volumes"].as_array_mut().unwrap();
+            v.retain(|x| x["name"] != "work");
+        }
+        assert_eq!(a, b);
+        let env = pod["spec"]["containers"][0]["env"].as_array().unwrap();
+        assert_eq!(env.last().unwrap(), &json!({"name": "HOME", "value": "/work"}));
+    }
+
+    #[allow(non_snake_case)]
+    fn WarmPodSpec_with(mut s: crate::jobs::WarmPodSpec, w: WorkSource) -> crate::jobs::WarmPodSpec {
+        s.work = w;
+        s
+    }
+
+    fn spec(id: u128, sc: Option<&str>) -> VolumeSpec {
+        let id = vid(id);
+        VolumeSpec { pvc_name: crate::jobs::volume_pvc_name(id), volume_id: id, class: "scratch".into(), size_mib: 512, storage_class: sc.map(str::to_string) }
+    }
+
+    fn pvc_json(name: &str, labels: Value) -> Value {
+        json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "labels": labels, "creationTimestamp": "2026-11-26T10:00:00Z"}, "spec": {"accessModes": ["ReadWriteOnce"]}})
+    }
+
+    #[tokio::test]
+    async fn volume_create_posts_an_ownerless_labelled_rwo_claim_and_omits_the_default_storage_class() {
+        let (client, seen) = route_client(|method, path, body| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/persistentvolumeclaims") => (201, String::from_utf8(body.to_vec()).unwrap()),
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        r.volume_create(&spec(0x1234, None)).await.unwrap();
+        r.volume_create(&spec(0x1234, Some("fast"))).await.unwrap();
+        let seen = seen.lock().unwrap();
+        let a: Value = serde_json::from_slice(&seen[0].2).unwrap();
+        let b: Value = serde_json::from_slice(&seen[1].2).unwrap();
+        let id = vid(0x1234).to_string();
+        assert_eq!(a["metadata"]["name"], "kc-vol-000000001234");
+        assert_eq!(a["metadata"]["labels"], json!({"kubeclaw.io/volume": "true", "kubeclaw.io/volume-id": id, "kubeclaw.io/volume-class": "scratch"}));
+        assert!(a["metadata"].get("ownerReferences").is_none());
+        assert_eq!(a["spec"]["accessModes"], json!(["ReadWriteOnce"]));
+        assert_eq!(a["spec"]["resources"]["requests"]["storage"], "512Mi");
+        assert!(a["spec"].get("storageClassName").is_none());
+        assert_eq!(b["spec"]["storageClassName"], "fast");
+    }
+
+    #[tokio::test]
+    async fn a_409_adopts_only_a_claim_with_the_same_volume_id() {
+        let id = vid(0x1234).to_string();
+        for (existing_id, adopted) in [(id.clone(), true), (uuid::Uuid::from_u128(0x9999).to_string(), false)] {
+            let (client, _s) = route_client(move |method, path, _| match (method, path_of(path)) {
+                ("POST", _) => (409, status_json(409)),
+                ("GET", p) if p.ends_with("/persistentvolumeclaims/kc-vol-000000001234") => {
+                    (200, pvc_json("kc-vol-000000001234", json!({"kubeclaw.io/volume-id": existing_id})).to_string())
+                }
+                _ => (404, status_json(404)),
+            });
+            let r = runner(client).volume_create(&spec(0x1234, None)).await;
+            assert_eq!(r.is_ok(), adopted, "{r:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_delete_refuses_unless_name_label_and_id_agree_and_treats_404_as_done() {
+        let id = vid(0xabcdef).to_string();
+        let good = "kc-vol-000000abcdef";
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let d = deletes.clone();
+        let idc = id.clone();
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("DELETE", _) => {
+                d.fetch_add(1, Ordering::SeqCst);
+                (200, pvc_json(good, json!({})).to_string())
+            }
+            ("GET", p) if p.ends_with(good) => (200, pvc_json(good, json!({"kubeclaw.io/volume": "true", "kubeclaw.io/volume-id": idc})).to_string()),
+            ("GET", p) if p.ends_with("kc-vol-000000000001") => (200, pvc_json("kc-vol-000000000001", json!({"kubeclaw.io/volume-id": "00000000-0000-0000-0000-000000000001"})).to_string()),
+            ("GET", p) if p.ends_with("kc-vol-000000000002") => {
+                (200, pvc_json("kc-vol-000000000002", json!({"kubeclaw.io/volume": "true", "kubeclaw.io/volume-id": idc})).to_string())
+            }
+            ("GET", p) if p.ends_with("kc-vol-000000000003") => (200, pvc_json("kc-vol-000000000003", json!({"kubeclaw.io/volume": "true"})).to_string()),
+            _ => (404, status_json(404)),
+        });
+        let r = runner(client);
+        // Wrong names never reach the API.
+        for bad in ["postgres-data", "kc-vol-ABCDEF000000", "kc-vol-abc", "kc-vol-000000abcdef0", "kc-vol-"] {
+            assert!(r.volume_delete(bad).await.is_err(), "{bad}");
+        }
+        assert!(seen.lock().unwrap().is_empty(), "refused before any request");
+        // Missing volume label, mismatched id, missing id label.
+        for bad in ["kc-vol-000000000001", "kc-vol-000000000002", "kc-vol-000000000003"] {
+            assert!(r.volume_delete(bad).await.is_err(), "{bad}");
+        }
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        // A 404 is done; a matching claim is deleted.
+        r.volume_delete("kc-vol-00000000ffff").await.unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 0);
+        r.volume_delete(good).await.unwrap();
+        assert_eq!(deletes.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn exists_is_false_only_on_404_and_claim_info_maps_modes_and_labels() {
+        let (client, _s) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/persistentvolumeclaims/shared") => {
+                let mut v = pvc_json("shared", json!({"team": "data"}));
+                v["spec"]["accessModes"] = json!(["ReadWriteMany", "ReadOnlyMany"]);
+                (200, v.to_string())
+            }
+            ("GET", p) if p.ends_with("/persistentvolumeclaims/boom") => (500, status_json(500)),
+            _ => (404, status_json(404)),
+        });
+        let r = runner(client);
+        assert!(r.volume_exists("shared").await.unwrap());
+        assert!(!r.volume_exists("gone").await.unwrap());
+        assert!(r.volume_exists("boom").await.is_err(), "an error is not 'absent'");
+        let info = r.volume_claim_info("shared").await.unwrap().unwrap();
+        assert_eq!(info.access_modes, ["ReadWriteMany", "ReadOnlyMany"]);
+        assert_eq!(info.labels, [("team".to_string(), "data".to_string())].into());
+        assert!(r.volume_claim_info("gone").await.unwrap().is_none());
+        assert!(r.volume_claim_info("boom").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn volumes_lists_by_label_and_maps_id_owner_and_deleting() {
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/persistentvolumeclaims") => {
+                let mut owned = pvc_json("kc-vol-000000000002", json!({"kubeclaw.io/volume": "true"}));
+                owned["metadata"]["ownerReferences"] = json!([{"apiVersion": "v1", "kind": "Pod", "name": "p", "uid": "u"}]);
+                owned["metadata"]["deletionTimestamp"] = json!("2026-11-26T11:00:00Z");
+                (200, json!({"apiVersion": "v1", "kind": "PersistentVolumeClaimList", "metadata": {}, "items": [
+                    pvc_json("kc-vol-000000000001", json!({"kubeclaw.io/volume": "true", "kubeclaw.io/volume-id": "00000000-0000-0000-0000-000000000001"})),
+                    owned
+                ]}).to_string())
+            }
+            _ => (404, status_json(404)),
+        });
+        let v = runner(client).volumes().await.unwrap();
+        assert!(seen.lock().unwrap()[0].1.contains("labelSelector=kubeclaw.io%2Fvolume%3Dtrue"), "{:?}", seen.lock().unwrap()[0].1);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].volume_id, Some(uuid::Uuid::from_u128(1)));
+        assert!(!v[0].owned && !v[0].deleting);
+        assert_eq!(v[0].created.to_rfc3339(), "2026-11-26T10:00:00+00:00");
+        assert_eq!(v[1].volume_id, None);
+        assert!(v[1].owned && v[1].deleting);
+    }
+
+    fn pod_with_labels(name: &str, labels: Value) -> Value {
+        json!({"metadata": {"name": name, "labels": labels}, "status": {"phase": "Succeeded"}})
+    }
+
+    fn pod_list(items: Vec<Value>) -> String {
+        json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": items}).to_string()
+    }
+
+    #[tokio::test]
+    async fn pods_with_volume_counts_any_phase_pod_with_any_volume_id_label_equal_to_the_id() {
+        let id = uuid::Uuid::from_u128(5);
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("GET", p) if p.ends_with("/pods") => (
+                200,
+                pod_list(vec![
+                    pod_with_labels("a", json!({"kubeclaw.io/volumes": "true", "kubeclaw.io/volume-id-0": id.to_string()})),
+                    pod_with_labels("b", json!({"kubeclaw.io/volumes": "true", "kubeclaw.io/volume-id-0": "x", "kubeclaw.io/volume-id-3": id.to_string()})),
+                    pod_with_labels("c", json!({"kubeclaw.io/volumes": "true", "kubeclaw.io/volume-id-0": uuid::Uuid::from_u128(6).to_string()})),
+                    pod_with_labels("d", json!({"kubeclaw.io/volumes": "true", "other": id.to_string()})),
+                ]),
+            ),
+            _ => (404, status_json(404)),
+        });
+        let r = runner(client);
+        assert_eq!(r.pods_with_volume(id).await.unwrap(), 2);
+        assert!(seen.lock().unwrap()[0].1.contains("labelSelector=kubeclaw.io%2Fvolumes%3Dtrue"));
+    }
+
+    fn access_review(allowed: bool) -> (u16, String) {
+        (201, json!({"apiVersion": "authorization.k8s.io/v1", "kind": "SelfSubjectAccessReview", "metadata": {}, "spec": {}, "status": {"allowed": allowed}}).to_string())
+    }
+
+    #[tokio::test]
+    async fn the_volume_probe_asks_for_create_pvcs_and_caches_only_definitive_answers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/selfsubjectaccessreviews") => match c.fetch_add(1, Ordering::SeqCst) {
+                0 => (500, status_json(500)),
+                1 => access_review(false),
+                _ => access_review(true),
+            },
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        assert!(!r.probe_volumes().await, "transient failure");
+        assert_eq!(r.volume_probe.state.load(Ordering::SeqCst), 0, "not cached");
+        assert!(!r.volume_available());
+        assert!(!r.probe_volumes().await, "denied");
+        assert_eq!(r.volume_probe.state.load(Ordering::SeqCst), 2);
+        // A definitive denial is cached: no further probes from volume_available.
+        let before = calls.load(Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(!r.volume_available());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(calls.load(Ordering::SeqCst), before);
+        let body: Value = serde_json::from_slice(&seen.lock().unwrap()[0].2).unwrap();
+        assert_eq!(body["spec"]["resourceAttributes"]["resource"], "persistentvolumeclaims");
+        assert_eq!(body["spec"]["resourceAttributes"]["verb"], "create");
+        assert!(body["spec"]["resourceAttributes"].get("subresource").is_none());
+        assert_eq!(body["spec"]["resourceAttributes"]["namespace"], "kubeclaw");
+    }
+
+    #[tokio::test]
+    async fn volume_available_reprobes_in_the_background_while_unknown_and_the_warm_probe_is_separate() {
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/selfsubjectaccessreviews") => access_review(true),
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        assert!(!r.volume_available(), "the first call answers false and starts a probe");
+        let t = std::time::Instant::now();
+        while !r.volume_available() {
+            assert!(t.elapsed() < Duration::from_secs(5), "the background probe never landed");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen.lock().unwrap().iter().filter(|(m, _, _)| m == "POST").count(), 1);
+        assert_eq!(r.warm_probe.state.load(Ordering::SeqCst), 0, "warm answer untouched");
+    }
+
+    fn job_json(name: &str, deleting: bool) -> String {
+        let mut v = json!({"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name}, "spec": {"template": {"spec": {"containers": []}}}});
+        if deleting {
+            v["metadata"]["deletionTimestamp"] = json!("2026-11-26T11:00:00Z");
+        }
+        v.to_string()
+    }
+
+    #[tokio::test]
+    async fn the_barrier_deletes_with_foreground_and_is_clear_once_the_job_is_404_and_no_pod_remains() {
+        let id = uuid::Uuid::from_u128(5);
+        let gets = Arc::new(AtomicUsize::new(0));
+        let g = gets.clone();
+        let (client, seen) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("DELETE", p) if p.ends_with("/jobs/jb") => (200, job_json("jb", true)),
+            ("GET", p) if p.ends_with("/jobs/jb") => {
+                if g.fetch_add(1, Ordering::SeqCst) < 1 { (200, job_json("jb", true)) } else { (404, status_json(404)) }
+            }
+            ("GET", p) if p.ends_with("/pods") => (200, pod_list(vec![])),
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        assert!(r.volume_release_barrier("jb", &[id], Duration::from_secs(10)).await.unwrap());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen[0].0, "DELETE");
+        let body: Value = serde_json::from_slice(&seen[0].2).unwrap();
+        assert_eq!(body["propagationPolicy"], "Foreground");
+        assert!(gets.load(Ordering::SeqCst) >= 2, "polled until the Job was gone");
+    }
+
+    #[tokio::test]
+    async fn the_barrier_is_false_while_a_labelled_pod_remains_and_true_when_it_goes() {
+        let id = uuid::Uuid::from_u128(5);
+        let lists = Arc::new(AtomicUsize::new(0));
+        let l = lists.clone();
+        let (client, _s) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("DELETE", _) => (404, status_json(404)),
+            ("GET", p) if p.contains("/jobs/") => (404, status_json(404)),
+            ("GET", p) if p.ends_with("/pods") => {
+                let n = l.fetch_add(1, Ordering::SeqCst);
+                // The pod is present (any phase) for the first two lists only when the test wants it to.
+                if n < 1000 && PODS_STAY.load(Ordering::SeqCst) || n < 1 {
+                    (200, pod_list(vec![pod_with_labels("p", json!({"kubeclaw.io/volumes": "true", "kubeclaw.io/volume-id-0": id.to_string()}))]))
+                } else {
+                    (200, pod_list(vec![]))
+                }
+            }
+            _ => (500, String::new()),
+        });
+        let r = runner(client);
+        PODS_STAY.store(true, Ordering::SeqCst);
+        let t = std::time::Instant::now();
+        assert!(!r.volume_release_barrier("jb", &[id], Duration::from_millis(1300)).await.unwrap(), "pods present until the timeout");
+        assert!(t.elapsed() >= Duration::from_millis(1200) && t.elapsed() < Duration::from_secs(4));
+        PODS_STAY.store(false, Ordering::SeqCst);
+        lists.store(0, Ordering::SeqCst);
+        assert!(r.volume_release_barrier("jb", &[id], Duration::from_secs(10)).await.unwrap(), "clear once the pod is gone");
+    }
+
+    static PODS_STAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[tokio::test]
+    async fn the_barrier_never_reports_clear_on_api_errors_and_retries_a_failed_delete() {
+        let id = uuid::Uuid::from_u128(5);
+        let deletes = Arc::new(AtomicUsize::new(0));
+        let d = deletes.clone();
+        let (client, _s) = route_client(move |method, path, _| match (method, path_of(path)) {
+            ("DELETE", _) => {
+                if d.fetch_add(1, Ordering::SeqCst) == 0 { (500, status_json(500)) } else { (200, job_json("jb", true)) }
+            }
+            ("GET", p) if p.contains("/jobs/") => (200, job_json("jb", false)),
+            _ => (500, status_json(500)),
+        });
+        let r = runner(client);
+        assert!(!r.volume_release_barrier("jb", &[id], Duration::from_millis(1100)).await.unwrap());
+        assert!(deletes.load(Ordering::SeqCst) >= 2, "the delete was asked again while the Job showed no deletionTimestamp");
+    }
+
+    fn tool_with_mounts_inv(mounts: Vec<VolumeMount>, job_id: uuid::Uuid) -> ToolInvocation {
+        let mut i = inv(mounts);
+        i.job_id = Some(job_id);
+        i
+    }
+
+    async fn failed_create_delete_body(mounts: Vec<VolumeMount>) -> (String, Value) {
+        let job_id = uuid::Uuid::from_u128(0x77);
+        let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
+            ("POST", p) if p.ends_with("/secrets") => (201, "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{}}".to_string()),
+            ("POST", p) if p.ends_with("/jobs") => (500, status_json(500)),
+            _ => (200, "{}".to_string()),
+        });
+        let r = runner(client);
+        let t = row();
+        let i = tool_with_mounts_inv(mounts, job_id);
+        let res = r.attempt(&t, &i, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(res, JobResult::Error { .. }));
+        let name = tool_job_name(&t.name, &i.turn_id, job_id);
+        let start = std::time::Instant::now();
+        loop {
+            {
+                let seen = seen.lock().unwrap();
+                if let Some(d) = seen.iter().find(|(m, p, _)| m == "DELETE" && p.contains("/jobs/")) {
+                    assert!(d.1.contains(&name), "{} vs {name}", d.1);
+                    return (name, serde_json::from_slice(&d.2).unwrap());
+                }
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                return (name, Value::Null);
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_job_with_a_managed_mount_is_reaped_with_a_foreground_delete_even_when_create_fails() {
+        let (_, body) = failed_create_delete_body(vec![managed("/data", false, 1)]).await;
+        assert_eq!(body["propagationPolicy"], "Foreground");
+    }
+
+    #[tokio::test]
+    async fn a_job_without_a_managed_mount_keeps_the_background_reap_and_is_not_armed_before_create() {
+        let (_, body) = failed_create_delete_body(vec![deployment("/ref")]).await;
+        assert_eq!(body, Value::Null, "create failed, the guard was never given a name: no Job delete at all");
+        let (_, body) = failed_create_delete_body(vec![]).await;
+        assert_eq!(body, Value::Null);
+    }
+
+    #[test]
+    fn the_job_name_is_deterministic_from_the_call_inputs() {
+        let id = uuid::Uuid::from_u128(0xabcdef01_0000_0000_0000_000000000000);
+        let t = row();
+        let j = job_with_id(&t, id);
+        assert_eq!(j["metadata"]["name"], tool_job_name(&t.name, "turn-00000001", id));
+    }
+
+    fn job_with_id(t: &ToolManifestRow, id: uuid::Uuid) -> Value {
+        let j = build_job_spec("ns", &id.to_string(), t, &inv(vec![]), "tok", &BTreeMap::new(), "10.96.0.53", "img:init", None, false, false).unwrap();
+        serde_json::to_value(j).unwrap()
     }
 }

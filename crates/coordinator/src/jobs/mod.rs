@@ -145,6 +145,8 @@ pub struct SandboxJob {
 pub enum WorkSource {
     /// A disk-backed emptyDir sized by the sandbox's `work_mib` (clamped to the operator scratch ceiling).
     EmptyDir,
+    /// V12: a managed (or any) PVC, mounted at `/work` exactly as the emptyDir is (same name, same mount, `HOME` unchanged).
+    Pvc { claim: String },
 }
 
 /// W3: what `JobRunner::warm_start` builds one warm sandbox pod from.
@@ -222,6 +224,108 @@ pub struct ToolInvocation {
     /// to the tool container's stdin instead of the invocation. Never serialized, so a wrapper tool's document is byte-identical.
     #[serde(skip)]
     pub exec_spec: Option<serde_json::Value>,
+    /// V12: the PVCs this call's Job mounts, appended after every other volume (`vol-<n>`). Per-call input threaded through the
+    /// invocation so `run`/`run_with_services` keep their signatures. Never serialized, so the tool's stdin is unchanged.
+    #[serde(skip)]
+    pub mounts: Vec<VolumeMount>,
+    /// V7: the id the Job is created with (its name is `k8s::tool_job_name(tool, turn_id, job_id)`). A caller that mounts managed
+    /// volumes MUST set it, so it can name the Job to `JobRunner::volume_release_barrier` without waiting for the call to
+    /// return; `None` (every other call) lets the runner draw a random one. Never serialized.
+    #[serde(skip)]
+    pub job_id: Option<uuid::Uuid>,
+}
+
+/// V12: one PVC mounted into a tool Job. `volume_id` is `Some` for a managed (leased) volume, `None` for a deployment claim
+/// (an operator's PVC, mounted read-only and never labelled or leased).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeMount {
+    pub claim: String,
+    pub path: String,
+    pub read_only: bool,
+    pub volume_id: Option<uuid::Uuid>,
+}
+
+/// V6: what `JobRunner::volume_create` builds a PVC from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VolumeSpec {
+    /// `kc-vol-<12 hex of volume_id>`.
+    pub pvc_name: String,
+    pub volume_id: uuid::Uuid,
+    pub class: String,
+    pub size_mib: u32,
+    /// `None` = the cluster default storage class.
+    pub storage_class: Option<String>,
+}
+
+/// V3: what deployment-class registration reads of an operator's PVC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimInfo {
+    pub access_modes: Vec<String>,
+    pub labels: BTreeMap<String, String>,
+}
+
+/// One PVC carrying the `kubeclaw.io/volume=true` label, as listed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManagedPvc {
+    pub name: String,
+    /// `None` when the `kubeclaw.io/volume-id` label is missing or not a UUID.
+    pub volume_id: Option<uuid::Uuid>,
+    pub created: DateTime<Utc>,
+    /// The PVC has ownerReferences (it is not ownerless: never ours to sweep).
+    pub owned: bool,
+    /// A deletion timestamp is set.
+    pub deleting: bool,
+}
+
+pub(crate) const VOLUMES_NOT_AVAILABLE: &str = "managed volumes are not available";
+pub const VOLUME_LABEL: &str = "kubeclaw.io/volume";
+pub const VOLUME_ID_LABEL: &str = "kubeclaw.io/volume-id";
+pub const VOLUME_CLASS_LABEL: &str = "kubeclaw.io/volume-class";
+/// The pod label every Job pod with a managed mount carries (`"true"`), beside `kubeclaw.io/volume-id-<n>: <uuid>` per mount.
+pub const VOLUMES_POD_LABEL: &str = "kubeclaw.io/volumes";
+/// The prefix of the per-mount pod labels `kubeclaw.io/volume-id-<n>`.
+pub const VOLUME_ID_POD_LABEL_PREFIX: &str = "kubeclaw.io/volume-id-";
+
+/// V12: `kc-vol-<12 lowercase hex>`; the only PVC names the coordinator creates and deletes.
+pub fn volume_pvc_name(id: uuid::Uuid) -> String {
+    format!("kc-vol-{}", &id.simple().to_string()[..12])
+}
+
+/// V11/V12: true for exactly `kc-vol-` followed by 12 lowercase hex digits.
+pub fn is_managed_pvc_name(name: &str) -> bool {
+    name.strip_prefix("kc-vol-")
+        .is_some_and(|h| h.len() == 12 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
+
+/// The pod labels a Job with these mounts carries (empty without a managed mount): `kubeclaw.io/volumes=true` and, per
+/// managed mount `n` (its index in `mounts`), `kubeclaw.io/volume-id-<n>: <uuid>`.
+pub fn mount_pod_labels(mounts: &[VolumeMount]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for (n, m) in mounts.iter().enumerate() {
+        if let Some(id) = m.volume_id {
+            out.insert(format!("{VOLUME_ID_POD_LABEL_PREFIX}{n}"), id.to_string());
+        }
+    }
+    if !out.is_empty() {
+        out.insert(VOLUMES_POD_LABEL.to_string(), "true".to_string());
+    }
+    out
+}
+
+/// The delete guard of V11/V12 on an already-read PVC: the name is `kc-vol-<12 hex>`, labelled `kubeclaw.io/volume=true`, and
+/// its volume-id label (a UUID) starts with the name's suffix.
+pub(crate) fn check_managed_pvc(name: &str, labels: &BTreeMap<String, String>) -> anyhow::Result<()> {
+    anyhow::ensure!(is_managed_pvc_name(name), "refusing to delete '{name}': not a managed volume name");
+    anyhow::ensure!(
+        labels.get(VOLUME_LABEL).map(String::as_str) == Some("true"),
+        "refusing to delete '{name}': it is not labelled {VOLUME_LABEL}=true"
+    );
+    let id = labels
+        .get(VOLUME_ID_LABEL)
+        .and_then(|v| uuid::Uuid::parse_str(v).ok())
+        .ok_or_else(|| anyhow::anyhow!("refusing to delete '{name}': no valid {VOLUME_ID_LABEL} label"))?;
+    anyhow::ensure!(volume_pvc_name(id) == name, "refusing to delete '{name}': its {VOLUME_ID_LABEL} label does not match its name");
+    Ok(())
 }
 
 /// One owned attachment, decoded and ready to push into the tool Job's
@@ -464,6 +568,56 @@ pub trait JobRunner: Send + Sync {
     }
     /// Whether warm operations can work here (K8s: the startup `create pods/exec` probe).
     fn warm_available(&self) -> bool {
+        false
+    }
+
+    /// V12: create the managed PVC (ownerless; labels `kubeclaw.io/volume`, `-id`, `-class`; RWO). A 409 adopts the existing PVC
+    /// only when its `kubeclaw.io/volume-id` label equals `spec.volume_id`, else it is an error. Does not wait for `Bound`.
+    async fn volume_create(&self, _spec: &VolumeSpec) -> anyhow::Result<()> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// V11/V12: delete a managed PVC. GETs first and refuses unless the name is `kc-vol-<12 hex>`, the PVC carries
+    /// `kubeclaw.io/volume=true` and its volume-id label matches the name. 404 is `Ok`.
+    async fn volume_delete(&self, _name: &str) -> anyhow::Result<()> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// `false` only on a 404.
+    async fn volume_exists(&self, _name: &str) -> anyhow::Result<bool> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// The namespace's PVCs labelled `kubeclaw.io/volume=true`.
+    async fn volumes(&self) -> anyhow::Result<Vec<ManagedPvc>> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// V3: the access modes and labels of any PVC in the namespace; `None` on a 404.
+    async fn volume_claim_info(&self, _name: &str) -> anyhow::Result<Option<ClaimInfo>> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// V7/V11: how many pods (any phase) carry a `kubeclaw.io/volume-id-<n>` label equal to `id` (pods listed by
+    /// `kubeclaw.io/volumes=true`).
+    async fn pods_with_volume(&self, _id: uuid::Uuid) -> anyhow::Result<usize> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// V7: the release barrier. Deletes the Job `job_name` with Foreground propagation (idempotent; the Job's own cleanup guard
+    /// issues the same delete) and polls every 500 ms until the Job `get` is 404 AND `pods_with_volume` is 0 for every id.
+    /// `Ok(true)` = clear (the caller may release the lease); `Ok(false)` = `timeout` elapsed first (the caller leaves the volume
+    /// `busy`); `Err` = the delete itself failed (treat like `false`).
+    ///
+    /// Task 3 usage: set `ToolInvocation::job_id = Some(id)` and `mounts` on the call; the Job is then named
+    /// `k8s::tool_job_name(&tool.name, &inv.turn_id, id)`. As soon as `run` has returned (or been dropped/cancelled/timed out),
+    /// `tokio::spawn` `volume_release_barrier(&that_name, &ids, Duration::from_secs(30))`, keep the lease heartbeat alive until
+    /// it answers, and release the lease only on `Ok(true)`. `run` returning does not race it: for a Job with managed mounts the
+    /// cleanup guard's delete is the same idempotent Foreground delete, and the barrier waits for the Job to be gone.
+    async fn volume_release_barrier(
+        &self,
+        _job_name: &str,
+        _volume_ids: &[uuid::Uuid],
+        _timeout: std::time::Duration,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!(VOLUMES_NOT_AVAILABLE)
+    }
+    /// V13: whether the coordinator may create PVCs here (K8s: the cached `create persistentvolumeclaims` review).
+    fn volume_available(&self) -> bool {
         false
     }
 
@@ -952,5 +1106,22 @@ mod tests {
         g.envs
             .insert("KUBECLAW_SERVICE_URL".into(), "http://b/s/x".into());
         assert!(!g.is_empty());
+    }
+
+    #[test]
+    fn managed_pvc_names_are_exactly_kc_vol_and_twelve_lowercase_hex() {
+        let id = uuid::Uuid::from_u128(0xabcdef012345u128 << 80);
+        assert_eq!(volume_pvc_name(id), "kc-vol-abcdef012345");
+        assert!(is_managed_pvc_name("kc-vol-abcdef012345"));
+        for bad in ["kc-vol-ABCDEF012345", "kc-vol-abcdef01234", "kc-vol-abcdef0123456", "kc-vol-abcdefghijkl", "x-kc-vol-abcdef012345", "postgres"] {
+            assert!(!is_managed_pvc_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn mount_pod_labels_are_empty_without_a_managed_mount() {
+        let dep = VolumeMount { claim: "c".into(), path: "/p".into(), read_only: true, volume_id: None };
+        assert!(mount_pod_labels(&[]).is_empty());
+        assert!(mount_pod_labels(&[dep]).is_empty());
     }
 }

@@ -160,6 +160,8 @@ fn fresh_mode(row: &TaskRow) -> Mode {
         tool: tool_row(),
         inv: ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "slow".into(),
             arguments: json!({}),
             turn_id: "t".into(),
