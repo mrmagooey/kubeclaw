@@ -18,6 +18,8 @@ components:
   - ../../deploy/components/service-policy
   # docs/specs/2026-11-26-v2-warm-sandboxes.md W4: the Role for warm sandbox pods (pods create/delete, pods/exec). Only e2e/tests/warm_sandboxes.rs registers a warm sandbox.
   - ../../deploy/components/warm-sandboxes
+  # docs/specs/2026-11-26-v2-managed-volumes.md V13: the Role for the coordinator's PVCs (persistentvolumeclaims create/get/list/delete). Only e2e/tests/managed_volumes.rs registers a volume class.
+  - ../../deploy/components/managed-volumes
 patches:
   - target:
       kind: Namespace
@@ -73,6 +75,12 @@ patches:
         path: /spec/template/spec/containers/0/env/-
         value:
           name: KUBECLAW_SANDBOX_WARM
+          value: "true"
+      # docs/specs/2026-11-26-v2-managed-volumes.md V13: tools that declare `volumes` are offered. No other suite registers a volume class.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_VOLUMES
           value: "true"
       - op: add
         path: /spec/template/spec/containers/0/env/-

@@ -58,4 +58,5 @@ docs_reply_guard_rich
 overlay_ticks
 docs_exec_templates
 docs_sandbox_exec
+docs_managed_volumes
 docs_warm_sandboxes
