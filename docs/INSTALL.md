@@ -2878,13 +2878,41 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
 * Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers
   a tool with `background`.
 
+## Operating channel output (migration 0085)
+
+Spec: `docs/specs/2026-11-27-v2-channel-output.md`; adapter side: `docs/channel-adapter-guide.md` section 6b. Each channel instance has an optional
+`output` object (`PUT /admin/channel-instances/:id`, `admin:channel_instances`; ADMIN-API "Channel instances") that caps what its adapters may
+receive of a turn's output. The default `{}` is today's behaviour, and an adapter that declares nothing is unaffected unless you lower
+`reply_default`.
+
+```json
+{"output": {"reply_max": "final", "reply_default": "final", "tool_activity_max": "status", "detail_in_groups": false}}
+```
+
+- **`reply_max`** (`narrated` > `final` > `summary`) is the most of a turn's text the instance may deliver. An adapter that declares a mode
+  gets the lower of its declaration and `reply_max`; `final` delivers only the last model call's text, `summary` a generated summary. Neither
+  streams chunks. `reply_default` is what an adapter that declares nothing (and a turn with no pinned session) gets; it defaults to `reply_max`.
+  Lowering `reply_max` later changes what undeclared adapters get, and `History` follows the setting for new requests; rows stored earlier keep
+  their text.
+- **`tool_activity_max`** (`none` default, `status`, `detail`) lets adapters that declare `tool_activity` receive live tool frames: `status` is
+  tool names and outcomes, `detail` adds each call's arguments and its result. **`detail` sends tool arguments and results to the channel.** It is
+  lowered to `status` on an instance whose verification is `none`, in a conversation not recorded as direct unless `detail_in_groups` is `true`,
+  and on a turn covered by a reply hook. The coordinator does not scrub values from `detail`: redact with an `on_tool_result` guard, and enable
+  `detail_in_groups` only where every member of a group may read every tool result (the admin API warns when you do).
+- **`summary` costs a model call.** Each summarised turn makes one more tool-free model call after the turn's loop (it counts as one `LlmCall`
+  quota unit and in the usage metrics, takes no `LlmTurn` unit, and waits at most 20 s or the turn's remaining time). If it fails, times out or
+  returns nothing, the `final` text is delivered when `reply_max` allows it, otherwise the note `(a summary of this reply is unavailable)`. Watch
+  `kubeclaw_reply_summary_total` (see "Metrics"): a rising non-`ok` rate means summaries are not being produced.
+- A stored `output` this build cannot read is treated as the most restrictive setting and logged at error; change it through the API, not the
+  database. Omitting `output` on a `PUT` resets it to the defaults (the response warns when it was not already the defaults).
+
 ## Metrics
 
 The coordinator can serve Prometheus text metrics on a separate, opt-in listener. It is off by default.
 
 **Switch.** `KUBECLAW_METRICS_BIND` (a socket address such as `0.0.0.0:9004`; unset or empty means no listener). An invalid value or a failed bind aborts startup. After startup the listener is unsupervised: if the metrics server later exits with an error it is only logged, so scraping stops but the coordinator keeps running. The listener serves only `GET /metrics`: `HEAD` and other methods get 405, any other path (including `/healthz`) gets 404. Responses carry `Content-Type: text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
 
-**Families.** Four process-wide counters, per coordinator pod:
+**Families.** Process-wide counters, per coordinator pod:
 
 | Family | Meaning |
 |---|---|
@@ -2892,6 +2920,8 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_agent_run_seconds` | seconds of the last execution of a finished run (`_sum` and `_count`); a resumed run counts only its final execution, while the token counters are cumulative |
 | `kubeclaw_agent_tokens_total{direction}` | tokens used, `direction` `input` or `output` |
 | `kubeclaw_turn_output_truncated_total` | replies cut off at the output limit |
+| `kubeclaw_reply_summary_total{outcome}` | reply summary calls (channel `summary` reply mode, see "Operating channel output"), `outcome` `ok`, `timeout`, `error` or `empty`; every outcome but `ok` fell back to the final text or the fixed unavailable note |
+| `kubeclaw_reply_summary_store_failures_total` | delivered summaries that could not be stored on the turn's final message (History then omits that turn in summary mode) |
 
 Label values are escaped. A family appears with its `HELP` and `TYPE` lines even before it has a sample.
 

@@ -12,6 +12,7 @@ use kubeclaw_store::conversation::HistoryRow;
 use tonic::{Request, Response, Status};
 
 use super::auth;
+use super::registry::ConnectionRegistry;
 
 /// Metadata key naming the instance whose credential is presented.
 pub const INSTANCE_HEADER: &str = "x-kubeclaw-channel-instance";
@@ -147,20 +148,41 @@ pub(super) async fn authenticate<T>(
     }
 }
 
+/// The reply mode `History` applies: the LEAST exposing effective reply among the instance's live sessions (a request names no
+/// session, so a looser replica must not widen it); with none live, `reply_default`. Read per request, not cached. A failed read fails the
+/// request (`Internal`), never a default.
+fn history_reply(settings: &kubeclaw_store::OutputSettings, sessions: &[kubeclaw_proto::channel::Features]) -> kubeclaw_store::ReplyLevel {
+    sessions
+        .iter()
+        .map(|f| super::output::effective_reply_only(settings, f.reply_mode))
+        .min_by_key(|r| r.exposure())
+        .unwrap_or(settings.reply_default)
+}
+
 pub async fn history(
     pool: &sqlx::PgPool,
+    registry: &ConnectionRegistry,
     request: Request<HistoryRequest>,
 ) -> Result<Response<HistoryResponse>, Status> {
     let instance = authenticate(pool, &request, "History").await?;
     let req = request.into_inner();
     let before = parse_cursor(&req.before)?;
     let limit = clamp_limit(req.limit);
+    let settings = match kubeclaw_store::channel_instance_output(pool, &instance).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance, "History output settings lookup failed");
+            return Err(Status::internal("history lookup failed"));
+        }
+    };
+    let reply = history_reply(&settings, &registry.all_features(&instance));
     match kubeclaw_store::conversation::history_page(
         pool,
         &instance,
         &req.conversation_ref,
         before,
         limit,
+        reply,
     )
     .await
     {

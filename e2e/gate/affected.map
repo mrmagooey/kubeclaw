@@ -121,3 +121,17 @@ crates/coordinator/src/channel/delete.rs warm_sandboxes managed_volumes
 crates/store/src/conversation.rs warm_sandboxes managed_volumes
 crates/store/src/principal_erase.rs warm_sandboxes managed_volumes
 crates/store/migrations/* warm_sandboxes managed_volumes
+crates/proto/proto/kubeclaw/channel/v1/channel.proto channel_output
+crates/coordinator/src/channel/output.rs channel_output
+crates/coordinator/src/channel/history.rs channel_output
+crates/coordinator/src/turn/channel_output.rs channel_output
+crates/coordinator/src/turn/mod.rs channel_output
+crates/store/src/output.rs channel_output
+reference/channel-http/* channel_output
+reference/fake-llm/* channel_output
+conformance/* channel_output
+crates/coordinator/src/channel/* channel_output
+crates/store/src/conversation.rs channel_output
+crates/store/src/registry.rs channel_output
+crates/coordinator/src/admin/* channel_output
+crates/coordinator/src/turn/agent/* channel_output

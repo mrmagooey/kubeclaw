@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, ApprovalRequest, ApprovalResolved, CoordinatorMsg, Features,
     OutboundChunk,
-    OutboundEnd, OutboundStart, Presence, Redact,
+    OutboundEnd, OutboundStart, Presence, Redact, ToolActivityEvent,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -806,6 +806,18 @@ impl ConnectionRegistry {
             .map(|s| s.features)
     }
 
+    /// The declared features of EVERY live session of the instance (empty when none is live).
+    pub fn all_features(&self, instance_id: &str) -> Vec<Features> {
+        let instances = self.instances.lock().unwrap();
+        instances.get(instance_id).map_or_else(Vec::new, |st| {
+            st.sessions
+                .iter()
+                .filter(|s| !s.sender.is_closed() && !s.token.is_cancelled())
+                .map(|s| s.features)
+                .collect()
+        })
+    }
+
     /// The pinned session's declared features when it is live, else the instance's current features.
     pub fn features_for(&self, instance_id: &str, target: Option<SessionId>) -> Option<Features> {
         let instances = self.instances.lock().unwrap();
@@ -1014,6 +1026,32 @@ impl ConnectionRegistry {
         target: Option<SessionId>,
     ) -> RouteOutcome {
         self.route_approval_frame(instance_id, CoordinatorPayload::ApprovalResolved(msg), target)
+    }
+
+    /// `ToolActivityEvent` (docs/specs/2026-11-27-v2-channel-output.md O10): live-only like `Presence` (a gone pin drops it, it is never
+    /// redirected, buffered or replayed). One lock acquisition resolves the destination and re-checks THAT session's own declared
+    /// `tool_activity` against `needs`, so an event is never delivered to a session that declared less (a session that re-declares lower
+    /// mid-turn simply stops receiving the frames it no longer allows).
+    pub fn route_tool_activity_to(&self, instance_id: &str, msg: ToolActivityEvent, needs: kubeclaw_store::ToolLevel, target: Option<SessionId>) -> RouteOutcome {
+        let instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get(instance_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        let dest = match target {
+            Some(t) => state.live_session(t).map(|s| (s.sender.clone(), s.features.tool_activity)),
+            None => state.sender.clone().map(|s| (s, state.features.tool_activity)),
+        };
+        match dest {
+            Some((sender, level)) if needs > kubeclaw_store::ToolLevel::None && crate::channel::output::declared_tool(level) >= needs => {
+                let msg = CoordinatorMsg { payload: Some(CoordinatorPayload::ToolActivityEvent(msg)) };
+                if sender.try_send(Ok(msg)).is_ok() {
+                    RouteOutcome::Delivered
+                } else {
+                    RouteOutcome::Dropped
+                }
+            }
+            _ => RouteOutcome::Dropped,
+        }
     }
 
     /// One lock acquisition resolves the destination (the pinned session when live, else the current one) and checks THAT

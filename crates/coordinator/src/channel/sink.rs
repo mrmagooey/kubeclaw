@@ -270,6 +270,18 @@ impl OutboundSink for RegistryOutboundSink {
         Ok(())
     }
 
+    fn declared_features(&self, turn_id: &str) -> Option<Features> {
+        let instance_id = self.instance_for(turn_id)?;
+        self.registry.features_for(&instance_id, self.target_of(turn_id))
+    }
+
+    async fn send_tool_activity(&self, turn_id: &str, level: kubeclaw_store::ToolLevel, event: kubeclaw_proto::channel::ToolActivityEvent) {
+        let Some(instance_id) = self.instance_for(turn_id) else {
+            return;
+        };
+        self.registry.route_tool_activity_to(&instance_id, event, level, self.target_of(turn_id));
+    }
+
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
         if let Some(instance_id) = self.instance_for(turn_id) {
             // Architecture spec §6.1: a channel that declared `streaming:

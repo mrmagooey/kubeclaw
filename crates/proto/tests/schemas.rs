@@ -430,6 +430,32 @@ fn channel_instance_group_policy_accepts_only_the_two_values() {
     }
 }
 
+/// `output` is an optional closed object of four optional keys with enum / boolean values.
+#[test]
+fn channel_instance_output_is_a_closed_object_of_enums() {
+    let good = [
+        json!({}),
+        json!({"reply_max":"final","reply_default":"summary","tool_activity_max":"detail","detail_in_groups":true}),
+        json!({"tool_activity_max":"none"}),
+    ];
+    for out in good {
+        let v = json!({"id":"http-o","type":"http","output":out});
+        assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_ok(), "{out}");
+    }
+    let bad = [
+        json!({"reply_max":"all"}),
+        json!({"reply_default":""}),
+        json!({"tool_activity_max":"full"}),
+        json!({"detail_in_groups":"yes"}),
+        json!({"unknown":1}),
+        json!("narrated"),
+    ];
+    for out in bad {
+        let v = json!({"id":"http-o","type":"http","output":out});
+        assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err(), "{out}");
+    }
+}
+
 /// Forgejo #18/#20: a channel manifest needs neither `features` nor `image`.
 #[test]
 fn accepts_a_channel_manifest_without_features_or_image() {

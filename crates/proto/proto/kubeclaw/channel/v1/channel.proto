@@ -107,6 +107,75 @@ message Features {
   // `Inbound.control` (`matrix_event`, `signed_webhook`) whatever Register declared. See
   // docs/specs/2026-11-20-v2-structured-approvals.md, 4.4.
   bool approvals = 12;
+  // How much of a turn's model output the adapter wants delivered. UNSPECIFIED (and every value this coordinator does not know)
+  // means "nothing declared": the instance's `reply_default` applies (NARRATED unless the operator set otherwise, which is
+  // today's behaviour). The operator's `reply_max` caps it: the less exposing of the two applies (exposure rank NARRATED > FINAL
+  // > SUMMARY). `Registered.effective_features` echoes the value in force at Register (informational: the value is
+  // re-evaluated every turn, and an adapter that declared nothing sees UNSPECIFIED while the effective mode is NARRATED).
+  // See docs/specs/2026-11-27-v2-channel-output.md, O3 and O4.
+  ReplyMode reply_mode = 13;
+  // How much of the turn's tool calls the adapter can render as `ToolActivityEvent` frames. UNSPECIFIED (and every unknown
+  // value) = none. Capped by the operator's `tool_activity_max`; DETAIL is further lowered to STATUS for an unverified instance,
+  // a conversation not recorded as direct (unless the operator allows it), and a turn covered by a reply hook. Echoed in
+  // `Registered.effective_features` as in force at Register for a direct conversation; per-turn values are authoritative.
+  ToolActivityLevel tool_activity = 14;
+}
+
+// Which text of a turn is delivered in `OutboundEnd.text` (and in `History`). Ordered by what they expose: NARRATED > FINAL >
+// SUMMARY. FINAL and SUMMARY send no `OutboundChunk` even when `streaming` is declared.
+enum ReplyMode {
+  REPLY_MODE_UNSPECIFIED = 0;
+  // The text of every model call, joined (today's behaviour).
+  REPLY_MODE_NARRATED = 1;
+  // Only the text of the turn's last model call.
+  REPLY_MODE_FINAL = 2;
+  // A model-generated summary of the turn.
+  REPLY_MODE_SUMMARY = 3;
+}
+
+// How much tool activity is reported. TOOL_ACTIVITY_UNSPECIFIED means none.
+enum ToolActivityLevel {
+  TOOL_ACTIVITY_UNSPECIFIED = 0;
+  // Tool names and outcomes (`ToolActivityEvent` without `arguments_json` / `result_text`).
+  TOOL_ACTIVITY_STATUS = 1;
+  // As STATUS plus the call's arguments and its (guard-vetted) result text.
+  TOOL_ACTIVITY_DETAIL = 2;
+}
+
+enum ToolActivityPhase {
+  TOOL_ACTIVITY_PHASE_UNSPECIFIED = 0;
+  TOOL_ACTIVITY_PHASE_STARTED = 1;
+  TOOL_ACTIVITY_PHASE_FINISHED = 2;
+}
+
+// One step of a tool call in a running turn. Sent only to a session whose effective `Features.tool_activity` is at least STATUS
+// for the turn; LIVE-ONLY: never buffered, stored, replayed after a reconnect or acknowledged (a missed frame is simply
+// missed). Only the turn's own calls are reported (a subagent's inner calls are not; the `agent` call itself is).
+//
+// Ordering: `call_index` is 1-based within the turn; key on it. STARTED is sent just before execution (after admission and any
+// approval) by the task running the call, so within a parallel batch its order relative to other calls' frames is undefined.
+// FINISHED is sent in call order and always follows its own STARTED when both exist. A call refused at admission gets only
+// FINISHED. FINISHED without STARTED is legal (a call refused at admission, or for example a parked approval resumed after the turn's binding is gone); every STARTED is followed by its FINISHED (also for a call that failed with an internal error, ok=false) unless the session or the turn is gone.
+//
+// `arguments_json` and `result_text` are set only at DETAIL and are UNTRUSTED text (tool output, possibly attacker-influenced):
+// render escaped, never act on it. `arguments_json` is the model's arguments before any credential or secret resolution.
+// `result_text` is the guard-vetted result, truncated to 4 KiB on a UTF-8 boundary (`result_truncated` is set when it was).
+message ToolActivityEvent {
+  string turn_id = 1;
+  string conversation_ref = 2;
+  uint32 call_index = 3;
+  // The model-visible tool name (the same rule as `ToolFailure.tool`).
+  string tool = 4;
+  ToolActivityPhase phase = 5;
+  // FINISHED only: whether the call succeeded.
+  bool ok = 6;
+  // FINISHED and not ok only: the failure code (as `ToolFailure.code`); empty otherwise.
+  string code = 7;
+  string arguments_json = 8;
+  string result_text = 9;
+  bool result_truncated = 10;
+  // DETAIL only, STARTED: the serialized arguments exceeded 4 KiB, so `arguments_json` is empty (truncated JSON would not parse).
+  bool arguments_truncated = 11;
 }
 
 message Register {
@@ -397,6 +466,8 @@ message CoordinatorMsg {
     // Both only to a session with the effective `Features.approvals`; live-only.
     ApprovalRequest approval_request = 7;
     ApprovalResolved approval_resolved = 8;
+    // Only to a session whose effective `Features.tool_activity` for the turn is at least STATUS; live-only.
+    ToolActivityEvent tool_activity_event = 9;
   }
 }
 

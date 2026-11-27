@@ -145,6 +145,7 @@ async fn seed_channel_instance_with_verification_credential(
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();

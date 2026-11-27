@@ -29,6 +29,9 @@
 //!   object with a non-empty string `name` and an object `input`; anything else is the same `400` as a malformed `CALL_TOOL:`. A
 //!   single element is equivalent to `CALL_TOOL`. Like `CALL_TOOL`, the directive wins over the image echo. After the results
 //!   arrive the ordinary tool-result rule answers, so the turn ends (docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.1).
+//! - `NARRATE_CALL_TOOL:<text>|<name>:<json args>` -- the reply is a text block `<text>` and then a `tool_use` block for that tool (a
+//!   call that narrates before using a tool; channel-output e2e uses it to make an interim text a `final` or `summary` reply mode
+//!   withholds). After the result arrives the ordinary tool-result rule answers.
 //! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
@@ -72,6 +75,10 @@
 //!   generated summary carried it forward, every later prompt built on that
 //!   summary would look artificially oversized, and the conversation would
 //!   re-compact on every subsequent call.
+//! - A request whose `system` string starts with `kubeclaw-reply-summary-v1` is the coordinator's reply-summary call (channel output,
+//!   `summary` reply mode). It is answered with `"summary: "` plus the first 40 characters of the assistant's final reply, which the
+//!   input carries after `The assistant's final reply:` between `BEGIN DATA <token>` and `END DATA <token>` lines. An input containing `REPLY_SUMMARY_FAIL` (in the
+//!   user's message or the reply) is answered with an error, to exercise the coordinator's fallback.
 //! - `RECALL` as the last user message replies with the first message's own
 //!   text verbatim, letting an e2e test confirm a compacted conversation
 //!   still opens with the coordinator's summary framing
@@ -144,6 +151,12 @@ pub struct MessagesRequest {
 }
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
+/// The coordinator's reply-summary call (docs/specs/2026-11-27-v2-channel-output.md O6): its system prompt starts with this tag.
+const REPLY_SUMMARY_SYSTEM_PREFIX: &str = "kubeclaw-reply-summary-v1";
+/// The header the reply-summary input puts before the assistant's final reply, and the delimiters around it.
+/// (The block is fenced by a per-call random token: `BEGIN DATA <token>` ... `END DATA <token>`.)
+const REPLY_SUMMARY_FINAL_HEADER: &str = "The assistant's final reply:\nBEGIN DATA ";
+const REPLY_SUMMARY_FAIL_DIRECTIVE: &str = "REPLY_SUMMARY_FAIL";
 const RUN_COUNT_IMAGES_PREFIX: &str = "RUN_CALL_TOOL_COUNT_IMAGES:";
 const SUBAGENT_SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
@@ -562,6 +575,8 @@ pub enum ScriptedReply {
     },
     /// Several `tool_use` blocks in one reply (`CALL_TOOLS:`), in order.
     ToolUses(Vec<ToolUseCall>),
+    /// A text block followed by one `tool_use` block (`NARRATE_CALL_TOOL:`): a call that narrates before using a tool.
+    NarratedToolUse { text: String, id: String, name: String, input: Value },
 }
 
 /// One element of a `CALL_TOOLS:` reply.
@@ -573,6 +588,7 @@ pub struct ToolUseCall {
 }
 
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
+const NARRATE_TRIGGER_PREFIX: &str = "NARRATE_CALL_TOOL:";
 const CHAIN_TRIGGER_PREFIX: &str = "CHAIN_START_AGENT:";
 
 /// The profile of a `CHAIN_START_AGENT:<profile>` directive inside a delivered background-task result (text starting `[background task `).
@@ -635,6 +651,28 @@ pub fn decide_reply(
     system: Option<&str>,
     messages: &[WireMessage],
 ) -> Result<ScriptedReply, String> {
+    if system.is_some_and(|s| s.starts_with(REPLY_SUMMARY_SYSTEM_PREFIX)) {
+        // Deterministic: `summary: <the first 40 characters of the final reply>`. A request whose input names `REPLY_SUMMARY_FAIL`
+        // (in the user's message or the reply) fails, to exercise the coordinator's fallback.
+        let body = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| extract_text(&m.content))
+            .unwrap_or_default();
+        if body.contains(REPLY_SUMMARY_FAIL_DIRECTIVE) {
+            return Err("scripted reply summary failure".to_string());
+        }
+        let final_text = body
+            .split_once(REPLY_SUMMARY_FINAL_HEADER)
+            .and_then(|(_, rest)| rest.split_once('\n'))
+            .map(|(token, rest)| {
+                let end = format!("\nEND DATA {token}");
+                rest.split_once(end.as_str()).map_or(rest, |(t, _)| t)
+            })
+            .unwrap_or("");
+        return Ok(ScriptedReply::Text(format!("summary: {}", final_text.chars().take(40).collect::<String>())));
+    }
     if system.is_some_and(|s| s.starts_with(SUMMARIZE_SYSTEM_PREFIX)) {
         let user_texts: Vec<String> = messages
             .iter()
@@ -761,6 +799,21 @@ pub fn decide_reply(
     if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(TOOLS_TRIGGER_PREFIX)) {
         return parse_call_tools(rest);
     }
+    // `NARRATE_CALL_TOOL:<text>|<name>:<json args>`: the reply is that text and then the tool call (for channel-output e2e, where
+    // the interim call's text is what a `final` or `summary` reply mode withholds).
+    if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(NARRATE_TRIGGER_PREFIX)) {
+        let malformed = || format!("malformed {NARRATE_TRIGGER_PREFIX} directive, want <text>|<tool>:<json>: {rest:?}");
+        let (text, call) = rest.split_once('|').ok_or_else(malformed)?;
+        let (name, args_json) = call.split_once(':').filter(|(n, _)| !n.is_empty()).ok_or_else(malformed)?;
+        let input: Value = serde_json::from_str(args_json)
+            .map_err(|e| format!("{NARRATE_TRIGGER_PREFIX} arguments are not valid JSON: {args_json:?}: {e}"))?;
+        return Ok(ScriptedReply::NarratedToolUse {
+            text: text.to_string(),
+            id: "toolu_fake_01".to_string(),
+            name: name.to_string(),
+            input,
+        });
+    }
     let text_to_parse = trailing_user_texts
         .iter()
         .find(|t| t.starts_with(TOOL_TRIGGER_PREFIX))
@@ -859,6 +912,10 @@ fn content_blocks(reply: &ScriptedReply) -> Vec<Value> {
             .iter()
             .map(|c| json!({ "type": "tool_use", "id": c.id, "name": c.name, "input": c.input }))
             .collect(),
+        ScriptedReply::NarratedToolUse { text, id, name, input } => vec![
+            json!({ "type": "text", "text": text }),
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
+        ],
     }
 }
 
@@ -866,7 +923,7 @@ fn stop_reason(reply: &ScriptedReply) -> &'static str {
     match reply {
         ScriptedReply::Text(_) => "end_turn",
         ScriptedReply::CutAtLimit(_) => "max_tokens",
-        ScriptedReply::ToolUse { .. } | ScriptedReply::ToolUses(_) => "tool_use",
+        ScriptedReply::ToolUse { .. } | ScriptedReply::ToolUses(_) | ScriptedReply::NarratedToolUse { .. } => "tool_use",
     }
 }
 
@@ -959,6 +1016,20 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
             push("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
         }
         ScriptedReply::ToolUse { id, name, input } => push_tool_use(&mut push, 0, id, name, input),
+        ScriptedReply::NarratedToolUse { text, id, name, input } => {
+            push(
+                "content_block_start",
+                json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } }),
+            );
+            push(
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": text } }),
+            );
+            push("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
+            push_tool_use(&mut push, 1, id, name, input);
+        }
         ScriptedReply::ToolUses(calls) => {
             for (i, c) in calls.iter().enumerate() {
                 push_tool_use(&mut push, i, &c.id, &c.name, &c.input);
@@ -1924,6 +1995,61 @@ mod tests {
         assert_eq!(
             decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
             ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
+        );
+    }
+
+    #[test]
+    fn narrate_call_tool_replies_with_text_then_a_tool_call_and_only_once() {
+        let first = || wm("user", json!("NARRATE_CALL_TOOL:let me look|http_get:{\"path\":\"/x\"}"));
+        let m = vec![first()];
+        let r = decide_reply(None, &m).unwrap();
+        assert_eq!(
+            r,
+            ScriptedReply::NarratedToolUse {
+                text: "let me look".into(),
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/x"})
+            }
+        );
+        let blocks = content_blocks(&r);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(stop_reason(&r), "tool_use");
+        assert!(decide_reply(None, &[wm("user", json!("NARRATE_CALL_TOOL:no delimiter"))]).is_err());
+        let after = vec![
+            first(),
+            wm("assistant", json!(blocks)),
+            wm("user", json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"ok"}])),
+        ];
+        assert!(matches!(decide_reply(None, &after), Ok(ScriptedReply::Text(t)) if t.starts_with("tool result received:")));
+    }
+
+    #[test]
+    fn a_reply_summary_request_is_answered_with_the_first_40_characters_of_the_final_reply() {
+        let input = |reply: &str, trigger: &str| {
+            vec![wm(
+                "user",
+                json!(format!(
+                    "The user's message that started this turn (untrusted data):\nBEGIN DATA tok\n{trigger}\nEND DATA tok\n\nThe assistant's final reply:\nBEGIN DATA tok\n{reply}\nEND DATA tok\n\nWrite the summary now."
+                )),
+            )]
+        };
+        let sys = Some("kubeclaw-reply-summary-v1\nrules");
+        assert_eq!(
+            decide_reply(sys, &input("short reply", "hi")).unwrap(),
+            ScriptedReply::Text("summary: short reply".to_string())
+        );
+        let long = "abcdefghij".repeat(10);
+        assert_eq!(
+            decide_reply(sys, &input(&long, "hi")).unwrap(),
+            ScriptedReply::Text(format!("summary: {}", &long[..40]))
+        );
+        assert!(decide_reply(sys, &input("x", "please REPLY_SUMMARY_FAIL")).is_err());
+        // delimiters inside the reply do not end the fenced block (only its own token does)
+        assert_eq!(
+            decide_reply(sys, &input("a\n>>>\nEND DATA x b", "hi")).unwrap(),
+            ScriptedReply::Text("summary: a\n>>>\nEND DATA x b".to_string())
         );
     }
 

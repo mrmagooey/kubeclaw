@@ -18,7 +18,7 @@ use kubeclaw_store::rbac;
 use kubeclaw_store::registry::{
     self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
 };
-use kubeclaw_store::{GroupPolicy, PrincipalId};
+use kubeclaw_store::{GroupPolicy, OutputSettings, PrincipalId, ToolLevel};
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
@@ -29,6 +29,10 @@ use kubeclaw_policy::Verb;
 const GRANT: &str = "admin:channel_instances";
 
 const MEMBERS_WARNING: &str = "group_policy is members: in group conversations each sender's tool output is visible to every member of the group";
+
+const OUTPUT_RESET_WARNING: &str = "output was omitted: the stored output settings were reset to the defaults (narrated replies, no tool activity)";
+
+const OUTPUT_DETAIL_GROUPS_WARNING: &str = "output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group";
 
 /// Which install-wide channel verifiers the coordinator has wired (#61). Each is built only when its environment variables
 /// are set (`bin/kubeclaw-coordinator.rs`); the runtime path fails closed (`identity_unavailable`) without one.
@@ -151,9 +155,22 @@ type PutBody = (
     Option<serde_json::Value>,
     Option<String>,
     Option<GroupPolicy>,
+    OutputSettings,
 );
 
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
+    // `"output": null` means absent.
+    let stripped;
+    let body = if body.get("output").is_some_and(serde_json::Value::is_null) {
+        let mut b = body.clone();
+        if let Some(o) = b.as_object_mut() {
+            o.remove("output");
+        }
+        stripped = b;
+        &stripped
+    } else {
+        body
+    };
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
     let body_id = body["id"]
         .as_str()
@@ -184,6 +201,12 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
     let group_policy = body["group_policy"]
         .as_str()
         .and_then(|v| GroupPolicy::from_db_str(v).ok());
+    // Absent = `{}` = every default. The schema checks the keys and enums; `reply_default <= reply_max` (by exposure rank) is
+    // checked here.
+    let output = match body.get("output") {
+        None => OutputSettings::default(),
+        Some(v) => OutputSettings::from_request(v).map_err(|e| format!("output: {e}"))?,
+    };
     Ok((
         type_,
         config,
@@ -193,7 +216,29 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         oidc,
         system_prompt,
         group_policy,
+        output,
     ))
+}
+
+/// One audit row when a PUT changes an instance's `output` (`verb = 'admin'`, resource `channel_instance:<id>:output`), compared
+/// by the values with every default applied. A failed audit write is logged but does not undo the already applied write.
+async fn audit_output(state: &AdminState, admin: PrincipalId, id: &str, old: &OutputSettings, new: &OutputSettings) {
+    let describe = |o: &OutputSettings| {
+        format!(
+            "reply_max={:?} reply_default={:?} tool_activity_max={:?} detail_in_groups={}",
+            o.reply_max, o.reply_default, o.tool_activity_max, o.detail_in_groups
+        )
+        .to_lowercase()
+    };
+    let (old_s, new_s) = (describe(old), describe(new));
+    tracing::info!(admin = %admin.0, kind = "channel_instance", name = %id, old = %old_s, new = %new_s, "admin channel instance output changed");
+    let resource = format!("channel_instance:{id}:output");
+    let reason = format!("output: {old_s} -> {new_s}");
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, admin.0, "admin", &resource, "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = %e, resource = %resource, "writing an admin output audit row failed");
+    }
 }
 
 /// One audit row when a PUT changes an instance's `group_policy` (`verb = 'admin'`). A failed audit write is logged but does
@@ -308,6 +353,7 @@ async fn stored_with_credential(
     id: &str,
     credential: Option<String>,
     warn_unbound: bool,
+    extra_warnings: &[&str],
 ) -> Result<serde_json::Value, AdminError> {
     let instance = registry::get_channel_instance(&state.pool, id)
         .await
@@ -322,7 +368,7 @@ async fn stored_with_credential(
     // The warning is advisory and runs AFTER the write: if this query fails, log it and answer without warnings. A 500 here
     // would lose the one-time credential of a create that already succeeded.
     if warn_unbound {
-        let mut warnings: Vec<&str> = Vec::new();
+        let mut warnings: Vec<&str> = extra_warnings.to_vec();
         match rbac::channel_instance_has_binding(&state.pool, id).await {
             Ok(false) => {
                 warnings.push("no role is bound to this channel instance: its users get no tools")
@@ -334,6 +380,9 @@ async fn stored_with_credential(
         }
         if instance.group_policy == GroupPolicy::Members {
             warnings.push(MEMBERS_WARNING);
+        }
+        if instance.output.tool_activity_max == ToolLevel::Detail && instance.output.detail_in_groups {
+            warnings.push(OUTPUT_DETAIL_GROUPS_WARNING);
         }
         if !warnings.is_empty() {
             if let Some(obj) = body.as_object_mut() {
@@ -362,6 +411,7 @@ pub async fn put_channel_instance_route(
         oidc,
         system_prompt,
         group_policy,
+        output,
     ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
@@ -447,10 +497,14 @@ pub async fn put_channel_instance_route(
         oidc.as_ref(),
         system_prompt.as_deref(),
         new_policy,
+        &output,
     )
     .await
     {
         Ok(ChannelInstancePutOutcome::Created { credential }) => {
+            if output != OutputSettings::default() {
+                audit_output(&state, principal, &id, &OutputSettings::default(), &output).await;
+            }
             if new_policy != GroupPolicy::DmOnly {
                 audit_group_policy(&state, principal, &id, GroupPolicy::DmOnly, new_policy).await;
             }
@@ -462,13 +516,21 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::CREATED,
-                Json(stored_with_credential(&state, &id, Some(credential), true).await?),
+                Json(stored_with_credential(&state, &id, Some(credential), true, &[]).await?),
             )
                 .into_response())
         }
         Ok(ChannelInstancePutOutcome::Updated {
             previous_group_policy,
+            previous_output,
         }) => {
+            // A PUT is a full replace: omitting `output` resets non-default stored settings to the (most exposing) defaults.
+            let omitted = body.get("output").is_none_or(serde_json::Value::is_null);
+            let reset_warning: Vec<&str> =
+                if omitted && previous_output != OutputSettings::default() { vec![OUTPUT_RESET_WARNING] } else { vec![] };
+            if output != previous_output {
+                audit_output(&state, principal, &id, &previous_output, &output).await;
+            }
             if new_policy != previous_group_policy {
                 audit_group_policy(&state, principal, &id, previous_group_policy, new_policy).await;
             }
@@ -480,7 +542,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::OK,
-                Json(stored_with_credential(&state, &id, None, true).await?),
+                Json(stored_with_credential(&state, &id, None, true, &reset_warning).await?),
             )
                 .into_response())
         }
@@ -631,7 +693,7 @@ pub async fn rotate_channel_instance_credential_route(
                 "admin registry rotate -- credential minted, never logged"
             );
             Ok(Json(
-                stored_with_credential(&state, &id, Some(credential), false).await?,
+                stored_with_credential(&state, &id, Some(credential), false, &[]).await?,
             ))
         }
         None => Err(AdminError::not_found(format!("no channel instance `{id}`"))),

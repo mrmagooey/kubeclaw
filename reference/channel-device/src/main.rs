@@ -70,6 +70,7 @@ impl Config {
                 max_message_bytes: MAX_MESSAGE_BYTES,
                 acks: false,
                 approvals: false,
+                ..Default::default()
             }),
         }
     }

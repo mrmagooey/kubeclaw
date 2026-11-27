@@ -732,6 +732,7 @@ async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &r
         // Approval frames are only sent to adapters that declared Features.approvals; this one does not.
         | Some(coordinator_msg::Payload::ApprovalRequest(_))
         | Some(coordinator_msg::Payload::ApprovalResolved(_))
+        | Some(coordinator_msg::Payload::ToolActivityEvent(_))
         | None => {}
     }
 }

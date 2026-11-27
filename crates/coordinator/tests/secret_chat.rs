@@ -828,7 +828,7 @@ async fn p1_secret_never_reaches_model_history_audit_or_logs() {
         kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
         MetadataValue::try_from(h.instance.as_str()).unwrap(),
     );
-    let hist = kubeclaw_coordinator::channel::history::history(&h.pool, req)
+    let hist = kubeclaw_coordinator::channel::history::history(&h.pool, &kubeclaw_coordinator::channel::registry::ConnectionRegistry::new(), req)
         .await
         .unwrap()
         .into_inner();

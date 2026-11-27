@@ -1134,8 +1134,8 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
         .collect();
     assert_eq!(
         get_keys,
-        std::collections::BTreeSet::from(["id", "type", "config", "group_policy"]),
-        "GET response must carry exactly id/type/config/group_policy, no credential or hash field: {get_body}"
+        std::collections::BTreeSet::from(["id", "type", "config", "group_policy", "output"]),
+        "GET response must carry exactly id/type/config/group_policy/output, no credential or hash field: {get_body}"
     );
 
     let list_body: Value = client
@@ -1158,8 +1158,8 @@ async fn get_and_list_never_expose_a_credential_or_hash_field() {
             .collect();
         assert_eq!(
             keys,
-            std::collections::BTreeSet::from(["id", "type", "config", "group_policy"]),
-            "LIST entries must carry exactly id/type/config/group_policy: {entry}"
+            std::collections::BTreeSet::from(["id", "type", "config", "group_policy", "output"]),
+            "LIST entries must carry exactly id/type/config/group_policy/output: {entry}"
         );
     }
 }
@@ -2284,4 +2284,118 @@ async fn group_policy_outside_the_enum_is_400() {
     .await;
     assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
     assert_eq!(instance_count(&pool).await, 0);
+}
+
+// ---- output: validated, audited, warned (docs/specs/2026-11-27-v2-channel-output.md O2, O11) ----
+
+const OUTPUT_DETAIL_WARNING: &str = "output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group";
+
+async fn output_audit_reasons(pool: &PgPool, id: &str) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = $1 AND verb = 'admin' AND via = 'admin' \
+         AND verdict = 'allow' AND principal IS NOT NULL ORDER BY created_at, id",
+    )
+    .bind(format!("channel_instance:{id}:output"))
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn output_defaults_are_shown_and_not_audited() {
+    let (pool, addr, client, token, _c) = setup("ci-out0", "correct-horse-battery-o0").await;
+    seed_channel_manifest(&pool, "http").await;
+    let r = put_instance(&client, addr, &token, json!({"id": "o0", "type": "http"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(
+        body["output"],
+        json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "none", "detail_in_groups": false})
+    );
+    assert!(!body["warnings"].to_string().contains("output:"), "{body}");
+    assert!(output_audit_reasons(&pool, "o0").await.is_empty(), "defaults write no audit row");
+}
+
+#[tokio::test]
+async fn output_is_stored_resolved_warned_and_audited_on_change_only() {
+    let (pool, addr, client, token, _c) = setup("ci-out1", "correct-horse-battery-o1").await;
+    seed_channel_manifest(&pool, "http").await;
+    let set = json!({"id": "o1", "type": "http", "output": {"reply_max": "final", "tool_activity_max": "detail", "detail_in_groups": true}});
+    let r = put_instance(&client, addr, &token, set.clone()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["output"]["reply_default"], "final", "reply_default follows reply_max");
+    assert_eq!(body["output"]["tool_activity_max"], "detail");
+    assert!(body["warnings"].as_array().unwrap().iter().any(|w| w == OUTPUT_DETAIL_WARNING), "{body}");
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/o1"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["output"], body["output"]);
+    assert_eq!(output_audit_reasons(&pool, "o1").await.len(), 1);
+
+    // the same body again: no new row
+    let r = put_instance(&client, addr, &token, set).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert_eq!(output_audit_reasons(&pool, "o1").await.len(), 1);
+
+    // full replace: absent = defaults, audited, no warning
+    let r = put_instance(&client, addr, &token, json!({"id": "o1", "type": "http"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["output"]["reply_max"], "narrated");
+    assert!(!body["warnings"].to_string().contains("output:"), "{body}");
+    let reasons = output_audit_reasons(&pool, "o1").await;
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[1].contains("tool_activity_max=detail") && reasons[1].contains("tool_activity_max=none"), "{reasons:?}");
+
+    // detail without detail_in_groups: no warning
+    let r = put_instance(&client, addr, &token, json!({"id": "o1", "type": "http", "output": {"tool_activity_max": "detail"}})).await;
+    let body: Value = r.json().await.unwrap();
+    assert!(!body["warnings"].to_string().contains("output:"), "{body}");
+}
+
+#[tokio::test]
+async fn output_validation_refuses_bad_shapes_and_a_default_above_the_max() {
+    let (pool, addr, client, token, _c) = setup("ci-out2", "correct-horse-battery-o2").await;
+    seed_channel_manifest(&pool, "http").await;
+    for bad in [
+        json!({"reply_max": "everything"}),
+        json!({"tool_activity_max": "all"}),
+        json!({"detail_in_groups": "yes"}),
+        json!({"nope": 1}),
+        json!({"reply_max": "final", "reply_default": "narrated"}),
+        json!({"reply_max": "summary", "reply_default": "final"}),
+    ] {
+        let r = put_instance(&client, addr, &token, json!({"id": "o2", "type": "http", "output": bad})).await;
+        assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM channel_instance WHERE id = 'o2'").fetch_one(&pool).await.unwrap();
+    assert_eq!(n, 0, "nothing stored by a refused PUT");
+    let ok = put_instance(&client, addr, &token, json!({"id": "o2", "type": "http", "output": {"reply_max": "final", "reply_default": "summary"}})).await;
+    assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn omitting_or_nulling_output_resets_and_warns_only_when_it_was_non_default() {
+    let (pool, addr, client, token, _c) = setup("ci-out3", "correct-horse-battery-o3").await;
+    seed_channel_manifest(&pool, "http").await;
+    put_instance(&client, addr, &token, json!({"id": "o3", "type": "http", "output": {"reply_max": "summary"}})).await;
+    for body in [json!({"id": "o3", "type": "http"}), json!({"id": "o3", "type": "http", "output": null})] {
+        put_instance(&client, addr, &token, json!({"id": "o3", "type": "http", "output": {"reply_max": "summary"}})).await;
+        let r = put_instance(&client, addr, &token, body).await;
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(b["output"]["reply_max"], "narrated");
+        assert!(b["warnings"].to_string().contains("output was omitted"), "{b}");
+    }
+    // already default: no warning
+    let r = put_instance(&client, addr, &token, json!({"id": "o3", "type": "http"})).await;
+    let b: Value = r.json().await.unwrap();
+    assert!(!b["warnings"].to_string().contains("output was omitted"), "{b}");
 }

@@ -19,7 +19,9 @@ use kubeclaw_proto::channel::{
     channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, Ack, ChannelMsg,
     CoordinatorMsg, Features, Inbound, Register,
 };
-use kubeclaw_proto::channel::{AttachmentRef, Link, ToolFailure};
+use kubeclaw_proto::channel::{
+    AttachmentRef, Link, ReplyMode, ToolActivityLevel, ToolActivityPhase, ToolFailure,
+};
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 /// Names the instance whose credential is presented on the unary `History` rpc.
@@ -60,12 +62,33 @@ struct Config {
     declare_presence: bool,
     declare_tool_events: bool,
     declare_approvals: bool,
+    /// TEST VEHICLE: `Features.reply_mode` (narrated|final|summary; anything else declares nothing).
+    declare_reply_mode: ReplyMode,
+    /// TEST VEHICLE: `Features.tool_activity` (status|detail; anything else declares nothing).
+    declare_tool_activity: ToolActivityLevel,
     /// A12: the coordinator's blob upload origin (e.g.
     /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
     /// Service DNS name in a real deployment) -- a second address from
     /// `coordinator_addr`'s gRPC one, since the blob server is a plain
     /// HTTP listener on a different port, not part of the gRPC stream.
     blob_base_url: String,
+}
+
+fn parse_reply_mode(v: Option<&str>) -> ReplyMode {
+    match v {
+        Some("narrated") => ReplyMode::Narrated,
+        Some("final") => ReplyMode::Final,
+        Some("summary") => ReplyMode::Summary,
+        _ => ReplyMode::Unspecified,
+    }
+}
+
+fn parse_tool_activity(v: Option<&str>) -> ToolActivityLevel {
+    match v {
+        Some("status") => ToolActivityLevel::ToolActivityStatus,
+        Some("detail") => ToolActivityLevel::ToolActivityDetail,
+        _ => ToolActivityLevel::ToolActivityUnspecified,
+    }
 }
 
 impl Config {
@@ -122,6 +145,13 @@ impl Config {
             declare_approvals: std::env::var("KUBECLAW_CHANNEL_DECLARE_APPROVALS")
                 .map(|v| v == "true")
                 .unwrap_or(false),
+            // TEST VEHICLE: default declares nothing (UNSPECIFIED); an unknown value also declares nothing.
+            declare_reply_mode: parse_reply_mode(
+                std::env::var("KUBECLAW_CHANNEL_DECLARE_REPLY_MODE").ok().as_deref(),
+            ),
+            declare_tool_activity: parse_tool_activity(
+                std::env::var("KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY").ok().as_deref(),
+            ),
             blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
                 .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
@@ -145,6 +175,9 @@ impl Config {
                 tool_events: self.declare_tool_events,
                 retractions: false,
                 approvals: self.declare_approvals,
+                reply_mode: self.declare_reply_mode as i32,
+                tool_activity: self.declare_tool_activity as i32,
+                ..Default::default()
             }),
         }
     }
@@ -514,6 +547,8 @@ enum TurnEvent {
     Typing { conversation: String, typing: bool },
     /// TEST VEHICLE: an `approval_request` / `approval_resolved` SSE event (event name and JSON data).
     Approval { event: &'static str, data: serde_json::Value },
+    /// TEST VEHICLE: a `tool_activity` SSE event (one `ToolActivityEvent` frame, live-only).
+    Activity { data: serde_json::Value },
     Done {
         turn_id: String,
         text: String,
@@ -932,6 +967,17 @@ struct MessageRequest {
     idempotency_key: String,
     #[serde(default)]
     attachments: Vec<AttachmentUpload>,
+    /// TEST VEHICLE: `Inbound.conversation_kind` (`direct` | `group`; absent or anything else = unspecified, as before).
+    #[serde(default)]
+    kind: Option<String>,
+}
+
+fn conversation_kind_of(kind: Option<&str>) -> i32 {
+    match kind {
+        Some("direct") => kubeclaw_proto::channel::ConversationKind::Direct as i32,
+        Some("group") => kubeclaw_proto::channel::ConversationKind::Group as i32,
+        _ => 0,
+    }
 }
 
 #[derive(Deserialize)]
@@ -1092,6 +1138,42 @@ fn render_approval_request(r: &kubeclaw_proto::channel::ApprovalRequest) -> serd
         "arguments_json": r.arguments_json,
         "prompt_text": r.prompt_text,
     })
+}
+
+/// A `ToolActivityEvent` as the SSE `tool_activity` event's data. The detail fields are present only when the frame carries
+/// them (a STATUS frame has none), so a client can tell the levels apart.
+fn render_tool_activity(e: &kubeclaw_proto::channel::ToolActivityEvent) -> serde_json::Value {
+    let phase = match ToolActivityPhase::try_from(e.phase) {
+        Ok(ToolActivityPhase::Started) => "started",
+        Ok(ToolActivityPhase::Finished) => "finished",
+        _ => "unspecified",
+    };
+    let mut v = serde_json::json!({
+        "turn_id": e.turn_id,
+        "conversation": e.conversation_ref,
+        "call_index": e.call_index,
+        "tool": e.tool,
+        "phase": phase,
+    });
+    if phase == "finished" {
+        v["ok"] = serde_json::json!(e.ok);
+        if !e.code.is_empty() {
+            v["code"] = serde_json::json!(e.code);
+        }
+    }
+    if !e.arguments_json.is_empty() {
+        v["arguments_json"] = serde_json::json!(e.arguments_json);
+    }
+    if e.arguments_truncated {
+        v["arguments_truncated"] = serde_json::json!(true);
+    }
+    if !e.result_text.is_empty() {
+        v["result_text"] = serde_json::json!(e.result_text);
+    }
+    if e.result_truncated {
+        v["result_truncated"] = serde_json::json!(true);
+    }
+    v
 }
 
 fn render_approval_resolved(r: &kubeclaw_proto::channel::ApprovalResolved) -> serde_json::Value {
@@ -1429,13 +1511,14 @@ async fn post_message(
         .turns
         .register_waiter(&req.conversation, &req.idempotency_key, tx.clone());
 
-    let inbound = build_inbound(
+    let mut inbound = build_inbound(
         &req.conversation,
         &req.user,
         &req.text,
         &req.idempotency_key,
         attachment_refs,
     );
+    inbound.conversation_kind = conversation_kind_of(req.kind.as_deref());
     state
         .turns
         .track_inflight(
@@ -1486,6 +1569,9 @@ async fn post_message(
                 }
                 TurnEvent::Approval { event, data } => {
                     let _ = render_tx.send(TurnEvent::Approval { event, data }).await;
+                }
+                TurnEvent::Activity { data } => {
+                    let _ = render_tx.send(TurnEvent::Activity { data }).await;
                 }
                 TurnEvent::Done {
                     turn_id,
@@ -1553,6 +1639,9 @@ async fn post_message(
                 }
                 TurnEvent::Approval { event, data } => {
                     yield Ok(Event::default().event(event).data(data.to_string()));
+                }
+                TurnEvent::Activity { data } => {
+                    yield Ok(Event::default().event("tool_activity").data(data.to_string()));
                 }
                 TurnEvent::Done { text, attachments, consulted_links, tool_failures, .. } => {
                     yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links, &tool_failures).to_string()));
@@ -1696,6 +1785,13 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
             if let Some(tx) = turns.take_approval_waiter(&r.approval_id) {
                 let data = render_approval_resolved(&r);
                 let _ = tx.send(TurnEvent::Approval { event: "approval_resolved", data }).await;
+            }
+        }
+        // Sent only to a session whose effective tool activity for the turn is at least STATUS; live-only. Shown on the
+        // SSE stream of the request waiting on the turn; with no such waiter the frame is dropped (never stored or resent).
+        Some(coordinator_msg::Payload::ToolActivityEvent(e)) => {
+            if let Some(tx) = turns.peek_bound(&e.turn_id) {
+                let _ = tx.send(TurnEvent::Activity { data: render_tool_activity(&e) }).await;
             }
         }
     }
@@ -2413,6 +2509,8 @@ mod tests {
             declare_presence: false,
             declare_tool_events: false,
             declare_approvals: false,
+            declare_reply_mode: ReplyMode::Unspecified,
+            declare_tool_activity: ToolActivityLevel::ToolActivityUnspecified,
             blob_base_url,
         }
     }
@@ -2442,6 +2540,7 @@ mod tests {
         let (state, mut outbox_rx) = test_state(server.uri(), &dir);
 
         let req = MessageRequest {
+            kind: None,
             user: "u1".to_string(),
             conversation: "c1".to_string(),
             text: "hello".to_string(),
@@ -2491,6 +2590,7 @@ mod tests {
         let (state, mut outbox_rx) = test_state(server.uri(), &dir);
 
         let req = MessageRequest {
+            kind: None,
             user: "u1".to_string(),
             conversation: "c1".to_string(),
             text: "hello".to_string(),
@@ -2552,6 +2652,7 @@ mod tests {
         let (state, _outbox_rx) = test_state(server.uri(), &dir);
 
         let req = || MessageRequest {
+            kind: None,
             user: "u1".to_string(),
             conversation: "c1".to_string(),
             text: "hello".to_string(),
@@ -3077,6 +3178,92 @@ mod tests {
         assert!(!cfg.register().features.unwrap().tool_events, "default off");
         cfg.declare_tool_events = true;
         assert!(cfg.register().features.unwrap().tool_events);
+    }
+
+    #[test]
+    fn the_conversation_kind_is_unspecified_unless_the_request_names_one() {
+        assert_eq!(conversation_kind_of(None), 0);
+        assert_eq!(conversation_kind_of(Some("bogus")), 0);
+        assert_eq!(conversation_kind_of(Some("direct")), kubeclaw_proto::channel::ConversationKind::Direct as i32);
+        assert_eq!(conversation_kind_of(Some("group")), kubeclaw_proto::channel::ConversationKind::Group as i32);
+    }
+
+    #[test]
+    fn reply_mode_and_tool_activity_are_declared_only_from_known_values() {
+        assert_eq!(parse_reply_mode(None), ReplyMode::Unspecified);
+        assert_eq!(parse_reply_mode(Some("bogus")), ReplyMode::Unspecified);
+        assert_eq!(parse_reply_mode(Some("narrated")), ReplyMode::Narrated);
+        assert_eq!(parse_reply_mode(Some("final")), ReplyMode::Final);
+        assert_eq!(parse_reply_mode(Some("summary")), ReplyMode::Summary);
+        assert_eq!(parse_tool_activity(None), ToolActivityLevel::ToolActivityUnspecified);
+        assert_eq!(parse_tool_activity(Some("none")), ToolActivityLevel::ToolActivityUnspecified);
+        assert_eq!(parse_tool_activity(Some("status")), ToolActivityLevel::ToolActivityStatus);
+        assert_eq!(parse_tool_activity(Some("detail")), ToolActivityLevel::ToolActivityDetail);
+        let mut cfg = test_config("inst", std::path::Path::new("/nonexistent-credential"), "http://127.0.0.1:1".to_string());
+        let f = cfg.register().features.unwrap();
+        assert_eq!((f.reply_mode, f.tool_activity), (0, 0), "default declares nothing");
+        cfg.declare_reply_mode = ReplyMode::Final;
+        cfg.declare_tool_activity = ToolActivityLevel::ToolActivityDetail;
+        let f = cfg.register().features.unwrap();
+        assert_eq!((f.reply_mode, f.tool_activity), (ReplyMode::Final as i32, ToolActivityLevel::ToolActivityDetail as i32));
+    }
+
+    #[test]
+    fn a_status_frame_renders_without_detail_fields_and_a_detail_frame_with_them() {
+        use kubeclaw_proto::channel::ToolActivityEvent;
+        let status = ToolActivityEvent {
+            turn_id: "t1".into(),
+            conversation_ref: "c".into(),
+            call_index: 1,
+            tool: "http_get".into(),
+            phase: ToolActivityPhase::Finished as i32,
+            ok: false,
+            code: "denied".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            render_tool_activity(&status),
+            serde_json::json!({"turn_id":"t1","conversation":"c","call_index":1,"tool":"http_get","phase":"finished","ok":false,"code":"denied"})
+        );
+        let detail = ToolActivityEvent {
+            phase: ToolActivityPhase::Started as i32,
+            arguments_truncated: true,
+            result_text: "r".into(),
+            result_truncated: true,
+            arguments_json: "{}".into(),
+            ..status
+        };
+        let v = render_tool_activity(&detail);
+        assert_eq!(v["phase"], "started");
+        assert!(v.get("ok").is_none() && v.get("code").is_none(), "{v}");
+        assert_eq!(v["arguments_json"], "{}");
+        assert_eq!(v["arguments_truncated"], true);
+        assert_eq!(v["result_text"], "r");
+        assert_eq!(v["result_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn a_tool_activity_frame_reaches_the_bound_waiter_as_an_activity_event() {
+        let turns = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        turns.register_waiter("conv-1", "k1", tx);
+        turns.on_start("t1", "conv-1", "k1", kubeclaw_proto::channel::OutboundOrigin::OriginReply as i32);
+        let declared = Declared { attachments: true, consulted_links: true, tool_events: false };
+        let frame = |turn: &str| CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::ToolActivityEvent(kubeclaw_proto::channel::ToolActivityEvent {
+                turn_id: turn.into(),
+                call_index: 1,
+                tool: "http_get".into(),
+                phase: ToolActivityPhase::Started as i32,
+                ..Default::default()
+            })),
+        };
+        dispatch(frame("unknown-turn"), &turns, &declared).await;
+        dispatch(frame("t1"), &turns, &declared).await;
+        match rx.recv().await {
+            Some(TurnEvent::Activity { data }) => assert_eq!(data["tool"], "http_get"),
+            _ => panic!("expected an activity event (and none for the unbound turn)"),
+        }
     }
 
     #[test]
@@ -3760,6 +3947,7 @@ mod tests {
         let resp = post_message(
             State(state.clone()),
             Json(MessageRequest {
+                kind: None,
                 user: "u".into(),
                 conversation: "c1".into(),
                 text: "hi".into(),
@@ -3808,6 +3996,7 @@ mod tests {
         let resp = post_message(
             State(state.clone()),
             Json(MessageRequest {
+                kind: None,
                 user: "u".into(),
                 conversation: "c1".into(),
                 text: "hi".into(),

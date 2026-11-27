@@ -836,3 +836,60 @@ fn inbound_approval_fields_round_trip() {
     let bare = Inbound::decode(&Inbound::default().encode_to_vec()[..]).unwrap();
     assert!(bare.approval_id.is_empty() && bare.arguments_sha256.is_empty());
 }
+
+#[test]
+fn features_output_fields_default_to_unspecified_and_roundtrip() {
+    use kubeclaw_proto::channel::{ReplyMode, ToolActivityLevel};
+    let d = Features::default();
+    assert_eq!((d.reply_mode, d.tool_activity), (0, 0));
+    assert_eq!(ReplyMode::Unspecified as i32, 0);
+    assert_eq!(ToolActivityLevel::ToolActivityUnspecified as i32, 0);
+    // default Features encode to nothing for the new fields (byte-identical for non-declaring adapters)
+    assert!(d.encode_to_vec().is_empty());
+    let f = Features {
+        reply_mode: ReplyMode::Summary as i32,
+        tool_activity: ToolActivityLevel::ToolActivityDetail as i32,
+        ..Default::default()
+    };
+    let back = Features::decode(&f.encode_to_vec()[..]).unwrap();
+    assert_eq!((back.reply_mode, back.tool_activity), (3, 2));
+    assert_eq!(ReplyMode::Narrated as i32, 1);
+    assert_eq!(ReplyMode::Final as i32, 2);
+    assert_eq!(ToolActivityLevel::ToolActivityStatus as i32, 1);
+    // an unknown (newer) enum number survives decode as a raw i32
+    let raw = [0x68u8, 0x63, 0x70, 0x63]; // field 13 = 99, field 14 = 99
+    let f = Features::decode(&raw[..]).unwrap();
+    assert_eq!((f.reply_mode, f.tool_activity), (99, 99));
+    assert!(ReplyMode::try_from(99).is_err());
+    // an old adapter's Features (fields 1-12 only) reads as unspecified
+    let old: [u8; 4] = [0x08, 0x01, 0x10, 0x01];
+    let f = Features::decode(&old[..]).unwrap();
+    assert_eq!((f.reply_mode, f.tool_activity), (0, 0));
+}
+
+#[test]
+fn tool_activity_event_roundtrips_as_coordinator_msg_field_9() {
+    use kubeclaw_proto::channel::{ToolActivityEvent, ToolActivityPhase};
+    let ev = ToolActivityEvent {
+        turn_id: "t1".into(),
+        conversation_ref: "c1".into(),
+        call_index: 3,
+        tool: "web_search".into(),
+        phase: ToolActivityPhase::Finished as i32,
+        ok: false,
+        code: "tool_failed".into(),
+        arguments_json: "{\"q\":\"x\"}".into(),
+        result_text: "r".into(),
+        result_truncated: true,
+        arguments_truncated: true,
+    };
+    let msg = CoordinatorMsg { payload: Some(coordinator_msg::Payload::ToolActivityEvent(ev.clone())) };
+    let bytes = msg.encode_to_vec();
+    assert_eq!(bytes[0], (9 << 3) | 2, "oneof field 9, length-delimited");
+    let back = CoordinatorMsg::decode(&bytes[..]).unwrap();
+    assert_eq!(back, msg);
+    assert_eq!(ToolActivityPhase::Started as i32, 1);
+    assert_eq!(ToolActivityPhase::Finished as i32, 2);
+    // an unset event has zero-valued fields
+    assert_eq!(ToolActivityEvent::default().phase, ToolActivityPhase::Unspecified as i32);
+}

@@ -428,6 +428,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -473,6 +474,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
             verification_credential: None,
             verification_namespace: None,
             group_policy: GroupPolicy::DmOnly,
+            output: Default::default(),
         }
     );
 }
@@ -499,6 +501,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -520,13 +523,15 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
     assert_eq!(
         updated,
         ChannelInstancePutOutcome::Updated {
-            previous_group_policy: GroupPolicy::DmOnly
+            previous_group_policy: GroupPolicy::DmOnly,
+            previous_output: Default::default(),
         }
     );
 
@@ -563,6 +568,7 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -578,6 +584,7 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap_err();
@@ -610,6 +617,7 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -664,6 +672,7 @@ async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -722,6 +731,7 @@ async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -792,6 +802,7 @@ async fn put_channel_instance_persists_verification_credential_and_namespace() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -825,6 +836,7 @@ async fn put_channel_instance_with_no_verification_fields_leaves_them_null() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -858,6 +870,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -873,6 +886,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap_err();
@@ -907,6 +921,7 @@ async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
             None,
             None,
             GroupPolicy::DmOnly,
+            &Default::default(),
         )
         .await
         .unwrap();
@@ -1284,6 +1299,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -1304,6 +1320,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -1324,6 +1341,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap_err();
@@ -1352,6 +1370,7 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
         Some(&o),
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -1372,6 +1391,7 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -1605,6 +1625,7 @@ async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_wi
         None,
         Some("be brief"),
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -1645,6 +1666,7 @@ async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_wi
         None,
         None,
         GroupPolicy::DmOnly,
+        &Default::default(),
     )
     .await
     .unwrap();
@@ -1676,6 +1698,7 @@ fn channel_instance_debug_never_prints_the_system_prompt() {
         oidc: None,
         system_prompt: Some("top-secret-prompt".into()),
         group_policy: GroupPolicy::DmOnly,
+        output: Default::default(),
     };
     let shown = format!("{ci:?}");
     assert!(!shown.contains("top-secret-prompt"), "{shown}");
@@ -1795,6 +1818,7 @@ async fn put_group_policy_instance(
         None,
         None,
         group_policy,
+        &Default::default(),
     )
     .await
     .unwrap()
@@ -1817,14 +1841,16 @@ async fn group_policy_is_stored_serialized_and_reports_the_previous_value() {
     assert_eq!(
         second,
         ChannelInstancePutOutcome::Updated {
-            previous_group_policy: GroupPolicy::Members
+            previous_group_policy: GroupPolicy::Members,
+            previous_output: Default::default(),
         }
     );
     let third = put_group_policy_instance(&pool, "gp-1", GroupPolicy::DmOnly).await;
     assert_eq!(
         third,
         ChannelInstancePutOutcome::Updated {
-            previous_group_policy: GroupPolicy::Members
+            previous_group_policy: GroupPolicy::Members,
+            previous_output: Default::default(),
         }
     );
     let got = get_channel_instance(&pool, "gp-1").await.unwrap().unwrap();
@@ -1877,4 +1903,59 @@ async fn tool_exec_template_round_trips_and_a_wrapper_tool_has_none() {
     m.exec = None;
     put_tool(&pool, &m).await.unwrap();
     assert_eq!(get_tool(&pool, "exec_tool").await.unwrap().unwrap().exec, None);
+}
+
+
+#[tokio::test]
+async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_value() {
+    use kubeclaw_store::{channel_instance_output, OutputSettings, ReplyLevel, ToolLevel};
+    let (pool, _c) = test_pool().await;
+    seed_channel_manifest(&pool, "http").await;
+    let put = |out: OutputSettings| {
+        let pool = pool.clone();
+        async move {
+            put_channel_instance(
+                &pool, "out-1", "http", &serde_json::json!({}), None, None, None, None, None, GroupPolicy::DmOnly, &out,
+            )
+            .await
+            .unwrap()
+        }
+    };
+    put(OutputSettings::default()).await;
+    assert_eq!(channel_instance_output(&pool, "out-1").await.unwrap(), OutputSettings::default());
+    let raw: serde_json::Value = sqlx::query_scalar("SELECT output FROM channel_instance WHERE id = 'out-1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(raw["reply_max"], "narrated", "the full resolved object is stored");
+    let custom = OutputSettings {
+        reply_max: ReplyLevel::Final,
+        reply_default: ReplyLevel::Summary,
+        tool_activity_max: ToolLevel::Detail,
+        detail_in_groups: true,
+    };
+    let outcome = put(custom).await;
+    assert_eq!(
+        outcome,
+        ChannelInstancePutOutcome::Updated {
+            previous_group_policy: GroupPolicy::DmOnly,
+            previous_output: OutputSettings::default()
+        }
+    );
+    assert_eq!(channel_instance_output(&pool, "out-1").await.unwrap(), custom);
+    let got = get_channel_instance(&pool, "out-1").await.unwrap().unwrap();
+    assert_eq!(got.output, custom);
+    assert_eq!(serde_json::to_value(&got).unwrap()["output"]["tool_activity_max"], "detail");
+    assert_eq!(
+        put(OutputSettings::default()).await,
+        ChannelInstancePutOutcome::Updated { previous_group_policy: GroupPolicy::DmOnly, previous_output: custom }
+    );
+    // a missing instance reads as the defaults; an unparseable stored value fails closed
+    assert_eq!(channel_instance_output(&pool, "nope").await.unwrap(), OutputSettings::default());
+    sqlx::query("UPDATE channel_instance SET output = '{\"reply_max\": \"everything\"}' WHERE id = 'out-1'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let closed = channel_instance_output(&pool, "out-1").await.unwrap();
+    assert_eq!((closed.reply_max, closed.reply_default), (ReplyLevel::Summary, ReplyLevel::Summary));
 }

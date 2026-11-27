@@ -7,6 +7,8 @@ pub mod agent;
 pub mod approval;
 pub mod approval_row;
 pub mod attachment_tools;
+mod channel_output;
+pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
 pub(crate) mod delegation;
@@ -164,6 +166,19 @@ pub trait OutboundSink: Send + Sync {
         let _ = (turn_id, typing);
         Ok(())
     }
+    /// The `Features` the adapter session of `turn_id` declared (its pinned session when live, else the instance's current
+    /// session), or `None` when nothing is known (the default: a sink that does not model sessions declares nothing, so the turn
+    /// resolves to today's behaviour). The turn resolves its effective reply mode and tool activity from it once, at its start.
+    fn declared_features(&self, turn_id: &str) -> Option<kubeclaw_proto::channel::Features> {
+        let _ = turn_id;
+        None
+    }
+    /// One live-only `ToolActivityEvent` of `turn_id` (docs/specs/2026-11-27-v2-channel-output.md O10), never buffered or stored.
+    /// `level` is the lowest tool activity level the event needs (`status`, or `detail` for an event carrying arguments or results);
+    /// the sink delivers it only to a session whose declared level is at least that. The default does nothing.
+    async fn send_tool_activity(&self, turn_id: &str, level: kubeclaw_store::ToolLevel, event: kubeclaw_proto::channel::ToolActivityEvent) {
+        let _ = (turn_id, level, event);
+    }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {
         let _ = turn_id;
@@ -275,8 +290,13 @@ struct CoveredFinal {
     /// The original final-iteration content blocks (text first), persisted verbatim on a Pass.
     full_content: serde_json::Value,
     measured: Option<i32>,
-    /// The whole turn's model text (all iterations): the hook's `reply`.
+    /// The text the turn will deliver per its reply mode (docs/specs/2026-11-27-v2-channel-output.md O7): the whole turn's model text
+    /// (all iterations) for `narrated`, the last call's for `final`, the generated summary for `summary`. The hook's `reply`.
     final_text: String,
+    /// `summary` mode: the reviewed summary stored as the final row's `delivered_summary` on a Pass or DropRich (O8).
+    summary: Option<String>,
+    /// The turn's effective reply mode is `summary`: a Replaced verdict then stores its replacement as the `delivered_summary`.
+    summary_mode: bool,
     rich: rich::TurnRichState,
     /// The row's `text` for an opted-in `on_turn_reply` (the `on_turn_pre` text rule).
     text: Option<String>,
@@ -322,6 +342,12 @@ async fn finish_covered_turn(
         hooks::run_turn_reply_hooks_rich(deps, ctx, plan, args, text, rich_input).await?
     };
     let mut drop_text: Option<String> = None;
+    // O8: Pass / DropRich store the reviewed summary, Replaced the replacement (summary mode only), Withheld none.
+    let delivered_summary = match &verdict {
+        hooks::ReplyVerdict::Pass | hooks::ReplyVerdict::DropRich(_) => fin.summary.clone(),
+        hooks::ReplyVerdict::Replaced(t) => fin.summary_mode.then(|| t.clone()).filter(|t| !t.is_empty()),
+        hooks::ReplyVerdict::Withheld(_) => None,
+    };
     let (restores, content, delivered) = match verdict {
         hooks::ReplyVerdict::Pass => (held_rows.rows().to_vec(), fin.full_content, None),
         hooks::ReplyVerdict::DropRich(by) => {
@@ -340,6 +366,7 @@ async fn finish_covered_turn(
         &restores,
         &content,
         fin.measured,
+        delivered_summary.as_deref(),
     )
     .await?;
     trail.record(assistant_id);
@@ -1293,6 +1320,11 @@ struct CallEnv<'a> {
     parked: Option<&'a std::sync::Mutex<Option<ParkedCall>>>,
     /// N5: the deadline of the run these calls belong to (`drive`); `None` for a turn's own calls. A nested `run_agent` never outlives it.
     run_deadline: Option<tokio::time::Instant>,
+    /// Tool activity frames and summary notes: `Some` only for a turn's own calls when its effective tool activity is at least `status`
+    /// (a subagent run's inner calls are never reported).
+    activity: Option<&'a channel_output::ToolActivity>,
+    /// The number of calls of this turn's earlier batches: `call_index` of a call is `call_base + its position + 1`. 0 for a run's calls.
+    call_base: u32,
 }
 
 /// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
@@ -2809,7 +2841,16 @@ where
             // calls (which take permits of the same semaphore) can never wait on a permit its parent holds. D8 still caps concurrent inner
             // tool calls per turn, because the child's calls are the ones that hold permits.
             let _permit = if matches!(tool.source, ToolSource::Agent { .. }) { None } else { inner_permit(env.deps, env.ctx).await };
+            // O10: STARTED just before execution, after admission and any approval; `arguments` here are the model's, after the
+            // rationale strip and any hook rewrite, and dispatch (grant and credential resolution) has not run yet.
+            // Set before STARTED, so a call that got its STARTED always counts as dispatched.
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(activity) = env.activity {
+                // An admitted call's name is in the visible list (or the platform's task-result marker), so it needs only sanitising;
+                // `post_call` and `settle` derive the same value from the call's source for FINISHED (blank when unknown).
+                let visible_name = failure::sanitize_tool_name(call.name);
+                activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
+            }
             let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
             finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
         }
@@ -2935,7 +2976,7 @@ async fn post_call(
     let (reported_name, _) = metrics::tool_identity(env.visible, call.name);
     // The typed `tool` is the empty string unless the name is in this turn's visible list (a model-invented name is model text).
     let typed_tool = if matches!(done.record.source, metrics::ToolSourceLabel::Unknown) { "" } else { call.name };
-    env.trail.metrics().record_tool(reported_name, done.record.source, done.record.outcome, done.duration_ms);
+    env.trail.metrics().record_tool(reported_name.clone(), done.record.source, done.record.outcome, done.duration_ms);
     if let Some(code) = done.failure {
         env.trail.record_failure(typed_tool, code);
     }
@@ -2961,6 +3002,23 @@ async fn post_call(
         };
         normalized.text.push('\n');
         normalized.text.push_str(&line);
+    }
+    // O10: FINISHED, serial and in call order; the text is the guard-vetted result the model sees (cut by the frame builder).
+    if let Some(activity) = env.activity {
+        activity
+            .finished(
+                env.deps,
+                env.ctx,
+                channel_output::Finished {
+                    base: env.call_base,
+                    position: call.idx,
+                    tool: &failure::sanitize_tool_name(typed_tool),
+                    reported_tool: &reported_name,
+                    failure: done.failure,
+                    result_text: &normalized.text,
+                },
+            )
+            .await;
     }
     let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
     use anyhow::Context as _;
@@ -2993,6 +3051,25 @@ async fn settle(
         }
         CallDone::Failed { idx, error, duration_ms } => {
             record_failed_call(env, &calls[idx].name, duration_ms);
+            // O10: an infrastructure failure still closes the call's STARTED (when there was one) with a FINISHED, not ok.
+            if let Some(activity) = env.activity {
+                let (reported, source) = metrics::tool_identity(env.visible, &calls[idx].name);
+                let typed = if matches!(source, metrics::ToolSourceLabel::Unknown) { "" } else { calls[idx].name.as_str() };
+                activity
+                    .finished(
+                        env.deps,
+                        env.ctx,
+                        channel_output::Finished {
+                            base: env.call_base,
+                            position: idx,
+                            tool: &failure::sanitize_tool_name(typed),
+                            reported_tool: &reported,
+                            failure: Some(failure::FailureCode::InternalError),
+                            result_text: "",
+                        },
+                    )
+                    .await;
+            }
             Err((idx, error))
         }
         CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
@@ -3134,6 +3211,11 @@ async fn end_batch_on_failure(
         "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
     );
     persist_synthetic_error_results(env.deps, env.transcript, ctxw, &calls[failing..], &interrupted).await;
+    // O10: a sibling that got its STARTED was cancelled with the batch and never reaches `post_call`: close it, so every STARTED is
+    // followed by its FINISHED.
+    if let Some(activity) = env.activity {
+        activity.close_open(env.deps, env.ctx).await;
+    }
     error
 }
 
@@ -3749,6 +3831,8 @@ async fn run_turn_body(
     trail: &TurnTrail,
     injections: Vec<TaskInjection>,
     group: Option<GroupInjection>,
+    // When the turn's deadline drops this body (the summary call ends before it).
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -4134,6 +4218,15 @@ async fn run_turn_body(
     let reply_plan = hooks::reply_hooks_in_scope(deps, ctx, &guard_authz).await?;
     let covered = reply_plan.is_some();
     let mut held_rows = held::HeldRows::default();
+    // Docs/specs/2026-11-27-v2-channel-output.md O4: what this turn delivers and reports, resolved once. With the default settings and
+    // an adapter that declares nothing this is `narrated` with no tool activity: today's behaviour.
+    let out_eff = channel_output::resolve(deps, ctx, covered).await?;
+    let activity = channel_output::ToolActivity::new(out_eff.tool_activity, out_eff.reply == kubeclaw_store::ReplyLevel::Summary);
+    let narrated = out_eff.reply == kubeclaw_store::ReplyLevel::Narrated;
+    // O6: interim text feeds the summary only when the operator's reply ceiling is `narrated`.
+    let keep_interim = out_eff.reply == kubeclaw_store::ReplyLevel::Summary && out_eff.reply_ceiling == kubeclaw_store::ReplyLevel::Narrated;
+    let mut interim_texts: Vec<String> = Vec::new();
+    let mut calls_so_far: usize = 0;
 
     // `kubeclaw_rationale` (docs/specs/2026-11-21-v2-tool-call-rationale.md D5) goes into this request-time COPY only: `visible`'s
     // `input_schema` (args validation, pin digests) is never modified. Schemas that cannot take it are skipped, named once per turn.
@@ -4237,12 +4330,13 @@ async fn run_turn_body(
         // `NULL` and the next `estimate` falls back to chars/4 for this row.
         let mut measured: Option<i32> = None;
         let mut stop_reason: Option<String> = None;
+        let mut cut_off = false;
         while let Some(event) = stream.next().await {
             match event? {
                 StreamEvent::TextDelta(delta) => {
                     turn_text.push_str(&delta);
-                    // A covered turn streams nothing: the verdict comes first (spec 4.2).
-                    if !covered {
+                    // A covered turn streams nothing: the verdict comes first (spec 4.2). `final` and `summary` never stream (O5).
+                    if !covered && narrated {
                         deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
                     }
                 }
@@ -4281,7 +4375,8 @@ async fn run_turn_body(
             tool_calls.clear();
             // The marker joins the turn text BEFORE `final_text` and any reply guard see it; an uncovered turn also streams it.
             turn_text.push_str(OUTPUT_LIMIT_MARKER);
-            if !covered {
+            cut_off = true;
+            if !covered && narrated {
                 deps.outbound.send_chunk(&ctx.turn_id.0, OUTPUT_LIMIT_MARKER).await?;
             }
             OUTPUT_LIMIT_TRUNCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -4313,6 +4408,25 @@ async fn run_turn_body(
         let full_content = serde_json::json!(assistant_blocks);
         if tool_calls.is_empty() {
             if let Some(plan) = &reply_plan {
+                // O7: the guard reviews the text that will be delivered (narrated: the joined text; final: the last call's; summary: the
+                // summary, generated here, before the guard).
+                let trigger = if out_eff.reply == kubeclaw_store::ReplyLevel::Summary { delivery_trigger(&user_message, &ctxw) } else { String::new() };
+                let delivery = channel_output::deliver(
+                    deps,
+                    ctx,
+                    trail,
+                    channel_output::DeliveryInput {
+                        eff: &out_eff,
+                        joined: std::mem::take(&mut final_text),
+                        last: &turn_text,
+                        interim: &interim_texts,
+                        cut: cut_off,
+                        trigger: &trigger,
+                        activity: activity.as_ref(),
+                        deadline,
+                    },
+                )
+                .await;
                 // The final response of a covered turn: the reply phase decides what is persisted and delivered (spec 4.3). This
                 // runs inside the body, so a cancel or the deadline drops it with no model text sent or stored.
                 return finish_covered_turn(
@@ -4324,7 +4438,9 @@ async fn run_turn_body(
                     CoveredFinal {
                         full_content,
                         measured,
-                        final_text,
+                        final_text: delivery.text,
+                        summary: delivery.summary,
+                        summary_mode: out_eff.reply == kubeclaw_store::ReplyLevel::Summary,
                         rich: turn_rich,
                         text: reply_text.clone(),
                     },
@@ -4365,7 +4481,43 @@ async fn run_turn_body(
         });
 
         if tool_calls.is_empty() {
-            return finish_turn(deps, ctx, assistant_id, final_text, turn_rich).await;
+            // Docs/specs/2026-11-27-v2-channel-output.md section 3.1 / O8: the final row is stored; a `summary` turn then generates its
+            // summary (inside the guarded body, so a cancel or the deadline drops it) and stores it on that row. A missing summary is
+            // safe: History fails closed (O9).
+            let trigger = if out_eff.reply == kubeclaw_store::ReplyLevel::Summary { delivery_trigger(&user_message, &ctxw) } else { String::new() };
+            let delivery = channel_output::deliver(
+                deps,
+                ctx,
+                trail,
+                channel_output::DeliveryInput {
+                    eff: &out_eff,
+                    joined: final_text,
+                    last: &turn_text,
+                    interim: &interim_texts,
+                    cut: cut_off,
+                    trigger: &trigger,
+                    activity: activity.as_ref(),
+                    deadline,
+                },
+            )
+            .await;
+            if let Some(summary) = &delivery.summary {
+                match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        channel_output::count_summary_store_failure();
+                        tracing::warn!(turn_id = %ctx.turn_id.0, summary_store = "no_row", "the delivered summary matched no row; History omits that reply in summary mode");
+                    }
+                    Err(error) => {
+                        channel_output::count_summary_store_failure();
+                        tracing::warn!(%error, turn_id = %ctx.turn_id.0, summary_store = "error", "storing the delivered summary failed; History omits that reply in summary mode");
+                    }
+                }
+            }
+            return finish_turn(deps, ctx, assistant_id, delivery.text, turn_rich).await;
+        }
+        if keep_interim && !turn_text.is_empty() {
+            interim_texts.push(turn_text.clone());
         }
 
         // Step 9: the calls of this reply in call order, as segments (docs/specs/2026-11-08-v2-parallel-tool-calls.md 7): a maximal run of
@@ -4387,7 +4539,10 @@ async fn run_turn_body(
             run_gate: None,
             parked: None,
             run_deadline: None,
+            activity: activity.as_ref(),
+            call_base: u32::try_from(calls_so_far).unwrap_or(u32::MAX),
         };
+        calls_so_far += tool_calls.len();
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let concurrency = deps.turn_control.tool_concurrency();
@@ -4413,6 +4568,21 @@ async fn run_turn_body(
     anyhow::bail!(
         "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
     )
+}
+
+/// What triggered the turn, as the model saw it (the summary call's input, O6): the Inbound text, else the text of the newest user row
+/// (a scheduled prompt, a delivered task result, an agent turn's prompt).
+fn delivery_trigger(user_message: &Option<String>, ctxw: &LoadedContext) -> String {
+    match user_message {
+        Some(text) => text.clone(),
+        None => ctxw
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == StoreRole::User)
+            .map(|m| channel_output::message_text(&m.content))
+            .unwrap_or_default(),
+    }
 }
 
 /// A turn the policy layer declined to run (quota, anonymous, disabled principal), as opposed to one that broke.
@@ -4682,8 +4852,9 @@ async fn run_turn_inner(
         TurnKind::TaskResult => None,
         _ => user_message.clone(),
     };
+    let deadline_at = tokio::time::Instant::now() + deps.turn_control.max_turn();
     let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group);
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at);
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
@@ -4693,7 +4864,7 @@ async fn run_turn_inner(
             }
         };
         tokio::pin!(cancelled);
-        let deadline = tokio::time::sleep(deps.turn_control.max_turn());
+        let deadline = tokio::time::sleep_until(deadline_at);
         tokio::pin!(deadline);
         tokio::select! {
             biased;
