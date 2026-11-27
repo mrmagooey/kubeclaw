@@ -20,7 +20,7 @@ use kubeclaw_proto::channel::{
     CoordinatorMsg, Features, Inbound, Register,
 };
 use kubeclaw_proto::channel::{
-    AttachmentRef, Link, ReplyMode, ToolActivityLevel, ToolActivityPhase, ToolFailure,
+    AttachmentRef, Link, ReplyMode, ThinkingLevel, ToolActivityLevel, ToolActivityPhase, ToolFailure,
 };
 
 const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
@@ -66,6 +66,8 @@ struct Config {
     declare_reply_mode: ReplyMode,
     /// TEST VEHICLE: `Features.tool_activity` (status|detail; anything else declares nothing).
     declare_tool_activity: ToolActivityLevel,
+    /// TEST VEHICLE: `Features.thinking` (`stream`; anything else declares nothing).
+    declare_thinking: ThinkingLevel,
     /// A12: the coordinator's blob upload origin (e.g.
     /// `http://127.0.0.1:<port-forwarded-9001>` in e2e, or the in-cluster
     /// Service DNS name in a real deployment) -- a second address from
@@ -80,6 +82,13 @@ fn parse_reply_mode(v: Option<&str>) -> ReplyMode {
         Some("final") => ReplyMode::Final,
         Some("summary") => ReplyMode::Summary,
         _ => ReplyMode::Unspecified,
+    }
+}
+
+fn parse_thinking(v: Option<&str>) -> ThinkingLevel {
+    match v {
+        Some("stream") => ThinkingLevel::ThinkingStream,
+        _ => ThinkingLevel::ThinkingUnspecified,
     }
 }
 
@@ -152,6 +161,7 @@ impl Config {
             declare_tool_activity: parse_tool_activity(
                 std::env::var("KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY").ok().as_deref(),
             ),
+            declare_thinking: parse_thinking(std::env::var("KUBECLAW_CHANNEL_DECLARE_THINKING").ok().as_deref()),
             blob_base_url: std::env::var("KUBECLAW_BLOB_BASE_URL")
                 .expect("KUBECLAW_BLOB_BASE_URL must be set"),
         }
@@ -177,6 +187,7 @@ impl Config {
                 approvals: self.declare_approvals,
                 reply_mode: self.declare_reply_mode as i32,
                 tool_activity: self.declare_tool_activity as i32,
+                thinking: self.declare_thinking as i32,
                 ..Default::default()
             }),
         }
@@ -549,6 +560,8 @@ enum TurnEvent {
     Approval { event: &'static str, data: serde_json::Value },
     /// TEST VEHICLE: a `tool_activity` SSE event (one `ToolActivityEvent` frame, live-only).
     Activity { data: serde_json::Value },
+    /// TEST VEHICLE: a `thinking` SSE event (one `ThinkingDelta` frame, live-only).
+    Thinking { data: serde_json::Value },
     Done {
         turn_id: String,
         text: String,
@@ -1140,6 +1153,17 @@ fn render_approval_request(r: &kubeclaw_proto::channel::ApprovalRequest) -> serd
     })
 }
 
+/// A `ThinkingDelta` as the SSE `thinking` event's data. The text is untrusted model output: it only ever travels as a JSON string
+/// value (escaped by serialization), never interpreted, logged or acted on.
+fn render_thinking(e: &kubeclaw_proto::channel::ThinkingDelta) -> serde_json::Value {
+    serde_json::json!({
+        "turn_id": e.turn_id,
+        "model_call": e.model_call,
+        "text": e.text_delta,
+        "redacted": e.redacted,
+    })
+}
+
 /// A `ToolActivityEvent` as the SSE `tool_activity` event's data. The detail fields are present only when the frame carries
 /// them (a STATUS frame has none), so a client can tell the levels apart.
 fn render_tool_activity(e: &kubeclaw_proto::channel::ToolActivityEvent) -> serde_json::Value {
@@ -1573,6 +1597,9 @@ async fn post_message(
                 TurnEvent::Activity { data } => {
                     let _ = render_tx.send(TurnEvent::Activity { data }).await;
                 }
+                TurnEvent::Thinking { data } => {
+                    let _ = render_tx.send(TurnEvent::Thinking { data }).await;
+                }
                 TurnEvent::Done {
                     turn_id,
                     text,
@@ -1642,6 +1669,9 @@ async fn post_message(
                 }
                 TurnEvent::Activity { data } => {
                     yield Ok(Event::default().event("tool_activity").data(data.to_string()));
+                }
+                TurnEvent::Thinking { data } => {
+                    yield Ok(Event::default().event("thinking").data(data.to_string()));
                 }
                 TurnEvent::Done { text, attachments, consulted_links, tool_failures, .. } => {
                     yield Ok(Event::default().data(render_done(&text, &attachments, &consulted_links, &tool_failures).to_string()));
@@ -1794,8 +1824,13 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                 let _ = tx.send(TurnEvent::Activity { data: render_tool_activity(&e) }).await;
             }
         }
-        // This adapter never declares `thinking`, so the coordinator sends none; ignored if one arrives anyway.
-        Some(coordinator_msg::Payload::ThinkingDelta(_)) => {}
+        // Sent only to a session whose effective thinking level for the turn is STREAM; live-only, like tool activity: shown on the
+        // SSE stream of the request waiting on the turn, dropped with no such waiter.
+        Some(coordinator_msg::Payload::ThinkingDelta(e)) => {
+            if let Some(tx) = turns.peek_bound(&e.turn_id) {
+                let _ = tx.send(TurnEvent::Thinking { data: render_thinking(&e) }).await;
+            }
+        }
     }
 }
 
@@ -2513,6 +2548,7 @@ mod tests {
             declare_approvals: false,
             declare_reply_mode: ReplyMode::Unspecified,
             declare_tool_activity: ToolActivityLevel::ToolActivityUnspecified,
+            declare_thinking: ThinkingLevel::ThinkingUnspecified,
             blob_base_url,
         }
     }
@@ -3265,6 +3301,54 @@ mod tests {
         match rx.recv().await {
             Some(TurnEvent::Activity { data }) => assert_eq!(data["tool"], "http_get"),
             _ => panic!("expected an activity event (and none for the unbound turn)"),
+        }
+    }
+
+    #[test]
+    fn thinking_is_declared_only_from_the_known_value_and_a_frame_renders_as_data() {
+        assert_eq!(parse_thinking(None), ThinkingLevel::ThinkingUnspecified);
+        assert_eq!(parse_thinking(Some("bogus")), ThinkingLevel::ThinkingUnspecified);
+        assert_eq!(parse_thinking(Some("stream")), ThinkingLevel::ThinkingStream);
+        let mut cfg = test_config("inst", std::path::Path::new("/nonexistent-credential"), "http://127.0.0.1:1".to_string());
+        assert_eq!(cfg.register().features.unwrap().thinking, 0, "default declares nothing");
+        cfg.declare_thinking = ThinkingLevel::ThinkingStream;
+        assert_eq!(cfg.register().features.unwrap().thinking, ThinkingLevel::ThinkingStream as i32);
+        let hostile = "</script><b>\"x\"</b>\n{\"phase\":\"started\"}";
+        let v = render_thinking(&kubeclaw_proto::channel::ThinkingDelta {
+            turn_id: "t1".into(),
+            model_call: 2,
+            text_delta: hostile.into(),
+            ..Default::default()
+        });
+        assert_eq!(v, serde_json::json!({"turn_id":"t1","model_call":2,"text":hostile,"redacted":false}));
+        // on the wire the text is a JSON string value: the raw newline and quotes are escaped
+        let wire = v.to_string();
+        assert!(!wire.contains('\n') && wire.contains("\\n"), "{wire}");
+        let redacted = render_thinking(&kubeclaw_proto::channel::ThinkingDelta { redacted: true, ..Default::default() });
+        assert_eq!(redacted["redacted"], true);
+        assert_eq!(redacted["text"], "");
+    }
+
+    #[tokio::test]
+    async fn a_thinking_frame_reaches_the_bound_waiter_and_is_dropped_for_an_unbound_turn() {
+        let turns = TurnBinder::default();
+        let (tx, mut rx) = mpsc::channel(4);
+        turns.register_waiter("conv-1", "k1", tx);
+        turns.on_start("t1", "conv-1", "k1", kubeclaw_proto::channel::OutboundOrigin::OriginReply as i32);
+        let declared = Declared { attachments: true, consulted_links: true, tool_events: false };
+        let frame = |turn: &str| CoordinatorMsg {
+            payload: Some(coordinator_msg::Payload::ThinkingDelta(kubeclaw_proto::channel::ThinkingDelta {
+                turn_id: turn.into(),
+                model_call: 1,
+                text_delta: "hm".into(),
+                ..Default::default()
+            })),
+        };
+        dispatch(frame("unknown-turn"), &turns, &declared).await;
+        dispatch(frame("t1"), &turns, &declared).await;
+        match rx.recv().await {
+            Some(TurnEvent::Thinking { data }) => assert_eq!(data["text"], "hm"),
+            _ => panic!("expected a thinking event (and none for the unbound turn)"),
         }
     }
 

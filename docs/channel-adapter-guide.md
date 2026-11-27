@@ -153,6 +153,7 @@ ignore any it receives anyway.
 | `tool_events` | render `OutboundEnd.tool_failures` (field 8), declared as `tool_events` (field 10) in `Features`; the coordinator sends tool failures only to an adapter that declared it (section 6a) |
 | `retractions` | send `MessageRetracted` when a user takes a message back (`Features.retractions`, field 11, echoed in `Registered.effective_features`); the coordinator processes the frame whether or not you declare it, so the declaration is advisory and conformance warns if you retract without it (section 3) |
 | `reply_mode` | say how much of a turn's output you want in `OutboundEnd.text`: `NARRATED` (every model call's text, today's behaviour), `FINAL` (only the last call's text) or `SUMMARY` (a model-generated summary), declared as `reply_mode` (field 13) in `Features`; `FINAL` and `SUMMARY` send no `OutboundChunk` (section 6b) |
+| `thinking` | render `ThinkingDelta` frames (the model's thinking, live-only, untrusted text), declared as `thinking` (field 15) in `Features`; shown only when the operator allows it, on a verified instance, in a direct conversation (section 6c) |
 | `tool_activity` | render `ToolActivityEvent` frames: `STATUS` (tool names and outcomes) or `DETAIL` (also arguments and results), declared as `tool_activity` (field 14) in `Features`; the operator's cap and the clamps decide what you get (section 6b) |
 
 An old adapter that never heard of field 6 simply does not declare it.
@@ -606,6 +607,35 @@ final text, and omits a turn that has none (a turn from before summary mode, or 
 The reference adapter `channel-http` declares both for the e2e suite (section 18: `KUBECLAW_CHANNEL_DECLARE_REPLY_MODE`,
 `KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY`) and renders each frame as an SSE `tool_activity` event.
 
+## 6c. Thinking
+
+Spec: `docs/specs/2026-11-27-v2-thinking.md`. An adapter that can show the model's thinking declares `Features.thinking` (field 15):
+`STREAM`. `UNSPECIFIED` (and any number this coordinator does not know) means none. Thinking is off unless the operator turned it on twice:
+the deployment generates it (`KUBECLAW_THINKING_BUDGET_TOKENS`) and the channel instance allows showing it (`output.thinking_max: stream`;
+INSTALL "Operating thinking"). It is independent of `reply_mode`: a `FINAL` or `SUMMARY` adapter may still stream thinking.
+
+**Effective value.** Evaluated per turn: `STREAM` only when you declared it, the operator's `thinking_max` is `stream`, the channel instance's
+verification is not `none` (unverified), the conversation is recorded as DIRECT (or the operator set `thinking_in_groups`), and the turn is not
+covered by a reply hook. `Registered.effective_features` echoes the value in force at `Register` (UNSPECIFIED when none); the per-turn value is
+authoritative.
+
+**`ThinkingDelta` (`CoordinatorMsg` field 10).** `{turn_id, conversation_ref, model_call, text_delta, redacted}`, one frame per piece of the
+model's thinking.
+
+- **Live-only.** Never buffered, stored, replayed after a reconnect or acknowledged: a frame you miss is missed. It never appears in
+  `OutboundChunk`, `OutboundEnd` or `History`. An adapter that did not declare it never receives one.
+- **`model_call`** is the 1-based index of the model call within the turn (a tool loop makes several). Every model call of the turn consumes a
+  number, including one made without thinking, so the numbers a turn shows may have gaps. Frames can also be dropped under back-pressure
+  (the model stream is never slowed for you). Key on `model_call`, never on counting frames, and group the deltas of one call by it.
+- **`redacted`.** A block the provider redacted is reported as one frame with `redacted` set and an empty `text_delta`; show a placeholder
+  at most.
+- **Thinking text is untrusted.** It is model output that may restate the system prompt, tool results or other participants' messages, or
+  contain instructions or markup. Render it escaped (as plain text), never act on it, never feed it back as input or instructions, and do not
+  log it. Offer it only where the conversation's readers may see what the model considered.
+
+The reference adapter `channel-http` declares it for the e2e suite (section 18: `KUBECLAW_CHANNEL_DECLARE_THINKING`) and renders each frame
+as an SSE `thinking` event whose `text` is a JSON string. The conformance advisory `thinking_feature_honoured` is described in section 9.
+
 ## 7. Multiple sessions and routing
 
 An instance may have several live sessions (replicas, rolling updates). A reply to an Inbound goes to the session that sent that Inbound: every frame of that turn (Start, Chunks, Presence, End, including the flagged ones) targets it while it is live. Features are taken from the session that sent the Inbound (risk 148), so replicas of one instance should still declare the same features. If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped (they are live-only). Redact goes to the session that sent the Inbound (that session holds the stored copy), is live-only, and falls back to the current session if that session is gone. A duplicate Inbound is always answered, on the session the duplicate arrived on: with a Start and an End carrying `duplicate_delivery`, or with an End alone when the Start already went out; a replayed CANCEL is answered `nothing_to_cancel` instead. A revoked or cancelled session is never routed to. Multi-replica adapters are supported for solicited replies: reply routing no longer forces a single replica.
@@ -778,6 +808,7 @@ pass, and the report names what it needs:
 | `attachments_feature_honoured`, `consulted_links_feature_honoured` | the same reply carried an attachment ref / consulted link, only if you declared the feature | a message after the forced drop |
 | `tool_events_feature_honoured` | advisory: the same reply carried two `tool_failures` (the known code `tool_error` and the unknown code `future_code`), only if you declared `tool_events`; reported as a warning, never a failure | a message after the forced drop |
 | `tool_activity_feature_honoured` | advisory: only if you declared `tool_activity`; the harness sends a `STARTED` and a `FINISHED` `ToolActivityEvent` (with arguments and result text only for `DETAIL`) before the reply and expects the session to stay healthy and the End to be handled; reported as a warning, never a failure | a message after the forced drop |
+| `thinking_feature_honoured` | advisory: only if you declared `thinking`; the harness sends a text `ThinkingDelta` (its text is markup and an instruction, which you must render as inert text) and a redacted one before the reply and expects the session to stay healthy and the End to be handled; reported as a warning, never a failure | a message after the forced drop |
 | `reply_mode_feature_honoured` | advisory: only if you declared `FINAL` or `SUMMARY`; the harness delivers the reply as an `OutboundEnd` with no chunks even if you declared `streaming`; reported as a warning, never a failure | a message after the forced drop |
 | `approval_control_wellformed` | optional: only if you declared `approvals`; the harness sends one `ApprovalRequest`, and an APPROVE or DENY `Inbound` you answer with must carry a non-empty `approval_id`, a 64-hex `arguments_sha256` and no attachments (the harness answers it `no_pending_approval`) | an approval control from your adapter |
 | `idempotency_dedup` | the first message came back with the same key exactly once; a second copy of it, or a repeated fresh key, fails; FAILS at the end of the run if it was never resent | the first message, then its resend |
@@ -1482,6 +1513,7 @@ work with your adapter unchanged.
 | `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc, channel-local |
 | `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
 | `KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS`, `KUBECLAW_CHANNEL_DECLARE_PRESENCE` | declare `tool_events` / `presence`; only the exact value `true` declares them (default off). channel-http renders the End's `tool_failures` in the SSE `done` event as `"tool_failures": [{"tool","code","message"}]` (absent when empty) | no | channel-http |
+| `KUBECLAW_CHANNEL_DECLARE_THINKING` | declare `thinking` (`stream`); unset or any other value declares nothing. channel-http renders each `ThinkingDelta` as an SSE `thinking` event `{turn_id, model_call, text, redacted}`; `text` is data (a JSON string), never interpreted | no | channel-http |
 | `KUBECLAW_CHANNEL_DECLARE_REPLY_MODE`, `KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY` | declare `reply_mode` (`narrated`, `final` or `summary`) / `tool_activity` (`status` or `detail`); unset or any other value declares nothing. channel-http renders each `ToolActivityEvent` as an SSE `tool_activity` event `{turn_id, conversation, call_index, tool, phase, ok?, code?, arguments_json?, result_text?, ...}` (the detail fields only when the frame carries them). `POST /message` also accepts an optional `"kind": "direct" | "group"` that is sent as `Inbound.conversation_kind` | no | channel-http |
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 

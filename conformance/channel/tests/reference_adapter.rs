@@ -132,6 +132,7 @@ async fn run_reference_adapter_conformance(
     declare_tool_events: &str,
     declare_reply_mode: &str,
     declare_tool_activity: &str,
+    declare_thinking: &str,
 ) {
     let adapter_bin = reference_adapter_binary();
 
@@ -298,6 +299,7 @@ async fn run_reference_adapter_conformance(
         .env("KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS", declare_tool_events)
         .env("KUBECLAW_CHANNEL_DECLARE_REPLY_MODE", declare_reply_mode)
         .env("KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY", declare_tool_activity)
+        .env("KUBECLAW_CHANNEL_DECLARE_THINKING", declare_thinking)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -333,7 +335,22 @@ async fn run_reference_adapter_conformance(
     let all_events = parse_sse_events(&body);
     // `tool_activity` frames (the adapter renders them as their own SSE event, carrying a `phase`) are not part of the reply.
     let activity: Vec<_> = all_events.iter().filter(|e| e.get("phase").is_some()).cloned().collect();
-    let events: Vec<_> = all_events.iter().filter(|e| e.get("phase").is_none()).cloned().collect();
+    // `thinking` frames carry a `model_call`; likewise not part of the reply.
+    let thinking: Vec<_> = all_events.iter().filter(|e| e.get("model_call").is_some()).cloned().collect();
+    let events: Vec<_> =
+        all_events.iter().filter(|e| e.get("phase").is_none() && e.get("model_call").is_none()).cloned().collect();
+    if declare_thinking.is_empty() {
+        assert!(thinking.is_empty(), "nothing declared, no thinking rendered: {thinking:#?}");
+    } else {
+        assert_eq!(thinking.len(), 2, "a text frame and a redacted frame rendered: {thinking:#?}");
+        assert_eq!(thinking[0]["text"], kubeclaw_conformance_channel::HARNESS_THINKING_TEXT, "text is data, verbatim");
+        assert_eq!(thinking[0]["redacted"], false);
+        assert_eq!(thinking[1]["redacted"], true);
+        assert!(
+            report.passed.iter().any(|p| p == kubeclaw_conformance_channel::THINKING_NEGOTIATION),
+            "the advisory passes: {report:#?}"
+        );
+    }
     // A FINAL/SUMMARY declaration gets no chunks even from a streaming adapter.
     let end_only = declare_reply_mode == "final" || declare_reply_mode == "summary";
     let streaming = declare_streaming == "true" && !end_only;
@@ -362,6 +379,7 @@ async fn run_reference_adapter_conformance(
     }
     assert!(
         report.warnings.iter().all(|w| w.check != kubeclaw_conformance_channel::TOOL_ACTIVITY_NEGOTIATION
+            && w.check != kubeclaw_conformance_channel::THINKING_NEGOTIATION
             && w.check != kubeclaw_conformance_channel::REPLY_MODE_NEGOTIATION),
         "no advisory warning: {report:#?}"
     );
@@ -522,7 +540,7 @@ async fn run_reference_adapter_conformance(
 /// `OutboundEnd`.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_true() {
-    run_reference_adapter_conformance("true", "true", "false", "", "").await;
+    run_reference_adapter_conformance("true", "true", "false", "", "", "").await;
 }
 
 /// Check 3, non-streaming half: the adapter declares `streaming: false`, so
@@ -531,32 +549,39 @@ async fn reference_http_adapter_conforms_streaming_true() {
 /// final message from that single message.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_false() {
-    run_reference_adapter_conformance("false", "true", "false", "", "").await;
+    run_reference_adapter_conformance("false", "true", "false", "", "", "").await;
 }
 
 /// The old-adapter case: neither rich feature declared. The harness must send
 /// none (`rich_extras_for`), and the adapter must render none.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_the_rich_features_undeclared() {
-    run_reference_adapter_conformance("true", "false", "false", "", "").await;
+    run_reference_adapter_conformance("true", "false", "false", "", "", "").await;
 }
 
 /// The typed-tool-failures vehicle: the adapter declares `tool_events`, the harness's reply End carries two failures (one
 /// with an unknown code), the adapter renders them verbatim and the advisory passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_tool_events_declared() {
-    run_reference_adapter_conformance("true", "true", "true", "", "").await;
+    run_reference_adapter_conformance("true", "true", "true", "", "", "").await;
 }
 
 /// The channel-output vehicle: the adapter declares `final` and `status` tool activity; the harness sends STARTED/FINISHED frames and a
 /// chunk-less End, the adapter renders the frames as their own events and the End alone as the reply, and both advisories pass.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_final_reply_and_status_activity_declared() {
-    run_reference_adapter_conformance("true", "true", "false", "final", "status").await;
+    run_reference_adapter_conformance("true", "true", "false", "final", "status", "").await;
 }
 
 /// As above with `summary` and `detail`.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_summary_reply_and_detail_activity_declared() {
-    run_reference_adapter_conformance("true", "true", "false", "summary", "detail").await;
+    run_reference_adapter_conformance("true", "true", "false", "summary", "detail", "").await;
+}
+
+/// The thinking vehicle: the adapter declares `stream`; the harness sends a text and a redacted `ThinkingDelta` before the reply, the
+/// adapter renders them as their own `thinking` events (the text as data) and the advisory passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_with_thinking_declared() {
+    run_reference_adapter_conformance("true", "true", "false", "", "", "stream").await;
 }
