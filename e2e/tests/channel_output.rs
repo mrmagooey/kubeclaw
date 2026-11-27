@@ -247,8 +247,9 @@ fn assistant_texts(history: &[(String, String)]) -> Vec<String> {
     history.iter().filter(|(r, _)| r == "assistant").map(|(_, t)| t.clone()).collect()
 }
 
+/// Assistant rows only: the scripted user prompt itself contains the interim text.
 fn has_text(history: &[(String, String)], needle: &str) -> bool {
-    history.iter().any(|(_, t)| t.contains(needle))
+    history.iter().any(|(role, t)| role == "assistant" && t.contains(needle))
 }
 
 #[test]
