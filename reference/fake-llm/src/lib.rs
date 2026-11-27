@@ -32,7 +32,7 @@
 //! - `NARRATE_CALL_TOOL:<text>|<name>:<json args>` -- the reply is a text block `<text>` and then a `tool_use` block for that tool (a
 //!   call that narrates before using a tool; channel-output e2e uses it to make an interim text a `final` or `summary` reply mode
 //!   withholds). After the result arrives the ordinary tool-result rule answers.
-//! - `THINK:<text>|<rest>` -- the reply is a `thinking` content block (streamed as two `thinking_delta`s and a `signature_delta`
+//! - `THINK:<text>|<rest>` -- the reply is a `thinking` content block (streamed as one or more `thinking_delta`s and a `signature_delta`
 //!   whose value is `fakesig-` plus a hash of `<text>`) BEFORE the reply `<rest>` would give (`<rest>` may be any other directive, e.g.
 //!   `CALL_TOOL:...`). `REDACTED_THINK|<rest>` emits a `redacted_thinking` block with the fixed data `fake-redacted-data`. Only when the
 //!   request body carries `thinking` AND the request is not a tool-result follow-up; otherwise the directive prefix is dropped and the
@@ -42,7 +42,11 @@
 //!   message just before it, a leading `thinking` block with the signature this fake computes for its text (or a `redacted_thinking`
 //!   block with the fixed data); anything else is a `400` with an Anthropic-style `invalid_request_error` body, as the real API does
 //!   for a tool loop whose thinking block was not passed back unchanged. (Stateless: a tool turn that was never given a thinking block
-//!   is rejected too, which is what the real API does when thinking is on; the coordinator drops `thinking` for such loops.)
+//!   is rejected too, which is what the real API does when thinking is on; the coordinator drops `thinking` for such loops. A second
+//!   chained tool round in a thinking-enabled loop is not scriptable: fake-llm only ever emits a block on the opening call, so the next
+//!   follow-up would be rejected by this strict check.)
+//!   Positive control: when the check PASSED on a verified leading block, the ordinary tool-result answer `tool result received: <r>`
+//!   reads `tool result received (thinking passed back): <r>` instead (only then; every other reply is unchanged).
 //! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
@@ -661,10 +665,17 @@ pub fn decide_reply_with_thinking(
     messages: &[WireMessage],
     thinking_requested: bool,
 ) -> Result<ScriptedReply, String> {
+    let verified = passback_state(messages, thinking_requested) == PassBack::Verified;
+    let mark = |r: ScriptedReply| match r {
+        ScriptedReply::Text(t) if verified && t.starts_with("tool result received:") => {
+            ScriptedReply::Text(t.replacen("tool result received:", "tool result received (thinking passed back):", 1))
+        }
+        other => other,
+    };
     match strip_think_directive(messages)? {
-        None => decide_reply(system, messages),
+        None => decide_reply(system, messages).map(mark),
         Some((block, rewritten)) => {
-            let rest = decide_reply(system, &rewritten)?;
+            let rest = mark(decide_reply(system, &rewritten)?);
             if thinking_requested && !last_message_has_tool_result(messages) {
                 Ok(ScriptedReply::Thinking { block, rest: Box::new(rest) })
             } else {
@@ -674,15 +685,24 @@ pub fn decide_reply_with_thinking(
     }
 }
 
-/// The pass-back rule (see the module docs): `Err(message)` when `thinking` is requested, the request ends in a tool result and the
-/// assistant message before it does not start with a valid thinking or redacted-thinking block.
-pub fn check_thinking_passback(messages: &[WireMessage], thinking_requested: bool) -> Result<(), String> {
+/// The outcome of the pass-back rule for a request.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PassBack {
+    /// `thinking` is not requested, or the request does not end in a tool result after an assistant message.
+    NotApplicable,
+    /// The assistant message before the tool result starts with an intact thinking or redacted-thinking block.
+    Verified,
+    /// It does not; the message is the error text.
+    Rejected(String),
+}
+
+pub fn passback_state(messages: &[WireMessage], thinking_requested: bool) -> PassBack {
     if !thinking_requested || !last_message_has_tool_result(messages) {
-        return Ok(());
+        return PassBack::NotApplicable;
     }
     let run = messages.iter().rev().take_while(|m| m.role == "user").count();
     let Some(assistant) = messages.len().checked_sub(run + 1).map(|i| &messages[i]).filter(|m| m.role == "assistant") else {
-        return Ok(());
+        return PassBack::NotApplicable;
     };
     let first = blocks_of(&assistant.content).first();
     let ok = match first.and_then(|b| b.get("type").and_then(Value::as_str)) {
@@ -696,9 +716,17 @@ pub fn check_thinking_passback(messages: &[WireMessage], thinking_requested: boo
         _ => false,
     };
     if ok {
-        Ok(())
+        PassBack::Verified
     } else {
-        Err("messages.assistant.content.0: when `thinking` is enabled, the final assistant message of a tool loop must start with its unmodified thinking or redacted_thinking block".to_string())
+        PassBack::Rejected("messages.assistant.content.0: when `thinking` is enabled, the final assistant message of a tool loop must start with its unmodified thinking or redacted_thinking block".to_string())
+    }
+}
+
+/// The pass-back rule (see the module docs): `Err(message)` when it is `Rejected`.
+pub fn check_thinking_passback(messages: &[WireMessage], thinking_requested: bool) -> Result<(), String> {
+    match passback_state(messages, thinking_requested) {
+        PassBack::Rejected(m) => Err(m),
+        _ => Ok(()),
     }
 }
 
@@ -2253,18 +2281,67 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_pass_back_marks_the_tool_result_answer_and_nothing_else_does() {
+        let tu = json!({"type":"tool_use","id":"toolu_fake_01","name":"http_get","input":{}});
+        let good = json!({"type":"thinking","thinking":"hm","signature":thinking_signature("hm")});
+        let convo = |assistant: Value| {
+            vec![
+                wm("user", json!("THINK:hm|CALL_TOOL:http_get:{}")),
+                wm("assistant", assistant),
+                wm("user", json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"ok"}])),
+            ]
+        };
+        let marked = decide_reply_with_thinking(None, &convo(json!([good, tu.clone()])), true).unwrap();
+        assert_eq!(marked, ScriptedReply::Text("tool result received (thinking passed back): ok".into()));
+        // without thinking requested, or without a block, the ordinary answer is unchanged
+        let plain = decide_reply_with_thinking(None, &convo(json!([tu.clone()])), false).unwrap();
+        assert_eq!(plain, ScriptedReply::Text("tool result received: ok".into()));
+        let none = decide_reply_with_thinking(None, &convo(json!([tu])), true).unwrap();
+        assert_eq!(none, ScriptedReply::Text("tool result received: ok".into()));
+    }
+
+    #[test]
     fn a_streamed_thinking_reply_has_deltas_a_signature_and_shifts_the_following_block_indices() {
         let r = decide_reply_with_thinking(None, &think_convo("THINK:abcd|NARRATE_CALL_TOOL:hm|http_get:{\"a\":1}"), true).unwrap();
-        let ev = streaming_events("m", &r, 1);
-        let dump: Vec<String> = ev.iter().map(|e| format!("{e:?}")).collect();
-        let all = dump.join("\n");
-        assert!(all.contains("thinking_delta") && all.contains("signature_delta"), "{all}");
-        assert!(all.contains(&thinking_signature("abcd")));
-        // thinking at 0, text at 1, tool_use at 2
-        assert!(all.contains("\\\"index\\\":2") || all.contains("\"index\":2"), "{all}");
+        let collect = |r: &ScriptedReply| {
+            let mut seen: Vec<(String, u64, String)> = Vec::new();
+            let mut raw: Vec<Value> = Vec::new();
+            push_reply(
+                &mut |name: &'static str, data: Value| {
+                    let kind = data["content_block"]["type"].as_str().or(data["delta"]["type"].as_str()).unwrap_or("").to_string();
+                    seen.push((name.to_string(), data["index"].as_u64().unwrap_or(99), kind));
+                    raw.push(data);
+                },
+                r,
+                0,
+            );
+            (seen, raw)
+        };
+        let t = |n: &str, i: u64, k: &str| (n.to_string(), i, k.to_string());
+        let (seen, raw) = collect(&r);
+        assert_eq!(raw[0]["content_block"]["thinking"], "");
+        assert_eq!(raw[3]["delta"]["signature"], thinking_signature("abcd"));
+        let want = vec![
+            t("content_block_start", 0, "thinking"),
+            t("content_block_delta", 0, "thinking_delta"),
+            t("content_block_delta", 0, "thinking_delta"),
+            t("content_block_delta", 0, "signature_delta"),
+            t("content_block_stop", 0, ""),
+            t("content_block_start", 1, "text"),
+            t("content_block_delta", 1, "text_delta"),
+            t("content_block_stop", 1, ""),
+            t("content_block_start", 2, "tool_use"),
+            t("content_block_delta", 2, "input_json_delta"),
+            t("content_block_delta", 2, "input_json_delta"),
+            t("content_block_stop", 2, ""),
+        ];
+        assert_eq!(seen, want);
         let r = decide_reply_with_thinking(None, &think_convo("REDACTED_THINK|x"), true).unwrap();
-        let all = format!("{:?}", streaming_events("m", &r, 1));
-        assert!(all.contains("redacted_thinking") && all.contains(FAKE_REDACTED_DATA));
+        let (seen, raw) = collect(&r);
+        assert_eq!(seen[0], t("content_block_start", 0, "redacted_thinking"));
+        assert_eq!(raw[0]["content_block"]["data"], FAKE_REDACTED_DATA);
+        assert_eq!(seen[1], t("content_block_stop", 0, ""));
+        assert_eq!(seen[2], t("content_block_start", 1, "text"));
     }
 
     #[test]

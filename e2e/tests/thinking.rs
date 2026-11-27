@@ -35,7 +35,9 @@ const ADMIN_PW: &str = "thinking-admin-pw-1";
 const ATTESTED_TYPE: &str = "http-attested";
 const BUDGET_ENV: &str = "KUBECLAW_THINKING_BUDGET_TOKENS";
 const BUDGET: &str = "1024";
-const PLAIN_CALL: &str = "CALL_TOOL:http_get:{\"path\":\"/get\"}";
+/// fake-llm's positive control: the follow-up answer when it verified the thinking block of the assistant message it was given.
+const PASSED_BACK: &str = "tool result received (thinking passed back):";
+const THINK_CALL: &str = "THINK:plan the http call|CALL_TOOL:http_get:{\"path\":\"/get\"}";
 
 /// The value of an env var on the live coordinator Deployment ("" when absent).
 fn live_env(name: &str) -> Result<String> {
@@ -227,6 +229,9 @@ fn parse_named(body: &str) -> Vec<(Option<String>, Value)> {
             out.push((name, v));
         }
     }
+    // No silent drops: every `event:` block in the body parsed (the default message events have no name line).
+    let named = body.split("\n\n").filter(|b| b.lines().any(|l| l.starts_with("event:"))).count();
+    assert_eq!(out.iter().filter(|(n, _)| n.is_some()).count(), named, "an SSE event block did not parse: {body}");
     out
 }
 
@@ -252,6 +257,10 @@ fn thinking_text(frames: &[&Value], model_call: u64) -> String {
 
 /// Thinking text must be nowhere in the reply stream, the End or History (assistant rows and user rows alike).
 fn assert_no_thinking_text_outside_frames(events: &[(Option<String>, Value)], history: &[(String, String)], needle: &str) {
+    assert!(
+        history.iter().any(|(role, t)| role == "assistant" && !t.is_empty()),
+        "History has no assistant row to check (the check would pass vacuously): {history:?}"
+    );
     for (name, v) in events {
         if name.as_deref() != Some("thinking") {
             assert!(!v.to_string().contains(needle), "thinking text in a non-thinking event {name:?}: {v}");
@@ -270,7 +279,8 @@ fn thinking_frames_follow_the_operator_cap_the_declaration_and_the_clamps() -> R
     let _ring = shared_ring();
     preconditions()?;
     // Snapshot BEFORE the guard exists and before anything changes, then guard first so a failure below still restores.
-    let _restore = RestoreBudget { original: Some(live_env(BUDGET_ENV)?).filter(|v| !v.is_empty()) };
+    // A value equal to this test's own is a killed earlier run's leftover: restore to unset, not to it.
+    let _restore = RestoreBudget { original: Some(live_env(BUDGET_ENV)?).filter(|v| !v.is_empty() && v != BUDGET) };
     ensure_coordinator_env(Some(BUDGET))?;
     let stream = || Some(json!({"thinking_max": "stream"}));
 
@@ -295,8 +305,11 @@ fn thinking_frames_follow_the_operator_cap_the_declaration_and_the_clamps() -> R
         assert_eq!(done_text(&events)?, "echo: hello");
 
         // (e) THINK: + a tool call: fake-llm answers 400 to the second request unless the stored block was passed back unchanged.
-        let (conv, events) = env.turn(&format!("THINK:plan the http call|{PLAIN_CALL}"), Some("direct"))?;
-        assert!(done_text(&events)?.starts_with("tool result received:"), "the tool turn completes and its reply arrives: {events:?}");
+        let (conv, events) = env.turn(THINK_CALL, Some("direct"))?;
+        assert!(
+            done_text(&events)?.starts_with(PASSED_BACK),
+            "the tool turn completes and fake-llm confirms the stored block came back verified: {events:?}"
+        );
         let frames = thinking(&events);
         assert_eq!(thinking_text(&frames, 1), "plan the http call", "{events:?}");
         assert!(frames.iter().all(|f| f["model_call"] == json!(1)), "the second call (scripted without thinking) shows none: {frames:?}");
@@ -315,6 +328,10 @@ fn thinking_frames_follow_the_operator_cap_the_declaration_and_the_clamps() -> R
         let (_conv, events) = env.turn("THINK:undeclared thoughts|hello", Some("direct"))?;
         assert!(thinking(&events).is_empty(), "an undeclared adapter gets none: {events:?}");
         assert_eq!(done_text(&events)?, "echo: hello");
+        // Thinking is still generated (and stored and passed back) for the tool loop; only the frames are suppressed.
+        let (_conv, events) = env.turn(THINK_CALL, Some("direct"))?;
+        assert!(thinking(&events).is_empty(), "{events:?}");
+        assert!(done_text(&events)?.starts_with(PASSED_BACK), "thinking was active while its frames were suppressed: {events:?}");
     }
 
     // (d) an unverified instance (verification none) never receives thinking.

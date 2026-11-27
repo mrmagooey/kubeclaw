@@ -146,3 +146,7 @@ crates/proto/proto/kubeclaw/channel/v1/channel.proto thinking
 reference/channel-http/* thinking
 reference/fake-llm/* thinking
 conformance/* thinking
+crates/coordinator/src/llm/* thinking
+crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
+crates/coordinator/src/admin/* thinking
+crates/coordinator/src/turn/agent/* thinking
