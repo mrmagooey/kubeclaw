@@ -1,0 +1,740 @@
+//! `GET /admin/volumes`, `PUT|GET|DELETE /admin/volumes/:name`, `GET|DELETE /admin/volumes/:name/instances` and
+//! `DELETE /admin/volumes/:name/instances/:id` (docs/specs/2026-11-26-v2-managed-volumes.md V3, V14). Permission `admin:volumes` (read for
+//! GET, admin for the rest). Also the `volumes` declaration rules of tool and sandbox manifests (V4, V16): [`check_decls`] (no database)
+//! and [`resolve_decls`] (class lookup, deployment read-only).
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use kubeclaw_policy::Verb;
+use kubeclaw_store::volume::{
+    self, ClassDeleteError, ClassPutError, ClassPutOutcome, VolumeClass, VolumeDecl, VolumeRow,
+};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::error::AdminError;
+use super::pagination::{ts_id_key, AdminQuery, Page, PageQuery};
+use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+
+pub const RESOURCE: &str = "admin:volumes";
+
+/// The default `idle_days` of a principal or conversation class (V3).
+pub const DEFAULT_IDLE_DAYS: u32 = 30;
+pub const MIN_SIZE_MIB: u64 = 64;
+/// The most `volumes` a manifest may declare (V4).
+pub const MAX_DECLS: usize = 4;
+/// The longest mount path (bytes).
+pub const MAX_PATH_BYTES: usize = 255;
+
+/// The label a coordinator-created PVC carries; an operator claim carrying it is refused (V3).
+pub const VOLUME_LABEL: &str = "kubeclaw.io/volume";
+
+pub(crate) fn invalid(field: &str, message: impl Into<String>) -> AdminError {
+    AdminError::bad_request("invalid_volume", message).with_field(field)
+}
+
+/// The class name shape (the sandbox name regex).
+pub fn is_class_name(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_' || *c == b'-')
+}
+
+// ---------- manifest declarations ----------
+
+/// Paths a mount may be neither equal to nor under (V4): scratch, shared memory, the exec install, the token files, the workspace and
+/// the pseudo filesystems. `/work` is added for tools; a sandbox may use `/work` exactly.
+fn reserved_prefixes() -> Vec<&'static str> {
+    // `/var/run/kubeclaw/{token,delegation,identity}` live under one directory; `/run` is the same directory on most images.
+    let token_dir = crate::jobs::TOOL_TOKEN_MOUNT_PATH
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("/var/run/kubeclaw");
+    let mut v = vec![
+        "/tmp",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/.kubeclaw",
+        "/workspace",
+        "/run/kubeclaw",
+    ];
+    v.push(token_dir);
+    v
+}
+
+fn is_under(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Shape and conflicts of a `volumes` list that need no database (V4): count, class names, path rules, distinct classes and paths.
+/// `sandbox` lets `/work` through exactly. Returns the first problem as `(field, message)`.
+pub fn check_decls(decls: &[VolumeDecl], sandbox: bool) -> Result<(), (String, String)> {
+    let err = |i: usize, f: &str, m: String| Err((format!("volumes[{i}].{f}"), m));
+    if decls.len() > MAX_DECLS {
+        return Err((
+            "volumes".into(),
+            format!(
+                "volumes lists {} entries; at most {MAX_DECLS} are allowed",
+                decls.len()
+            ),
+        ));
+    }
+    let reserved = reserved_prefixes();
+    for (i, d) in decls.iter().enumerate() {
+        if !is_class_name(&d.class) {
+            return err(
+                i,
+                "class",
+                format!("class {:?} is not a valid volume class name", d.class),
+            );
+        }
+        if d.path == "/" {
+            return err(i, "path", "path must not be \"/\"".into());
+        }
+        if !super::sandbox_routes::is_command_path(&d.path) {
+            return err(
+                i,
+                "path",
+                format!("path {:?} must be absolute and normalised: no whitespace, control or invisible characters, trailing slash, or empty, `.` or `..` segment", d.path),
+            );
+        }
+        if d.path.len() > MAX_PATH_BYTES {
+            return err(i, "path", format!("path is {} bytes; at most {MAX_PATH_BYTES} are allowed", d.path.len()));
+        }
+        if let Some(r) = reserved.iter().find(|r| r.strip_prefix(d.path.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
+            return err(i, "path", format!("path {:?} is a parent of {r}, which the Job already uses", d.path));
+        }
+        if let Some(r) = reserved.iter().find(|r| is_under(&d.path, r)) {
+            return err(
+                i,
+                "path",
+                format!(
+                    "path {:?} is equal to or under {r}, which the Job already uses",
+                    d.path
+                ),
+            );
+        }
+        if is_under(&d.path, "/work") && !(sandbox && d.path == "/work") {
+            let why = if sandbox {
+                "a sandbox may use /work exactly, not a path under it"
+            } else {
+                "/work is the sandbox work directory"
+            };
+            return err(
+                i,
+                "path",
+                format!("path {:?} is not allowed: {why}", d.path),
+            );
+        }
+        for (j, o) in decls.iter().enumerate().take(i) {
+            if o.class == d.class {
+                return err(
+                    i,
+                    "class",
+                    format!(
+                        "class {:?} is listed twice (volumes[{j}] and volumes[{i}])",
+                        d.class
+                    ),
+                );
+            }
+            if o.path == d.path {
+                return err(
+                    i,
+                    "path",
+                    format!(
+                        "path {:?} is listed twice (volumes[{j}] and volumes[{i}])",
+                        d.path
+                    ),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Class-aware rules (V4, V16), after [`check_decls`]: every class is registered; a deployment class is mounted read-only (an explicit
+/// `read_only: false` is refused, the stored form says `true`); a `parallel_safe` tool may not mount a writable volume. Returns the
+/// normalised list.
+pub fn resolve_decls(
+    decls: &[VolumeDecl],
+    classes: &[VolumeClass],
+    parallel_safe: bool,
+) -> Result<Vec<VolumeDecl>, (String, String)> {
+    let mut out = Vec::with_capacity(decls.len());
+    for (i, d) in decls.iter().enumerate() {
+        let Some(c) = classes.iter().find(|c| c.name == d.class) else {
+            return Err((
+                format!("volumes[{i}].class"),
+                format!(
+                    "no volume class named {:?}; register it with PUT /admin/volumes/{}",
+                    d.class, d.class
+                ),
+            ));
+        };
+        let mut d = d.clone();
+        if c.scope == "deployment" {
+            if d.read_only == Some(false) {
+                return Err((
+                    format!("volumes[{i}].read_only"),
+                    format!("class {:?} is a deployment class, which is always mounted read-only; remove read_only or set it true", d.class),
+                ));
+            }
+            d.read_only = Some(true);
+        } else if parallel_safe && d.read_only != Some(true) {
+            return Err((
+                format!("volumes[{i}].read_only"),
+                format!("a parallel_safe tool may not mount the writable volume {:?} (two parallel calls would wait on each other); set read_only true or drop parallel_safe", d.class),
+            ));
+        }
+        out.push(d);
+    }
+    Ok(out)
+}
+
+/// `(class, scope)` of the classes a manifest was validated against: the store re-checks them under the class lock.
+pub fn scopes_of(classes: &[VolumeClass]) -> Vec<(String, String)> {
+    classes.iter().map(|c| (c.name.clone(), c.scope.clone())).collect()
+}
+
+/// Maps a guarded manifest put's refusal to the admin error, shared by the tool and sandbox routes.
+pub fn put_error(e: kubeclaw_store::registry::PutToolError, what: &str) -> AdminError {
+    use kubeclaw_store::registry::PutToolError as E;
+    match e {
+        E::NeedsVolumesAdmin(_) => AdminError::forbidden(RESOURCE, Verb::Admin),
+        E::UnknownVolumeClass(c) => invalid("volumes", format!("no volume class named {c:?}")),
+        E::ScopeChanged(c) => invalid("volumes", format!("the volume class {c:?} changed while the manifest was checked; retry")),
+        E::Db(e) => {
+            tracing::error!(error = %e, "{what} put failed");
+            AdminError::internal()
+        }
+    }
+}
+
+/// The classes a manifest names that exist, for [`resolve_decls`].
+pub async fn load_classes(
+    pool: &sqlx::PgPool,
+    decls: &[VolumeDecl],
+) -> Result<Vec<VolumeClass>, AdminError> {
+    if decls.is_empty() {
+        return Ok(Vec::new());
+    }
+    volume::classes_named(pool, &volume::declared_classes(decls))
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "volume class lookup failed");
+            AdminError::internal()
+        })
+}
+
+/// Whether the caller may name volume classes a stored manifest did not (V4): `admin` on `admin:volumes`. A refusal is `false`, never an
+/// error; the store compares with the pre-image inside the manifest's locked transaction and turns a `false` into
+/// `NeedsVolumesAdmin`.
+pub async fn may_add_classes(
+    state: &AdminState,
+    principal: kubeclaw_store::PrincipalId,
+) -> Result<bool, AdminError> {
+    match require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.status == StatusCode::FORBIDDEN => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+// ---------- class routes ----------
+
+fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass, AdminError> {
+    let mut c: VolumeClass = serde_json::from_value(body.clone()).map_err(|e| {
+        AdminError::bad_request(
+            "invalid_volume",
+            format!("the volume class does not parse: {e}"),
+        )
+    })?;
+    if !is_class_name(&c.name) {
+        return Err(invalid("name", format!("name {:?} must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit", c.name)));
+    }
+    if !volume::SCOPES.contains(&c.scope.as_str()) {
+        return Err(invalid(
+            "scope",
+            "scope must be \"deployment\", \"principal\" or \"conversation\"",
+        ));
+    }
+    if c.description.chars().count() > 1000 {
+        return Err(invalid(
+            "description",
+            "description must be at most 1000 characters",
+        ));
+    }
+    if c.storage_class
+        .as_deref()
+        .is_some_and(|s| !super::sandbox_routes::is_dns1123_subdomain(s))
+    {
+        return Err(invalid(
+            "storage_class",
+            "storage_class must be a DNS-1123 subdomain (a StorageClass name)",
+        ));
+    }
+    if c.scope == "deployment" {
+        let Some(claim) = c.claim.as_deref() else {
+            return Err(invalid("claim", "a deployment class requires claim: the name of the operator's existing PersistentVolumeClaim"));
+        };
+        if !super::sandbox_routes::is_dns1123_subdomain(claim) {
+            return Err(invalid(
+                "claim",
+                format!("claim {claim:?} is not a valid PersistentVolumeClaim name"),
+            ));
+        }
+        if claim.starts_with("kc-vol-") {
+            return Err(invalid("claim", "claim must not start with \"kc-vol-\": that prefix is reserved for volumes the coordinator creates"));
+        }
+        for (field, set) in [
+            ("size_mib", c.size_mib.is_some()),
+            ("storage_class", c.storage_class.is_some()),
+            ("idle_days", c.idle_days.is_some()),
+        ] {
+            if set {
+                return Err(invalid(
+                    field,
+                    format!(
+                        "a deployment class takes no {field}: it mounts the operator's own claim"
+                    ),
+                ));
+            }
+        }
+    } else {
+        if c.claim.is_some() {
+            return Err(invalid("claim", "claim is only for a deployment class"));
+        }
+        let Some(size) = c.size_mib else {
+            return Err(invalid("size_mib", "size_mib is required"));
+        };
+        if !(MIN_SIZE_MIB..=ceiling).contains(&u64::from(size)) {
+            return Err(invalid("size_mib", format!("size_mib {size} must be between {MIN_SIZE_MIB} and the operator ceiling {ceiling}")));
+        }
+        match c.idle_days {
+            None => c.idle_days = Some(DEFAULT_IDLE_DAYS),
+            Some(d) if !(1..=365).contains(&d) => {
+                return Err(invalid(
+                    "idle_days",
+                    format!("idle_days {d} must be between 1 and 365"),
+                ))
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(c)
+}
+
+/// V3: the operator's claim exists, can be mounted by concurrent pods and is not one of ours. Fail closed without a runner.
+async fn check_claim(state: &AdminState, claim: &str) -> Result<(), AdminError> {
+    let unavailable = || {
+        AdminError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "volumes_unavailable",
+            "the coordinator cannot reach Kubernetes to check the claim (managed volumes are not available here); try again later",
+        )
+        .with_field("claim")
+    };
+    let Some(jobs) = &state.jobs else {
+        return Err(unavailable());
+    };
+    let info = match jobs.volume_claim_info(claim).await {
+        Ok(i) => i,
+        Err(e) => {
+            tracing::warn!(error = %e, claim, "volume claim lookup failed");
+            return Err(unavailable());
+        }
+    };
+    let Some(info) = info else {
+        return Err(invalid(
+            "claim",
+            format!("no PersistentVolumeClaim named {claim:?} in the coordinator's namespace"),
+        ));
+    };
+    if !info
+        .access_modes
+        .iter()
+        .any(|m| m == "ReadOnlyMany" || m == "ReadWriteMany")
+    {
+        return Err(invalid(
+            "claim",
+            format!("claim {claim:?} has access modes {:?}; a deployment class needs ReadOnlyMany or ReadWriteMany (a ReadWriteOnce claim cannot be mounted by concurrent pods)", info.access_modes),
+        ));
+    }
+    if info.labels.contains_key(VOLUME_LABEL) {
+        return Err(invalid("claim", format!("claim {claim:?} carries the {VOLUME_LABEL} label: it is a coordinator-managed volume, not an operator claim")));
+    }
+    Ok(())
+}
+
+pub async fn put_volume_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    AdminJson(body): AdminJson<serde_json::Value>,
+) -> Result<Response, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
+    let class = validate_class(&body, state.volume_max_mib)?;
+    if class.name != name {
+        return Err(invalid(
+            "name",
+            format!(
+                "URL name {name:?} does not match class name {:?}",
+                class.name
+            ),
+        ));
+    }
+    if let Some(claim) = &class.claim {
+        check_claim(&state, claim).await?;
+    }
+    let outcome = match volume::put_class(&state.pool, &class).await {
+        Ok(o) => o,
+        Err(ClassPutError::Immutable { field, instances }) => {
+            return Err(AdminError::conflict(
+                "volume_immutable",
+                format!("{field} cannot change while the class has {instances} instance(s); delete them first (DELETE /admin/volumes/{name}/instances)"),
+            )
+            .with_field(field));
+        }
+        Err(ClassPutError::Db(e)) => {
+            tracing::error!(error = %e, "volume class put failed");
+            return Err(AdminError::internal());
+        }
+    };
+    let status = match outcome {
+        ClassPutOutcome::Created => StatusCode::CREATED,
+        ClassPutOutcome::Updated => StatusCode::OK,
+    };
+    tracing::info!(
+        admin = %principal.0, kind = "volume", name = %class.name, action = "put",
+        outcome = if status == StatusCode::CREATED { "created" } else { "updated" },
+        scope = %class.scope, size_mib = ?class.size_mib, claim = ?class.claim, "admin volume class put"
+    );
+    let stored = volume::get_class(&state.pool, &class.name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(AdminError::internal)?;
+    Ok((status, Json(stored)).into_response())
+}
+
+pub async fn get_volume_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<VolumeClass>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
+    volume::get_class(&state.pool, &name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .map(Json)
+        .ok_or_else(|| AdminError::not_found(format!("no volume class named `{name}`")))
+}
+
+pub async fn list_volumes_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<VolumeClass>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
+    let page = page.resolve()?;
+    let all = volume::list_classes(&state.pool)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    Ok(Json(Page::from_all(all, &page, |c| vec![c.name.clone()])))
+}
+
+pub async fn delete_volume_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
+    match volume::delete_class(&state.pool, &name).await {
+        Ok(true) => {
+            tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete", "admin volume class delete");
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Ok(false) => Err(AdminError::not_found(format!("no volume class named `{name}`"))),
+        Err(ClassDeleteError::Referenced(by)) => Err(AdminError::conflict(
+            "volume_in_use",
+            format!("the class is named by {}; remove it from their volumes first", by.join(", ")),
+        )),
+        Err(ClassDeleteError::HasInstances(n)) => Err(AdminError::conflict(
+            "volume_has_instances",
+            format!("the class has {n} instance(s); delete them first (DELETE /admin/volumes/{name}/instances) and wait until their PVCs are gone"),
+        )),
+        Err(ClassDeleteError::Db(e)) => {
+            tracing::error!(error = %e, "volume class delete failed");
+            Err(AdminError::internal())
+        }
+    }
+}
+
+// ---------- instance routes ----------
+
+#[derive(serde::Serialize)]
+pub struct InstanceView {
+    id: Uuid,
+    class: String,
+    scope: String,
+    principal: Uuid,
+    conversation_id: Option<Uuid>,
+    pvc_name: String,
+    size_mib: i32,
+    state: String,
+    stop_reason: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+    last_used_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl From<VolumeRow> for InstanceView {
+    fn from(r: VolumeRow) -> Self {
+        Self {
+            id: r.id,
+            class: r.class,
+            scope: r.scope,
+            principal: r.principal,
+            conversation_id: r.conversation_id,
+            pvc_name: r.pvc_name,
+            size_mib: r.size_mib,
+            state: r.state,
+            stop_reason: r.stop_reason,
+            created_at: r.created_at,
+            last_used_at: r.last_used_at,
+        }
+    }
+}
+
+async fn require_class(state: &AdminState, name: &str) -> Result<VolumeClass, AdminError> {
+    volume::get_class(&state.pool, name)
+        .await
+        .map_err(|_| AdminError::internal())?
+        .ok_or_else(|| AdminError::not_found(format!("no volume class named `{name}`")))
+}
+
+pub async fn list_instances_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    AdminQuery(page): AdminQuery<PageQuery>,
+) -> Result<Json<Page<InstanceView>>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
+    let page = page.resolve()?;
+    require_class(&state, &name).await?;
+    let rows = volume::instances(&state.pool, &name)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    let items: Vec<InstanceView> = rows.into_iter().map(InstanceView::from).collect();
+    Ok(Json(Page::from_all(items, &page, |v| {
+        ts_id_key(v.created_at, v.id)
+    })))
+}
+
+/// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.
+pub async fn delete_instances_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
+    require_class(&state, &name).await?;
+    let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
+        .await
+        .map_err(|_| AdminError::internal())?;
+    tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete_instances", marked = rows.len(), "admin volume instances erase");
+    Ok(Json(json!({ "erasing": rows.len() })))
+}
+
+/// `DELETE /admin/volumes/:name/instances/:id`: one instance -> `erasing` (`operator`); idempotent (an already erasing row is 204).
+pub async fn delete_instance_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path((name, id)): Path<(String, String)>,
+) -> Result<StatusCode, AdminError> {
+    let principal = authenticated_principal(&state, &headers).await?;
+    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
+    let id = Uuid::parse_str(&id).map_err(|_| {
+        AdminError::bad_request("invalid_id", "the instance id must be a UUID").with_field("id")
+    })?;
+    let row = volume::get_instance(&state.pool, id)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    let Some(row) = row.filter(|r| r.class == name) else {
+        return Err(AdminError::not_found(format!(
+            "no instance `{id}` of volume class `{name}`"
+        )));
+    };
+    volume::mark_erasing(&state.pool, row.id, "operator")
+        .await
+        .map_err(|_| AdminError::internal())?;
+    tracing::info!(admin = %principal.0, kind = "volume", name = %name, instance = %id, action = "delete_instance", "admin volume instance erase");
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn d(class: &str, path: &str) -> VolumeDecl {
+        VolumeDecl {
+            class: class.into(),
+            path: path.into(),
+            read_only: None,
+        }
+    }
+
+    #[test]
+    fn paths() {
+        for ok in [
+            "/data",
+            "/mnt/cache",
+            "/var/lib/x",
+            "/workspacex",
+            "/tmpx",
+            "/devx",
+        ] {
+            assert!(check_decls(&[d("c", ok)], false).is_ok(), "{ok}");
+        }
+        for bad in [
+            "/",
+            "data",
+            "/data/",
+            "/a//b",
+            "/a/./b",
+            "/a/../b",
+            "/tmp",
+            "/tmp/x",
+            "/dev/shm",
+            "/dev/shm/x",
+            "/.kubeclaw",
+            "/.kubeclaw/exec",
+            "/var/run/kubeclaw",
+            "/var/run/kubeclaw/token",
+            "/run/kubeclaw/x",
+            "/workspace",
+            "/workspace/turn-1",
+            "/work",
+            "/work/x",
+            "/proc",
+            "/sys/x",
+            "/a b",
+            "/a\tb",
+        ] {
+            assert!(check_decls(&[d("c", bad)], false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_path_may_not_be_a_parent_of_a_reserved_one_nor_longer_than_255_bytes() {
+        assert!(check_decls(&[d("c", "/var/lib")], false).is_ok(), "a sibling of /var/run is fine");
+        assert!(check_decls(&[d("c", "/runtime")], false).is_ok(), "prefix text alone is not a parent");
+        assert!(check_decls(&[d("c", &format!("/{}", "a".repeat(254)))], false).is_ok(), "255 bytes");
+        assert!(check_decls(&[d("c", &format!("/{}", "a".repeat(255)))], false).is_err(), "256 bytes");
+    }
+
+    #[test]
+    fn sandbox_may_use_work_exactly() {
+        assert!(check_decls(&[d("c", "/work")], true).is_ok());
+        assert!(check_decls(&[d("c", "/work/x")], true).is_err());
+        assert!(check_decls(&[d("c", "/work")], false).is_err());
+    }
+
+    #[test]
+    fn distinct_and_bounded() {
+        assert!(
+            check_decls(&[d("a", "/x"), d("a", "/y")], false).is_err(),
+            "class twice"
+        );
+        assert!(
+            check_decls(&[d("a", "/x"), d("b", "/x")], false).is_err(),
+            "path twice"
+        );
+        let five: Vec<VolumeDecl> = (0..5)
+            .map(|i| d(&format!("c{i}"), &format!("/p{i}")))
+            .collect();
+        assert!(check_decls(&five, false).is_err());
+        assert!(check_decls(&five[..4], false).is_ok());
+        assert!(check_decls(&[d("Bad", "/x")], false).is_err());
+    }
+
+    fn class(name: &str, scope: &str) -> VolumeClass {
+        VolumeClass {
+            name: name.into(),
+            scope: scope.into(),
+            size_mib: (scope != "deployment").then_some(64),
+            storage_class: None,
+            idle_days: (scope != "deployment").then_some(30),
+            claim: (scope == "deployment").then(|| "shared".to_string()),
+            description: String::new(),
+        }
+    }
+
+    #[test]
+    fn resolve_forces_deployment_read_only_and_refuses_unknown() {
+        let classes = [class("dep", "deployment"), class("mine", "principal")];
+        let out = resolve_decls(&[d("dep", "/ref"), d("mine", "/data")], &classes, false).unwrap();
+        assert_eq!(out[0].read_only, Some(true));
+        assert_eq!(out[1].read_only, None);
+        let mut rw = d("dep", "/ref");
+        rw.read_only = Some(false);
+        assert!(resolve_decls(&[rw], &classes, false).is_err());
+        assert!(resolve_decls(&[d("nope", "/x")], &classes, false).is_err());
+    }
+
+    #[test]
+    fn parallel_safe_refuses_only_writable_volumes() {
+        let classes = [class("dep", "deployment"), class("mine", "principal")];
+        assert!(
+            resolve_decls(&[d("dep", "/ref")], &classes, true).is_ok(),
+            "a deployment class is read-only"
+        );
+        assert!(resolve_decls(&[d("mine", "/data")], &classes, true).is_err());
+        let mut ro = d("mine", "/data");
+        ro.read_only = Some(true);
+        assert!(resolve_decls(&[ro], &classes, true).is_ok());
+    }
+
+    #[test]
+    fn class_validation() {
+        let ok = |v: serde_json::Value| validate_class(&v, 10240);
+        let c = ok(json!({"name": "scratch", "scope": "principal", "size_mib": 512})).unwrap();
+        assert_eq!(c.idle_days, Some(30), "default");
+        assert!(ok(json!({"name": "scratch", "scope": "conversation", "size_mib": 64, "idle_days": 365, "storage_class": "fast"})).is_ok());
+        assert!(ok(json!({"name": "ref", "scope": "deployment", "claim": "shared-data"})).is_ok());
+        for bad in [
+            json!({"name": "Scratch", "scope": "principal", "size_mib": 512}),
+            json!({"name": "s", "scope": "tool", "size_mib": 512}),
+            json!({"name": "s", "scope": "principal"}),
+            json!({"name": "s", "scope": "principal", "size_mib": 63}),
+            json!({"name": "s", "scope": "principal", "size_mib": 10241}),
+            json!({"name": "s", "scope": "principal", "size_mib": 512, "idle_days": 0}),
+            json!({"name": "s", "scope": "principal", "size_mib": 512, "idle_days": 366}),
+            json!({"name": "s", "scope": "principal", "size_mib": 512, "claim": "x"}),
+            json!({"name": "s", "scope": "deployment"}),
+            json!({"name": "s", "scope": "deployment", "claim": "kc-vol-abc"}),
+            json!({"name": "s", "scope": "deployment", "claim": "x", "size_mib": 512}),
+            json!({"name": "s", "scope": "deployment", "claim": "x", "storage_class": "fast"}),
+            json!({"name": "s", "scope": "deployment", "claim": "x", "idle_days": 3}),
+            json!({"name": "s", "scope": "principal", "size_mib": 512, "bogus": 1}),
+        ] {
+            assert!(ok(bad.clone()).is_err(), "{bad}");
+        }
+    }
+}

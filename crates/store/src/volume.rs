@@ -1,0 +1,870 @@
+//! `volume_class` and `managed_volume` (docs/specs/2026-11-26-v2-managed-volumes.md V1-V10, V14): operator-registered volume classes and
+//! the per-principal / per-conversation PVC instances the coordinator provisions for them.
+//!
+//! Instances follow the `warm_sandbox` pattern: every transition is ONE conditional statement (or one short transaction), no database
+//! lock is held while a call runs, and the store never talks to Kubernetes: callers delete the PVCs whose names the erase and sweep
+//! functions return. The one difference to warm sandboxes: a row created by `create_instance` is born `busy` and owned by the creator
+//! (so no other call mounts the PVC before it exists); the creator then releases it like any other holder.
+//!
+//! Lock order (no cycles): `"user"` FOR SHARE, `conversation` FOR SHARE, `volume_class` row (FOR SHARE here, FOR UPDATE in class
+//! put/delete), then the cap advisory lock.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sqlx::{PgConnection, PgPool};
+use std::time::Duration;
+use uuid::Uuid;
+
+/// The partial unique index behind `CreateError::Exists`.
+const LIVE_INDEX: &str = "managed_volume_live_idx";
+
+/// The transaction advisory lock key serialising the cap check and the insert of `create_instance`.
+const CAP_LOCK_KEY: &str = "managed_volume:caps";
+
+pub const SCOPES: [&str; 3] = ["deployment", "principal", "conversation"];
+
+/// The PVC name of a volume row: `kc-vol-` and the first 12 hex digits of its id (V6). The sweep's orphan guard matches this shape.
+pub fn pvc_name(id: Uuid) -> String {
+    format!("kc-vol-{}", &id.simple().to_string()[..12])
+}
+
+fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+// ---------- declarations (manifest `volumes`) ----------
+
+/// One entry of a tool's or sandbox's `volumes` array (V4). `read_only` absent = writable for a principal or conversation class; a
+/// deployment class is always mounted read-only (the admin route stores `Some(true)` for it).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeDecl {
+    pub class: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only: Option<bool>,
+}
+
+/// The distinct class names of a declaration list, in order of first mention.
+pub fn declared_classes(decls: &[VolumeDecl]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in decls {
+        if !out.contains(&d.class) {
+            out.push(d.class.clone());
+        }
+    }
+    out
+}
+
+/// The class names of a stored `volumes` value (a pre-image): anything unreadable names none.
+pub fn classes_of_json(v: Option<&serde_json::Value>) -> Vec<String> {
+    v.and_then(|v| serde_json::from_value::<Vec<VolumeDecl>>(v.clone()).ok())
+        .map(|d| declared_classes(&d))
+        .unwrap_or_default()
+}
+
+/// The stored form: NULL for none.
+pub fn decls_to_json(decls: &[VolumeDecl]) -> anyhow::Result<Option<serde_json::Value>> {
+    if decls.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::to_value(decls)?))
+    }
+}
+
+/// The folded `volumes` column. A value that does not parse (a hand edit) is loud and reads as none: the tool then mounts nothing
+/// rather than guessing, and the turn layer refuses nothing it cannot see; a hand-edited row is the operator's to fix.
+pub fn decls_from_db(kind: &str, name: &str, v: Option<serde_json::Value>) -> Vec<VolumeDecl> {
+    let Some(v) = v else { return Vec::new() };
+    match serde_json::from_value::<Vec<VolumeDecl>>(v.clone()) {
+        Ok(d) => d,
+        Err(_) => {
+            tracing::warn!(kind = ?kind, name = ?name, value = %v, "a manifest row carries an unreadable volumes value; ignoring it");
+            Vec::new()
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum LockError {
+    Unknown(String),
+    Db(anyhow::Error),
+}
+
+/// Locks the named classes FOR SHARE inside the caller's transaction (in name order) and returns `(name, scope)` for each; the first that
+/// does not exist is `LockError::Unknown`.
+pub async fn lock_classes_shared(tx: &mut PgConnection, classes: &[String]) -> Result<Vec<(String, String)>, LockError> {
+    let mut sorted: Vec<&String> = classes.iter().collect();
+    sorted.sort();
+    let mut out = Vec::with_capacity(sorted.len());
+    for c in sorted {
+        let found: Option<String> = sqlx::query_scalar("SELECT scope FROM volume_class WHERE name = $1 FOR SHARE")
+            .bind(c)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| LockError::Db(e.into()))?;
+        match found {
+            Some(scope) => out.push((c.clone(), scope)),
+            None => return Err(LockError::Unknown(c.clone())),
+        }
+    }
+    Ok(out)
+}
+
+/// The classes of `new` that need `admin:volumes` against the stored `old` list: every class whose entry is not already stored with the
+/// same path and no looser `read_only` (a new class, a changed path, or `read_only` flipped to writable). Removing entries needs nothing.
+pub fn widened_classes(old: &[VolumeDecl], new: &[VolumeDecl]) -> Vec<String> {
+    let ro = |d: &VolumeDecl| d.read_only == Some(true);
+    let mut out: Vec<String> = Vec::new();
+    for n in new {
+        let same_or_tighter = old.iter().any(|o| o.class == n.class && o.path == n.path && (ro(n) || !ro(o)));
+        if !same_or_tighter && !out.contains(&n.class) {
+            out.push(n.class.clone());
+        }
+    }
+    out
+}
+
+/// The parsed pre-image of a stored `volumes` value; unreadable reads as none (so everything counts as widened).
+pub fn old_decls(v: Option<&serde_json::Value>) -> Vec<VolumeDecl> {
+    v.and_then(|v| serde_json::from_value::<Vec<VolumeDecl>>(v.clone()).ok()).unwrap_or_default()
+}
+
+// ---------- classes ----------
+
+/// A registered volume class (V3). A `deployment` class has `claim` and nothing else; the other scopes have `size_mib` and `idle_days`
+/// (and optionally `storage_class`). The admin route validates and defaults; the table CHECKs keep the shape.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct VolumeClass {
+    pub name: String,
+    /// `deployment`, `principal` or `conversation`.
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_mib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_days: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim: Option<String>,
+    #[serde(default)]
+    pub description: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct ClassRow {
+    name: String,
+    scope: String,
+    size_mib: Option<i32>,
+    storage_class: Option<String>,
+    idle_days: Option<i32>,
+    claim: Option<String>,
+    description: String,
+}
+
+const CLASS_COLUMNS: &str = "name, scope, size_mib, storage_class, idle_days, claim, description";
+
+fn class_from_row(r: ClassRow) -> VolumeClass {
+    VolumeClass {
+        name: r.name,
+        scope: r.scope,
+        size_mib: r.size_mib.and_then(|n| u32::try_from(n).ok()),
+        storage_class: r.storage_class,
+        idle_days: r.idle_days.and_then(|n| u32::try_from(n).ok()),
+        claim: r.claim,
+        description: r.description,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClassPutOutcome {
+    Created,
+    Updated,
+}
+
+#[derive(Debug)]
+pub enum ClassPutError {
+    /// `size_mib`, `storage_class` or `scope` changed while the class has instances (409).
+    Immutable {
+        field: &'static str,
+        instances: i64,
+    },
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for ClassPutError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClassPutError::Immutable { field, instances } => {
+                write!(
+                    f,
+                    "{field} cannot change while the class has {instances} instance(s)"
+                )
+            }
+            ClassPutError::Db(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ClassPutError {}
+
+impl From<sqlx::Error> for ClassPutError {
+    fn from(e: sqlx::Error) -> Self {
+        ClassPutError::Db(e.into())
+    }
+}
+
+/// Upsert by name. Under a row lock on the class (so a concurrent `create_instance`, which holds the class FOR SHARE, serialises with it),
+/// `scope`, `size_mib` and `storage_class` are refused while any instance row exists (erasing rows included: their PVCs still exist).
+pub async fn put_class(pool: &PgPool, c: &VolumeClass) -> Result<ClassPutOutcome, ClassPutError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("volume_class:{}", c.name))
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<ClassRow> = sqlx::query_as(&format!(
+        "SELECT {CLASS_COLUMNS} FROM volume_class WHERE name = $1 FOR UPDATE"
+    ))
+    .bind(&c.name)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(old) = existing.map(class_from_row) {
+        let field = if old.scope != c.scope {
+            Some("scope")
+        } else if old.size_mib != c.size_mib {
+            Some("size_mib")
+        } else if old.storage_class != c.storage_class {
+            Some("storage_class")
+        } else {
+            None
+        };
+        if let Some(field) = field {
+            let instances: i64 =
+                sqlx::query_scalar("SELECT count(*) FROM managed_volume WHERE class = $1")
+                    .bind(&c.name)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if instances > 0 {
+                return Err(ClassPutError::Immutable { field, instances });
+            }
+        }
+    }
+    let created: bool = sqlx::query_scalar(
+        "INSERT INTO volume_class (name, scope, size_mib, storage_class, idle_days, claim, description) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         ON CONFLICT (name) DO UPDATE SET scope = EXCLUDED.scope, size_mib = EXCLUDED.size_mib, storage_class = EXCLUDED.storage_class, \
+            idle_days = EXCLUDED.idle_days, claim = EXCLUDED.claim, description = EXCLUDED.description, updated_at = now() \
+         RETURNING (xmax = 0)",
+    )
+    .bind(&c.name)
+    .bind(&c.scope)
+    .bind(c.size_mib.map(i32::try_from).transpose().map_err(|e| ClassPutError::Db(e.into()))?)
+    .bind(&c.storage_class)
+    .bind(c.idle_days.map(i32::try_from).transpose().map_err(|e| ClassPutError::Db(e.into()))?)
+    .bind(&c.claim)
+    .bind(&c.description)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(if created {
+        ClassPutOutcome::Created
+    } else {
+        ClassPutOutcome::Updated
+    })
+}
+
+pub async fn get_class(pool: &PgPool, name: &str) -> anyhow::Result<Option<VolumeClass>> {
+    let row: Option<ClassRow> = sqlx::query_as(&format!(
+        "SELECT {CLASS_COLUMNS} FROM volume_class WHERE name = $1"
+    ))
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(class_from_row))
+}
+
+/// Every class, ordered by name.
+pub async fn list_classes(pool: &PgPool) -> anyhow::Result<Vec<VolumeClass>> {
+    let rows: Vec<ClassRow> = sqlx::query_as(&format!(
+        "SELECT {CLASS_COLUMNS} FROM volume_class ORDER BY name"
+    ))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(class_from_row).collect())
+}
+
+/// The registered classes among `names` (the manifest validators' existence check, one query).
+pub async fn classes_named(pool: &PgPool, names: &[String]) -> anyhow::Result<Vec<VolumeClass>> {
+    let rows: Vec<ClassRow> = sqlx::query_as(&format!(
+        "SELECT {CLASS_COLUMNS} FROM volume_class WHERE name = ANY($1) ORDER BY name"
+    ))
+    .bind(names)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(class_from_row).collect())
+}
+
+/// Every deployment class's `claim`: the orphan sweep must never touch them (V11).
+pub async fn class_claims(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+    Ok(
+        sqlx::query_scalar("SELECT claim FROM volume_class WHERE claim IS NOT NULL ORDER BY claim")
+            .fetch_all(pool)
+            .await?,
+    )
+}
+
+#[derive(Debug)]
+pub enum ClassDeleteError {
+    /// Tool or sandbox manifests name the class (`tool:<name>` / `sandbox:<name>`): delete 409.
+    Referenced(Vec<String>),
+    /// The class has this many instance rows (erasing ones included): delete 409.
+    HasInstances(i64),
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for ClassDeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClassDeleteError::Referenced(by) => {
+                write!(f, "the class is named by {}", by.join(", "))
+            }
+            ClassDeleteError::HasInstances(n) => write!(f, "the class has {n} instance(s)"),
+            ClassDeleteError::Db(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for ClassDeleteError {}
+
+impl From<sqlx::Error> for ClassDeleteError {
+    fn from(e: sqlx::Error) -> Self {
+        ClassDeleteError::Db(e.into())
+    }
+}
+
+/// Deletes a class. `Ok(false)` = no such class. Refused while a manifest names it or an instance row exists. The class row is locked
+/// FOR UPDATE first; manifest writers that name a class lock it FOR SHARE (`registry::put_tool_guarded`, `sandbox::put_guarded`), so a
+/// manifest cannot slip in between the reference check and the delete.
+pub async fn delete_class(pool: &PgPool, name: &str) -> Result<bool, ClassDeleteError> {
+    let mut tx = pool.begin().await?;
+    let found: Option<i32> =
+        sqlx::query_scalar("SELECT 1 FROM volume_class WHERE name = $1 FOR UPDATE")
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if found.is_none() {
+        return Ok(false);
+    }
+    let mut by: Vec<String> = sqlx::query_scalar(
+        "SELECT 'tool:' || t.name FROM tool_manifest t WHERE t.volumes IS NOT NULL AND EXISTS \
+            (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.volumes) = 'array' THEN t.volumes ELSE '[]'::jsonb END) v WHERE v->>'class' = $1) \
+         UNION ALL \
+         SELECT 'sandbox:' || s.name FROM sandbox_manifest s WHERE s.volumes IS NOT NULL AND EXISTS \
+            (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(s.volumes) = 'array' THEN s.volumes ELSE '[]'::jsonb END) v WHERE v->>'class' = $1) \
+         ORDER BY 1",
+    )
+    .bind(name)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !by.is_empty() {
+        by.sort();
+        return Err(ClassDeleteError::Referenced(by));
+    }
+    let instances: i64 = sqlx::query_scalar("SELECT count(*) FROM managed_volume WHERE class = $1")
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await?;
+    if instances > 0 {
+        return Err(ClassDeleteError::HasInstances(instances));
+    }
+    sqlx::query("DELETE FROM volume_class WHERE name = $1")
+        .bind(name)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
+// ---------- instances ----------
+
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct VolumeRow {
+    pub id: Uuid,
+    pub class: String,
+    /// `principal` or `conversation`.
+    pub scope: String,
+    pub principal: Uuid,
+    pub conversation_id: Option<Uuid>,
+    pub pvc_name: String,
+    pub size_mib: i32,
+    /// `ready`, `busy` or `erasing`.
+    pub state: String,
+    pub owner_instance: Option<Uuid>,
+    pub lease_until: Option<DateTime<Utc>>,
+    /// Set by [`mark_provisioned`] once the creator has confirmed the PVC exists; NULL = the PVC may not exist.
+    pub provisioned_at: Option<DateTime<Utc>>,
+    pub stop_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub last_used_at: DateTime<Utc>,
+}
+
+const COLUMNS: &str = "id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until, provisioned_at, \
+    stop_reason, created_at, last_used_at";
+
+/// `COLUMNS` qualified with the alias `m` (for UPDATE ... FROM).
+const COLUMNS_M: &str = "m.id, m.class, m.scope, m.principal, m.conversation_id, m.pvc_name, m.size_mib, m.state, m.owner_instance, \
+    m.lease_until, m.provisioned_at, m.stop_reason, m.created_at, m.last_used_at";
+
+/// The operator caps (`KUBECLAW_VOLUME_PER_PRINCIPAL`, `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB`, `KUBECLAW_VOLUME_TOTAL`). All count every row,
+/// `erasing` included (the PVC still exists).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caps {
+    pub per_principal: u32,
+    pub principal_mib: u64,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapKind {
+    PerPrincipal,
+    PrincipalMib,
+    Total,
+}
+
+impl CapKind {
+    /// The reason text of `your storage quota is full: <reason>` (V8).
+    pub fn reason(self) -> &'static str {
+        match self {
+            CapKind::PerPrincipal => "too many volumes",
+            CapKind::PrincipalMib => "total size limit reached",
+            CapKind::Total => "the deployment's volume limit is reached",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum CreateError {
+    CapExceeded(CapKind),
+    /// A non-erasing row already exists for the scope key (a concurrent create won, or the caller did not look first).
+    Exists,
+    /// The conversation was erased or the principal is disabled or erased: no row is created.
+    Gone,
+    /// No such class.
+    UnknownClass,
+    /// The class is a deployment class, or its scope does not match the key given (a conversation id for a principal class and so on).
+    BadScope,
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for CreateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CreateError::CapExceeded(k) => write!(f, "{}", k.reason()),
+            CreateError::Exists => write!(f, "a volume already exists for this scope"),
+            CreateError::Gone => write!(f, "the conversation or the principal is gone"),
+            CreateError::UnknownClass => write!(f, "no such volume class"),
+            CreateError::BadScope => write!(
+                f,
+                "the class is not a managed (principal or conversation) class for this key"
+            ),
+            CreateError::Db(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for CreateError {}
+
+impl From<sqlx::Error> for CreateError {
+    fn from(e: sqlx::Error) -> Self {
+        let live_idx = e.as_database_error().is_some_and(|d| {
+            d.code().as_deref() == Some("23505") && d.constraint() == Some(LIVE_INDEX)
+        });
+        if live_idx {
+            CreateError::Exists
+        } else {
+            CreateError::Db(e.into())
+        }
+    }
+}
+
+/// Cap check and the insert, in ONE transaction under a transaction advisory lock: two concurrent creates cannot both pass a cap. The
+/// row copies `scope` and `size_mib` from the class (read FOR SHARE, so a class edit cannot interleave) and is created `busy`, owned
+/// by `owner` with a lease of `lease`; `pvc_name` is [`pvc_name`] of `id`. The user (active) and, for a conversation-scoped class, the
+/// conversation are locked FOR SHARE first: an erase committed before the lock yields `Gone`, one after it marks this row `erasing`.
+///
+/// The caller MUST pass the turn's own principal and, for a conversation-scoped class, the conversation of that same turn: the store cannot
+/// check that the pair belongs together (it only checks both exist), so a mismatched pair would create a row under the wrong owner.
+/// The row is `busy` and UNPROVISIONED: the creator creates the PVC, then calls [`mark_provisioned`] (or [`abandon`] on failure); only then can
+/// [`release`] return it to `ready`.
+pub async fn create_instance(
+    pool: &PgPool,
+    id: Uuid,
+    class: &str,
+    principal: Uuid,
+    conversation_id: Option<Uuid>,
+    caps: Caps,
+    owner: Uuid,
+    lease: Duration,
+) -> Result<VolumeRow, CreateError> {
+    let mut tx = pool.begin().await?;
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM \"user\" WHERE id = $1 FOR SHARE")
+            .bind(principal)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if status.as_deref() != Some("active") {
+        return Err(CreateError::Gone);
+    }
+    if let Some(conv) = conversation_id {
+        let found: Option<i32> =
+            sqlx::query_scalar("SELECT 1 FROM conversation WHERE id = $1 FOR SHARE")
+                .bind(conv)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if found.is_none() {
+            return Err(CreateError::Gone);
+        }
+    }
+    let cls: Option<(String, Option<i32>)> =
+        sqlx::query_as("SELECT scope, size_mib FROM volume_class WHERE name = $1 FOR SHARE")
+            .bind(class)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let (scope, size_mib) = match cls {
+        None => return Err(CreateError::UnknownClass),
+        Some((scope, Some(size_mib))) => (scope, size_mib),
+        Some((_, None)) => return Err(CreateError::BadScope),
+    };
+    if !((scope == "principal" && conversation_id.is_none())
+        || (scope == "conversation" && conversation_id.is_some()))
+    {
+        return Err(CreateError::BadScope);
+    }
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(CAP_LOCK_KEY)
+        .execute(&mut *tx)
+        .await?;
+    let (mine, mine_mib, total): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE principal = $1), COALESCE(sum(size_mib) FILTER (WHERE principal = $1), 0)::bigint, count(*) \
+         FROM managed_volume",
+    )
+    .bind(principal)
+    .fetch_one(&mut *tx)
+    .await?;
+    if mine >= i64::from(caps.per_principal) {
+        return Err(CreateError::CapExceeded(CapKind::PerPrincipal));
+    }
+    if u64::try_from(mine_mib)
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(size_mib).unwrap_or(0))
+        > caps.principal_mib
+    {
+        return Err(CreateError::CapExceeded(CapKind::PrincipalMib));
+    }
+    if total >= i64::from(caps.total) {
+        return Err(CreateError::CapExceeded(CapKind::Total));
+    }
+    let row: VolumeRow = sqlx::query_as(&format!(
+        "INSERT INTO managed_volume (id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'busy', $8, now() + make_interval(secs => $9)) RETURNING {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(class)
+    .bind(&scope)
+    .bind(principal)
+    .bind(conversation_id)
+    .bind(pvc_name(id))
+    .bind(size_mib)
+    .bind(owner)
+    .bind(secs(lease))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row)
+}
+
+/// The scope key's non-erasing row, if any (non-locking).
+pub async fn get_instance_for(
+    pool: &PgPool,
+    class: &str,
+    principal: Uuid,
+    conversation_id: Option<Uuid>,
+) -> anyhow::Result<Option<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE class = $1 AND principal = $2 AND conversation_id IS NOT DISTINCT FROM $3 AND state <> 'erasing'"
+    ))
+    .bind(class)
+    .bind(principal)
+    .bind(conversation_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// One row by id, any state (also the busy poll).
+pub async fn get_instance(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The outcome of [`acquire`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Acquire {
+    /// The row was `ready` and is now `busy`, owned by the caller (the returned row is the updated one).
+    Acquired(VolumeRow),
+    /// Another call holds it (or its lapsed lease awaits the sweep): poll again.
+    Busy,
+    /// The row is `erasing`: never mounted again; the caller looks up (or creates) the scope's live row.
+    Erasing,
+    /// No such row.
+    None,
+}
+
+/// Short transaction: lock the row, then `ready` -> `busy` with owner, lease and `last_used_at`. No lock outlives the call; a busy row
+/// is reported, never waited for.
+pub async fn acquire(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Uuid,
+    lease: Duration,
+) -> anyhow::Result<Acquire> {
+    let mut tx = pool.begin().await?;
+    let state: Option<String> =
+        sqlx::query_scalar("SELECT state FROM managed_volume WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match state.as_deref() {
+        None => return Ok(Acquire::None),
+        Some("busy") => return Ok(Acquire::Busy),
+        Some("erasing") => return Ok(Acquire::Erasing),
+        Some(_) => {}
+    }
+    let row: VolumeRow = sqlx::query_as(&format!(
+        "UPDATE managed_volume SET state = 'busy', owner_instance = $2, lease_until = now() + make_interval(secs => $3), last_used_at = now() \
+         WHERE id = $1 RETURNING {COLUMNS}"
+    ))
+    .bind(id)
+    .bind(owner)
+    .bind(secs(lease))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Acquire::Acquired(row))
+}
+
+/// Renews the lease: conditional on id, owner and state `busy`. False = the row was erased or lapsed and returned: cancel the call.
+pub async fn heartbeat(
+    pool: &PgPool,
+    id: Uuid,
+    owner: Uuid,
+    lease: Duration,
+) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET lease_until = now() + make_interval(secs => $3) \
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(secs(lease))
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Releases a call's hold: conditional on id, owner, state `busy` and a provisioned PVC (see [`mark_provisioned`]) -> `ready`, `last_used_at = now()`, owner and lease cleared. False =
+/// the row was erased (or lapsed and was returned) meanwhile.
+pub async fn release(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET state = 'ready', last_used_at = now(), owner_instance = NULL, lease_until = NULL \
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy' AND provisioned_at IS NOT NULL",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// `busy` rows whose lease lapsed (database clock): the sweep checks whether a labelled pod remains, then calls [`return_to_ready`].
+pub async fn lapsed_busy(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE state = 'busy' AND lease_until < now() ORDER BY created_at, id"
+    ))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// `busy` with a lapsed lease, in ONE statement: -> `ready` when the PVC was confirmed (`provisioned_at` set), else -> `erasing`
+/// (`unprovisioned`: its creator died before confirming the PVC, which may or may not exist, so the sweep deletes by name). Owner and lease
+/// are cleared; `last_used_at` is left alone. Returns the new state; `None` = it was released, renewed or erased meanwhile.
+pub async fn return_to_ready(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE managed_volume SET owner_instance = NULL, lease_until = NULL, \
+            state = CASE WHEN provisioned_at IS NULL THEN 'erasing' ELSE 'ready' END, \
+            stop_reason = CASE WHEN provisioned_at IS NULL THEN 'unprovisioned' ELSE stop_reason END \
+         WHERE id = $1 AND state = 'busy' AND lease_until < now() RETURNING state",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The creator confirms the PVC exists: conditional on id, owner and state `busy`. False = the row was erased or lapsed meanwhile.
+pub async fn mark_provisioned(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET provisioned_at = COALESCE(provisioned_at, now()) \
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// The creator could not create the PVC: conditional on id and owner, `busy` -> `erasing` (`create_failed`; the sweep deletes by name in
+/// case the PVC half exists). False = the row was erased or lapsed meanwhile.
+pub async fn abandon(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET state = 'erasing', stop_reason = 'create_failed', owner_instance = NULL, lease_until = NULL \
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Any non-erasing state -> `erasing` with `reason`; owner and lease are cleared, so a later conditional heartbeat or release returns
+/// false. False = already erasing or gone.
+pub async fn mark_erasing(pool: &PgPool, id: Uuid, reason: &str) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL \
+         WHERE id = $1 AND state <> 'erasing'",
+    )
+    .bind(id)
+    .bind(reason)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Every non-erasing instance of a class -> `erasing` (`reason`, the operator's "delete all"). Returns the rows moved.
+pub async fn mark_class_erasing(
+    pool: &PgPool,
+    class: &str,
+    reason: &str,
+) -> anyhow::Result<Vec<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "UPDATE managed_volume SET state = 'erasing', stop_reason = $2, owner_instance = NULL, lease_until = NULL \
+         WHERE class = $1 AND state <> 'erasing' RETURNING {COLUMNS}"
+    ))
+    .bind(class)
+    .bind(reason)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Sweep: `ready` rows whose `last_used_at` is older than their class's `idle_days` -> `erasing` (`idle`). Returns the rows moved.
+pub async fn stop_idle(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
+    // One statement: the idle condition sits on the target row, so Postgres re-evaluates it after taking the row lock (a release that
+    // committed meanwhile moved `last_used_at` and the row is skipped).
+    Ok(sqlx::query_as(&format!(
+        "UPDATE managed_volume m SET state = 'erasing', stop_reason = 'idle', owner_instance = NULL, lease_until = NULL \
+         FROM volume_class c \
+         WHERE c.name = m.class AND m.state = 'ready' AND c.idle_days IS NOT NULL \
+           AND m.last_used_at + make_interval(days => c.idle_days) < now() \
+         RETURNING {COLUMNS_M}"
+    ))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Every `erasing` row: the sweep deletes its PVC and then [`delete_row`].
+pub async fn erasing_rows(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE state = 'erasing' ORDER BY created_at, id"
+    ))
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Deletes a row once its PVC is confirmed gone (404). Only an `erasing` row is deleted.
+pub async fn delete_row(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query("DELETE FROM managed_volume WHERE id = $1 AND state = 'erasing'")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Every row id, any state (the orphan check: a PVC whose id is here is not an orphan).
+pub async fn all_ids(pool: &PgPool) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar("SELECT id FROM managed_volume")
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Every row's PVC name, any state.
+pub async fn pvc_names(pool: &PgPool) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar("SELECT pvc_name FROM managed_volume")
+        .fetch_all(pool)
+        .await?)
+}
+
+/// A class's instance rows (any state), oldest first (`GET /admin/volumes/:name/instances`).
+pub async fn instances(pool: &PgPool, class: &str) -> anyhow::Result<Vec<VolumeRow>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM managed_volume WHERE class = $1 ORDER BY created_at, id"
+    ))
+    .bind(class)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// How many rows are not `erasing` (the `kubeclaw_volume_active` gauge).
+pub async fn count_live(pool: &PgPool) -> anyhow::Result<i64> {
+    Ok(
+        sqlx::query_scalar("SELECT count(*) FROM managed_volume WHERE state <> 'erasing'")
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+/// Erase of a conversation (V10), inside the erase transaction: a plain, idempotent `UPDATE` of its rows to `erasing` (`erased`; an
+/// already erasing row keeps its reason and is returned again), no waiting. Returns the PVC names, which stay pending until the sweep
+/// confirms them gone. Owner and lease are cleared so a busy call's heartbeat finds no row and cancels.
+pub async fn erase_conversation(
+    tx: &mut PgConnection,
+    conversation_id: Uuid,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE managed_volume SET stop_reason = CASE WHEN state = 'erasing' THEN stop_reason ELSE 'erased' END, state = 'erasing', \
+            owner_instance = NULL, lease_until = NULL \
+         WHERE conversation_id = $1 RETURNING pvc_name",
+    )
+    .bind(conversation_id)
+    .fetch_all(&mut *tx)
+    .await?)
+}
+
+/// Erase of a principal, as [`erase_conversation`] for every row of the principal (rows of conversations erased earlier included).
+pub async fn erase_principal(
+    tx: &mut PgConnection,
+    principal: Uuid,
+) -> anyhow::Result<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE managed_volume SET stop_reason = CASE WHEN state = 'erasing' THEN stop_reason ELSE 'erased' END, state = 'erasing', \
+            owner_instance = NULL, lease_until = NULL \
+         WHERE principal = $1 RETURNING pvc_name",
+    )
+    .bind(principal)
+    .fetch_all(&mut *tx)
+    .await?)
+}

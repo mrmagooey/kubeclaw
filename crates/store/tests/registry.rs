@@ -44,6 +44,7 @@ fn a_tool(name: &str, credentials: Vec<String>) -> ToolManifest {
         run_as: None,
         shm_mib: None,
         exec: None,
+        volumes: vec![],
     }
 }
 
@@ -366,6 +367,7 @@ async fn concurrent_put_tool_on_one_name_serializes_and_never_fabricates_old_cre
             run_as: None,
             shm_mib: None,
             exec: None,
+            volumes: vec![],
         };
         handles.push(tokio::spawn(async move { put_tool(&pool, &m).await }));
     }
@@ -998,6 +1000,7 @@ async fn identity_claims_round_trip_and_put_reports_the_previous_declaration() {
         run_as: None,
         shm_mib: None,
         exec: None,
+        volumes: vec![],
     };
     assert_eq!(
         kubeclaw_store::registry::put_tool(&pool, &m).await.unwrap(),

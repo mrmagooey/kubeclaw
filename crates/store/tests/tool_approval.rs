@@ -27,6 +27,7 @@ fn tool(requires_approval: bool) -> ToolManifest {
         shm_mib: None,
         user_services: false,
         exec: None,
+        volumes: vec![],
     }
 }
 

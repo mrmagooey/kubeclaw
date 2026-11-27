@@ -361,6 +361,9 @@ pub struct TurnControl {
     sandbox_exec: bool,
     /// `KUBECLAW_SANDBOX_WARM*` (docs/specs/2026-11-26-v2-warm-sandboxes.md W1).
     sandbox_warm: SandboxWarm,
+    /// `KUBECLAW_VOLUMES` and the volume caps (docs/specs/2026-11-26-v2-managed-volumes.md V8, V13).
+    volumes: ManagedVolumes,
+    volume_barrier: Duration,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
 }
@@ -378,6 +381,19 @@ pub struct SandboxWarm {
 impl Default for SandboxWarm {
     fn default() -> Self {
         SandboxWarm { enabled: false, max_seconds: 3600, per_principal: 2, total: 50 }
+    }
+}
+
+/// The `KUBECLAW_VOLUMES` switch and the `KUBECLAW_VOLUME_*` caps (V8, V13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManagedVolumes {
+    pub enabled: bool,
+    pub caps: kubeclaw_store::volume::Caps,
+}
+
+impl Default for ManagedVolumes {
+    fn default() -> Self {
+        ManagedVolumes { enabled: false, caps: kubeclaw_store::volume::Caps { per_principal: 10, principal_mib: 20_480, total: 500 } }
     }
 }
 
@@ -464,6 +480,8 @@ impl TurnControl {
             tool_rationale: true,
             sandbox_exec: false,
             sandbox_warm: SandboxWarm::default(),
+            volumes: ManagedVolumes::default(),
+            volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
             agent_run_limits: AgentRunLimits::default(),
         }
     }
@@ -488,6 +506,14 @@ impl TurnControl {
                 max_seconds: config.sandbox_warm_max_seconds,
                 per_principal: config.sandbox_warm_per_principal,
                 total: config.sandbox_warm_total,
+            })
+            .with_volumes(ManagedVolumes {
+                enabled: config.volumes,
+                caps: kubeclaw_store::volume::Caps {
+                    per_principal: config.volume_per_principal,
+                    principal_mib: config.volume_principal_max_mib,
+                    total: config.volume_total,
+                },
             })
             .with_agent_run_limits(AgentRunLimits {
                 max_per_turn: config.agent_max_per_turn,
@@ -544,6 +570,32 @@ impl TurnControl {
 
     pub fn sandbox_warm_settings(&self) -> SandboxWarm {
         self.sandbox_warm
+    }
+
+    /// Sets the managed volume switch and caps (`KUBECLAW_VOLUMES`, `KUBECLAW_VOLUME_PER_PRINCIPAL`, `_PRINCIPAL_MAX_MIB`, `_TOTAL`).
+    pub fn with_volumes(mut self, volumes: ManagedVolumes) -> Self {
+        self.volumes = volumes;
+        self
+    }
+
+    /// `KUBECLAW_VOLUMES`: whether tools and sandboxes declaring volumes may be offered and run (the runner's probe is checked too).
+    pub fn volumes_enabled(&self) -> bool {
+        self.volumes.enabled
+    }
+
+    /// How long the release barrier of a call's volumes may take before they are left `busy` for the sweep (V7); 30 s unless a test shortens it.
+    pub fn volume_barrier_timeout(&self) -> Duration {
+        self.volume_barrier
+    }
+
+    #[doc(hidden)]
+    pub fn with_volume_barrier_timeout(mut self, timeout: Duration) -> Self {
+        self.volume_barrier = timeout;
+        self
+    }
+
+    pub fn volume_caps(&self) -> kubeclaw_store::volume::Caps {
+        self.volumes.caps
     }
 
     /// Sets how long a tool-approval request stays pending (`KUBECLAW_APPROVAL_TIMEOUT_SECONDS`).

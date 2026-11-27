@@ -385,6 +385,12 @@ pub async fn authorize_sandbox(policy: &dyn PolicyEngine, ctx: &TurnContext, san
     authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("sandbox:{sandbox}"), rationale, ctx.agent_run(), None).await
 }
 
+/// `volume:<class>` (verb `invoke`) under the channel ceiling, audited like every decision (docs/specs/2026-11-26-v2-managed-volumes.md V5).
+/// `tool:*` and `sandbox:*` never match it (resources are `kind:name`, and `*` does not cross kinds).
+pub async fn authorize_volume(policy: &dyn PolicyEngine, ctx: &TurnContext, class: &str, rationale: Option<&str>) -> anyhow::Result<bool> {
+    authorize_resource_via(policy, ctx.principal, &ctx.channel_instance, format!("volume:{class}"), rationale, ctx.agent_run(), None).await
+}
+
 /// `authorize_tool` with an optional `via` (`capability:<name>`) for a call made by a capability on the turn's behalf: set on the request
 /// and its audit row (docs/specs/2026-11-23-v2-gateway-agent-runs.md G3). `None` is exactly `authorize_tool`.
 pub async fn authorize_tool_via(
@@ -511,6 +517,7 @@ struct ToolManifestSqlRow {
     run_as_text: Option<String>,
     shm_mib: Option<i32>,
     exec_text: Option<String>,
+    volumes_text: Option<String>,
 }
 
 /// The text form of the folded `run_as` column -> `RunAs`. Text that is not JSON becomes `Null`, which the store's
@@ -552,7 +559,8 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                   (CASE WHEN run_as_uid IS NULL THEN NULL
                         ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text AS run_as_text,
                   shm_mib,
-                  exec::text AS exec_text
+                  exec::text AS exec_text,
+                  volumes::text AS volumes_text
            FROM tool_manifest"#,
     )
     .fetch_all(pool)
@@ -578,6 +586,7 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                 run_as_text,
                 shm_mib,
                 exec_text,
+                volumes_text,
             }| {
                 // A value that is not JSON reads as Null, which `tool_gates_from_db` turns into (gated, serial) with a WARN.
                 let (requires_approval, parallel_safe) = kubeclaw_store::registry::tool_gates_from_db(
@@ -617,9 +626,15 @@ async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<Tool
                         tracing::warn!(tool = ?name, error = %msg, "a tool row carries a malformed exec template; calls to it will be refused");
                     }
                 }
+                let volumes = kubeclaw_store::volume::decls_from_db(
+                    "tool",
+                    &name,
+                    volumes_text.and_then(|t| serde_json::from_str(&t).ok()),
+                );
                 Ok(ToolManifestRow {
                     exec,
                     sandbox: None,
+                    volumes,
                     user_services,
                     requires_approval,
                     parallel_safe,
@@ -770,9 +785,14 @@ pub async fn visible_tool_list_with_agent_models(
     sandbox: Option<super::sandbox::SandboxOffer<'_>>,
 ) -> anyhow::Result<VisibleTools> {
     let mut visible = Vec::new();
+    // V13: only the turn's own listing says managed volumes are usable here; the helpers that pass no offer never offer such a tool.
+    let volumes_usable = sandbox.is_some_and(|o| o.volumes);
+    let mut volume_asked = HashMap::new();
 
     for row in load_all_tool_manifests(pool).await? {
-        if authorize_tool(policy, ctx, &row.name, None).await? {
+        if authorize_tool(policy, ctx, &row.name, None).await?
+            && super::volume::listed(policy, ctx, &row.volumes, volumes_usable, &mut volume_asked).await?
+        {
             visible.push(VisibleTool {
                 name: row.name.clone(),
                 description: registry_tool_description(&row),
@@ -1135,6 +1155,7 @@ mod description_tests {
     fn tool_with_description(description: &str, needs_workspace: bool) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -1404,6 +1425,7 @@ mod loader_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            volumes: vec![],
         }
     }
 
@@ -1791,6 +1813,7 @@ mod parallel_eligible_tests {
             input_schema: serde_json::json!({}),
             source: ToolSource::Registry(ToolManifestRow {
                                              sandbox: None,
+                                             volumes: Vec::new(),
                 requires_approval,
                 parallel_safe,
                 user_services: false,

@@ -24,6 +24,7 @@ fn tool(name: &str, user_services: bool) -> ToolManifest {
         shm_mib: None,
         user_services,
         exec: None,
+        volumes: vec![],
     }
 }
 

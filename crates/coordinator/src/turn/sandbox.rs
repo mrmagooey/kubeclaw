@@ -98,6 +98,8 @@ pub struct SandboxEntry {
     pub run_as: Option<RunAs>,
     /// A bound egress profile (`network: profile`) that requires approval, as of the listing.
     pub profile_requires_approval: bool,
+    /// The managed volumes the sandbox mounts (docs/specs/2026-11-26-v2-managed-volumes.md V4); empty = none.
+    pub volumes: Vec<kubeclaw_store::volume::VolumeDecl>,
 }
 
 /// The payload of `ToolSource::Sandbox`: the offered sandboxes by name.
@@ -209,13 +211,14 @@ impl SandboxEntry {
             limits,
             run_as: m.run_as,
             profile_requires_approval: false,
+            volumes: m.volumes.clone(),
         })
     }
 
     /// Everything a stored sandbox contributes to what a call may do and run as (S15), except its description and the operator's egress
     /// binding. Equal fingerprints mean the sandbox the call was approved against is the sandbox that would run it.
     pub fn fingerprint(&self) -> String {
-        super::approval::canonical_args(&json!({
+        let mut v = json!({
             "name": self.name,
             "image": self.image,
             "network": self.network.as_str(),
@@ -226,7 +229,12 @@ impl SandboxEntry {
             "commands": self.commands_json(),
             "limits": self.limits_json(),
             "run_as": self.run_as_json(),
-        }))
+        });
+        // Only when there are volumes: a sandbox without them fingerprints exactly as before.
+        if !self.volumes.is_empty() {
+            v["volumes"] = json!(self.volumes);
+        }
+        super::approval::canonical_args(&v)
     }
 
     /// The entry as it behaves under the `KUBECLAW_SANDBOX_WARM` switch (W1, W9, W13): off, a warm sandbox is a per-call one and
@@ -316,6 +324,7 @@ impl SandboxEntry {
                 runtime_class: self.runtime_class.clone(),
                 work_mib: self.limits.work_mib,
             }),
+            volumes: self.volumes.clone(),
         }
     }
 }
@@ -488,7 +497,7 @@ pub fn executor_spec(entry: &SandboxEntry, p: &Prepared) -> Value {
 
 /// S15: the canonical string the approval gate digests and shows.
 pub fn canonical(entry: &SandboxEntry, p: &Prepared) -> String {
-    super::approval::canonical_args(&json!({
+    let mut v = json!({
         "sandbox": entry.name,
         "argv": p.argv,
         "stdin": p.stdin,
@@ -506,7 +515,11 @@ pub fn canonical(entry: &SandboxEntry, p: &Prepared) -> String {
             "limits": entry.limits_json(),
             "commands": entry.commands_json(),
         },
-    }))
+    });
+    if !entry.volumes.is_empty() {
+        v["settings"]["volumes"] = json!(entry.volumes);
+    }
+    super::approval::canonical_args(&v)
 }
 
 /// `arguments.sandbox` as a string, whatever else the arguments are (S17: authorization reads it before the schema check).
@@ -526,6 +539,9 @@ pub struct SandboxOffer<'a> {
     /// decided once at admission (the run's own context has no user, but its parked approvals reach the one who started it).
     pub approval_reachable: bool,
     pub jobs: &'a dyn JobRunner,
+    /// Managed volumes are usable here (`volume::available`): `KUBECLAW_VOLUMES` and the runner's probe. Tools and sandboxes declaring
+    /// volumes are offered only when it is true (V13).
+    pub volumes: bool,
 }
 
 fn input_schema(names: &[String]) -> Value {
@@ -568,6 +584,8 @@ fn state_sentence(e: &SandboxEntry) -> String {
             human_seconds(w.idle_seconds),
             human_seconds(w.max_seconds)
         ),
+        // A volume at /work keeps its files: its own sentence (volume.rs) says so, and the fresh-container text would contradict it.
+        None if e.volumes.iter().any(|v| v.path == "/work") => String::new(),
         None => "Every call starts a fresh container: files written to /work are lost when the call ends.".to_string(),
     };
     match e.approval {
@@ -578,7 +596,7 @@ fn state_sentence(e: &SandboxEntry) -> String {
     out
 }
 
-fn description(entries: &BTreeMap<String, SandboxEntry>) -> String {
+fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<String, String>) -> String {
     let mut out = String::from(
         "Run a command in one of the sandboxes below. Each sandbox says whether files in /work persist between calls; only standard output \
          and error come back, and a non-zero exit is reported as an error. There is no shell.\nSandboxes:\n",
@@ -588,7 +606,8 @@ fn description(entries: &BTreeMap<String, SandboxEntry>) -> String {
             Commands::Any => "any program in the image (absolute paths)".to_string(),
             Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
         };
-        out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, state_sentence(e)));
+        let tail = format!("{}{}", state_sentence(e), super::volume::sentences(&e.volumes, scopes));
+        out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, tail.trim()));
     }
     out
 }
@@ -621,6 +640,7 @@ async fn offer_inner(
         return Ok(None);
     }
     let mut granted = Vec::new();
+    let mut volume_asked = std::collections::HashMap::new();
     for (checks, row) in kubeclaw_store::sandbox::list(pool).await?.into_iter().enumerate() {
         if granted.len() >= MAX_OFFERED {
             break;
@@ -629,7 +649,9 @@ async fn offer_inner(
             tracing::warn!("sandbox listing stopped after {MAX_AUTHORIZATION_CHECKS} checks");
             break;
         }
-        if authorize_sandbox(policy, ctx, &row.name, None).await? {
+        if authorize_sandbox(policy, ctx, &row.name, None).await?
+            && super::volume::listed(policy, ctx, &row.volumes, offer.volumes, &mut volume_asked).await?
+        {
             granted.push(row);
         }
     }
@@ -670,9 +692,10 @@ async fn offer_inner(
         return Ok(None);
     }
     let names: Vec<String> = entries.keys().cloned().collect();
+    let scopes = super::volume::scopes_of(pool, entries.values().flat_map(|e| e.volumes.iter())).await?;
     Ok(Some(VisibleTool {
         name: SANDBOX_EXEC_TOOL.to_string(),
-        description: description(&entries),
+        description: description(&entries, &scopes),
         input_schema: input_schema(&names),
         source: ToolSource::Sandbox(SandboxSnapshot { entries }),
         args_check: ToolArgsCheck::default(),
@@ -807,6 +830,7 @@ mod tests {
             limits: Limits { timeout_seconds: 60, cpu: "1".into(), memory: "512Mi".into(), output_max_bytes: 262_144, work_mib: 256 },
             run_as: None,
             profile_requires_approval: false,
+            volumes: vec![],
         }
     }
 
@@ -1042,6 +1066,7 @@ mod tests {
             approval: "first_use".into(),
             warm: Some(json!({"idle_seconds": 120})),
             run_as: None,
+            volumes: vec![],
         };
         let e = SandboxEntry::from_manifest(&base()).unwrap();
         assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600 })));
@@ -1073,7 +1098,7 @@ mod tests {
         warm.warm = Some(Warm { idle_seconds: 900, max_seconds: 3600 });
         let mut per_call = allow(&["/bin/cat"]);
         per_call.name = "p".into();
-        let d = description(&[("w".to_string(), warm), ("p".to_string(), per_call)].into_iter().collect());
+        let d = description(&[("w".to_string(), warm), ("p".to_string(), per_call)].into_iter().collect(), &BTreeMap::new());
         assert!(d.contains("Files in /work persist between calls in this conversation (up to 15 min idle, 1 h total); processes do not."), "{d}");
         assert_eq!(d.matches("Every call starts a fresh container").count(), 1, "{d}");
     }
@@ -1129,6 +1154,7 @@ mod tests {
             approval: "always".into(),
             warm: None,
             run_as: None,
+            volumes: vec![],
         };
         assert!(SandboxEntry::from_manifest(&good()).is_ok());
         for bad in ["bin/cat", "/bin/cat/", "/bin//cat", "/bin/./cat", "/bin/../cat", "/bin/c at", "/bin/c\tat", "/bin/c\u{0}at", "/bin/c\u{200b}at", "/", ""] {

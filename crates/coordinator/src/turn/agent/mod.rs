@@ -722,7 +722,7 @@ async fn admit_core(
                 deps.capability_token_ttl,
                 &deps.health,
                 None,
-                Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: via.is_none() && user_present(ctx), jobs: deps.jobs.as_ref() }),
+                Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: via.is_none() && user_present(ctx), jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
             )
             .await?
             .tools

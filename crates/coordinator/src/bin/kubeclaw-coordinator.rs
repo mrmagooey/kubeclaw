@@ -566,6 +566,13 @@ async fn run_server_inner(
             .with_egress_profiles(egress_profiles.clone());
             // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
             k8s_runner.probe_warm_exec().await;
+            // V13: likewise whether it may create PVCs (the optional managed-volumes RBAC component); cached for `volume_available`.
+            // Skipped with the switch off (nothing offers volumes then); `volume_available` probes lazily, which is all the sweep's cleanup needs.
+            if config.volumes {
+                k8s_runner.probe_volumes().await;
+            } else {
+                tracing::info!("KUBECLAW_VOLUMES is off: the managed volume RBAC probe is skipped at startup");
+            }
             (
                 Arc::new(k8s_runner),
                 Arc::new(
@@ -1120,6 +1127,7 @@ async fn run_server_inner(
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)
+        .with_volume_max_mib(config.volume_max_mib)
         .with_jobs(jobs_for_admin.clone())
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())

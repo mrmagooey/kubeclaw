@@ -22,6 +22,8 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
+pub mod volume;
+pub mod volume_metrics;
 pub(crate) mod warm;
 mod schedule;
 pub mod system_prompt;
@@ -1669,6 +1671,20 @@ async fn admit_tool_call_steps<'a>(
         ))));
     }
 
+    // docs/specs/2026-11-26-v2-managed-volumes.md V5, V13: a tool or sandbox with volumes also needs `invoke volume:<class>` per class (the
+    // call's channel ceiling applies), and managed volumes must still be usable on this install.
+    {
+        let decls: &[kubeclaw_store::volume::VolumeDecl] = match &tool.source {
+            ToolSource::Registry(m) => &m.volumes,
+            ToolSource::Sandbox(snapshot) => sandbox::named(&arguments).and_then(|n| snapshot.entries.get(n)).map(|e| e.volumes.as_slice()).unwrap_or(&[]),
+            _ => &[],
+        };
+        if let Some(refusal) = volume::check_call(deps, ctx, decls, rationale).await? {
+            let kind = if refusal.code == failure::FailureCode::NotPermitted { metrics::RefusalKind::Policy } else { metrics::RefusalKind::Platform };
+            return Ok(Err(AdmitStop::Refused((kind, error_result(&refusal.text), refusal.code))));
+        }
+    }
+
     // #102: the model's arguments are untrusted. A registry or capability tool is only dispatched with arguments
     // that satisfy its declared schema; a violation goes back to the model as a retryable tool error. Built-ins
     // validate their own arguments in `call`, and the agent tools in `agent::admit`.
@@ -2056,6 +2072,10 @@ async fn dispatch_sandbox(
     };
     // W5-W11: a warm sandbox (only while warm sandboxes are switched on: `with_warm_switch`) runs in its conversation's pod.
     if entry.warm.is_some() {
+        // V4: a warm sandbox mounts no volumes this cycle (the admin route refuses the pair; a hand-edited row fails closed).
+        if !entry.volumes.is_empty() {
+            return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, crate::task::background_text::TOOL_COULD_NOT_BE_RUN);
+        }
         return warm::dispatch(deps, ctx, entry, &prepared, pre).await;
     }
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
@@ -2090,14 +2110,36 @@ async fn dispatch_sandbox(
     }
     let row = entry.job_row(&prepared.argv[0], sandbox::job_timeout_seconds(&prepared));
     let spec = sandbox::executor_spec(entry, &prepared);
-    let invocation = ToolInvocation {
+    let mut invocation = ToolInvocation {
         exec_spec: Some(spec.clone()),
+        mounts: Vec::new(),
+        job_id: None,
         tool: row.name.clone(),
         arguments: serde_json::Value::Null,
         turn_id: ctx.turn_id.0.clone(),
         workspace: format!("/workspace/{}", ctx.turn_id.0),
     };
-    let mut result = match deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant).await {
+    // V4-V7: the sandbox's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
+    // barrier when this call ends, however it ends. A `/work` volume replaces the emptyDir through its mount.
+    let mut held = match volume::prepare(deps, ctx, &entry.volumes, &row.name, &mut invocation, std::time::Duration::from_secs(u64::from(sandbox::job_timeout_seconds(&prepared)))).await {
+        Ok(h) => h,
+        Err(refusal) => {
+            sandbox::record(&entry.name, "refused");
+            return Ok(refusal.result());
+        }
+    };
+    let ran = deps.jobs.run_with_services(&row, &invocation, &ctx.principal, &[], None, None, &grant);
+    let ran = match held.as_mut() {
+        Some(h) => match h.guarded(ran).await {
+            Ok(r) => r,
+            Err(class) => {
+                sandbox::record(&entry.name, "refused");
+                return refused(&entry.name, "refused", failure::FailureCode::ToolUnavailable, &volume::Held::removed_text(&class));
+            }
+        },
+        None => ran.await,
+    };
+    let mut result = match ran {
         Ok(result) => result,
         Err(e) => {
             tracing::error!(error = ?e, sandbox = %entry.name, "sandbox Job run failed");
@@ -2268,8 +2310,10 @@ async fn dispatch_external_tool_call(
                     }
                 },
             };
-            let invocation = ToolInvocation {
+            let mut invocation = ToolInvocation {
                 exec_spec,
+                mounts: Vec::new(),
+                job_id: None,
                 tool: name.to_string(),
                 arguments,
                 turn_id: ctx.turn_id.0.clone(),
@@ -2279,6 +2323,13 @@ async fn dispatch_external_tool_call(
             // quota, tool:<name>, D0 credentials, workspace caps). The row, the caps, the tokens and the detached supervisor are
             // `start`'s; nothing there returns `Err`, so a background-start problem never ends the turn.
             if manifest.background_deadline_seconds.is_some() {
+                // V4: a background tool mounts no volumes this cycle (the admin route refuses the pair; a hand-edited row fails closed).
+                if !manifest.volumes.is_empty() {
+                    return Ok(DispatchResult::failed(
+                        failure::FailureCode::ToolUnavailable,
+                        error_result(crate::task::background_text::TOOL_COULD_NOT_BE_RUN),
+                    ));
+                }
                 let (result, failure) =
                     crate::task::background::start(deps, ctx, manifest, invocation, attachments, grant).await;
                 return Ok(DispatchResult { result, failure, agent_run: None, agent_notices: Vec::new(), agent_deliveries: Vec::new() });
@@ -2328,19 +2379,43 @@ async fn dispatch_external_tool_call(
             // D8). The pre-Job bail sites in `jobs/k8s.rs` (gateway base-URL fold, egress mismatch, reserved env, keyring mint,
             // credential ids, `build_job_spec`) return `Err` too and take this same path. A DB failure persisting a real result
             // elsewhere in the loop stays turn-ending and still uses `persist_synthetic_error_results`.
-            let result = match deps
-                .jobs
-                .run_with_services(
-                    manifest,
-                    &invocation,
-                    &ctx.principal,
-                    &attachments,
-                    delegation.as_deref(),
-                    identity.as_deref(),
-                    &grant,
-                )
-                .await
+            // V4-V7: the tool's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
+            // barrier when this call ends, however it ends (a drop included).
+            let mut held = match volume::prepare(
+                deps,
+                ctx,
+                &manifest.volumes,
+                &manifest.name,
+                &mut invocation,
+                std::time::Duration::from_secs(manifest.timeout_seconds.max(1) as u64),
+            )
+            .await
             {
+                Ok(h) => h,
+                Err(refusal) => return Ok(refusal.result()),
+            };
+            let ran = deps.jobs.run_with_services(
+                manifest,
+                &invocation,
+                &ctx.principal,
+                &attachments,
+                delegation.as_deref(),
+                identity.as_deref(),
+                &grant,
+            );
+            let ran = match held.as_mut() {
+                Some(h) => match h.guarded(ran).await {
+                    Ok(r) => r,
+                    Err(class) => {
+                        return Ok(DispatchResult::failed(
+                            failure::FailureCode::ToolUnavailable,
+                            error_result(&volume::Held::removed_text(&class)),
+                        ));
+                    }
+                },
+                None => ran.await,
+            };
+            let result = match ran {
                 Ok(result) => result,
                 Err(e) => {
                     tracing::error!(error = ?e, tool = name, "tool Job run failed");
@@ -3906,7 +3981,7 @@ async fn run_turn_body(
         deps.capability_token_ttl,
         &deps.health,
         Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
-        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref() }),
+        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref(), volumes: volume::available(deps) }),
     )
     .await?;
     let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
@@ -5859,6 +5934,7 @@ mod claims_site_tests {
     fn gated_source() -> ToolSource {
         ToolSource::Registry(crate::jobs::ToolManifestRow {
                                  sandbox: None,
+                                 volumes: Vec::new(),
             requires_approval: true,
             parallel_safe: false,
             user_services: false,
@@ -6185,6 +6261,7 @@ mod claims_site_tests {
     ) -> crate::jobs::ToolManifestRow {
         crate::jobs::ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
             requires_approval: false,
             parallel_safe: false,
             user_services: false,

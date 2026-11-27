@@ -31,7 +31,7 @@ Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoam
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
-`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
+`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
@@ -208,8 +208,10 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 
 ```json
 {"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
- "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2}
+ "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2, "volumes_pending": 0}
 ```
+
+`volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
 
 | Status | `code` | When |
 |---|---|---|
@@ -364,7 +366,7 @@ Grant `admin:tools`, read. List of tool manifests.
 
 ### PUT /admin/registry/tools/:name
 
-Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean `requires_approval` is refused with `400`. The optional boolean `parallel_safe` (default `false`) lets calls of the tool run at the same time as other opted-in calls of one model reply ([tool author guide](tool-author-guide.md#parallel_safe)); a non-boolean is refused with `400`. A PUT returns the warnings `parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)` and `parallel_safe has no effect for a background tool (its start returns at once and tasks are created in call order)` when it cannot take effect. The optional `exec` object (default absent: a wrapper tool) makes the tool a command-template tool, run by the platform's executor without a wrapper: `{"argv": [...], "stdin"?, "cwd"?, "timeout_seconds"?, "output_max_bytes"?, "allow_dash"?, "paths"?}` ([tool author guide](tool-author-guide.md#13-command-template-tools-no-wrapper), spec `docs/specs/2026-11-26-v2-exec-templates.md`); a malformed template, a slot the `args_json_schema` does not declare or an `exec.timeout_seconds` not below the Job deadline (`timeout_seconds`, or the background deadline) is refused with a field-specific `400`, and `GET` returns the object unchanged. For an exec tool the `arguments` of an approval (`/v1/approvals`, its SSE stream, the prompt and the parked notice) is an object `{"args": <the call arguments>, "command": [<the rendered argv>], "stdin_sha256": "<hex>" | null}` with the workspace shown as the literal `<workspace>`; `arguments_sha256` digests exactly that text, and a wrapper tool's `arguments` is unchanged. Inside `background`, `background.reporting` (optional boolean, default false; only valid next to `deadline_seconds`) lets the Job post progress notes and spill a large final output through the workload gateway; it adds no field to the task shape.
+Grant `admin:tools`, admin. Body: the tool manifest (its `name` must equal `:name`). Returns the manifest. The optional boolean `requires_approval` (default `false`) holds every call of the tool until the user who started the turn answers `/approve <code>` ([tool author guide](tool-author-guide.md#requires_approval)); a non-boolean `requires_approval` is refused with `400`. The optional boolean `parallel_safe` (default `false`) lets calls of the tool run at the same time as other opted-in calls of one model reply ([tool author guide](tool-author-guide.md#parallel_safe)); a non-boolean is refused with `400`. A PUT returns the warnings `parallel_safe has no effect while requires_approval is true (approval-gated calls run alone)` and `parallel_safe has no effect for a background tool (its start returns at once and tasks are created in call order)` when it cannot take effect. The optional `exec` object (default absent: a wrapper tool) makes the tool a command-template tool, run by the platform's executor without a wrapper: `{"argv": [...], "stdin"?, "cwd"?, "timeout_seconds"?, "output_max_bytes"?, "allow_dash"?, "paths"?}` ([tool author guide](tool-author-guide.md#13-command-template-tools-no-wrapper), spec `docs/specs/2026-11-26-v2-exec-templates.md`); a malformed template, a slot the `args_json_schema` does not declare or an `exec.timeout_seconds` not below the Job deadline (`timeout_seconds`, or the background deadline) is refused with a field-specific `400`, and `GET` returns the object unchanged. For an exec tool the `arguments` of an approval (`/v1/approvals`, its SSE stream, the prompt and the parked notice) is an object `{"args": <the call arguments>, "command": [<the rendered argv>], "stdin_sha256": "<hex>" | null}` with the workspace shown as the literal `<workspace>`; `arguments_sha256` digests exactly that text, and a wrapper tool's `arguments` is unchanged. Inside `background`, `background.reporting` (optional boolean, default false; only valid next to `deadline_seconds`) lets the Job post progress notes and spill a large final output through the workload gateway; it adds no field to the task shape. The optional `volumes` list (default absent; `[{"class": "<name>", "path": "/data", "read_only"?: bool}]`, at most 4) mounts managed volumes ([tool author guide](tool-author-guide.md#managed-volumes-volumes), spec `docs/specs/2026-11-26-v2-managed-volumes.md`, section "Managed volumes" below): every class must be registered, naming a class the stored manifest did not name needs `admin:volumes` besides `admin:tools` (`403` otherwise) (likewise a changed `path`, or `read_only` flipped to writable; keeping, removing or tightening an entry needs only the base permission), and a path under a reserved directory, a duplicate class or path, `read_only: false` on a deployment class, `volumes` with `background`, or a `parallel_safe` tool with a writable volume is a `400` `invalid_volume` with `field` `volumes[<i>].<member>`; a deployment-scope entry is stored with `read_only: true`.
 
 ### GET /admin/registry/tools/:name
 
@@ -474,6 +476,8 @@ Grant `admin:sandboxes`, admin. Body: the manifest; its `name` must equal `:name
 
 `warm` (optional, absent when not set) makes the sandbox keep one pod per conversation (spec `docs/specs/2026-11-26-v2-warm-sandboxes.md`; [tool author guide](tool-author-guide.md#warm-sandboxes-warm-and-approval-first_use)): `{"idle_seconds": 900, "max_seconds": 3600}`, with `idle_seconds` from `60` to `max_seconds` (default 900) and `max_seconds` from `300` to the operator ceiling `KUBECLAW_SANDBOX_WARM_MAX_SECONDS` (default 3600, at most 14400); the stored value always has both fields. `approval` also accepts `first_use` (asks the first time each command is used in a pod). Refused as `invalid_sandbox`: `warm` together with `credentials` (`field: warm`, no long-lived tokens in a pod); `approval: first_use` without `warm`, with `commands.mode: any`, or with an interpreter or shell in the allowlist (`field: approval`); a `warm` field outside its bounds (`warm.idle_seconds`, `warm.max_seconds`). Registering `warm` works whether or not `KUBECLAW_SANDBOX_WARM` is on; with it off the sandbox runs per call.
 
+`volumes` (optional, absent when not set) has the shape and rules of a tool manifest's `volumes` (spec `docs/specs/2026-11-26-v2-managed-volumes.md`; [tool author guide](tool-author-guide.md#managed-volumes-volumes)) and may use exactly `/work` as a `path`, which replaces the ephemeral work directory with the volume (files persist across calls and conversations). Naming a class the stored sandbox did not name needs `admin:volumes` besides `admin:sandboxes`; `volumes` together with `warm` is a `400` `invalid_sandbox`.
+
 A refused manifest is a `400` with `{"code": "invalid_sandbox", "field": "<dotted path>", "message": "..."}`, for example `{"code": "invalid_sandbox", "field": "commands", "message": "commands.mode \"any\" lets the model run any program in the image; it requires approval \"always\" or a runtime_class"}`. `field` is the offending manifest path (`commands.allow`, `credentials`, `limits.cpu`, `name`); it is absent only when a schema error has no location. The guard rules are: `mode: any` needs `approval: always` or a `runtime_class`; an interpreter in the allowlist with `approval: never` needs a `runtime_class`; `credentials` need `network` `broker` or `profile` and `approval: always`, name only catalog credentials or operator services, and never a tunnel or verify-only entry; the image is pinned by digest. Without the `admin:sandboxes` admin grant: `403`.
 
 ### GET /admin/sandboxes/:name
@@ -485,6 +489,39 @@ Grant `admin:sandboxes`, read. The sandbox, or `404`.
 Grant `admin:sandboxes`, admin. `204`, or `404`. A turn that listed the sandbox before the delete has its next call refused (`no such sandbox`).
 
 An approval for a sandbox call has the approval source `sandbox` (`source.kind`) on `/v1/approvals` and `/admin/approvals`; its `arguments` is the canonical call `{sandbox, argv, stdin, cwd, timeout_seconds, settings}` (the argv already resolved to the absolute path) and its `reasons[].kind` includes `sandbox_approval` (plus `egress_profile` when a bound profile requires approval).
+
+
+## Volumes
+
+Managed volume classes (spec `docs/specs/2026-11-26-v2-managed-volumes.md`): persistent PVC storage that tools and per-call sandboxes mount through a `volumes` list. A class has a `scope`: `deployment` (the operator's own existing PVC, `claim`, always mounted read-only), `principal` (one coordinator-created PVC per user) or `conversation` (one per user per conversation). Grant `admin:volumes`; widening the `volumes` of a tool or sandbox manifest (naming a class it did not name, changing an entry's path, or flipping `read_only` to writable) also needs `admin:volumes`, besides `admin:tools` or `admin:sandboxes` (keeping, removing or tightening an entry does not). A refused class is a `400` with `{"code": "invalid_volume", "field": "<member>", "message": "..."}`.
+
+### GET /admin/volumes
+
+Grant `admin:volumes`, read. A page of classes (the usual `limit` and `cursor`), by name.
+
+### PUT /admin/volumes/:name
+
+Grant `admin:volumes`, admin. Body: `{name, scope, size_mib?, storage_class?, idle_days?, claim?, description?}`; `name` must equal `:name`. A `principal` or `conversation` class requires `size_mib` (64 up to `KUBECLAW_VOLUME_MAX_MIB`) and takes `idle_days` (1 to 365, default 30) and optionally `storage_class` (absent = the cluster default); it takes no `claim`. A `deployment` class requires `claim` and takes none of the others; the claim must exist in the coordinator's namespace (`400` otherwise), offer `ReadOnlyMany` or `ReadWriteMany`, not start with `kc-vol-` and not carry the `kubeclaw.io/volume` label; with no Kubernetes access the answer is `503` `volumes_unavailable`. `201` when created, `200` when updated with the stored class. `size_mib`, `storage_class` and `scope` cannot change while the class has instances (`409` `volume_immutable`, `field` names the member); `idle_days` and `description` can.
+
+### GET /admin/volumes/:name
+
+Grant `admin:volumes`, read. The class, or `404`.
+
+### DELETE /admin/volumes/:name
+
+Grant `admin:volumes`, admin. `204`, or `404`. `409` `volume_in_use` while a tool or sandbox manifest names the class, and `409` `volume_has_instances` while any instance row exists (erase them first; a row stays until its PVC is gone).
+
+### GET /admin/volumes/:name/instances
+
+Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `scope`, `principal`, `conversation_id`, `pvc_name`, `size_mib`, `state` (`ready`, `busy` or `erasing`), `stop_reason`, `created_at`, `last_used_at`. `404` for an unknown class.
+
+### DELETE /admin/volumes/:name/instances
+
+Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (`stop_reason` `operator`); the coordinator deletes the PVCs. `200` with `{"erasing": <n>}`, or `404`.
+
+### DELETE /admin/volumes/:name/instances/:id
+
+Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing), `404` when the class or instance does not exist, `400` for an id that is not a UUID.
 
 ## Channel instances
 

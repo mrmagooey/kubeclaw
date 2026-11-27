@@ -31,6 +31,9 @@ pub struct PrincipalEraseCounts {
     /// Pod names of the principal's warm sandboxes, whose rows this erase moved to `stopping` (docs/specs/2026-11-26-v2-warm-sandboxes.md
     /// W8). The caller deletes the pods after commit (best effort; the sweep retries). A re-run returns the pods of rows still present.
     pub warm_pods: Vec<String>,
+    /// PVC names of the principal's managed volumes, whose rows this erase moved to `erasing` (docs/specs/2026-11-26-v2-managed-volumes.md V10;
+    /// rows of conversations erased earlier included). Pending until the sweep confirms each PVC gone.
+    pub volumes_pending: Vec<String>,
     /// True iff THIS call set `"user".erased_at` (the first complete erase) and therefore enqueued the `erased` lifecycle event.
     /// Counts as "erased something" for `audited`.
     pub newly_erased: bool,
@@ -40,10 +43,10 @@ pub struct PrincipalEraseCounts {
 }
 
 impl PrincipalEraseCounts {
-    /// True when any count other than `warm_pods` is set: the pods to delete are not "something erased" (a re-run still lists rows
-    /// awaiting their pod's deletion and must stay audit-free).
+    /// True when any count other than `warm_pods` and `volumes_pending` is set: the pods and PVCs to delete are not "something erased" (a
+    /// re-run still lists rows awaiting their deletion and must stay audit-free).
     pub fn erased_something(&self) -> bool {
-        let without_pods = PrincipalEraseCounts { warm_pods: Vec::new(), ..self.clone() };
+        let without_pods = PrincipalEraseCounts { warm_pods: Vec::new(), volumes_pending: Vec::new(), ..self.clone() };
         without_pods != PrincipalEraseCounts::default()
     }
 }
@@ -176,6 +179,7 @@ pub async fn erase_principal_rows(
         .await
         .map_err(PrincipalEraseError::Db)?;
     c.warm_pods = crate::warm_sandbox::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
+    c.volumes_pending = crate::volume::erase_principal(&mut tx, user).await.map_err(PrincipalEraseError::Db)?;
     c.schedules_removed = sqlx::query("DELETE FROM schedule WHERE principal = $1")
         .bind(user)
         .execute(&mut *tx)

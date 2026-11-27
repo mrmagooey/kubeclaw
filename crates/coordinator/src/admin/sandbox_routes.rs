@@ -371,6 +371,19 @@ pub fn validate_sandbox(
         None => None,
     };
 
+    // volumes (V4): shape, `/work` allowed exactly, and not with warm (consistent YAGNI line). Class existence and the read-only rule are
+    // checked with the classes loaded, in the route.
+    let volumes: Vec<kubeclaw_store::volume::VolumeDecl> = match obj.get("volumes") {
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| invalid("volumes", format!("volumes: {e}")))?,
+        None => Vec::new(),
+    };
+    if !volumes.is_empty() {
+        if warm.is_some() {
+            return Err(invalid("volumes", "volumes cannot be combined with warm in this release; remove one of them"));
+        }
+        super::volume_routes::check_decls(&volumes, true).map_err(|(field, msg)| invalid(&field, msg))?;
+    }
+
     Ok(SandboxManifest {
         name,
         image,
@@ -383,6 +396,7 @@ pub fn validate_sandbox(
         approval,
         warm,
         run_as,
+        volumes,
     })
 }
 
@@ -488,7 +502,14 @@ pub async fn put_sandbox_route(
     } else {
         Default::default()
     };
-    let manifest = validate_sandbox(&body, &state.catalog, &service_names, state.sandbox_warm_max_seconds)?;
+    let mut manifest = validate_sandbox(&body, &state.catalog, &service_names, state.sandbox_warm_max_seconds)?;
+    let mut scopes = Vec::new();
+    if !manifest.volumes.is_empty() {
+        let classes = super::volume_routes::load_classes(&state.pool, &manifest.volumes).await?;
+        manifest.volumes = super::volume_routes::resolve_decls(&manifest.volumes, &classes, false)
+            .map_err(|(field, msg)| invalid(&field, msg))?;
+        scopes = super::volume_routes::scopes_of(&classes);
+    }
     if manifest.name != name {
         return Err(AdminError::bad_request(
             "invalid_sandbox",
@@ -497,10 +518,12 @@ pub async fn put_sandbox_route(
         .with_field("name"));
     }
 
-    let outcome = sandbox::put(&state.pool, &manifest).await.map_err(|e| {
-        tracing::error!(error = %e, "sandbox put failed");
-        AdminError::internal()
-    })?;
+    // V4: naming a volume class the stored sandbox did not needs `admin:volumes` too; compared with the pre-image inside the store's
+    // locked transaction (see `put_tool_route`).
+    let may_add = manifest.volumes.is_empty() || super::volume_routes::may_add_classes(&state, principal).await?;
+    let outcome = sandbox::put_guarded(&state.pool, &manifest, may_add, &scopes)
+        .await
+        .map_err(|e| super::volume_routes::put_error(e, "sandbox"))?;
     let status = match outcome {
         SandboxPutOutcome::Created => StatusCode::CREATED,
         SandboxPutOutcome::Updated => StatusCode::OK,

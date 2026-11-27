@@ -31,6 +31,10 @@ pub struct SandboxManifest {
     pub warm: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_as: Option<RunAs>,
+    /// `volumes` (docs/specs/2026-11-26-v2-managed-volumes.md V4): managed volume mounts; empty = none (stored as NULL, serialised away).
+    /// A sandbox may use `/work` as a path to replace its emptyDir with the volume.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::volume::VolumeDecl>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,12 +56,14 @@ struct Row {
     approval: String,
     warm: Option<serde_json::Value>,
     run_as: Option<serde_json::Value>,
+    volumes: Option<serde_json::Value>,
 }
 
-const COLUMNS: &str = "name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as";
+const COLUMNS: &str = "name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes";
 
 fn from_row(r: Row) -> SandboxManifest {
     let run_as = run_as_from_db(&r.name, r.run_as);
+    let volumes = crate::volume::decls_from_db("sandbox", &r.name, r.volumes);
     SandboxManifest {
         name: r.name,
         image: r.image,
@@ -70,19 +76,60 @@ fn from_row(r: Row) -> SandboxManifest {
         approval: r.approval,
         warm: r.warm,
         run_as,
+        volumes,
     }
 }
 
 /// Upsert by name. `created_at` is kept on update; `updated_at` moves.
 pub async fn put(pool: &PgPool, m: &SandboxManifest) -> anyhow::Result<SandboxPutOutcome> {
+    put_guarded(pool, m, true, &[]).await.map_err(|e| match e {
+        crate::registry::PutToolError::Db(e) => e,
+        other => anyhow::anyhow!("{other}"),
+    })
+}
+
+/// [`put`] with the volume rules of docs/specs/2026-11-26-v2-managed-volumes.md V4, as `registry::put_tool_guarded`: under an advisory
+/// lock on the sandbox name, any widening of the stored `volumes` is refused (`NeedsVolumesAdmin`) unless `may_add_volume_classes`, and
+/// every named class is locked FOR SHARE (a missing one is `UnknownVolumeClass`, a scope other than `resolved_scopes` is `ScopeChanged`).
+pub async fn put_guarded(
+    pool: &PgPool,
+    m: &SandboxManifest,
+    may_add_volume_classes: bool,
+    resolved_scopes: &[(String, String)],
+) -> Result<SandboxPutOutcome, crate::registry::PutToolError> {
+    use crate::registry::PutToolError;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("sandbox:{}", m.name))
+        .execute(&mut *tx)
+        .await?;
+    let classes = crate::volume::declared_classes(&m.volumes);
+    if !classes.is_empty() {
+        let old: Option<Option<serde_json::Value>> =
+            sqlx::query_scalar("SELECT volumes FROM sandbox_manifest WHERE name = $1").bind(&m.name).fetch_optional(&mut *tx).await?;
+        let old = crate::volume::old_decls(old.flatten().as_ref());
+        let widened = crate::volume::widened_classes(&old, &m.volumes);
+        if !may_add_volume_classes && !widened.is_empty() {
+            return Err(PutToolError::NeedsVolumesAdmin(widened));
+        }
+        let locked = crate::volume::lock_classes_shared(&mut tx, &classes).await.map_err(|e| match e {
+            crate::volume::LockError::Unknown(c) => PutToolError::UnknownVolumeClass(c),
+            crate::volume::LockError::Db(e) => PutToolError::Db(e),
+        })?;
+        if let Some((c, _)) = resolved_scopes.iter().find(|r| !locked.contains(r)) {
+            return Err(PutToolError::ScopeChanged(c.clone()));
+        }
+    }
+    let volumes_json = crate::volume::decls_to_json(&m.volumes).map_err(PutToolError::Db)?;
     let created: bool = sqlx::query_scalar(
         "INSERT INTO sandbox_manifest
-            (name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+            (name, image, description, commands, network, credentials, runtime_class, limits, approval, warm, run_as, volumes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description, commands = EXCLUDED.commands,
             network = EXCLUDED.network, credentials = EXCLUDED.credentials, runtime_class = EXCLUDED.runtime_class,
-            limits = EXCLUDED.limits, approval = EXCLUDED.approval, warm = EXCLUDED.warm, run_as = EXCLUDED.run_as, updated_at = now()
+            limits = EXCLUDED.limits, approval = EXCLUDED.approval, warm = EXCLUDED.warm, run_as = EXCLUDED.run_as,
+            volumes = EXCLUDED.volumes, updated_at = now()
          RETURNING (xmax = 0)",
     )
     .bind(&m.name)
@@ -95,9 +142,11 @@ pub async fn put(pool: &PgPool, m: &SandboxManifest) -> anyhow::Result<SandboxPu
     .bind(&m.limits)
     .bind(&m.approval)
     .bind(&m.warm)
-    .bind(m.run_as.as_ref().map(serde_json::to_value).transpose()?)
-    .fetch_one(pool)
+    .bind(m.run_as.as_ref().map(serde_json::to_value).transpose().map_err(|e| PutToolError::Db(e.into()))?)
+    .bind(&volumes_json)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(if created { SandboxPutOutcome::Created } else { SandboxPutOutcome::Updated })
 }
 

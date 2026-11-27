@@ -411,8 +411,21 @@ pub async fn put_tool_route(
     require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
 
     let service_names = operator_service_names(&state.pool).await?;
-    let manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
+    let mut manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    let mut scopes = Vec::new();
+    if !manifest.volumes.is_empty() {
+        // docs/specs/2026-11-26-v2-managed-volumes.md V4: a background tool refuses volumes this cycle (the lease would have to outlive the
+        // reconcile loop). Errors are the volume routes' shape: `invalid_volume` with the member in `field`.
+        if manifest.background.is_some() {
+            return Err(super::volume_routes::invalid("volumes", "a background tool (background_deadline_seconds) may not mount volumes"));
+        }
+        super::volume_routes::check_decls(&manifest.volumes, false).map_err(|(field, msg)| super::volume_routes::invalid(&field, msg))?;
+        let classes = super::volume_routes::load_classes(&state.pool, &manifest.volumes).await?;
+        manifest.volumes = super::volume_routes::resolve_decls(&manifest.volumes, &classes, manifest.parallel_safe)
+            .map_err(|(field, msg)| super::volume_routes::invalid(&field, msg))?;
+        scopes = super::volume_routes::scopes_of(&classes);
+    }
     if manifest.name != name {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -426,9 +439,13 @@ pub async fn put_tool_route(
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
-    let outcome = registry::put_tool(&state.pool, &manifest)
+    // V4: naming a volume class the stored manifest did not needs `admin:volumes` too. The permission is looked up here; the comparison with
+    // the pre-image happens inside `put_tool_guarded`'s locked transaction (the same advisory lock and read as the credential diff), so a
+    // concurrent put of the same tool cannot slip a class past it.
+    let may_add = manifest.volumes.is_empty() || super::volume_routes::may_add_classes(&state, principal).await?;
+    let outcome = registry::put_tool_guarded(&state.pool, &manifest, may_add, &scopes)
         .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+        .map_err(|e| super::volume_routes::put_error(e, "tool"))?;
     let status = match outcome {
         PutOutcome::Created => StatusCode::CREATED,
         PutOutcome::Updated { .. } => StatusCode::OK,

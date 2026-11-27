@@ -5,7 +5,7 @@
 //! only reachable by actually waiting out a real deadline.
 
 use super::{
-    WarmExecError, WarmPhase, WarmPod, WarmPodSpec,
+    ClaimInfo, ManagedPvc, VolumeMount, VolumeSpec, WarmExecError, WarmPhase, WarmPod, WarmPodSpec,
     BackgroundStart, BgObservation, DeleteOutcome, JobResult, JobRunner, ServiceGrant,
     StartOutcome, ToolInvocation, ToolManifestRow, WorkspaceAttachment,
 };
@@ -125,6 +125,59 @@ struct Warm {
     exec_gate: Option<Arc<Gate>>,
 }
 
+/// One in-memory PVC of the fake.
+#[derive(Debug, Clone)]
+pub struct FakePvc {
+    pub labels: std::collections::BTreeMap<String, String>,
+    pub access_modes: Vec<String>,
+    pub created: chrono::DateTime<chrono::Utc>,
+    /// Has ownerReferences.
+    pub owned: bool,
+    pub deleting: bool,
+}
+
+/// What the fake recorded of one call that carried mounts (V12).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecordedMounts {
+    pub tool: String,
+    /// `k8s::tool_job_name(tool, turn_id, job_id)` when the call set `job_id`.
+    pub job_name: Option<String>,
+    pub mounts: Vec<VolumeMount>,
+    /// The pod labels the real builder would put on the Job's pod template for these mounts.
+    pub pod_labels: std::collections::BTreeMap<String, String>,
+}
+
+/// The fake's managed-volume state: PVCs, scripted claim infos, pod counts, toggles and recorders.
+#[derive(Default)]
+struct Vols {
+    pvcs: std::collections::BTreeMap<String, FakePvc>,
+    claims: HashMap<String, Option<ClaimInfo>>,
+    /// Per volume id: the pods the fake reports, and (when set) how many more `pods_with_volume` answers keep reporting them.
+    pods: HashMap<uuid::Uuid, (usize, Option<u32>)>,
+    unavailable: bool,
+    fail_delete: bool,
+    fail_create: bool,
+    creates: usize,
+    deletes: Vec<String>,
+    jobs: Vec<RecordedMounts>,
+    /// Runs in flight with managed mounts (key, ids): their pods count in `pods_with_volume` until `run` returns.
+    inflight: Vec<(u64, Vec<uuid::Uuid>)>,
+    next_inflight: u64,
+    barriers: Vec<(String, Vec<uuid::Uuid>)>,
+}
+
+/// Removes a run's in-flight mounts when `run` returns or is dropped.
+struct InFlightMounts<'a> {
+    vols: &'a Mutex<Vols>,
+    key: u64,
+}
+
+impl Drop for InFlightMounts<'_> {
+    fn drop(&mut self) {
+        self.vols.lock().unwrap().inflight.retain(|(k, _)| *k != self.key);
+    }
+}
+
 /// A valid executor result line: the argv of the v1 spec echoed as text, exit 0 (the shape `crates/exec` prints).
 pub fn echo_exec_result(spec: &[u8]) -> Vec<u8> {
     let argv = serde_json::from_slice::<serde_json::Value>(spec)
@@ -183,6 +236,8 @@ pub struct FakeJobRunner {
     holds: HashMap<String, std::time::Duration>,
     /// Warm sandbox pods (W3/W4).
     warm: Mutex<Warm>,
+    /// Managed volumes (V12).
+    vols: Mutex<Vols>,
     /// Test hook: awaited by every `sandbox_network_ready` call with its 1-based call number (to change the world between the turn's
     /// listing, an admission and a dispatch).
     ready_hook: Mutex<Option<ReadyHook>>,
@@ -284,6 +339,57 @@ impl FakeJobRunner {
         self.warm.lock().unwrap().execs.clone()
     }
 
+    /// `volume_available` answers this (default true).
+    pub fn set_volume_available(&self, available: bool) {
+        self.vols.lock().unwrap().unavailable = !available;
+    }
+    /// `volume_delete` fails (after its guards) while set.
+    pub fn set_volume_delete_fails(&self, fail: bool) {
+        self.vols.lock().unwrap().fail_delete = fail;
+    }
+    /// `volume_create` fails while set.
+    pub fn set_volume_create_fails(&self, fail: bool) {
+        self.vols.lock().unwrap().fail_create = fail;
+    }
+    /// Scripts `volume_claim_info(name)` (`None` = a 404); unscripted names fall back to the fake's PVCs.
+    pub fn script_claim_info(&self, name: &str, info: Option<ClaimInfo>) {
+        self.vols.lock().unwrap().claims.insert(name.to_string(), info);
+    }
+    /// `pods_with_volume(id)` reports `n` pods until changed.
+    pub fn set_pods_with_volume(&self, id: uuid::Uuid, n: usize) {
+        self.vols.lock().unwrap().pods.insert(id, (n, None));
+    }
+    /// `pods_with_volume(id)` reports `n` pods for the next `checks` answers, then 0 (a pod that terminates while the barrier polls).
+    pub fn set_pods_with_volume_clearing(&self, id: uuid::Uuid, n: usize, checks: u32) {
+        self.vols.lock().unwrap().pods.insert(id, (n, Some(checks)));
+    }
+    /// Inserts a PVC as is (e.g. an operator's claim, a mislabelled or an old orphan one) for the guard and sweep tests.
+    pub fn insert_pvc(&self, name: &str, pvc: FakePvc) {
+        self.vols.lock().unwrap().pvcs.insert(name.to_string(), pvc);
+    }
+    pub fn pvc(&self, name: &str) -> Option<FakePvc> {
+        self.vols.lock().unwrap().pvcs.get(name).cloned()
+    }
+    pub fn pvc_names(&self) -> Vec<String> {
+        self.vols.lock().unwrap().pvcs.keys().cloned().collect()
+    }
+    /// How many PVCs `volume_create` actually created (an adoption does not count).
+    pub fn volume_creates(&self) -> usize {
+        self.vols.lock().unwrap().creates
+    }
+    /// The names `volume_delete` removed, in order.
+    pub fn volume_deletes(&self) -> Vec<String> {
+        self.vols.lock().unwrap().deletes.clone()
+    }
+    /// Every `run` that carried mounts.
+    pub fn volume_jobs(&self) -> Vec<RecordedMounts> {
+        self.vols.lock().unwrap().jobs.clone()
+    }
+    /// The `(job name, ids)` of every `volume_release_barrier` call.
+    pub fn volume_barriers(&self) -> Vec<(String, Vec<uuid::Uuid>)> {
+        self.vols.lock().unwrap().barriers.clone()
+    }
+
     pub fn new(canned: HashMap<String, JobResult>) -> Self {
         FakeJobRunner {
             bg: Mutex::new(Bg::default()),
@@ -302,6 +408,7 @@ impl FakeJobRunner {
             opens: HashMap::new(),
             holds: HashMap::new(),
             warm: Mutex::new(Warm::default()),
+            vols: Mutex::new(Vols::default()),
             ready_hook: Mutex::new(None),
             ready_calls: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -629,6 +736,133 @@ impl JobRunner for FakeJobRunner {
         !self.warm.lock().unwrap().unavailable
     }
 
+    async fn volume_create(&self, spec: &VolumeSpec) -> anyhow::Result<()> {
+        use crate::jobs::{VOLUME_CLASS_LABEL, VOLUME_ID_LABEL, VOLUME_LABEL};
+        anyhow::ensure!(
+            spec.pvc_name == crate::jobs::volume_pvc_name(spec.volume_id),
+            "the PVC name '{}' does not match volume id {}",
+            spec.pvc_name,
+            spec.volume_id
+        );
+        let mut v = self.vols.lock().unwrap();
+        anyhow::ensure!(!v.fail_create, "FakeJobRunner: volume_create is scripted to fail");
+        if let Some(existing) = v.pvcs.get(&spec.pvc_name) {
+            let id = spec.volume_id.to_string();
+            anyhow::ensure!(
+                existing.labels.get(VOLUME_ID_LABEL) == Some(&id),
+                "a PVC named '{}' exists and belongs to another volume",
+                spec.pvc_name
+            );
+            return Ok(());
+        }
+        let labels = [
+            (VOLUME_LABEL, "true".to_string()),
+            (VOLUME_ID_LABEL, spec.volume_id.to_string()),
+            (VOLUME_CLASS_LABEL, spec.class.clone()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        v.creates += 1;
+        v.pvcs.insert(
+            spec.pvc_name.clone(),
+            FakePvc { labels, access_modes: vec!["ReadWriteOnce".into()], created: chrono::Utc::now(), owned: false, deleting: false },
+        );
+        Ok(())
+    }
+
+    async fn volume_delete(&self, name: &str) -> anyhow::Result<()> {
+        anyhow::ensure!(crate::jobs::is_managed_pvc_name(name), "refusing to delete '{name}': not a managed volume name");
+        let mut v = self.vols.lock().unwrap();
+        let Some(pvc) = v.pvcs.get(name) else { return Ok(()) };
+        crate::jobs::check_managed_pvc(name, &pvc.labels)?;
+        anyhow::ensure!(!v.fail_delete, "FakeJobRunner: volume_delete is scripted to fail");
+        v.pvcs.remove(name);
+        v.deletes.push(name.to_string());
+        Ok(())
+    }
+
+    async fn volume_exists(&self, name: &str) -> anyhow::Result<bool> {
+        Ok(self.vols.lock().unwrap().pvcs.contains_key(name))
+    }
+
+    async fn volumes(&self) -> anyhow::Result<Vec<ManagedPvc>> {
+        let v = self.vols.lock().unwrap();
+        Ok(v.pvcs
+            .iter()
+            .filter(|(_, p)| p.labels.get(crate::jobs::VOLUME_LABEL).map(String::as_str) == Some("true"))
+            .map(|(n, p)| ManagedPvc {
+                name: n.clone(),
+                volume_id: p.labels.get(crate::jobs::VOLUME_ID_LABEL).and_then(|x| uuid::Uuid::parse_str(x).ok()),
+                created: p.created,
+                owned: p.owned,
+                deleting: p.deleting,
+            })
+            .collect())
+    }
+
+    async fn volume_claim_info(&self, name: &str) -> anyhow::Result<Option<ClaimInfo>> {
+        let v = self.vols.lock().unwrap();
+        if let Some(scripted) = v.claims.get(name) {
+            return Ok(scripted.clone());
+        }
+        Ok(v.pvcs.get(name).map(|p| ClaimInfo { access_modes: p.access_modes.clone(), labels: p.labels.clone() }))
+    }
+
+    async fn pods_with_volume(&self, id: uuid::Uuid) -> anyhow::Result<usize> {
+        let mut v = self.vols.lock().unwrap();
+        let running = v.inflight.iter().filter(|(_, ids)| ids.contains(&id)).count();
+        let Some((n, left)) = v.pods.get_mut(&id) else { return Ok(running) };
+        let answer = *n;
+        match left {
+            Some(0) => {
+                *n = 0;
+                Ok(running)
+            }
+            Some(l) => {
+                *l -= 1;
+                Ok(answer + running)
+            }
+            None => Ok(answer + running),
+        }
+    }
+
+    /// Records the call, then answers `true` as soon as `pods_with_volume` is 0 for every id (polling every 10 ms), `false` when
+    /// `timeout` elapses first. The Job itself is not modelled (it is "gone"); a scripted delete failure is an `Err`.
+    async fn volume_release_barrier(&self, job_name: &str, ids: &[uuid::Uuid], wait: std::time::Duration) -> anyhow::Result<bool> {
+        let fail = {
+            let mut v = self.vols.lock().unwrap();
+            v.barriers.push((job_name.to_string(), ids.to_vec()));
+            v.fail_delete
+        };
+        // Like the real runner: a failing delete (and any K8s trouble) is "not clear", never an error.
+        if fail {
+            tokio::time::sleep(wait).await;
+            return Ok(false);
+        }
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            let mut clear = true;
+            for id in ids {
+                if self.pods_with_volume(*id).await? > 0 {
+                    clear = false;
+                }
+            }
+            if clear {
+                return Ok(true);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if left.is_zero() {
+                return Ok(false);
+            }
+            tokio::time::sleep(left.min(std::time::Duration::from_millis(10))).await;
+        }
+    }
+
+    fn volume_available(&self) -> bool {
+        !self.vols.lock().unwrap().unavailable
+    }
+
     async fn sandbox_network_ready(&self) -> bool {
         let n = self.ready_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let hook = self.ready_hook.lock().unwrap().clone();
@@ -665,6 +899,33 @@ impl JobRunner for FakeJobRunner {
             (Some(_), None) => anyhow::bail!("a command-template tool was dispatched without its executor spec"),
             (None, _) => serde_json::to_value(inv)?,
         };
+        // The runner's own refusals, before anything is recorded or "created".
+        let mut paths = std::collections::BTreeSet::new();
+        anyhow::ensure!(inv.mounts.iter().all(|m| paths.insert(m.path.as_str())), "two volume mounts share a path");
+        let managed_ids: Vec<uuid::Uuid> = inv.mounts.iter().filter_map(|m| m.volume_id).collect();
+        if !managed_ids.is_empty() && inv.job_id.is_none() {
+            return Ok(crate::jobs::k8s::tool_job_failed(
+                "fake",
+                tool,
+                inv,
+                anyhow::anyhow!("a call with managed volume mounts must carry a job_id"),
+            ));
+        }
+        let _inflight = (!managed_ids.is_empty()).then(|| {
+            let mut v = self.vols.lock().unwrap();
+            let key = v.next_inflight;
+            v.next_inflight += 1;
+            v.inflight.push((key, managed_ids.clone()));
+            InFlightMounts { vols: &self.vols, key }
+        });
+        if !inv.mounts.is_empty() {
+            self.vols.lock().unwrap().jobs.push(RecordedMounts {
+                tool: tool.name.clone(),
+                job_name: inv.job_id.map(|id| crate::jobs::k8s::tool_job_name(&tool.name, &inv.turn_id, id)),
+                mounts: inv.mounts.clone(),
+                pod_labels: crate::jobs::mount_pod_labels(&inv.mounts),
+            });
+        }
         self.fed.lock().unwrap().push((tool.name.clone(), document));
         self.identities
             .lock()
@@ -813,6 +1074,7 @@ mod tests {
     fn tool(name: &str) -> ToolManifestRow {
         ToolManifestRow {
             sandbox: None,
+            volumes: Vec::new(),
         requires_approval: false,
         parallel_safe: false,
         user_services: false,
@@ -838,6 +1100,8 @@ mod tests {
     fn invocation(name: &str) -> ToolInvocation {
         ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: name.to_string(),
             arguments: serde_json::json!({}),
             turn_id: "turn-1".to_string(),
@@ -1283,5 +1547,122 @@ mod tests {
         assert_eq!(grants.len(), 1, "only run_with_services records a grant");
         assert_eq!(grants[0].0, "t");
         assert_eq!(grants[0].1, grant);
+    }
+
+    fn vid(n: u128) -> uuid::Uuid {
+        uuid::Uuid::from_u128(n << 80)
+    }
+
+    fn vspec(n: u128) -> VolumeSpec {
+        VolumeSpec { pvc_name: crate::jobs::volume_pvc_name(vid(n)), volume_id: vid(n), class: "c".into(), size_mib: 64, storage_class: None }
+    }
+
+    #[tokio::test]
+    async fn the_fake_pvcs_create_adopt_list_and_delete_with_the_same_guards_as_the_real_runner() {
+        let f = FakeJobRunner::new(HashMap::new());
+        assert!(f.volume_available());
+        f.volume_create(&vspec(0xabc)).await.unwrap();
+        f.volume_create(&vspec(0xabc)).await.unwrap();
+        assert_eq!(f.volume_creates(), 1, "the second create adopted");
+        let name = crate::jobs::volume_pvc_name(vid(0xabc));
+        // A PVC of that name belonging to another volume is not adopted.
+        let mut other = f.pvc(&name).unwrap();
+        other.labels.insert(crate::jobs::VOLUME_ID_LABEL.into(), vid(0xdef).to_string());
+        f.insert_pvc(&name, other);
+        assert!(f.volume_create(&vspec(0xabc)).await.is_err());
+        let mut mine = f.pvc(&name).unwrap();
+        mine.labels.insert(crate::jobs::VOLUME_ID_LABEL.into(), vid(0xabc).to_string());
+        f.insert_pvc(&name, mine.clone());
+        let listed = f.volumes().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].volume_id, Some(vid(0xabc)));
+        // Guards: foreign names, missing label, mismatched id.
+        let plain = FakePvc { labels: Default::default(), ..mine.clone() };
+        f.insert_pvc("postgres-data", plain.clone());
+        f.insert_pvc("kc-vol-000000000001", plain.clone());
+        let mut mism = mine.clone();
+        mism.labels.insert(crate::jobs::VOLUME_ID_LABEL.into(), vid(0x2).to_string());
+        f.insert_pvc("kc-vol-000000000003", mism);
+        for bad in ["postgres-data", "kc-vol-000000000001", "kc-vol-000000000003"] {
+            assert!(f.volume_delete(bad).await.is_err(), "{bad}");
+            assert!(f.volume_exists(bad).await.unwrap());
+        }
+        f.set_volume_delete_fails(true);
+        assert!(f.volume_delete(&name).await.is_err());
+        f.set_volume_delete_fails(false);
+        f.volume_delete(&name).await.unwrap();
+        f.volume_delete(&name).await.unwrap();
+        assert_eq!(f.volume_deletes(), [name.clone()]);
+        assert!(!f.volume_exists(&name).await.unwrap());
+        assert!(f.volume_claim_info("nope").await.unwrap().is_none());
+        f.script_claim_info("shared", Some(ClaimInfo { access_modes: vec!["ReadOnlyMany".into()], labels: Default::default() }));
+        assert_eq!(f.volume_claim_info("shared").await.unwrap().unwrap().access_modes, ["ReadOnlyMany"]);
+    }
+
+    #[tokio::test]
+    async fn the_fake_barrier_waits_for_pods_and_times_out_while_they_remain() {
+        let f = FakeJobRunner::new(HashMap::new());
+        let id = vid(1);
+        f.set_pods_with_volume_clearing(id, 1, 3);
+        assert!(f.volume_release_barrier("j", &[id], std::time::Duration::from_secs(5)).await.unwrap());
+        f.set_pods_with_volume(id, 2);
+        assert!(!f.volume_release_barrier("j", &[id], std::time::Duration::from_millis(50)).await.unwrap());
+        assert_eq!(f.volume_barriers().len(), 2);
+        f.set_volume_available(false);
+        assert!(!f.volume_available());
+        f.set_volume_available(true);
+        f.set_volume_delete_fails(true);
+        assert!(!f.volume_release_barrier("j", &[vid(2)], std::time::Duration::from_millis(20)).await.unwrap(), "no Err");
+    }
+
+    #[tokio::test]
+    async fn the_fake_barrier_waits_while_the_call_is_still_running() {
+        let mut canned = HashMap::new();
+        canned.insert("t".to_string(), JobResult::Ok(serde_json::json!({})));
+        let f = Arc::new(FakeJobRunner::new(canned).with_hold("t", std::time::Duration::from_millis(300)));
+        let mut inv = invocation("t");
+        let id = vid(4);
+        inv.mounts = vec![VolumeMount { claim: crate::jobs::volume_pvc_name(id), path: "/d".into(), read_only: false, volume_id: Some(id) }];
+        inv.job_id = Some(vid(8));
+        let f2 = f.clone();
+        let run = tokio::spawn(async move { f2.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!f.volume_release_barrier("j", &[id], std::time::Duration::from_millis(50)).await.unwrap(), "the pod is still there");
+        run.await.unwrap().unwrap();
+        assert!(f.volume_release_barrier("j", &[id], std::time::Duration::from_secs(2)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_fake_refuses_duplicate_paths_and_a_managed_mount_without_a_job_id() {
+        let mut canned = HashMap::new();
+        canned.insert("t".to_string(), JobResult::Ok(serde_json::json!({})));
+        let f = FakeJobRunner::new(canned);
+        let m = |p: &str, n: u128| VolumeMount { claim: "c".into(), path: p.into(), read_only: false, volume_id: Some(vid(n)) };
+        let mut inv = invocation("t");
+        inv.mounts = vec![m("/a", 1), m("/a", 2)];
+        inv.job_id = Some(vid(9));
+        assert!(f.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.is_err());
+        inv.mounts = vec![m("/a", 1)];
+        inv.job_id = None;
+        let r = f.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        assert!(matches!(r, JobResult::Error { .. }));
+        assert!(f.volume_jobs().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_fake_records_mounts_and_the_pod_labels_of_a_call() {
+        let mut canned = HashMap::new();
+        canned.insert("t".to_string(), JobResult::Ok(serde_json::json!({})));
+        let f = FakeJobRunner::new(canned);
+        let mut inv = invocation("t");
+        let m = VolumeMount { claim: "kc-vol-000000000001".into(), path: "/d".into(), read_only: false, volume_id: Some(vid(1)) };
+        inv.mounts = vec![m.clone()];
+        inv.job_id = Some(vid(9));
+        f.run(&tool("t"), &inv, &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
+        let rec = f.volume_jobs();
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].mounts, [m]);
+        assert_eq!(rec[0].pod_labels["kubeclaw.io/volumes"], "true");
+        assert_eq!(rec[0].job_name.as_deref(), Some(crate::jobs::k8s::tool_job_name("t", "turn-1", vid(9)).as_str()));
     }
 }

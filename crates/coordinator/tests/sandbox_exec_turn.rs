@@ -116,6 +116,7 @@ fn manifest(s: &Sb) -> SandboxManifest {
         approval: s.approval.to_string(),
         warm: None,
         run_as: None,
+        volumes: vec![],
     }
 }
 

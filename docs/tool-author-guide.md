@@ -804,3 +804,31 @@ Spec: `docs/specs/2026-11-26-v2-warm-sandboxes.md`. By default every call starts
 - It is **once per command per pod**: a replacement pod (for any reason, including idle expiry) starts with no approved commands. A call whose pod was replaced between its admission and its dispatch fails closed with `the sandbox was replaced; try again`; the retry is gated afresh. Pre-approved calls are audited `sandbox.first_use_preapproved`.
 - A denied call records nothing. With `KUBECLAW_SANDBOX_WARM` off `first_use` behaves as `always` and the description says `approved on every call`.
 
+
+### Managed volumes (`volumes`)
+
+Spec: `docs/specs/2026-11-26-v2-managed-volumes.md`. A tool Job or a per-call sandbox normally has only scratch space: `/tmp`, the `workspace` and (sandboxes) an ephemeral `/work`. A manifest with a **`volumes`** list instead mounts persistent storage (a PVC) that outlives the call. It needs `KUBECLAW_VOLUMES=true` and the optional component `deploy/components/managed-volumes` (INSTALL, "Managed volumes (migration 0084)"); otherwise a tool that declares `volumes` is not offered and a call is refused `managed volumes are not enabled on this install`.
+
+**Classes and scopes.** An operator registers a *class* (`kubeclaw-admin volume put`, grant `admin:volumes`) and a manifest names it: `"volumes": [{"class": "notes", "path": "/data"}]`. The class decides what is mounted:
+
+- `principal`: one PVC per user and class. Every conversation of that user sees the same files; no other user ever does. `size_mib` (64 up to `KUBECLAW_VOLUME_MAX_MIB`), optional `storage_class` (absent = the cluster default), `idle_days` (default 30).
+- `conversation`: one PVC per user and conversation, for that conversation only. In a group conversation each participant has their own. Scheduled turns, task follow-ups and subagent runs run in their own conversation and use that conversation's volume; the refusal `the volume '<class>' needs a conversation` is only a safety net for a context that has none.
+- `deployment`: the operator's own existing PVC (`claim`), shared by everyone and **always read-only** to tools. Only operators write it (with their own pods). The claim must offer `ReadOnlyMany` or `ReadWriteMany`.
+
+**Manifest member.** `volumes` is a list of at most 4 entries `{class, path, read_only?}` with distinct classes and distinct paths. `path` is absolute and normalised, not `/`, and not equal to or under `/tmp`, `/dev`, `/proc`, `/sys`, `/.kubeclaw`, `/workspace`, the token directory (`/var/run/kubeclaw`, `/run/kubeclaw`) or, for tools, `/work`. A mount **shadows** whatever the image holds at that path, so pick a path your image does not use. A sandbox may use exactly `/work` as the path: the volume then replaces the ephemeral emptyDir, keeps `HOME=/work`, and its files persist across calls and conversations (nothing wipes it). `read_only: true` is allowed everywhere; `read_only: false` on a deployment class is refused. `admin:volumes` is needed besides `admin:tools` (or `admin:sandboxes`) for any **widening** of the stored list: naming a class it did not name, changing an entry's `path`, or flipping `read_only` to writable. Keeping, removing or tightening an entry needs only the base permission.
+
+**Authorization.** Each call additionally needs `invoke volume:<class>` for every declared class, checked against the channel's ceiling (empty for unverified and attested channels by default). A tool whose volumes are not all granted is not offered and a call is refused. `tool:*` and `sandbox:*` never match `volume:` resources.
+
+**Persistence semantics.** The PVC is created on the first use and reused by every later call; files survive between calls, conversations (principal scope) and coordinator restarts. A principal or conversation volume is a ReadWriteOnce claim, so **one call at a time** uses it: a second call waits up to 30 s (or the call's timeout if shorter), then fails `the volume '<class>' is busy; try again`. The next call may wait briefly after the previous one while its pod is confirmed gone (the release barrier). A deployment volume is never leased and many calls read it at once.
+
+**Permissions.** The pod runs as the manifest's `run_as` uid and gid with `fsGroup` set to the gid, so a principal or conversation volume is writable by the tool without any image change (the pod uses `fsGroupChangePolicy: OnRootMismatch`). A deployment claim is mounted read-only and its file ownership and modes are whatever the operator made them: make the files world-readable or owned by the tool's gid.
+
+**Quotas.** Per user at most `KUBECLAW_VOLUME_PER_PRINCIPAL` volumes and `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB` in total, and `KUBECLAW_VOLUME_TOTAL` per deployment. A call over a quota fails `your storage quota is full: <reason>`. A volume unused for its class's `idle_days` is deleted.
+
+**Erasure.** Erasing a conversation (or a user) marks its volumes `erasing` in the same transaction: they are never mounted again, and the erase response reports `volumes_pending`. The coordinator deletes the PVC and drops the row within about a minute (its sweep interval); the PV is reclaimed by the storage class's `reclaimPolicy` (INSTALL requires `Delete`). An erase of a volume held by a running call **cancels that call** (its next lease heartbeat finds the row gone), and the PVC goes once the pod is gone. A data-deletion promise to users is therefore "within the sweep interval plus the storage class's reclaim time".
+
+**Not with.** A background tool (`background`) refuses `volumes`; a `parallel_safe` tool may mount only read-only volumes (two parallel calls would wait on each other); a `warm` sandbox refuses `volumes`. These are refused at registration (`invalid_volume` / `invalid_sandbox`).
+
+**What the model sees.** Nothing is added to a tool's description; write yours to say what the directory holds. A sandbox with a volume adds to its description, per volume, "Files in <path> persist across conversations." (principal), "Files in <path> persist for this conversation." (conversation) or "<path> is read-only shared data." (deployment). A sandbox with a volume at `/work` no longer says that files in `/work` are lost when the call ends.
+
+Volumes add risks 369 to 374 (PROJECT-STATE).

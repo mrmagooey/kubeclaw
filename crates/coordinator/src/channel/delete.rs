@@ -80,6 +80,7 @@ pub async fn delete_conversation(
         Ok(Some(c)) => {
             crate::turn::approval_row::announce_erased_approvals(&deps.pool, &deps.turn_control, &c.cancelled_approvals).await;
             crate::turn::warm::delete_pods(deps.jobs.as_ref(), &c.warm_pods).await;
+            crate::turn::volume::delete_pvcs(deps.jobs.as_ref(), &c.volumes_pending).await;
             tracing::info!(
                 instance_id = ?instance, conversation_id = %c.conversation_id, messages = c.messages,
                 attachments = c.attachments, blobs = c.blobs, tasks_scrubbed = c.tasks_scrubbed,

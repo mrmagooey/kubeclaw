@@ -1142,6 +1142,9 @@ pub struct EraseCounts {
     /// Pod names of the conversation's warm sandboxes, whose rows this erase moved to `stopping` (docs/specs/2026-11-26-v2-warm-sandboxes.md
     /// W8). The caller deletes the pods after commit (best effort; the sweep retries and deletes the rows).
     pub warm_pods: Vec<String>,
+    /// PVC names of the conversation's managed volumes, whose rows this erase moved to `erasing` (docs/specs/2026-11-26-v2-managed-volumes.md V10).
+    /// Pending until the sweep confirms each PVC gone; a re-run returns the rows still present. Reported as `volumes_pending: <n>`.
+    pub volumes_pending: Vec<String>,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1455,6 +1458,9 @@ async fn erase_core(
     // Warm sandboxes (W8): plain UPDATE to `stopping`, no waiting; a busy call's conditional release then affects no row.
     let warm_pods = crate::warm_sandbox::erase_conversation(&mut tx, conv).await.context("erase: stop warm sandboxes")?;
 
+    // Managed volumes (V10): the same plain UPDATE to `erasing`; the PVCs are deleted by the sweep (and after commit by the caller).
+    let volumes_pending = crate::volume::erase_conversation(&mut tx, conv).await.context("erase: mark managed volumes")?;
+
     // Blobs nobody references any more (this conversation's own tasks were scrubbed above, so they no longer count as holders).
     let blobs = crate::attachment::delete_unreferenced_blobs(&mut tx, instance, &shas).await.context("erase: delete blobs")?;
 
@@ -1471,6 +1477,7 @@ async fn erase_core(
         pending_retractions,
         cancelled_approvals,
         warm_pods,
+        volumes_pending,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

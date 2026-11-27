@@ -84,6 +84,9 @@ enum Command {
     /// Register (PUT), inspect (GET/LIST) or remove (DELETE) an exec sandbox the model may run commands in
     /// (docs/specs/2026-11-26-v2-sandbox-exec.md). Requires the admin:sandboxes grant.
     Sandbox(SandboxArgs),
+    /// Register (PUT), inspect (GET/LIST) or remove (DELETE) a managed volume class, and list or erase its instances
+    /// (docs/specs/2026-11-26-v2-managed-volumes.md). Requires the admin:volumes grant.
+    Volume(VolumeArgs),
     /// Create a local user, or set/reset one's password (A16). Requires
     /// admin:users. `create` needs no escalation guard -- a brand-new user
     /// starts with zero grants -- but `set-password` is guarded (A10): the
@@ -242,6 +245,63 @@ struct SandboxNameArgs {
 
 #[derive(Args)]
 struct SandboxListArgs {
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct VolumeArgs {
+    #[command(subcommand)]
+    action: VolumeAction,
+}
+
+#[derive(Subcommand)]
+enum VolumeAction {
+    /// Upsert a volume class from a JSON file. The file's own "name" is what gets PUT to.
+    Put(VolumePutArgs),
+    /// Fetch one volume class by name.
+    Get(VolumeNameArgs),
+    /// List every registered volume class.
+    List(VolumeListArgs),
+    /// Remove a volume class by name (refused while a manifest names it or instances exist).
+    Delete(VolumeNameArgs),
+    /// List a class's instances (per-principal or per-conversation volumes), or mark one or all of them for deletion.
+    Instances(VolumeInstancesArgs),
+}
+
+#[derive(Args)]
+struct VolumePutArgs {
+    /// Path to the volume class JSON file.
+    #[arg(long)]
+    file: std::path::PathBuf,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct VolumeNameArgs {
+    /// The volume class's name.
+    name: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct VolumeListArgs {
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct VolumeInstancesArgs {
+    /// The volume class's name.
+    name: String,
+    /// Mark this instance (an id from the listing) for deletion instead of listing.
+    #[arg(long, conflicts_with = "erase_all")]
+    erase: Option<String>,
+    /// Mark every instance of the class for deletion instead of listing. Their PVCs are deleted by the coordinator's sweep.
+    #[arg(long)]
+    erase_all: bool,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -2052,6 +2112,37 @@ fn sandbox_error_message(status: reqwest::StatusCode, body: &str, name: Option<&
     registry_error_message(status, body)
 }
 
+/// Volume class errors: 400 and 409 show the server's `field` and `message`, 503 its message; a 404 names the class.
+fn volume_error_message(status: reqwest::StatusCode, body: &str, name: Option<&str>) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let clean = |v: &serde_json::Value, key: &str, max: usize| -> Option<String> {
+        let t: String = v.get(key)?.as_str()?.chars().filter(|c| !c.is_control()).take(max).collect();
+        let t = t.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    };
+    let word = match status {
+        reqwest::StatusCode::BAD_REQUEST => Some("volume rejected"),
+        reqwest::StatusCode::CONFLICT => Some("conflict"),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE => Some("unavailable"),
+        _ => None,
+    };
+    if let (Some(word), Some(v)) = (word, &parsed) {
+        if let Some(message) = clean(v, "message", 500) {
+            return match clean(v, "field", 100) {
+                Some(field) => format!("{word}: {field}: {message}"),
+                None => format!("{word}: {message}"),
+            };
+        }
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return match name {
+            Some(n) => format!("not found: no volume class named `{}`", n.chars().filter(|c| !c.is_control()).collect::<String>()),
+            None => "not found".to_string(),
+        };
+    }
+    registry_error_message(status, body)
+}
+
 /// Spec §4.6: the `warnings` array of a successful registry put response, if any.
 fn registry_put_warnings(body: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(body)
@@ -2446,6 +2537,96 @@ async fn run() -> anyhow::Result<()> {
                 if !status.is_success() {
                     let response_body = resp.text().await.unwrap_or_default();
                     anyhow::bail!(sandbox_error_message(status, &response_body, Some(&name)));
+                }
+            }
+        },
+        Command::Volume(VolumeArgs { action }) => match action {
+            VolumeAction::Put(VolumePutArgs { file, token: TokenArg { token } }) => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading volume class file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let name = body["name"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("volume class file has no string \"name\" field"))?
+                    .to_string();
+                let resp = client
+                    .put(admin_url(&cli.url, &["volumes", &name])?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(volume_error_message(status, &response_body, Some(&name)));
+                }
+            }
+            VolumeAction::Get(VolumeNameArgs { name, token: TokenArg { token } }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["volumes", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(volume_error_message(status, &response_body, Some(&name)));
+                }
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response_body).context("parsing volume GET response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            VolumeAction::List(VolumeListArgs { token: TokenArg { token } }) => {
+                let parsed = list_all(&client, admin_url(&cli.url, &["volumes"])?, &token, cli.limit, registry_error_message).await?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            VolumeAction::Delete(VolumeNameArgs { name, token: TokenArg { token } }) => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["volumes", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(volume_error_message(status, &response_body, Some(&name)));
+                }
+            }
+            VolumeAction::Instances(VolumeInstancesArgs { name, erase, erase_all, token: TokenArg { token } }) => {
+                if let Some(id) = erase {
+                    let resp = client
+                        .delete(admin_url(&cli.url, &["volumes", &name, "instances", &id])?)
+                        .bearer_auth(&token)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let response_body = resp.text().await.unwrap_or_default();
+                        anyhow::bail!(volume_error_message(status, &response_body, Some(&name)));
+                    }
+                } else if erase_all {
+                    let resp = client
+                        .delete(admin_url(&cli.url, &["volumes", &name, "instances"])?)
+                        .bearer_auth(&token)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, Some(&name)));
+                    }
+                    println!("{}", response_body.trim());
+                } else {
+                    let parsed = list_all(
+                        &client,
+                        admin_url(&cli.url, &["volumes", &name, "instances"])?,
+                        &token,
+                        cli.limit,
+                        registry_error_message,
+                    )
+                    .await?;
+                    println!("{}", render_manifest_json(&parsed));
                 }
             }
         },
@@ -5646,6 +5827,18 @@ mod tests {
             serde_json::json!({ "name": "crm", "url": "https://c.acme.test", "auth": "header:X-Api-Key", "per_user": true })
         );
     }
+    #[test]
+    fn volume_errors_show_the_field_the_conflict_and_the_name() {
+        use reqwest::StatusCode as S;
+        let body = r#"{"code":"invalid_volume","message":"size_mib 5 must be between 64 and 10240","field":"size_mib"}"#;
+        assert_eq!(volume_error_message(S::BAD_REQUEST, body, Some("v")), "volume rejected: size_mib: size_mib 5 must be between 64 and 10240");
+        let body = r#"{"code":"volume_in_use","message":"the class is named by tool:t"}"#;
+        assert_eq!(volume_error_message(S::CONFLICT, body, Some("v")), "conflict: the class is named by tool:t");
+        assert_eq!(volume_error_message(S::NOT_FOUND, "", Some("v")), "not found: no volume class named `v`");
+        let body = r#"{"code":"volumes_unavailable","message":"try later"}"#;
+        assert_eq!(volume_error_message(S::SERVICE_UNAVAILABLE, body, None), "unavailable: try later");
+    }
+
     #[test]
     fn sandbox_errors_show_the_field_and_the_name() {
         use reqwest::StatusCode as S;

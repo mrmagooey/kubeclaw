@@ -529,6 +529,7 @@ pub async fn erase_user_route(
             crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
             if let Some(jobs) = &state.jobs {
                 crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
+                crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
             }
             conversations_erased += 1;
         }
@@ -594,6 +595,7 @@ pub async fn erase_user_route(
     crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
     if let Some(jobs) = &state.jobs {
         crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
+        crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
     }
     // One audit row per accepted request: the store reports `audited` when it wrote one.
     if !c.audited {
@@ -627,5 +629,7 @@ pub async fn erase_user_route(
         "services_removed": services_removed,
         "secrets_removed": secrets_removed,
         "role_bindings_removed": c.role_bindings_removed,
+        // Managed volumes (V10): rows marked `erasing`, whose PVCs the sweep confirms gone; never counted as "erased something".
+        "volumes_pending": c.volumes_pending.len(),
     })))
 }

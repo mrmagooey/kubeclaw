@@ -59,6 +59,8 @@ mod tests {
         .unwrap();
         let inv = ToolInvocation {
             exec_spec: None,
+            mounts: Vec::new(),
+            job_id: None,
             tool: "t".into(),
             arguments: serde_json::json!({}),
             turn_id: "turn".into(),

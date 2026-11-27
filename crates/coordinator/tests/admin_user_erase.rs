@@ -350,6 +350,7 @@ async fn erase_removes_the_erased_list_and_keeps_the_tombstone() {
     assert_eq!(body["conversations_erased"], 1);
     assert_eq!(body["schedules_removed"], 1);
     assert_eq!(body["services_removed"], 1);
+    assert_eq!(body["volumes_pending"], 0, "the managed-volume count is always reported");
     assert_eq!(body["native_identity_scrubbed"], 1);
     assert_eq!(
         n(
@@ -956,6 +957,7 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
         approval: "always".into(),
         warm: None,
         run_as: None,
+        volumes: vec![],
     })
     .unwrap();
     jobs.insert_warm_pod(
