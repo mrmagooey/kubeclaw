@@ -282,6 +282,13 @@ impl OutboundSink for RegistryOutboundSink {
         self.registry.route_tool_activity_to(&instance_id, event, level, self.target_of(turn_id));
     }
 
+    async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
+        let Some(instance_id) = self.instance_for(turn_id) else {
+            return;
+        };
+        self.registry.route_thinking_to(&instance_id, frame, self.target_of(turn_id));
+    }
+
     async fn send_chunk(&self, turn_id: &str, text_delta: &str) -> anyhow::Result<()> {
         if let Some(instance_id) = self.instance_for(turn_id) {
             // Architecture spec §6.1: a channel that declared `streaming:

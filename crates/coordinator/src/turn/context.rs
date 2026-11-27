@@ -504,7 +504,7 @@ fn tool_pairs(messages: &[StoredMessage]) -> Vec<(usize, usize)> {
 /// running `conversation_summary.retained_message_ids`.
 pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (Vec<Message>, Vec<Option<i64>>) {
     // Thinking blocks ride only the assistant rows of the current tool loop, and only for a call that has thinking enabled.
-    let loop_start = loop_start(messages);
+    let loop_from = loop_start(messages);
     let budget = render_budget_chars(window);
     let pairs = tool_pairs(messages);
     let mut group_size: HashMap<usize, usize> = HashMap::new();
@@ -581,7 +581,7 @@ pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (
                 elided.push(None);
                 Message {
                     role: Role::Assistant,
-                    content: if keep_thinking && i >= loop_start {
+                    content: if keep_thinking && i >= loop_from {
                         m.content.clone()
                     } else {
                         assistant_content_without_thinking(&m.content)

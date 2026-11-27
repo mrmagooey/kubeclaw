@@ -179,6 +179,11 @@ pub trait OutboundSink: Send + Sync {
     async fn send_tool_activity(&self, turn_id: &str, level: kubeclaw_store::ToolLevel, event: kubeclaw_proto::channel::ToolActivityEvent) {
         let _ = (turn_id, level, event);
     }
+    /// One live-only `ThinkingDelta` frame of `turn_id` (docs/specs/2026-11-27-v2-thinking.md T7), never buffered or stored; the sink
+    /// delivers it only to a session that itself declared thinking STREAM. Must not block the model stream. The default does nothing.
+    async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
+        let _ = (turn_id, frame);
+    }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {
         let _ = turn_id;
@@ -4230,6 +4235,7 @@ async fn run_turn_body(
     // an adapter that declares nothing this is `narrated` with no tool activity: today's behaviour.
     let out_eff = channel_output::resolve(deps, ctx, covered).await?;
     let activity = channel_output::ToolActivity::new(out_eff.tool_activity, out_eff.reply == kubeclaw_store::ReplyLevel::Summary);
+    let thinking_frames = channel_output::ThinkingFrames::new(&out_eff);
     let narrated = out_eff.reply == kubeclaw_store::ReplyLevel::Narrated;
     // O6: interim text feeds the summary only when the operator's reply ceiling is `narrated`.
     let keep_interim = out_eff.reply == kubeclaw_store::ReplyLevel::Summary && out_eff.reply_ceiling == kubeclaw_store::ReplyLevel::Narrated;
@@ -4345,9 +4351,21 @@ async fn run_turn_body(
         let mut thinking_blocks: Vec<serde_json::Value> = Vec::new();
         while let Some(event) = stream.next().await {
             match event? {
-                // Thinking is not shown by this task: deltas are dropped, only the signed blocks are kept for replay.
-                StreamEvent::ThinkingDelta(_) => {}
-                StreamEvent::ThinkingBlock(block) => thinking_blocks.push(block),
+                // Deltas become live-only frames (T7) when this call has thinking enabled and the effective level is `stream`; they
+                // never enter the turn text. The signed blocks are kept for replay.
+                StreamEvent::ThinkingDelta(delta) => {
+                    if let (Some(frames), Some(_)) = (&thinking_frames, call_thinking) {
+                        frames.send(deps, ctx, batch_no, &delta, false).await;
+                    }
+                }
+                StreamEvent::ThinkingBlock(block) => {
+                    if let (Some(frames), Some(_)) = (&thinking_frames, call_thinking) {
+                        if block["type"].as_str() == Some("redacted_thinking") {
+                            frames.send(deps, ctx, batch_no, "", true).await;
+                        }
+                    }
+                    thinking_blocks.push(block);
+                }
                 StreamEvent::TextDelta(delta) => {
                     turn_text.push_str(&delta);
                     // A covered turn streams nothing: the verdict comes first (spec 4.2). `final` and `summary` never stream (O5).

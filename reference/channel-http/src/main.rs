@@ -1794,6 +1794,8 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                 let _ = tx.send(TurnEvent::Activity { data: render_tool_activity(&e) }).await;
             }
         }
+        // This adapter never declares `thinking`, so the coordinator sends none; ignored if one arrives anyway.
+        Some(coordinator_msg::Payload::ThinkingDelta(_)) => {}
     }
 }
 

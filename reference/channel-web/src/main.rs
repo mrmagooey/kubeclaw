@@ -947,6 +947,7 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder) {
         | Some(coordinator_msg::Payload::ApprovalRequest(_))
         | Some(coordinator_msg::Payload::ApprovalResolved(_))
         | Some(coordinator_msg::Payload::ToolActivityEvent(_))
+        | Some(coordinator_msg::Payload::ThinkingDelta(_))
         | None => {}
     }
 }

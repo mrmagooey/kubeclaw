@@ -893,3 +893,25 @@ fn tool_activity_event_roundtrips_as_coordinator_msg_field_9() {
     // an unset event has zero-valued fields
     assert_eq!(ToolActivityEvent::default().phase, ToolActivityPhase::Unspecified as i32);
 }
+
+#[test]
+fn thinking_feature_and_delta_roundtrip() {
+    use kubeclaw_proto::channel::{ThinkingDelta, ThinkingLevel};
+    assert_eq!(ThinkingLevel::ThinkingUnspecified as i32, 0);
+    assert_eq!(ThinkingLevel::ThinkingStream as i32, 1);
+    assert_eq!(Features::default().thinking, 0);
+    assert!(Features::default().encode_to_vec().is_empty());
+    let f = Features { thinking: ThinkingLevel::ThinkingStream as i32, ..Default::default() };
+    assert_eq!(f.encode_to_vec()[0], (15 << 3), "Features field 15, varint");
+    assert_eq!(Features::decode(&f.encode_to_vec()[..]).unwrap().thinking, 1);
+    // an unknown number survives decode as a raw i32 and is not a known level
+    let raw = [0x78u8, 0x63];
+    let f = Features::decode(&raw[..]).unwrap();
+    assert_eq!(f.thinking, 99);
+    assert!(ThinkingLevel::try_from(99).is_err());
+    let ev = ThinkingDelta { turn_id: "t1".into(), conversation_ref: "c1".into(), model_call: 2, text_delta: "hm".into(), redacted: true };
+    let msg = CoordinatorMsg { payload: Some(coordinator_msg::Payload::ThinkingDelta(ev)) };
+    let bytes = msg.encode_to_vec();
+    assert_eq!(bytes[0], (10 << 3) | 2, "oneof field 10, length-delimited");
+    assert_eq!(CoordinatorMsg::decode(&bytes[..]).unwrap(), msg);
+}

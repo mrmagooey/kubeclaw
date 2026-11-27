@@ -2311,7 +2311,7 @@ async fn output_defaults_are_shown_and_not_audited() {
     let body: Value = r.json().await.unwrap();
     assert_eq!(
         body["output"],
-        json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "none", "detail_in_groups": false})
+        json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "none", "detail_in_groups": false, "thinking_max": "none", "thinking_in_groups": false})
     );
     assert!(!body["warnings"].to_string().contains("output:"), "{body}");
     assert!(output_audit_reasons(&pool, "o0").await.is_empty(), "defaults write no audit row");
@@ -2361,6 +2361,36 @@ async fn output_is_stored_resolved_warned_and_audited_on_change_only() {
     assert!(!body["warnings"].to_string().contains("output:"), "{body}");
 }
 
+const OUTPUT_THINKING_WARNING: &str = "output: thinking_max is stream and thinking_in_groups is true: in group conversations the model's thinking is sent to the adapter and visible to every member of the group";
+
+#[tokio::test]
+async fn thinking_output_is_stored_warned_and_audited() {
+    let (pool, addr, client, token, _c) = setup("ci-out4", "correct-horse-battery-o4").await;
+    seed_channel_manifest(&pool, "http").await;
+    let put = |out: Value| put_instance(&client, addr, &token, json!({"id": "o4", "type": "http", "output": out}));
+    // stream alone: stored, no warning
+    let r = put(json!({"thinking_max": "stream"})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let b: Value = r.json().await.unwrap();
+    assert_eq!((b["output"]["thinking_max"].as_str(), b["output"]["thinking_in_groups"].as_bool()), (Some("stream"), Some(false)));
+    assert!(!b["warnings"].to_string().contains("thinking"), "{b}");
+    assert_eq!(output_audit_reasons(&pool, "o4").await.len(), 1);
+    // with groups: warned and audited
+    let r = put(json!({"thinking_max": "stream", "thinking_in_groups": true})).await;
+    let b: Value = r.json().await.unwrap();
+    assert!(b["warnings"].as_array().unwrap().iter().any(|w| w == OUTPUT_THINKING_WARNING), "{b}");
+    let reasons = output_audit_reasons(&pool, "o4").await;
+    assert_eq!(reasons.len(), 2, "{reasons:?}");
+    assert!(reasons[1].contains("thinking_in_groups=false -> ") || reasons[1].contains("thinking_in_groups=true"), "{reasons:?}");
+    // unchanged: no new row
+    put(json!({"thinking_max": "stream", "thinking_in_groups": true})).await;
+    assert_eq!(output_audit_reasons(&pool, "o4").await.len(), 2);
+    // groups without stream: no warning
+    let r = put(json!({"thinking_in_groups": true})).await;
+    let b: Value = r.json().await.unwrap();
+    assert!(!b["warnings"].to_string().contains("thinking"), "{b}");
+}
+
 #[tokio::test]
 async fn output_validation_refuses_bad_shapes_and_a_default_above_the_max() {
     let (pool, addr, client, token, _c) = setup("ci-out2", "correct-horse-battery-o2").await;
@@ -2369,6 +2399,9 @@ async fn output_validation_refuses_bad_shapes_and_a_default_above_the_max() {
         json!({"reply_max": "everything"}),
         json!({"tool_activity_max": "all"}),
         json!({"detail_in_groups": "yes"}),
+        json!({"thinking_max": "all"}),
+        json!({"thinking_max": true}),
+        json!({"thinking_in_groups": "yes"}),
         json!({"nope": 1}),
         json!({"reply_max": "final", "reply_default": "narrated"}),
         json!({"reply_max": "summary", "reply_default": "final"}),

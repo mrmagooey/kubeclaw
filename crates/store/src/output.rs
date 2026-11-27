@@ -43,7 +43,17 @@ pub enum ToolLevel {
     Detail,
 }
 
-/// The `output` object with every default applied. Serialises as the full four-key object.
+/// Whether the model's thinking may be streamed to the adapter. `None` < `Stream`.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingLevel {
+    None,
+    Stream,
+}
+
+/// The `output` object with every default applied. Serialises as the full six-key object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OutputSettings {
     /// The most the instance may deliver (default `narrated`).
@@ -54,6 +64,10 @@ pub struct OutputSettings {
     pub tool_activity_max: ToolLevel,
     /// Whether `detail` tool activity is allowed in conversations not recorded as direct (default false).
     pub detail_in_groups: bool,
+    /// Whether the model's thinking may be streamed to the adapter (default `none`).
+    pub thinking_max: ThinkingLevel,
+    /// Whether thinking may be streamed in conversations not recorded as direct (default false).
+    pub thinking_in_groups: bool,
 }
 
 impl Default for OutputSettings {
@@ -63,6 +77,8 @@ impl Default for OutputSettings {
             reply_default: ReplyLevel::Narrated,
             tool_activity_max: ToolLevel::None,
             detail_in_groups: false,
+            thinking_max: ThinkingLevel::None,
+            thinking_in_groups: false,
         }
     }
 }
@@ -74,6 +90,8 @@ struct RawOutput {
     reply_default: Option<ReplyLevel>,
     tool_activity_max: Option<ToolLevel>,
     detail_in_groups: Option<bool>,
+    thinking_max: Option<ThinkingLevel>,
+    thinking_in_groups: Option<bool>,
 }
 
 impl OutputSettings {
@@ -91,6 +109,8 @@ impl OutputSettings {
             reply_default: wanted.lower(reply_max),
             tool_activity_max: raw.tool_activity_max.unwrap_or(ToolLevel::None),
             detail_in_groups: raw.detail_in_groups.unwrap_or(false),
+            thinking_max: raw.thinking_max.unwrap_or(ThinkingLevel::None),
+            thinking_in_groups: raw.thinking_in_groups.unwrap_or(false),
         })
     }
 
@@ -102,8 +122,8 @@ impl OutputSettings {
     /// Parses the stored column, FAILING CLOSED (distinct from the strict request parse): unknown keys are ignored (a newer
     /// coordinator may have written them); per field, an absent key takes its default (so `{}` is today's behaviour) but a
     /// present value this build does not understand takes the most restrictive value: `reply_max` / `reply_default` ->
-    /// `summary`, `tool_activity_max` -> `none`, `detail_in_groups` -> `false`. A non-object value reads as the most restrictive
-    /// settings (summary, summary, none, false). Anything not understood is logged at error. `reply_default` is clamped to
+    /// `summary`, `tool_activity_max` -> `none`, `detail_in_groups` -> `false`, `thinking_max` -> `none`, `thinking_in_groups` -> `false`.
+    /// A non-object value reads as the most restrictive settings (summary, summary, none, false, none, false). Anything not understood is logged at error. `reply_default` is clamped to
     /// `reply_max`. The admin route cannot write such values, so this only matters after a manual edit or a downgrade.
     pub fn from_stored(value: &serde_json::Value) -> Self {
         let restrictive = Self {
@@ -111,6 +131,8 @@ impl OutputSettings {
             reply_default: ReplyLevel::Summary,
             tool_activity_max: ToolLevel::None,
             detail_in_groups: false,
+            thinking_max: ThinkingLevel::None,
+            thinking_in_groups: false,
         };
         let Some(obj) = value.as_object() else {
             tracing::error!(
@@ -142,6 +164,20 @@ impl OutputSettings {
                 false
             }),
         };
+        let thinking_max = match obj.get("thinking_max") {
+            None => ThinkingLevel::None,
+            Some(v) => serde_json::from_value::<ThinkingLevel>(v.clone()).unwrap_or_else(|_| {
+                bad = true;
+                ThinkingLevel::None
+            }),
+        };
+        let thinking_in_groups = match obj.get("thinking_in_groups") {
+            None => false,
+            Some(v) => v.as_bool().unwrap_or_else(|| {
+                bad = true;
+                false
+            }),
+        };
         if bad {
             tracing::error!("channel_instance.output holds a value this build does not understand; failing closed for that field");
         }
@@ -150,10 +186,12 @@ impl OutputSettings {
             reply_default,
             tool_activity_max,
             detail_in_groups,
+            thinking_max,
+            thinking_in_groups,
         }
     }
 
-    /// The JSON written to the column (all four keys).
+    /// The JSON written to the column (all six keys).
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("OutputSettings serialises")
     }
@@ -227,6 +265,8 @@ mod tests {
             reply_default: ReplyLevel::Summary,
             tool_activity_max: ToolLevel::None,
             detail_in_groups: false,
+            thinking_max: ThinkingLevel::None,
+            thinking_in_groups: false,
         };
         // unknown key ignored, known value kept
         let s = OutputSettings::from_stored(&json!({"reply_max": "summary", "new_key": 1}));
@@ -280,8 +320,41 @@ mod tests {
         .unwrap();
         assert_eq!(
             s.to_value(),
-            json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "detail", "detail_in_groups": true})
+            json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "detail", "detail_in_groups": true, "thinking_max": "none", "thinking_in_groups": false})
         );
         assert_eq!(OutputSettings::from_stored(&s.to_value()), s);
+    }
+
+    #[test]
+    fn thinking_keys_parse_strictly_and_fail_closed_when_stored() {
+        let s = OutputSettings::from_request(
+            &json!({"thinking_max": "stream", "thinking_in_groups": true}),
+        )
+        .unwrap();
+        assert_eq!(
+            (s.thinking_max, s.thinking_in_groups),
+            (ThinkingLevel::Stream, true)
+        );
+        assert_eq!(OutputSettings::from_stored(&s.to_value()), s);
+        assert!(OutputSettings::from_request(&json!({"thinking_max": "all"})).is_err());
+        assert!(OutputSettings::from_request(&json!({"thinking_max": 1})).is_err());
+        assert!(OutputSettings::from_request(&json!({"thinking_in_groups": "yes"})).is_err());
+        // stored: unknown or mistyped fails closed per field; the other fields are kept
+        let t = OutputSettings::from_stored(
+            &json!({"thinking_max": "future", "thinking_in_groups": "yes", "reply_max": "final"}),
+        );
+        assert_eq!(
+            (t.thinking_max, t.thinking_in_groups, t.reply_max),
+            (ThinkingLevel::None, false, ReplyLevel::Final)
+        );
+        // absent keys are the defaults, so an old stored object is unchanged
+        let old = OutputSettings::from_stored(
+            &json!({"reply_max": "final", "tool_activity_max": "status"}),
+        );
+        assert_eq!(
+            (old.thinking_max, old.thinking_in_groups),
+            (ThinkingLevel::None, false)
+        );
+        assert!(ThinkingLevel::Stream > ThinkingLevel::None);
     }
 }
