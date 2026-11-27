@@ -1248,13 +1248,36 @@ pub struct AgentLimits {
     pub coordinator_model: String,
     pub allowed_models: Vec<String>,
     pub max_output_tokens: u32,
+    /// The parsed deployment thinking budget (`KUBECLAW_THINKING_BUDGET_TOKENS`); `None` = thinking off.
+    pub thinking_budget_tokens: Option<u32>,
 }
 
 impl AgentLimits {
     /// For test fixtures only (not compiled into a shipped binary). Placeholder values for `AdminState::new` (tests): model `coordinator-model`, no extra allowed models, 4096 tokens.
     #[cfg(any(test, feature = "test-fakes"))]
     pub fn default_for_tests() -> Self {
-        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096 }
+        Self { coordinator_model: "coordinator-model".to_string(), allowed_models: Vec::new(), max_output_tokens: 4096, thinking_budget_tokens: None }
+    }
+}
+
+/// The put-time warning for a profile that inherits a deployment thinking budget its output limit cannot hold.
+pub const INHERITED_THINKING_WARNING: &str =
+    "this profile inherits a thinking budget that does not fit its max_output_tokens; its runs will not think";
+
+/// A profile's effective output limit from its validated `max_output_tokens` (a positive integer or absent): that value min the deployment
+/// limit, else the deployment limit. For valid input this equals the run's rule (`max_output_tokens.map_or(deployment, |n| n.min(deployment))`);
+/// an invalid value (reported on its own field) falls back to the deployment limit. The one helper behind validation and the put-time warning.
+fn effective_max_output_tokens(own: Option<i64>, deployment: u32) -> u32 {
+    own.and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1).map_or(deployment, |n| n.min(deployment))
+}
+
+/// Put-time warning: the profile inherits (`thinking_budget_tokens` null), the deployment budget is set, and it is not below the
+/// profile's effective max output tokens (so its runs will not think). `max_output_tokens` is the profile's stored value.
+pub fn agent_profile_thinking_warnings(thinking_budget_tokens: Option<i32>, max_output_tokens: Option<i32>, limits: &AgentLimits) -> Vec<String> {
+    let effective = effective_max_output_tokens(max_output_tokens.map(i64::from), limits.max_output_tokens);
+    match (thinking_budget_tokens, limits.thinking_budget_tokens) {
+        (None, Some(b)) if b >= effective => vec![INHERITED_THINKING_WARNING.to_string()],
+        _ => Vec::new(),
     }
 }
 
@@ -1269,6 +1292,7 @@ const AGENT_PROFILE_FIELDS: &[&str] = &[
     "timeout_seconds",
     "default_deadline_seconds",
     "modes",
+    "thinking_budget_tokens",
 ];
 
 /// Spec section 4.2: every field rule of an agent profile PUT body, as `(field, message)` pairs (empty = valid).
@@ -1386,6 +1410,29 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
                 format!("max_output_tokens must be an integer from 1 to {} (KUBECLAW_MAX_OUTPUT_TOKENS)", limits.max_output_tokens),
             )),
         },
+    }
+
+    // Thinking budget: absent/null = inherit, 0 = off, else 1024 <= n < the profile's effective max output tokens.
+    match obj.get("thinking_budget_tokens") {
+        None | Some(Value::Null) => {}
+        Some(v) => {
+            let effective_max = effective_max_output_tokens(obj.get("max_output_tokens").and_then(Value::as_i64), limits.max_output_tokens);
+            match v.as_i64() {
+                Some(0) => {}
+                Some(n) if n >= 1024 && n < i64::from(effective_max) => {}
+                _ if effective_max <= 1024 => errs.push((
+                    "thinking_budget_tokens",
+                    format!("thinking_budget_tokens must be null (inherit the deployment budget) or 0 (off): the profile's max output tokens ({effective_max}) leave no room for a thinking budget (1024 or more, below it)"),
+                )),
+                _ => errs.push((
+                    "thinking_budget_tokens",
+                    format!(
+                        "thinking_budget_tokens must be null (inherit the deployment budget), 0 (off), or an integer from 1024 to {} (below the profile's max output tokens)",
+                        i64::from(effective_max) - 1
+                    ),
+                )),
+            }
+        }
     }
 
     match obj.get("modes") {
@@ -4015,7 +4062,7 @@ mod agent_profile_tests {
     use serde_json::json;
 
     fn limits() -> AgentLimits {
-        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100 }
+        AgentLimits { coordinator_model: "m".into(), allowed_models: vec!["ok".into()], max_output_tokens: 100, thinking_budget_tokens: Some(2000) }
     }
     fn fields(name: &str, body: serde_json::Value) -> Vec<&'static str> {
         agent_profile_errors(name, &body, &limits()).into_iter().map(|(f, _)| f).collect()
@@ -4049,6 +4096,70 @@ mod agent_profile_tests {
         assert_eq!(fields("p", b), vec!["tools"]);
         assert_eq!(fields("A", good()), vec!["name"]);
         assert_eq!(fields("p", json!([])), vec!["body"]);
+    }
+
+    #[test]
+    fn thinking_budget_matrix() {
+        let t = |v: serde_json::Value, max: Option<i64>| {
+            let mut b = good();
+            b["thinking_budget_tokens"] = v;
+            if let Some(m) = max {
+                b["max_output_tokens"] = json!(m);
+            }
+            let l = AgentLimits { max_output_tokens: 8000, thinking_budget_tokens: None, ..limits() };
+            agent_profile_errors("p", &b, &l).into_iter().map(|(f, _)| f).collect::<Vec<_>>()
+        };
+        let ok: Vec<&str> = vec![];
+        let bad = vec!["thinking_budget_tokens"];
+        assert_eq!(t(json!(null), None), ok);
+        assert!(fields("p", good()).is_empty(), "absent is fine");
+        assert_eq!(t(json!(0), None), ok);
+        assert_eq!(t(json!(1024), None), ok);
+        assert_eq!(t(json!(7999), None), ok);
+        for v in [json!(-1), json!(1), json!(1023), json!(8000), json!(9000), json!(1024.5), json!("2000"), json!(true), json!([]), json!(1e3)] {
+            assert_eq!(t(v.clone(), None), bad, "{v}");
+        }
+        // The profile's own max output tokens narrows the bound; the deployment limit caps a larger one.
+        assert_eq!(t(json!(2000), Some(2000)), bad);
+        assert_eq!(t(json!(1999), Some(2000)), ok);
+        assert_eq!(t(json!(1024), Some(1024)), bad);
+        // An invalid max_output_tokens (reported on its own field) falls back to the deployment limit for this bound.
+        assert_eq!(t(json!(2000), Some(0)), vec!["max_output_tokens"]);
+    }
+
+    #[test]
+    fn thinking_budget_message_has_no_impossible_range() {
+        let msg = |max: i64| {
+            let mut b = good();
+            b["thinking_budget_tokens"] = json!(2000);
+            b["max_output_tokens"] = json!(max);
+            agent_profile_errors("p", &b, &AgentLimits { max_output_tokens: 8000, thinking_budget_tokens: None, ..limits() })
+                .into_iter()
+                .find(|(f, _)| *f == "thinking_budget_tokens")
+                .map(|(_, m)| m)
+                .unwrap()
+        };
+        for max in [1, 1024] {
+            let m = msg(max);
+            assert!(m.contains("null (inherit the deployment budget) or 0 (off)") && !m.contains("1024 to"), "{max}: {m}");
+        }
+        assert!(msg(1025).contains("an integer from 1024 to 1024"));
+        assert!(msg(1500).contains("an integer from 1024 to 1499"));
+    }
+
+    #[test]
+    fn inherited_thinking_warning_uses_the_runs_effective_max() {
+        let l = |dep: u32, b: Option<u32>| AgentLimits { coordinator_model: "m".into(), allowed_models: vec![], max_output_tokens: dep, thinking_budget_tokens: b };
+        // Inherit, deployment budget 4000 vs effective max.
+        assert_eq!(agent_profile_thinking_warnings(None, None, &l(8000, Some(4000))), Vec::<String>::new());
+        assert_eq!(agent_profile_thinking_warnings(None, Some(4000), &l(8000, Some(4000))), vec![INHERITED_THINKING_WARNING.to_string()]);
+        assert_eq!(agent_profile_thinking_warnings(None, Some(4001), &l(8000, Some(4000))), Vec::<String>::new());
+        // The deployment limit caps a larger profile limit.
+        assert_eq!(agent_profile_thinking_warnings(None, Some(9000), &l(4000, Some(4000))), vec![INHERITED_THINKING_WARNING.to_string()]);
+        // Explicit values, or no deployment budget, never warn.
+        assert!(agent_profile_thinking_warnings(Some(0), Some(2000), &l(8000, Some(4000))).is_empty());
+        assert!(agent_profile_thinking_warnings(Some(1024), Some(1025), &l(8000, Some(4000))).is_empty());
+        assert!(agent_profile_thinking_warnings(None, Some(2000), &l(8000, None)).is_empty());
     }
 
     #[test]

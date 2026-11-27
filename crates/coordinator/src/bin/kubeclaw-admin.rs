@@ -708,8 +708,9 @@ struct AgentProfileArgs {
 
 #[derive(Subcommand)]
 enum AgentProfileAction {
-    /// Create or replace a profile from a JSON file (`description`, `system_prompt`, `tools` required; see
-    /// docs/ADMIN-API.md). Prints the stored profile; warnings go to stderr.
+    /// Create or replace a profile from a JSON file (`description`, `system_prompt`, `tools` required; the
+    /// optional JSON field `thinking_budget_tokens` is null/absent = inherit the deployment thinking budget, 0 = off, or a budget of
+    /// 1024 or more; see docs/ADMIN-API.md). Prints the stored profile; warnings go to stderr.
     Put {
         name: String,
         /// Path of the profile JSON.

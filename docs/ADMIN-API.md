@@ -955,8 +955,8 @@ Profiles and runs of coordinator-run subagent loops (`docs/specs/2026-11-21-v2-s
 
 Grant `admin:agent_profiles`, read. Paginated list of profiles ordered by name (at most 20 exist). A profile is
 `{name, description, system_prompt, model, tools, max_iterations, max_output_tokens, timeout_seconds,
-default_deadline_seconds, modes, updated_at}`; `model` and `max_output_tokens` are `null` when they follow the
-coordinator.
+default_deadline_seconds, modes, thinking_budget_tokens, updated_at}`; `model`, `max_output_tokens` and
+`thinking_budget_tokens` are `null` when they follow the coordinator (the last: inherit the deployment thinking budget).
 
 ### PUT /admin/agent-profiles/:name
 
@@ -965,10 +965,12 @@ Grant `admin:agent_profiles`, admin. Body: `description` (1 to 300 characters, n
 `"<capability>__*"`) are required. Optional: `model` (`null` or the coordinator model or one of
 `KUBECLAW_GATEWAY_ALLOWED_MODELS`), `max_iterations` (1 to 25, default 10), `max_output_tokens` (1 to
 `KUBECLAW_MAX_OUTPUT_TOKENS`, default `null` = that value), `timeout_seconds` (10 to 600, default 300),
-`default_deadline_seconds` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default). Each `tools` item is `"*"` or 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-` (the model-visible tool-name charset), optionally ending in `__*`; duplicates are refused. `system_prompt` must not contain NUL.
+`default_deadline_seconds` (30 to 86400, default 3600), `modes` (`foreground`, `background` or `both`, default),
+`thinking_budget_tokens` (`null` or absent = inherit `KUBECLAW_THINKING_BUDGET_TOKENS`, `0` = off, or an integer from 1024 to
+below the profile's effective max output tokens, that is `max_output_tokens` capped by `KUBECLAW_MAX_OUTPUT_TOKENS`). Each `tools` item is `"*"` or 1 to 128 characters of `A-Z`, `a-z`, `0-9`, `_` and `-` (the model-visible tool-name charset), optionally ending in `__*`; duplicates are refused. `system_prompt` must not contain NUL.
 `name` in the body, if present, must equal the URL name (lower-case letters, digits and single underscores, at most 61
 characters); unknown fields are refused. `201` on create, `200` on update, with the stored profile plus `warnings` (an
-array, present only when non-empty) naming `tools` items that match no registered tool or capability. `400
+array, present only when non-empty) naming `tools` items that match no registered tool or capability, and a profile that inherits a deployment thinking budget that is not below its effective max output tokens ("this profile inherits a thinking budget that does not fit its max_output_tokens; its runs will not think"). `400
 invalid_agent_profile` with `field` naming the first offending field (`body` for an unknown field); `409 limit_reached`
 for a 21st profile.
 

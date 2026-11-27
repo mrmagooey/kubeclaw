@@ -233,6 +233,7 @@ async fn put_refuses_a_model_not_allowed() {
         coordinator_model: "coordinator-model".into(),
         allowed_models: vec!["allowed-model".into()],
         max_output_tokens: 4096,
+        thinking_budget_tokens: None,
     })
     .await;
     let token = http_login(addr, "admin", "admin password 123").await;
@@ -475,4 +476,71 @@ async fn admin_run_view_lists_passed_attachments() {
     let (_, v) = get_json(&a, &format!("/admin/agent-runs/{bare}")).await;
     assert_eq!(v["attachments"], json!([]), "a run given nothing lists an empty array");
     assert_eq!((v["started_by"].as_str(), v["started_via"].clone()), (Some("model"), json!(null)), "G10: the view shows the starter");
+}
+
+#[tokio::test]
+async fn thinking_budget_is_validated_stored_viewed_and_warned() {
+    let a = admin_with(PROFILES).await;
+    let addr = spawn_admin_server_with_limits(
+        &a,
+        AgentLimits {
+            coordinator_model: "coordinator-model".into(),
+            allowed_models: vec![],
+            max_output_tokens: 8192,
+            thinking_budget_tokens: Some(4000),
+        },
+    )
+    .await;
+    let token = http_login(addr, "admin", "admin password 123").await;
+    let put = |name: &'static str, body: Value| {
+        let (client, token) = (a.client.clone(), token.clone());
+        async move {
+            let r = client.put(format!("http://{addr}/admin/agent-profiles/{name}")).bearer_auth(&token).json(&body).send().await.unwrap();
+            (r.status().as_u16(), r.json::<Value>().await.unwrap_or(Value::Null))
+        }
+    };
+    let with = |t: Value, max: Option<i64>| {
+        let mut b = profile();
+        b["thinking_budget_tokens"] = t;
+        if let Some(m) = max {
+            b["max_output_tokens"] = json!(m);
+        }
+        b
+    };
+    // Inherit: null in the view, no warning when the deployment budget fits.
+    let (st, v) = put("p", profile()).await;
+    assert_eq!(st, 201);
+    assert!(v["thinking_budget_tokens"].is_null() && v.get("warnings").is_none(), "{v}");
+    // A budget stored and viewed.
+    let (st, v) = put("p", with(json!(2048), None)).await;
+    assert_eq!((st, v["thinking_budget_tokens"].clone()), (200, json!(2048)), "{v}");
+    let (_, v) = put("p", with(json!(0), None)).await;
+    assert_eq!(v["thinking_budget_tokens"], json!(0));
+    // Bad values name the field.
+    for bad in [json!(-1), json!(1023), json!(8192), json!("x"), json!(true), json!(2048.5)] {
+        let (st, v) = put("p", with(bad.clone(), None)).await;
+        assert_eq!((st, v["field"].as_str()), (400, Some("thinking_budget_tokens")), "{bad}: {v}");
+    }
+    let (st, v) = put("p", with(json!(2000), Some(2000))).await;
+    assert_eq!((st, v["field"].as_str()), (400, Some("thinking_budget_tokens")), "{v}");
+    // A profile limit of 1024 or less leaves no valid positive budget: the message says only null or 0 are allowed, never an empty range.
+    for max in [1024, 100] {
+        let (st, v) = put("p", with(json!(2000), Some(max))).await;
+        assert_eq!((st, v["field"].as_str()), (400, Some("thinking_budget_tokens")), "{max}: {v}");
+        let text = v.to_string();
+        assert!(text.contains("must be null (inherit the deployment budget) or 0 (off)") && !text.contains("from 1024 to"), "{max}: {v}");
+    }
+    // With room, the message names the range.
+    let (_, v) = put("p", with(json!(2000), Some(2000))).await;
+    assert!(v.to_string().contains("an integer from 1024 to 1999"), "{v}");
+    // Inherit with a deployment budget that does not fit the profile's own limit: the exact warning.
+    let (st, v) = put("small", with(json!(null), Some(4000))).await;
+    assert_eq!(st, 201);
+    assert_eq!(
+        v["warnings"],
+        json!(["this profile inherits a thinking budget that does not fit its max_output_tokens; its runs will not think"]),
+        "{v}"
+    );
+    let (_, v) = put("small", with(json!(0), Some(4000))).await;
+    assert!(v.get("warnings").is_none(), "an explicit off never warns: {v}");
 }

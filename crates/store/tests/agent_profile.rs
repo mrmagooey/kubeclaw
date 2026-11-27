@@ -13,6 +13,7 @@ fn profile(name: &str) -> AgentProfile {
         max_output_tokens: None,
         timeout_seconds: 300,
         default_deadline_seconds: 3600,
+        thinking_budget_tokens: None,
         modes: AgentMode::Both,
         updated_at: chrono::Utc::now(),
     }
@@ -81,6 +82,9 @@ async fn check_constraints_refuse_out_of_range_iterations() {
         ("timeout 601", Box::new(|p| p.timeout_seconds = 601)),
         ("deadline 29", Box::new(|p| p.default_deadline_seconds = 29)),
         ("deadline 86401", Box::new(|p| p.default_deadline_seconds = 86401)),
+        ("thinking budget -1", Box::new(|p| p.thinking_budget_tokens = Some(-1))),
+        ("thinking budget 1", Box::new(|p| p.thinking_budget_tokens = Some(1))),
+        ("thinking budget 1023", Box::new(|p| p.thinking_budget_tokens = Some(1023))),
         ("max_output_tokens 0", Box::new(|p| p.max_output_tokens = Some(0))),
         ("129 tools", Box::new(|p| p.tools = (0..129).map(|i| format!("t{i}")).collect())),
         ("empty description", Box::new(|p| p.description = String::new())),
@@ -109,4 +113,19 @@ async fn check_constraints_refuse_out_of_range_iterations() {
     p.max_output_tokens = Some(1);
     assert_eq!(agent_profile::put(&pool, &p).await.unwrap(), PutOutcome::Created);
     assert!(agent_profile::get(&pool, "ok_name").await.unwrap().is_none(), "nothing was written by the refusals");
+}
+
+#[tokio::test]
+async fn thinking_budget_roundtrips_inherit_off_and_value() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let general = agent_profile::get(&pool, "general").await.unwrap().unwrap();
+    assert_eq!(general.thinking_budget_tokens, None, "the seeded profile inherits");
+    for want in [Some(0), Some(1024), Some(8000), None] {
+        let mut p = profile("thinker");
+        p.thinking_budget_tokens = want;
+        agent_profile::put(&pool, &p).await.unwrap();
+        let got = agent_profile::get(&pool, "thinker").await.unwrap().unwrap();
+        assert_eq!(got.thinking_budget_tokens, want);
+        assert_eq!(agent_profile::list(&pool).await.unwrap().iter().find(|x| x.name == "thinker").unwrap().thinking_budget_tokens, want);
+    }
 }

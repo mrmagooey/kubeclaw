@@ -9,12 +9,18 @@
 // request carries `thinking`), `REDACTED_THINK|<rest>` a redacted one, and a thinking tool loop whose assistant message does not start
 // with the unmodified block is rejected with a 400 (so a tool turn completing proves the block was stored and passed back).
 //
+// Subagent thinking (docs/specs/2026-11-27-v2-subagent-thinking.md) rides the same budget: (g) an agent profile with no `thinking_budget_tokens`
+// (inherit) runs a `THINK:<text>|CALL_TOOL:http_get:...` task and the run's report carries fake-llm's "(thinking passed back)" marker (the run
+// requested thinking and the stored block came back verified), (h) a profile with `thinking_budget_tokens: 0` runs the same task and yields the
+// plain tool reply (the positive control); neither shows a thinking frame or the thinking text anywhere on the channel, in History or in the
+// stored messages. The profiles are created through the admin API and deleted afterwards.
+//
 // One test function runs the scenarios in sequence so the coordinator restarts twice in total, not twice per scenario:
 // (a) an `adapter_attested` instance (type `http-attested`) with `output.thinking_max = stream`, a channel-http declaring `stream` and
 // a DIRECT conversation receives `thinking` SSE events for a `THINK:` turn (and one redacted frame for `REDACTED_THINK|`), none of the
 // text in the reply or in History; (b) the group clamp is integration-pinned only (the e2e deployment refuses group turns before the model); (c) an adapter declaring nothing gets none; (d) an unverified
 // instance gets none; (e) a `THINK:` + tool-call turn completes and its reply arrives (frames for model call 1 only), History without
-// thinking text; (f) an instance whose `output` sets no `thinking_max` (the default `none`) gets none though it declared `stream`.
+// thinking text; (f) an instance whose `output` sets no `thinking_max` (the default `none`) gets none though it declared `stream`; (g), (h) as above.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` built from this branch and `--test-threads=1`.
 mod support;
@@ -37,6 +43,10 @@ const BUDGET_ENV: &str = "KUBECLAW_THINKING_BUDGET_TOKENS";
 const BUDGET: &str = "1024";
 /// fake-llm's positive control: the follow-up answer when it verified the thinking block of the assistant message it was given.
 const PASSED_BACK: &str = "tool result received (thinking passed back):";
+const PROFILE_INHERIT: &str = "think_inherit";
+const PROFILE_OFF: &str = "think_off";
+const SUB_THOUGHT: &str = "subagent plans the fetch";
+const SUB_TASK: &str = "THINK:subagent plans the fetch|CALL_TOOL:http_get:{\"path\":\"/get?m=sub-think-7301\"}";
 const THINK_CALL: &str = "THINK:plan the http call|CALL_TOOL:http_get:{\"path\":\"/get\"}";
 
 /// The value of an env var on the live coordinator Deployment ("" when absent).
@@ -73,6 +83,43 @@ impl Drop for RestoreBudget {
     }
 }
 
+/// Deletes the profiles this test creates, pass or fail (runs go with their conversation).
+struct ProfileCleanup;
+impl ProfileCleanup {
+    fn sweep() {
+        let sql = format!("DELETE FROM agent_profile WHERE name IN ('{PROFILE_INHERIT}', '{PROFILE_OFF}')");
+        if let Err(e) = psql_scalar(&sql) {
+            eprintln!("thinking profile cleanup failed ({sql}): {e:#}");
+        }
+    }
+}
+impl Drop for ProfileCleanup {
+    fn drop(&mut self) {
+        ProfileCleanup::sweep();
+    }
+}
+
+/// Creates a profile through the admin API; `budget` is the `thinking_budget_tokens` value (`None` leaves the field out = inherit).
+fn put_profile(admin: &AdminSession, name: &str, budget: Option<u32>) -> Result<()> {
+    let mut body = json!({
+        "description": format!("e2e subagent thinking profile {name}"),
+        "system_prompt": "Complete the task you are given, then reply with a concise report.",
+        "tools": ["http_get"],
+        "modes": "both",
+    });
+    if let Some(b) = budget {
+        body["thinking_budget_tokens"] = json!(b);
+    }
+    let file = std::env::temp_dir().join(format!("{name}-{}.json", std::process::id()));
+    std::fs::write(&file, body.to_string()).context("writing the profile file")?;
+    let path = file.to_string_lossy().to_string();
+    let out = admin.json(&["agent-profile", "put", name, "--file", &path]);
+    let _ = std::fs::remove_file(&file);
+    let stored = out?;
+    ensure!(stored["name"] == name, "stored profile: {stored}");
+    Ok(())
+}
+
 struct Env {
     adapter: ChannelHttpProcess,
     instance: String,
@@ -98,12 +145,17 @@ impl Env {
     /// none) with the operator `output` applied through the admin API, and a channel-http that declares thinking `stream` when
     /// `declare` (else nothing).
     fn start(instance: &str, attested: bool, output: Option<Value>, declare: bool) -> Result<Env> {
+        Env::start_with_grants(instance, attested, output, declare, &[])
+    }
+
+    /// `start` with extra RBAC grants for the seeded user.
+    fn start_with_grants(instance: &str, attested: bool, output: Option<Value>, declare: bool, grants: &[&str]) -> Result<Env> {
         let channel_type = if attested { ATTESTED_TYPE } else { "http" };
         let mut extra = vec!["--grant-tool", "http_get", "--register-tool", "http_get:tool-http-get:e2e:echo-passthrough"];
         if attested {
             extra.extend(["--verification", "adapter_attested"]);
         }
-        let credential = seed_e2e_fixture_with_capability_and_type(instance, channel_type, USER, &[], &[], &extra)?;
+        let credential = seed_e2e_fixture_with_capability_and_type(instance, channel_type, USER, grants, &[], &extra)?;
         let credential_file = write_temp_credential(&format!("thinking-{instance}"), &credential);
         let admin = admin_session(ADMIN, ADMIN_PW)?;
         if let Some(output) = output {
@@ -347,6 +399,57 @@ fn thinking_frames_follow_the_operator_cap_the_declaration_and_the_clamps() -> R
         let (_conv, events) = env.turn("THINK:capped thoughts|hello", Some("direct"))?;
         assert!(thinking(&events).is_empty(), "thinking_max none (default) sends none: {events:?}");
         assert_eq!(done_text(&events)?, "echo: hello");
+    }
+
+    // (g)/(h) subagent runs: the inherit profile requests thinking (the deployment budget, 1024, fits the 3000 output limit) and passes the
+    // stored block back; the `0` profile does not. Never any thinking frame or text outside the run.
+    {
+        let _profiles = ProfileCleanup;
+        ProfileCleanup::sweep();
+        let env = Env::start_with_grants(
+            "th-subagent",
+            true,
+            stream(),
+            true,
+            &["tool:kubeclaw/run_agent", "tool:http_get", "agent:think_inherit", "agent:think_off"],
+        )?;
+        put_profile(&env._admin, PROFILE_INHERIT, None)?;
+        put_profile(&env._admin, PROFILE_OFF, Some(0))?;
+        let run = |profile: &str| -> Result<(String, Vec<(Option<String>, Value)>)> {
+            env.turn(&format!("CALL_TOOL:kubeclaw/run_agent:{}", json!({"profile": profile, "task": SUB_TASK})), Some("direct"))
+        };
+        let check_hidden = |conv: &str, events: &[(Option<String>, Value)]| -> Result<()> {
+            assert!(thinking(events).is_empty(), "a subagent run's thinking is never shown: {events:?}");
+            let history = env.history(conv)?;
+            assert_no_thinking_text_outside_frames(events, &history, SUB_THOUGHT);
+            let stored = psql_scalar(&format!(
+                "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+                 WHERE c.channel_instance_id = '{}' AND c.conversation_ref = '{conv}' AND (m.content::text LIKE '%fakesig-%' OR m.content::text LIKE '%fake-redacted-data%')",
+                env.instance
+            ))?;
+            // The task text itself is stored (the user message and the parent's tool_use input), so the check looks for fake-llm's
+            // thinking signature / redacted data, which only a thinking block carries.
+            assert_eq!(stored, "0", "no thinking block from the run is in the conversation's stored messages");
+            Ok(())
+        };
+
+        // (g) inherit
+        let (conv, events) = run(PROFILE_INHERIT)?;
+        let reply = done_text(&events)?;
+        assert!(reply.contains("[subagent run "), "the run's report reached the parent: {reply}");
+        assert!(
+            reply.contains("(thinking passed back)"),
+            "an inheriting profile's run requested thinking and fake-llm verified the block passed back: {reply}"
+        );
+        check_hidden(&conv, &events)?;
+
+        // (h) explicit 0: the same task yields the plain tool reply
+        let (conv, events) = run(PROFILE_OFF)?;
+        let reply = done_text(&events)?;
+        assert!(reply.contains("[subagent run "), "the run's report reached the parent: {reply}");
+        assert!(reply.contains("tool result received:"), "the run still used its tool: {reply}");
+        assert!(!reply.contains("(thinking passed back)"), "thinking_budget_tokens 0 requests no thinking: {reply}");
+        check_hidden(&conv, &events)?;
     }
     Ok(())
 }

@@ -1128,6 +1128,7 @@ async fn run_server_inner(
                 coordinator_model: coordinator_model.clone(),
                 allowed_models: config.gateway.allowed_models.clone(),
                 max_output_tokens,
+                thinking_budget_tokens: thinking_budget,
             },
         )
         .with_background_max_seconds(config.background.max_deadline_seconds)

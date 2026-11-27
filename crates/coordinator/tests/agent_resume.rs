@@ -161,12 +161,13 @@ struct W {
 }
 
 fn instance(pool: &PgPool, router: Arc<Router>, jobs: Arc<FakeJobRunner>, max_resumes: i32) -> Arc<TurnDeps> {
-    instance_polling(pool, router, jobs, max_resumes, POLL)
+    instance_polling(pool, router, jobs, max_resumes, POLL, None)
 }
 
-fn instance_polling(pool: &PgPool, router: Arc<Router>, jobs: Arc<FakeJobRunner>, max_resumes: i32, poll: Duration) -> Arc<TurnDeps> {
+fn instance_polling(pool: &PgPool, router: Arc<Router>, jobs: Arc<FakeJobRunner>, max_resumes: i32, poll: Duration, deploy_thinking: Option<u32>) -> Arc<TurnDeps> {
     let mut deps = rich_deps(pool.clone(), router, Arc::new(FakeCapability::new(vec![], Default::default())), Arc::new(RecordingSink::default()));
     deps.jobs = jobs;
+    deps.thinking_budget = deploy_thinking;
     deps.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(BackgroundConfig {
         poll_interval: poll,
         agent_run_lease: LEASE,
@@ -186,9 +187,17 @@ async fn world_unclaimed(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i3
 }
 
 async fn world_unclaimed_polling(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32, poll: Duration) -> W {
+    world_unclaimed_full(runs, jobs, max_resumes, poll, None, None).await
+}
+
+/// `deploy`: the deployment thinking budget of instance A; `profile`: the seeded profile's `thinking_budget_tokens` when the run is launched.
+async fn world_unclaimed_full(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32, poll: Duration, deploy: Option<u32>, profile: Option<i32>) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let principal = insert_user(&pool, "ann").await;
     insert_channel(&pool, CHAN).await;
+    if let Some(n) = profile {
+        sqlx::query("UPDATE agent_profile SET thinking_budget_tokens = $1 WHERE name = 'general'").bind(n).execute(&pool).await.unwrap();
+    }
     for t in ["a", "b"] {
         insert_tool(&pool, t).await;
         grant_both(&pool, &principal, CHAN, &format!("tool:{t}")).await;
@@ -197,7 +206,7 @@ async fn world_unclaimed_polling(runs: Vec<Script>, jobs: FakeJobRunner, max_res
     grant_both(&pool, &principal, CHAN, "agent:general").await;
     let ra = Router::new(vec![parent_turn(start_turn()), parent_text("started"), parent_text("noted")], runs);
     let a_jobs = Arc::new(jobs);
-    let a = instance_polling(&pool, ra.clone(), a_jobs.clone(), max_resumes, poll);
+    let a = instance_polling(&pool, ra.clone(), a_jobs.clone(), max_resumes, poll, deploy);
     let ctx = common::turn_ctx(&pool, principal, CHAN, "thread-1").await;
     tokio::time::timeout(WAIT, run_turn(&a, ctx, Some("hi".to_string()), Vec::new())).await.expect("turn").expect("turn");
     W { pool, _g: g, a, ra, a_jobs, principal }
@@ -208,6 +217,19 @@ async fn world(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32) -> W {
     let w = world_unclaimed(runs, jobs, max_resumes).await;
     tokio::time::timeout(WAIT, agent_pass(&w.a)).await.expect("the agent pass");
     w
+}
+
+/// `world` for a thinking test: the deployment budget of A and the profile's budget at launch.
+async fn world_thinking(runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32, deploy: Option<u32>, profile: Option<i32>) -> W {
+    let w = world_unclaimed_full(runs, jobs, max_resumes, POLL, deploy, profile).await;
+    tokio::time::timeout(WAIT, agent_pass(&w.a)).await.expect("the agent pass");
+    w
+}
+
+/// `peer` with its own deployment thinking budget.
+fn peer_thinking(w: &W, runs: Vec<Script>, jobs: FakeJobRunner, max_resumes: i32, deploy: Option<u32>) -> (Arc<TurnDeps>, Arc<Router>) {
+    let router = Router::new(vec![parent_text("peer")], runs);
+    (instance_polling(&w.pool, router.clone(), Arc::new(jobs), max_resumes, POLL, deploy), router)
 }
 
 /// A second process on the same database with its own router and tools.
@@ -833,4 +855,92 @@ async fn a_resumed_run_with_a_summary_does_not_trust_stored_prompt_tokens() {
     assert_eq!((end.status.as_str(), end.model_calls), ("completed", 2));
     let compactions: i32 = sqlx::query_scalar("SELECT compactions FROM agent_run").fetch_one(&w.pool).await.unwrap();
     assert_eq!(compactions, 1, "the estimate did not trigger an unnecessary compaction");
+}
+
+// ------------------------------------------------------------------------------------------------ subagent thinking (S2, S4)
+
+fn think_block(sig: &str) -> Value {
+    json!({"type": "thinking", "thinking": format!("secret-thought-{sig}"), "signature": sig})
+}
+
+fn thinking_tool_call(id: &str, name: &str, sig: &str) -> Script {
+    Script::Events(vec![
+        StreamEvent::ThinkingBlock(think_block(sig)),
+        StreamEvent::ToolCall { id: id.into(), name: name.into(), arguments: json!({}) },
+        StreamEvent::End { stop_reason: "tool_use".into() },
+    ])
+}
+
+fn thinking_in(req: &CompletionRequest) -> usize {
+    req.messages
+        .iter()
+        .flat_map(|m| m.content.as_array().into_iter().flatten())
+        .filter(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")))
+        .count()
+}
+
+async fn set_live_profile_budget(pool: &PgPool, n: Option<i32>) {
+    sqlx::query("UPDATE agent_profile SET thinking_budget_tokens = $1 WHERE name = 'general'").bind(n).execute(pool).await.unwrap();
+}
+
+/// The run's snapshot (inherit) governs it, not the live profile: after launch the live profile is turned OFF, and the resumed
+/// execution still thinks with the deployment budget and replays the stored, signed block.
+#[tokio::test]
+async fn a_background_run_honours_its_snapshot_and_its_resume_replays_stored_thinking() {
+    let _s = SERIAL.lock().await;
+    let w = world_thinking(vec![thinking_tool_call("t1", "a", "S1"), Script::Never], canned(), 2, Some(2000), None).await;
+    w.ra.wait_requests(2).await;
+    // stored raw: `[thinking, tool_use]`
+    let rows = stored(&w.pool).await;
+    assert_eq!(rows[0].2[0], think_block("S1"), "{rows:?}");
+    assert_eq!(rows[0].2[1]["type"], "tool_use");
+    let first = w.ra.requests();
+    assert_eq!(first.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2000), Some(2000)]);
+
+    set_live_profile_budget(&w.pool, Some(0)).await;
+    let (b, rb) = peer_thinking(&w, vec![text("REPORT")], canned(), 2, Some(2000));
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+
+    let req = rb.requests().remove(0);
+    assert_eq!(req.thinking_budget, Some(2000), "the snapshot still inherits; the live 0 does not apply to a launched run");
+    assert_eq!(req.messages[1].content[0], think_block("S1"), "the resume replays the stored block unchanged");
+    assert_eq!(thinking_in(&req), 1);
+    let (status, preview) = task_state(&w.pool, task_of(&w.pool).await).await;
+    assert_eq!(status, "completed");
+    assert!(preview.contains("REPORT") && !preview.contains("secret-thought"), "{preview}");
+}
+
+/// A run launched while its profile said 0 never thinks, on its first execution or after a resume, even when the live profile is
+/// later set to a budget.
+#[tokio::test]
+async fn a_background_run_whose_snapshot_is_off_never_thinks_across_a_resume() {
+    let _s = SERIAL.lock().await;
+    let w = world_thinking(vec![tool_call("t1", "a"), Script::Never], canned(), 2, Some(2000), Some(0)).await;
+    w.ra.wait_requests(2).await;
+    assert_eq!(w.ra.requests().iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![None, None]);
+    set_live_profile_budget(&w.pool, Some(3000)).await;
+    let (b, rb) = peer_thinking(&w, vec![text("REPORT")], canned(), 2, Some(2000));
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    let req = rb.requests().remove(0);
+    assert_eq!((req.thinking_budget, thinking_in(&req)), (None, 0));
+}
+
+/// An inherited budget can change across a resume (the deployment changed): the resumed loop's rows carry thinking but the new
+/// deployment has none, so the call goes without it and the stored blocks are stripped from the request (the sticky fallback).
+#[tokio::test]
+async fn a_resume_under_a_changed_deployment_budget_falls_back_and_strips_stored_thinking() {
+    let _s = SERIAL.lock().await;
+    let w = world_thinking(vec![thinking_tool_call("t1", "a", "S1"), Script::Never], canned(), 2, Some(2000), None).await;
+    w.ra.wait_requests(2).await;
+    let (b, rb) = peer_thinking(&w, vec![text("REPORT")], canned(), 2, None);
+    kill(&w).await;
+    agent_pass(&b).await;
+    idle(&b).await;
+    let req = rb.requests().remove(0);
+    assert_eq!((req.thinking_budget, thinking_in(&req)), (None, 0));
+    assert_eq!(common::result_text(&req, "t1"), "A-RESULT");
 }

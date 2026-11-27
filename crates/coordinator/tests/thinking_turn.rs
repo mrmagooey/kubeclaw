@@ -599,3 +599,44 @@ async fn a_delivery_turn_never_thinks_even_after_a_thinking_reply() {
     assert_eq!((r.thinking_budget, thinking_count(r)), (None, 0));
     assert_eq!(*w.sink.ends.lock().unwrap(), vec!["noted".to_string()]);
 }
+
+/// Subagent thinking S4: a thinking block carrying U+0000 cannot survive the message table's NUL scrub unchanged, so the REAL parser
+/// drops it: the row stores no thinking, and the next call in the loop falls back to no thinking (a stripped replay is accepted).
+#[tokio::test]
+async fn a_thinking_block_with_a_nul_is_not_stored_and_the_next_call_falls_back() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+    fn sse(events: &[(&str, Value)]) -> ResponseTemplate {
+        let body: String = events.iter().map(|(n, v)| format!("event: {n}\ndata: {v}\n\n")).collect();
+        ResponseTemplate::new(200).set_body_raw(body, "text/event-stream")
+    }
+    let server = MockServer::start().await;
+    let first = sse(&[
+        ("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}})),
+        ("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "SI\u{0}G"}})),
+        ("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+        ("content_block_start", json!({"type": "content_block_start", "index": 1, "content_block": {"type": "tool_use", "id": "toolu_1", "name": "kubeclaw/list_schedules"}})),
+        ("content_block_stop", json!({"type": "content_block_stop", "index": 1})),
+        ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "tool_use"}})),
+    ]);
+    let second = sse(&[
+        ("content_block_start", json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})),
+        ("content_block_delta", json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "fin"}})),
+        ("content_block_stop", json!({"type": "content_block_stop", "index": 0})),
+        ("message_delta", json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}})),
+    ]);
+    Mock::given(method("POST")).and(path("/anthropic/v1/messages")).respond_with(first).up_to_n_times(1).mount(&server).await;
+    Mock::given(method("POST")).and(path("/anthropic/v1/messages")).respond_with(second).mount(&server).await;
+
+    let mut w = world(vec![], Some(BUDGET)).await;
+    w.deps.llm = Arc::new(kubeclaw_coordinator::llm::AnthropicProvider::new(server.uri()).with_keyring(kubeclaw_broker::KeyRing::generate("k1")));
+    say(&w, "go").await;
+
+    let rows = assistant_rows(&w).await;
+    assert_eq!(rows[0], json!([{"type": "tool_use", "id": "toolu_1", "name": "kubeclaw/list_schedules", "input": {}}]), "no thinking stored");
+    let bodies: Vec<Value> = server.received_requests().await.unwrap().iter().map(|r| serde_json::from_slice(&r.body).unwrap()).collect();
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[0].get("thinking").is_some(), "the first call asked for thinking");
+    assert!(bodies[1].get("thinking").is_none(), "the next call falls back: {}", bodies[1]);
+    assert!(!bodies[1].to_string().contains("signature"));
+}

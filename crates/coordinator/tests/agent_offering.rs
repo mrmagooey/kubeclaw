@@ -101,6 +101,7 @@ fn profile(name: &str, tools: &[&str], modes: AgentMode) -> AgentProfile {
         max_output_tokens: None,
         timeout_seconds: 300,
         default_deadline_seconds: 3600,
+        thinking_budget_tokens: None,
         modes,
         updated_at: chrono::Utc::now(),
     }

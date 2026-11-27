@@ -270,6 +270,7 @@ async fn world_unparked_ex(profile: &str, runs: Vec<Script>, ttl: Duration, max_
             max_output_tokens: None,
             timeout_seconds: 300,
             default_deadline_seconds: 3600,
+            thinking_budget_tokens: None,
             modes: AgentMode::Both,
             updated_at: chrono::Utc::now(),
         },
@@ -1213,4 +1214,29 @@ async fn a_changed_template_between_park_and_resume_refuses_the_old_approval() {
     assert_ne!(r[0].3, r[1].3, "the new request carries the new digest");
     let (_, one) = api(&w.a, &w.a.alice, "GET", &format!("/v1/approvals/{}", r[1].0), None).await;
     assert_eq!(one["arguments"]["command"], json!(["/bin/tool", "--extra", "alpha", "<workspace>/dir/a.txt"]));
+}
+
+/// Subagent thinking S4: a call that thought and then parked on an approval keeps its signed block in the stored rows, and the resume
+/// sends it back unchanged, with the run's budget, together with the approved call's real result.
+#[tokio::test]
+async fn a_parked_approval_resume_keeps_the_signed_thinking_block() {
+    let block = json!({"type": "thinking", "thinking": "secret-thought-P1", "signature": "P1"});
+    let Script::Events(mut first) = park_batch("x@y") else { unreachable!() };
+    first.insert(0, StreamEvent::ThinkingBlock(block.clone()));
+    // The run is still `pending` after the parent turn: give this instance's own deps the budget, then claim it.
+    let mut w = world_unparked("rs_think", vec![Script::Events(first), text("REPORT")], Duration::from_secs(3600), 0, None).await;
+    Arc::get_mut(&mut w.a.deps).expect("no other holder of the deps").thinking_budget = Some(2000);
+    pass(&w.a).await;
+    wait_status(&w.pool, "waiting").await;
+    let rows = stored(&w.pool).await;
+    assert_eq!(rows[0].2[0], block, "the parked step's assistant row leads with the thinking block: {rows:?}");
+    let (id, sha) = the_request(&w.pool).await;
+    let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
+    assert_eq!(code, 200, "{v}");
+    resume(&w.a).await;
+    assert_eq!(run_status(&w.pool).await, "completed");
+    let reqs = w.a.router.requests();
+    assert_eq!(reqs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2000), Some(2000)]);
+    assert_eq!(reqs[1].messages[1].content[0], block, "the resume replays the signed block unchanged");
+    assert_eq!(request_results(&reqs[1], "g"), vec!["mail-sent".to_string()]);
 }

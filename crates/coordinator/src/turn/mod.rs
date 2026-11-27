@@ -572,7 +572,8 @@ pub struct TurnDeps {
     /// (`context::SUMMARY_MAX_TOKENS`) and gateway callers are separate.
     pub max_output_tokens: u32,
     /// `KUBECLAW_THINKING_BUDGET_TOKENS` (`context::parse_thinking_budget`): `Some` asks the model to think on the main loop's calls
-    /// (docs/specs/2026-11-27-v2-thinking.md T1). Compaction, the reply summary and subagent runs never think.
+    /// (docs/specs/2026-11-27-v2-thinking.md T1). Compaction and the reply summary never think; subagent run loops inherit it unless their
+    /// profile sets `thinking_budget_tokens` (docs/specs/2026-11-27-v2-subagent-thinking.md S2).
     pub thinking_budget: Option<u32>,
     /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
     /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
@@ -3658,7 +3659,7 @@ async fn compact(
         .summary
         .as_ref()
         .map_or(0, |s| context::tokens_of(&context::frame_summary(&s.content, &s.retained_message_ids).content));
-    let cut = context::compaction_cut(&ctxw.messages, &rendered, window, prev_summary_tokens)
+    let cut = context::compaction_cut(&ctxw.messages, &rendered, &rendered, window, prev_summary_tokens)
         .ok_or_else(|| anyhow::anyhow!(context::IRREDUCIBLE_ERROR))?;
     let mut messages: Vec<Message> = ctxw
         .summary

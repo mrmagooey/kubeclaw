@@ -172,6 +172,7 @@ async fn add_profile(w: &W, name: &str, timeout_seconds: i32) {
             max_output_tokens: None,
             timeout_seconds,
             default_deadline_seconds: 3600,
+            thinking_budget_tokens: None,
             modes: AgentMode::Both,
             updated_at: chrono::Utc::now(),
         },

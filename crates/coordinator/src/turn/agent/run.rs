@@ -400,6 +400,9 @@ async fn run_inner(
 /// What one model call produced.
 struct Collected {
     text: String,
+    /// The call's complete thinking blocks, in order (only a run call that asked for thinking gets any). Kept in the run's rows so the
+    /// loop can replay them; never shown, never part of `text`.
+    thinking: Vec<Value>,
     calls: Vec<ModelCall>,
     stop_reason: Option<String>,
     measured: Option<i32>,
@@ -411,11 +414,13 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
     let mut stream = deps.llm.complete(req).await?;
     trail.metrics().begin_call();
     let mut usage = metrics::CallUsage::new(&trail.metrics);
-    let mut out = Collected { text: String::new(), calls: Vec::new(), stop_reason: None, measured: None };
+    let mut out = Collected { text: String::new(), thinking: Vec::new(), calls: Vec::new(), stop_reason: None, measured: None };
     while let Some(event) = stream.next().await {
         match event? {
-            // subagent runs never request thinking (T1); a provider that sends it anyway is ignored
-            StreamEvent::ThinkingDelta(_) | StreamEvent::ThinkingBlock(_) => {}
+            // Thinking is never displayed for a run (subagent thinking S5): deltas are dropped, and the complete (signed) blocks are kept
+            // for the assistant row, so the run's tool loop can replay them. A call that did not ask for thinking sends none.
+            StreamEvent::ThinkingDelta(_) => {}
+            StreamEvent::ThinkingBlock(block) => out.thinking.push(block),
             StreamEvent::TextDelta(delta) => out.text.push_str(&delta),
             StreamEvent::ToolCall { id, name, arguments } => {
                 let mut arguments = arguments;
@@ -435,10 +440,11 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
 
 /// The rendered prompt and its estimated size (Q10), in the parent's order (`build_prompt`): resolve the task row's attachment blocks,
 /// `render`, attach the inner tools' media, then `estimate` so the estimate counts the media.
-fn prompt_and_estimate(state: &RunState, rich: &rich::TurnRichState, window: u32, tools: &[ToolDef], system: &str) -> (Vec<Message>, u64) {
+/// `keep_thinking` is the call's own decision (`call_thinking`): the loop's thinking blocks are replayed only on a call that asks for thinking.
+fn prompt_and_estimate(state: &RunState, rich: &rich::TurnRichState, window: u32, tools: &[ToolDef], system: &str, keep_thinking: bool) -> (Vec<Message>, u64) {
     let ctxw = &state.ctxw;
     let source = context::resolve_attachment_blocks(&ctxw.messages, state.media.task_row_id, &state.media.resolved, &state.media.native_documents);
-    let (mut rendered, _elided) = context::render(&source, window, false);
+    let (mut rendered, _elided) = context::render(&source, window, keep_thinking);
     // Every row of a run is this run's own (memory ids are negative), so no turn-start boundary applies.
     context::attach_turn_media(&mut rendered, &ctxw.messages, rich.model_images(), rich.model_documents(), i64::MIN);
     let estimate = context::estimate(None, &ctxw.messages, &rendered, None, &[], tools, Some(system));
@@ -545,8 +551,15 @@ fn drop_oldest_tool_pair(messages: &mut Vec<StoredMessage>, seq: &mut Vec<Option
     true
 }
 
-fn assistant_content(text: &str, calls: &[ModelCall]) -> Value {
-    let mut blocks: Vec<Value> = Vec::new();
+/// The call's budget (subagent thinking S4, as the main loop's `build_prompt`): the run's budget, but only while every assistant row of the
+/// current loop leads with a thinking block (otherwise the request would be rejected); else the call goes without thinking.
+fn call_thinking(state: &RunState, run_budget: Option<u32>) -> Option<u32> {
+    run_budget.filter(|_| context::loop_has_thinking(&state.ctxw.messages))
+}
+
+/// The assistant row: `[thinking…, text?, tool_use…]` (thinking first, as the API requires it replayed).
+fn assistant_content(thinking: Vec<Value>, text: &str, calls: &[ModelCall]) -> Value {
+    let mut blocks: Vec<Value> = thinking;
     if !text.is_empty() {
         blocks.push(json!({"type": "text", "text": text}));
     }
@@ -579,6 +592,17 @@ async fn drive(
         .max_output_tokens
         .and_then(|n| u32::try_from(n).ok())
         .map_or(deps.max_output_tokens, |n| n.min(deps.max_output_tokens));
+    // Subagent thinking S2: resolved from the run's SNAPSHOT profile at every execution start (first start and each resume).
+    let (run_budget, dropped) = super::resolve_run_thinking(adm.profile.thinking_budget_tokens, deps.thinking_budget, max_out);
+    match dropped {
+        Some(super::ThinkingDrop::Inherited) => {
+            tracing::info!(profile = %adm.profile.name, run = %adm.run_id, budget = ?deps.thinking_budget, max_out, "an inherited thinking budget does not fit this subagent run's output limit; the run does not think");
+        }
+        Some(super::ThinkingDrop::Explicit) => {
+            tracing::warn!(profile = %adm.profile.name, run = %adm.run_id, budget = ?adm.profile.thinking_budget_tokens, max_out, "the profile's thinking budget does not fit this subagent run's output limit; the run does not think");
+        }
+        None => {}
+    }
     let max_iterations = usize::try_from(adm.profile.max_iterations).unwrap_or(1).clamp(1, crate::turn::MAX_TURN_ITERATIONS);
     // The per-model window applies only to a model the profile names; otherwise the run sizes by the coordinator window, as the parent does.
     let window = adm.profile.model.as_deref().map_or(deps.context_window_tokens, |m| {
@@ -659,27 +683,30 @@ async fn drive(
     for iteration in first..max_iterations {
         state.iterations = i32::try_from(iteration + 1).unwrap_or(i32::MAX);
         publish(shared, state, trail);
-        let (mut rendered, mut estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
+        let mut call_budget = call_thinking(state, run_budget);
+        let (mut rendered, mut estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system, call_budget.is_some());
         // T8: at the trigger the run compacts (at most MAX_RUN_COMPACTIONS), re-estimating after each; anything that cannot is today's report.
         while estimate >= limit {
             let previous = estimate;
             if state.compactions >= MAX_RUN_COMPACTIONS {
                 return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
             }
-            match compact_run(deps, adm, state, trail, shared, &model, window, mode, deadline).await {
+            match compact_run(deps, adm, state, trail, shared, &model, window, mode, deadline, call_budget.is_some()).await {
                 Compaction::Done => {}
                 Compaction::Unavailable => {
                     return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
                 }
                 Compaction::Fenced => return fenced_end(state),
             }
-            (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system);
+            // Re-decided: a compaction reloads the rows (the loop now starts at the summary).
+            call_budget = call_thinking(state, run_budget);
+            (rendered, estimate) = prompt_and_estimate(state, rich, window, &tool_defs, &system, call_budget.is_some());
             // No progress (a summary as large as what it replaced): compacting again would only burn summariser calls up to the cap.
             if estimate >= limit && estimate >= previous {
                 return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
             }
         }
-        let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: None };
+        let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
         let collected = collect(deps, req, visible, trail).await;
         publish(shared, state, trail);
         let mut got = match collected {
@@ -701,7 +728,7 @@ async fn drive(
         // Crash windows (T7): before this row is persisted, the model call's tokens and iteration are lost with it (the stored counters are
         // the previous step's) and the resumed run repeats the step; once it is persisted but before its batch is, the iteration IS consumed
         // against `max_iterations` (its counters were written with the row) and the unanswered tool_uses are closed synthetically.
-        let content = assistant_content(&got.text, &got.calls);
+        let content = assistant_content(std::mem::take(&mut got.thinking), &got.text, &got.calls);
         let id = match transcript.append(deps, "assistant", &content, got.measured).await {
             Ok(id) => id,
             Err(error) => {
@@ -804,7 +831,7 @@ enum Compaction {
 /// (an error turns persistence off, T5; fenced stops the run); otherwise the compaction is in memory only. Images of folded rows go with
 /// the rows (they are spliced by row), and their budget is not refunded.
 #[allow(clippy::too_many_arguments)]
-async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, trail: &TurnTrail, shared: &SharedCounts, model: &str, window: u32, mode: &'static str, deadline: tokio::time::Instant) -> Compaction {
+async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState, trail: &TurnTrail, shared: &SharedCounts, model: &str, window: u32, mode: &'static str, deadline: tokio::time::Instant, keep_thinking: bool) -> Compaction {
     let first = if state.has_summary { 2 } else { 1 };
     let len = state.ctxw.messages.len();
     state.seq.resize(len, None);
@@ -814,9 +841,11 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let sub = &state.ctxw.messages[first..];
     // The summariser never re-sends image bytes: message id 0 never matches, so every reference block is the placeholder.
     let placeholders = context::resolve_attachment_blocks(sub, 0, &HashMap::new(), &HashSet::new());
+    // `live` is the render the next prompt carries (sizes the kept tail); the summariser is fed `rendered`, always without thinking.
+    let (live, _) = context::render(&placeholders, window, keep_thinking);
     let (rendered, _elided) = context::render(&placeholders, window, false);
     let prev_tokens = if state.has_summary { context::tokens_of(&state.ctxw.messages[1].content) } else { 0 };
-    let Some(cut) = context::compaction_cut(sub, &rendered, window, prev_tokens) else {
+    let Some(cut) = context::compaction_cut(sub, &live, &rendered, window, prev_tokens) else {
         return Compaction::Unavailable;
     };
     let mut messages: Vec<Message> = Vec::new();
@@ -1237,7 +1266,7 @@ async fn end_with_report(
     state.seq.resize(state.ctxw.messages.len(), None);
     // Re-estimate before the call (no tools now), dropping the oldest pairs until it fits; none left means skip the call.
     let rendered = loop {
-        let (rendered, estimate) = prompt_and_estimate(state, rich, window, &[], system);
+        let (rendered, estimate) = prompt_and_estimate(state, rich, window, &[], system, false);
         if estimate < limit {
             break rendered;
         }

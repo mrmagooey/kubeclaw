@@ -164,6 +164,7 @@ async fn world(router: Router, profile: &str, guard_ask_for: Option<&[&str]>, po
             max_output_tokens: None,
             timeout_seconds: 300,
             default_deadline_seconds: 3600,
+            thinking_budget_tokens: None,
             modes: AgentMode::Both,
             updated_at: chrono::Utc::now(),
         },

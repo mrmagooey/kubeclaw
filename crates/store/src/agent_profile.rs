@@ -54,6 +54,9 @@ pub struct AgentProfile {
     pub timeout_seconds: i32,
     pub default_deadline_seconds: i32,
     pub modes: AgentMode,
+    /// Model thinking budget of the profile's runs: `None` = inherit the deployment budget
+    /// (`KUBECLAW_THINKING_BUDGET_TOKENS`), `Some(0)` = off, `Some(n)` = this budget (n >= 1024).
+    pub thinking_budget_tokens: Option<i32>,
     /// Set by the database on every `put`; ignored on input.
     pub updated_at: DateTime<Utc>,
 }
@@ -78,10 +81,11 @@ type Row = (
     i32,
     String,
     DateTime<Utc>,
+    Option<i32>,
 );
 
 const COLUMNS: &str = "name, description, system_prompt, model, tools, max_iterations, max_output_tokens, \
-     timeout_seconds, default_deadline_seconds, modes, updated_at";
+     timeout_seconds, default_deadline_seconds, modes, updated_at, thinking_budget_tokens";
 
 fn from_row(r: Row) -> anyhow::Result<AgentProfile> {
     let tools: Vec<String> = serde_json::from_value(r.4)?;
@@ -97,6 +101,7 @@ fn from_row(r: Row) -> anyhow::Result<AgentProfile> {
         timeout_seconds: r.7,
         default_deadline_seconds: r.8,
         modes,
+        thinking_budget_tokens: r.11,
         updated_at: r.10,
     })
 }
@@ -121,12 +126,13 @@ pub async fn put(pool: &PgPool, p: &AgentProfile) -> anyhow::Result<PutOutcome> 
     }
     sqlx::query(
         "INSERT INTO agent_profile (name, description, system_prompt, model, tools, max_iterations, max_output_tokens, \
-            timeout_seconds, default_deadline_seconds, modes, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now()) \
+            timeout_seconds, default_deadline_seconds, modes, thinking_budget_tokens, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, now()) \
          ON CONFLICT (name) DO UPDATE SET description = EXCLUDED.description, system_prompt = EXCLUDED.system_prompt, \
             model = EXCLUDED.model, tools = EXCLUDED.tools, max_iterations = EXCLUDED.max_iterations, \
             max_output_tokens = EXCLUDED.max_output_tokens, timeout_seconds = EXCLUDED.timeout_seconds, \
-            default_deadline_seconds = EXCLUDED.default_deadline_seconds, modes = EXCLUDED.modes, updated_at = now()",
+            default_deadline_seconds = EXCLUDED.default_deadline_seconds, modes = EXCLUDED.modes, \
+            thinking_budget_tokens = EXCLUDED.thinking_budget_tokens, updated_at = now()",
     )
     .bind(&p.name)
     .bind(&p.description)
@@ -138,6 +144,7 @@ pub async fn put(pool: &PgPool, p: &AgentProfile) -> anyhow::Result<PutOutcome> 
     .bind(p.timeout_seconds)
     .bind(p.default_deadline_seconds)
     .bind(p.modes.as_str())
+    .bind(p.thinking_budget_tokens)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
