@@ -150,7 +150,5 @@ crates/coordinator/src/llm/* thinking
 crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
 crates/coordinator/src/admin/* thinking
 crates/coordinator/src/turn/agent/* thinking
-crates/coordinator/src/turn/agent/* thinking
-crates/coordinator/src/admin/* thinking
 crates/store/src/agent_profile.rs thinking
 crates/store/migrations/* thinking

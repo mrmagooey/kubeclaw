@@ -424,10 +424,12 @@ fn thinking_frames_follow_the_operator_cap_the_declaration_and_the_clamps() -> R
             assert_no_thinking_text_outside_frames(events, &history, SUB_THOUGHT);
             let stored = psql_scalar(&format!(
                 "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
-                 WHERE c.channel_instance_id = '{}' AND c.conversation_ref = '{conv}' AND m.content::text LIKE '%{SUB_THOUGHT}%'",
+                 WHERE c.channel_instance_id = '{}' AND c.conversation_ref = '{conv}' AND (m.content::text LIKE '%fakesig-%' OR m.content::text LIKE '%fake-redacted-data%')",
                 env.instance
             ))?;
-            assert_eq!(stored, "0", "the run's thinking text is not in the conversation's stored messages");
+            // The task text itself is stored (the user message and the parent's tool_use input), so the check looks for fake-llm's
+            // thinking signature / redacted data, which only a thinking block carries.
+            assert_eq!(stored, "0", "no thinking block from the run is in the conversation's stored messages");
             Ok(())
         };
 

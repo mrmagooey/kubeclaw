@@ -2937,7 +2937,7 @@ separate switches, and both default to off.
   then do not think). **Replay cost grows with the run's iterations**: each kept thinking block is sent again on every later call of the run, so a
   run costs up to `max_iterations` x the budget in extra input and its context fills (and compacts) sooner; use `0` or a small profile
   budget for long-running profiles. A resumed background run re-resolves its budget from its profile snapshot and the current deployment
-  budget (so an inherited budget can change across a restart), and a thinking block whose text or signature contains a NUL character is dropped
+  budget (so an inherited budget can change across a restart), and a thinking block whose text or signature (or a redacted block whose data) contains a NUL character is dropped
   rather than stored (the loop then continues without thinking), on the main loop too.
 - **Showing it: `output.thinking_max`** on the channel instance (`none` default, `stream`; ADMIN-API "Channel instances"). An adapter that
   declares `Features.thinking` then receives live `ThinkingDelta` frames, only on an instance whose verification is not `none`, only in a
