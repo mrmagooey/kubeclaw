@@ -6,12 +6,14 @@
 //! and the row dropped once the PVC is gone, and PVCs no row accounts for are deleted. The steps that need Kubernetes run only when the
 //! runner may touch PVCs (`volume_available`); with `KUBECLAW_VOLUMES` off the sweep still runs, so erasing rows and orphans are cleaned up.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::FutureExt;
 use kubeclaw_store::volume as store;
+use uuid::Uuid;
 
 use crate::turn::volume::{self, K8S_CALL};
 use crate::turn::TurnDeps;
@@ -76,6 +78,25 @@ pub async fn tick(deps: &Arc<TurnDeps>) {
     });
 }
 
+/// Rows one step handles per sweep; the rest wait for the next one.
+const ROW_CAP: usize = 200;
+/// Kubernetes calls of one step that run at once.
+const CONCURRENCY: usize = 8;
+/// One step's own bound (three Kubernetes steps fit the whole budget).
+const STEP_BUDGET: Duration = Duration::from_secs(15);
+/// A lapsed volume that still has pods this many sweeps in a row is reported (once) at warn level.
+const STUCK_AFTER: u32 = 10;
+
+/// Consecutive sweeps (of this process) that found a lapsed volume's pods still present.
+static STUCK: Mutex<BTreeMap<Uuid, u32>> = Mutex::new(BTreeMap::new());
+
+/// Runs one step under its own bound; a step that is cut off is logged by name and the rest of the sweep carries on.
+async fn bounded<F: std::future::Future<Output = ()>>(name: &str, fut: F) {
+    if tokio::time::timeout(STEP_BUDGET, fut).await.is_err() {
+        tracing::warn!(step = name, "a managed volume sweep step ran out of time and was cut off; it resumes on the next sweep");
+    }
+}
+
 /// Logs a failed step and carries on with the rest.
 fn note<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
     match r {
@@ -87,144 +108,192 @@ fn note<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
     }
 }
 
-/// One unguarded sweep (tests call it directly). Every step logs and continues; only the final read of the gauge is fatal.
+/// One unguarded sweep (tests call it directly). Every step logs and continues, each bounded by its own timeout and row cap, and the
+/// per-row Kubernetes work of a step runs a few rows at a time.
 pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepReport> {
+    use futures::StreamExt;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
     let pool = &deps.pool;
     let jobs = deps.jobs.as_ref();
-    let mut report = VolumeSweepReport::default();
     let k8s_ok = jobs.volume_available();
+    let (returned, rows_deleted, delete_failures, orphans_deleted) = (
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+        AtomicUsize::new(0),
+    );
+    let (returned, rows_deleted, delete_failures, orphans_deleted) =
+        (&returned, &rows_deleted, &delete_failures, &orphans_deleted);
+
+    // The gauge first: a slow or cut-off step must not leave it stale.
+    let live = u64::try_from(store::count_live(pool).await?).unwrap_or(0);
+    volume::set_active(live);
 
     // (a) A lapsed lease: the call died or its barrier timed out. The volume is free again once no labelled pod remains.
     if k8s_ok {
-        if let Some(rows) = note("lapse", store::lapsed_busy(pool).await) {
-            for row in rows {
-                match tokio::time::timeout(K8S_CALL, jobs.pods_with_volume(row.id)).await {
-                    Ok(Ok(0)) => {
-                        if let Some(Some(state)) =
-                            note("return", store::return_to_ready(pool, row.id).await)
-                        {
-                            tracing::info!(volume = %row.id, class = %row.class, state = %state, "a lapsed managed volume lease was recovered");
-                            report.returned += 1;
+        bounded("lapse", async {
+            let Some(rows) = note("lapse", store::lapsed_busy(pool).await) else { return };
+            let seen: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
+            STUCK.lock().unwrap_or_else(|p| p.into_inner()).retain(|id, _| seen.contains(id));
+            futures::stream::iter(rows.into_iter().take(ROW_CAP))
+                .for_each_concurrent(CONCURRENCY, |row| async move {
+                    match tokio::time::timeout(K8S_CALL, jobs.pods_with_volume(row.id)).await {
+                        Ok(Ok(0)) => {
+                            STUCK.lock().unwrap_or_else(|p| p.into_inner()).remove(&row.id);
+                            if let Some(Some(state)) = note("return", store::return_to_ready(pool, row.id).await) {
+                                tracing::info!(volume = %row.id, class = %row.class, state = %state, "a lapsed managed volume lease was recovered");
+                                returned.fetch_add(1, SeqCst);
+                            }
                         }
+                        Ok(Ok(n)) => {
+                            let sweeps = {
+                                let mut m = STUCK.lock().unwrap_or_else(|p| p.into_inner());
+                                let c = m.entry(row.id).or_insert(0);
+                                *c += 1;
+                                *c
+                            };
+                            if sweeps == STUCK_AFTER {
+                                tracing::warn!(volume = %row.id, class = %row.class, pods = n, sweeps, "a lapsed managed volume has had pods for many sweeps in a row; it stays busy");
+                            } else {
+                                tracing::debug!(volume = %row.id, pods = n, "a lapsed managed volume still has pods; it stays busy");
+                            }
+                        }
+                        Ok(Err(e)) => tracing::warn!(volume = %row.id, error = ?e, "counting a managed volume's pods failed; it stays busy"),
+                        Err(_) => tracing::warn!(volume = %row.id, "counting a managed volume's pods timed out; it stays busy"),
                     }
-                    Ok(Ok(n)) => {
-                        tracing::info!(volume = %row.id, pods = n, "a lapsed managed volume still has pods; it stays busy")
-                    }
-                    Ok(Err(e)) => {
-                        tracing::warn!(volume = %row.id, error = ?e, "counting a managed volume's pods failed; it stays busy")
-                    }
-                    Err(_) => {
-                        tracing::warn!(volume = %row.id, "counting a managed volume's pods timed out; it stays busy")
-                    }
-                }
-            }
-        }
+                })
+                .await;
+        })
+        .await;
     }
 
     // (b) Idle.
-    if let Some(rows) = note("idle", store::stop_idle(pool).await) {
-        report.idled = rows.len();
-    }
+    let idled = note("idle", store::stop_idle(pool).await).map_or(0, |rows| rows.len());
 
     // (c) Erasing rows: delete the PVC (the pvc-protection finalizer holds it while a pod still uses it), drop the row once it is gone.
     if k8s_ok {
-        if let Some(rows) = note("erasing", store::erasing_rows(pool).await) {
-            for row in rows {
-                let deleted = match tokio::time::timeout(
-                    K8S_CALL,
-                    jobs.volume_delete(&row.pvc_name),
-                )
-                .await
-                {
-                    Ok(Ok(())) => true,
-                    Ok(Err(e)) => {
-                        tracing::warn!(volume = %row.id, pvc = %row.pvc_name, error = ?e, "deleting a managed volume PVC failed (retried by the next sweep)");
-                        false
-                    }
-                    Err(_) => {
-                        tracing::warn!(volume = %row.id, pvc = %row.pvc_name, "deleting a managed volume PVC timed out (retried by the next sweep)");
-                        false
-                    }
-                };
-                let gone = deleted
-                    && match tokio::time::timeout(K8S_CALL, jobs.volume_exists(&row.pvc_name)).await
-                    {
-                        Ok(Ok(exists)) => !exists,
+        bounded("erasing", async {
+            let Some(rows) = note("erasing", store::erasing_rows(pool).await) else { return };
+            futures::stream::iter(rows.into_iter().take(ROW_CAP))
+                .for_each_concurrent(CONCURRENCY, |row| async move {
+                    let deleted = match tokio::time::timeout(K8S_CALL, jobs.volume_delete(&row.pvc_name)).await {
+                        Ok(Ok(())) => true,
                         Ok(Err(e)) => {
-                            tracing::warn!(volume = %row.id, error = ?e, "checking a managed volume PVC failed (retried by the next sweep)");
+                            tracing::warn!(volume = %row.id, pvc = %row.pvc_name, error = ?e, "deleting a managed volume PVC failed (retried by the next sweep)");
                             false
                         }
-                        Err(_) => false,
+                        Err(_) => {
+                            tracing::warn!(volume = %row.id, pvc = %row.pvc_name, "deleting a managed volume PVC timed out (retried by the next sweep)");
+                            false
+                        }
                     };
-                if gone {
-                    if let Some(true) = note("drop", store::delete_row(pool, row.id).await) {
-                        volume::record_deleted(
-                            &row.class,
-                            row.stop_reason.as_deref().unwrap_or("other"),
-                        );
-                        report.rows_deleted += 1;
+                    let gone = deleted
+                        && match tokio::time::timeout(K8S_CALL, jobs.volume_exists(&row.pvc_name)).await {
+                            Ok(Ok(exists)) => !exists,
+                            Ok(Err(e)) => {
+                                tracing::warn!(volume = %row.id, error = ?e, "checking a managed volume PVC failed (retried by the next sweep)");
+                                false
+                            }
+                            Err(_) => false,
+                        };
+                    if gone {
+                        if let Some(true) = note("drop", store::delete_row(pool, row.id).await) {
+                            volume::record_deleted(&row.class, row.stop_reason.as_deref().unwrap_or("other"));
+                            rows_deleted.fetch_add(1, SeqCst);
+                        }
+                    } else if !deleted {
+                        volume::record_delete_failure(&row.class);
+                        delete_failures.fetch_add(1, SeqCst);
                     }
-                } else if !deleted {
-                    volume::record_delete_failure(&row.class);
-                    report.delete_failures += 1;
-                }
-            }
-        }
+                })
+                .await;
+        })
+        .await;
     }
 
     // (d) Orphans. The PVCs are listed BEFORE the rows are read: a row is inserted before its PVC, so a PVC of the earlier listing whose
     // id is missing from the later read really has no row.
     if k8s_ok {
-        let listed = match tokio::time::timeout(K8S_CALL, jobs.volumes()).await {
-            Ok(Ok(v)) => Some(v),
-            Ok(Err(e)) => {
-                tracing::warn!(error = ?e, "listing the managed volume PVCs failed; the orphan check is skipped this sweep");
-                None
-            }
-            Err(_) => {
-                tracing::warn!("listing the managed volume PVCs timed out; the orphan check is skipped this sweep");
-                None
-            }
-        };
-        if let Some(pvcs) = listed {
-            let ids: Option<HashSet<_>> =
-                note("ids", store::all_ids(pool).await).map(|v| v.into_iter().collect());
-            let claims: Option<HashSet<_>> =
-                note("claims", store::class_claims(pool).await).map(|v| v.into_iter().collect());
-            if let (Some(ids), Some(claims)) = (ids, claims) {
-                let min_age = chrono::Duration::from_std(ORPHAN_AGE)
-                    .unwrap_or_else(|_| chrono::Duration::minutes(10));
-                for pvc in pvcs {
-                    let Some(id) = pvc.volume_id else { continue };
-                    if pvc.deleting
-                        || pvc.owned
-                        || ids.contains(&id)
-                        || claims.contains(&pvc.name)
-                        || !crate::jobs::is_managed_pvc_name(&pvc.name)
-                        || chrono::Utc::now() - pvc.created < min_age
-                    {
-                        continue;
+        bounded("orphans", async {
+            let listed = match tokio::time::timeout(K8S_CALL, jobs.volumes()).await {
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => {
+                    tracing::warn!(error = ?e, "listing the managed volume PVCs failed; the orphan check is skipped this sweep");
+                    return;
+                }
+                Err(_) => {
+                    tracing::warn!("listing the managed volume PVCs timed out; the orphan check is skipped this sweep");
+                    return;
+                }
+            };
+            let ids: Option<HashSet<_>> = note("ids", store::all_ids(pool).await).map(|v| v.into_iter().collect());
+            let claims: Option<HashSet<_>> = note("claims", store::class_claims(pool).await).map(|v| v.into_iter().collect());
+            let (Some(ids), Some(claims)) = (ids, claims) else { return };
+            let min_age = chrono::Duration::from_std(ORPHAN_AGE).unwrap_or_else(|_| chrono::Duration::minutes(10));
+            let candidates: Vec<_> = listed
+                .into_iter()
+                .filter(|pvc| {
+                    // The name must be the one the id derives (a label naming another volume is not ours), and nothing may account for it.
+                    pvc.volume_id.is_some_and(|id| {
+                        !pvc.deleting
+                            && !pvc.owned
+                            && !ids.contains(&id)
+                            && !claims.contains(&pvc.name)
+                            && pvc.name == crate::jobs::volume_pvc_name(id)
+                            && chrono::Utc::now() - pvc.created >= min_age
+                    })
+                })
+                .take(ROW_CAP)
+                .collect();
+            futures::stream::iter(candidates)
+                .for_each_concurrent(CONCURRENCY, |pvc| async move {
+                    // Counted only when the PVC was there to delete (a concurrent sweep may have removed it).
+                    match tokio::time::timeout(K8S_CALL, jobs.volume_exists(&pvc.name)).await {
+                        Ok(Ok(true)) => {}
+                        Ok(Ok(false)) => return,
+                        Ok(Err(e)) => {
+                            tracing::warn!(pvc = %pvc.name, error = ?e, "checking an orphan managed volume PVC failed (retried by the next sweep)");
+                            return;
+                        }
+                        Err(_) => return,
                     }
                     match tokio::time::timeout(K8S_CALL, jobs.volume_delete(&pvc.name)).await {
                         Ok(Ok(())) => {
                             volume::record_deleted("unknown", "orphan");
-                            report.orphans_deleted += 1;
+                            orphans_deleted.fetch_add(1, SeqCst);
                         }
                         Ok(Err(e)) => {
                             tracing::warn!(pvc = %pvc.name, error = ?e, "deleting an orphan managed volume PVC failed (retried by the next sweep)");
                             volume::record_delete_failure("unknown");
-                            report.delete_failures += 1;
+                            delete_failures.fetch_add(1, SeqCst);
                         }
                         Err(_) => {
-                            tracing::warn!(pvc = %pvc.name, "deleting an orphan managed volume PVC timed out (retried by the next sweep)")
+                            tracing::warn!(pvc = %pvc.name, "deleting an orphan managed volume PVC timed out (retried by the next sweep)");
+                            volume::record_delete_failure("unknown");
+                            delete_failures.fetch_add(1, SeqCst);
                         }
                     }
-                }
-            }
-        }
+                })
+                .await;
+        })
+        .await;
     }
 
-    report.live = u64::try_from(store::count_live(pool).await?).unwrap_or(0);
-    volume::set_active(report.live);
-    Ok(report)
+    // The gauge again, best effort: the steps above moved rows.
+    let live = match store::count_live(pool).await {
+        Ok(n) => u64::try_from(n).unwrap_or(0),
+        Err(e) => {
+            tracing::warn!(error = ?e, "counting the live managed volumes failed");
+            live
+        }
+    };
+    volume::set_active(live);
+    Ok(VolumeSweepReport {
+        returned: returned.load(SeqCst),
+        idled,
+        rows_deleted: rows_deleted.load(SeqCst),
+        delete_failures: delete_failures.load(SeqCst),
+        orphans_deleted: orphans_deleted.load(SeqCst),
+        live,
+    })
 }

@@ -114,7 +114,7 @@ e2e/manifests/kustomization.yaml warm_sandboxes sandbox_exec managed_volumes
 crates/coordinator/src/config.rs warm_sandboxes managed_volumes
 crates/coordinator/src/metrics.rs warm_sandboxes managed_volumes
 crates/coordinator/src/task/mod.rs warm_sandboxes managed_volumes
-crates/coordinator/src/task/background.rs warm_sandboxes
+crates/coordinator/src/task/background.rs warm_sandboxes managed_volumes
 crates/coordinator/src/admin/user_routes.rs warm_sandboxes managed_volumes
 crates/coordinator/src/admin/conversation_routes.rs warm_sandboxes managed_volumes
 crates/coordinator/src/channel/delete.rs warm_sandboxes managed_volumes

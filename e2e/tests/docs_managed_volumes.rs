@@ -51,7 +51,9 @@ fn the_tool_author_guide_documents_managed_volumes() {
             "A background tool (`background`) refuses `volumes`",
             "a `parallel_safe` tool may mount only read-only volumes",
             "a `warm` sandbox refuses `volumes`",
-            "files in <path> persist across conversations",
+            "Files in <path> persist across conversations.",
+            "Files in <path> persist for this conversation.",
+            "<path> is read-only shared data.",
             "Volumes add risks 369 to 374",
         ],
     );

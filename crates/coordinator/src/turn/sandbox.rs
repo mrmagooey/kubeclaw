@@ -584,6 +584,8 @@ fn state_sentence(e: &SandboxEntry) -> String {
             human_seconds(w.idle_seconds),
             human_seconds(w.max_seconds)
         ),
+        // A volume at /work keeps its files: its own sentence (volume.rs) says so, and the fresh-container text would contradict it.
+        None if e.volumes.iter().any(|v| v.path == "/work") => String::new(),
         None => "Every call starts a fresh container: files written to /work are lost when the call ends.".to_string(),
     };
     match e.approval {
@@ -604,7 +606,8 @@ fn description(entries: &BTreeMap<String, SandboxEntry>, scopes: &BTreeMap<Strin
             Commands::Any => "any program in the image (absolute paths)".to_string(),
             Commands::Allowlist(allow) => format!("allowed commands: {}", list_commands(allow)),
         };
-        out.push_str(&format!("- {} (network: {}): {} -- {} {}{}\n", e.name, e.network.as_str(), e.description, commands, state_sentence(e), super::volume::sentences(&e.volumes, scopes)));
+        let tail = format!("{}{}", state_sentence(e), super::volume::sentences(&e.volumes, scopes));
+        out.push_str(&format!("- {} (network: {}): {} -- {} {}\n", e.name, e.network.as_str(), e.description, commands, tail.trim()));
     }
     out
 }

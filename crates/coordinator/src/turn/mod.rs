@@ -23,6 +23,7 @@ pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
 pub mod volume;
+pub mod volume_metrics;
 pub(crate) mod warm;
 mod schedule;
 pub mod system_prompt;

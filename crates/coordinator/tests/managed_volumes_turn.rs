@@ -342,6 +342,16 @@ async fn wait_state(w: &W, id: Uuid, state: &str) {
     .unwrap_or_else(|_| panic!("{id} never became {state}"));
 }
 
+async fn poll<F: std::future::Future<Output = bool>>(what: &str, mut f: impl FnMut() -> F) {
+    tokio::time::timeout(HANG, async {
+        while !f().await {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 async fn wait_jobs(w: &W, n: usize) {
     tokio::time::timeout(HANG, async {
         while w.jobs.volume_jobs().len() < n {
@@ -864,7 +874,17 @@ async fn a_busy_volume_is_waited_for_and_a_call_that_finds_it_free_in_time_succe
         vol::Acquire::Acquired(_)
     ));
     let r = spawn_turn(&w, "c1").await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The call's volume authorization (just before its dispatch) is audited; give it a moment to reach the wait, then it is still waiting.
+    poll("the call to reach its dispatch", || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM authz_audit WHERE resource = 'volume:v_wait'",
+        )
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+            > 0
+    })
+    .await;
     assert!(w.jobs.volume_jobs().is_empty(), "the call is waiting");
     assert!(vol::release(&w.pool, row.id, other).await.unwrap());
     finish(r).await;
@@ -1077,7 +1097,10 @@ async fn a_barrier_that_times_out_leaves_the_volume_busy_until_the_lease_lapses_
     run(&w, "c1").await;
     assert_eq!(seen(&w, "t1"), ("ok".to_string(), false));
     // The barrier gave up, the heartbeat stopped, the lease lapses.
-    tokio::time::sleep(Duration::from_millis(1200)).await;
+    poll("the lease to lapse", || async {
+        vol::lapsed_busy(&w.pool).await.unwrap().len() == 1
+    })
+    .await;
     let r = vol::get_instance(&w.pool, row.id).await.unwrap().unwrap();
     assert_eq!(r.state, "busy");
     assert_eq!(vol::lapsed_busy(&w.pool).await.unwrap().len(), 1);
@@ -1290,6 +1313,10 @@ async fn a_sandbox_work_volume_replaces_the_work_mount_and_the_description_says_
         .description
         .clone();
     assert!(
+        !desc.contains("are lost when the call ends"),
+        "a /work volume contradicts the fresh-container sentence: {desc}"
+    );
+    assert!(
         desc.contains("Files in /work persist across conversations."),
         "{desc}"
     );
@@ -1452,8 +1479,10 @@ async fn orphan_pvcs_are_deleted_only_when_nothing_accounts_for_them() {
     w.jobs.insert_pvc(&row.pvc_name, pvc(row.id, 60, false));
     // The orphan.
     w.jobs.insert_pvc(&name(5), pvc(vid(5), 60, false));
+    let before = volume::deleted("unknown", "orphan");
     let report = sweep_once(&w.deps).await.unwrap();
     assert_eq!(report.orphans_deleted, 1);
+    assert_eq!(volume::deleted("unknown", "orphan"), before + 1);
     let mut left = w.jobs.pvc_names();
     left.sort();
     let mut want = vec![name(1), name(2), name(3), name(4), row.pvc_name.clone()];
@@ -1509,4 +1538,195 @@ async fn the_volume_metric_families_are_rendered() {
         text.contains("kubeclaw_volume_deleted_total{class=\"v_met\",reason=\"idle\"} 1"),
         "{text}"
     );
+}
+
+// ---------- review fixes ----------
+
+#[tokio::test]
+async fn losing_one_of_two_volumes_cancels_the_call_and_the_other_is_released() {
+    let w = world(
+        one_call("t1", "vt_two_lost"),
+        Opts {
+            tools: vec!["vt_two_lost"],
+            holds: vec![("vt_two_lost", Duration::from_secs(120))],
+            lease: Some(Duration::from_millis(300)),
+            ..Default::default()
+        },
+    )
+    .await;
+    put_class(&w, "v_lost_a", "principal").await;
+    put_class(&w, "v_lost_b", "principal").await;
+    add_tool(
+        &w,
+        "vt_two_lost",
+        json!([decl("v_lost_a", "/a"), decl("v_lost_b", "/b")]),
+        300,
+        true,
+    )
+    .await;
+    let r = spawn_turn(&w, "c1").await;
+    wait_jobs(&w, 1).await;
+    let a = rows(&w, "v_lost_a").await.remove(0);
+    let b = rows(&w, "v_lost_b").await.remove(0);
+    assert!(vol::mark_erasing(&w.pool, b.id, "operator").await.unwrap());
+    finish(r).await;
+    let (text, err) = seen(&w, "t1");
+    assert!(
+        err && text == "the volume 'v_lost_b' was removed during the call",
+        "{text}"
+    );
+    wait_state(&w, a.id, "ready").await;
+}
+
+async fn trigger(w: &W, body: &str) {
+    sqlx::query(&format!(
+        "CREATE FUNCTION vol_prov_guard() RETURNS trigger AS $$ BEGIN IF NEW.provisioned_at IS NOT NULL AND OLD.provisioned_at IS NULL THEN {body} END IF; RETURN NEW; END $$ LANGUAGE plpgsql"
+    ))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER vol_prov_guard BEFORE UPDATE ON managed_volume FOR EACH ROW EXECUTE FUNCTION vol_prov_guard()")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_row_that_cannot_be_confirmed_refuses_the_call() {
+    // The confirmation affects no row (the row was erased meanwhile): the volume is being deleted.
+    let w = world(
+        one_call("t1", "vt_prov"),
+        Opts {
+            tools: vec!["vt_prov"],
+            ..Default::default()
+        },
+    )
+    .await;
+    put_class(&w, "v_prov", "principal").await;
+    add_tool(&w, "vt_prov", json!([decl("v_prov", "/data")]), 30, true).await;
+    trigger(&w, "RETURN NULL;").await;
+    run(&w, "c1").await;
+    let (text, err) = seen(&w, "t1");
+    assert!(
+        err && text == "the volume 'v_prov' is being deleted",
+        "{text}"
+    );
+    assert!(w.jobs.volume_jobs().is_empty());
+    assert_eq!(volume::created("v_prov"), 0);
+
+    // The confirmation fails twice (one retry): the volume is unavailable, and the unconfirmed row is left for the sweep.
+    let w = world(
+        one_call("t1", "vt_prov2"),
+        Opts {
+            tools: vec!["vt_prov2"],
+            ..Default::default()
+        },
+    )
+    .await;
+    put_class(&w, "v_prov2", "principal").await;
+    add_tool(&w, "vt_prov2", json!([decl("v_prov2", "/data")]), 30, true).await;
+    trigger(&w, "RAISE EXCEPTION 'no';").await;
+    run(&w, "c1").await;
+    let (text, err) = seen(&w, "t1");
+    assert!(
+        err && text == "the volume 'v_prov2' is unavailable; try again",
+        "{text}"
+    );
+    assert!(w.jobs.volume_jobs().is_empty());
+}
+
+#[tokio::test]
+async fn calls_that_create_two_volumes_in_opposite_orders_both_succeed() {
+    let w = world(
+        vec![done()],
+        Opts {
+            caps: Caps {
+                per_principal: 100,
+                principal_mib: 1_000_000,
+                total: 1000,
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    for n in 0..12 {
+        let (a, b) = (format!("v_ord_a{n}"), format!("v_ord_b{n}"));
+        put_class(&w, &a, "principal").await;
+        put_class(&w, &b, "principal").await;
+        let decls = |x: &str, y: &str| {
+            vec![
+                VolumeDecl {
+                    class: x.into(),
+                    path: "/x".into(),
+                    read_only: None,
+                },
+                VolumeDecl {
+                    class: y.into(),
+                    path: "/y".into(),
+                    read_only: None,
+                },
+            ]
+        };
+        let mut handles = Vec::new();
+        for (i, ds) in [decls(&a, &b), decls(&b, &a)].into_iter().enumerate() {
+            let ctx = turn_ctx(&w.pool, w.alice, CHAN, &format!("ord{n}-{i}")).await;
+            let deps = w.deps.clone();
+            handles.push(tokio::spawn(async move {
+                let mut inv = kubeclaw_coordinator::jobs::ToolInvocation {
+                    tool: "t".into(),
+                    arguments: Value::Null,
+                    turn_id: "t".into(),
+                    workspace: "/w".into(),
+                    exec_spec: None,
+                    mounts: vec![],
+                    job_id: None,
+                };
+                let held =
+                    volume::prepare(&deps, &ctx, &ds, "t", &mut inv, Duration::from_secs(20))
+                        .await
+                        .map_err(|e| e.text);
+                let ok = held.as_ref().map(|_| ()).map_err(|e| e.clone());
+                drop(held);
+                ok
+            }));
+        }
+        for h in handles {
+            let r = tokio::time::timeout(HANG, h).await.unwrap().unwrap();
+            assert!(r.is_ok(), "round {n}: {r:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_declaration_naming_a_class_twice_is_refused() {
+    let w = world(vec![done()], Opts::default()).await;
+    put_class(&w, "v_dup", "principal").await;
+    let ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    let decls = vec![
+        VolumeDecl {
+            class: "v_dup".into(),
+            path: "/a".into(),
+            read_only: None,
+        },
+        VolumeDecl {
+            class: "v_dup".into(),
+            path: "/b".into(),
+            read_only: None,
+        },
+    ];
+    let mut inv = kubeclaw_coordinator::jobs::ToolInvocation {
+        tool: "t".into(),
+        arguments: Value::Null,
+        turn_id: "t".into(),
+        workspace: "/w".into(),
+        exec_spec: None,
+        mounts: vec![],
+        job_id: None,
+    };
+    assert!(
+        volume::prepare(&w.deps, &ctx, &decls, "t", &mut inv, Duration::from_secs(5))
+            .await
+            .is_err()
+    );
+    assert!(rows(&w, "v_dup").await.is_empty());
 }
