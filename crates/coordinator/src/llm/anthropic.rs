@@ -286,6 +286,9 @@ fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
     if let Some(system) = &req.system {
         body["system"] = serde_json::Value::String(system.clone());
     }
+    if let Some(budget) = req.thinking_budget {
+        body["thinking"] = serde_json::json!({"type": "enabled", "budget_tokens": budget});
+    }
     body
 }
 
@@ -311,6 +314,20 @@ struct ToolBlockState {
     json_buf: String,
 }
 
+/// State accumulated for one `thinking` content block (text from `thinking_delta`, signature from `signature_delta`).
+struct ThinkingBlockState {
+    text: String,
+    signature: String,
+}
+
+/// What an open content block at an index is accumulating: a tool call's arguments, a thinking block, or a redacted thinking block
+/// (whose `data` arrives whole in `content_block_start`).
+enum BlockState {
+    Tool(ToolBlockState),
+    Thinking(ThinkingBlockState),
+    Redacted(String),
+}
+
 /// Decodes one SSE event block (`event: <type>\ndata: <json>\n\n`) into at
 /// most one `StreamEvent`. `Ok(None)` covers every event kind that carries
 /// no actionable content for the turn loop (`ping`, a text block's own
@@ -331,7 +348,7 @@ struct ToolBlockState {
 /// is reduced to "split on blank lines, hand each block to this function".
 fn decode_sse_event(
     block: &str,
-    tool_blocks: &mut HashMap<u64, ToolBlockState>,
+    tool_blocks: &mut HashMap<u64, BlockState>,
 ) -> anyhow::Result<Option<StreamEvent>> {
     let data_line = block.lines().find_map(|line| {
         line.strip_prefix("data: ")
@@ -359,12 +376,23 @@ fn decode_sse_event(
                     .to_string();
                 tool_blocks.insert(
                     index,
-                    ToolBlockState {
+                    BlockState::Tool(ToolBlockState {
                         id,
                         name,
                         json_buf: String::new(),
-                    },
+                    }),
                 );
+            } else if block_type == "thinking" {
+                tool_blocks.insert(
+                    index,
+                    BlockState::Thinking(ThinkingBlockState {
+                        text: String::new(),
+                        signature: String::new(),
+                    }),
+                );
+            } else if block_type == "redacted_thinking" {
+                let data = value["content_block"]["data"].as_str().unwrap_or("");
+                tool_blocks.insert(index, BlockState::Redacted(data.to_string()));
             }
             Ok(None)
         }
@@ -377,9 +405,23 @@ fn decode_sse_event(
                     Ok(Some(StreamEvent::TextDelta(text)))
                 }
                 "input_json_delta" => {
-                    if let Some(state) = tool_blocks.get_mut(&index) {
+                    if let Some(BlockState::Tool(state)) = tool_blocks.get_mut(&index) {
                         let fragment = value["delta"]["partial_json"].as_str().unwrap_or("");
                         state.json_buf.push_str(fragment);
+                    }
+                    Ok(None)
+                }
+                "thinking_delta" => {
+                    let text = value["delta"]["thinking"].as_str().unwrap_or("");
+                    if let Some(BlockState::Thinking(st)) = tool_blocks.get_mut(&index) {
+                        st.text.push_str(text);
+                    }
+                    Ok(Some(StreamEvent::ThinkingDelta(text.to_string())))
+                }
+                "signature_delta" => {
+                    if let Some(BlockState::Thinking(st)) = tool_blocks.get_mut(&index) {
+                        st.signature
+                            .push_str(value["delta"]["signature"].as_str().unwrap_or(""));
                     }
                     Ok(None)
                 }
@@ -388,8 +430,24 @@ fn decode_sse_event(
         }
         "content_block_stop" => {
             let index = value["index"].as_u64().unwrap_or(0);
-            let Some(state) = tool_blocks.remove(&index) else {
-                return Ok(None);
+            let state = match tool_blocks.remove(&index) {
+                None => return Ok(None),
+                Some(BlockState::Tool(state)) => state,
+                // only a complete block is ever emitted: an unsigned / empty one is dropped silently
+                Some(BlockState::Thinking(st)) => {
+                    return Ok((!st.signature.is_empty()).then(|| {
+                        StreamEvent::ThinkingBlock(serde_json::json!({
+                            "type": "thinking", "thinking": st.text, "signature": st.signature
+                        }))
+                    }));
+                }
+                Some(BlockState::Redacted(data)) => {
+                    return Ok((!data.is_empty()).then(|| {
+                        StreamEvent::ThinkingBlock(
+                            serde_json::json!({"type": "redacted_thinking", "data": data}),
+                        )
+                    }));
+                }
             };
             let arguments: serde_json::Value = if state.json_buf.trim().is_empty() {
                 serde_json::json!({})
@@ -511,7 +569,7 @@ fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
 /// `message_delta` re-reports with its output count. `None` = no usable usage in the current message.
 #[derive(Default)]
 struct DecodeState {
-    tool_blocks: HashMap<u64, ToolBlockState>,
+    tool_blocks: HashMap<u64, BlockState>,
     input_total: Option<u32>,
     /// An invalid-JSON tool block seen at `content_block_stop`, not yet resolved: only a `message_delta` whose `stop_reason` is exactly
     /// `max_tokens` discards it (the block was cut); anything else returns it unchanged (spec 5.3).
@@ -684,6 +742,7 @@ mod tests {
             messages: vec![Message { role, content }],
             tools: vec![],
             max_tokens: 10,
+            thinking_budget: None,
         }
     }
 
@@ -737,6 +796,7 @@ mod tests {
             ],
             tools: vec![],
             max_tokens: 10,
+            thinking_budget: None,
         };
         let body = build_request_body(&req);
         let msgs = body["messages"].as_array().unwrap();
@@ -1514,6 +1574,161 @@ mod tests {
         StreamEvent::End { stop_reason: "max_tokens".into() }
     }
 
+    fn think_start(index: u64) -> (&'static str, serde_json::Value) {
+        (
+            "content_block_start",
+            serde_json::json!({"type": "content_block_start", "index": index,
+                "content_block": {"type": "thinking", "thinking": ""}}),
+        )
+    }
+    fn think_delta(index: u64, t: &str) -> (&'static str, serde_json::Value) {
+        (
+            "content_block_delta",
+            serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "thinking_delta", "thinking": t}}),
+        )
+    }
+    fn sig_delta(index: u64, sig: &str) -> (&'static str, serde_json::Value) {
+        (
+            "content_block_delta",
+            serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "signature_delta", "signature": sig}}),
+        )
+    }
+    fn text_delta(index: u64, t: &str) -> (&'static str, serde_json::Value) {
+        (
+            "content_block_delta",
+            serde_json::json!({"type": "content_block_delta", "index": index,
+                "delta": {"type": "text_delta", "text": t}}),
+        )
+    }
+    fn tb(v: serde_json::Value) -> StreamEvent {
+        StreamEvent::ThinkingBlock(v)
+    }
+
+    #[test]
+    fn the_body_carries_thinking_only_when_a_budget_is_set() {
+        let mut r = req_with(Role::User, serde_json::json!("hi"));
+        let plain = build_request_body(&r);
+        assert!(plain.get("thinking").is_none());
+        assert_eq!(
+            plain.to_string(),
+            r#"{"max_tokens":10,"messages":[{"content":"hi","role":"user"}],"model":"m","stream":true,"tools":[]}"#
+        );
+        r.thinking_budget = Some(2048);
+        let body = build_request_body(&r);
+        assert_eq!(
+            body["thinking"],
+            serde_json::json!({"type": "enabled", "budget_tokens": 2048})
+        );
+        let mut without = body.clone();
+        without.as_object_mut().unwrap().remove("thinking");
+        assert_eq!(without, plain);
+    }
+
+    #[tokio::test]
+    async fn a_thinking_block_with_empty_text_and_a_signature_is_emitted_whole() {
+        let got = events_of(&[
+            think_start(0),
+            sig_delta(0, "SIG"),
+            tool_stop(0),
+            delta_stop("end_turn"),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![
+                tb(serde_json::json!({"type": "thinking", "thinking": "", "signature": "SIG"})),
+                end()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_text_streams_as_deltas_and_accumulates_into_the_block() {
+        let got = events_of(&[
+            think_start(0),
+            think_delta(0, "ab"),
+            think_delta(0, "cd"),
+            sig_delta(0, "S1"),
+            sig_delta(0, "S2"),
+            tool_stop(0),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![
+                StreamEvent::ThinkingDelta("ab".into()),
+                StreamEvent::ThinkingDelta("cd".into()),
+                tb(serde_json::json!({"type": "thinking", "thinking": "abcd", "signature": "S1S2"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_redacted_block_carries_its_data_from_content_block_start() {
+        let got = events_of(&[
+            (
+                "content_block_start",
+                serde_json::json!({"type": "content_block_start", "index": 0,
+                    "content_block": {"type": "redacted_thinking", "data": "ENC"}}),
+            ),
+            tool_stop(0),
+            (
+                "content_block_start",
+                serde_json::json!({"type": "content_block_start", "index": 1,
+                    "content_block": {"type": "redacted_thinking", "data": ""}}),
+            ),
+            tool_stop(1),
+        ])
+        .await;
+        assert_eq!(got, vec![tb(serde_json::json!({"type": "redacted_thinking", "data": "ENC"}))]);
+    }
+
+    #[tokio::test]
+    async fn thinking_text_and_tool_use_blocks_at_different_indices_stay_apart() {
+        let got = events_of(&[
+            think_start(0),
+            think_delta(0, "hm"),
+            sig_delta(0, "SIG"),
+            tool_stop(0),
+            text_delta(1, "hello"),
+            tool_stop(1),
+            tool_start(2),
+            tool_delta(2, "{\"a\":1}"),
+            tool_stop(2),
+            delta_stop("tool_use"),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![
+                StreamEvent::ThinkingDelta("hm".into()),
+                tb(serde_json::json!({"type": "thinking", "thinking": "hm", "signature": "SIG"})),
+                StreamEvent::TextDelta("hello".into()),
+                StreamEvent::ToolCall {
+                    id: "toolu_2".into(),
+                    name: "t2".into(),
+                    arguments: serde_json::json!({"a": 1})
+                },
+                StreamEvent::End { stop_reason: "tool_use".into() },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_thinking_block_without_a_signature_is_dropped_silently() {
+        let got = events_of(&[think_start(0), think_delta(0, "x"), tool_stop(0), delta_stop("end_turn")]).await;
+        assert_eq!(got, vec![StreamEvent::ThinkingDelta("x".into()), end()]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_during_thinking_emits_no_block_and_ends_at_max_tokens() {
+        let got = results_of(&[think_start(0), think_delta(0, "long"), delta_stop("max_tokens")]).await;
+        let got: Vec<_> = got.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(got, vec![StreamEvent::ThinkingDelta("long".into()), max_tokens_end()]);
+    }
+
     #[tokio::test]
     async fn invalid_tool_json_then_a_max_tokens_delta_drops_the_cut_block_and_ends_normally() {
         let got = results_of(&[tool_start(0), tool_delta(0, "{\"a\":"), tool_stop(0), delta_stop("max_tokens")]).await;
@@ -1681,6 +1896,7 @@ mod broker_tests {
             }],
             tools: vec![],
             max_tokens: 100,
+            thinking_budget: None,
         }
     }
 

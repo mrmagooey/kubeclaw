@@ -548,6 +548,7 @@ async fn summarise(
         }],
         tools: vec![],
         max_tokens: deps.max_output_tokens.min(SUMMARY_MAX_TOKENS),
+        thinking_budget: None,
     };
     let call = async {
         let mut stream = deps.llm.complete(req).await?;

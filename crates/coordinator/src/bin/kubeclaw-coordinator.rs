@@ -432,6 +432,11 @@ async fn run_server_inner(
         std::env::var("KUBECLAW_MAX_OUTPUT_TOKENS").ok().as_deref(),
         context_window_tokens,
     )?;
+    // Opt-in model thinking: validated against the output limit, before any DB or network work.
+    let thinking_budget = kubeclaw_coordinator::turn::context::parse_thinking_budget(
+        std::env::var("KUBECLAW_THINKING_BUDGET_TOKENS").ok().as_deref(),
+        max_output_tokens,
+    )?;
     let large_attachment_max_bytes = kubeclaw_coordinator::blob::parse_large_attachment_max_bytes(
         std::env::var("KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES")
             .ok()
@@ -921,6 +926,7 @@ async fn run_server_inner(
         default_system_prompt,
         context_window_tokens,
         max_output_tokens,
+        thinking_budget,
         large_attachment_max_bytes,
         live_turns: live_turns.clone(),
         pending_attachments: pending_attachments.clone(),

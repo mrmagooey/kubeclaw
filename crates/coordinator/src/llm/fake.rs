@@ -106,6 +106,7 @@ fn empty_request() -> CompletionRequest {
         }],
         tools: vec![],
         max_tokens: 1024,
+        thinking_budget: None,
     }
 }
 
@@ -156,6 +157,28 @@ mod tests {
             .collect()
             .await;
         assert_eq!(events2, vec![StreamEvent::TextDelta("second".to_string())]);
+    }
+
+    #[tokio::test]
+    async fn thinking_events_are_scripted_like_any_other_and_the_budget_is_recorded() {
+        let block = serde_json::json!({"type": "thinking", "thinking": "t", "signature": "S"});
+        let script = vec![
+            StreamEvent::ThinkingDelta("t".to_string()),
+            StreamEvent::ThinkingBlock(block.clone()),
+            StreamEvent::TextDelta("x".to_string()),
+        ];
+        let fake = FakeLlm::scripted(vec![script.clone()]);
+        let mut req = empty_request();
+        req.thinking_budget = Some(2048);
+        let got: Vec<StreamEvent> = fake
+            .complete(req)
+            .await
+            .expect("turn")
+            .map(|e| e.expect("scripted event"))
+            .collect()
+            .await;
+        assert_eq!(got, script);
+        assert_eq!(fake.requests()[0].thinking_budget, Some(2048));
     }
 
     #[tokio::test]

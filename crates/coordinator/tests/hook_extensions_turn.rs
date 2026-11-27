@@ -2476,3 +2476,65 @@ async fn unavailable_rich_fails_a_closed_row_and_skips_an_open_row() {
         assert_eq!(args_to(&w, &ep("gb")), vec![json!({"turn_kind": "inbound", "reply": "R"})]);
     }
 }
+
+// ---------- thinking (docs/specs/2026-11-27-v2-thinking.md T5) ----------
+
+/// A covered turn that thinks: the thinking is generated and stored (so the loop continues) but never delivered, never streamed and never
+/// handed to a hook (`on_turn_reply`, `on_turn_post` metadata included).
+#[tokio::test]
+async fn a_covered_turn_stores_thinking_but_no_hook_or_delivery_ever_sees_it() {
+    let think = |sig: &str| {
+        StreamEvent::ThinkingBlock(
+            json!({"type": "thinking", "thinking": format!("PRIVATE-THOUGHT-{sig}"), "signature": format!("SIG-{sig}")}),
+        )
+    };
+    let script = vec![
+        vec![
+            StreamEvent::ThinkingDelta("PRIVATE-THOUGHT-1".into()),
+            think("1"),
+            StreamEvent::TextDelta("HELD-TEXT ".into()),
+            StreamEvent::ToolCall {
+                id: "c1".into(),
+                name: "mail__peek".into(),
+                arguments: json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        vec![
+            think("2"),
+            StreamEvent::TextDelta("final answer".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ];
+    let both = GuardSpec {
+        name: "ga",
+        hooks: &[REPLY, POST],
+        hook_config: json!({REPLY: {}, POST: {"include_metadata": true}}),
+        granted: true,
+    };
+    let cap = post_ok(mail_cap(), &["ga"]).with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world_full(FakeLlm::scripted(script), &[both], Arc::new(cap), None, false, |d| {
+        d.thinking_budget = Some(2048)
+    })
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+
+    let reqs = w.llm.requests();
+    assert_eq!(reqs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2048), Some(2048)]);
+    assert!(
+        format!("{:?}", reqs[1].messages).contains("SIG-1"),
+        "the held row's thinking still reaches the model's own next call"
+    );
+    let (end_text, ..) = w.sink.last_end();
+    assert_eq!(end_text, "HELD-TEXT final answer");
+    assert!(w.sink.chunks().is_empty(), "a covered turn streams nothing");
+    let hook_args = args_to(&w, &ep("ga")).iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(!hook_args.contains("PRIVATE-THOUGHT") && !hook_args.contains("SIG-"), "{hook_args}");
+    assert!(hook_args.contains("HELD-TEXT"), "positive control: the reply hook did get the reply text");
+    let stored = all_rows_text(&rows(&w, "c1").await);
+    assert!(stored.contains("SIG-1") && stored.contains("SIG-2"), "the rows keep the thinking: {stored}");
+}

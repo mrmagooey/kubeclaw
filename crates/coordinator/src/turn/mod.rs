@@ -566,6 +566,9 @@ pub struct TurnDeps {
     /// `KUBECLAW_MAX_OUTPUT_TOKENS` (`context::parse_max_output_tokens`): the `max_tokens` of every turn model call. The summary call
     /// (`context::SUMMARY_MAX_TOKENS`) and gateway callers are separate.
     pub max_output_tokens: u32,
+    /// `KUBECLAW_THINKING_BUDGET_TOKENS` (`context::parse_thinking_budget`): `Some` asks the model to think on the main loop's calls
+    /// (docs/specs/2026-11-27-v2-thinking.md T1). Compaction, the reply summary and subagent runs never think.
+    pub thinking_budget: Option<u32>,
     /// `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` (`blob::parse_large_attachment_max_bytes`): 5 MiB when the large tier is off. The channel
     /// service advertises it as `Registered.limits.max_attachment_bytes`; the blob server holds the same value.
     pub large_attachment_max_bytes: usize,
@@ -3517,7 +3520,7 @@ pub(crate) fn is_output_truncation(stop_reason: Option<&str>) -> bool {
 /// always lands next to the turn it was gathered for -- pinned there on
 /// every prompt this turn builds, rather than drifting to the end of a
 /// tail that keeps growing as the tool-call loop appends more rows.
-/// `rendered` must be `context::render(&ctxw.messages, window)` for the
+/// `rendered` must be `context::render(&ctxw.messages, window, _)` for the
 /// same `ctxw` -- index-aligned 1:1, exactly what `render` guarantees.
 fn splice_prompt(
     ctxw: &LoadedContext,
@@ -3572,7 +3575,8 @@ async fn build_prompt(
     model_images: &HashMap<String, Vec<rich::ModelImage>>,
     model_documents: &HashMap<String, Vec<rich::ModelDocument>>,
     held_rows: &held::HeldRows,
-) -> anyhow::Result<Vec<Message>> {
+    thinking_budget: Option<u32>,
+) -> anyhow::Result<(Vec<Message>, Option<u32>)> {
     let mut passes: u32 = 0;
     loop {
         let source_messages = match current_message_id {
@@ -3584,7 +3588,10 @@ async fn build_prompt(
             ),
             None => ctxw.messages.clone(),
         };
-        let (mut rendered, _elided) = context::render(&source_messages, window);
+        // T4: thinking is asked for (and replayed) only while every assistant row of the current loop carries its own thinking block;
+        // otherwise this call goes without it and the loop's blocks are stripped. Re-decided per pass: a compaction reloads `ctxw`.
+        let call_budget = thinking_budget.filter(|_| context::loop_has_thinking(&ctxw.messages));
+        let (mut rendered, _elided) = context::render(&source_messages, window, call_budget.is_some());
         // Spec §5.2: this turn's tool images, attached AFTER render, BEFORE estimate.
         context::attach_turn_media(
             &mut rendered,
@@ -3607,7 +3614,7 @@ async fn build_prompt(
             system,
         );
         if e <= context::threshold(window) {
-            return Ok(splice_prompt(ctxw, &rendered, hook_mark, injected));
+            return Ok((splice_prompt(ctxw, &rendered, hook_mark, injected), call_budget));
         }
         if passes == MAX_COMPACTION_PASSES {
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
@@ -3640,7 +3647,7 @@ async fn compact(
     // the historical placeholder.
     let placeholders =
         context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
-    let (rendered, elided) = context::render(&placeholders, window);
+    let (rendered, elided) = context::render(&placeholders, window, false);
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
         .summary
@@ -3664,6 +3671,7 @@ async fn compact(
         messages,
         tools: vec![],
         max_tokens: context::SUMMARY_MAX_TOKENS,
+        thinking_budget: None,
     };
     let mut stream = deps.llm.complete(req).await?;
     let mut text = String::new();
@@ -4293,7 +4301,7 @@ async fn run_turn_body(
         // the broker inside the provider impl (Task 3); this loop never
         // sees a provider API key. `build_prompt` compacts inline, before
         // this call, whenever the estimate crosses the threshold (spec §7).
-        let messages = build_prompt(
+        let (messages, call_thinking) = build_prompt(
             deps,
             ctx,
             &mut ctxw,
@@ -4308,6 +4316,7 @@ async fn run_turn_body(
             turn_rich.model_images(),
             turn_rich.model_documents(),
             &held_rows,
+            deps.thinking_budget,
         )
         .await?;
         let req = CompletionRequest {
@@ -4316,6 +4325,7 @@ async fn run_turn_body(
             messages,
             tools: tool_defs.clone(),
             max_tokens: deps.max_output_tokens,
+            thinking_budget: call_thinking,
         };
         let mut stream = deps.llm.complete(req).await?;
         trail.metrics().begin_call();
@@ -4331,8 +4341,13 @@ async fn run_turn_body(
         let mut measured: Option<i32> = None;
         let mut stop_reason: Option<String> = None;
         let mut cut_off = false;
+        // This call's complete thinking blocks, in order; stored first in the assistant row (T4), never delivered (T5).
+        let mut thinking_blocks: Vec<serde_json::Value> = Vec::new();
         while let Some(event) = stream.next().await {
             match event? {
+                // Thinking is not shown by this task: deltas are dropped, only the signed blocks are kept for replay.
+                StreamEvent::ThinkingDelta(_) => {}
+                StreamEvent::ThinkingBlock(block) => thinking_blocks.push(block),
                 StreamEvent::TextDelta(delta) => {
                     turn_text.push_str(&delta);
                     // A covered turn streams nothing: the verdict comes first (spec 4.2). `final` and `summary` never stream (O5).
@@ -4396,7 +4411,7 @@ async fn run_turn_body(
         // message on the wire, and a real (or realistic fake) provider
         // reading this back as history would see no text and no tool use
         // at all.
-        let mut assistant_blocks: Vec<serde_json::Value> = Vec::new();
+        let mut assistant_blocks: Vec<serde_json::Value> = std::mem::take(&mut thinking_blocks);
         if !turn_text.is_empty() {
             assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
         }
@@ -6017,6 +6032,7 @@ mod claims_site_tests {
             model: "m".into(),
             context_window_tokens: 200_000,
             max_output_tokens: 4096,
+            thinking_budget: None,
             large_attachment_max_bytes: 5_242_880,
             pending_attachments: Default::default(),
             default_system_prompt: None,

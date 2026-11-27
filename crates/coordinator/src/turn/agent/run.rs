@@ -414,6 +414,8 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
     let mut out = Collected { text: String::new(), calls: Vec::new(), stop_reason: None, measured: None };
     while let Some(event) = stream.next().await {
         match event? {
+            // subagent runs never request thinking (T1); a provider that sends it anyway is ignored
+            StreamEvent::ThinkingDelta(_) | StreamEvent::ThinkingBlock(_) => {}
             StreamEvent::TextDelta(delta) => out.text.push_str(&delta),
             StreamEvent::ToolCall { id, name, arguments } => {
                 let mut arguments = arguments;
@@ -436,7 +438,7 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
 fn prompt_and_estimate(state: &RunState, rich: &rich::TurnRichState, window: u32, tools: &[ToolDef], system: &str) -> (Vec<Message>, u64) {
     let ctxw = &state.ctxw;
     let source = context::resolve_attachment_blocks(&ctxw.messages, state.media.task_row_id, &state.media.resolved, &state.media.native_documents);
-    let (mut rendered, _elided) = context::render(&source, window);
+    let (mut rendered, _elided) = context::render(&source, window, false);
     // Every row of a run is this run's own (memory ids are negative), so no turn-start boundary applies.
     context::attach_turn_media(&mut rendered, &ctxw.messages, rich.model_images(), rich.model_documents(), i64::MIN);
     let estimate = context::estimate(None, &ctxw.messages, &rendered, None, &[], tools, Some(system));
@@ -677,7 +679,7 @@ async fn drive(
                 return end_with_report(deps, state, rich, trail, shared, &model, &system, max_out, window, RunStatus::ContextExhausted).await;
             }
         }
-        let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out };
+        let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: None };
         let collected = collect(deps, req, visible, trail).await;
         publish(shared, state, trail);
         let mut got = match collected {
@@ -812,7 +814,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let sub = &state.ctxw.messages[first..];
     // The summariser never re-sends image bytes: message id 0 never matches, so every reference block is the placeholder.
     let placeholders = context::resolve_attachment_blocks(sub, 0, &HashMap::new(), &HashSet::new());
-    let (rendered, _elided) = context::render(&placeholders, window);
+    let (rendered, _elided) = context::render(&placeholders, window, false);
     let prev_tokens = if state.has_summary { context::tokens_of(&state.ctxw.messages[1].content) } else { 0 };
     let Some(cut) = context::compaction_cut(sub, &rendered, window, prev_tokens) else {
         return Compaction::Unavailable;
@@ -823,7 +825,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     }
     messages.extend(rendered[..cut].iter().cloned());
     messages.push(Message { role: Role::User, content: json!(context::SUMMARIZE_INSTRUCTION) });
-    let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS };
+    let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS, thinking_budget: None };
     // Its own bound: a hung summariser must not eat the run's whole deadline (the report call still runs under it).
     let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).min(summary_timeout());
     let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail)).await;
@@ -1244,7 +1246,7 @@ async fn end_with_report(
             return (status, state.last_text.clone());
         }
     };
-    let req = CompletionRequest { model: model.to_string(), system: Some(system.to_string()), messages: rendered, tools: vec![], max_tokens: max_out };
+    let req = CompletionRequest { model: model.to_string(), system: Some(system.to_string()), messages: rendered, tools: vec![], max_tokens: max_out, thinking_budget: None };
     let collected = collect(deps, req, &[], trail).await;
     publish(shared, state, trail);
     match collected {

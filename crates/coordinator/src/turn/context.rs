@@ -78,6 +78,31 @@ pub const MIN_MAX_OUTPUT_TOKENS: u32 = 256;
 /// Hard ceiling regardless of the window (the largest output any current provider allows).
 pub const MAX_OUTPUT_TOKENS_CEILING: u32 = 128_000;
 
+/// The smallest thinking budget the provider accepts.
+pub const MIN_THINKING_BUDGET_TOKENS: u32 = 1024;
+
+/// Reads `KUBECLAW_THINKING_BUDGET_TOKENS` (docs/specs/2026-11-27-v2-thinking.md T1). Unset, blank or `0` means thinking is off (`None`).
+/// Otherwise the budget must be a number with `1024 <= budget < max_output_tokens` (thinking counts toward the reply's output limit);
+/// anything else is a startup error, never a silent fallback.
+pub fn parse_thinking_budget(raw: Option<&str>, max_output_tokens: u32) -> anyhow::Result<Option<u32>> {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    let n: u32 = raw
+        .parse()
+        .map_err(|e| anyhow::anyhow!("KUBECLAW_THINKING_BUDGET_TOKENS={raw:?} is not a number: {e}"))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if n < MIN_THINKING_BUDGET_TOKENS {
+        anyhow::bail!("KUBECLAW_THINKING_BUDGET_TOKENS={n} is below the minimum of {MIN_THINKING_BUDGET_TOKENS} (use 0 or unset for off)");
+    }
+    if n >= max_output_tokens {
+        anyhow::bail!("KUBECLAW_THINKING_BUDGET_TOKENS={n} must be below KUBECLAW_MAX_OUTPUT_TOKENS={max_output_tokens}");
+    }
+    Ok(Some(n))
+}
+
 /// Reads `KUBECLAW_MAX_OUTPUT_TOKENS` (docs/specs/2026-10-29-v2-small-interface-items.md B2). Unset means the default. The maximum is
 /// `min(128000, context_window / 4)`: compaction triggers at `3W/4` (`threshold`), so one reply must fit in the `W/4` left. Because
 /// `MIN_CONTEXT_WINDOW_TOKENS` is 64000, `W/4 >= 16000 > 4096`, so the default is always in range. `context_window` must already
@@ -351,7 +376,7 @@ pub(crate) fn extract_text(m: &StoredMessage) -> Option<String> {
             Some(s) => s.to_string(),
             None => m.content.to_string(),
         }),
-        StoreRole::Assistant => Some(m.content.to_string()),
+        StoreRole::Assistant => Some(strip_thinking(&m.content).to_string()),
         StoreRole::Tool => {
             let block = tool_result_block(&m.content)?;
             Some(match block["content"].as_str() {
@@ -360,6 +385,40 @@ pub(crate) fn extract_text(m: &StoredMessage) -> Option<String> {
             })
         }
     }
+}
+
+/// True for a `thinking` or `redacted_thinking` content block.
+pub(crate) fn is_thinking_block(b: &serde_json::Value) -> bool {
+    matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
+}
+
+/// `content` without its thinking blocks (a copy; stored rows are never rewritten). Anything that is not a block array is returned as is.
+pub(crate) fn strip_thinking(content: &serde_json::Value) -> serde_json::Value {
+    match content.as_array() {
+        Some(blocks) if blocks.iter().any(is_thinking_block) => serde_json::Value::Array(
+            blocks.iter().filter(|b| !is_thinking_block(b)).cloned().collect(),
+        ),
+        _ => content.clone(),
+    }
+}
+
+/// The stored rows of the CURRENT tool loop: everything after the last stored `User` row (stored role, not wire role: tool rows are
+/// `Tool`), which may span earlier turns. All rows when there is no user row.
+pub(crate) fn current_loop(messages: &[StoredMessage]) -> &[StoredMessage] {
+    let from = messages
+        .iter()
+        .rposition(|m| m.role == StoreRole::User)
+        .map_or(0, |i| i + 1);
+    &messages[from..]
+}
+
+/// Whether every assistant row of the current loop starts with a thinking block, so a request with thinking enabled would be accepted
+/// (a row without one -- thinking was off earlier, a restart, a delivery's synthetic row -- makes the call fall back to no thinking).
+pub(crate) fn loop_has_thinking(messages: &[StoredMessage]) -> bool {
+    current_loop(messages)
+        .iter()
+        .filter(|m| m.role == StoreRole::Assistant)
+        .all(|m| m.content.as_array().and_then(|b| b.first()).is_some_and(is_thinking_block))
 }
 
 pub(crate) fn tool_use_ids(content: &serde_json::Value) -> Vec<&str> {
@@ -415,14 +474,20 @@ fn tool_pairs(messages: &[StoredMessage]) -> Vec<(usize, usize)> {
 /// Renders stored messages to wire messages, index-aligned 1:1 with
 /// `messages`, capping user text and tool-result groups per spec §6.
 /// Assistant content passes through unchanged -- it is the model's own
-/// prior output, never something the turn loop truncates.
+/// prior output, never something the turn loop truncates -- except its thinking blocks, which are
+/// kept only with `keep_thinking` and only on rows after the last stored user row (docs/specs/2026-11-27-v2-thinking.md T4).
 ///
 /// The second element of the returned tuple is ALSO index-aligned 1:1 with
 /// `messages`: `Some(id)` at index `i` iff render actually put a marker in
 /// row `i` (F14, docs/specs/2026-09-24-v2-m2d-findings.md) -- `compact`
 /// (Task 5) unions these, filtered to indices before its cut, into the
 /// running `conversation_summary.retained_message_ids`.
-pub fn render(messages: &[StoredMessage], window: u32) -> (Vec<Message>, Vec<Option<i64>>) {
+pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (Vec<Message>, Vec<Option<i64>>) {
+    // Thinking blocks ride only the assistant rows of the current tool loop, and only for a call that has thinking enabled.
+    let loop_start = messages
+        .iter()
+        .rposition(|m| m.role == StoreRole::User)
+        .map_or(0, |i| i + 1);
     let budget = render_budget_chars(window);
     let pairs = tool_pairs(messages);
     let mut group_size: HashMap<usize, usize> = HashMap::new();
@@ -499,7 +564,11 @@ pub fn render(messages: &[StoredMessage], window: u32) -> (Vec<Message>, Vec<Opt
                 elided.push(None);
                 Message {
                     role: Role::Assistant,
-                    content: m.content.clone(),
+                    content: if keep_thinking && i >= loop_start {
+                        m.content.clone()
+                    } else {
+                        strip_thinking(&m.content)
+                    },
                 }
             }
             StoreRole::Tool => {
@@ -821,6 +890,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_thinking_budget_is_off_by_default_and_bounded() {
+        for off in [None, Some(""), Some("  "), Some("0")] {
+            assert_eq!(parse_thinking_budget(off, 4096).unwrap(), None, "{off:?}");
+        }
+        assert_eq!(parse_thinking_budget(Some("1024"), 4096).unwrap(), Some(1024));
+        assert_eq!(parse_thinking_budget(Some(" 4095 "), 4096).unwrap(), Some(4095));
+        for bad in ["1023", "1", "4096", "5000", "-1", "abc", "1.5"] {
+            let e = parse_thinking_budget(Some(bad), 4096).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_THINKING_BUDGET_TOKENS"), "{bad}: {e}");
+        }
+        assert!(parse_thinking_budget(Some("1024"), 1024).is_err(), "must be strictly below the output limit");
+    }
+
+    #[test]
     fn parse_max_output_tokens_errors_name_the_variable() {
         for (raw, window, needle) in [
             ("255", 200_000, "is below the minimum of 256"),
@@ -856,7 +939,7 @@ mod tests {
             tool(3, "c1", "[image: image/png, 12 bytes]"),
             tool(4, "c2", "plain"),
         ];
-        let (mut rendered, _) = render(&messages, 200_000);
+        let (mut rendered, _) = render(&messages, 200_000, false);
         let mut images = HashMap::new();
         images.insert(
             "c1".to_string(),
@@ -882,7 +965,7 @@ mod tests {
         );
         assert_eq!(rendered[0].content, serde_json::json!("q"));
         // Control: with no images at all nothing changes.
-        let (mut again, _) = render(&messages, 200_000);
+        let (mut again, _) = render(&messages, 200_000, false);
         attach_turn_media(&mut again, &messages, &HashMap::new(), &HashMap::new(), 0);
         assert_eq!(
             again[2].content[0]["content"],
@@ -900,7 +983,7 @@ mod tests {
             asst_tools(4, &["c1"], None),
             tool(5, "c1", "[image: image/png, 12 bytes]"),
         ];
-        let (mut rendered, _) = render(&messages, 200_000);
+        let (mut rendered, _) = render(&messages, 200_000, false);
         let mut images = HashMap::new();
         images.insert(
             "c1".to_string(),
@@ -925,7 +1008,7 @@ mod tests {
     fn attach_turn_media_nests_a_document_into_the_matching_tool_result_by_tool_use_id() {
         let label = "[attachment att_x: a.pdf, application/pdf, 3 bytes \u{2014} read in an earlier step]";
         let messages = vec![user(1, "q"), asst_tools(2, &["c1", "c2"], None), tool(3, "c1", label), tool(4, "c2", "plain")];
-        let (mut rendered, _) = render(&messages, 200_000);
+        let (mut rendered, _) = render(&messages, 200_000, false);
         let mut docs = HashMap::new();
         docs.insert(
             "c1".to_string(),
@@ -946,7 +1029,7 @@ mod tests {
         );
         assert_eq!(rendered[3].content[0]["content"], "plain", "an unmatched tool_result is untouched");
         // Control: rows at or before the turn boundary never get a document (a reused id must not leak backwards).
-        let (mut older, _) = render(&messages, 200_000);
+        let (mut older, _) = render(&messages, 200_000, false);
         attach_turn_media(&mut older, &messages, &HashMap::new(), &docs, 3);
         assert_eq!(older[2].content[0]["content"], label);
     }
@@ -954,7 +1037,7 @@ mod tests {
     #[test]
     fn a_nested_document_is_priced_before_the_prompt_is_sized_by_its_kib_not_its_base64_length() {
         let messages = vec![user(1, "q"), asst_tools(2, &["c1"], None), tool(3, "c1", "label")];
-        let (mut rendered, _) = render(&messages, 200_000);
+        let (mut rendered, _) = render(&messages, 200_000, false);
         let before: u64 = rendered.iter().map(|m| tokens_of(&m.content)).sum();
         let mut docs = HashMap::new();
         docs.insert(
@@ -1072,7 +1155,7 @@ mod tests {
             asst_tools(2, &["a"], None),
             tool(3, "a", &"x".repeat(32_000)),
         ];
-        let (r, elided) = render(&m, W);
+        let (r, elided) = render(&m, W, false);
         assert_eq!(r[2].content, m[2].content);
         assert_eq!(elided, vec![None, None, None], "nothing was capped");
     }
@@ -1085,7 +1168,7 @@ mod tests {
             asst_tools(2, &["a"], None),
             tool(3, "a", &body),
         ];
-        let (rendered, elided) = render(&m, W);
+        let (rendered, elided) = render(&m, W, false);
         let text = tool_text(&rendered[2]);
         assert!(text.starts_with(&"H".repeat(24_000)));
         assert!(text.ends_with(&"T".repeat(8_000)));
@@ -1111,7 +1194,7 @@ mod tests {
                 prompt_tokens: None,
             },
         ];
-        let (rendered, elided) = render(&m, W);
+        let (rendered, elided) = render(&m, W, false);
         let text = tool_text(&rendered[2]);
         assert!(text.contains("chars elided"));
         assert!(text.contains("full content retained as message 3"));
@@ -1132,7 +1215,7 @@ mod tests {
                 prompt_tokens: None,
             },
         ];
-        let (r, elided) = render(&m, W);
+        let (r, elided) = render(&m, W, false);
         assert_eq!(r[2].content[0]["content"], blocks);
         assert_eq!(elided[2], None);
     }
@@ -1150,7 +1233,7 @@ mod tests {
         ];
         let pairs = tool_pairs(&m);
         assert_eq!(pairs, vec![(1, 2), (1, 3), (1, 4)], "all three rows answer the one assistant row, in any order");
-        let (rendered, elided) = render(&m, W);
+        let (rendered, elided) = render(&m, W, false);
         assert_eq!(rendered.len(), 5);
         assert_eq!(elided, vec![None; 5]);
         let ids: std::collections::HashSet<&str> = rendered[2..].iter().map(|r| r.content[0]["tool_use_id"].as_str().unwrap()).collect();
@@ -1167,7 +1250,7 @@ mod tests {
             tool(4, "b", &"b".repeat(16_000)),
             tool(5, "c", &"c".repeat(16_000)),
         ];
-        let (r, elided) = render(&grouped, W);
+        let (r, elided) = render(&grouped, W, false);
         assert!(
             tool_text(&r[2]).contains("chars elided"),
             "a group over W/8 is capped"
@@ -1186,7 +1269,7 @@ mod tests {
             asst_tools(6, &["c"], None),
             tool(7, "c", &"c".repeat(16_000)),
         ];
-        let (r2, elided2) = render(&separate, W);
+        let (r2, elided2) = render(&separate, W, false);
         assert_eq!(r2[2].content, separate[2].content);
         assert_eq!(elided2[2], None, "under its own full budget, not elided");
     }
@@ -1194,12 +1277,12 @@ mod tests {
     #[test]
     fn user_text_is_capped_only_over_budget() {
         let ok = vec![user(1, &"u".repeat(32_000))];
-        let (r_ok, elided_ok) = render(&ok, W);
+        let (r_ok, elided_ok) = render(&ok, W, false);
         assert_eq!(r_ok[0].content, ok[0].content);
         assert_eq!(elided_ok, vec![None]);
 
         let big = vec![user(9, &"u".repeat(32_001))];
-        let (r_big, elided_big) = render(&big, W);
+        let (r_big, elided_big) = render(&big, W, false);
         assert!(r_big[0]
             .content
             .as_str()
@@ -1235,7 +1318,7 @@ mod tests {
             ]),
             prompt_tokens: None,
         }];
-        let (r_ok, elided_ok) = render(&ok, W);
+        let (r_ok, elided_ok) = render(&ok, W, false);
         assert_eq!(
             r_ok[0].content, ok[0].content,
             "under budget, byte-identical"
@@ -1254,7 +1337,7 @@ mod tests {
             ]),
             prompt_tokens: None,
         }];
-        let (r_big, elided_big) = render(&big, W);
+        let (r_big, elided_big) = render(&big, W, false);
         let blocks = r_big[0].content.as_array().expect("array content");
         assert_eq!(blocks[0]["type"], "text");
         assert!(
@@ -1285,7 +1368,7 @@ mod tests {
             full, body,
             "extract_text must return exactly what cap_text works from"
         );
-        let (rendered, _elided) = render(&m, W);
+        let (rendered, _elided) = render(&m, W, false);
         let text = tool_text(&rendered[2]);
         let head: String = full.chars().take(24_000).collect();
         let tail: String = full.chars().skip(full.chars().count() - 8_000).collect();
@@ -1337,7 +1420,7 @@ mod tests {
             asst_text(2, "a", Some(1000)),
             user(3, &"z".repeat(400)),
         ];
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         let from_anchor = tokens_of(&r[1].content) + tokens_of(&r[2].content);
         assert_eq!(
             estimate(None, &tail, &r, None, &[], &[], None),
@@ -1348,7 +1431,7 @@ mod tests {
     #[test]
     fn an_anchor_measured_before_the_current_summary_is_ignored() {
         let tail = vec![asst_text(5, "a", Some(190_000)), user(6, "q")];
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         let s = frame_summary("S", &[]);
         let stale = estimate(Some(&s), &tail, &r, Some(6), &[], &[], None);
         assert!(
@@ -1363,7 +1446,7 @@ mod tests {
     fn a_tiny_system_prompt_does_not_move_a_compaction_boundary() {
         // Six rows (each under the render cap) of 7_999 tokens: 47_994, 6 under the 48_000 threshold.
         let tail: Vec<_> = (1..=6).map(|i| user(i, &"x".repeat(31_994))).collect();
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         let none = estimate(None, &tail, &r, None, &[], &[], None);
         let tiny = estimate(None, &tail, &r, None, &[], &[], Some("e2e-default"));
         assert_eq!(none, threshold(W) - 6);
@@ -1376,7 +1459,7 @@ mod tests {
     #[test]
     fn the_system_prompt_adds_chars_over_four_to_the_fallback_estimate() {
         let tail = vec![user(1, "hi")];
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         let base = estimate(None, &tail, &r, None, &[], &[], None);
         let sys = "s".repeat(4_000);
         assert_eq!(
@@ -1385,7 +1468,7 @@ mod tests {
         );
         // An anchored estimate is the provider's count; the system prompt is already in it.
         let anchored = vec![asst_text(2, "a", Some(1000))];
-        let (ra, _e) = render(&anchored, W);
+        let (ra, _e) = render(&anchored, W, false);
         assert_eq!(
             estimate(None, &anchored, &ra, None, &[], &[], Some(&sys)),
             estimate(None, &anchored, &ra, None, &[], &[], None)
@@ -1395,7 +1478,7 @@ mod tests {
     #[test]
     fn injected_hook_context_is_added_on_top_of_the_anchor() {
         let tail = vec![asst_text(2, "a", Some(1000))];
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         let inj = vec![serde_json::json!("i".repeat(4_000))];
         assert_eq!(
             estimate(None, &tail, &r, None, &inj, &[], None)
@@ -1413,7 +1496,7 @@ mod tests {
             asst_text(4, "y", None),
             user(5, "c"),
         ];
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         assert_eq!(
             choose_cut(&tail, &r, W),
             Some(1),
@@ -1429,7 +1512,7 @@ mod tests {
             user(3, "b"),
             asst_text(4, &"y".repeat(70_000), None),
         ];
-        let (r, _elided) = render(&tail, W);
+        let (r, _elided) = render(&tail, W, false);
         assert_eq!(
             choose_cut(&tail, &r, W),
             Some(3),
@@ -1440,7 +1523,7 @@ mod tests {
     #[test]
     fn choose_cut_is_none_when_there_is_no_safe_cut() {
         let tail = vec![user(1, "only")];
-        assert_eq!(choose_cut(&tail, &render(&tail, W).0, W), None);
+        assert_eq!(choose_cut(&tail, &render(&tail, W, false).0, W), None);
     }
 
     #[test]
@@ -1468,7 +1551,7 @@ mod tests {
     #[test]
     fn front_cut_respects_half_the_window_including_the_previous_summary() {
         let tail = big_rows(8);
-        let (r, _) = render(&tail, W);
+        let (r, _) = render(&tail, W, false);
         // B = W/2 - 0 - tokens(SUMMARIZE_INSTRUCTION) = 32 000 - 8 = 31 992: six rows (30 006) fit, seven (35 007) do not
         assert_eq!(front_cut(&tail, &r, W, 0), Some(6));
         // a previous summary of the maximum size (2 048) is counted: B = 29 944, so five rows
@@ -1479,7 +1562,7 @@ mod tests {
     #[test]
     fn front_cut_falls_back_to_the_first_safe_cut_when_it_exceeds_the_budget() {
         let tail = big_rows(4);
-        let (r, _) = render(&tail, W);
+        let (r, _) = render(&tail, W, false);
         // a previous summary that leaves a budget of 2 tokens: not even one row fits, but progress is mandatory
         assert_eq!(front_cut(&tail, &r, W, 31_990), Some(1), "defensive: never taken at supported settings (spec 10.3)");
     }
@@ -1487,8 +1570,8 @@ mod tests {
     #[test]
     fn front_cut_is_none_without_a_safe_cut() {
         let tail = vec![user(1, "only")];
-        assert_eq!(front_cut(&tail, &render(&tail, W).0, W, 0), None);
-        assert_eq!(compaction_cut(&tail, &render(&tail, W).0, W, 0), None);
+        assert_eq!(front_cut(&tail, &render(&tail, W, false).0, W, 0), None);
+        assert_eq!(compaction_cut(&tail, &render(&tail, W, false).0, W, 0), None);
     }
 
     #[test]
@@ -1502,7 +1585,7 @@ mod tests {
             asst_text(5, "ok", None),
             user(6, &"d".repeat(20_000)),
         ];
-        let (r, _) = render(&tail, W);
+        let (r, _) = render(&tail, W, false);
         let safe = safe_cuts(&tail);
         assert!(!safe.contains(&2), "precondition: index 2 splits the pair");
         for prev in (0..=31_990u64).step_by(997) {
@@ -1516,13 +1599,13 @@ mod tests {
         // 8 big rows + one short: the W/4 tail rule (rows 6..9 = 15 006 tokens) says 5, the front cap says 6: the tail rule wins
         let mut a = big_rows(8);
         a.push(user(9, "go"));
-        let (ra, _) = render(&a, W);
+        let (ra, _) = render(&a, W, false);
         assert_eq!((choose_cut(&a, &ra, W), front_cut(&a, &ra, W, 0)), (Some(5), Some(6)));
         assert_eq!(compaction_cut(&a, &ra, W, 0), Some(5), "the kept tail never shrinks below what choose_cut allows");
         // 12 big rows + one short: choose_cut says 9, the front cap says 6: the front cap wins
         let mut b = big_rows(12);
         b.push(user(13, "go"));
-        let (rb, _) = render(&b, W);
+        let (rb, _) = render(&b, W, false);
         assert_eq!((choose_cut(&b, &rb, W), front_cut(&b, &rb, W, 0)), (Some(9), Some(6)));
         assert_eq!(compaction_cut(&b, &rb, W, 0), Some(6), "the summariser input never exceeds the cap");
     }
@@ -1541,7 +1624,7 @@ mod tests {
                 if total <= threshold(W) || cuts.len() > 40 {
                     return cuts;
                 }
-                let (r, _) = render(&rows, W);
+                let (r, _) = render(&rows, W, false);
                 let cut = compaction_cut(&rows, &r, W, summary_tokens).expect("a safe cut exists while more than one row remains");
                 assert!(cut >= 1, "every pass folds at least one row");
                 cuts.push(cut);
@@ -1594,7 +1677,7 @@ mod tests {
                 prompt_tokens: None,
             },
         ];
-        let (_, elided) = render(&m, W);
+        let (_, elided) = render(&m, W, false);
         assert_eq!(elided, vec![None, None, Some(3)], "row is reported elided");
     }
 
@@ -1615,8 +1698,67 @@ mod tests {
                 prompt_tokens: None,
             },
         ];
-        let (_, elided) = render(&m, W);
+        let (_, elided) = render(&m, W, false);
         assert_eq!(elided, vec![None, None, None], "neither block over budget");
+    }
+
+    fn asst_blocks(id: i64, blocks: serde_json::Value) -> StoredMessage {
+        StoredMessage { id, role: StoreRole::Assistant, content: blocks, prompt_tokens: None }
+    }
+    fn think(sig: &str) -> serde_json::Value {
+        serde_json::json!({"type": "thinking", "thinking": "hm", "signature": sig})
+    }
+
+    /// T4: thinking survives only on the assistant rows after the LAST stored user row, only when asked for.
+    #[test]
+    fn render_keeps_thinking_only_on_the_current_loop_and_only_when_asked() {
+        let tool_use = serde_json::json!({"type": "tool_use", "id": "c1", "name": "x", "input": {}});
+        let old = asst_blocks(2, serde_json::json!([think("OLD"), {"type": "text", "text": "a"}]));
+        let cur1 = asst_blocks(4, serde_json::json!([think("CUR1"), tool_use.clone()]));
+        let cur2 = asst_blocks(6, serde_json::json!([think("CUR2"), {"type": "redacted_thinking", "data": "R"}, {"type": "text", "text": "b"}]));
+        let m = vec![user(1, "q1"), old.clone(), user(3, "q2"), cur1.clone(), tool(5, "c1", "r"), cur2.clone()];
+
+        let (kept, _) = render(&m, W, true);
+        assert_eq!(kept[1].content, serde_json::json!([{"type": "text", "text": "a"}]), "older loop stripped");
+        assert_eq!(kept[3].content, cur1.content);
+        assert_eq!(kept[5].content, cur2.content, "the current loop's rows pass through unchanged");
+
+        let (off, _) = render(&m, W, false);
+        for i in [1, 3, 5] {
+            assert!(!off[i].content.to_string().contains("thinking"), "keep_thinking=false strips everything: {i}");
+        }
+        assert_eq!(off[3].content, serde_json::json!([tool_use]));
+        // stored rows are never rewritten
+        assert_eq!(m[1], old);
+        assert_eq!(m[3], cur1);
+    }
+
+    #[test]
+    fn a_tool_row_is_not_a_loop_boundary_and_a_history_without_user_rows_is_all_current() {
+        let m = vec![asst_blocks(1, serde_json::json!([think("A")])), tool(2, "c1", "r"), asst_blocks(3, serde_json::json!([think("B")]))];
+        let (r, _) = render(&m, W, true);
+        assert_eq!(r[0].content, m[0].content);
+        assert_eq!(r[2].content, m[2].content);
+    }
+
+    #[test]
+    fn loop_has_thinking_requires_every_current_loop_assistant_row_to_lead_with_a_block() {
+        let t = serde_json::json!([think("S"), {"type": "text", "text": "x"}]);
+        let none = serde_json::json!([{"type": "text", "text": "x"}]);
+        assert!(loop_has_thinking(&[user(1, "q")]), "no assistant rows yet: thinking may start");
+        assert!(loop_has_thinking(&[asst_blocks(1, none.clone()), user(2, "q"), asst_blocks(3, t.clone())]), "an older loop does not matter");
+        assert!(loop_has_thinking(&[user(1, "q"), asst_blocks(2, t.clone()), tool(3, "c", "r"), asst_blocks(4, t.clone())]));
+        assert!(!loop_has_thinking(&[user(1, "q"), asst_blocks(2, none.clone()), tool(3, "c", "r"), asst_blocks(4, t.clone())]));
+        assert!(!loop_has_thinking(&[user(1, "q"), asst_blocks(2, t), tool(3, "c", "r"), asst_blocks(4, none)]));
+        // a delivery turn has no user row of its own: its synthetic row has no thinking
+        assert!(!loop_has_thinking(&[user(1, "q"), asst_blocks(2, serde_json::json!([think("S")])), asst_blocks(3, serde_json::json!([{"type": "tool_use", "id": "c", "name": "x", "input": {}}]))]));
+    }
+
+    #[test]
+    fn extract_text_carries_no_thinking() {
+        let m = asst_blocks(1, serde_json::json!([think("SECRETSIG"), {"type": "text", "text": "visible"}]));
+        let t = extract_text(&m).unwrap();
+        assert!(t.contains("visible") && !t.contains("SECRETSIG") && !t.contains("thinking"), "{t}");
     }
 }
 
@@ -2020,7 +2162,7 @@ mod attachment_tests {
             content: serde_json::json!([{"type": "text", "text": "caption"}, doc.clone()]),
             prompt_tokens: None,
         };
-        let (rendered, elided) = render(&[m], MIN_CONTEXT_WINDOW_TOKENS);
+        let (rendered, elided) = render(&[m], MIN_CONTEXT_WINDOW_TOKENS, false);
         assert_eq!(rendered[0].content[1], doc);
         assert_eq!(elided, vec![None]);
     }
@@ -2135,4 +2277,5 @@ mod attachment_tests {
         }
         assert_eq!(response_budget_bytes(window, 0), response_budget_bytes(window, 1), "a zero group size is treated as one");
     }
+
 }
