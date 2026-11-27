@@ -31,7 +31,7 @@ Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoam
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
-`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns` and `admin:users`
+`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
@@ -208,8 +208,10 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 
 ```json
 {"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
- "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2}
+ "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2, "volumes_pending": 0}
 ```
+
+`volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
 
 | Status | `code` | When |
 |---|---|---|
@@ -485,6 +487,39 @@ Grant `admin:sandboxes`, read. The sandbox, or `404`.
 Grant `admin:sandboxes`, admin. `204`, or `404`. A turn that listed the sandbox before the delete has its next call refused (`no such sandbox`).
 
 An approval for a sandbox call has the approval source `sandbox` (`source.kind`) on `/v1/approvals` and `/admin/approvals`; its `arguments` is the canonical call `{sandbox, argv, stdin, cwd, timeout_seconds, settings}` (the argv already resolved to the absolute path) and its `reasons[].kind` includes `sandbox_approval` (plus `egress_profile` when a bound profile requires approval).
+
+
+## Volumes
+
+Managed volume classes (spec `docs/specs/2026-11-26-v2-managed-volumes.md`): persistent PVC storage that tools and per-call sandboxes mount through a `volumes` list. A class has a `scope`: `deployment` (the operator's own existing PVC, `claim`, always mounted read-only), `principal` (one coordinator-created PVC per user) or `conversation` (one per user per conversation). Grant `admin:volumes`; naming a class in a tool or sandbox manifest that did not name it before also needs `admin:volumes`, besides `admin:tools` or `admin:sandboxes` (keeping or removing a class does not). A refused class is a `400` with `{"code": "invalid_volume", "field": "<member>", "message": "..."}`.
+
+### GET /admin/volumes
+
+Grant `admin:volumes`, read. A page of classes (the usual `limit` and `cursor`), by name.
+
+### PUT /admin/volumes/:name
+
+Grant `admin:volumes`, admin. Body: `{name, scope, size_mib?, storage_class?, idle_days?, claim?, description?}`; `name` must equal `:name`. A `principal` or `conversation` class requires `size_mib` (64 up to `KUBECLAW_VOLUME_MAX_MIB`) and takes `idle_days` (1 to 365, default 30) and optionally `storage_class` (absent = the cluster default); it takes no `claim`. A `deployment` class requires `claim` and takes none of the others; the claim must exist in the coordinator's namespace (`400` otherwise), offer `ReadOnlyMany` or `ReadWriteMany`, not start with `kc-vol-` and not carry the `kubeclaw.io/volume` label; with no Kubernetes access the answer is `503` `volumes_unavailable`. `201` when created, `200` when updated with the stored class. `size_mib`, `storage_class` and `scope` cannot change while the class has instances (`409` `volume_immutable`, `field` names the member); `idle_days` and `description` can.
+
+### GET /admin/volumes/:name
+
+Grant `admin:volumes`, read. The class, or `404`.
+
+### DELETE /admin/volumes/:name
+
+Grant `admin:volumes`, admin. `204`, or `404`. `409` `volume_in_use` while a tool or sandbox manifest names the class, and `409` `volume_has_instances` while any instance row exists (erase them first; a row stays until its PVC is gone).
+
+### GET /admin/volumes/:name/instances
+
+Grant `admin:volumes`, read. A page of the class's instances: `id`, `class`, `scope`, `principal`, `conversation_id`, `pvc_name`, `size_mib`, `state` (`ready`, `busy` or `erasing`), `stop_reason`, `created_at`, `last_used_at`. `404` for an unknown class.
+
+### DELETE /admin/volumes/:name/instances
+
+Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (`stop_reason` `operator`); the coordinator deletes the PVCs. `200` with `{"erasing": <n>}`, or `404`.
+
+### DELETE /admin/volumes/:name/instances/:id
+
+Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing), `404` when the class or instance does not exist, `400` for an id that is not a UUID.
 
 ## Channel instances
 

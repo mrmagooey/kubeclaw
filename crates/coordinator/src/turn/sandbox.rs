@@ -1042,6 +1042,7 @@ mod tests {
             approval: "first_use".into(),
             warm: Some(json!({"idle_seconds": 120})),
             run_as: None,
+            volumes: vec![],
         };
         let e = SandboxEntry::from_manifest(&base()).unwrap();
         assert_eq!((e.approval, e.warm), (Approval::FirstUse, Some(Warm { idle_seconds: 120, max_seconds: 3600 })));
@@ -1129,6 +1130,7 @@ mod tests {
             approval: "always".into(),
             warm: None,
             run_as: None,
+            volumes: vec![],
         };
         assert!(SandboxEntry::from_manifest(&good()).is_ok());
         for bad in ["bin/cat", "/bin/cat/", "/bin//cat", "/bin/./cat", "/bin/../cat", "/bin/c at", "/bin/c\tat", "/bin/c\u{0}at", "/bin/c\u{200b}at", "/", ""] {

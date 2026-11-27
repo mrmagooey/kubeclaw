@@ -349,6 +349,14 @@ fn validate_tool_manifest(
     // before this ever reaches the Anthropic API's `input_schema` (see
     // `kubeclaw_proto::validate_args_json_schema`'s doc comment).
     validate_args_json_schema(&manifest.args_json_schema)?;
+    if !manifest.volumes.is_empty() {
+        // docs/specs/2026-11-26-v2-managed-volumes.md V4: a background tool refuses volumes this cycle (the lease would have to outlive the
+        // reconcile loop). Class existence, the deployment read-only rule and parallel_safe are checked with the classes loaded (route).
+        if manifest.background.is_some() {
+            return Err("volumes: a background tool (background_deadline_seconds) may not mount volumes".to_string());
+        }
+        super::volume_routes::check_decls(&manifest.volumes, false).map_err(|(field, msg)| format!("{field}: {msg}"))?;
+    }
     if let Some(exec) = &manifest.exec {
         // The deadline the Job will have: the background lifetime as requested (the operator ceiling is applied at start and is not
         // known here), else `timeout_seconds` (docs/specs/2026-11-26-v2-exec-templates.md E12).
@@ -411,8 +419,13 @@ pub async fn put_tool_route(
     require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
 
     let service_names = operator_service_names(&state.pool).await?;
-    let manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
+    let mut manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    if !manifest.volumes.is_empty() {
+        let classes = super::volume_routes::load_classes(&state.pool, &manifest.volumes).await?;
+        manifest.volumes = super::volume_routes::resolve_decls(&manifest.volumes, &classes, manifest.parallel_safe)
+            .map_err(|(field, msg)| (StatusCode::BAD_REQUEST, format!("{field}: {msg}")))?;
+    }
     if manifest.name != name {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -426,9 +439,20 @@ pub async fn put_tool_route(
 
     refuse_unregistered_uses(&state.pool, &manifest.uses).await?;
 
-    let outcome = registry::put_tool(&state.pool, &manifest)
-        .await
-        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    // V4: naming a volume class the stored manifest did not needs `admin:volumes` too. The permission is looked up here; the comparison with
+    // the pre-image happens inside `put_tool_guarded`'s locked transaction (the same advisory lock and read as the credential diff), so a
+    // concurrent put of the same tool cannot slip a class past it.
+    let may_add = manifest.volumes.is_empty() || super::volume_routes::may_add_classes(&state, principal).await?;
+    let outcome = registry::put_tool_guarded(&state.pool, &manifest, may_add).await.map_err(|e| match e {
+        registry::PutToolError::NeedsVolumesAdmin(_) => AdminError::forbidden("admin:volumes", Verb::Admin),
+        registry::PutToolError::UnknownVolumeClass(c) => {
+            AdminError::bad_request("invalid_volume", format!("no volume class named {c:?}")).with_field("volumes")
+        }
+        registry::PutToolError::Db(e) => {
+            tracing::error!(error = %e, "tool put failed");
+            no_body(StatusCode::INTERNAL_SERVER_ERROR)
+        }
+    })?;
     let status = match outcome {
         PutOutcome::Created => StatusCode::CREATED,
         PutOutcome::Updated { .. } => StatusCode::OK,

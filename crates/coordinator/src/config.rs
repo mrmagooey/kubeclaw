@@ -121,6 +121,17 @@ pub struct CoordinatorConfig {
     pub sandbox_warm_per_principal: u32,
     /// `KUBECLAW_SANDBOX_WARM_TOTAL` (default 50, `1..=500`): warm sandbox rows in the deployment, stopping ones included.
     pub sandbox_warm_total: u32,
+    /// `KUBECLAW_VOLUMES` (`true|false`, default `false`, docs/specs/2026-11-26-v2-managed-volumes.md V13): whether tools and sandboxes declaring `volumes`
+    /// are offered and may mount managed volumes. The volume admin routes work either way (operators can prepare).
+    pub volumes: bool,
+    /// `KUBECLAW_VOLUME_MAX_MIB` (default 10240, `64..=1048576`, V3): the ceiling of a volume class's `size_mib`.
+    pub volume_max_mib: u64,
+    /// `KUBECLAW_VOLUME_PER_PRINCIPAL` (default 10, `1..=100`, V8): volume rows per principal, erasing ones included.
+    pub volume_per_principal: u32,
+    /// `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB` (default 20480, `64..=1048576`, V8): total `size_mib` of a principal's volume rows.
+    pub volume_principal_max_mib: u64,
+    /// `KUBECLAW_VOLUME_TOTAL` (default 500, `1..=10000`, V8): volume rows in the deployment, erasing ones included.
+    pub volume_total: u32,
     /// `KUBECLAW_APPROVAL_UI_URL` (optional, A6): `https`, no query or fragment; notices link to `<url>#approval=<id>`.
     pub approval_ui_url: Option<String>,
     /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
@@ -268,6 +279,11 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("sandbox_warm_max_seconds", &self.sandbox_warm_max_seconds)
             .field("sandbox_warm_per_principal", &self.sandbox_warm_per_principal)
             .field("sandbox_warm_total", &self.sandbox_warm_total)
+            .field("volumes", &self.volumes)
+            .field("volume_max_mib", &self.volume_max_mib)
+            .field("volume_per_principal", &self.volume_per_principal)
+            .field("volume_principal_max_mib", &self.volume_principal_max_mib)
+            .field("volume_total", &self.volume_total)
             .field("approval_ui_url", &self.approval_ui_url)
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
@@ -530,6 +546,25 @@ impl CoordinatorConfig {
         )? as u32;
         let sandbox_warm_total =
             parse_bounded_seconds("KUBECLAW_SANDBOX_WARM_TOTAL", std::env::var_os("KUBECLAW_SANDBOX_WARM_TOTAL").as_deref(), 50, 1, 500)? as u32;
+        let volumes = parse_true_false("KUBECLAW_VOLUMES", std::env::var_os("KUBECLAW_VOLUMES").as_deref(), false)?;
+        let volume_max_mib = parse_bounded_seconds(
+            "KUBECLAW_VOLUME_MAX_MIB",
+            std::env::var_os("KUBECLAW_VOLUME_MAX_MIB").as_deref(),
+            DEFAULT_VOLUME_MAX_MIB,
+            64,
+            1_048_576,
+        )?;
+        let volume_per_principal =
+            parse_bounded_seconds("KUBECLAW_VOLUME_PER_PRINCIPAL", std::env::var_os("KUBECLAW_VOLUME_PER_PRINCIPAL").as_deref(), 10, 1, 100)? as u32;
+        let volume_principal_max_mib = parse_bounded_seconds(
+            "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
+            std::env::var_os("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB").as_deref(),
+            20_480,
+            64,
+            1_048_576,
+        )?;
+        let volume_total =
+            parse_bounded_seconds("KUBECLAW_VOLUME_TOTAL", std::env::var_os("KUBECLAW_VOLUME_TOTAL").as_deref(), 500, 1, 10_000)? as u32;
         let approval_ui_url = parse_approval_ui_url(std::env::var_os("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
@@ -574,6 +609,11 @@ impl CoordinatorConfig {
             sandbox_warm_max_seconds,
             sandbox_warm_per_principal,
             sandbox_warm_total,
+            volumes,
+            volume_max_mib,
+            volume_per_principal,
+            volume_principal_max_mib,
+            volume_total,
             approval_ui_url,
             agent_max_per_turn,
             agent_max_deadline_seconds,
@@ -773,6 +813,9 @@ impl Default for BackgroundConfig {
 
 /// The default of `KUBECLAW_SANDBOX_WARM_MAX_SECONDS`.
 pub const DEFAULT_SANDBOX_WARM_MAX_SECONDS: u64 = 3600;
+
+/// The default of `KUBECLAW_VOLUME_MAX_MIB`.
+pub const DEFAULT_VOLUME_MAX_MIB: u64 = 10_240;
 
 /// The default of `KUBECLAW_AGENT_RUN_LEASE_SECONDS`.
 pub const DEFAULT_AGENT_RUN_LEASE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -1130,6 +1173,11 @@ mod tests {
         "KUBECLAW_SANDBOX_WARM_MAX_SECONDS",
         "KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL",
         "KUBECLAW_SANDBOX_WARM_TOTAL",
+        "KUBECLAW_VOLUMES",
+        "KUBECLAW_VOLUME_MAX_MIB",
+        "KUBECLAW_VOLUME_PER_PRINCIPAL",
+        "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
+        "KUBECLAW_VOLUME_TOTAL",
         "KUBECLAW_APPROVAL_UI_URL",
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
@@ -1456,6 +1504,11 @@ mod tests {
             sandbox_warm_max_seconds: DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             sandbox_warm_per_principal: 2,
             sandbox_warm_total: 50,
+            volumes: false,
+            volume_max_mib: DEFAULT_VOLUME_MAX_MIB,
+            volume_per_principal: 10,
+            volume_principal_max_mib: 20_480,
+            volume_total: 500,
             approval_ui_url: None,
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
@@ -2276,6 +2329,41 @@ mod tests {
         let c = CoordinatorConfig::from_env().unwrap();
         assert_eq!((c.sandbox_warm_per_principal, c.sandbox_warm_total, c.sandbox_warm_max_seconds), (7, 99, 7200));
         for var in ["KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL", "KUBECLAW_SANDBOX_WARM_TOTAL", "KUBECLAW_SANDBOX_WARM_MAX_SECONDS"] {
+            std::env::remove_var(var);
+        }
+        assert!(
+            !c.volumes && c.volume_max_mib == 10_240 && c.volume_per_principal == 10 && c.volume_principal_max_mib == 20_480 && c.volume_total == 500,
+            "volume defaults"
+        );
+        std::env::set_var("KUBECLAW_VOLUMES", "true");
+        assert!(CoordinatorConfig::from_env().unwrap().volumes);
+        std::env::set_var("KUBECLAW_VOLUMES", "1");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_VOLUMES"));
+        std::env::remove_var("KUBECLAW_VOLUMES");
+        for (var, lo, hi) in [
+            ("KUBECLAW_VOLUME_MAX_MIB", 64u64, 1_048_576u64),
+            ("KUBECLAW_VOLUME_PER_PRINCIPAL", 1, 100),
+            ("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB", 64, 1_048_576),
+            ("KUBECLAW_VOLUME_TOTAL", 1, 10_000),
+        ] {
+            for ok in [lo, hi] {
+                std::env::set_var(var, ok.to_string());
+                assert!(CoordinatorConfig::from_env().is_ok(), "{var}={ok}");
+            }
+            for bad in [(lo - 1).to_string(), (hi + 1).to_string(), "".into(), "+5".into(), " 5".into(), "abc".into(), "1.5".into()] {
+                std::env::set_var(var, &bad);
+                let err = CoordinatorConfig::from_env().unwrap_err().to_string();
+                assert!(err.contains(var), "{var}={bad:?}: {err}");
+            }
+            std::env::remove_var(var);
+        }
+        std::env::set_var("KUBECLAW_VOLUME_PER_PRINCIPAL", "7");
+        std::env::set_var("KUBECLAW_VOLUME_TOTAL", "99");
+        std::env::set_var("KUBECLAW_VOLUME_MAX_MIB", "2048");
+        std::env::set_var("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB", "4096");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!((c.volume_per_principal, c.volume_total, c.volume_max_mib, c.volume_principal_max_mib), (7, 99, 2048, 4096));
+        for var in ["KUBECLAW_VOLUME_PER_PRINCIPAL", "KUBECLAW_VOLUME_TOTAL", "KUBECLAW_VOLUME_MAX_MIB", "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB"] {
             std::env::remove_var(var);
         }
         std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");

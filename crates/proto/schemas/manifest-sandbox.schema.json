@@ -40,6 +40,18 @@
       },
       "description": "Keep one sandbox pod per conversation, so files in /work persist between calls. Not with credentials. Omitted = every call starts a fresh container."
     },
+    "volumes": {
+      "type": "array", "maxItems": 4,
+      "description": "Managed volumes (PVCs) mounted into the Job: [{class, path, read_only?}], at most 4, distinct classes and paths. A deployment class is always read-only. Needs admin:volumes to add a class. See the tool author guide, Volumes.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["class", "path"],
+        "properties": {
+          "class": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$", "description": "A registered volume class." },
+          "path": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Absolute, normalised mount path." },
+          "read_only": { "type": "boolean", "description": "Mount read-only. Default false (always true for a deployment class)." }
+        }
+      }
+    },
     "run_as": {
       "type": "object", "additionalProperties": false, "required": ["uid", "gid"],
       "properties": {

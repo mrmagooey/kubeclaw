@@ -8,7 +8,7 @@
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -54,6 +54,7 @@ mod registry_routes;
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 pub(crate) mod sandbox_routes;
+pub(crate) mod volume_routes;
 mod schedule_routes;
 mod secret_routes;
 pub use channel_instance_routes::ChannelVerifiers;
@@ -361,6 +362,8 @@ pub struct AdminState {
     pub tool_scratch_max_mib: u32,
     /// The ceiling `warm.max_seconds` of a sandbox is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
     pub sandbox_warm_max_seconds: u64,
+    /// The ceiling a volume class's `size_mib` is validated against (`KUBECLAW_VOLUME_MAX_MIB`).
+    pub volume_max_mib: u64,
     /// The job runner, for deleting the warm sandbox pods of an erased conversation or user after its transaction commits (W8). `None`
     /// (tests): the sweep deletes them.
     pub jobs: Option<Arc<dyn crate::jobs::JobRunner>>,
@@ -429,6 +432,7 @@ impl AdminState {
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
+            volume_max_mib: crate::config::DEFAULT_VOLUME_MAX_MIB,
             jobs: None,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
@@ -514,6 +518,12 @@ impl AdminState {
     /// The ceiling `warm.max_seconds` is validated against (`KUBECLAW_SANDBOX_WARM_MAX_SECONDS`).
     pub fn with_sandbox_warm_max_seconds(mut self, seconds: u64) -> Self {
         self.sandbox_warm_max_seconds = seconds;
+        self
+    }
+
+    /// The ceiling a volume class's `size_mib` is validated against (`KUBECLAW_VOLUME_MAX_MIB`).
+    pub fn with_volume_max_mib(mut self, mib: u64) -> Self {
+        self.volume_max_mib = mib;
         self
     }
 
@@ -636,6 +646,18 @@ fn router_routes() -> Router<Arc<AdminState>> {
                 .get(sandbox_routes::get_sandbox_route)
                 .delete(sandbox_routes::delete_sandbox_route),
         )
+        .route("/admin/volumes", get(volume_routes::list_volumes_route))
+        .route(
+            "/admin/volumes/:name",
+            put(volume_routes::put_volume_route)
+                .get(volume_routes::get_volume_route)
+                .delete(volume_routes::delete_volume_route),
+        )
+        .route(
+            "/admin/volumes/:name/instances",
+            get(volume_routes::list_instances_route).delete(volume_routes::delete_instances_route),
+        )
+        .route("/admin/volumes/:name/instances/:id", delete(volume_routes::delete_instance_route))
         .route(
             "/admin/registry/capabilities",
             get(registry_routes::list_capabilities_route),

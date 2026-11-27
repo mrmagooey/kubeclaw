@@ -2856,3 +2856,67 @@ async fn sandbox_put_get_list_delete_round_trips_with_warnings_on_stderr() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// `volume put/get/list/delete/instances` round-trip through the real binary (docs/specs/2026-11-26-v2-managed-volumes.md V3, V14): a refused
+/// class shows the server's field message, an instance can be listed and marked for deletion, and a class with instances cannot be deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn volume_put_get_list_delete_and_instances_round_trip() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:volumes").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(&["--url", &url, "login", "--username", "admin", "--password", "admin password 123"], None);
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let write = |v: serde_json::Value| {
+        let p = std::env::temp_dir().join(format!("kubeclaw-admin-cli-volume-{}.json", Uuid::new_v4()));
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    };
+    let file = write(serde_json::json!({"name": "scratch", "scope": "principal", "size_mib": 256}));
+    let put = run_cli(&["--url", &url, "volume", "put", "--file", file.to_str().unwrap(), "--token", &token], None);
+    assert!(put.status_ok, "volume put must exit 0: {}", put.stderr);
+    let get = run_cli(&["--url", &url, "volume", "get", "scratch", "--token", &token], None);
+    assert!(get.status_ok && get.stdout.contains("scratch") && get.stdout.contains("idle_days"), "defaults are shown: {}", get.stdout);
+    let list = run_cli(&["--url", &url, "volume", "list", "--token", &token], None);
+    assert!(list.status_ok && list.stdout.contains("scratch"), "{}", list.stdout);
+
+    let bad = write(serde_json::json!({"name": "toobig", "scope": "principal", "size_mib": 99999999}));
+    let refused = run_cli(&["--url", &url, "volume", "put", "--file", bad.to_str().unwrap(), "--token", &token], None);
+    assert!(!refused.status_ok);
+    assert!(refused.stderr.contains("size_mib"), "{}", refused.stderr);
+
+    // an instance, listed and then marked for deletion
+    let user = seed_local_user(&pool, "bob", "bob password 123").await;
+    let id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO managed_volume (id, class, scope, principal, pvc_name, size_mib, state) VALUES ($1, 'scratch', 'principal', $2, $3, 256, 'ready')",
+    )
+    .bind(id)
+    .bind(user.0)
+    .bind(kubeclaw_store::volume::pvc_name(id))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let inst = run_cli(&["--url", &url, "volume", "instances", "scratch", "--token", &token], None);
+    assert!(inst.status_ok && inst.stdout.contains(&id.to_string()) && inst.stdout.contains("ready"), "{}", inst.stdout);
+    let blocked = run_cli(&["--url", &url, "volume", "delete", "scratch", "--token", &token], None);
+    assert!(!blocked.status_ok && blocked.stderr.contains("instance"), "{}", blocked.stderr);
+    let erase = run_cli(&["--url", &url, "volume", "instances", "scratch", "--erase", &id.to_string(), "--token", &token], None);
+    assert!(erase.status_ok, "{}", erase.stderr);
+    let inst = run_cli(&["--url", &url, "volume", "instances", "scratch", "--token", &token], None);
+    assert!(inst.stdout.contains("erasing") && inst.stdout.contains("operator"), "{}", inst.stdout);
+    let all = run_cli(&["--url", &url, "volume", "instances", "scratch", "--erase-all", "--token", &token], None);
+    assert!(all.status_ok && all.stdout.contains("erasing"), "{}", all.stdout);
+
+    sqlx::query("DELETE FROM managed_volume").execute(&pool).await.unwrap();
+    let del = run_cli(&["--url", &url, "volume", "delete", "scratch", "--token", &token], None);
+    assert!(del.status_ok, "{}", del.stderr);
+    let after = run_cli(&["--url", &url, "volume", "get", "scratch", "--token", &token], None);
+    assert!(!after.status_ok && after.stderr.contains("not found"), "{}", after.stderr);
+    for p in [file, bad] {
+        let _ = std::fs::remove_file(p);
+    }
+}

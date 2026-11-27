@@ -18,6 +18,7 @@ fn sandbox(name: &str) -> SandboxManifest {
         approval: "always".to_string(),
         warm: None,
         run_as: None,
+        volumes: vec![],
     }
 }
 

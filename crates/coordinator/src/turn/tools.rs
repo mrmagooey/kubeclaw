@@ -1404,6 +1404,7 @@ mod loader_tests {
             run_as: None,
             shm_mib: None,
             exec: None,
+            volumes: vec![],
         }
     }
 

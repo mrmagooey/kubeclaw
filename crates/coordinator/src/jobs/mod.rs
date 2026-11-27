@@ -534,6 +534,19 @@ pub trait JobRunner: Send + Sync {
     async fn delete_background(&self, _task: TaskId) -> anyhow::Result<DeleteOutcome> {
         return Err(BackgroundNotSupported.into());
     }
+
+    /// Managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V3, V12): `get`s the operator's PVC `name` for a deployment class
+    /// registration. `Ok(None)` = no such PVC. Defaulted to a refusal for a runner without managed volumes.
+    async fn volume_claim_info(&self, _name: &str) -> anyhow::Result<Option<ClaimInfo>> {
+        anyhow::bail!("managed volumes are not available")
+    }
+}
+
+/// What a deployment class registration needs to know about the operator's PVC (V3): its access modes and labels.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClaimInfo {
+    pub access_modes: Vec<String>,
+    pub labels: BTreeMap<String, String>,
 }
 
 /// Where a tool's gateway delegation token lives inside the container

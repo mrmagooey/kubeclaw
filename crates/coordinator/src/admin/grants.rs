@@ -28,6 +28,7 @@ pub const ADMIN_RESOURCES: &[&str] = &[
     "tools",
     "turns",
     "users",
+    "volumes",
 ];
 
 /// `Ok` unless `resource` is `admin:<x>` with `<x>` neither `*` nor canonical;
@@ -50,6 +51,14 @@ pub fn check_admin_resource(resource: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_list_is_alphabetical_and_has_volumes() {
+        let mut sorted = ADMIN_RESOURCES.to_vec();
+        sorted.sort();
+        assert_eq!(sorted, ADMIN_RESOURCES);
+        assert!(check_admin_resource("admin:volumes").is_ok());
+    }
 
     #[test]
     fn canonical_names_and_wildcard_pass() {

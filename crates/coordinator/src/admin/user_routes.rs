@@ -627,5 +627,7 @@ pub async fn erase_user_route(
         "services_removed": services_removed,
         "secrets_removed": secrets_removed,
         "role_bindings_removed": c.role_bindings_removed,
+        // Managed volumes (V10): rows marked `erasing`, whose PVCs the sweep confirms gone; never counted as "erased something".
+        "volumes_pending": c.volumes_pending.len(),
     })))
 }

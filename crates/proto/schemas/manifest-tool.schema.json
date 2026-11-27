@@ -30,6 +30,18 @@
       "type": "integer", "minimum": 1, "maximum": 65536,
       "description": "MiB of memory-backed /dev/shm. Default: the runtime's 64 MiB. Capped by the operator's KUBECLAW_TOOL_SHM_MAX_MIB."
     },
+    "volumes": {
+      "type": "array", "maxItems": 4,
+      "description": "Managed volumes (PVCs) mounted into the Job: [{class, path, read_only?}], at most 4, distinct classes and paths. A deployment class is always read-only. Needs admin:volumes to add a class. See the tool author guide, Volumes.",
+      "items": {
+        "type": "object", "additionalProperties": false, "required": ["class", "path"],
+        "properties": {
+          "class": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$", "description": "A registered volume class." },
+          "path": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Absolute, normalised mount path." },
+          "read_only": { "type": "boolean", "description": "Mount read-only. Default false (always true for a deployment class)." }
+        }
+      }
+    },
     "exec": {
       "type": "object", "additionalProperties": false, "required": ["argv"],
       "description": "A command template: the tool runs argv directly (no shell, no wrapper) inside the image through the coordinator-owned executor. argv[0] is a literal absolute path; every other item is a literal, exactly {slot} (one element), exactly {slot...} (one element per array item), exactly {workspace} (needs_workspace), or an {\"if\": slot, \"then\": [...]} group. {{ and }} escape braces. See the tool author guide, Command-template tools.",

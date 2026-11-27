@@ -287,6 +287,10 @@ pub struct ToolManifest {
     /// Stored as submitted JSON; the coordinator validates it at registration and parses it where it loads the row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<serde_json::Value>,
+    /// `volumes` (docs/specs/2026-11-26-v2-managed-volumes.md V4): managed volume mounts. Empty = none (stored as NULL), serialised
+    /// away so a plain tool reads exactly as before. The admin route validates paths, classes and the read-only rule.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<crate::volume::VolumeDecl>,
 }
 
 /// Whether an `approval_tools` list gates the capability's own tool `raw`: `"*"` or an exact, case-sensitive item.
@@ -564,6 +568,50 @@ impl std::error::Error for InUse {}
 // ---------- tool_manifest ----------
 
 pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutcome> {
+    put_tool_guarded(pool, m, true).await.map_err(|e| match e {
+        PutToolError::Db(e) => e,
+        other => anyhow::anyhow!("{other}"),
+    })
+}
+
+/// Why `put_tool_guarded` refused or failed.
+#[derive(Debug)]
+pub enum PutToolError {
+    /// The manifest names these volume classes, the stored pre-image did not, and the caller may not add classes (`admin:volumes`).
+    NeedsVolumesAdmin(Vec<String>),
+    /// The manifest names a volume class that is not registered (or was deleted concurrently).
+    UnknownVolumeClass(String),
+    Db(anyhow::Error),
+}
+
+impl std::fmt::Display for PutToolError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PutToolError::NeedsVolumesAdmin(c) => write!(f, "adding the volume classes {c:?} needs the admin:volumes permission"),
+            PutToolError::UnknownVolumeClass(c) => write!(f, "no volume class named {c:?}"),
+            PutToolError::Db(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for PutToolError {}
+
+impl From<sqlx::Error> for PutToolError {
+    fn from(e: sqlx::Error) -> Self {
+        PutToolError::Db(e.into())
+    }
+}
+
+/// `put_tool` with the volume rules of docs/specs/2026-11-26-v2-managed-volumes.md V4, enforced inside the locked transaction (the
+/// advisory lock on the tool name is taken before the pre-image read, so the comparison cannot race another put of the same tool):
+/// a class the stored pre-image did not name is refused unless `may_add_volume_classes` (the caller holds `admin:volumes`); keeping or
+/// removing classes needs nothing extra. Every named class is locked FOR SHARE in the same transaction, so a concurrent
+/// `volume::delete_class` (FOR UPDATE) either sees this manifest or makes this put fail with `UnknownVolumeClass`.
+pub async fn put_tool_guarded(
+    pool: &PgPool,
+    m: &ToolManifest,
+    may_add_volume_classes: bool,
+) -> Result<PutOutcome, PutToolError> {
     let mut tx = pool.begin().await?;
     // Transaction-scoped advisory lock, keyed on kind + name, taken BEFORE
     // the read below: under READ COMMITTED, two concurrent put_tool calls
@@ -578,15 +626,29 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
         .bind(format!("tool:{}", m.name))
         .execute(&mut *tx)
         .await?;
-    let existing: Option<(Vec<String>, Option<serde_json::Value>)> =
-        sqlx::query_as("SELECT credentials, identity_claims FROM tool_manifest WHERE name = $1")
+    let existing: Option<(Vec<String>, Option<serde_json::Value>, Option<serde_json::Value>)> =
+        sqlx::query_as("SELECT credentials, identity_claims, volumes FROM tool_manifest WHERE name = $1")
             .bind(&m.name)
             .fetch_optional(&mut *tx)
             .await?;
+    let classes = crate::volume::declared_classes(&m.volumes);
+    if !classes.is_empty() {
+        let old = existing.as_ref().map(|e| crate::volume::classes_of_json(e.2.as_ref())).unwrap_or_default();
+        let added: Vec<String> = classes.iter().filter(|c| !old.contains(*c)).cloned().collect();
+        if !may_add_volume_classes && !added.is_empty() {
+            return Err(PutToolError::NeedsVolumesAdmin(added));
+        }
+        crate::volume::lock_classes_shared(&mut tx, &classes).await.map_err(|e| match e {
+            crate::volume::LockError::Unknown(c) => PutToolError::UnknownVolumeClass(c),
+            crate::volume::LockError::Db(e) => PutToolError::Db(e),
+        })?;
+    }
+    let volumes_json = crate::volume::decls_to_json(&m.volumes).map_err(PutToolError::Db)?;
+    let existing = existing.map(|(a, b, _)| (a, b));
     sqlx::query(
         "INSERT INTO tool_manifest
-            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe, exec)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+            (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds, user_services, requires_approval, scratch_mib, run_as_uid, run_as_gid, shm_mib, background_reporting, parallel_safe, exec, volumes)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          ON CONFLICT (name) DO UPDATE SET
             image = EXCLUDED.image, description = EXCLUDED.description,
             args_json_schema = EXCLUDED.args_json_schema, credentials = EXCLUDED.credentials,
@@ -598,7 +660,7 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
             scratch_mib = EXCLUDED.scratch_mib, run_as_uid = EXCLUDED.run_as_uid,
             run_as_gid = EXCLUDED.run_as_gid, shm_mib = EXCLUDED.shm_mib,
             background_reporting = EXCLUDED.background_reporting, parallel_safe = EXCLUDED.parallel_safe,
-            exec = EXCLUDED.exec",
+            exec = EXCLUDED.exec, volumes = EXCLUDED.volumes",
     )
     .bind(&m.name)
     .bind(&m.image)
@@ -608,18 +670,19 @@ pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutc
     .bind(&m.resources)
     .bind(m.timeout_seconds)
     .bind(m.needs_workspace)
-    .bind(serde_json::to_value(&m.uses)?)
-    .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose()?)
-    .bind(m.background.map(|b| i32::try_from(b.deadline_seconds)).transpose()?)
+    .bind(serde_json::to_value(&m.uses).map_err(|e| PutToolError::Db(e.into()))?)
+    .bind(m.identity_claims.as_ref().map(serde_json::to_value).transpose().map_err(|e| PutToolError::Db(e.into()))?)
+    .bind(m.background.map(|b| i32::try_from(b.deadline_seconds)).transpose().map_err(|e| PutToolError::Db(e.into()))?)
     .bind(m.user_services)
     .bind(m.requires_approval)
-    .bind(m.scratch_mib.map(i32::try_from).transpose()?)
-    .bind(m.run_as.map(|r| i32::try_from(r.uid)).transpose()?)
-    .bind(m.run_as.map(|r| i32::try_from(r.gid)).transpose()?)
-    .bind(m.shm_mib.map(i32::try_from).transpose()?)
+    .bind(m.scratch_mib.map(i32::try_from).transpose().map_err(|e| PutToolError::Db(e.into()))?)
+    .bind(m.run_as.map(|r| i32::try_from(r.uid)).transpose().map_err(|e| PutToolError::Db(e.into()))?)
+    .bind(m.run_as.map(|r| i32::try_from(r.gid)).transpose().map_err(|e| PutToolError::Db(e.into()))?)
+    .bind(m.shm_mib.map(i32::try_from).transpose().map_err(|e| PutToolError::Db(e.into()))?)
     .bind(m.background.map(|b| b.reporting).unwrap_or(false))
     .bind(m.parallel_safe)
     .bind(&m.exec)
+    .bind(&volumes_json)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -655,6 +718,7 @@ struct ToolRow {
     run_as: Option<serde_json::Value>,
     shm_mib: Option<i32>,
     exec: Option<serde_json::Value>,
+    volumes: Option<serde_json::Value>,
 }
 
 fn tool_from_row(row: ToolRow) -> ToolManifest {
@@ -676,7 +740,9 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         run_as,
         shm_mib,
         exec,
+        volumes,
     } = row;
+    let name_for_volumes = name.clone();
     let (requires_approval, parallel_safe) = tool_gates_from_db(&name, gates);
     let uses = uses_from_db("tool", &name, uses);
     let identity_claims = identity_claims_from_db("tool", &name, identity_claims);
@@ -717,6 +783,7 @@ fn tool_from_row(row: ToolRow) -> ToolManifest {
         run_as,
         shm_mib,
         exec,
+        volumes: crate::volume::decls_from_db("tool", &name_for_volumes, volumes),
     }
 }
 
@@ -753,7 +820,7 @@ const TOOL_COLUMNS: &str =
     "name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, \
      CASE WHEN background_deadline_seconds IS NULL THEN NULL ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds, 'reporting', background_reporting) END AS background, user_services, \
      jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe) AS gates, scratch_mib, \
-     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib, exec";
+     CASE WHEN run_as_uid IS NULL THEN NULL ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END AS run_as, shm_mib, exec, volumes";
 
 pub async fn get_tool(pool: &PgPool, name: &str) -> anyhow::Result<Option<ToolManifest>> {
     let row: Option<ToolRow> = sqlx::query_as(&format!(

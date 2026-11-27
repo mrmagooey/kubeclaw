@@ -2110,6 +2110,11 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SANDBOX_WARM_MAX_SECONDS` | `3600` | Integer, `300` to `14400`. The ceiling of a warm sandbox's lifetime and of `warm.max_seconds` at registration. | all (used only with `kubernetes`) |
 | `KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL` | `2` | Integer, `1` to `10`. Warm sandboxes one principal may hold at once (stopping ones count until their pod is gone). | all (used only with `kubernetes`) |
 | `KUBECLAW_SANDBOX_WARM_TOTAL` | `50` | Integer, `1` to `500`. Warm sandboxes in the whole deployment (stopping ones count until their pod is gone). | all (used only with `kubernetes`) |
+| `KUBECLAW_VOLUMES` | `false` | `true` or `false` (exact, lowercase; anything else aborts startup). `true` lets tools and sandboxes that declare `volumes` mount managed volumes (PVCs). Off, they are not offered and calls are refused `managed volumes are not enabled on this install`. The `/admin/volumes` routes work either way. Also needs the `deploy/components/managed-volumes` RBAC component. | all (used only with `kubernetes`) |
+| `KUBECLAW_VOLUME_MAX_MIB` | `10240` | Integer, `64` to `1048576`. The ceiling of a volume class's `size_mib` at registration. | all (used only with `kubernetes`) |
+| `KUBECLAW_VOLUME_PER_PRINCIPAL` | `10` | Integer, `1` to `100`. Managed volumes one principal may hold at once (erasing ones count until their PVC is gone). | all (used only with `kubernetes`) |
+| `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB` | `20480` | Integer, `64` to `1048576`. Total `size_mib` of the managed volumes one principal may hold (erasing ones count until their PVC is gone). | all (used only with `kubernetes`) |
+| `KUBECLAW_VOLUME_TOTAL` | `500` | Integer, `1` to `10000`. Managed volumes in the whole deployment (erasing ones count until their PVC is gone). | all (used only with `kubernetes`) |
 | `KUBECLAW_TOOL_SHM_MAX_MIB` | `1024` | Operator ceiling on a tool Job's memory-backed `/dev/shm`, `1..=65536` MiB, digits only; anything else aborts startup. | all (parsed in every mode; used only with `kubernetes`) |
 | `KUBECLAW_BROKER_PROXY_URL` | unset | The broker's proxy listener, `http://<host>:<port>` (explicit port, no userinfo, path or query; anything else, including an empty value, aborts startup; leave it unset to disable). When set, tool Jobs that name a `public` or `tcp` catalog entry get `HTTPS_PROXY`, `https_proxy`, `KUBECLAW_PROXY_TOKEN` and `KUBECLAW_PROXY_HOSTPORT`. | all (used only with `kubernetes`) |
 | `KUBECLAW_EGRESS_PROFILES_PATH` | unset | Path of the ConfigMap-mounted egress profiles JSON file (see "Operating egress profiles"). Unset = no profiles. A set-but-empty value, an unreadable or invalid file, a duplicate profile name or a tool bound twice aborts startup. Read once at startup. | all (parsed in every mode; used only with `kubernetes`) |
@@ -3659,6 +3664,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:tools` | tool registry entries |
 | `admin:turns` | listing and cancelling running/queued turns |
 | `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
+| `admin:volumes` | managed volume classes and their instances (`volume put`, `get`, `list`, `delete`, `instances`); also needed, besides `admin:tools` or `admin:sandboxes`, to register or update a tool or sandbox so that it names a volume class it did not name before |
 
 Upgrade note: `admin:channel-tokens` was renamed `admin:channel_tokens`. Migration `0039_admin_grant_names.sql` rewrites stored grants
 automatically; any role file you keep outside the database must use the new spelling.

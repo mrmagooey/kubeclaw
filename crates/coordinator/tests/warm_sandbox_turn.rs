@@ -112,6 +112,7 @@ fn manifest(s: &Sb) -> SandboxManifest {
         approval: s.approval.to_string(),
         warm: s.warm.clone(),
         run_as: None,
+        volumes: vec![],
     }
 }
 

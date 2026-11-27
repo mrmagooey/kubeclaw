@@ -694,6 +694,7 @@ async fn warm_row(pool: &PgPool, jobs: &kubeclaw_coordinator::jobs::FakeJobRunne
         approval: "always".into(),
         warm: None,
         run_as: None,
+        volumes: vec![],
     })
     .unwrap();
     jobs.insert_warm_pod(
