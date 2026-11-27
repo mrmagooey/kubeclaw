@@ -2305,9 +2305,9 @@ impl K8sJobRunner {
             .context("creating tool Job")
         {
             if is_conflict(&e) {
-                // A live Job of that name belongs to an earlier call (a reused `job_id`): never delete it.
+                // A live Job of that name belongs to an earlier call (a reused `job_id`): never delete it. The Secret was
+                // created by THIS attempt (a pre-existing one would have 409'd above), so the guard still deletes it.
                 guard.job_name = None;
-                guard.secret_name = None;
             }
             return Ok(tool_job_failed(&job_name, tool, inv, e));
         }
@@ -10453,7 +10453,7 @@ mod volume_tests {
     }
 
     #[tokio::test]
-    async fn a_409_on_job_create_never_deletes_the_existing_job_or_secret() {
+    async fn a_409_on_job_create_never_deletes_the_existing_job_but_deletes_its_own_secret() {
         let job_id = uuid::Uuid::from_u128(0x78);
         let (client, seen) = route_client(|method, path, _| match (method, path_of(path)) {
             ("POST", p) if p.ends_with("/secrets") => (201, "{\"apiVersion\":\"v1\",\"kind\":\"Secret\",\"metadata\":{}}".to_string()),
@@ -10465,7 +10465,10 @@ mod volume_tests {
         let res = r.attempt(&t, &tool_with_mounts_inv(vec![managed("/data", false, 1)], job_id), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None).await.unwrap();
         assert!(matches!(res, JobResult::Error { .. }));
         tokio::time::sleep(Duration::from_millis(300)).await;
-        assert!(!seen.lock().unwrap().iter().any(|(m, _, _)| m == "DELETE"), "{:?}", seen.lock().unwrap());
+        let seen = seen.lock().unwrap();
+        let deletes: Vec<_> = seen.iter().filter(|(m, _, _)| m == "DELETE").map(|(_, p, _)| path_of(p).to_string()).collect();
+        assert!(deletes.iter().all(|p| p.contains("/secrets/")), "no Job DELETE: {deletes:?}");
+        assert_eq!(deletes.len(), 1, "exactly our own Secret is deleted: {deletes:?}");
     }
 
     #[tokio::test]
