@@ -171,7 +171,12 @@ async fn a_thinking_tool_turn_stores_thinking_first_and_replays_it_unchanged() {
                 call("c1"),
                 end("tool_use"),
             ],
-            vec![td("more"), tb("S2"), text("all done"), end("end_turn")],
+            vec![
+                td("UNIQUE-DELTA-2"),
+                tb("S2"),
+                text("all done"),
+                end("end_turn"),
+            ],
         ],
         Some(BUDGET),
     )
@@ -207,7 +212,7 @@ async fn a_thinking_tool_turn_stores_thinking_first_and_replays_it_unchanged() {
     );
     let chunks = w.sink.chunks.lock().unwrap().join("|");
     assert!(
-        !chunks.contains("secret-thought") && !chunks.contains("more"),
+        !chunks.contains("secret-thought") && !chunks.contains("UNIQUE-DELTA-2"),
         "{chunks}"
     );
 }
@@ -369,7 +374,20 @@ async fn compaction_never_sends_thinking_to_the_summariser() {
     };
     let mut w = world(
         vec![
-            vec![tb("S1"), usage(1_000), call("c1"), end("tool_use")],
+            vec![
+                tb("S1"),
+                text(&"padding ".repeat(5_000)),
+                usage(1_000),
+                call("c1"),
+                end("tool_use"),
+            ],
+            vec![
+                tb("S1b"),
+                text(&"padding ".repeat(5_000)),
+                usage(2_000),
+                call("c1b"),
+                end("tool_use"),
+            ],
             vec![tb("S2"), usage(60_000), call("c2"), end("tool_use")],
             said("SUMMARY-OF-THE-EARLIER-PART"),
             said("final answer"),
@@ -390,7 +408,36 @@ async fn compaction_never_sends_thinking_to_the_summariser() {
         !s.contains("thinking") && !s.contains("secret-thought"),
         "{s}"
     );
-    assert_eq!(w.sink.ends.lock().unwrap().last().unwrap(), "final answer");
+    assert!(
+        s.contains("kubeclaw/list_schedules") && s.contains("c1"),
+        "positive control: the folded tool_use is in the summariser input: {s}"
+    );
+    // after compaction the main request keeps thinking for exactly the current-loop rows it retains
+    let last = reqs.last().unwrap();
+    assert_eq!(last.thinking_budget, Some(BUDGET));
+    let assistants: Vec<_> = last
+        .messages
+        .iter()
+        .filter(|m| m.role == kubeclaw_coordinator::llm::Role::Assistant)
+        .collect();
+    assert!(!assistants.is_empty());
+    for m in assistants {
+        assert!(
+            m.content
+                .as_array()
+                .and_then(|b| b.first())
+                .is_some_and(|b| b["type"] == "thinking"),
+            "a retained current-loop row keeps its leading thinking block: {m:?}"
+        );
+    }
+    assert!(w
+        .sink
+        .ends
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .ends_with("final answer"));
 }
 
 #[tokio::test]

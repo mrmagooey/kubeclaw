@@ -392,24 +392,43 @@ pub(crate) fn is_thinking_block(b: &serde_json::Value) -> bool {
     matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking"))
 }
 
-/// `content` without its thinking blocks (a copy; stored rows are never rewritten). Anything that is not a block array is returned as is.
-pub(crate) fn strip_thinking(content: &serde_json::Value) -> serde_json::Value {
+/// `content` without its thinking blocks (stored rows are never rewritten; borrowed when there is nothing to strip). Anything that is not
+/// a block array is returned as is.
+pub(crate) fn strip_thinking(content: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
     match content.as_array() {
-        Some(blocks) if blocks.iter().any(is_thinking_block) => serde_json::Value::Array(
+        Some(blocks) if blocks.iter().any(is_thinking_block) => std::borrow::Cow::Owned(serde_json::Value::Array(
             blocks.iter().filter(|b| !is_thinking_block(b)).cloned().collect(),
-        ),
-        _ => content.clone(),
+        )),
+        _ => std::borrow::Cow::Borrowed(content),
     }
 }
 
-/// The stored rows of the CURRENT tool loop: everything after the last stored `User` row (stored role, not wire role: tool rows are
-/// `Tool`), which may span earlier turns. All rows when there is no user row.
-pub(crate) fn current_loop(messages: &[StoredMessage]) -> &[StoredMessage] {
-    let from = messages
+/// What an assistant row sends when its thinking is stripped: a row that held only thinking would become an empty content array, which the
+/// provider rejects, so it becomes a short text block instead. A row that was already empty is left byte-identical.
+const NO_REPLY_PLACEHOLDER: &str = "(no reply)";
+
+fn assistant_content_without_thinking(content: &serde_json::Value) -> serde_json::Value {
+    let stripped = strip_thinking(content);
+    let emptied = stripped.as_array().is_some_and(|b| b.is_empty()) && content.as_array().is_some_and(|b| !b.is_empty());
+    if emptied {
+        serde_json::json!([{"type": "text", "text": NO_REPLY_PLACEHOLDER}])
+    } else {
+        stripped.into_owned()
+    }
+}
+
+/// Index of the first row of the CURRENT tool loop: the row after the last stored `User` row (stored role, not wire role: tool rows are
+/// `Tool`), which may span earlier turns; 0 when there is no user row.
+pub(crate) fn loop_start(messages: &[StoredMessage]) -> usize {
+    messages
         .iter()
         .rposition(|m| m.role == StoreRole::User)
-        .map_or(0, |i| i + 1);
-    &messages[from..]
+        .map_or(0, |i| i + 1)
+}
+
+/// The stored rows of the current tool loop (see `loop_start`).
+pub(crate) fn current_loop(messages: &[StoredMessage]) -> &[StoredMessage] {
+    &messages[loop_start(messages)..]
 }
 
 /// Whether every assistant row of the current loop starts with a thinking block, so a request with thinking enabled would be accepted
@@ -485,10 +504,7 @@ fn tool_pairs(messages: &[StoredMessage]) -> Vec<(usize, usize)> {
 /// running `conversation_summary.retained_message_ids`.
 pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (Vec<Message>, Vec<Option<i64>>) {
     // Thinking blocks ride only the assistant rows of the current tool loop, and only for a call that has thinking enabled.
-    let loop_start = messages
-        .iter()
-        .rposition(|m| m.role == StoreRole::User)
-        .map_or(0, |i| i + 1);
+    let loop_start = loop_start(messages);
     let budget = render_budget_chars(window);
     let pairs = tool_pairs(messages);
     let mut group_size: HashMap<usize, usize> = HashMap::new();
@@ -568,7 +584,7 @@ pub fn render(messages: &[StoredMessage], window: u32, keep_thinking: bool) -> (
                     content: if keep_thinking && i >= loop_start {
                         m.content.clone()
                     } else {
-                        strip_thinking(&m.content)
+                        assistant_content_without_thinking(&m.content)
                     },
                 }
             }
@@ -1753,6 +1769,22 @@ mod tests {
         assert!(!loop_has_thinking(&[user(1, "q"), asst_blocks(2, t), tool(3, "c", "r"), asst_blocks(4, none)]));
         // a delivery turn has no user row of its own: its synthetic row has no thinking
         assert!(!loop_has_thinking(&[user(1, "q"), asst_blocks(2, serde_json::json!([think("S")])), asst_blocks(3, serde_json::json!([{"type": "tool_use", "id": "c", "name": "x", "input": {}}]))]));
+    }
+
+    #[test]
+    fn a_row_that_held_only_thinking_renders_a_placeholder_but_an_empty_row_stays_empty() {
+        let only = asst_blocks(2, serde_json::json!([think("S"), {"type": "redacted_thinking", "data": "D"}]));
+        let empty = asst_blocks(4, serde_json::json!([]));
+        let m = vec![user(1, "q"), only.clone(), user(3, "q2"), empty];
+        for keep in [false, true] {
+            let (r, _) = render(&m, W, keep);
+            assert_eq!(r[1].content, serde_json::json!([{"type": "text", "text": "(no reply)"}]), "older loop, keep={keep}");
+            assert_eq!(r[3].content, serde_json::json!([]), "an already-empty row is byte-identical");
+        }
+        // the current loop with thinking kept is untouched
+        let cur = vec![user(1, "q"), only.clone()];
+        assert_eq!(render(&cur, W, true).0[1].content, only.content);
+        assert_eq!(render(&cur, W, false).0[1].content, serde_json::json!([{"type": "text", "text": "(no reply)"}]));
     }
 
     #[test]

@@ -292,6 +292,14 @@ fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
     body
 }
 
+/// A data line for an error message: at most 200 characters, and withheld entirely when it could carry model thinking or a signature.
+fn loggable_data_line(line: &str) -> String {
+    if line.contains("thinking") || line.contains("signature") {
+        return "(redacted)".to_string();
+    }
+    format!("{:?}", line.chars().take(200).collect::<String>())
+}
+
 /// A tool block whose accumulated `input_json_delta` fragments are not JSON at `content_block_stop`. A distinct type so
 /// `decode_sse_events` can hold it PENDING (the block may have been cut by `max_tokens`, docs/specs/2026-10-29-v2-small-interface-items.md
 /// 5.3) without losing the text: `Display` is exactly the message this error has always had.
@@ -341,14 +349,14 @@ enum BlockState {
 /// `tracing::warn!` and treated as unmeasured rather than undercounted).
 ///
 /// A pure function deliberately: it takes the already-read text of one
-/// event and the running `tool_blocks` accumulator, and returns without
+/// event and the running `open_blocks` accumulator, and returns without
 /// touching the network. That's what makes the SSE parsing logic testable
 /// without a live HTTP stream (Step 7's tests) — `sse_to_events` below is
 /// the only thing that has to deal with the actual byte stream, and its job
 /// is reduced to "split on blank lines, hand each block to this function".
 fn decode_sse_event(
     block: &str,
-    tool_blocks: &mut HashMap<u64, BlockState>,
+    open_blocks: &mut HashMap<u64, BlockState>,
 ) -> anyhow::Result<Option<StreamEvent>> {
     let data_line = block.lines().find_map(|line| {
         line.strip_prefix("data: ")
@@ -358,7 +366,7 @@ fn decode_sse_event(
         return Ok(None);
     };
     let value: serde_json::Value = serde_json::from_str(data_line.trim())
-        .map_err(|e| anyhow::anyhow!("malformed SSE data line {data_line:?}: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("malformed SSE data line {}: {e}", loggable_data_line(data_line)))?;
     let kind = value.get("type").and_then(|v| v.as_str()).unwrap_or("");
 
     match kind {
@@ -374,7 +382,7 @@ fn decode_sse_event(
                     .as_str()
                     .ok_or_else(|| anyhow::anyhow!("tool_use content_block missing name"))?
                     .to_string();
-                tool_blocks.insert(
+                open_blocks.insert(
                     index,
                     BlockState::Tool(ToolBlockState {
                         id,
@@ -383,7 +391,7 @@ fn decode_sse_event(
                     }),
                 );
             } else if block_type == "thinking" {
-                tool_blocks.insert(
+                open_blocks.insert(
                     index,
                     BlockState::Thinking(ThinkingBlockState {
                         text: String::new(),
@@ -392,7 +400,7 @@ fn decode_sse_event(
                 );
             } else if block_type == "redacted_thinking" {
                 let data = value["content_block"]["data"].as_str().unwrap_or("");
-                tool_blocks.insert(index, BlockState::Redacted(data.to_string()));
+                open_blocks.insert(index, BlockState::Redacted(data.to_string()));
             }
             Ok(None)
         }
@@ -405,7 +413,7 @@ fn decode_sse_event(
                     Ok(Some(StreamEvent::TextDelta(text)))
                 }
                 "input_json_delta" => {
-                    if let Some(BlockState::Tool(state)) = tool_blocks.get_mut(&index) {
+                    if let Some(BlockState::Tool(state)) = open_blocks.get_mut(&index) {
                         let fragment = value["delta"]["partial_json"].as_str().unwrap_or("");
                         state.json_buf.push_str(fragment);
                     }
@@ -413,13 +421,16 @@ fn decode_sse_event(
                 }
                 "thinking_delta" => {
                     let text = value["delta"]["thinking"].as_str().unwrap_or("");
-                    if let Some(BlockState::Thinking(st)) = tool_blocks.get_mut(&index) {
-                        st.text.push_str(text);
+                    match open_blocks.get_mut(&index) {
+                        Some(BlockState::Thinking(st)) if !text.is_empty() => {
+                            st.text.push_str(text);
+                            Ok(Some(StreamEvent::ThinkingDelta(text.to_string())))
+                        }
+                        _ => Ok(None),
                     }
-                    Ok(Some(StreamEvent::ThinkingDelta(text.to_string())))
                 }
                 "signature_delta" => {
-                    if let Some(BlockState::Thinking(st)) = tool_blocks.get_mut(&index) {
+                    if let Some(BlockState::Thinking(st)) = open_blocks.get_mut(&index) {
                         st.signature
                             .push_str(value["delta"]["signature"].as_str().unwrap_or(""));
                     }
@@ -430,7 +441,7 @@ fn decode_sse_event(
         }
         "content_block_stop" => {
             let index = value["index"].as_u64().unwrap_or(0);
-            let state = match tool_blocks.remove(&index) {
+            let state = match open_blocks.remove(&index) {
                 None => return Ok(None),
                 Some(BlockState::Tool(state)) => state,
                 // only a complete block is ever emitted: an unsigned / empty one is dropped silently
@@ -569,7 +580,7 @@ fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
 /// `message_delta` re-reports with its output count. `None` = no usable usage in the current message.
 #[derive(Default)]
 struct DecodeState {
-    tool_blocks: HashMap<u64, BlockState>,
+    open_blocks: HashMap<u64, BlockState>,
     input_total: Option<u32>,
     /// An invalid-JSON tool block seen at `content_block_stop`, not yet resolved: only a `message_delta` whose `stop_reason` is exactly
     /// `max_tokens` discards it (the block was cut); anything else returns it unchanged (spec 5.3).
@@ -605,7 +616,7 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
         Some(p) if kind.as_deref() != Some("message_delta") => return Err(p),
         p => p,
     };
-    let decoded = match decode_sse_event(block, &mut st.tool_blocks) {
+    let decoded = match decode_sse_event(block, &mut st.open_blocks) {
         Err(e) if e.downcast_ref::<ToolArgsNotJson>().is_some() => {
             st.pending_tool_error = Some(e);
             return Ok(Vec::new());
@@ -1720,6 +1731,59 @@ mod tests {
     async fn a_thinking_block_without_a_signature_is_dropped_silently() {
         let got = events_of(&[think_start(0), think_delta(0, "x"), tool_stop(0), delta_stop("end_turn")]).await;
         assert_eq!(got, vec![StreamEvent::ThinkingDelta("x".into()), end()]);
+    }
+
+    #[tokio::test]
+    async fn a_thinking_block_may_reuse_the_index_of_a_stopped_tool_block() {
+        let got = events_of(&[
+            tool_start(0),
+            tool_delta(0, "{}"),
+            tool_stop(0),
+            think_start(0),
+            sig_delta(0, "S"),
+            tool_stop(0),
+        ])
+        .await;
+        assert_eq!(
+            got,
+            vec![
+                StreamEvent::ToolCall { id: "toolu_0".into(), name: "t0".into(), arguments: serde_json::json!({}) },
+                tb(serde_json::json!({"type": "thinking", "thinking": "", "signature": "S"})),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn thinking_and_signature_deltas_at_an_unknown_index_are_ignored() {
+        let got = events_of(&[think_delta(7, "stray"), sig_delta(7, "S"), tool_stop(7), delta_stop("end_turn")]).await;
+        assert_eq!(got, vec![end()]);
+        // and an empty thinking_delta carries nothing
+        let got = events_of(&[think_start(0), think_delta(0, ""), sig_delta(0, "S"), tool_stop(0)]).await;
+        assert_eq!(got, vec![tb(serde_json::json!({"type": "thinking", "thinking": "", "signature": "S"}))]);
+    }
+
+    #[tokio::test]
+    async fn a_cut_in_thinking_beside_a_cut_tool_block_ends_at_max_tokens_through_the_stream() {
+        let got = results_of(&[
+            think_start(0),
+            think_delta(0, "long"),
+            tool_start(1),
+            tool_delta(1, "{\"a\":"),
+            tool_stop(1),
+            delta_stop("max_tokens"),
+        ])
+        .await;
+        let got: Vec<_> = got.into_iter().map(|r| r.unwrap()).collect();
+        assert_eq!(got, vec![StreamEvent::ThinkingDelta("long".into()), max_tokens_end()]);
+    }
+
+    #[test]
+    fn a_malformed_data_line_is_truncated_and_withheld_when_it_could_carry_thinking() {
+        let long = format!("{{not json {}", "x".repeat(500));
+        let e = decode_sse_event(&format!("data: {long}\n\n"), &mut HashMap::new()).unwrap_err().to_string();
+        assert!(e.len() < 400, "{}", e.len());
+        let e = decode_sse_event("data: {\"thinking\": oops\n\n", &mut HashMap::new()).unwrap_err().to_string();
+        assert!(e.contains("(redacted)") && !e.contains("oops"), "{e}");
     }
 
     #[tokio::test]

@@ -4411,7 +4411,7 @@ async fn run_turn_body(
         // message on the wire, and a real (or realistic fake) provider
         // reading this back as history would see no text and no tool use
         // at all.
-        let mut assistant_blocks: Vec<serde_json::Value> = std::mem::take(&mut thinking_blocks);
+        let mut assistant_blocks: Vec<serde_json::Value> = thinking_blocks;
         if !turn_text.is_empty() {
             assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
         }
