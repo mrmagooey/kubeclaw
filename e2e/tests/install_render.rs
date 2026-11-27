@@ -1631,8 +1631,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("369. **")),
-        "unexpected risk 369: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs)"
+        !doc.lines().any(|l| l.starts_with("375. **")),
+        "unexpected risk 375: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs)"
     );
 }
 
@@ -2042,6 +2042,36 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
         // The component adds the Role and the binding and nothing else, and the default render has neither.
         assert_eq!(rendered.matches("kubeclaw-coordinator-warm-sandboxes").count(), 3, "Role + RoleBinding names and roleRef");
         assert!(!base.contains("warm-sandboxes"), "a render without the component carries no warm RBAC");
+        assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
+        if components.contains(&"single-namespace") {
+            assert!(!rendered.contains("\nkind: ClusterRole\n"), "the component must not bring cluster-scoped RBAC");
+        }
+    }
+}
+
+// ---- v2 managed volumes: the opt-in RBAC component (deploy/components/managed-volumes) ----
+
+#[test]
+fn managed_volumes_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace() {
+    for (name, components) in [
+        ("vol", vec!["managed-volumes"]),
+        ("vol-single-ns", vec!["managed-volumes", "single-namespace"]),
+    ] {
+        let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
+        let rendered = render_warm_overlay(name, &components);
+        let docs = render_docs(&rendered);
+        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-managed-volumes").expect("the managed-volumes Role");
+        assert!(role.contains("namespace: warm-ns"), "{role}");
+        for needle in ["- persistentvolumeclaims\n", "- create\n", "- delete", "- get\n", "- list\n"] {
+            assert!(role.contains(needle), "role lacks {needle:?}: {role}");
+        }
+        for forbidden in ["secrets", "pods", "- '*'", "- patch", "- update", "- watch", "persistentvolumes\n"] {
+            assert!(!role.contains(forbidden), "role must not carry {forbidden:?}: {role}");
+        }
+        let binding = doc_of(&docs, "RoleBinding", "kubeclaw-coordinator-managed-volumes").expect("the managed-volumes RoleBinding");
+        assert!(binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"), "{binding}");
+        assert_eq!(rendered.matches("kubeclaw-coordinator-managed-volumes").count(), 3, "Role + RoleBinding names and roleRef");
+        assert!(!base.contains("managed-volumes"), "a render without the component carries no PVC RBAC");
         assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
         if components.contains(&"single-namespace") {
             assert!(!rendered.contains("\nkind: ClusterRole\n"), "the component must not bring cluster-scoped RBAC");

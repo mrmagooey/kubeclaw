@@ -1,0 +1,22 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: kubeclaw-coordinator-managed-volumes
+rules:
+  # create/delete: the coordinator's own `kc-vol-*` PVCs; get: also the operator's claims of deployment classes (registration check only);
+  # list: the orphan sweep and the instances view (label-selected).
+  - apiGroups: [""]
+    resources: ["persistentvolumeclaims"]
+    verbs: ["create", "get", "list", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: kubeclaw-coordinator-managed-volumes
+subjects:
+  - kind: ServiceAccount
+    name: coordinator
+roleRef:
+  kind: Role
+  name: kubeclaw-coordinator-managed-volumes
+  apiGroup: rbac.authorization.k8s.io
