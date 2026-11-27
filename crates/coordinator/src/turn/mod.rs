@@ -2092,6 +2092,8 @@ async fn dispatch_sandbox(
     let spec = sandbox::executor_spec(entry, &prepared);
     let invocation = ToolInvocation {
         exec_spec: Some(spec.clone()),
+        mounts: Vec::new(),
+        job_id: None,
         tool: row.name.clone(),
         arguments: serde_json::Value::Null,
         turn_id: ctx.turn_id.0.clone(),
@@ -2270,6 +2272,8 @@ async fn dispatch_external_tool_call(
             };
             let invocation = ToolInvocation {
                 exec_spec,
+                mounts: Vec::new(),
+                job_id: None,
                 tool: name.to_string(),
                 arguments,
                 turn_id: ctx.turn_id.0.clone(),
