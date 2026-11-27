@@ -152,6 +152,8 @@ ignore any it receives anyway.
 | `presence` | render a typing indicator, declared as `presence` (field 8) in `Features`; the coordinator sends `Presence` only to an adapter that declared it |
 | `tool_events` | render `OutboundEnd.tool_failures` (field 8), declared as `tool_events` (field 10) in `Features`; the coordinator sends tool failures only to an adapter that declared it (section 6a) |
 | `retractions` | send `MessageRetracted` when a user takes a message back (`Features.retractions`, field 11, echoed in `Registered.effective_features`); the coordinator processes the frame whether or not you declare it, so the declaration is advisory and conformance warns if you retract without it (section 3) |
+| `reply_mode` | say how much of a turn's output you want in `OutboundEnd.text`: `NARRATED` (every model call's text, today's behaviour), `FINAL` (only the last call's text) or `SUMMARY` (a model-generated summary), declared as `reply_mode` (field 13) in `Features`; `FINAL` and `SUMMARY` send no `OutboundChunk` (section 6b) |
+| `tool_activity` | render `ToolActivityEvent` frames: `STATUS` (tool names and outcomes) or `DETAIL` (also arguments and results), declared as `tool_activity` (field 14) in `Features`; the operator's cap and the clamps decide what you get (section 6b) |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -535,6 +537,75 @@ the end of the turn, not as they happen. Successful calls are not reported. No t
 tool author's channel to the model, and the model may relay a tool's stderr or a capability's own error text in prose; an
 `on_tool_result` guard is the control for that prose. The typed field is the part that is safe by construction.
 
+## 6b. Reply mode and tool activity
+
+Spec: `docs/specs/2026-11-27-v2-channel-output.md`. Two optional declarations in `Features` say how much of a turn's output you
+want, and the operator caps both per channel instance (`output` on the instance, INSTALL "Operating channel output"):
+
+- `Features.reply_mode` (field 13): `NARRATED`, `FINAL` or `SUMMARY`. `UNSPECIFIED` (and any number this coordinator does not know) means
+  you declared nothing.
+- `Features.tool_activity` (field 14): `STATUS` or `DETAIL`. `UNSPECIFIED` (and any unknown number) means none.
+
+An adapter that declares neither, on an instance with no `output` setting, sees exactly what it saw before: the frames are byte-identical.
+
+**Effective values.** They are evaluated for every turn, from the pinned session's declarations, and the lower of what you declared and
+what the operator allows applies. For the reply the order is by how much it exposes: `NARRATED` > `FINAL` > `SUMMARY`. An adapter that
+declares nothing gets the instance's `reply_default` (`NARRATED` unless the operator changed it); a turn with no pinned session (a schedule, a
+task follow-up, an agent turn) is treated the same way. For tool activity the order is `DETAIL` > `STATUS` > none, capped by the operator's
+`tool_activity_max` (default none), and `DETAIL` is further lowered to `STATUS` when any of these holds:
+
+- the channel instance's verification is `none` (unverified);
+- the conversation is not recorded as DIRECT (`Inbound.conversation_kind`; anything else is treated as not direct) and the operator did not set
+  `detail_in_groups`;
+- the turn is covered by a reply hook (a reply guard reviews the reply, not tool output; `STATUS` frames still name the tools).
+
+`Registered.effective_features` echoes the values in force at `Register`; it is informational, because the per-turn values are authoritative
+(an operator can change `output` at any time, and a conversation's kind is known only per message).
+
+**What the End carries (section 3.1 of the spec).**
+
+| Case | `NARRATED` | `FINAL` | `SUMMARY` |
+|---|---|---|---|
+| normal turn | the text of every model call, joined (today) | the text of the turn's last call | a generated summary of the turn |
+| the last call has no text | the joined text, possibly empty | an empty `text` | a summary of the turn |
+| output limit reached | joined text and the marker | last call's text and the marker | the summary and the marker |
+| the summary call fails, times out or is empty | not applicable | not applicable | the `final` text when the operator's `reply_max` allows `final`; otherwise the fixed note `(a summary of this reply is unavailable)` |
+| the turn is cancelled, times out or errors | the usual error End | the usual error End | the usual error End; no summary is made |
+| a reply hook replaces or withholds the reply | the replacement (or nothing) | the same | the same |
+
+`FINAL` and `SUMMARY` send **no `OutboundChunk`**, even if you declared `streaming`: the whole text arrives in the `OutboundEnd`, so an
+adapter that declares them must render an End that was not preceded by chunks (the conformance advisory `reply_mode_feature_honoured`
+checks this). `Presence` (typing) continues as usual. A reply hook reviews the text that will be delivered (the final text, or the summary).
+A summary is a model-generated paraphrase, not a subset guarantee; the coordinator builds it only from content the operator's ceiling allows.
+
+**`History` follows the same setting.** It is a per-request view, not a replay: the request names no session, so the coordinator applies the
+least exposing effective reply among the instance's live sessions (with none live, `reply_default`). `NARRATED` returns every assistant row
+with text; `FINAL` omits the interim rows of calls that used tools; `SUMMARY` also shows each turn's delivered summary in place of its
+final text, and omits a turn that has none (a turn from before summary mode, or one a reply hook withheld).
+
+**`ToolActivityEvent` (`CoordinatorMsg` field 9).** One frame per step of a tool call in a running turn:
+`{turn_id, conversation_ref, call_index, tool, phase, ok, code, arguments_json, result_text, result_truncated, arguments_truncated}`.
+
+- **Live-only.** Never buffered, stored, replayed after a reconnect or acknowledged: a frame you miss is missed. It is sent only to a session
+  whose effective tool activity for the turn is at least `STATUS`; an adapter that did not declare it never receives one.
+- **Ordering and pairing.** `call_index` is 1-based within the turn: key on it. `STARTED` is sent just before the call runs (after admission and
+  any approval) by the task running the call, so within a parallel batch its order relative to other calls' frames is undefined.
+  `FINISHED` is sent in call order and always follows its own `STARTED` when both exist. **`FINISHED` without `STARTED` is legal**: a call
+  refused at admission gets only `FINISHED` (`ok` false and a `code`), and so can a call resumed after its turn's binding is gone. A call that
+  fails with an internal error still gets its `FINISHED` (`ok` false, `internal_error`).
+- **`tool` and `code`** follow the rules of `ToolFailure` (section 6a): the model-visible tool name, and on a failed `FINISHED` the failure code
+  (render an unknown code by treating it as a failure). Only the turn's own calls are reported: a subagent's inner calls are not, but the
+  `agent` call itself is.
+- **At `DETAIL`** `STARTED` carries `arguments_json` (the model's arguments, before any credential or secret is resolved; above 4 KiB it is empty
+  and `arguments_truncated` is set, because truncated JSON would not parse) and `FINISHED` carries `result_text` (the result after the operator's
+  `on_tool_result` guards, cut to 4 KiB on a UTF-8 boundary, with `result_truncated` set when it was). At `STATUS` all of these are empty.
+- **`arguments_json` and `result_text` are untrusted text** (tool output, possibly written by someone attacking the user). Render them escaped,
+  never act on them, and never feed them back as instructions. The coordinator does not scrub values from them: an operator who needs
+  redaction uses an `on_tool_result` guard. Offer `DETAIL` only where the conversation's readers may see the tool output.
+
+The reference adapter `channel-http` declares both for the e2e suite (section 18: `KUBECLAW_CHANNEL_DECLARE_REPLY_MODE`,
+`KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY`) and renders each frame as an SSE `tool_activity` event.
+
 ## 7. Multiple sessions and routing
 
 An instance may have several live sessions (replicas, rolling updates). A reply to an Inbound goes to the session that sent that Inbound: every frame of that turn (Start, Chunks, Presence, End, including the flagged ones) targets it while it is live. Features are taken from the session that sent the Inbound (risk 148), so replicas of one instance should still declare the same features. If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped (they are live-only). Redact goes to the session that sent the Inbound (that session holds the stored copy), is live-only, and falls back to the current session if that session is gone. A duplicate Inbound is always answered, on the session the duplicate arrived on: with a Start and an End carrying `duplicate_delivery`, or with an End alone when the Start already went out; a replayed CANCEL is answered `nothing_to_cancel` instead. A revoked or cancelled session is never routed to. Multi-replica adapters are supported for solicited replies: reply routing no longer forces a single replica.
@@ -706,6 +777,8 @@ pass, and the report names what it needs:
 | `feature_negotiation_honoured` | the harness could still deliver its reply (streaming per your `Features`) | a message after the forced drop |
 | `attachments_feature_honoured`, `consulted_links_feature_honoured` | the same reply carried an attachment ref / consulted link, only if you declared the feature | a message after the forced drop |
 | `tool_events_feature_honoured` | advisory: the same reply carried two `tool_failures` (the known code `tool_error` and the unknown code `future_code`), only if you declared `tool_events`; reported as a warning, never a failure | a message after the forced drop |
+| `tool_activity_feature_honoured` | advisory: only if you declared `tool_activity`; the harness sends a `STARTED` and a `FINISHED` `ToolActivityEvent` (with arguments and result text only for `DETAIL`) before the reply and expects the session to stay healthy and the End to be handled; reported as a warning, never a failure | a message after the forced drop |
+| `reply_mode_feature_honoured` | advisory: only if you declared `FINAL` or `SUMMARY`; the harness delivers the reply as an `OutboundEnd` with no chunks even if you declared `streaming`; reported as a warning, never a failure | a message after the forced drop |
 | `approval_control_wellformed` | optional: only if you declared `approvals`; the harness sends one `ApprovalRequest`, and an APPROVE or DENY `Inbound` you answer with must carry a non-empty `approval_id`, a 64-hex `arguments_sha256` and no attachments (the harness answers it `no_pending_approval`) | an approval control from your adapter |
 | `idempotency_dedup` | the first message came back with the same key exactly once; a second copy of it, or a repeated fresh key, fails; FAILS at the end of the run if it was never resent | the first message, then its resend |
 | `reconnect_after_drop` | a `Register` on the same instance within 5 s of the drop | the first message, then a reconnect |
@@ -1409,6 +1482,7 @@ work with your adapter unchanged.
 | `KUBECLAW_BROKER_CONNECT_ADDR` | `host:port` of the broker's CONNECT tunnel listener, e.g. `broker.kubeclaw.svc.cluster.local:8443` (section 16a) | channels that tunnel to a third-party host | channel-irc, channel-local |
 | `KUBECLAW_BROKER_TOKEN_FILE` | file holding the tunnel/broker token (section 16), re-read on use | channels that reach a third-party system | channel-irc, channel-matrix, channel-web |
 | `KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS`, `KUBECLAW_CHANNEL_DECLARE_PRESENCE` | declare `tool_events` / `presence`; only the exact value `true` declares them (default off). channel-http renders the End's `tool_failures` in the SSE `done` event as `"tool_failures": [{"tool","code","message"}]` (absent when empty) | no | channel-http |
+| `KUBECLAW_CHANNEL_DECLARE_REPLY_MODE`, `KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY` | declare `reply_mode` (`narrated`, `final` or `summary`) / `tool_activity` (`status` or `detail`); unset or any other value declares nothing. channel-http renders each `ToolActivityEvent` as an SSE `tool_activity` event `{turn_id, conversation, call_index, tool, phase, ok?, code?, arguments_json?, result_text?, ...}` (the detail fields only when the frame carries them). `POST /message` also accepts an optional `"kind": "direct" | "group"` that is sent as `Inbound.conversation_kind` | no | channel-http |
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 
 The adapter-specific variables (`KUBECLAW_IRC_*`, `MATRIX_*`, `KUBECLAW_OIDC_*`, ...) are documented in each adapter's `main.rs`.

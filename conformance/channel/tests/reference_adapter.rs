@@ -80,6 +80,8 @@ fn parse_sse_events(body: &str) -> Vec<serde_json::Value> {
         .map(str::trim)
         .filter(|chunk| !chunk.is_empty())
         .map(|chunk| {
+            // A named event (`event: tool_activity`) carries its name on a line before the data.
+            let chunk = chunk.split_once('\n').filter(|(l, _)| l.starts_with("event:")).map_or(chunk, |(_, r)| r);
             let json = chunk
                 .strip_prefix("data: ")
                 .unwrap_or_else(|| panic!("SSE line missing 'data: ' prefix: {chunk:?}"));
@@ -128,6 +130,8 @@ async fn run_reference_adapter_conformance(
     declare_streaming: &str,
     declare_rich: &str,
     declare_tool_events: &str,
+    declare_reply_mode: &str,
+    declare_tool_activity: &str,
 ) {
     let adapter_bin = reference_adapter_binary();
 
@@ -292,6 +296,8 @@ async fn run_reference_adapter_conformance(
         .env("KUBECLAW_CHANNEL_DECLARE_ATTACHMENTS", declare_rich)
         .env("KUBECLAW_CHANNEL_DECLARE_CONSULTED_LINKS", declare_rich)
         .env("KUBECLAW_CHANNEL_DECLARE_TOOL_EVENTS", declare_tool_events)
+        .env("KUBECLAW_CHANNEL_DECLARE_REPLY_MODE", declare_reply_mode)
+        .env("KUBECLAW_CHANNEL_DECLARE_TOOL_ACTIVITY", declare_tool_activity)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .kill_on_drop(true)
@@ -324,8 +330,41 @@ async fn run_reference_adapter_conformance(
         seen.turn2_status
     );
     let body = seen.turn2_body.clone().expect("turn 2 response body");
-    let events = parse_sse_events(&body);
-    let streaming = declare_streaming == "true";
+    let all_events = parse_sse_events(&body);
+    // `tool_activity` frames (the adapter renders them as their own SSE event, carrying a `phase`) are not part of the reply.
+    let activity: Vec<_> = all_events.iter().filter(|e| e.get("phase").is_some()).cloned().collect();
+    let events: Vec<_> = all_events.iter().filter(|e| e.get("phase").is_none()).cloned().collect();
+    // A FINAL/SUMMARY declaration gets no chunks even from a streaming adapter.
+    let end_only = declare_reply_mode == "final" || declare_reply_mode == "summary";
+    let streaming = declare_streaming == "true" && !end_only;
+    if declare_tool_activity.is_empty() {
+        assert!(activity.is_empty(), "nothing declared, no activity rendered: {activity:#?}");
+    } else {
+        assert_eq!(activity.len(), 2, "STARTED and FINISHED rendered: {activity:#?}");
+        assert_eq!(activity[0]["phase"], "started");
+        assert_eq!(activity[1]["phase"], "finished");
+        assert_eq!(activity[0]["tool"], "harness_tool");
+        assert_eq!(
+            activity[0].get("arguments_json").is_some(),
+            declare_tool_activity == "detail",
+            "arguments only at detail: {activity:#?}"
+        );
+        assert!(
+            report.passed.iter().any(|p| p == kubeclaw_conformance_channel::TOOL_ACTIVITY_NEGOTIATION),
+            "the advisory passes: {report:#?}"
+        );
+    }
+    if end_only {
+        assert!(
+            report.passed.iter().any(|p| p == kubeclaw_conformance_channel::REPLY_MODE_NEGOTIATION),
+            "the advisory passes: {report:#?}"
+        );
+    }
+    assert!(
+        report.warnings.iter().all(|w| w.check != kubeclaw_conformance_channel::TOOL_ACTIVITY_NEGOTIATION
+            && w.check != kubeclaw_conformance_channel::REPLY_MODE_NEGOTIATION),
+        "no advisory warning: {report:#?}"
+    );
     const EXPECTED_FINAL_TEXT: &str = "echo: hello";
     if streaming {
         let (done, deltas) = events
@@ -483,7 +522,7 @@ async fn run_reference_adapter_conformance(
 /// `OutboundEnd`.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_true() {
-    run_reference_adapter_conformance("true", "true", "false").await;
+    run_reference_adapter_conformance("true", "true", "false", "", "").await;
 }
 
 /// Check 3, non-streaming half: the adapter declares `streaming: false`, so
@@ -492,19 +531,32 @@ async fn reference_http_adapter_conforms_streaming_true() {
 /// final message from that single message.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_streaming_false() {
-    run_reference_adapter_conformance("false", "true", "false").await;
+    run_reference_adapter_conformance("false", "true", "false", "", "").await;
 }
 
 /// The old-adapter case: neither rich feature declared. The harness must send
 /// none (`rich_extras_for`), and the adapter must render none.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_the_rich_features_undeclared() {
-    run_reference_adapter_conformance("true", "false", "false").await;
+    run_reference_adapter_conformance("true", "false", "false", "", "").await;
 }
 
 /// The typed-tool-failures vehicle: the adapter declares `tool_events`, the harness's reply End carries two failures (one
 /// with an unknown code), the adapter renders them verbatim and the advisory passes.
 #[tokio::test(flavor = "multi_thread")]
 async fn reference_http_adapter_conforms_with_tool_events_declared() {
-    run_reference_adapter_conformance("true", "true", "true").await;
+    run_reference_adapter_conformance("true", "true", "true", "", "").await;
+}
+
+/// The channel-output vehicle: the adapter declares `final` and `status` tool activity; the harness sends STARTED/FINISHED frames and a
+/// chunk-less End, the adapter renders the frames as their own events and the End alone as the reply, and both advisories pass.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_with_final_reply_and_status_activity_declared() {
+    run_reference_adapter_conformance("true", "true", "false", "final", "status").await;
+}
+
+/// As above with `summary` and `detail`.
+#[tokio::test(flavor = "multi_thread")]
+async fn reference_http_adapter_conforms_with_summary_reply_and_detail_activity_declared() {
+    run_reference_adapter_conformance("true", "true", "false", "summary", "detail").await;
 }

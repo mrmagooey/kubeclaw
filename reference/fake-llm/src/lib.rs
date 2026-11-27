@@ -29,6 +29,9 @@
 //!   object with a non-empty string `name` and an object `input`; anything else is the same `400` as a malformed `CALL_TOOL:`. A
 //!   single element is equivalent to `CALL_TOOL`. Like `CALL_TOOL`, the directive wins over the image echo. After the results
 //!   arrive the ordinary tool-result rule answers, so the turn ends (docs/specs/2026-11-08-v2-parallel-tool-calls.md 12.1).
+//! - `NARRATE_CALL_TOOL:<text>|<name>:<json args>` -- the reply is a text block `<text>` and then a `tool_use` block for that tool (a
+//!   call that narrates before using a tool; channel-output e2e uses it to make an interim text a `final` or `summary` reply mode
+//!   withholds). After the result arrives the ordinary tool-result rule answers.
 //! - `DELAY_MS:<n>` -- anywhere in the LAST user message, holds the response
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
@@ -572,6 +575,8 @@ pub enum ScriptedReply {
     },
     /// Several `tool_use` blocks in one reply (`CALL_TOOLS:`), in order.
     ToolUses(Vec<ToolUseCall>),
+    /// A text block followed by one `tool_use` block (`NARRATE_CALL_TOOL:`): a call that narrates before using a tool.
+    NarratedToolUse { text: String, id: String, name: String, input: Value },
 }
 
 /// One element of a `CALL_TOOLS:` reply.
@@ -583,6 +588,7 @@ pub struct ToolUseCall {
 }
 
 const TOOL_TRIGGER_PREFIX: &str = "CALL_TOOL:";
+const NARRATE_TRIGGER_PREFIX: &str = "NARRATE_CALL_TOOL:";
 const CHAIN_TRIGGER_PREFIX: &str = "CHAIN_START_AGENT:";
 
 /// The profile of a `CHAIN_START_AGENT:<profile>` directive inside a delivered background-task result (text starting `[background task `).
@@ -793,6 +799,21 @@ pub fn decide_reply(
     if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(TOOLS_TRIGGER_PREFIX)) {
         return parse_call_tools(rest);
     }
+    // `NARRATE_CALL_TOOL:<text>|<name>:<json args>`: the reply is that text and then the tool call (for channel-output e2e, where
+    // the interim call's text is what a `final` or `summary` reply mode withholds).
+    if let Some(rest) = trailing_user_texts.iter().find_map(|t| t.strip_prefix(NARRATE_TRIGGER_PREFIX)) {
+        let malformed = || format!("malformed {NARRATE_TRIGGER_PREFIX} directive, want <text>|<tool>:<json>: {rest:?}");
+        let (text, call) = rest.split_once('|').ok_or_else(malformed)?;
+        let (name, args_json) = call.split_once(':').filter(|(n, _)| !n.is_empty()).ok_or_else(malformed)?;
+        let input: Value = serde_json::from_str(args_json)
+            .map_err(|e| format!("{NARRATE_TRIGGER_PREFIX} arguments are not valid JSON: {args_json:?}: {e}"))?;
+        return Ok(ScriptedReply::NarratedToolUse {
+            text: text.to_string(),
+            id: "toolu_fake_01".to_string(),
+            name: name.to_string(),
+            input,
+        });
+    }
     let text_to_parse = trailing_user_texts
         .iter()
         .find(|t| t.starts_with(TOOL_TRIGGER_PREFIX))
@@ -891,6 +912,10 @@ fn content_blocks(reply: &ScriptedReply) -> Vec<Value> {
             .iter()
             .map(|c| json!({ "type": "tool_use", "id": c.id, "name": c.name, "input": c.input }))
             .collect(),
+        ScriptedReply::NarratedToolUse { text, id, name, input } => vec![
+            json!({ "type": "text", "text": text }),
+            json!({ "type": "tool_use", "id": id, "name": name, "input": input }),
+        ],
     }
 }
 
@@ -898,7 +923,7 @@ fn stop_reason(reply: &ScriptedReply) -> &'static str {
     match reply {
         ScriptedReply::Text(_) => "end_turn",
         ScriptedReply::CutAtLimit(_) => "max_tokens",
-        ScriptedReply::ToolUse { .. } | ScriptedReply::ToolUses(_) => "tool_use",
+        ScriptedReply::ToolUse { .. } | ScriptedReply::ToolUses(_) | ScriptedReply::NarratedToolUse { .. } => "tool_use",
     }
 }
 
@@ -991,6 +1016,20 @@ fn streaming_events(model: &str, reply: &ScriptedReply, input_tokens: u32) -> Ve
             push("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
         }
         ScriptedReply::ToolUse { id, name, input } => push_tool_use(&mut push, 0, id, name, input),
+        ScriptedReply::NarratedToolUse { text, id, name, input } => {
+            push(
+                "content_block_start",
+                json!({ "type": "content_block_start", "index": 0,
+                        "content_block": { "type": "text", "text": "" } }),
+            );
+            push(
+                "content_block_delta",
+                json!({ "type": "content_block_delta", "index": 0,
+                        "delta": { "type": "text_delta", "text": text } }),
+            );
+            push("content_block_stop", json!({ "type": "content_block_stop", "index": 0 }));
+            push_tool_use(&mut push, 1, id, name, input);
+        }
         ScriptedReply::ToolUses(calls) => {
             for (i, c) in calls.iter().enumerate() {
                 push_tool_use(&mut push, i, &c.id, &c.name, &c.input);
@@ -1957,6 +1996,33 @@ mod tests {
             decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
             ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
         );
+    }
+
+    #[test]
+    fn narrate_call_tool_replies_with_text_then_a_tool_call_and_only_once() {
+        let first = || wm("user", json!("NARRATE_CALL_TOOL:let me look|http_get:{\"path\":\"/x\"}"));
+        let m = vec![first()];
+        let r = decide_reply(None, &m).unwrap();
+        assert_eq!(
+            r,
+            ScriptedReply::NarratedToolUse {
+                text: "let me look".into(),
+                id: "toolu_fake_01".into(),
+                name: "http_get".into(),
+                input: json!({"path": "/x"})
+            }
+        );
+        let blocks = content_blocks(&r);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "tool_use");
+        assert_eq!(stop_reason(&r), "tool_use");
+        assert!(decide_reply(None, &[wm("user", json!("NARRATE_CALL_TOOL:no delimiter"))]).is_err());
+        let after = vec![
+            first(),
+            wm("assistant", json!(blocks)),
+            wm("user", json!([{"type":"tool_result","tool_use_id":"toolu_fake_01","content":"ok"}])),
+        ];
+        assert!(matches!(decide_reply(None, &after), Ok(ScriptedReply::Text(t)) if t.starts_with("tool result received:")));
     }
 
     #[test]

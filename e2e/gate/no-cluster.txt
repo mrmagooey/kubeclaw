@@ -60,3 +60,4 @@ docs_exec_templates
 docs_sandbox_exec
 docs_managed_volumes
 docs_warm_sandboxes
+docs_channel_output

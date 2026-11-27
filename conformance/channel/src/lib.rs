@@ -289,6 +289,49 @@ pub const TOOL_EVENTS_NEGOTIATION: &str = "tool_events_feature_honoured";
 /// The tool name on the harness's fixture failures.
 pub const HARNESS_TOOL_NAME: &str = "harness_tool";
 
+/// OPTIONAL advisory (not in `ALL_CHECKS`): decided only if the adapter declared `Features.tool_activity` (STATUS or DETAIL). PASSIVE:
+/// the harness sends a STARTED and a FINISHED `ToolActivityEvent` before the reply and warns, never fails, if the session closed
+/// while delivering them and the reply (a conformant adapter tolerates the frames and still handles the turn's End).
+pub const TOOL_ACTIVITY_NEGOTIATION: &str = "tool_activity_feature_honoured";
+/// OPTIONAL advisory (not in `ALL_CHECKS`): decided only if the adapter declared `Features.reply_mode` FINAL or SUMMARY. PASSIVE:
+/// such a reply is delivered as an `OutboundEnd` with no `OutboundChunk` (as the real coordinator does, even for a streaming adapter).
+pub const REPLY_MODE_NEGOTIATION: &str = "reply_mode_feature_honoured";
+
+/// Whether the harness sends `OutboundChunk`s for a reply: only to a streaming adapter that did not declare FINAL or SUMMARY
+/// (those get the whole text in the End alone).
+pub fn reply_has_chunks(f: &Features) -> bool {
+    f.streaming && !declares_end_only_reply(f)
+}
+
+/// Whether the adapter declared FINAL or SUMMARY (a reply that is an End with no chunks).
+pub fn declares_end_only_reply(f: &Features) -> bool {
+    use kubeclaw_proto::channel::ReplyMode;
+    matches!(ReplyMode::try_from(f.reply_mode), Ok(ReplyMode::Final | ReplyMode::Summary))
+}
+
+/// The `ToolActivityEvent` frames the harness sends before a reply: none unless the adapter declared `tool_activity`; then a STARTED
+/// and a FINISHED for one fixture call (with arguments and result text only for a DETAIL declaration).
+pub fn tool_activity_for(f: &Features, turn_id: &str, inb: &Inbound) -> Vec<kubeclaw_proto::channel::ToolActivityEvent> {
+    use kubeclaw_proto::channel::{ToolActivityEvent, ToolActivityLevel, ToolActivityPhase};
+    let detail = match ToolActivityLevel::try_from(f.tool_activity) {
+        Ok(ToolActivityLevel::ToolActivityStatus) => false,
+        Ok(ToolActivityLevel::ToolActivityDetail) => true,
+        _ => return Vec::new(),
+    };
+    let frame = |phase: ToolActivityPhase| ToolActivityEvent {
+        turn_id: turn_id.to_string(),
+        conversation_ref: inb.conversation_ref.clone(),
+        call_index: 1,
+        tool: HARNESS_TOOL_NAME.to_string(),
+        phase: phase as i32,
+        ok: phase == ToolActivityPhase::Finished,
+        arguments_json: if detail && phase == ToolActivityPhase::Started { "{\"q\":\"harness\"}".to_string() } else { String::new() },
+        result_text: if detail && phase == ToolActivityPhase::Finished { "harness result".to_string() } else { String::new() },
+        ..Default::default()
+    };
+    vec![frame(ToolActivityPhase::Started), frame(ToolActivityPhase::Finished)]
+}
+
 /// The failures the harness puts on a reply's `OutboundEnd`: none unless the adapter declared `tool_events`; then one with the
 /// known code `tool_error` and one with an unknown code, which a conformant adapter renders by its message.
 pub fn tool_failures_for(f: &Features) -> Vec<kubeclaw_proto::channel::ToolFailure> {
@@ -1217,7 +1260,16 @@ async fn handle_inbound(
             .await
             .is_ok();
     }
-    if streaming {
+    // Live-only, like the real coordinator's frames: only to an adapter that declared `tool_activity`.
+    let activity = tool_activity_for(declared, &turn_id, &inb);
+    let activity_declared = !activity.is_empty();
+    for ev in activity {
+        ok &= tx
+            .send(Ok(wrap(CoordinatorPayload::ToolActivityEvent(ev))))
+            .await
+            .is_ok();
+    }
+    if streaming && reply_has_chunks(declared) {
         for chunk in split_into_chunks(&reply_text, 3) {
             ok &= tx
                 .send(Ok(wrap(CoordinatorPayload::OutboundChunk(OutboundChunk {
@@ -1257,6 +1309,26 @@ async fn handle_inbound(
             s.report.fail(
                 check,
                 "the coordinator->channel stream closed while delivering the reply",
+            );
+        }
+    }
+    if activity_declared {
+        if ok {
+            s.report.pass(TOOL_ACTIVITY_NEGOTIATION);
+        } else {
+            s.report.warn(
+                TOOL_ACTIVITY_NEGOTIATION,
+                "the coordinator->channel stream closed while delivering ToolActivityEvent frames and the reply that followed them",
+            );
+        }
+    }
+    if declares_end_only_reply(declared) {
+        if ok {
+            s.report.pass(REPLY_MODE_NEGOTIATION);
+        } else {
+            s.report.warn(
+                REPLY_MODE_NEGOTIATION,
+                "the coordinator->channel stream closed while delivering a reply that was an OutboundEnd with no chunks",
             );
         }
     }
@@ -2184,6 +2256,37 @@ mod rich_tests {
                 other => panic!("expected an End, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_harness_sends_tool_activity_and_drops_chunks_only_for_what_the_adapter_declared() {
+        use kubeclaw_proto::channel::{ReplyMode, ToolActivityLevel, ToolActivityPhase};
+        let inb = Inbound { conversation_ref: "c".into(), ..Default::default() };
+        assert!(tool_activity_for(&Features::default(), "t", &inb).is_empty());
+        let status = tool_activity_for(
+            &Features { tool_activity: ToolActivityLevel::ToolActivityStatus as i32, ..Default::default() },
+            "t",
+            &inb,
+        );
+        assert_eq!(status.len(), 2);
+        assert_eq!(status[0].phase, ToolActivityPhase::Started as i32);
+        assert_eq!(status[1].phase, ToolActivityPhase::Finished as i32);
+        assert!(status.iter().all(|e| e.arguments_json.is_empty() && e.result_text.is_empty() && e.call_index == 1));
+        let detail = tool_activity_for(
+            &Features { tool_activity: ToolActivityLevel::ToolActivityDetail as i32, ..Default::default() },
+            "t",
+            &inb,
+        );
+        assert!(!detail[0].arguments_json.is_empty() && !detail[1].result_text.is_empty());
+        let streaming = |m: ReplyMode| Features { streaming: true, reply_mode: m as i32, ..Default::default() };
+        assert!(reply_has_chunks(&streaming(ReplyMode::Unspecified)));
+        assert!(reply_has_chunks(&streaming(ReplyMode::Narrated)));
+        assert!(!reply_has_chunks(&streaming(ReplyMode::Final)));
+        assert!(!reply_has_chunks(&streaming(ReplyMode::Summary)));
+        assert!(!reply_has_chunks(&Features::default()));
+        assert!(declares_end_only_reply(&streaming(ReplyMode::Final)) && !declares_end_only_reply(&streaming(ReplyMode::Narrated)));
+        assert_eq!(TOOL_ACTIVITY_NEGOTIATION, "tool_activity_feature_honoured");
+        assert_eq!(REPLY_MODE_NEGOTIATION, "reply_mode_feature_honoured");
     }
 
     #[test]
