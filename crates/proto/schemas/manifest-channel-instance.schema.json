@@ -22,6 +22,16 @@
     "verification_credential": { "type": "string", "minLength": 1 },
     "verification_namespace": { "type": "string", "minLength": 1 },
     "system_prompt": { "type": "string", "minLength": 1 },
-    "group_policy": { "type": "string", "enum": ["dm_only", "members"] }
+    "group_policy": { "type": "string", "enum": ["dm_only", "members"] },
+    "output": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reply_max": { "type": "string", "enum": ["narrated", "final", "summary"] },
+        "reply_default": { "type": "string", "enum": ["narrated", "final", "summary"] },
+        "tool_activity_max": { "type": "string", "enum": ["none", "status", "detail"] },
+        "detail_in_groups": { "type": "boolean" }
+      }
+    }
   }
 }

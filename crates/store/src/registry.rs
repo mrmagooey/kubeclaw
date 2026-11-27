@@ -1393,6 +1393,8 @@ pub struct ChannelInstance {
     pub system_prompt: Option<String>,
     /// Group-conversation policy (migration 0069); always serialized.
     pub group_policy: crate::GroupPolicy,
+    /// Output caps (migration 0085) with every default applied; always serialized.
+    pub output: crate::OutputSettings,
 }
 
 /// Manual `Debug`: `system_prompt` prints as its byte length, never its content.
@@ -1409,6 +1411,7 @@ impl std::fmt::Debug for ChannelInstance {
             .field("oidc", &self.oidc)
             .field("system_prompt", &prompt)
             .field("group_policy", &self.group_policy)
+            .field("output", &self.output)
             .finish()
     }
 }
@@ -1424,6 +1427,7 @@ pub enum ChannelInstancePutOutcome {
     },
     Updated {
         previous_group_policy: crate::GroupPolicy,
+        previous_output: crate::OutputSettings,
     },
 }
 
@@ -1494,6 +1498,7 @@ pub async fn put_channel_instance(
     oidc: Option<&serde_json::Value>,
     system_prompt: Option<&str>,
     group_policy: crate::GroupPolicy,
+    output: &crate::OutputSettings,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -1501,14 +1506,14 @@ pub async fn put_channel_instance(
         .execute(&mut *tx)
         .await?;
 
-    let existing: Option<(String, String)> =
-        sqlx::query_as("SELECT type, group_policy FROM channel_instance WHERE id = $1")
+    let existing: Option<(String, String, serde_json::Value)> =
+        sqlx::query_as("SELECT type, group_policy, output FROM channel_instance WHERE id = $1")
             .bind(id)
             .fetch_optional(&mut *tx)
             .await?;
 
     match existing {
-        Some((existing_type, previous_group_policy)) => {
+        Some((existing_type, previous_group_policy, previous_output)) => {
             if existing_type != type_ {
                 return Err(TypeChanged {
                     id: id.to_string(),
@@ -1524,7 +1529,7 @@ pub async fn put_channel_instance(
             // its own `rotate_channel_instance_credential`).
             sqlx::query(
                 "UPDATE channel_instance SET config = $2, verification_credential = $3, \
-                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7, group_policy = $8 WHERE id = $1",
+                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7, group_policy = $8, output = $9 WHERE id = $1",
             )
             .bind(id)
             .bind(config)
@@ -1534,11 +1539,13 @@ pub async fn put_channel_instance(
             .bind(ceiling_role)
             .bind(system_prompt)
             .bind(group_policy.as_db_str())
+            .bind(output.to_value())
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
             Ok(ChannelInstancePutOutcome::Updated {
                 previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
+                previous_output: crate::OutputSettings::from_stored(&previous_output),
             })
         }
         None => {
@@ -1546,8 +1553,8 @@ pub async fn put_channel_instance(
             let hashed = hash_credential(&credential);
             sqlx::query(
                 "INSERT INTO channel_instance \
-                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy, output) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             )
             .bind(id)
             .bind(type_)
@@ -1559,6 +1566,7 @@ pub async fn put_channel_instance(
             .bind(ceiling_role)
             .bind(system_prompt)
             .bind(group_policy.as_db_str())
+            .bind(output.to_value())
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -1577,6 +1585,7 @@ type ChannelInstanceRow = (
     Option<String>,
     Option<String>,
     String,
+    serde_json::Value,
 );
 
 fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelInstance> {
@@ -1590,6 +1599,7 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelI
         ceiling_role,
         system_prompt,
         group_policy,
+        output,
     ) = row;
     Ok(ChannelInstance {
         id,
@@ -1601,11 +1611,12 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelI
         oidc,
         system_prompt,
         group_policy: crate::GroupPolicy::from_db_str(&group_policy)?,
+        output: crate::OutputSettings::from_stored(&output),
     })
 }
 
 const CHANNEL_INSTANCE_COLUMNS: &str =
-    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy";
+    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy, output";
 
 /// The instance's operator system prompt, `None` when unset (or no such instance).
 pub async fn channel_instance_system_prompt(

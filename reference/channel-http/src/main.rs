@@ -145,6 +145,7 @@ impl Config {
                 tool_events: self.declare_tool_events,
                 retractions: false,
                 approvals: self.declare_approvals,
+                ..Default::default()
             }),
         }
     }
@@ -1698,6 +1699,8 @@ async fn dispatch(msg: CoordinatorMsg, turns: &TurnBinder, declared: &Declared) 
                 let _ = tx.send(TurnEvent::Approval { event: "approval_resolved", data }).await;
             }
         }
+        // Declared by no run of this adapter yet (channel-output Task 3 adds the flags): never sent, tolerated if it is.
+        Some(coordinator_msg::Payload::ToolActivityEvent(_)) => {}
     }
 }
 

@@ -432,6 +432,7 @@ async fn dispatch(
         // Approval frames are only sent to adapters that declared Features.approvals; this one does not.
         | Some(coordinator_msg::Payload::ApprovalRequest(_))
         | Some(coordinator_msg::Payload::ApprovalResolved(_))
+        | Some(coordinator_msg::Payload::ToolActivityEvent(_))
         | None => {}
     }
 }

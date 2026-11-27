@@ -8,7 +8,7 @@ use kubeclaw_store::conversation::{
     MAX_NATIVE_MESSAGE_ID_BYTES, MAX_RETRACTION_REF_BYTES, RETRACTED_PLACEHOLDER,
 };
 use kubeclaw_store::task::{self, CreateOutcome, NewTask};
-use kubeclaw_store::PrincipalId;
+use kubeclaw_store::{PrincipalId, ReplyLevel};
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -438,13 +438,13 @@ async fn history_page_omits_retracted_rows() {
     let b = user_row(&pool, conv, "second", Some("n2")).await;
     let c = user_row(&pool, conv, "third", Some("n3")).await;
     retract_message(&pool, "chan", "ref-1", "n2").await.unwrap();
-    let (rows, more) = history_page(&pool, "chan", "ref-1", None, 10).await.unwrap().unwrap();
+    let (rows, more) = history_page(&pool, "chan", "ref-1", None, 10, ReplyLevel::Narrated).await.unwrap().unwrap();
     assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![c, a], "newest first, the tombstone absent");
     assert!(!more);
     // the cursor is unaffected: paging with limit 1 walks c, then a (skipping b), and reports more correctly
-    let (p1, more1) = history_page(&pool, "chan", "ref-1", None, 1).await.unwrap().unwrap();
+    let (p1, more1) = history_page(&pool, "chan", "ref-1", None, 1, ReplyLevel::Narrated).await.unwrap().unwrap();
     assert_eq!((p1[0].id, more1), (c, true));
-    let (p2, more2) = history_page(&pool, "chan", "ref-1", Some(c), 1).await.unwrap().unwrap();
+    let (p2, more2) = history_page(&pool, "chan", "ref-1", Some(c), 1, ReplyLevel::Narrated).await.unwrap().unwrap();
     assert_eq!((p2[0].id, more2), (a, false), "b (retracted) is skipped, not a hole in the page");
     // Red under a "delete the row" implementation: the tombstone is omitted from History but must still be stored.
     assert_eq!(count(&pool, &format!("SELECT count(*) FROM message WHERE id = {b}")).await, 1, "omitted from History, not deleted");
@@ -718,4 +718,95 @@ async fn an_admin_erase_by_id_removes_the_pending_rows_of_that_ref_too() {
     let counts = erase_by_id(&pool, conv.0, kubeclaw_store::PrincipalId(admin)).await.unwrap().expect("erased");
     assert_eq!(counts.pending_retractions, 1);
     assert_eq!(count(&pool, "SELECT count(*) FROM pending_retraction").await, 0);
+}
+
+// ---------- channel output (docs/specs/2026-11-27-v2-channel-output.md O8, O9): History per reply mode, delivered_summary ----------
+
+async fn assistant_row(pool: &PgPool, conv: ConversationId, content: serde_json::Value) -> i64 {
+    append_message(pool, conv, "assistant", &content, None).await.unwrap()
+}
+
+async fn texts(pool: &PgPool, mode: ReplyLevel) -> Vec<(String, serde_json::Value)> {
+    let (rows, _) = history_page(pool, "chan", "ref-1", None, 50, mode).await.unwrap().unwrap();
+    rows.into_iter().rev().map(|r| (r.role, r.content)).collect()
+}
+
+#[tokio::test]
+async fn history_page_filters_per_reply_mode() {
+    use kubeclaw_store::conversation::set_delivered_summary;
+    let (pool, _g, conv) = world().await;
+    user_row(&pool, conv, "question", None).await;
+    // an interim call: narration text + tool_use; a tool-only call; a covered-Pass restored row (text + tool_use); a final row
+    assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"let me look"},{"type":"tool_use","id":"a","name":"t","input":{}}])).await;
+    assistant_row(&pool, conv, serde_json::json!([{"type":"tool_use","id":"b","name":"t","input":{}}])).await;
+    let final_id = assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"the answer"}])).await;
+    let legacy = assistant_row(&pool, conv, serde_json::json!("a plain string reply")).await;
+
+    let narrated = texts(&pool, ReplyLevel::Narrated).await;
+    assert_eq!(narrated.len(), 4, "narrated: the user row, the narration, the final and the string row: {narrated:?}");
+    assert_eq!(narrated[1].1[0]["text"], "let me look");
+
+    let fin = texts(&pool, ReplyLevel::Final).await;
+    assert_eq!(
+        fin.iter().map(|(r, c)| (r.as_str(), c.clone())).collect::<Vec<_>>(),
+        vec![
+            ("user", serde_json::json!("question")),
+            ("assistant", serde_json::json!([{"type":"text","text":"the answer"}])),
+            ("assistant", serde_json::json!("a plain string reply")),
+        ],
+        "final omits rows holding tool_use, text or not"
+    );
+
+    // summary: a final row with no delivered_summary is omitted (never its full text)
+    let none = texts(&pool, ReplyLevel::Summary).await;
+    assert_eq!(none, vec![("user".to_string(), serde_json::json!("question"))], "{none:?}");
+    assert!(set_delivered_summary(&pool, conv, final_id, "short version").await.unwrap());
+    let sum = texts(&pool, ReplyLevel::Summary).await;
+    assert_eq!(
+        sum,
+        vec![
+            ("user".to_string(), serde_json::json!("question")),
+            ("assistant".to_string(), serde_json::json!("short version")),
+        ]
+    );
+    // the summary is not visible in the other modes, and the stored content is untouched
+    assert_eq!(texts(&pool, ReplyLevel::Final).await.len(), 3);
+    assert_eq!(texts(&pool, ReplyLevel::Narrated).await[2].1, serde_json::json!([{"type":"text","text":"the answer"}]));
+    // a user row, a wrong conversation or a non-assistant row is never given a summary
+    assert!(!set_delivered_summary(&pool, conv, legacy + 100, "x").await.unwrap());
+    let u = user_row(&pool, conv, "later", None).await;
+    assert!(!set_delivered_summary(&pool, conv, u, "x").await.unwrap());
+}
+
+#[tokio::test]
+async fn delivered_summary_is_cleared_by_tombstone_restore_and_gone_after_erase() {
+    use kubeclaw_store::conversation::{finish_assistant_rows, set_delivered_summary};
+    let (pool, _g, conv) = world().await;
+    let summary = |id: i64| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, Option<String>>("SELECT delivered_summary FROM message WHERE id = $1")
+                .bind(id)
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    // a covered turn's restore rewrites the held row's content: any summary it carried goes
+    let held = assistant_row(&pool, conv, serde_json::json!([{"type":"tool_use","id":"a","name":"t","input":{}}])).await;
+    assert!(set_delivered_summary(&pool, conv, held, "stale").await.unwrap());
+    finish_assistant_rows(&pool, conv, &[(held, serde_json::json!([{"type":"text","text":"x"},{"type":"tool_use","id":"a","name":"t","input":{}}]))], &serde_json::json!([{"type":"text","text":"done"}]), None)
+        .await
+        .unwrap();
+    assert_eq!(summary(held).await, None, "the restore clears delivered_summary");
+    // the tombstone routine clears it too (forced onto a user row; the column is not otherwise reachable there)
+    let u = user_row(&pool, conv, "secret", Some("n1")).await;
+    sqlx::query("UPDATE message SET delivered_summary = 'leftover' WHERE id = $1").bind(u).execute(&pool).await.unwrap();
+    retract_message(&pool, "chan", "ref-1", "n1").await.unwrap();
+    assert_eq!(summary(u).await, None, "a tombstoned row keeps no summary");
+    // erase deletes the rows, summaries with them
+    let fin = assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"answer"}])).await;
+    assert!(set_delivered_summary(&pool, conv, fin, "gist").await.unwrap());
+    erase(&pool, "chan", "ref-1").await.unwrap().unwrap();
+    assert_eq!(count(&pool, "SELECT count(*) FROM message WHERE delivered_summary IS NOT NULL").await, 0);
 }

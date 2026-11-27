@@ -548,6 +548,16 @@ closed with `identity_unavailable` until the verifier is configured). Both `201`
 `"warnings": ["no role is bound to this channel instance: its users get no tools"]` while no binding with
 `subject_kind` `channel_instance` names the instance (the field is absent otherwise; the CLI prints it as `warning: ...` on stderr).
 
+An optional `output` object caps what an adapter on the instance may receive of a turn's output (docs/specs/2026-11-27-v2-channel-output.md).
+All keys are optional and unknown keys are refused (`400`): `reply_max` (`narrated` default, `final`, `summary`: the most the instance may
+deliver; by exposure `narrated` > `final` > `summary`), `reply_default` (what an adapter that declares no `reply_mode` gets; defaults to
+`reply_max`, and `400` when it exposes more than `reply_max`), `tool_activity_max` (`none` default, `status`, `detail`) and
+`detail_in_groups` (boolean, default `false`: whether `detail` tool activity may be sent for a conversation not recorded as direct).
+`output` is a full replace like the rest of the body (absent = `{}` = every default = today's behaviour), is read on every turn and every
+`History` request (a change applies to the next one), and is returned by GET and LIST with every key filled in. A change is audited as an
+`admin` row on `channel_instance:<id>:output`. A `PUT` leaving `tool_activity_max: detail` with `detail_in_groups: true` carries the warning
+`output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group`.
+
 ### GET /admin/channel-instances/:id
 
 Read. The instance, or `404`.

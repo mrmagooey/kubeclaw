@@ -452,7 +452,7 @@ async fn a_retraction_tombstones_the_stored_message_and_creates_no_turn_no_dedup
     assert_eq!(end.error, None);
     let prompt = serde_json::to_string(&llm.requests().last().unwrap().messages).unwrap();
     assert!(prompt.contains("[message retracted by the sender]") && !prompt.contains("SECRET-1"), "{prompt}");
-    let (rows, _) = kubeclaw_store::conversation::history_page(&pool, "chan-s", "conv-r", None, 50).await.unwrap().unwrap();
+    let (rows, _) = kubeclaw_store::conversation::history_page(&pool, "chan-s", "conv-r", None, 50, kubeclaw_store::ReplyLevel::Narrated).await.unwrap().unwrap();
     assert!(rows.iter().all(|r| !r.content.to_string().contains("SECRET-1")) && rows.iter().all(|r| r.content != serde_json::json!("")), "History omits the retracted row");
 }
 

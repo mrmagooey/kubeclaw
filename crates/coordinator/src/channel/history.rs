@@ -12,6 +12,7 @@ use kubeclaw_store::conversation::HistoryRow;
 use tonic::{Request, Response, Status};
 
 use super::auth;
+use super::registry::ConnectionRegistry;
 
 /// Metadata key naming the instance whose credential is presented.
 pub const INSTANCE_HEADER: &str = "x-kubeclaw-channel-instance";
@@ -147,20 +148,42 @@ pub(super) async fn authenticate<T>(
     }
 }
 
+/// The reply mode `History` applies: the effective reply of the instance's CURRENT session (its declared `Features` and the
+/// instance's `output`, O9); no live session reads as nothing declared. Read per request, not cached. A failed read fails the
+/// request (`Internal`), never a default.
 pub async fn history(
     pool: &sqlx::PgPool,
+    registry: &ConnectionRegistry,
     request: Request<HistoryRequest>,
 ) -> Result<Response<HistoryResponse>, Status> {
     let instance = authenticate(pool, &request, "History").await?;
     let req = request.into_inner();
     let before = parse_cursor(&req.before)?;
     let limit = clamp_limit(req.limit);
+    let (settings, declared) = match super::output::turn_output(pool, registry, &instance, None).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, instance_id = ?instance, "History output settings lookup failed");
+            return Err(Status::internal("history lookup failed"));
+        }
+    };
+    // Only `reply` is used: tool activity, verification, group and cover clamps do not apply to History.
+    let reply = super::output::effective_output(
+        &settings,
+        declared.reply_mode,
+        declared.tool_activity,
+        kubeclaw_store::Verification::AdapterAttested,
+        true,
+        false,
+    )
+    .reply;
     match kubeclaw_store::conversation::history_page(
         pool,
         &instance,
         &req.conversation_ref,
         before,
         limit,
+        reply,
     )
     .await
     {

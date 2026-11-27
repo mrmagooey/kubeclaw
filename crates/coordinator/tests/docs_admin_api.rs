@@ -116,6 +116,9 @@ fn the_reference_states_the_cross_cutting_facts() {
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
         "x-kubeclaw-channel-credential",
         "API keys",
+        "reply_default",
+        "detail_in_groups",
+        "channel_instance:<id>:output",
     ] {
         assert!(doc.contains(needle), "ADMIN-API.md must mention {needle:?}");
     }

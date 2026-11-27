@@ -6,6 +6,7 @@ pub mod gate;
 pub mod history;
 mod inflight;
 pub mod outbox;
+pub mod output;
 pub mod registry;
 pub mod sink;
 
@@ -360,7 +361,7 @@ impl ChannelService for ChannelServiceImpl {
         &self,
         request: Request<HistoryRequest>,
     ) -> Result<Response<HistoryResponse>, Status> {
-        history::history(&self.deps.pool, request).await
+        history::history(&self.deps.pool, &self.registry, request).await
     }
 
     async fn delete_conversation(
@@ -500,13 +501,16 @@ async fn registered_frame(
             return Err(Status::internal("channel verification lookup failed"));
         }
     };
-    // Clamped once: the same value is advertised in `Registered` and stored on the session (`features_for`).
+    // Clamped once and stored on the session (`features_for`): the DECLARED output fields stay as declared, because the effective
+    // reply mode and tool activity are re-resolved every turn from the instance's current `output` (`output::turn_output`).
     let features = effective_features(features, verification);
+    // What `Registered` advertises: the same, plus the effective reply mode and tool activity at this moment (informational).
+    let echoed = output::echo_features(features, &instance.output, verification);
     Ok((
         build_registered(
             instance_id,
             verification.as_db_str(),
-            features,
+            echoed,
             &instance.config,
             ceiling,
         ),
@@ -514,8 +518,9 @@ async fn registered_frame(
     ))
 }
 
-/// The features this session actually gets: what the adapter declared, minus `approvals` where the scheme does not cover
-/// `Inbound.control` (docs/specs/2026-11-20-v2-structured-approvals.md, 3 and 4.4). Every other field is echoed unchanged.
+/// The features stored on the session: what the adapter declared, minus `approvals` where the scheme does not cover
+/// `Inbound.control` (docs/specs/2026-11-20-v2-structured-approvals.md, 3 and 4.4). Every other field is unchanged, including
+/// `reply_mode` and `tool_activity` as DECLARED (the effective values are `output::effective_output`'s, per turn).
 fn effective_features(
     declared: kubeclaw_proto::channel::Features,
     verification: kubeclaw_store::Verification,

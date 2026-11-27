@@ -494,7 +494,7 @@ pub async fn finish_assistant_rows(
     let mut tx = pool.begin().await?;
     for (id, content) in restores {
         sqlx::query(
-            "UPDATE message SET content = $2 WHERE id = $1 AND conversation_id = $3 AND role = 'assistant'",
+            "UPDATE message SET content = $2, delivered_summary = NULL WHERE id = $1 AND conversation_id = $3 AND role = 'assistant'",
         )
         .bind(id)
         .bind(&*scrubbed(content))
@@ -513,6 +513,28 @@ pub async fn finish_assistant_rows(
     .await?;
     tx.commit().await?;
     Ok(id)
+}
+
+/// Records the summary delivered for the final assistant row `message_id` of `conv` (summary reply mode, migration 0085); returns
+/// whether a row was updated. Only an `assistant` row of `conv` that is not retracted is touched.
+pub async fn set_delivered_summary(
+    pool: &PgPool,
+    conv: ConversationId,
+    message_id: i64,
+    summary: &str,
+) -> anyhow::Result<bool> {
+    let summary = scrub_nul_str(summary);
+    let n = sqlx::query(
+        "UPDATE message SET delivered_summary = $3 \
+         WHERE id = $1 AND conversation_id = $2 AND role = 'assistant' AND retracted_at IS NULL",
+    )
+    .bind(message_id)
+    .bind(conv.0)
+    .bind(&*summary)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
 }
 
 /// A6: appends a `user`-role message whose `content` carries at least one
@@ -905,7 +927,7 @@ pub(crate) async fn tombstone_row(
     conv: uuid::Uuid,
     message_id: i64,
 ) -> anyhow::Result<TombstoneCounts> {
-    sqlx::query("UPDATE message SET content = '\"\"'::jsonb, retracted_at = now() WHERE id = $1 AND conversation_id = $2")
+    sqlx::query("UPDATE message SET content = '\"\"'::jsonb, delivered_summary = NULL, retracted_at = now() WHERE id = $1 AND conversation_id = $2")
         .bind(message_id)
         .bind(conv)
         .execute(&mut **tx)
@@ -1080,28 +1102,42 @@ pub struct HistoryRow {
 /// `before` (a message id) when given. `None` = no such conversation FOR THIS INSTANCE (another instance's conversation with the
 /// same ref is indistinguishable from a missing one). Returns at most `limit` rows plus whether older ones remain. Tool rows are
 /// never returned, nor are assistant rows with no text (a tool-call-only turn step).
+///
+/// `reply` is the requesting session's effective reply mode (docs/specs/2026-11-27-v2-channel-output.md O9), applied in SQL:
+/// `Narrated` changes nothing; `Final` also omits assistant rows holding `tool_use` blocks (a call that ended in tool use, with
+/// or without text, including covered-turn rows restored with their text); `Summary` omits those too, returns each remaining
+/// assistant row's `delivered_summary` as its content, and omits a final row that has none (fail closed: never its full text).
 pub async fn history_page(
     pool: &PgPool,
     channel_instance: &str,
     conversation_ref: &str,
     before: Option<i64>,
     limit: u32,
+    reply: crate::ReplyLevel,
 ) -> anyhow::Result<Option<(Vec<HistoryRow>, bool)>> {
     let Some(conv) = load_conversation(pool, channel_instance, conversation_ref).await? else {
         return Ok(None);
     };
+    let hide_interim = reply != crate::ReplyLevel::Narrated;
+    let summary = reply == crate::ReplyLevel::Summary;
     let rows: Vec<(i64, String, serde_json::Value, i64, Option<String>)> = sqlx::query_as(
-        "SELECT id, role, content, (extract(epoch FROM created_at) * 1000)::bigint, native_identity \
+        "SELECT id, role, \
+                CASE WHEN $5 AND role = 'assistant' THEN to_jsonb(delivered_summary) ELSE content END, \
+                (extract(epoch FROM created_at) * 1000)::bigint, native_identity \
          FROM message \
          WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2) AND retracted_at IS NULL \
            AND (role = 'user' \
                 OR (role = 'assistant' AND (jsonb_typeof(content) = 'string' \
-                                            OR content @> '[{\"type\": \"text\"}]'::jsonb))) \
+                                            OR content @> '[{\"type\": \"text\"}]'::jsonb) \
+                    AND (NOT $4 OR (NOT (jsonb_typeof(content) = 'array' AND content @> '[{\"type\": \"tool_use\"}]'::jsonb) \
+                                    AND (NOT $5 OR delivered_summary IS NOT NULL))))) \
          ORDER BY id DESC LIMIT $3",
     )
     .bind(conv.0)
     .bind(before)
     .bind(i64::from(limit) + 1)
+    .bind(hide_interim)
+    .bind(summary)
     .fetch_all(pool)
     .await?;
     let more = rows.len() > limit as usize;
