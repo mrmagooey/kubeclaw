@@ -1264,8 +1264,9 @@ impl AgentLimits {
 pub const INHERITED_THINKING_WARNING: &str =
     "this profile inherits a thinking budget that does not fit its max_output_tokens; its runs will not think";
 
-/// A profile's effective output limit exactly as a run computes it: its own `max_output_tokens` (when a valid positive
-/// integer) min the deployment limit, else the deployment limit. The one helper behind validation and the put-time warning.
+/// A profile's effective output limit from its validated `max_output_tokens` (a positive integer or absent): that value min the deployment
+/// limit, else the deployment limit. For valid input this equals the run's rule (`max_output_tokens.map_or(deployment, |n| n.min(deployment))`);
+/// an invalid value (reported on its own field) falls back to the deployment limit. The one helper behind validation and the put-time warning.
 fn effective_max_output_tokens(own: Option<i64>, deployment: u32) -> u32 {
     own.and_then(|n| u32::try_from(n).ok()).filter(|n| *n >= 1).map_or(deployment, |n| n.min(deployment))
 }

@@ -34,23 +34,6 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// The deployment thinking budget of every instance built while it is set (0 = none); the test holds `Think` for its whole run.
-static DEPLOY_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static THINK_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-struct Think;
-impl Think {
-    fn set(n: u32) -> Think {
-        DEPLOY_BUDGET.store(n, std::sync::atomic::Ordering::SeqCst);
-        Think
-    }
-}
-impl Drop for Think {
-    fn drop(&mut self) {
-        DEPLOY_BUDGET.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 const START: &str = "kubeclaw/start_agent";
 const WAIT: Duration = Duration::from_secs(30);
 const GUARD_URL: &str = "http://guard.test/mcp";
@@ -218,7 +201,6 @@ async fn instance_holding(pool: &PgPool, router: Arc<Router>, ttl: Duration, gua
     let turns = Arc::new(TurnControl::default().with_agent_run_approval(ttl));
     let mut d = rich_deps(pool.clone(), router.clone(), cap.clone(), Arc::new(Sink::default()));
     d.jobs = jobs.clone();
-    d.thinking_budget = Some(DEPLOY_BUDGET.load(std::sync::atomic::Ordering::SeqCst)).filter(|n| *n > 0);
     d.turn_control = turns.clone();
     d.background = Arc::new(BackgroundJobs::new(BackgroundConfig {
         poll_interval: Duration::from_millis(25),
@@ -1238,12 +1220,14 @@ async fn a_changed_template_between_park_and_resume_refuses_the_old_approval() {
 /// sends it back unchanged, with the run's budget, together with the approved call's real result.
 #[tokio::test]
 async fn a_parked_approval_resume_keeps_the_signed_thinking_block() {
-    let _l = THINK_LOCK.lock().await;
-    let _t = Think::set(2000);
     let block = json!({"type": "thinking", "thinking": "secret-thought-P1", "signature": "P1"});
     let Script::Events(mut first) = park_batch("x@y") else { unreachable!() };
     first.insert(0, StreamEvent::ThinkingBlock(block.clone()));
-    let w = world("rs_think", vec![Script::Events(first), text("REPORT")], Duration::from_secs(3600), 0).await;
+    // The run is still `pending` after the parent turn: give this instance's own deps the budget, then claim it.
+    let mut w = world_unparked("rs_think", vec![Script::Events(first), text("REPORT")], Duration::from_secs(3600), 0, None).await;
+    Arc::get_mut(&mut w.a.deps).expect("no other holder of the deps").thinking_budget = Some(2000);
+    pass(&w.a).await;
+    wait_status(&w.pool, "waiting").await;
     let rows = stored(&w.pool).await;
     assert_eq!(rows[0].2[0], block, "the parked step's assistant row leads with the thinking block: {rows:?}");
     let (id, sha) = the_request(&w.pool).await;

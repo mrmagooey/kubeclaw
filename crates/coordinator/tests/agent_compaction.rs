@@ -34,22 +34,6 @@ const POLL: Duration = Duration::from_millis(25);
 /// Run metrics are process-global: every test takes this lock and asserts deltas.
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The deployment thinking budget of every instance built while it is set (0 = none). Tests take SERIAL first; `Budget` resets it.
-static DEPLOY_BUDGET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-struct Budget;
-impl Budget {
-    fn set(n: u32) -> Budget {
-        DEPLOY_BUDGET.store(n, std::sync::atomic::Ordering::SeqCst);
-        Budget
-    }
-}
-impl Drop for Budget {
-    fn drop(&mut self) {
-        DEPLOY_BUDGET.store(0, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 enum Turn {
     Events(Vec<StreamEvent>),
     /// Answers `events` after the gate is signalled.
@@ -191,7 +175,6 @@ fn instance(pool: &PgPool, router: Arc<Router>) -> Arc<TurnDeps> {
 fn instance_with(pool: &PgPool, router: Arc<Router>, jobs: HashMap<String, JobResult>) -> Arc<TurnDeps> {
     let mut deps = rich_deps(pool.clone(), router, Arc::new(FakeCapability::new(vec![], Default::default())), Arc::new(RecordingSink::default()));
     deps.jobs = Arc::new(FakeJobRunner::new(jobs));
-    deps.thinking_budget = Some(DEPLOY_BUDGET.load(std::sync::atomic::Ordering::SeqCst)).filter(|n| *n > 0);
     deps.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(BackgroundConfig {
         poll_interval: POLL,
         agent_run_lease: Duration::from_secs(60),
@@ -729,11 +712,11 @@ fn thinking_blocks_in(req: &CompletionRequest) -> usize {
 #[tokio::test]
 async fn compaction_in_a_thinking_run_sizes_the_tail_live_and_feeds_the_summariser_without_thinking() {
     let _s = SERIAL.lock().await;
-    let _b = Budget::set(2000);
     let (t1, _) = think_call("r1", "S1", 120_000, None);
     let (t2, _) = think_call("r2", "S2", 120_000, None);
     let (t3, b3) = think_call("r3", "S3", 120_000, OVER);
-    let w = world_unclaimed(false, vec![t1, t2, t3, text("DONE")], vec![text("SUMMARY-ONE")]).await;
+    let mut w = world_unclaimed(false, vec![t1, t2, t3, text("DONE")], vec![text("SUMMARY-ONE")]).await;
+    Arc::get_mut(&mut w.deps).expect("no other holder of the deps").thinking_budget = Some(2000);
     go(&w).await;
 
     let runs = w.router.runs();
@@ -749,4 +732,28 @@ async fn compaction_in_a_thinking_run_sizes_the_tail_live_and_feeds_the_summaris
     assert_eq!(runs[3].messages[1].content, framed("SUMMARY-ONE"));
     let r = row(&w.pool).await;
     assert_eq!(r.status, "completed", "{r:?}");
+}
+
+/// A second compaction of a thinking run that already has a summary: the summariser gets the first summary and the stripped fold, and the
+/// kept pair still replays its signed block with the budget.
+#[tokio::test]
+async fn a_second_compaction_of_a_thinking_run_keeps_the_last_pairs_signed_block() {
+    let _s = SERIAL.lock().await;
+    let (t1, _) = think_call("r1", "S1", 100, None);
+    let (t2, _) = think_call("r2", "S2", 100, OVER);
+    let (t3, b3) = think_call("r3", "S3", 100, OVER);
+    let mut w = world_unclaimed(false, vec![t1, t2, t3, text("DONE")], vec![text("SUMMARY-ONE"), text("SUMMARY-TWO")]).await;
+    Arc::get_mut(&mut w.deps).expect("no other holder of the deps").thinking_budget = Some(2000);
+    go(&w).await;
+
+    let runs = w.router.runs();
+    assert_eq!(runs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2000); 4]);
+    let sums = w.router.sums();
+    assert_eq!(sums.len(), 2);
+    assert!(sums.iter().all(|s| s.thinking_budget.is_none() && thinking_blocks_in(s) == 0), "no summariser call sees or asks for thinking");
+    assert_eq!(sums[1].messages[0].content, framed("SUMMARY-ONE"));
+    assert_eq!(shape(&runs[3]), ["User:text", "User:text", "Assistant:thinking:", "Tool:tool_result:r3"]);
+    assert_eq!(runs[3].messages[1].content, framed("SUMMARY-TWO"));
+    assert_eq!(runs[3].messages[2].content[0], b3, "the kept pair replays its signed block unchanged");
+    assert_eq!(row(&w.pool).await.status, "completed");
 }

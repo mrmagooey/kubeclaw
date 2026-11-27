@@ -445,9 +445,14 @@ fn decode_sse_event(
                 None => return Ok(None),
                 Some(BlockState::Tool(state)) => state,
                 // only a complete block is ever emitted: an unsigned / empty one is dropped silently
-                // a NUL anywhere in a block cannot survive the transcript's NUL scrub unchanged, so such a block is dropped too
+                // A NUL anywhere in a block cannot survive the transcript's NUL scrub unchanged, so such a block is dropped too. Thinking
+                // comes once at the start of each call (no interleaved-thinking header is sent), so the dropped block leaves the row without
+                // a leading thinking block and the loop's next call falls back to no thinking (`loop_has_thinking`).
                 Some(BlockState::Thinking(st)) => {
                     let nul = st.text.contains('\0') || st.signature.contains('\0');
+                    if nul {
+                        tracing::warn!(block = "thinking", "dropped a thinking block carrying a NUL character");
+                    }
                     return Ok((!st.signature.is_empty() && !nul).then(|| {
                         StreamEvent::ThinkingBlock(serde_json::json!({
                             "type": "thinking", "thinking": st.text, "signature": st.signature
@@ -455,6 +460,9 @@ fn decode_sse_event(
                     }));
                 }
                 Some(BlockState::Redacted(data)) => {
+                    if data.contains('\0') {
+                        tracing::warn!(block = "redacted_thinking", "dropped a redacted thinking block carrying a NUL character");
+                    }
                     return Ok((!data.is_empty() && !data.contains('\0')).then(|| {
                         StreamEvent::ThinkingBlock(
                             serde_json::json!({"type": "redacted_thinking", "data": data}),

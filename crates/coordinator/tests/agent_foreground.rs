@@ -1393,3 +1393,24 @@ async fn the_final_report_call_never_thinks_and_is_sent_without_the_loops_thinki
     let seen = parent_saw(&w, "c1");
     assert!(seen.ends_with("\nFINAL-REPORT") && !seen.contains("secret-thought"), "{seen}");
 }
+
+/// A cut call drops its tool calls and appends the marker, so the run ends on that row (its thinking is kept in the row, which a completed
+/// run then discards): the tool never runs, the report is the text with the marker, and no thinking leaks into it.
+#[tokio::test]
+async fn an_output_cut_during_a_thinking_call_drops_the_calls_and_leaks_no_thinking() {
+    let cut = vec![
+        think("S1"),
+        StreamEvent::ThinkingDelta("never-shown-delta".into()),
+        StreamEvent::TextDelta("partial".into()),
+        StreamEvent::ToolCall { id: "r1".into(), name: "http_get".into(), arguments: json!({}) },
+        StreamEvent::End { stop_reason: "max_tokens".into() },
+    ];
+    let w = thinking_world(Some(2000), None, None, vec![cut]).await;
+    assert_eq!(w.jobs.received().len(), 0, "the cut call's tool never ran");
+    assert_eq!(budgets(&w), vec![Some(2000)]);
+    let row = the_run(&w.pool).await;
+    assert_eq!(row.status, "completed");
+    let seen = parent_saw(&w, "c1");
+    assert!(seen.contains("partial") && seen.len() > header(row.id, "completed", 1, 0).len() + "\npartial".len(), "marker present: {seen}");
+    assert!(!seen.contains("secret-thought") && !seen.contains("never-shown-delta"), "{seen}");
+}
