@@ -131,7 +131,7 @@ pub(super) async fn resolve(
     {
         Ok(v) => v,
         Err(error) => {
-            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the verification scheme failed; tool activity detail is lowered to status");
+            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the verification scheme failed; tool activity detail and thinking are lowered");
             Verification::None
         }
     };
@@ -144,7 +144,7 @@ pub(super) async fn resolve(
     {
         Ok(kind) => kind.flatten() == Some(1),
         Err(error) => {
-            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the conversation kind failed; tool activity detail is lowered to status");
+            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the conversation kind failed; tool activity detail and thinking are lowered");
             false
         }
     };

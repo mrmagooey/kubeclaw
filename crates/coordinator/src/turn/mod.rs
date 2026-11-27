@@ -4302,6 +4302,8 @@ async fn run_turn_body(
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
     for iteration in 0..MAX_TURN_ITERATIONS {
         // Tool batches are numbered from 1: the iteration that produced the batch (notice positions, 9.2 of the parallel tool calls spec).
+        // This is also the T7 `ThinkingDelta.model_call`: exactly one `complete()` per iteration, and a call without thinking
+        // (fallback) still consumes its number.
         let batch_no = u32::try_from(iteration + 1).unwrap_or(u32::MAX - 1);
         // Step 8: LLM call via `LlmProvider`. Credentials are stamped by
         // the broker inside the provider impl (Task 3); this loop never

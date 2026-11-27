@@ -141,7 +141,9 @@ enum ThinkingLevel {
 message ThinkingDelta {
   string turn_id = 1;
   string conversation_ref = 2;
-  // 1-based index of the model call within the turn (a tool loop makes several).
+  // 1-based index of the model call within the turn (a tool loop makes several). Every model call of the main loop, including one
+  // made without thinking (a fallback call), consumes a number, so the numbers a turn shows may skip. Frames dropped under
+  // back-pressure leave gaps in the frames of a call; key on `model_call`, never on counting frames.
   uint32 model_call = 3;
   string text_delta = 4;
   bool redacted = 5;
