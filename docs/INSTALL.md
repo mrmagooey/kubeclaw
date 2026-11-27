@@ -2923,7 +2923,7 @@ separate switches, and both default to off.
   `KUBECLAW_MODEL` (or the provider's model behind it) while a tool loop is in progress, across a restart, can make the provider reject the
   replayed blocks: that turn fails like a provider error and the next user turn starts a fresh loop.
 - **Where it applies.** Only the main turn loop thinks. Compaction, the reply summary and subagent runs never do. A turn that has no user
-  message (a task-result or other delivery) and any call after a loop lost its thinking (thinking was off earlier in the loop, or a restart)
+  message (a task-result or other delivery) and any call after a loop lost its thinking (thinking was off earlier in the loop, or a call produced no thinking)
   is made without thinking and says nothing about it.
 - **Showing it: `output.thinking_max`** on the channel instance (`none` default, `stream`; ADMIN-API "Channel instances"). An adapter that
   declares `Features.thinking` then receives live `ThinkingDelta` frames, only on an instance whose verification is not `none`, only in a
