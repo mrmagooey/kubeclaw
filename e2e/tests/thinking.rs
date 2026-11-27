@@ -12,7 +12,7 @@
 // One test function runs the scenarios in sequence so the coordinator restarts twice in total, not twice per scenario:
 // (a) an `adapter_attested` instance (type `http-attested`) with `output.thinking_max = stream`, a channel-http declaring `stream` and
 // a DIRECT conversation receives `thinking` SSE events for a `THINK:` turn (and one redacted frame for `REDACTED_THINK|`), none of the
-// text in the reply or in History; (b) a GROUP conversation gets none; (c) an adapter declaring nothing gets none; (d) an unverified
+// text in the reply or in History; (b) the group clamp is integration-pinned only (the e2e deployment refuses group turns before the model); (c) an adapter declaring nothing gets none; (d) an unverified
 // instance gets none; (e) a `THINK:` + tool-call turn completes and its reply arrives (frames for model call 1 only), History without
 // thinking text; (f) an instance whose `output` sets no `thinking_max` (the default `none`) gets none though it declared `stream`.
 //
@@ -316,10 +316,9 @@ fn thinking_frames_follow_the_operator_cap_the_declaration_and_the_clamps() -> R
         let history = env.history(&conv)?;
         assert_no_thinking_text_outside_frames(&events, &history, "plan the http call");
 
-        // (b) a group conversation: thinking_in_groups is off by default.
-        let (_conv, events) = env.turn("THINK:group thoughts|hello", Some("group"))?;
-        assert!(thinking(&events).is_empty(), "no thinking in a group by default: {events:?}");
-        assert_eq!(done_text(&events)?, "echo: hello");
+        // (b) the group clamp is not asserted here: the e2e deployment refuses group conversations before any model call
+        // (`group_tools_disabled`), so a group turn cannot show it; it is integration-pinned in
+        // crates/coordinator/tests/channel_output_turn.rs (thinking_in_groups lifts only the group clamp).
     }
 
     // (c) the adapter declares nothing: the operator cap alone sends nothing.
