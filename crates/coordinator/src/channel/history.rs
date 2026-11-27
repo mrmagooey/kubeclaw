@@ -255,6 +255,18 @@ mod tests {
         assert_eq!(text_of(&json!({"x": 1})), "");
     }
 
+    /// Docs/specs/2026-11-27-v2-thinking.md T5: a stored assistant row may lead with signed thinking blocks; History never shows them.
+    #[test]
+    fn thinking_blocks_are_never_part_of_the_text() {
+        let blocks = json!([
+            {"type": "thinking", "thinking": "private", "signature": "SIG"},
+            {"type": "redacted_thinking", "data": "ENC"},
+            {"type": "text", "text": "answer"}
+        ]);
+        assert_eq!(text_of(&blocks), "answer");
+        assert_eq!(text_of(&json!([{"type": "thinking", "thinking": "only", "signature": "S"}])), "");
+    }
+
     #[test]
     fn attachments_are_read_from_reference_blocks() {
         let sha = "a".repeat(64);

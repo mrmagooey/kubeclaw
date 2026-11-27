@@ -1,8 +1,10 @@
 //! Effective channel output (docs/specs/2026-11-27-v2-channel-output.md, O3, O4, O4a): what a turn may deliver, from the
 //! operator's caps on the instance (`kubeclaw_store::OutputSettings`) and what the session's adapter declared in `Features`.
 
-use kubeclaw_proto::channel::{Features, ReplyMode, ToolActivityLevel};
-use kubeclaw_store::{OutputSettings, ReplyLevel, ToolLevel, Verification};
+use kubeclaw_proto::channel::{
+    Features, ReplyMode, ThinkingLevel as DeclaredThinking, ToolActivityLevel,
+};
+use kubeclaw_store::{OutputSettings, ReplyLevel, ThinkingLevel, ToolLevel, Verification};
 
 use super::registry::{ConnectionRegistry, SessionId};
 
@@ -15,6 +17,34 @@ pub struct EffectiveOutput {
     pub reply_ceiling: ReplyLevel,
     /// The tool activity level to report (after every clamp).
     pub tool_activity: ToolLevel,
+    /// Whether thinking frames are sent (T6). Always `false` out of [`effective_output`]; the turn layer sets it from
+    /// [`effective_thinking`] once it knows the verification and the conversation kind.
+    pub thinking: bool,
+}
+
+/// A declared `Features.thinking` number: unknown numbers read as none (T6).
+pub(crate) fn declared_thinking(raw: i32) -> ThinkingLevel {
+    match DeclaredThinking::try_from(raw) {
+        Ok(DeclaredThinking::ThinkingStream) => ThinkingLevel::Stream,
+        Ok(DeclaredThinking::ThinkingUnspecified) | Err(_) => ThinkingLevel::None,
+    }
+}
+
+/// T6, pure: thinking frames are sent only when the adapter declared STREAM AND the operator's `thinking_max` is `stream` AND the
+/// instance's verification is not `none` AND (the conversation is recorded as DIRECT OR `thinking_in_groups`) AND the turn is not
+/// covered by a reply hook. Independent of the reply mode.
+pub fn effective_thinking(
+    settings: &OutputSettings,
+    declared_thinking_level: i32,
+    verification: Verification,
+    conversation_is_direct: bool,
+    covered: bool,
+) -> bool {
+    declared_thinking(declared_thinking_level) == ThinkingLevel::Stream
+        && settings.thinking_max == ThinkingLevel::Stream
+        && verification != Verification::None
+        && (conversation_is_direct || settings.thinking_in_groups)
+        && !covered
 }
 
 /// A declared `Features.reply_mode` number: `None` for UNSPECIFIED and for every number this build does not know (O3).
@@ -64,6 +94,7 @@ pub fn effective_output(
         reply,
         reply_ceiling: settings.reply_max,
         tool_activity,
+        thinking: false,
     }
 }
 
@@ -112,9 +143,15 @@ pub fn echo_features(
         ToolLevel::Status => ToolActivityLevel::ToolActivityStatus,
         ToolLevel::Detail => ToolActivityLevel::ToolActivityDetail,
     };
+    let thinking = if effective_thinking(settings, declared.thinking, verification, true, false) {
+        DeclaredThinking::ThinkingStream
+    } else {
+        DeclaredThinking::ThinkingUnspecified
+    };
     Features {
         reply_mode: reply_mode as i32,
         tool_activity: tool_activity as i32,
+        thinking: thinking as i32,
         ..declared
     }
 }
@@ -148,6 +185,7 @@ mod tests {
             reply_default: default,
             tool_activity_max: tool,
             detail_in_groups: groups,
+            ..Default::default()
         }
     }
     const NARR: i32 = ReplyMode::Narrated as i32;
@@ -169,7 +207,8 @@ mod tests {
             EffectiveOutput {
                 reply: Narrated,
                 reply_ceiling: Narrated,
-                tool_activity: ToolLevel::None
+                tool_activity: ToolLevel::None,
+                thinking: false
             }
         );
     }
@@ -321,5 +360,84 @@ mod tests {
             Verification::None,
         );
         assert_eq!(u.tool_activity, ST);
+    }
+
+    #[test]
+    fn thinking_needs_every_condition() {
+        const STREAM: i32 = DeclaredThinking::ThinkingStream as i32;
+        let on = OutputSettings {
+            thinking_max: ThinkingLevel::Stream,
+            ..Default::default()
+        };
+        let go = |set: &OutputSettings, d, v, direct, covered| {
+            effective_thinking(set, d, v, direct, covered)
+        };
+        assert!(go(&on, STREAM, V, true, false));
+        assert!(!go(&on, 0, V, true, false), "undeclared");
+        assert!(!go(&on, 99, V, true, false), "unknown number");
+        assert!(
+            !go(&OutputSettings::default(), STREAM, V, true, false),
+            "cap none"
+        );
+        assert!(
+            !go(&on, STREAM, Verification::None, true, false),
+            "unverified"
+        );
+        assert!(
+            !go(&on, STREAM, V, false, false),
+            "group without thinking_in_groups"
+        );
+        assert!(!go(&on, STREAM, V, true, true), "covered");
+        let groups = OutputSettings {
+            thinking_in_groups: true,
+            ..on
+        };
+        assert!(go(&groups, STREAM, V, false, false));
+        assert!(!go(&groups, STREAM, V, false, true));
+        assert!(!go(&groups, STREAM, Verification::None, false, false));
+        // independent of the reply mode
+        let narrow = OutputSettings {
+            reply_max: ReplyLevel::Summary,
+            reply_default: ReplyLevel::Summary,
+            ..on
+        };
+        assert!(go(&narrow, STREAM, V, true, false));
+    }
+
+    #[test]
+    fn thinking_echo_is_effective_and_default_echo_unchanged() {
+        const STREAM: i32 = DeclaredThinking::ThinkingStream as i32;
+        let declared = Features {
+            thinking: STREAM,
+            ..Default::default()
+        };
+        // cap none: echoed as UNSPECIFIED
+        assert_eq!(
+            echo_features(declared, &OutputSettings::default(), V).thinking,
+            0
+        );
+        let on = OutputSettings {
+            thinking_max: ThinkingLevel::Stream,
+            ..Default::default()
+        };
+        assert_eq!(echo_features(declared, &on, V).thinking, STREAM);
+        assert_eq!(echo_features(declared, &on, Verification::None).thinking, 0);
+        assert_eq!(echo_features(Features::default(), &on, V).thinking, 0);
+        assert_eq!(
+            echo_features(Features::default(), &OutputSettings::default(), V),
+            Features::default()
+        );
+        assert_eq!(
+            echo_features(
+                Features {
+                    thinking: 99,
+                    ..Default::default()
+                },
+                &on,
+                V
+            )
+            .thinking,
+            0
+        );
     }
 }

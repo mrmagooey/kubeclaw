@@ -2066,6 +2066,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_TURN_MAX_SECONDS` | `3600` | Wall-clock bound of one turn, `1..=604800`, digits only ("Operating turn control (G5a)"). | all |
 | `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
 | `KUBECLAW_MAX_OUTPUT_TOKENS` | `4096` | Output limit per model call on a turn; minimum `256`, maximum the smaller of `128000` and a quarter of `KUBECLAW_CONTEXT_WINDOW_TOKENS`; anything else stops the coordinator at startup. The summary call and the gateway caps are separate. | all |
+| `KUBECLAW_THINKING_BUDGET_TOKENS` | unset (off) | Opt-in model thinking on the turn loop's model calls: unset or `0` is off; otherwise at least `1024` and below `KUBECLAW_MAX_OUTPUT_TOKENS` (thinking counts toward that limit), anything else stops the coordinator at startup. The configured model must support thinking (an upstream rejection fails the turn like any provider error). Compaction, the reply summary and subagent runs never think. Thinking is billed as output tokens. Showing it to a channel is a separate, per-instance switch (`output.thinking_max`); see "Operating thinking". | all |
 | `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` | `5242880` | Opt-in large attachment tier: bodies above 5 MiB are accepted up to this many bytes (range `5242880..=67108864`; unset or `5242880` keeps the tier off). See "Large attachments". | all |
 | `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own (precedence: instance prompt, else the deployment default, else none). Blank counts as unset; at most `32768` bytes, longer stops the coordinator at startup (it is never truncated). See "Operator system prompt". | all |
 | `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
@@ -2905,6 +2906,33 @@ receive of a turn's output. The default `{}` is today's behaviour, and an adapte
   `kubeclaw_reply_summary_total` (see "Metrics"): a rising non-`ok` rate means summaries are not being produced.
 - A stored `output` this build cannot read is treated as the most restrictive setting and logged at error; change it through the API, not the
   database. Omitting `output` on a `PUT` resets it to the defaults (the response warns when it was not already the defaults).
+
+## Operating thinking
+
+Spec: `docs/specs/2026-11-27-v2-thinking.md`; adapter side: `docs/channel-adapter-guide.md` section 6c. Generating thinking and showing it are two
+separate switches, and both default to off.
+
+- **Generating: `KUBECLAW_THINKING_BUDGET_TOKENS`.** Set it on the coordinator to turn thinking on for the turn loop's model calls (unset or `0`
+  is off). The value is the token budget the model may think with: at least `1024`, and **below `KUBECLAW_MAX_OUTPUT_TOKENS`**, otherwise the
+  coordinator refuses to start. Thinking counts toward the output limit, so **raise `KUBECLAW_MAX_OUTPUT_TOKENS` well above the budget** (for
+  example a `4096` budget with a `16384` limit): a call cut off while it is still thinking has no room for its reply or tool calls and goes
+  through the usual output-limit path (the marker). The model you configure must support thinking; a provider rejection fails the turn like any
+  other provider error. **Thinking costs money**: the thinking tokens are billed as output tokens on every model call of every turn, and the
+  stored thinking blocks are sent back on each later call of the same tool loop (older loops' thinking is dropped from requests).
+- **Signatures are model-bound.** Thinking blocks are stored with the provider's signature so a tool loop can continue. Changing
+  `KUBECLAW_MODEL` (or the provider's model behind it) while a tool loop is in progress, across a restart, can make the provider reject the
+  replayed blocks: that turn fails like a provider error and the next user turn starts a fresh loop.
+- **Where it applies.** Only the main turn loop thinks. Compaction, the reply summary and subagent runs never do. A turn that has no user
+  message (a task-result or other delivery) and any call after a loop lost its thinking (thinking was off earlier in the loop, or a call produced no thinking)
+  is made without thinking and says nothing about it.
+- **Showing it: `output.thinking_max`** on the channel instance (`none` default, `stream`; ADMIN-API "Channel instances"). An adapter that
+  declares `Features.thinking` then receives live `ThinkingDelta` frames, only on an instance whose verification is not `none`, only in a
+  conversation recorded as direct (unless `output.thinking_in_groups` is `true`), and never on a turn covered by a reply hook (thinking would
+  leave before the guard's verdict). Frames are live-only: never stored, replayed, or part of `History` or the reply. **Thinking can quote the
+  system prompt, tool results and other participants' messages**, and the coordinator does not scrub it: enable `thinking_in_groups` only where
+  every member may read all of that (the admin API warns when you do).
+- Thinking never reaches reply text, hooks, the audit log, log fields or metrics (token counts only), and erasing a conversation or user deletes
+  the rows that hold it.
 
 ## Metrics
 

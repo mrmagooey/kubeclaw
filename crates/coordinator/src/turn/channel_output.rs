@@ -8,12 +8,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use futures::StreamExt;
-use kubeclaw_proto::channel::{ToolActivityEvent, ToolActivityPhase};
+use kubeclaw_proto::channel::{ThinkingDelta, ToolActivityEvent, ToolActivityPhase};
 use kubeclaw_store::{ReplyLevel, ToolLevel, Verification};
 
 use super::failure::FailureCode;
 use super::{context, TurnContext, TurnDeps, TurnTrail, OUTPUT_LIMIT_MARKER};
-use crate::channel::output::{effective_output, EffectiveOutput};
+use crate::channel::output::{effective_output, effective_thinking, EffectiveOutput};
 use crate::llm::{CompletionRequest, Message, Role, StreamEvent};
 
 /// The summary call's own time limit (O6); the turn deadline, which drops the whole body, still applies on top of it.
@@ -113,7 +113,17 @@ pub(super) async fn resolve(
         true,
         covered,
     );
-    if first.tool_activity != ToolLevel::Detail {
+    // Thinking frames: only a declared STREAM under an operator cap of `stream` on an uncovered turn can be in force at all (the
+    // verification and the conversation kind can only lower it), so those are read only then.
+    let thinking_possible = !covered
+        && effective_thinking(
+            &settings,
+            declared.thinking,
+            Verification::AdapterAttested,
+            true,
+            false,
+        );
+    if first.tool_activity != ToolLevel::Detail && !thinking_possible {
         return Ok(first);
     }
     let verification = match kubeclaw_store::channel_verification(&deps.pool, &ctx.channel_instance)
@@ -121,7 +131,7 @@ pub(super) async fn resolve(
     {
         Ok(v) => v,
         Err(error) => {
-            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the verification scheme failed; tool activity detail is lowered to status");
+            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the verification scheme failed; tool activity detail and thinking are lowered");
             Verification::None
         }
     };
@@ -134,18 +144,42 @@ pub(super) async fn resolve(
     {
         Ok(kind) => kind.flatten() == Some(1),
         Err(error) => {
-            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the conversation kind failed; tool activity detail is lowered to status");
+            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the conversation kind failed; tool activity detail and thinking are lowered");
             false
         }
     };
-    Ok(effective_output(
+    let mut eff = effective_output(
         &settings,
         declared.reply_mode,
         declared.tool_activity,
         verification,
         direct,
         covered,
-    ))
+    );
+    eff.thinking = effective_thinking(&settings, declared.thinking, verification, direct, covered);
+    Ok(eff)
+}
+
+/// Per turn, only when the effective level is `stream`: sends the live-only `ThinkingDelta` frames (T7). A session that re-declared
+/// lower mid-turn simply stops receiving them (the sink re-checks).
+pub(super) struct ThinkingFrames;
+
+impl ThinkingFrames {
+    pub(super) fn new(eff: &EffectiveOutput) -> Option<Self> {
+        eff.thinking.then_some(ThinkingFrames)
+    }
+
+    /// One frame: a thinking delta (`redacted` false) or a redacted block (`redacted` true, empty text). `model_call` is 1-based.
+    pub(super) async fn send(&self, deps: &TurnDeps, ctx: &TurnContext, model_call: u32, text: &str, redacted: bool) {
+        let frame = ThinkingDelta {
+            turn_id: ctx.turn_id.0.clone(),
+            conversation_ref: ctx.conversation_ref.clone(),
+            model_call,
+            text_delta: text.to_string(),
+            redacted,
+        };
+        deps.outbound.send_thinking(&ctx.turn_id.0, frame).await;
+    }
 }
 
 /// What the turn hands on: the End text, and (reply mode `summary` only) the text stored as the final row's `delivered_summary`.
@@ -548,6 +582,7 @@ async fn summarise(
         }],
         tools: vec![],
         max_tokens: deps.max_output_tokens.min(SUMMARY_MAX_TOKENS),
+        thinking_budget: None,
     };
     let call = async {
         let mut stream = deps.llm.complete(req).await?;

@@ -469,7 +469,7 @@ mod tests {
             asst_tools(2, &["a"]),
             tool_row(3, "a", &full_result("r")),
         ];
-        let (rendered, elided) = context::render(&msgs, 64_000);
+        let (rendered, elided) = context::render(&msgs, 64_000, false);
         assert_eq!(elided[2], None, "a lone 24 000-character result plus its envelope fits W/8 = 32 000 characters");
         assert_eq!(rendered[2].content, msgs[2].content, "and is delivered whole");
         assert!(context::extract_text(&msgs[2]).unwrap().contains(&"r".repeat(24_000)));
@@ -483,7 +483,7 @@ mod tests {
             tool_row(3, "a", &full_result("r")),
             tool_row(4, "b", &full_result("s")),
         ];
-        let (rendered, elided) = context::render(&msgs, 64_000);
+        let (rendered, elided) = context::render(&msgs, 64_000, false);
         assert_eq!(elided[2], Some(3));
         assert_eq!(elided[3], Some(4));
         assert!(rendered[2].content[0]["content"].as_str().unwrap().contains("chars elided; full content retained as message 3"));

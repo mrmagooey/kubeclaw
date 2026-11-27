@@ -19,14 +19,15 @@ impl HeldRows {
     }
 }
 
-/// `content` with only its `tool_use` blocks (the text block omitted); `[]` when `content` is not a block array.
+/// `content` with only its `tool_use` blocks and thinking blocks (the text block omitted; thinking is never delivered but the loop
+/// needs it to continue); `[]` when `content` is not a block array.
 pub fn tool_use_only(content: &Value) -> Value {
     Value::Array(
         content
             .as_array()
             .map(|b| {
                 b.iter()
-                    .filter(|x| x["type"] == "tool_use")
+                    .filter(|x| x["type"] == "tool_use" || super::context::is_thinking_block(x))
                     .cloned()
                     .collect()
             })
@@ -103,6 +104,17 @@ mod tests {
         assert_eq!(
             tool_use_only(&json!([{"type": "text", "text": "only text"}])),
             json!([])
+        );
+    }
+
+    #[test]
+    fn tool_use_only_keeps_thinking_blocks_with_the_tool_use_blocks() {
+        let c = json!([{"type": "thinking", "thinking": "t", "signature": "S"}, {"type": "redacted_thinking", "data": "D"},
+                       {"type": "text", "text": "x"}, {"type": "tool_use", "id": "a", "name": "t", "input": {}}]);
+        assert_eq!(
+            tool_use_only(&c),
+            json!([{"type": "thinking", "thinking": "t", "signature": "S"}, {"type": "redacted_thinking", "data": "D"},
+                   {"type": "tool_use", "id": "a", "name": "t", "input": {}}])
         );
     }
 

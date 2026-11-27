@@ -57,6 +57,9 @@ pub struct CompletionRequest {
     pub messages: Vec<Message>,
     pub tools: Vec<ToolDef>,
     pub max_tokens: u32,
+    /// Opt-in model thinking (`budget_tokens`). `None` = the request carries no `thinking` field (byte-identical to a request from before
+    /// thinking existed). Required, with no `Default`, so every construction site states it.
+    pub thinking_budget: Option<u32>,
 }
 
 /// One decoded event off the stream. `ToolCall` carries the tool's
@@ -74,6 +77,12 @@ pub enum StreamEvent {
         name: String,
         arguments: serde_json::Value,
     },
+    /// A fragment of the model's thinking text. Only the main turn loop reads it; never delivered or stored on its own.
+    ThinkingDelta(String),
+    /// One COMPLETE thinking block exactly as it must be replayed: `{"type":"thinking","thinking":…,"signature":…}` (non-empty
+    /// signature) or `{"type":"redacted_thinking","data":…}` (non-empty data). Emitted at the block's stop; a block cut before its
+    /// signature is dropped, never emitted.
+    ThinkingBlock(serde_json::Value),
     End {
         stop_reason: String,
     },

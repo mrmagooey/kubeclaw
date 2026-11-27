@@ -987,3 +987,30 @@ async fn the_user_erase_route_deletes_the_users_warm_pods_through_the_wired_runn
     assert_eq!(r.status(), reqwest::StatusCode::OK);
     assert!(jobs.warm_pod_names().is_empty(), "both pods deleted: {p1} {p2}");
 }
+
+/// Docs/specs/2026-11-27-v2-thinking.md T5: an assistant row holding signed thinking lives in its conversation, so erasing the owner's
+/// conversations removes it.
+#[tokio::test]
+async fn erase_removes_assistant_rows_that_hold_thinking() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim", "correct-horse-battery-313").await;
+    let owned = conv(&pool, "r-owned", Some(victim)).await;
+    sqlx::query("INSERT INTO message (conversation_id, role, content) VALUES ($1, 'assistant', $2)")
+        .bind(owned)
+        .bind(json!([{"type": "thinking", "thinking": "PRIVATE-THOUGHT", "signature": "SIG"}, {"type": "text", "text": "hi"}]))
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_status(&pool, "victim", "disabled").await;
+    let addr = spawn_admin(pool.clone(), Arc::new(TurnControl::default()), Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let r = erase(&client, addr, &token, "victim").await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM message WHERE content::text LIKE '%PRIVATE-THOUGHT%'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 0);
+}

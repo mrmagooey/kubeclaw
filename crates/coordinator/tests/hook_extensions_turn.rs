@@ -2476,3 +2476,98 @@ async fn unavailable_rich_fails_a_closed_row_and_skips_an_open_row() {
         assert_eq!(args_to(&w, &ep("gb")), vec![json!({"turn_kind": "inbound", "reply": "R"})]);
     }
 }
+
+// ---------- thinking (docs/specs/2026-11-27-v2-thinking.md T5) ----------
+
+/// A covered turn that thinks: the thinking is generated and stored (so the loop continues) but never delivered, never streamed and never
+/// handed to a hook (`on_turn_reply`, `on_turn_post` metadata included).
+#[tokio::test]
+async fn a_covered_turn_stores_thinking_but_no_hook_or_delivery_ever_sees_it() {
+    let think = |sig: &str| {
+        StreamEvent::ThinkingBlock(
+            json!({"type": "thinking", "thinking": format!("PRIVATE-THOUGHT-{sig}"), "signature": format!("SIG-{sig}")}),
+        )
+    };
+    let script = vec![
+        vec![
+            StreamEvent::ThinkingDelta("PRIVATE-THOUGHT-1".into()),
+            think("1"),
+            StreamEvent::TextDelta("HELD-TEXT ".into()),
+            StreamEvent::ToolCall {
+                id: "c1".into(),
+                name: "mail__peek".into(),
+                arguments: json!({}),
+            },
+            StreamEvent::End {
+                stop_reason: "tool_use".into(),
+            },
+        ],
+        vec![
+            think("2"),
+            StreamEvent::TextDelta("final answer".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ],
+    ];
+    let both = GuardSpec {
+        name: "ga",
+        hooks: &[REPLY, POST],
+        hook_config: json!({REPLY: {}, POST: {"include_metadata": true}}),
+        granted: true,
+    };
+    let cap = post_ok(mail_cap(), &["ga"]).with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world_full(FakeLlm::scripted(script), &[both], Arc::new(cap), None, false, |d| {
+        d.thinking_budget = Some(2048)
+    })
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+
+    let reqs = w.llm.requests();
+    assert_eq!(reqs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2048), Some(2048)]);
+    assert!(
+        format!("{:?}", reqs[1].messages).contains("SIG-1"),
+        "the held row's thinking still reaches the model's own next call"
+    );
+    let (end_text, ..) = w.sink.last_end();
+    assert_eq!(end_text, "HELD-TEXT final answer");
+    assert!(w.sink.chunks().is_empty(), "a covered turn streams nothing");
+    let hook_args = args_to(&w, &ep("ga")).iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    assert!(!hook_args.contains("PRIVATE-THOUGHT") && !hook_args.contains("SIG-"), "{hook_args}");
+    assert!(hook_args.contains("HELD-TEXT"), "positive control: the reply hook did get the reply text");
+    let stored = all_rows_text(&rows(&w, "c1").await);
+    assert!(stored.contains("SIG-1") && stored.contains("SIG-2"), "the rows keep the thinking: {stored}");
+}
+
+/// A covered turn whose held rows are reloaded from the database (`restore_held` after a mid-turn compaction) still replays them with
+/// their thinking, and keeps asking for thinking.
+#[tokio::test]
+async fn a_covered_turn_reloaded_after_compaction_still_replays_held_rows_with_thinking() {
+    let think = |sig: &str| {
+        StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": format!("PRIVATE-{sig}"), "signature": format!("SIG-{sig}")}))
+    };
+    let usage = |n: u32| StreamEvent::Usage { input_tokens: n, output_tokens: None };
+    let call = |id: &str| StreamEvent::ToolCall { id: id.into(), name: "mail__peek".into(), arguments: json!({}) };
+    let tool_end = || StreamEvent::End { stop_reason: "tool_use".into() };
+    let script = vec![
+        vec![think("1"), StreamEvent::TextDelta("HELD-TEXT ".into()), usage(1_000), call("c1"), tool_end()],
+        vec![think("2"), usage(60_000), call("c2"), tool_end()],
+        say_text("SUMMARY-OF-THE-EARLIER-PART"),
+        vec![think("3"), StreamEvent::TextDelta("final answer".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+    ];
+    let cap = mail_cap().with_endpoint_answer(&ep("ga"), REPLY, ok(json!([])), None);
+    let w = world_full(FakeLlm::scripted(script), &[guard("ga", json!({}))], Arc::new(cap), None, false, |d| {
+        d.context_window_tokens = 64_000;
+        d.thinking_budget = Some(2048);
+    })
+    .await;
+    say(&w, "c1", "t-1", "go").await.unwrap();
+    let reqs = w.llm.requests();
+    let summary = reqs.iter().position(|r| r.system.as_deref() == Some(SUMMARIZE_SYSTEM_PROMPT)).expect("compaction fired");
+    assert_eq!(reqs[summary].thinking_budget, None);
+    let after = &reqs[summary + 1];
+    assert_eq!(after.thinking_budget, Some(2048), "the reloaded loop still has every row's thinking");
+    let seen = format!("{:?}", after.messages);
+    assert!(seen.contains("HELD-TEXT") && seen.contains("SIG-1") && seen.contains("SIG-2"), "{seen}");
+    assert_eq!(w.sink.last_end().0, "HELD-TEXT final answer");
+}

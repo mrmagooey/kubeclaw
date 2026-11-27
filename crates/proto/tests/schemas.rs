@@ -436,6 +436,7 @@ fn channel_instance_output_is_a_closed_object_of_enums() {
     let good = [
         json!({}),
         json!({"reply_max":"final","reply_default":"summary","tool_activity_max":"detail","detail_in_groups":true}),
+        json!({"thinking_max":"stream","thinking_in_groups":true}),
         json!({"tool_activity_max":"none"}),
     ];
     for out in good {
@@ -447,6 +448,8 @@ fn channel_instance_output_is_a_closed_object_of_enums() {
         json!({"reply_default":""}),
         json!({"tool_activity_max":"full"}),
         json!({"detail_in_groups":"yes"}),
+        json!({"thinking_max":"all"}),
+        json!({"thinking_in_groups":"yes"}),
         json!({"unknown":1}),
         json!("narrated"),
     ];

@@ -39,7 +39,7 @@ pub mod volume;
 pub mod warm_sandbox;
 
 pub use ids::{ChannelInstanceId, PrincipalId};
-pub use output::{channel_instance_output, OutputSettings, ReplyLevel, ToolLevel};
+pub use output::{channel_instance_output, OutputSettings, ReplyLevel, ThinkingLevel, ToolLevel};
 pub use seed::{seed_admin, AdminAlreadyExists};
 pub use service::StoreError;
 

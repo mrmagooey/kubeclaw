@@ -249,6 +249,7 @@ async fn rig(caps: &[(&str, &[&str], serde_json::Value)]) -> Rig {
         model: "test-model".into(),
         context_window_tokens: 200_000,
         max_output_tokens: 4096,
+        thinking_budget: None,
         large_attachment_max_bytes: 5_242_880,
         pending_attachments: Default::default(),
         default_system_prompt: None,

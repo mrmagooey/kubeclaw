@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, ApprovalRequest, ApprovalResolved, CoordinatorMsg, Features,
     OutboundChunk,
-    OutboundEnd, OutboundStart, Presence, Redact, ToolActivityEvent,
+    OutboundEnd, OutboundStart, Presence, Redact, ThinkingDelta, ToolActivityEvent,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1044,6 +1044,31 @@ impl ConnectionRegistry {
         match dest {
             Some((sender, level)) if needs > kubeclaw_store::ToolLevel::None && crate::channel::output::declared_tool(level) >= needs => {
                 let msg = CoordinatorMsg { payload: Some(CoordinatorPayload::ToolActivityEvent(msg)) };
+                if sender.try_send(Ok(msg)).is_ok() {
+                    RouteOutcome::Delivered
+                } else {
+                    RouteOutcome::Dropped
+                }
+            }
+            _ => RouteOutcome::Dropped,
+        }
+    }
+
+    /// `ThinkingDelta` (docs/specs/2026-11-27-v2-thinking.md T7): routed exactly like `route_tool_activity_to` (live-only, a gone
+    /// pin drops it, never buffered or replayed, non-blocking `try_send`), and the destination's OWN declared `thinking` is
+    /// re-checked under the same lock, so a session that did not declare STREAM never receives one.
+    pub fn route_thinking_to(&self, instance_id: &str, msg: ThinkingDelta, target: Option<SessionId>) -> RouteOutcome {
+        let instances = self.instances.lock().unwrap();
+        let Some(state) = instances.get(instance_id) else {
+            return RouteOutcome::UnknownInstance;
+        };
+        let dest = match target {
+            Some(t) => state.live_session(t).map(|s| (s.sender.clone(), s.features.thinking)),
+            None => state.sender.clone().map(|s| (s, state.features.thinking)),
+        };
+        match dest {
+            Some((sender, level)) if crate::channel::output::declared_thinking(level) == kubeclaw_store::ThinkingLevel::Stream => {
+                let msg = CoordinatorMsg { payload: Some(CoordinatorPayload::ThinkingDelta(msg)) };
                 if sender.try_send(Ok(msg)).is_ok() {
                     RouteOutcome::Delivered
                 } else {

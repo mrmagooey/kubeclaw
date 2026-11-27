@@ -30,7 +30,9 @@
         "reply_max": { "type": "string", "enum": ["narrated", "final", "summary"] },
         "reply_default": { "type": "string", "enum": ["narrated", "final", "summary"] },
         "tool_activity_max": { "type": "string", "enum": ["none", "status", "detail"] },
-        "detail_in_groups": { "type": "boolean" }
+        "detail_in_groups": { "type": "boolean" },
+        "thinking_max": { "type": "string", "enum": ["none", "stream"] },
+        "thinking_in_groups": { "type": "boolean" }
       }
     }
   }

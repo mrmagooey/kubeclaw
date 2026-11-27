@@ -944,6 +944,7 @@ const ALL_FEATURES: Features = Features {
     approvals: true,
     reply_mode: 0,
     tool_activity: 0,
+    thinking: 0,
 };
 
 #[tokio::test]

@@ -733,6 +733,7 @@ async fn dispatch(msg: CoordinatorMsg, rooms: &TurnRooms, cfg: &Config, http: &r
         | Some(coordinator_msg::Payload::ApprovalRequest(_))
         | Some(coordinator_msg::Payload::ApprovalResolved(_))
         | Some(coordinator_msg::Payload::ToolActivityEvent(_))
+        | Some(coordinator_msg::Payload::ThinkingDelta(_))
         | None => {}
     }
 }

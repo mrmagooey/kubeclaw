@@ -1933,6 +1933,8 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
         reply_default: ReplyLevel::Summary,
         tool_activity_max: ToolLevel::Detail,
         detail_in_groups: true,
+        thinking_max: kubeclaw_store::ThinkingLevel::Stream,
+        thinking_in_groups: true,
     };
     let outcome = put(custom).await;
     assert_eq!(

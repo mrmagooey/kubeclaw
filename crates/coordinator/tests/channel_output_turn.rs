@@ -28,7 +28,7 @@ use kubeclaw_coordinator::{
     CallResult, ConnectionRegistry, FakeCapability, FakeJobRunner, McpTool, RegistryOutboundSink,
 };
 use kubeclaw_proto::channel::{
-    coordinator_msg::Payload, CoordinatorMsg, Features, OutboundEnd, ReplyMode, ToolActivityEvent,
+    coordinator_msg::Payload, CoordinatorMsg, Features, OutboundEnd, ReplyMode, ThinkingDelta, ToolActivityEvent,
     ToolActivityLevel, ToolActivityPhase,
 };
 use kubeclaw_store::PrincipalId;
@@ -140,6 +140,7 @@ struct W {
     llm: Arc<FakeLlm>,
     cap: Arc<FakeCapability>,
     sink: Arc<RegistryOutboundSink>,
+    registry: Arc<ConnectionRegistry>,
     rx: Rx,
     session: SessionId,
     deps: Arc<TurnDeps>,
@@ -157,6 +158,8 @@ struct Opts {
     max_turn: Option<Duration>,
     /// An `on_turn_post` hook with `include_metadata`, to read the turn's model-call and usage totals.
     post_metadata: bool,
+    /// `KUBECLAW_THINKING_BUDGET_TOKENS` for the turn.
+    thinking: Option<u32>,
 }
 impl Default for Opts {
     fn default() -> Self {
@@ -172,6 +175,7 @@ impl Default for Opts {
             hang_after: None,
             max_turn: None,
             post_metadata: false,
+            thinking: None,
         }
     }
 }
@@ -277,7 +281,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
     let (tx, rx) = mpsc::channel(256);
     let (_tok, session) =
         registry.attach_session(CHAN.to_string(), o.declared, tx, "h".to_string());
-    let sink = Arc::new(RegistryOutboundSink::new(registry));
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let llm = Arc::new(FakeLlm::scripted(script));
     let provider: Arc<dyn kubeclaw_coordinator::LlmProvider> = match o.hang_after {
         Some(n) => Arc::new(HangAfter {
@@ -288,6 +292,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
         None => llm.clone(),
     };
     let mut d = rich_deps(pool.clone(), provider, cap.clone(), sink.clone());
+    d.thinking_budget = o.thinking;
     if let Some(m) = o.max_turn {
         d.turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(m));
     }
@@ -312,6 +317,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
         llm,
         cap,
         sink,
+        registry,
         rx,
         session,
         deps: Arc::new(d),
@@ -352,16 +358,19 @@ struct Seen {
     chunks: Vec<String>,
     end: OutboundEnd,
     activity: Vec<ToolActivityEvent>,
+    thinking: Vec<ThinkingDelta>,
 }
 fn drain(w: &mut W) -> Seen {
     let mut chunks = Vec::new();
     let mut end = None;
     let mut activity = Vec::new();
+    let mut thinking = Vec::new();
     while let Ok(m) = w.rx.try_recv() {
         match m.unwrap().payload {
             Some(Payload::OutboundChunk(c)) => chunks.push(c.text_delta),
             Some(Payload::OutboundEnd(e)) => end = Some(e),
             Some(Payload::ToolActivityEvent(e)) => activity.push(e),
+            Some(Payload::ThinkingDelta(e)) => thinking.push(e),
             _ => {}
         }
     }
@@ -369,6 +378,7 @@ fn drain(w: &mut W) -> Seen {
         chunks,
         end: end.expect("the turn reached the channel with an End"),
         activity,
+        thinking,
     }
 }
 
@@ -524,6 +534,22 @@ async fn final_with_a_cut_last_call_carries_the_marker_and_an_empty_last_call_an
 }
 
 // ---------- summary ----------
+
+#[tokio::test]
+async fn the_summary_call_never_requests_thinking_while_the_main_calls_do() {
+    let mut think = one("INTERIM ", "c1", "reg", json!({}));
+    think.insert(0, StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": "t", "signature": "S"})));
+    let mut fin = say("the final answer");
+    fin.insert(0, StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": "t2", "signature": "S2"})));
+    let o = Opts { thinking: Some(2048), ..declares(SUMMARY, 0) };
+    let mut w = world(vec![think, fin, say("SUM")], o).await;
+    run(&w).await;
+    assert_eq!(drain(&mut w).end.text, "SUM");
+    let reqs = w.llm.requests();
+    assert_eq!(reqs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2048), Some(2048), None]);
+    assert_eq!(summary_requests(&w).len(), 1);
+    assert!(!input_of(&reqs[2]).contains("signature"), "no thinking in the summary input");
+}
 
 #[tokio::test]
 async fn summary_sends_no_chunks_ends_with_the_summary_and_stores_it_on_the_final_row() {
@@ -1308,6 +1334,37 @@ async fn a_session_that_declared_less_than_the_event_needs_never_receives_it() {
     assert!(rx2.try_recv().is_err());
 }
 
+#[tokio::test]
+async fn thinking_routing_rechecks_the_destination_and_drops_a_gone_pin() {
+    let registry = ConnectionRegistry::new();
+    let (tx, mut rx) = mpsc::channel(8);
+    // the pinned session declared nothing about thinking
+    let (_t, a) = registry.attach_session(CHAN.into(), Features::default(), tx, "h".into());
+    let ev = ThinkingDelta { turn_id: "t".into(), text_delta: "x".into(), model_call: 1, ..Default::default() };
+    assert_eq!(registry.route_thinking_to(CHAN, ev.clone(), Some(a)), kubeclaw_coordinator::RouteOutcome::Dropped);
+    assert_eq!(registry.route_thinking_to(CHAN, ev.clone(), None), kubeclaw_coordinator::RouteOutcome::Dropped);
+    assert!(rx.try_recv().is_err());
+    // a declaring session gets it
+    let (tx2, mut rx2) = mpsc::channel(8);
+    let (_t2, b) = registry.attach_session(CHAN.into(), Features { thinking: STREAM, ..Default::default() }, tx2, "h".into());
+    assert_eq!(registry.route_thinking_to(CHAN, ev.clone(), Some(b)), kubeclaw_coordinator::RouteOutcome::Delivered);
+    assert!(matches!(rx2.try_recv().unwrap().unwrap().payload, Some(Payload::ThinkingDelta(_))));
+    // a pin that is not the declaring session (still live) is not redirected to it
+    assert_eq!(registry.route_thinking_to(CHAN, ev.clone(), Some(a)), kubeclaw_coordinator::RouteOutcome::Dropped);
+    assert!(rx2.try_recv().is_err());
+    // a gone pin drops it, never redirects to the current declaring session
+    assert_eq!(registry.route_thinking_to(CHAN, ev.clone(), Some(SessionId(u64::MAX))), kubeclaw_coordinator::RouteOutcome::Dropped);
+    assert!(rx2.try_recv().is_err());
+    // an unknown instance
+    assert_eq!(registry.route_thinking_to("nope", ev.clone(), None), kubeclaw_coordinator::RouteOutcome::UnknownInstance);
+    // a full channel never blocks: dropped
+    let (tx3, _rx3) = mpsc::channel(1);
+    let reg = ConnectionRegistry::new();
+    let (_t3, c) = reg.attach_session(CHAN.into(), Features { thinking: STREAM, ..Default::default() }, tx3, "h".into());
+    assert_eq!(reg.route_thinking_to(CHAN, ev.clone(), Some(c)), kubeclaw_coordinator::RouteOutcome::Delivered);
+    assert_eq!(reg.route_thinking_to(CHAN, ev, Some(c)), kubeclaw_coordinator::RouteOutcome::Dropped);
+}
+
 // ---------- review fixes ----------
 
 #[tokio::test]
@@ -1515,4 +1572,175 @@ async fn the_summary_call_counts_in_the_turns_model_calls_and_usage() {
     assert_eq!(post["usage"]["model_calls"], 3, "{post}");
     assert_eq!(post["usage"]["input_tokens"], 35, "{post}");
     assert_eq!(post["usage"]["output_tokens"], 6, "{post}");
+}
+
+// ---------- thinking frames (docs/specs/2026-11-27-v2-thinking.md T6, T7) ----------
+
+const STREAM: i32 = kubeclaw_proto::channel::ThinkingLevel::ThinkingStream as i32;
+const BUDGET: u32 = 2048;
+
+/// The unique thinking text: every delta and every signed block carries it, so it can be searched for anywhere.
+const MARKER: &str = "SECRET-THOUGHT-MARKER";
+fn td(t: &str) -> StreamEvent {
+    StreamEvent::ThinkingDelta(t.into())
+}
+fn tblock(sig: &str) -> StreamEvent {
+    StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": MARKER, "signature": sig}))
+}
+fn redacted() -> StreamEvent {
+    StreamEvent::ThinkingBlock(json!({"type": "redacted_thinking", "data": "ENC"}))
+}
+/// An adapter that declares `thinking` (and whatever else `declared` has), on an instance with the given `output`.
+fn thinker(output: Option<Value>) -> Opts {
+    Opts {
+        declared: Features { streaming: true, thinking: STREAM, ..Default::default() },
+        output,
+        thinking: Some(BUDGET),
+        ..Default::default()
+    }
+}
+fn stream_cap() -> Option<Value> {
+    Some(json!({"thinking_max": "stream"}))
+}
+fn thinking_script() -> Vec<Vec<StreamEvent>> {
+    vec![
+        vec![td(MARKER), td(MARKER), tblock("S1"), StreamEvent::TextDelta("looking ".into()), StreamEvent::ToolCall { id: "c1".into(), name: "reg".into(), arguments: json!({}) }, StreamEvent::End { stop_reason: "tool_use".into() }],
+        vec![redacted(), td(MARKER), tblock("S2"), StreamEvent::TextDelta("done".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+    ]
+}
+fn frames(seen: &Seen) -> Vec<(u32, &str, bool)> {
+    seen.thinking.iter().map(|f| (f.model_call, f.text_delta.as_str(), f.redacted)).collect()
+}
+
+#[tokio::test]
+async fn thinking_frames_flow_for_a_direct_attested_conversation_across_a_tool_loop() {
+    let mut w = world(thinking_script(), thinker(stream_cap())).await;
+    run(&w).await;
+    let seen = drain(&mut w);
+    assert_eq!(
+        frames(&seen),
+        vec![(1, MARKER, false), (1, MARKER, false), (2, "", true), (2, MARKER, false)]
+    );
+    assert!(seen.thinking.iter().all(|f| f.turn_id == "t-1" && !f.conversation_ref.is_empty()));
+    // the thinking text is nowhere in the delivered text, the chunks or the stored delivered summaries
+    assert_eq!(seen.end.text, "looking done");
+    assert_eq!(seen.chunks.concat(), "looking done");
+    assert!(!seen.end.text.contains(MARKER) && !seen.chunks.concat().contains(MARKER));
+    assert!(summaries(&w).await.iter().flatten().all(|t| !t.contains(MARKER)));
+    // the stored rows hold the signed blocks (so the rows were read) and no text of them reaches the visible text
+    let rows: Vec<Value> = sqlx::query_scalar("SELECT content FROM message WHERE role = 'assistant' ORDER BY id").fetch_all(&w.pool).await.unwrap();
+    assert!(rows[0].to_string().contains(MARKER) && rows[0].to_string().contains("S1"), "{:?}", rows[0]);
+    assert!(assistant_texts(&w).await.iter().all(|t| !t.contains(MARKER)));
+}
+
+#[tokio::test]
+async fn no_thinking_frames_unless_every_condition_holds() {
+    // each: (why, opts, kind)
+    let cases: Vec<(&str, Opts, Option<i32>)> = vec![
+        ("adapter did not declare", Opts { declared: Features { streaming: true, ..Default::default() }, ..thinker(stream_cap()) }, Some(1)),
+        ("operator cap none", thinker(None), Some(1)),
+        ("operator cap explicitly none", thinker(Some(json!({"thinking_max": "none"}))), Some(1)),
+        ("unverified instance", Opts { verification_none: true, ..thinker(stream_cap()) }, Some(1)),
+        ("group conversation", thinker(stream_cap()), Some(2)),
+        ("kind not recorded", thinker(stream_cap()), None),
+        ("covered by a reply hook", Opts { guard: guard(None), ..thinker(stream_cap()) }, Some(1)),
+        ("thinking disabled", Opts { thinking: None, ..thinker(stream_cap()) }, Some(1)),
+    ];
+    for (why, opts, kind) in cases {
+        let mut w = world(thinking_script(), opts).await;
+        turn(&w, "c1", "t-1", kind, true).await.unwrap();
+        let seen = drain(&mut w);
+        assert!(seen.thinking.is_empty(), "{why}: {:?}", frames(&seen));
+        assert_eq!(seen.end.text, "looking done", "{why}");
+    }
+}
+
+#[tokio::test]
+async fn thinking_in_groups_lifts_only_the_group_clamp() {
+    let out = Some(json!({"thinking_max": "stream", "thinking_in_groups": true}));
+    let mut w = world(thinking_script(), thinker(out.clone())).await;
+    turn(&w, "g1", "t-g", Some(2), true).await.unwrap();
+    assert_eq!(drain(&mut w).thinking.len(), 4);
+    let mut w = world(thinking_script(), Opts { verification_none: true, ..thinker(out) }).await;
+    turn(&w, "g1", "t-g", Some(2), true).await.unwrap();
+    assert!(drain(&mut w).thinking.is_empty(), "still needs verification");
+}
+
+#[tokio::test]
+async fn thinking_is_independent_of_the_reply_mode() {
+    let mut o = thinker(stream_cap());
+    o.declared.reply_mode = SUMMARY;
+    let mut w = world(vec![thinking_script().remove(0), thinking_script().remove(1), say("SUM")], o).await;
+    run(&w).await;
+    let seen = drain(&mut w);
+    assert!(seen.chunks.is_empty(), "summary mode streams no chunks");
+    assert_eq!(seen.thinking.len(), 4);
+    assert!(!seen.end.text.contains("a1"));
+}
+
+#[tokio::test]
+async fn a_call_without_thinking_sends_no_frames() {
+    // call 1 produces no signed block, so call 2 goes without thinking (T4) and its deltas are not framed
+    let script = vec![
+        vec![td(MARKER), StreamEvent::TextDelta("x".into()), StreamEvent::ToolCall { id: "c1".into(), name: "reg".into(), arguments: json!({}) }, StreamEvent::End { stop_reason: "tool_use".into() }],
+        vec![td("b-no-frame"), StreamEvent::TextDelta("y".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+    ];
+    let mut w = world(script, thinker(stream_cap())).await;
+    run(&w).await;
+    assert_eq!(
+        w.llm.requests().iter().map(|r| r.thinking_budget).collect::<Vec<_>>(),
+        vec![Some(BUDGET), None]
+    );
+    let seen = drain(&mut w);
+    assert_eq!(frames(&seen), vec![(1, MARKER, false)]);
+}
+
+#[tokio::test]
+async fn a_gone_pin_drops_thinking_frames_but_the_end_still_reaches_the_receiver() {
+    // the pinned session is gone while the current session declares STREAM: frames are dropped, never redirected
+    let mut w = world(thinking_script(), thinker(stream_cap())).await;
+    let mut ctx = turn_ctx(&w.pool, w.alice, CHAN, "c1").await;
+    ctx.turn_id = TurnId("t-1".into());
+    kubeclaw_store::conversation::record_kind(&w.pool, ctx.conversation, 1).await.unwrap();
+    w.sink.bind_turn("t-1", CHAN);
+    w.sink.pin_turn("t-1", SessionId(u64::MAX));
+    run_turn(&w.deps, ctx, Some("go".into()), Vec::new()).await.unwrap();
+    let mut thinking = 0;
+    let mut ends = 0;
+    while let Ok(m) = w.rx.try_recv() {
+        match m.unwrap().payload {
+            Some(Payload::ThinkingDelta(_)) => thinking += 1,
+            Some(Payload::OutboundEnd(_)) => ends += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(thinking, 0);
+    assert_eq!(ends, 1, "positive control: the receiver is live and got the End");
+}
+
+#[tokio::test]
+async fn a_pinned_session_that_declared_less_gets_no_frames_while_another_declares_stream() {
+    // the pinned session declares nothing; a second (current) session declares STREAM and gets nothing either
+    let mut w = world(thinking_script(), Opts { declared: Features { streaming: true, ..Default::default() }, thinking: Some(BUDGET), output: stream_cap(), ..Default::default() }).await;
+    let (tx2, mut rx2) = mpsc::channel(256);
+    let _s2 = w.registry.attach_session(CHAN.to_string(), Features { streaming: true, thinking: STREAM, ..Default::default() }, tx2, "h".to_string());
+    run(&w).await;
+    let seen = drain(&mut w);
+    assert!(seen.thinking.is_empty());
+    assert_eq!(seen.end.text, "looking done", "positive control: the pinned session got the End");
+    while let Ok(m) = rx2.try_recv() {
+        assert!(!matches!(m.unwrap().payload, Some(Payload::ThinkingDelta(_))), "never redirected to the other session");
+    }
+}
+
+#[tokio::test]
+async fn defaults_send_no_thinking_frames() {
+    // an adapter that declares nothing, default settings, thinking enabled: no frames, nothing differs (positive control:
+    // `thinking_frames_flow_for_a_direct_attested_conversation_across_a_tool_loop`; the Register echo is unit-tested in
+    // `channel::output::tests::thinking_echo_is_effective_and_default_echo_unchanged`)
+    let mut w = world(thinking_script(), Opts { thinking: Some(BUDGET), ..Default::default() }).await;
+    run(&w).await;
+    let seen = drain(&mut w);
+    assert!(seen.thinking.is_empty());
+    assert_eq!(seen.end.text, "looking done");
 }

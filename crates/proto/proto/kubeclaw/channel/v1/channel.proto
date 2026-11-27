@@ -119,6 +119,34 @@ message Features {
   // a conversation not recorded as direct (unless the operator allows it), and a turn covered by a reply hook. Echoed in
   // `Registered.effective_features` as in force at Register for a direct conversation; per-turn values are authoritative.
   ToolActivityLevel tool_activity = 14;
+  // Whether the adapter can render the model's thinking as `ThinkingDelta` frames. UNSPECIFIED (and every unknown value) = none.
+  // Effective only when the operator's `thinking_max` is `stream`, the instance's verification is not `none`, the conversation is
+  // direct (or the operator set `thinking_in_groups`) and the turn is not covered by a reply hook. Independent of `reply_mode`.
+  // Echoed in `Registered.effective_features` as in force at Register for a direct conversation (UNSPECIFIED when none); per-turn
+  // values are authoritative. See docs/specs/2026-11-27-v2-thinking.md, T6.
+  ThinkingLevel thinking = 15;
+}
+
+// Whether thinking is streamed. THINKING_UNSPECIFIED means none.
+enum ThinkingLevel {
+  THINKING_UNSPECIFIED = 0;
+  // `ThinkingDelta` frames while the model thinks (live-only, never stored).
+  THINKING_STREAM = 1;
+}
+
+// One piece of the model's thinking in a running turn. Sent only to a session whose effective `Features.thinking` for the turn is
+// STREAM, and only for a model call that has thinking enabled; LIVE-ONLY: never buffered, stored, replayed after a reconnect or
+// acknowledged. The text is UNTRUSTED model output: render escaped, never act on it. It never appears in `OutboundChunk`,
+// `OutboundEnd` or `History`. A redacted thinking block is reported as one frame with `redacted` set and empty `text_delta`.
+message ThinkingDelta {
+  string turn_id = 1;
+  string conversation_ref = 2;
+  // 1-based index of the model call within the turn (a tool loop makes several). Every model call of the main loop, including one
+  // made without thinking (a fallback call), consumes a number, so the numbers a turn shows may skip. Frames dropped under
+  // back-pressure leave gaps in the frames of a call; key on `model_call`, never on counting frames.
+  uint32 model_call = 3;
+  string text_delta = 4;
+  bool redacted = 5;
 }
 
 // Which text of a turn is delivered in `OutboundEnd.text` (and in `History`). Ordered by what they expose: NARRATED > FINAL >
@@ -468,6 +496,8 @@ message CoordinatorMsg {
     ApprovalResolved approval_resolved = 8;
     // Only to a session whose effective `Features.tool_activity` for the turn is at least STATUS; live-only.
     ToolActivityEvent tool_activity_event = 9;
+    // Only to a session whose effective `Features.thinking` for the turn is STREAM; live-only.
+    ThinkingDelta thinking_delta = 10;
   }
 }
 
