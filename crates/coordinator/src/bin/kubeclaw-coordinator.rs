@@ -1047,6 +1047,8 @@ async fn run_server_inner(
         agent_run_lease = ?deps.background.agent_lease(),
         "agent run instance id"
     );
+    // The activity hub's retention sweep (docs/specs/2026-11-27-v2-activity.md section 4.2); stops with the hub.
+    turn_control.activity().spawn_sweeper();
     tokio::spawn(kubeclaw_coordinator::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));

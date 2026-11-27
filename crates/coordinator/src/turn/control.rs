@@ -342,6 +342,8 @@ pub struct TurnControl {
     prepare_timeout: Duration,
     inbound_drain_timeout: Duration,
     approvals: super::approval::ApprovalRegistry,
+    /// The activity hub (docs/specs/2026-11-27-v2-activity.md); the same `Arc` the approval registry feeds.
+    activity: Arc<crate::activity::ActivityHub>,
     approval_timeout: Duration,
     /// `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`: how long a parked background run's approval request stays pending.
     agent_run_approval: Duration,
@@ -463,13 +465,15 @@ impl Default for TurnControl {
 
 impl TurnControl {
     pub fn new(max_turn: Duration) -> Self {
+        let activity = crate::activity::ActivityHub::new(crate::activity::ActivityConfig::default());
         TurnControl {
             inner: Mutex::new(Inner::default()),
             idle: Notify::new(),
             max_turn,
             prepare_timeout: DEFAULT_PREPARE_TIMEOUT,
             inbound_drain_timeout: DEFAULT_INBOUND_DRAIN_TIMEOUT,
-            approvals: super::approval::ApprovalRegistry::new(),
+            approvals: super::approval::ApprovalRegistry::new().with_activity(activity.clone()),
+            activity,
             approval_timeout: Duration::from_secs(super::approval::DEFAULT_APPROVAL_TIMEOUT_SECS),
             agent_run_approval: Duration::from_secs(DEFAULT_AGENT_RUN_APPROVAL_SECONDS),
             approval_max_args_bytes: super::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
@@ -500,6 +504,10 @@ impl TurnControl {
             })
             .with_tool_concurrency(config.turn_tool_concurrency)
             .with_tool_rationale(config.tool_rationale)
+            .with_activity(crate::activity::ActivityHub::new(crate::activity::ActivityConfig {
+                enabled: config.activity,
+                retention: config.activity_retention,
+            }))
             .with_sandbox_exec(config.sandbox_exec)
             .with_sandbox_warm(SandboxWarm {
                 enabled: config.sandbox_warm,
@@ -535,6 +543,17 @@ impl TurnControl {
 
     pub fn agent_run_limits(&self) -> &AgentRunLimits {
         &self.agent_run_limits
+    }
+
+    /// Replaces the activity hub (`KUBECLAW_ACTIVITY`, `KUBECLAW_ACTIVITY_RETENTION_SECS`); the approval registry feeds the new one.
+    pub fn with_activity(mut self, hub: Arc<crate::activity::ActivityHub>) -> Self {
+        self.approvals = std::mem::take(&mut self.approvals).with_activity(hub.clone());
+        self.activity = hub;
+        self
+    }
+
+    pub fn activity(&self) -> &Arc<crate::activity::ActivityHub> {
+        &self.activity
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
@@ -1133,6 +1152,17 @@ impl TurnControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_turn_control_has_an_enabled_hub() {
+        let c = TurnControl::default();
+        assert!(c.activity().enabled());
+        assert_eq!(c.activity().retention(), Duration::from_secs(900));
+        let hub = crate::activity::ActivityHub::new(crate::activity::ActivityConfig { enabled: false, ..Default::default() });
+        let c = TurnControl::default().with_activity(hub.clone());
+        assert!(Arc::ptr_eq(c.activity(), &hub));
+        assert!(!c.activity().enabled());
+    }
 
     #[test]
     fn tool_rationale_defaults_on_and_with_tool_rationale_switches_it() {

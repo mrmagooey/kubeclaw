@@ -1,0 +1,179 @@
+//! The publishing handle held by turn and run code (docs/specs/2026-11-27-v2-activity.md section 4.5). Every method publishes one
+//! event and is a no-op when the hub is disabled. Methods take primitives, not turn types, so `activity` does not depend on them.
+
+use std::sync::Arc;
+
+use kubeclaw_store::agent_run::{RunCounts, RunStatus};
+use uuid::Uuid;
+
+use super::event::{EventBody, RefusedBy, RunLabel, ToolFinishedDetail, ToolStartedDetail};
+use super::{ActivityConfig, ActivityHub};
+use crate::turn::failure::{sanitize_tool_name, FailureCode};
+
+#[derive(Clone)]
+pub struct ActivityTap {
+    pub(super) hub: Arc<ActivityHub>,
+    pub(super) turn_id: String,
+    pub(super) run: Option<RunLabel>,
+}
+
+impl ActivityTap {
+    /// A tap on a disabled hub: publishes nothing. For tests and `CallEnv` literals.
+    pub fn disabled() -> Self {
+        ActivityTap {
+            hub: ActivityHub::new(ActivityConfig {
+                enabled: false,
+                ..ActivityConfig::default()
+            }),
+            turn_id: String::new(),
+            run: None,
+        }
+    }
+
+    /// The same entry, tagged with a subagent run: every event it publishes carries the run's id. Publishes nothing itself.
+    pub fn for_run(&self, label: RunLabel, _parent_run_id: Option<Uuid>) -> ActivityTap {
+        ActivityTap {
+            hub: self.hub.clone(),
+            turn_id: self.turn_id.clone(),
+            run: Some(label),
+        }
+    }
+
+    pub fn run_id(&self) -> Option<Uuid> {
+        self.run.as_ref().map(|r| r.id)
+    }
+
+    fn publish(&self, body: EventBody) {
+        self.hub.publish(&self.turn_id, self.run_id(), body);
+    }
+
+    pub fn tool_started(
+        &self,
+        call_id: &str,
+        call_index: Option<u32>,
+        tool: &str,
+        rationale: Option<&str>,
+        arguments: &serde_json::Value,
+    ) {
+        if !self.hub.enabled() {
+            return;
+        }
+        self.publish(EventBody::ToolStarted {
+            call_id: call_id.to_string(),
+            call_index,
+            tool: sanitize_tool_name(tool),
+            detail: Some(ToolStartedDetail::new(rationale, arguments)),
+        });
+    }
+
+    pub fn tool_finished(
+        &self,
+        call_id: &str,
+        call_index: Option<u32>,
+        tool: &str,
+        failure: Option<FailureCode>,
+        refused_by: Option<RefusedBy>,
+        result_text: &str,
+    ) {
+        if !self.hub.enabled() {
+            return;
+        }
+        self.publish(EventBody::ToolFinished {
+            call_id: call_id.to_string(),
+            call_index,
+            tool: sanitize_tool_name(tool),
+            ok: failure.is_none(),
+            code: failure.map(|f| f.code().to_string()),
+            refused_by,
+            detail: Some(ToolFinishedDetail::new(result_text)),
+        });
+    }
+
+    /// Publishes `model.started`; dropping the scope publishes `model.finished` with the usage seen.
+    pub fn model_call(&self, model_call: u32, model: &str) -> ModelCallScope {
+        self.publish(EventBody::ModelStarted {
+            model_call,
+            model: model.to_string(),
+        });
+        ModelCallScope {
+            tap: self.clone(),
+            model_call,
+            input: None,
+            output: None,
+            stop_reason: None,
+        }
+    }
+
+    /// `run.started` of this tap's run; nothing when the tap carries no run.
+    pub fn run_started(&self, parent_run_id: Option<Uuid>) {
+        if let Some(run) = &self.run {
+            self.publish(EventBody::RunStarted {
+                run: run.clone(),
+                parent_run_id,
+            });
+        }
+    }
+
+    /// `run.ended` of this tap's run; nothing when the tap carries no run.
+    pub fn run_ended(&self, status: RunStatus, counts: &RunCounts) {
+        if self.run.is_none() {
+            return;
+        }
+        let n = |v: i32| u32::try_from(v).unwrap_or(0);
+        let t = |v: i64| u64::try_from(v).unwrap_or(0);
+        self.publish(EventBody::RunEnded {
+            status: status.as_str().to_string(),
+            model_calls: n(counts.model_calls),
+            tool_calls: n(counts.tool_calls),
+            input_tokens: t(counts.input_tokens),
+            output_tokens: t(counts.output_tokens),
+        });
+    }
+
+    pub fn task_started(&self, task_id: Uuid, source: &str, tool: Option<&str>) {
+        self.publish(EventBody::TaskStarted {
+            task_id,
+            source: source.to_string(),
+            tool: tool.map(sanitize_tool_name),
+        });
+    }
+
+    pub fn task_settled(&self, task_id: Uuid, status: &str) {
+        self.publish(EventBody::TaskSettled {
+            task_id,
+            status: status.to_string(),
+        });
+    }
+}
+
+/// One model call between `model.started` and `model.finished`.
+pub struct ModelCallScope {
+    tap: ActivityTap,
+    model_call: u32,
+    input: Option<u32>,
+    output: Option<u32>,
+    stop_reason: Option<String>,
+}
+
+impl ModelCallScope {
+    /// The last usage figures seen.
+    pub fn usage(&mut self, input: u32, output: u32) {
+        self.input = Some(input);
+        self.output = Some(output);
+    }
+
+    pub fn stop_reason(&mut self, r: &str) {
+        self.stop_reason = Some(r.to_string());
+    }
+}
+
+impl Drop for ModelCallScope {
+    fn drop(&mut self) {
+        self.tap.publish(EventBody::ModelFinished {
+            model_call: self.model_call,
+            input_tokens: self.input,
+            output_tokens: self.output,
+            stop_reason: self.stop_reason.take(),
+        });
+    }
+}

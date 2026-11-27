@@ -7,7 +7,7 @@ pub mod agent;
 pub mod approval;
 pub mod approval_row;
 pub mod attachment_tools;
-mod channel_output;
+pub(crate) mod channel_output;
 pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;

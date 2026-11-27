@@ -103,6 +103,10 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_TOOL_RATIONALE` (`on|off`, default `on`, docs/specs/2026-11-21-v2-tool-call-rationale.md D13): whether every tool
     /// definition sent to the model carries the optional `kubeclaw_rationale` property. `off` stops injection only; stripping stays.
     pub tool_rationale: bool,
+    /// `KUBECLAW_ACTIVITY` (`on|off`, default `on`, docs/specs/2026-11-27-v2-activity.md section 4.1): whether the in-process activity hub records turn events.
+    pub activity: bool,
+    /// `KUBECLAW_ACTIVITY_RETENTION_SECS` (`60..=3600`, default 900): how long an ended turn's activity entry is kept.
+    pub activity_retention: std::time::Duration,
     /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
     /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
     pub parked_approval_notices: bool,
@@ -272,6 +276,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_run_depth", &self.agent_max_run_depth)
             .field("model_windows", &self.model_windows)
             .field("tool_rationale", &self.tool_rationale)
+            .field("activity", &self.activity)
+            .field("activity_retention", &self.activity_retention)
             .field("parked_approval_notices", &self.parked_approval_notices)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
@@ -524,6 +530,8 @@ impl CoordinatorConfig {
         let turn_tool_concurrency =
             parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
         let tool_rationale = parse_tool_rationale(std::env::var_os("KUBECLAW_TOOL_RATIONALE").as_deref())?;
+        let activity = parse_activity(std::env::var_os("KUBECLAW_ACTIVITY").as_deref())?;
+        let activity_retention = parse_activity_retention(std::env::var_os("KUBECLAW_ACTIVITY_RETENTION_SECS").as_deref())?;
         let parked_approval_notices =
             parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
@@ -602,6 +610,8 @@ impl CoordinatorConfig {
             approval_max_args_bytes,
             turn_tool_concurrency,
             tool_rationale,
+            activity,
+            activity_retention,
             parked_approval_notices,
             approval_notice_arguments,
             sandbox_exec,
@@ -1095,6 +1105,28 @@ pub fn parse_tool_rationale(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<boo
     }
 }
 
+/// Parses `KUBECLAW_ACTIVITY`: unset = on; otherwise exactly `on` or `off` (lowercase, no whitespace, UTF-8). Anything else is a startup
+/// error naming the variable.
+pub fn parse_activity(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<bool> {
+    match raw.map(|r| r.to_str()) {
+        None => Ok(true),
+        Some(Some("on")) => Ok(true),
+        Some(Some("off")) => Ok(false),
+        Some(_) => anyhow::bail!("KUBECLAW_ACTIVITY must be `on` or `off`"),
+    }
+}
+
+/// Parses `KUBECLAW_ACTIVITY_RETENTION_SECS`: unset = 900; otherwise whole seconds in `60..=3600`.
+pub fn parse_activity_retention(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    let Some(raw) = raw else { return Ok(crate::activity::DEFAULT_RETENTION) };
+    let secs = raw
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| (60..=3600).contains(n))
+        .ok_or_else(|| anyhow::anyhow!("KUBECLAW_ACTIVITY_RETENTION_SECS must be a whole number of seconds from 60 to 3600"))?;
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 /// Parses a boolean variable: unset = `default`; otherwise exactly `true` or `false` (lowercase, UTF-8). Anything else is a startup error
 /// naming the variable.
 pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool) -> anyhow::Result<bool> {
@@ -1497,6 +1529,8 @@ mod tests {
             approval_max_args_bytes: crate::turn::approval::DEFAULT_APPROVAL_MAX_ARGS_BYTES,
             turn_tool_concurrency: DEFAULT_TURN_TOOL_CONCURRENCY,
             tool_rationale: true,
+            activity: true,
+            activity_retention: crate::activity::DEFAULT_RETENTION,
             parked_approval_notices: true,
             approval_notice_arguments: false,
             sandbox_exec: false,
@@ -2228,6 +2262,32 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             let err = parse_turn_tool_concurrency(Some(OsStr::from_bytes(&[0x34, 0xff]))).unwrap_err().to_string();
             assert!(err.contains("KUBECLAW_TURN_TOOL_CONCURRENCY"), "non-UTF-8: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_activity_accepts_on_off_only() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_activity(s.map(OsStr::new));
+        assert!(p(None).unwrap(), "unset = on");
+        assert!(p(Some("on")).unwrap());
+        assert!(!p(Some("off")).unwrap());
+        for bad in ["", "ON", "true", " on", "off "] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_ACTIVITY"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_activity_retention_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_activity_retention(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), std::time::Duration::from_secs(900));
+        assert_eq!(p(Some("60")).unwrap(), std::time::Duration::from_secs(60));
+        assert_eq!(p(Some("3600")).unwrap(), std::time::Duration::from_secs(3600));
+        for bad in ["59", "3601", "abc", "", "-5", "60.5"] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_ACTIVITY_RETENTION_SECS"), "{bad:?}: {e}");
         }
     }
 
