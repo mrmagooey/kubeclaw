@@ -171,6 +171,8 @@ pub(super) struct ToolActivity {
     /// Notes are kept only when the turn's effective reply mode is `summary`.
     collect: bool,
     notes: Mutex<Vec<CallNote>>,
+    /// Calls that got a STARTED and no FINISHED yet (`call_index` -> tool), so an aborted batch can close them.
+    open: Mutex<std::collections::BTreeMap<u32, String>>,
 }
 
 /// What `ToolActivity::finished` reports about one call.
@@ -199,6 +201,7 @@ impl ToolActivity {
             level,
             collect: collect_notes,
             notes: Mutex::new(Vec::new()),
+            open: Mutex::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -226,6 +229,7 @@ impl ToolActivity {
             phase: ToolActivityPhase::Started as i32,
             ..Default::default()
         };
+        self.open.lock().unwrap_or_else(|p| p.into_inner()).insert(event.call_index, tool.to_string());
         if self.detail() {
             let json = arguments.to_string();
             if json.len() > ARGUMENTS_MAX_BYTES {
@@ -244,6 +248,7 @@ impl ToolActivity {
     /// lower level mid-turn simply stops receiving the frames it no longer allows (the sink re-checks, which is safe).
     pub(super) async fn finished(&self, deps: &TurnDeps, ctx: &TurnContext, f: Finished<'_>) {
         let code = f.failure.map(FailureCode::code);
+        self.open.lock().unwrap_or_else(|p| p.into_inner()).remove(&call_index(f.base, f.position));
         let mut event = ToolActivityEvent {
             turn_id: ctx.turn_id.0.clone(),
             conversation_ref: ctx.conversation_ref.clone(),
@@ -282,6 +287,25 @@ impl ToolActivity {
         deps.outbound
             .send_tool_activity(&ctx.turn_id.0, self.level, event)
             .await;
+    }
+
+    /// An aborted batch (a call failed with an infrastructure error and its siblings were cancelled): closes every call that got a
+    /// STARTED and no FINISHED with a FINISHED (`ok` false, `internal_error`), in call order, so every STARTED is paired (O10).
+    pub(super) async fn close_open(&self, deps: &TurnDeps, ctx: &TurnContext) {
+        let open = std::mem::take(&mut *self.open.lock().unwrap_or_else(|p| p.into_inner()));
+        for (index, tool) in open {
+            let event = ToolActivityEvent {
+                turn_id: ctx.turn_id.0.clone(),
+                conversation_ref: ctx.conversation_ref.clone(),
+                call_index: index,
+                tool,
+                phase: ToolActivityPhase::Finished as i32,
+                ok: false,
+                code: FailureCode::InternalError.code().to_string(),
+                ..Default::default()
+            };
+            deps.outbound.send_tool_activity(&ctx.turn_id.0, self.level, event).await;
+        }
     }
 
     /// Runs `f` over the notes under the lock (no copy).

@@ -579,7 +579,7 @@ checks this). `Presence` (typing) continues as usual. A reply hook reviews the t
 A summary is a model-generated paraphrase, not a subset guarantee; the coordinator builds it only from content the operator's ceiling allows.
 
 **`History` follows the same setting.** It is a per-request view, not a replay: the request names no session, so the coordinator applies the
-least exposing effective reply among the instance's live sessions (with none live, `reply_default`). `NARRATED` returns every assistant row
+least exposing effective reply among the instance's live sessions on the coordinator serving the request (with none live there, `reply_default`). `NARRATED` returns every assistant row
 with text; `FINAL` omits the interim rows of calls that used tools; `SUMMARY` also shows each turn's delivered summary in place of its
 final text, and omits a turn that has none (a turn from before summary mode, or one a reply hook withheld).
 

@@ -71,6 +71,7 @@ impl Env {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         ensure_control_plane()?;
         let _ring = shared_ring();
+        preconditions()?;
         let channel_type = if attested { ATTESTED_TYPE } else { "http" };
         let mut extra = vec![
             "--grant-tool",
@@ -146,6 +147,39 @@ impl Env {
             .map(|m| (m["role"].as_str().unwrap_or_default().to_string(), m["text"].as_str().unwrap_or_default().to_string()))
             .collect())
     }
+}
+
+/// Fails fast, with the fix, when the cluster predates this branch: migration 0085 (`channel_instance.output`) and a fake-llm that
+/// understands `NARRATE_CALL_TOOL`. Checked once per test binary.
+fn preconditions() -> Result<()> {
+    static CHECK: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    let r = CHECK.get_or_init(|| {
+        let check = || -> Result<()> {
+            let n = psql_scalar(
+                "SELECT count(*) FROM information_schema.columns WHERE table_name = 'channel_instance' AND column_name = 'output'",
+            )?;
+            ensure!(n.trim() == "1", "migration 0085 is not applied (channel_instance.output is missing)");
+            let pf = PortForward::start("fake-llm", 8080)?;
+            let body: Value = reqwest::blocking::Client::new()
+                .post(format!("http://127.0.0.1:{}/v1/messages", pf.local_port))
+                .json(&json!({"model": "probe", "max_tokens": 16, "messages": [{"role": "user", "content": "NARRATE_CALL_TOOL:probe|t:{}"}]}))
+                .timeout(Duration::from_secs(20))
+                .send()
+                .context("probing fake-llm")?
+                .json()
+                .context("fake-llm probe answer was not JSON")?;
+            let kinds: Vec<&str> = body["content"].as_array().map(|a| a.iter().filter_map(|b| b["type"].as_str()).collect()).unwrap_or_default();
+            ensure!(kinds == ["text", "tool_use"], "fake-llm does not understand NARRATE_CALL_TOOL (answered {body})");
+            Ok(())
+        };
+        check().map_err(|e| format!("{e:#}"))
+    });
+    ensure!(
+        r.is_ok(),
+        "PRECONDITION: the cluster predates channel output: {}; rebuild images and refresh: `bash e2e/build-images.sh` then `e2e/cluster-refresh.sh`",
+        r.as_ref().err().cloned().unwrap_or_default()
+    );
+    Ok(())
 }
 
 /// GETs the instance, sets (`None` removes) `output`, PUTs it back (PUT is a full replace).
@@ -286,6 +320,7 @@ fn a_status_declaration_gets_started_and_finished_frames_without_arguments_or_re
         assert!(f.get("arguments_json").is_none() && f.get("result_text").is_none(), "status carries no detail: {f}");
     }
     assert_eq!(frames[1]["ok"], true, "{}", frames[1]);
+    assert!(frames[0].get("ok").is_none() && frames[0].get("code").is_none(), "STARTED carries no outcome: {}", frames[0]);
     let pos = |name: Option<&str>, i: usize| events.iter().enumerate().filter(|(_, (n, _))| n.as_deref() == name).nth(i).map(|(p, _)| p);
     let finished_at = pos(Some("tool_activity"), 1).context("finished frame")?;
     let done_at = events.iter().position(|(_, v)| v.get("done") == Some(&json!(true))).context("done")?;

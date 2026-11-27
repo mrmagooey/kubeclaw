@@ -130,3 +130,8 @@ crates/store/src/output.rs channel_output
 reference/channel-http/* channel_output
 reference/fake-llm/* channel_output
 conformance/* channel_output
+crates/coordinator/src/channel/* channel_output
+crates/store/src/conversation.rs channel_output
+crates/store/src/registry.rs channel_output
+crates/coordinator/src/admin/* channel_output
+crates/coordinator/src/turn/agent/* channel_output

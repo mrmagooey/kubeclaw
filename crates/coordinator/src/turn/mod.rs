@@ -2843,13 +2843,14 @@ where
             let _permit = if matches!(tool.source, ToolSource::Agent { .. }) { None } else { inner_permit(env.deps, env.ctx).await };
             // O10: STARTED just before execution, after admission and any approval; `arguments` here are the model's, after the
             // rationale strip and any hook rewrite, and dispatch (grant and credential resolution) has not run yet.
+            // Set before STARTED, so a call that got its STARTED always counts as dispatched.
+            dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(activity) = env.activity {
                 // An admitted call's name is in the visible list (or the platform's task-result marker), so it needs only sanitising;
                 // `post_call` and `settle` derive the same value from the call's source for FINISHED (blank when unknown).
                 let visible_name = failure::sanitize_tool_name(call.name);
                 activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
             }
-            dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
             let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
             finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
         }
@@ -3210,6 +3211,11 @@ async fn end_batch_on_failure(
         "tool call failed before completing its batch; persisting synthetic error results for this and any remaining tool_use ids"
     );
     persist_synthetic_error_results(env.deps, env.transcript, ctxw, &calls[failing..], &interrupted).await;
+    // O10: a sibling that got its STARTED was cancelled with the batch and never reaches `post_call`: close it, so every STARTED is
+    // followed by its FINISHED.
+    if let Some(activity) = env.activity {
+        activity.close_open(env.deps, env.ctx).await;
+    }
     error
 }
 
