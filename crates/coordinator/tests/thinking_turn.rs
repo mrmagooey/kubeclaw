@@ -418,3 +418,137 @@ async fn erasing_the_conversation_removes_the_rows_that_hold_thinking() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// A delivery turn never has a user row of its own: it is handed `None` and runs on rows seeded the way a delivery writes them.
+async fn deliver(w: &W) {
+    let mut ctx: TurnContext = turn_ctx(&w.pool, w.alice, CHAN, "thread-1").await;
+    ctx.kind = kubeclaw_coordinator::turn::TurnKind::TaskResult;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        run_turn(&w.deps, ctx, None, Vec::new()),
+    )
+    .await
+    .expect("run_turn must not hang")
+    .expect("run_turn");
+}
+
+fn tool_row(id: &str) -> Value {
+    json!([{"type": "tool_result", "tool_use_id": id, "content": "r", "is_error": false}])
+}
+
+#[tokio::test]
+async fn thinking_on_off_on_across_turns_thinks_normally_when_back_on() {
+    let mut w = world(
+        vec![
+            vec![tb("A1"), call("c1"), end("tool_use")],
+            vec![tb("A2"), text("a"), end("end_turn")],
+        ],
+        Some(BUDGET),
+    )
+    .await;
+    say(&w, "turn a").await;
+    let a = w.llm.requests();
+    assert_eq!(
+        a.iter()
+            .map(|r| (r.thinking_budget, thinking_count(r)))
+            .collect::<Vec<_>>(),
+        vec![(Some(BUDGET), 0), (Some(BUDGET), 1)]
+    );
+
+    w.llm = Arc::new(FakeLlm::scripted(vec![said("b")]));
+    w.deps.llm = w.llm.clone();
+    w.deps.thinking_budget = None;
+    say(&w, "turn b").await;
+    let b = &w.llm.requests()[0];
+    assert_eq!(
+        (b.thinking_budget, thinking_count(b)),
+        (None, 0),
+        "off: stored thinking is stripped"
+    );
+
+    w.llm = Arc::new(FakeLlm::scripted(vec![
+        vec![tb("C1"), call("c2"), end("tool_use")],
+        vec![tb("C2"), text("c"), end("end_turn")],
+    ]));
+    w.deps.llm = w.llm.clone();
+    w.deps.thinking_budget = Some(BUDGET);
+    say(&w, "turn c").await;
+    let c = w.llm.requests();
+    assert_eq!(
+        c.iter().map(|r| (r.thinking_budget, thinking_count(r))).collect::<Vec<_>>(),
+        vec![(Some(BUDGET), 0), (Some(BUDGET), 1)],
+        "back on: the first call thinks and carries none of turn a's, the second carries its own loop's block"
+    );
+    let last = c[1]
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == kubeclaw_coordinator::llm::Role::Assistant)
+        .unwrap();
+    assert_eq!(last.content[0], block("C1"));
+}
+
+#[tokio::test]
+async fn a_loop_whose_earlier_call_had_no_thinking_sends_the_next_call_without_it() {
+    // the rows of an earlier call made with thinking off (user row, tool_use row without a thinking block, its result); the loop
+    // then continues with thinking enabled: that call goes out with no budget and nothing stripped-in
+    let w = world(vec![said("continued")], Some(BUDGET)).await;
+    let conv = turn_ctx(&w.pool, w.alice, CHAN, "thread-1")
+        .await
+        .conversation;
+    append_message(&w.pool, conv, "user", &json!("q"), None)
+        .await
+        .unwrap();
+    append_message(
+        &w.pool,
+        conv,
+        "assistant",
+        &json!([{"type": "tool_use", "id": "c0", "name": "kubeclaw/list_schedules", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    append_message(&w.pool, conv, "tool", &tool_row("c0"), None)
+        .await
+        .unwrap();
+    deliver(&w).await;
+    let r = &w.llm.requests()[0];
+    assert_eq!((r.thinking_budget, thinking_count(r)), (None, 0));
+}
+
+#[tokio::test]
+async fn a_delivery_turn_never_thinks_even_after_a_thinking_reply() {
+    let w = world(vec![said("noted")], Some(BUDGET)).await;
+    let conv = turn_ctx(&w.pool, w.alice, CHAN, "thread-1")
+        .await
+        .conversation;
+    append_message(&w.pool, conv, "user", &json!("q"), None)
+        .await
+        .unwrap();
+    append_message(
+        &w.pool,
+        conv,
+        "assistant",
+        &json!([block("S0"), {"type": "text", "text": "a"}]),
+        None,
+    )
+    .await
+    .unwrap();
+    // what a task-result delivery writes: a synthetic tool_use row and its result, no user row
+    append_message(
+        &w.pool,
+        conv,
+        "assistant",
+        &json!([{"type": "tool_use", "id": "t1", "name": kubeclaw_coordinator::task::TASK_RESULT_TOOL, "input": {"task_id": "x"}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    append_message(&w.pool, conv, "tool", &tool_row("t1"), None)
+        .await
+        .unwrap();
+    deliver(&w).await;
+    let r = &w.llm.requests()[0];
+    assert_eq!((r.thinking_budget, thinking_count(r)), (None, 0));
+    assert_eq!(*w.sink.ends.lock().unwrap(), vec!["noted".to_string()]);
+}

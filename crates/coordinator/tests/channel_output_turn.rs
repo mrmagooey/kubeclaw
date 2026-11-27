@@ -157,6 +157,8 @@ struct Opts {
     max_turn: Option<Duration>,
     /// An `on_turn_post` hook with `include_metadata`, to read the turn's model-call and usage totals.
     post_metadata: bool,
+    /// `KUBECLAW_THINKING_BUDGET_TOKENS` for the turn.
+    thinking: Option<u32>,
 }
 impl Default for Opts {
     fn default() -> Self {
@@ -172,6 +174,7 @@ impl Default for Opts {
             hang_after: None,
             max_turn: None,
             post_metadata: false,
+            thinking: None,
         }
     }
 }
@@ -288,6 +291,7 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
         None => llm.clone(),
     };
     let mut d = rich_deps(pool.clone(), provider, cap.clone(), sink.clone());
+    d.thinking_budget = o.thinking;
     if let Some(m) = o.max_turn {
         d.turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(m));
     }
@@ -524,6 +528,22 @@ async fn final_with_a_cut_last_call_carries_the_marker_and_an_empty_last_call_an
 }
 
 // ---------- summary ----------
+
+#[tokio::test]
+async fn the_summary_call_never_requests_thinking_while_the_main_calls_do() {
+    let mut think = one("INTERIM ", "c1", "reg", json!({}));
+    think.insert(0, StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": "t", "signature": "S"})));
+    let mut fin = say("the final answer");
+    fin.insert(0, StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": "t2", "signature": "S2"})));
+    let o = Opts { thinking: Some(2048), ..declares(SUMMARY, 0) };
+    let mut w = world(vec![think, fin, say("SUM")], o).await;
+    run(&w).await;
+    assert_eq!(drain(&mut w).end.text, "SUM");
+    let reqs = w.llm.requests();
+    assert_eq!(reqs.iter().map(|r| r.thinking_budget).collect::<Vec<_>>(), vec![Some(2048), Some(2048), None]);
+    assert_eq!(summary_requests(&w).len(), 1);
+    assert!(!input_of(&reqs[2]).contains("signature"), "no thinking in the summary input");
+}
 
 #[tokio::test]
 async fn summary_sends_no_chunks_ends_with_the_summary_and_stores_it_on_the_final_row() {

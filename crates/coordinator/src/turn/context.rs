@@ -414,6 +414,7 @@ pub(crate) fn current_loop(messages: &[StoredMessage]) -> &[StoredMessage] {
 
 /// Whether every assistant row of the current loop starts with a thinking block, so a request with thinking enabled would be accepted
 /// (a row without one -- thinking was off earlier, a restart, a delivery's synthetic row -- makes the call fall back to no thinking).
+/// It inspects `ctxw.messages`, the same rows (same length and order) that `render` receives, so the decision matches what is rendered.
 pub(crate) fn loop_has_thinking(messages: &[StoredMessage]) -> bool {
     current_loop(messages)
         .iter()
@@ -2277,5 +2278,4 @@ mod attachment_tests {
         }
         assert_eq!(response_budget_bytes(window, 0), response_budget_bytes(window, 1), "a zero group size is treated as one");
     }
-
 }
