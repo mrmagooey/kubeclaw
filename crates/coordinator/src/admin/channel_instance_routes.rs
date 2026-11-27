@@ -34,6 +34,8 @@ const OUTPUT_RESET_WARNING: &str = "output was omitted: the stored output settin
 
 const OUTPUT_DETAIL_GROUPS_WARNING: &str = "output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group";
 
+/// Warned when `output.activity_members` is on but the instance cannot accept a conversation roster.
+pub const ACTIVITY_MEMBERS_UNUSED_WARNING: &str = "output: activity_members is true but this instance is not adapter_attested with group_policy members: no conversation roster is accepted, so it has no effect";
 const OUTPUT_THINKING_GROUPS_WARNING: &str = "output: thinking_max is stream and thinking_in_groups is true: in group conversations the model's thinking is sent to the adapter and visible to every member of the group";
 
 /// Which install-wide channel verifiers the coordinator has wired (#61). Each is built only when its environment variables
@@ -227,8 +229,8 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
 async fn audit_output(state: &AdminState, admin: PrincipalId, id: &str, old: &OutputSettings, new: &OutputSettings) {
     let describe = |o: &OutputSettings| {
         format!(
-            "reply_max={:?} reply_default={:?} tool_activity_max={:?} detail_in_groups={} thinking_max={:?} thinking_in_groups={}",
-            o.reply_max, o.reply_default, o.tool_activity_max, o.detail_in_groups, o.thinking_max, o.thinking_in_groups
+            "reply_max={:?} reply_default={:?} tool_activity_max={:?} detail_in_groups={} thinking_max={:?} thinking_in_groups={} activity_detail={} activity_members={}",
+            o.reply_max, o.reply_default, o.tool_activity_max, o.detail_in_groups, o.thinking_max, o.thinking_in_groups, o.activity_detail, o.activity_members
         )
         .to_lowercase()
     };
@@ -388,6 +390,18 @@ async fn stored_with_credential(
         }
         if instance.output.thinking_max == kubeclaw_store::ThinkingLevel::Stream && instance.output.thinking_in_groups {
             warnings.push(OUTPUT_THINKING_GROUPS_WARNING);
+        }
+        if instance.output.activity_members {
+            let roster_accepted = match kubeclaw_store::channel_verification(&state.pool, id).await {
+                Ok(v) => v == kubeclaw_store::Verification::AdapterAttested && instance.group_policy == GroupPolicy::Members,
+                Err(e) => {
+                    tracing::warn!(instance = %id, error = %e, "could not read the verification scheme for the activity_members warning");
+                    false
+                }
+            };
+            if !roster_accepted {
+                warnings.push(ACTIVITY_MEMBERS_UNUSED_WARNING);
+            }
         }
         if !warnings.is_empty() {
             if let Some(obj) = body.as_object_mut() {

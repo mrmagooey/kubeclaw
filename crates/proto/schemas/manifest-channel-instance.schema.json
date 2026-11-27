@@ -32,7 +32,9 @@
         "tool_activity_max": { "type": "string", "enum": ["none", "status", "detail"] },
         "detail_in_groups": { "type": "boolean" },
         "thinking_max": { "type": "string", "enum": ["none", "stream"] },
-        "thinking_in_groups": { "type": "boolean" }
+        "thinking_in_groups": { "type": "boolean" },
+        "activity_detail": { "type": "boolean" },
+        "activity_members": { "type": "boolean" }
       }
     }
   }

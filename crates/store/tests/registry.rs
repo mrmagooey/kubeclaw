@@ -1935,6 +1935,8 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
         detail_in_groups: true,
         thinking_max: kubeclaw_store::ThinkingLevel::Stream,
         thinking_in_groups: true,
+        activity_detail: true,
+        activity_members: true,
     };
     let outcome = put(custom).await;
     assert_eq!(

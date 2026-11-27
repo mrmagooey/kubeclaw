@@ -438,6 +438,7 @@ fn channel_instance_output_is_a_closed_object_of_enums() {
         json!({"reply_max":"final","reply_default":"summary","tool_activity_max":"detail","detail_in_groups":true}),
         json!({"thinking_max":"stream","thinking_in_groups":true}),
         json!({"tool_activity_max":"none"}),
+        json!({"activity_detail":true,"activity_members":false}),
     ];
     for out in good {
         let v = json!({"id":"http-o","type":"http","output":out});
@@ -450,6 +451,8 @@ fn channel_instance_output_is_a_closed_object_of_enums() {
         json!({"detail_in_groups":"yes"}),
         json!({"thinking_max":"all"}),
         json!({"thinking_in_groups":"yes"}),
+        json!({"activity_detail":"yes"}),
+        json!({"activity_members":1}),
         json!({"unknown":1}),
         json!("narrated"),
     ];

@@ -2311,7 +2311,7 @@ async fn output_defaults_are_shown_and_not_audited() {
     let body: Value = r.json().await.unwrap();
     assert_eq!(
         body["output"],
-        json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "none", "detail_in_groups": false, "thinking_max": "none", "thinking_in_groups": false})
+        json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "none", "detail_in_groups": false, "thinking_max": "none", "thinking_in_groups": false, "activity_detail": false, "activity_members": false})
     );
     assert!(!body["warnings"].to_string().contains("output:"), "{body}");
     assert!(output_audit_reasons(&pool, "o0").await.is_empty(), "defaults write no audit row");
@@ -2389,6 +2389,55 @@ async fn thinking_output_is_stored_warned_and_audited() {
     let r = put(json!({"thinking_in_groups": true})).await;
     let b: Value = r.json().await.unwrap();
     assert!(!b["warnings"].to_string().contains("thinking"), "{b}");
+}
+
+const ACTIVITY_MEMBERS_WARNING: &str = "output: activity_members is true but this instance is not adapter_attested with group_policy members: no conversation roster is accepted, so it has no effect";
+
+#[tokio::test]
+async fn put_activity_detail_roundtrips_and_audits() {
+    let (pool, addr, client, token, _c) = setup("ci-out5", "correct-horse-battery-o5").await;
+    seed_channel_manifest(&pool, "http").await;
+    let body = json!({"id": "o5", "type": "http", "output": {"activity_detail": true}});
+    let r = put_instance(&client, addr, &token, body.clone()).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    let got: Value = client
+        .get(format!("http://{addr}/admin/channel-instances/o5"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(got["output"]["activity_detail"], json!(true));
+    assert_eq!(got["output"]["activity_members"], json!(false));
+    assert_eq!(got["output"].as_object().unwrap().len(), 8);
+    let reasons = output_audit_reasons(&pool, "o5").await;
+    assert_eq!(reasons.len(), 1, "{reasons:?}");
+    assert!(reasons[0].contains("activity_detail=true"), "{reasons:?}");
+    let r = put_instance(&client, addr, &token, body).await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    assert_eq!(output_audit_reasons(&pool, "o5").await.len(), 1, "identical re-PUT writes no row");
+}
+
+#[tokio::test]
+async fn activity_members_warning_only_without_attested_members() {
+    let (pool, addr, client, token, _c) = setup("ci-out6", "correct-horse-battery-o6").await;
+    seed_channel_manifest(&pool, "http").await;
+    seed_manifest_with(&pool, "attested", "adapter_attested").await;
+    let has = |b: &Value| b["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w == ACTIVITY_MEMBERS_WARNING));
+    let out = json!({"activity_members": true});
+    let r = put_instance(&client, addr, &token, json!({"id": "o6", "type": "http", "output": out})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::CREATED);
+    assert!(has(&r.json().await.unwrap()));
+    let r = put_instance(&client, addr, &token, json!({"id": "o6a", "type": "attested", "output": out})).await;
+    assert!(has(&r.json().await.unwrap()), "attested but dm_only still warns");
+    let r = put_instance(&client, addr, &token, json!({"id": "o6b", "type": "attested", "group_policy": "members", "output": out})).await;
+    assert!(r.status().is_success());
+    let b: Value = r.json().await.unwrap();
+    assert!(!has(&b), "{b}");
+    let r = put_instance(&client, addr, &token, json!({"id": "o6c", "type": "http", "output": {"activity_members": "yes"}})).await;
+    assert_eq!(r.status(), reqwest::StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

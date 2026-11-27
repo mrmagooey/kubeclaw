@@ -908,6 +908,19 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
             None
         }
     };
+    // Fail closed: if the instance's output settings cannot be read, neither detail nor members is allowed.
+    let (detail_allowed, members_allowed) = match kubeclaw_store::channel_instance_output(
+        &deps.pool,
+        &ctx.channel_instance,
+    )
+    .await
+    {
+        Ok(settings) => (settings.activity_detail, settings.activity_members),
+        Err(error) => {
+            tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the output settings for the activity entry failed; detail and members stay off");
+            (false, false)
+        }
+    };
     let kind = match ctx.kind {
         TurnKind::Inbound => EntryKind::Inbound,
         TurnKind::Scheduled => EntryKind::Scheduled,
@@ -927,9 +940,8 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
         conversation_kind,
         model: deps.model.clone(),
         context_window_tokens: deps.context_window_tokens,
-        // Task 2 wires `activity_detail` / `activity_members` from the instance's output settings.
-        detail_allowed: false,
-        members_allowed: false,
+        detail_allowed,
+        members_allowed,
     })
 }
 
