@@ -114,7 +114,7 @@ fn path_schema() -> Value {
 fn put_class(admin: &AdminSession, body: &Value) -> Result<()> {
     let file = std::env::temp_dir().join(format!("{}.json", unique("vol-class")));
     std::fs::write(&file, body.to_string())?;
-    let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &["volume", "put", file.to_str().unwrap(), "--token", &admin.token], None)?;
+    let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &["volume", "put", "--file", file.to_str().unwrap(), "--token", &admin.token], None)?;
     let _ = std::fs::remove_file(&file);
     ensure!(ok, "volume put {body}: {err} {out}");
     Ok(())
