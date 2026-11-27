@@ -123,3 +123,14 @@ async fn turn_output_reads_the_current_settings_and_the_sessions_declared_featur
     let e = effective_output(&s, f.reply_mode, f.tool_activity, Verification::AdapterAttested, true, false);
     assert_eq!((e.reply, e.reply_ceiling, e.tool_activity), (ReplyLevel::Summary, ReplyLevel::Narrated, ToolLevel::Detail));
 }
+
+#[tokio::test]
+async fn history_uses_the_least_exposing_live_session_and_reply_default_with_none() {
+    let (pool, _g) = world().await;
+    let registry = ConnectionRegistry::new();
+    set_output(&pool, serde_json::json!({"reply_default": "final"})).await;
+    assert_eq!(texts(&pool, &registry).await, ["question", "full answer"], "no live session: reply_default");
+    let _a = attach(&registry, ReplyMode::Narrated);
+    let _b = attach(&registry, ReplyMode::Summary);
+    assert_eq!(texts(&pool, &registry).await, ["question", "gist"], "narrated + summary sessions: summary");
+}

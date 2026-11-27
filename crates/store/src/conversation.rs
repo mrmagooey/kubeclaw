@@ -1106,7 +1106,7 @@ pub struct HistoryRow {
 /// `reply` is the requesting session's effective reply mode (docs/specs/2026-11-27-v2-channel-output.md O9), applied in SQL:
 /// `Narrated` changes nothing; `Final` also omits assistant rows holding `tool_use` blocks (a call that ended in tool use, with
 /// or without text, including covered-turn rows restored with their text); `Summary` omits those too, returns each remaining
-/// assistant row's `delivered_summary` as its content, and omits a final row that has none (fail closed: never its full text).
+/// assistant row's `delivered_summary` as its content (a final row with no text block still appears when it has one, the tool-only end), and omits a final row that has none (fail closed: never its full text).
 pub async fn history_page(
     pool: &PgPool,
     channel_instance: &str,
@@ -1127,10 +1127,10 @@ pub async fn history_page(
          FROM message \
          WHERE conversation_id = $1 AND ($2::bigint IS NULL OR id < $2) AND retracted_at IS NULL \
            AND (role = 'user' \
-                OR (role = 'assistant' AND (jsonb_typeof(content) = 'string' \
-                                            OR content @> '[{\"type\": \"text\"}]'::jsonb) \
-                    AND (NOT $4 OR (NOT (jsonb_typeof(content) = 'array' AND content @> '[{\"type\": \"tool_use\"}]'::jsonb) \
-                                    AND (NOT $5 OR delivered_summary IS NOT NULL))))) \
+                OR (role = 'assistant' \
+                    AND (CASE WHEN $5 THEN delivered_summary IS NOT NULL \
+                              ELSE (jsonb_typeof(content) = 'string' OR content @> '[{\"type\": \"text\"}]'::jsonb) END) \
+                    AND (NOT $4 OR NOT (jsonb_typeof(content) = 'array' AND content @> '[{\"type\": \"tool_use\"}]'::jsonb)))) \
          ORDER BY id DESC LIMIT $3",
     )
     .bind(conv.0)

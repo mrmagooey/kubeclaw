@@ -99,13 +99,13 @@ impl OutputSettings {
     }
 
     /// Parses the stored column. A malformed value cannot be written through the admin route, so this is defensive: it logs at
-    /// warn and falls back to the defaults (`{}`, today's behaviour), never to an error that would fail a turn. A
+    /// error and falls back to the defaults (`{}`, today's behaviour), never to an error that would fail a turn. A
     /// `reply_default` above `reply_max` (only possible by editing the column) is clamped to `reply_max`.
     pub fn from_stored(value: &serde_json::Value) -> Self {
         match Self::parse(value, false) {
             Ok(s) => s,
             Err(e) => {
-                tracing::warn!(error = %e, "unparseable channel_instance.output; using the defaults");
+                tracing::error!(error = %e, "unparseable channel_instance.output; using the defaults (today's behaviour)");
                 Self::default()
             }
         }

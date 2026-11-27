@@ -784,6 +784,18 @@ impl ConnectionRegistry {
 
     /// Number of live sessions tracked for `instance_id` (test/diagnostic).
     #[doc(hidden)]
+    /// The declared features of EVERY live session of the instance (empty when none is live).
+    pub fn all_features(&self, instance_id: &str) -> Vec<Features> {
+        let instances = self.instances.lock().unwrap();
+        instances.get(instance_id).map_or_else(Vec::new, |st| {
+            st.sessions
+                .iter()
+                .filter(|s| !s.sender.is_closed() && !s.token.is_cancelled())
+                .map(|s| s.features)
+                .collect()
+        })
+    }
+
     pub fn live_session_count(&self, instance_id: &str) -> usize {
         self.instances
             .lock()

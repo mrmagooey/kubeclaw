@@ -148,9 +148,20 @@ pub(super) async fn authenticate<T>(
     }
 }
 
-/// The reply mode `History` applies: the effective reply of the instance's CURRENT session (its declared `Features` and the
-/// instance's `output`, O9); no live session reads as nothing declared. Read per request, not cached. A failed read fails the
+/// The reply mode `History` applies: the LEAST exposing effective reply among the instance's live sessions (a request names no
+/// session, so a looser replica must not widen it); with none live, `reply_default`. Read per request, not cached. A failed read fails the
 /// request (`Internal`), never a default.
+fn history_reply(settings: &kubeclaw_store::OutputSettings, sessions: &[kubeclaw_proto::channel::Features]) -> kubeclaw_store::ReplyLevel {
+    // Only `reply` is used: tool activity, verification, group and cover clamps do not apply to History.
+    sessions
+        .iter()
+        .map(|f| {
+            super::output::effective_output(settings, f.reply_mode, f.tool_activity, kubeclaw_store::Verification::AdapterAttested, true, false).reply
+        })
+        .min_by_key(|r| r.exposure())
+        .unwrap_or(settings.reply_default)
+}
+
 pub async fn history(
     pool: &sqlx::PgPool,
     registry: &ConnectionRegistry,
@@ -160,23 +171,14 @@ pub async fn history(
     let req = request.into_inner();
     let before = parse_cursor(&req.before)?;
     let limit = clamp_limit(req.limit);
-    let (settings, declared) = match super::output::turn_output(pool, registry, &instance, None).await {
+    let settings = match kubeclaw_store::channel_instance_output(pool, &instance).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(error = %e, instance_id = ?instance, "History output settings lookup failed");
             return Err(Status::internal("history lookup failed"));
         }
     };
-    // Only `reply` is used: tool activity, verification, group and cover clamps do not apply to History.
-    let reply = super::output::effective_output(
-        &settings,
-        declared.reply_mode,
-        declared.tool_activity,
-        kubeclaw_store::Verification::AdapterAttested,
-        true,
-        false,
-    )
-    .reply;
+    let reply = history_reply(&settings, &registry.all_features(&instance));
     match kubeclaw_store::conversation::history_page(
         pool,
         &instance,

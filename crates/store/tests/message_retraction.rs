@@ -810,3 +810,16 @@ async fn delivered_summary_is_cleared_by_tombstone_restore_and_gone_after_erase(
     erase(&pool, "chan", "ref-1").await.unwrap().unwrap();
     assert_eq!(count(&pool, "SELECT count(*) FROM message WHERE delivered_summary IS NOT NULL").await, 0);
 }
+
+#[tokio::test]
+async fn summary_history_shows_a_tool_only_final_row_that_has_a_summary() {
+    use kubeclaw_store::conversation::set_delivered_summary;
+    let (pool, _g, conv) = world().await;
+    user_row(&pool, conv, "q", None).await;
+    let id = assistant_row(&pool, conv, serde_json::json!([])).await;
+    assert_eq!(texts(&pool, ReplyLevel::Summary).await.len(), 1, "no summary: omitted");
+    set_delivered_summary(&pool, conv, id, "did things").await.unwrap();
+    let got = texts(&pool, ReplyLevel::Summary).await;
+    assert_eq!(got[1], ("assistant".to_string(), serde_json::json!("did things")));
+    assert_eq!(texts(&pool, ReplyLevel::Final).await.len(), 1, "a text-less row is still not shown in final");
+}
