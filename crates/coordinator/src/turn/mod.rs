@@ -1323,6 +1323,8 @@ struct CallEnv<'a> {
     /// Tool activity frames and summary notes: `Some` only for a turn's own calls when its effective tool activity is at least `status`
     /// (a subagent run's inner calls are never reported).
     activity: Option<&'a channel_output::ToolActivity>,
+    /// The number of calls of this turn's earlier batches: `call_index` of a call is `call_base + its position + 1`. 0 for a run's calls.
+    call_base: u32,
 }
 
 /// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
@@ -2842,8 +2844,10 @@ where
             // O10: STARTED just before execution, after admission and any approval; `arguments` here are the model's, after the
             // rationale strip and any hook rewrite, and dispatch (grant and credential resolution) has not run yet.
             if let Some(activity) = env.activity {
+                // An admitted call's name is in the visible list (or the platform's task-result marker), so it needs only sanitising;
+                // `post_call` and `settle` derive the same value from the call's source for FINISHED (blank when unknown).
                 let visible_name = failure::sanitize_tool_name(call.name);
-                activity.started(env.deps, env.ctx, call.idx, &visible_name, &arguments).await;
+                activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
             }
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
             let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
@@ -3000,7 +3004,20 @@ async fn post_call(
     }
     // O10: FINISHED, serial and in call order; the text is the guard-vetted result the model sees (cut by the frame builder).
     if let Some(activity) = env.activity {
-        activity.finished(env.deps, env.ctx, call.idx, &failure::sanitize_tool_name(typed_tool), &reported_name, done.failure, &normalized.text).await;
+        activity
+            .finished(
+                env.deps,
+                env.ctx,
+                channel_output::Finished {
+                    base: env.call_base,
+                    position: call.idx,
+                    tool: &failure::sanitize_tool_name(typed_tool),
+                    reported_tool: &reported_name,
+                    failure: done.failure,
+                    result_text: &normalized.text,
+                },
+            )
+            .await;
     }
     let tool_content = serde_json::json!([tool_result_block(call.id, &normalized.text, normalized.is_error)]);
     use anyhow::Context as _;
@@ -3033,6 +3050,25 @@ async fn settle(
         }
         CallDone::Failed { idx, error, duration_ms } => {
             record_failed_call(env, &calls[idx].name, duration_ms);
+            // O10: an infrastructure failure still closes the call's STARTED (when there was one) with a FINISHED, not ok.
+            if let Some(activity) = env.activity {
+                let (reported, source) = metrics::tool_identity(env.visible, &calls[idx].name);
+                let typed = if matches!(source, metrics::ToolSourceLabel::Unknown) { "" } else { calls[idx].name.as_str() };
+                activity
+                    .finished(
+                        env.deps,
+                        env.ctx,
+                        channel_output::Finished {
+                            base: env.call_base,
+                            position: idx,
+                            tool: &failure::sanitize_tool_name(typed),
+                            reported_tool: &reported,
+                            failure: Some(failure::FailureCode::InternalError),
+                            result_text: "",
+                        },
+                    )
+                    .await;
+            }
             Err((idx, error))
         }
         CallDone::Skipped { idx } => Err((idx, anyhow::anyhow!("tool call {idx} was skipped although no earlier call failed"))),
@@ -3789,6 +3825,8 @@ async fn run_turn_body(
     trail: &TurnTrail,
     injections: Vec<TaskInjection>,
     group: Option<GroupInjection>,
+    // When the turn's deadline drops this body (the summary call ends before it).
+    deadline: tokio::time::Instant,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -4177,7 +4215,7 @@ async fn run_turn_body(
     // Docs/specs/2026-11-27-v2-channel-output.md O4: what this turn delivers and reports, resolved once. With the default settings and
     // an adapter that declares nothing this is `narrated` with no tool activity: today's behaviour.
     let out_eff = channel_output::resolve(deps, ctx, covered).await?;
-    let activity = channel_output::ToolActivity::new(out_eff.tool_activity);
+    let activity = channel_output::ToolActivity::new(out_eff.tool_activity, out_eff.reply == kubeclaw_store::ReplyLevel::Summary);
     let narrated = out_eff.reply == kubeclaw_store::ReplyLevel::Narrated;
     // O6: interim text feeds the summary only when the operator's reply ceiling is `narrated`.
     let keep_interim = out_eff.reply == kubeclaw_store::ReplyLevel::Summary && out_eff.reply_ceiling == kubeclaw_store::ReplyLevel::Narrated;
@@ -4379,6 +4417,7 @@ async fn run_turn_body(
                         cut: cut_off,
                         trigger: &trigger,
                         activity: activity.as_ref(),
+                        deadline,
                     },
                 )
                 .await;
@@ -4452,14 +4491,21 @@ async fn run_turn_body(
                     cut: cut_off,
                     trigger: &trigger,
                     activity: activity.as_ref(),
+                    deadline,
                 },
             )
             .await;
             if let Some(summary) = &delivery.summary {
                 match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary).await {
                     Ok(true) => {}
-                    Ok(false) => tracing::warn!(turn_id = %ctx.turn_id.0, "the delivered summary matched no row"),
-                    Err(error) => tracing::warn!(%error, turn_id = %ctx.turn_id.0, "storing the delivered summary failed"),
+                    Ok(false) => {
+                        channel_output::count_summary_store_failure();
+                        tracing::warn!(turn_id = %ctx.turn_id.0, summary_store = "no_row", "the delivered summary matched no row; History omits that reply in summary mode");
+                    }
+                    Err(error) => {
+                        channel_output::count_summary_store_failure();
+                        tracing::warn!(%error, turn_id = %ctx.turn_id.0, summary_store = "error", "storing the delivered summary failed; History omits that reply in summary mode");
+                    }
                 }
             }
             return finish_turn(deps, ctx, assistant_id, delivery.text, turn_rich).await;
@@ -4488,10 +4534,8 @@ async fn run_turn_body(
             parked: None,
             run_deadline: None,
             activity: activity.as_ref(),
+            call_base: u32::try_from(calls_so_far).unwrap_or(u32::MAX),
         };
-        if let Some(a) = &activity {
-            a.set_base(calls_so_far);
-        }
         calls_so_far += tool_calls.len();
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
             tool_calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
@@ -4802,8 +4846,9 @@ async fn run_turn_inner(
         TurnKind::TaskResult => None,
         _ => user_message.clone(),
     };
+    let deadline_at = tokio::time::Instant::now() + deps.turn_control.max_turn();
     let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group);
+        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at);
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
@@ -4813,7 +4858,7 @@ async fn run_turn_inner(
             }
         };
         tokio::pin!(cancelled);
-        let deadline = tokio::time::sleep(deps.turn_control.max_turn());
+        let deadline = tokio::time::sleep_until(deadline_at);
         tokio::pin!(deadline);
         tokio::select! {
             biased;

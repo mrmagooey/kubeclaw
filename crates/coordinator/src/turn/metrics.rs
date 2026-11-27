@@ -131,7 +131,8 @@ pub struct TurnMetrics {
 }
 
 impl TurnMetrics {
-    /// A main-loop model request was made (`complete()` returned a stream). Compaction summarisation calls never reach here.
+    /// A model request of the turn was made (`complete()` returned a stream): the main loop's and, in `summary` reply mode, the reply
+    /// summary call. Compaction summarisation calls never reach here.
     pub fn begin_call(&mut self) {
         self.model_calls = self.model_calls.saturating_add(1);
     }

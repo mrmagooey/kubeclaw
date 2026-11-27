@@ -881,6 +881,7 @@ fn tool_activity_event_roundtrips_as_coordinator_msg_field_9() {
         arguments_json: "{\"q\":\"x\"}".into(),
         result_text: "r".into(),
         result_truncated: true,
+        arguments_truncated: true,
     };
     let msg = CoordinatorMsg { payload: Some(coordinator_msg::Payload::ToolActivityEvent(ev.clone())) };
     let bytes = msg.encode_to_vec();

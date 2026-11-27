@@ -28,7 +28,7 @@ fn declared_reply(raw: i32) -> Option<ReplyLevel> {
 }
 
 /// A declared `Features.tool_activity` number: unknown numbers read as none (O3).
-fn declared_tool(raw: i32) -> ToolLevel {
+pub(crate) fn declared_tool(raw: i32) -> ToolLevel {
     match ToolActivityLevel::try_from(raw) {
         Ok(ToolActivityLevel::ToolActivityStatus) => ToolLevel::Status,
         Ok(ToolActivityLevel::ToolActivityDetail) => ToolLevel::Detail,

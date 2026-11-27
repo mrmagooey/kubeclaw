@@ -58,6 +58,7 @@ mod tests {
             ("kubeclaw_agent_run_approvals_total", "counter"),
             ("kubeclaw_turn_output_truncated_total", "counter"),
             ("kubeclaw_reply_summary_total", "counter"),
+            ("kubeclaw_reply_summary_store_failures_total", "counter"),
             ("kubeclaw_sandbox_exec_total", "counter"),
             ("kubeclaw_sandbox_warm_starts_total", "counter"),
             ("kubeclaw_sandbox_warm_stops_total", "counter"),

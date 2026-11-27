@@ -741,6 +741,7 @@ async fn drive(
             parked: (disposition == Disposition::Park).then_some(&park_cell),
             run_deadline: Some(deadline),
             activity: None,
+            call_base: 0,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // D8 (reverses Q12): the normal eligibility. A run's list holds no Builtin tool (an opted-in run may hold the foreground `run_agent`, which takes no permit, N4), and a statically gated tool (kept only in a
@@ -1162,6 +1163,7 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
         parked: (disposition == Disposition::Park).then_some(&park_cell),
         run_deadline: Some(s.deadline),
         activity: None,
+        call_base: 0,
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let dispatched = std::sync::atomic::AtomicBool::new(false);

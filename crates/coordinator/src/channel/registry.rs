@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use kubeclaw_proto::channel::{
     coordinator_msg::Payload as CoordinatorPayload, ApprovalRequest, ApprovalResolved, CoordinatorMsg, Features,
     OutboundChunk,
-    OutboundEnd, OutboundStart, Presence, Redact, ToolActivityEvent, ToolActivityLevel,
+    OutboundEnd, OutboundStart, Presence, Redact, ToolActivityEvent,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -1030,8 +1030,9 @@ impl ConnectionRegistry {
 
     /// `ToolActivityEvent` (docs/specs/2026-11-27-v2-channel-output.md O10): live-only like `Presence` (a gone pin drops it, it is never
     /// redirected, buffered or replayed). One lock acquisition resolves the destination and re-checks THAT session's own declared
-    /// `tool_activity` against `needs` (`detail` = 2, `status` = 1), so an event is never delivered to a session that declared less.
-    pub fn route_tool_activity_to(&self, instance_id: &str, msg: ToolActivityEvent, needs: i32, target: Option<SessionId>) -> RouteOutcome {
+    /// `tool_activity` against `needs`, so an event is never delivered to a session that declared less (a session that re-declares lower
+    /// mid-turn simply stops receiving the frames it no longer allows).
+    pub fn route_tool_activity_to(&self, instance_id: &str, msg: ToolActivityEvent, needs: kubeclaw_store::ToolLevel, target: Option<SessionId>) -> RouteOutcome {
         let instances = self.instances.lock().unwrap();
         let Some(state) = instances.get(instance_id) else {
             return RouteOutcome::UnknownInstance;
@@ -1040,13 +1041,8 @@ impl ConnectionRegistry {
             Some(t) => state.live_session(t).map(|s| (s.sender.clone(), s.features.tool_activity)),
             None => state.sender.clone().map(|s| (s, state.features.tool_activity)),
         };
-        let declared = |raw: i32| match ToolActivityLevel::try_from(raw) {
-            Ok(ToolActivityLevel::ToolActivityStatus) => 1,
-            Ok(ToolActivityLevel::ToolActivityDetail) => 2,
-            _ => 0,
-        };
         match dest {
-            Some((sender, level)) if needs > 0 && declared(level) >= needs => {
+            Some((sender, level)) if needs > kubeclaw_store::ToolLevel::None && crate::channel::output::declared_tool(level) >= needs => {
                 let msg = CoordinatorMsg { payload: Some(CoordinatorPayload::ToolActivityEvent(msg)) };
                 if sender.try_send(Ok(msg)).is_ok() {
                     RouteOutcome::Delivered

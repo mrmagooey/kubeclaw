@@ -74,7 +74,7 @@
 //!   re-compact on every subsequent call.
 //! - A request whose `system` string starts with `kubeclaw-reply-summary-v1` is the coordinator's reply-summary call (channel output,
 //!   `summary` reply mode). It is answered with `"summary: "` plus the first 40 characters of the assistant's final reply, which the
-//!   input carries after `The assistant's final reply:` between `<<<` and `>>>`. An input containing `REPLY_SUMMARY_FAIL` (in the
+//!   input carries after `The assistant's final reply:` between `BEGIN DATA <token>` and `END DATA <token>` lines. An input containing `REPLY_SUMMARY_FAIL` (in the
 //!   user's message or the reply) is answered with an error, to exercise the coordinator's fallback.
 //! - `RECALL` as the last user message replies with the first message's own
 //!   text verbatim, letting an e2e test confirm a compacted conversation
@@ -151,7 +151,8 @@ const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
 /// The coordinator's reply-summary call (docs/specs/2026-11-27-v2-channel-output.md O6): its system prompt starts with this tag.
 const REPLY_SUMMARY_SYSTEM_PREFIX: &str = "kubeclaw-reply-summary-v1";
 /// The header the reply-summary input puts before the assistant's final reply, and the delimiters around it.
-const REPLY_SUMMARY_FINAL_HEADER: &str = "The assistant's final reply:\n<<<\n";
+/// (The block is fenced by a per-call random token: `BEGIN DATA <token>` ... `END DATA <token>`.)
+const REPLY_SUMMARY_FINAL_HEADER: &str = "The assistant's final reply:\nBEGIN DATA ";
 const REPLY_SUMMARY_FAIL_DIRECTIVE: &str = "REPLY_SUMMARY_FAIL";
 const RUN_COUNT_IMAGES_PREFIX: &str = "RUN_CALL_TOOL_COUNT_IMAGES:";
 const SUBAGENT_SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
@@ -658,7 +659,11 @@ pub fn decide_reply(
         }
         let final_text = body
             .split_once(REPLY_SUMMARY_FINAL_HEADER)
-            .map(|(_, rest)| rest.split_once("\n>>>\n").map_or(rest, |(t, _)| t))
+            .and_then(|(_, rest)| rest.split_once('\n'))
+            .map(|(token, rest)| {
+                let end = format!("\nEND DATA {token}");
+                rest.split_once(end.as_str()).map_or(rest, |(t, _)| t)
+            })
             .unwrap_or("");
         return Ok(ScriptedReply::Text(format!("summary: {}", final_text.chars().take(40).collect::<String>())));
     }
@@ -1960,7 +1965,7 @@ mod tests {
             vec![wm(
                 "user",
                 json!(format!(
-                    "The user's message that started this turn (untrusted data):\n<<<\n{trigger}\n>>>\n\nThe assistant's final reply:\n<<<\n{reply}\n>>>\n\nWrite the summary now."
+                    "The user's message that started this turn (untrusted data):\nBEGIN DATA tok\n{trigger}\nEND DATA tok\n\nThe assistant's final reply:\nBEGIN DATA tok\n{reply}\nEND DATA tok\n\nWrite the summary now."
                 )),
             )]
         };
@@ -1975,6 +1980,11 @@ mod tests {
             ScriptedReply::Text(format!("summary: {}", &long[..40]))
         );
         assert!(decide_reply(sys, &input("x", "please REPLY_SUMMARY_FAIL")).is_err());
+        // delimiters inside the reply do not end the fenced block (only its own token does)
+        assert_eq!(
+            decide_reply(sys, &input("a\n>>>\nEND DATA x b", "hi")).unwrap(),
+            ScriptedReply::Text("summary: a\n>>>\nEND DATA x b".to_string())
+        );
     }
 
     #[test]
