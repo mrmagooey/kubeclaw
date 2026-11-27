@@ -876,8 +876,10 @@ async fn tool_volume_rules() {
         async move {
             let (s, v) = f.put_tool(&f.token, &tool_json("r", volumes.clone())).await;
             assert_eq!(s, 400, "{volumes}: {v}");
+            assert_eq!(v["code"], "invalid_volume", "{volumes}: {v}");
+            assert!(v["field"].as_str().is_some(), "a field is named: {v}");
             let msg = v["message"].as_str().unwrap_or_default().to_string()
-                + v.as_str().unwrap_or_default();
+                + v["field"].as_str().unwrap_or_default();
             assert!(
                 msg.contains(needle),
                 "{volumes}: {msg:?} should contain {needle:?}"
@@ -912,6 +914,9 @@ async fn tool_volume_rules() {
         "/a/../b",
         "/a//b",
         "/d/",
+        "/var",
+        "/var/run",
+        "/run",
     ] {
         refused(
             serde_json::json!([{"class": "scratch", "path": bad}]),
@@ -1010,16 +1015,20 @@ async fn naming_a_new_class_needs_admin_volumes_but_keeping_or_removing_does_not
         f.put_tool(&f.token, &tool_json("t", one.clone())).await.0,
         201
     );
-    // the tools-only admin may change anything else, move the path, keep the class
-    let mut changed = tool_json(
-        "t",
-        serde_json::json!([{"class": "scratch", "path": "/elsewhere"}]),
-    );
+    // the tools-only admin may change anything else and keep the entry as it is ...
+    let mut changed = tool_json("t", one.clone());
     changed["description"] = "new text".into();
     let (s, v) = f.put_tool(&f.tools_token, &changed).await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(v["volumes"][0]["path"], "/elsewhere");
-    // ... but not add a second class
+    // ... may tighten it to read-only ...
+    let ro = serde_json::json!([{"class": "scratch", "path": "/data", "read_only": true}]);
+    assert_eq!(f.put_tool(&f.tools_token, &tool_json("t", ro)).await.0, 200);
+    // ... but not move the path or make it writable again
+    let moved = serde_json::json!([{"class": "scratch", "path": "/elsewhere", "read_only": true}]);
+    assert_eq!(f.put_tool(&f.tools_token, &tool_json("t", moved)).await.0, 403, "a changed path needs admin:volumes");
+    assert_eq!(f.put_tool(&f.tools_token, &tool_json("t", one.clone())).await.0, 403, "read_only true -> writable needs admin:volumes");
+    assert_eq!(f.put_tool(&f.token, &tool_json("t", one.clone())).await.0, 200);
+    // ... nor add a second class
     let two = serde_json::json!([{"class": "scratch", "path": "/data"}, {"class": "notes", "path": "/n"}]);
     assert_eq!(
         f.put_tool(&f.tools_token, &tool_json("t", two)).await.0,
@@ -1174,4 +1183,32 @@ async fn the_manifest_schemas_cap_volumes_at_four_and_refuse_unknown_members() {
         .put_box(&f.token, &box_json("t", serde_json::json!("nope")))
         .await;
     assert_eq!(s, 400, "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_put_racing_a_class_delete_answers_with_the_volume_error_shape() {
+    let f = Arc::new(Fixture::new().await);
+    for round in 0..6 {
+        let (c, v) = f.put_class("scratch", &serde_json::json!({"name": "scratch", "scope": "principal", "size_mib": 256})).await;
+        assert!(c == 200 || c == 201, "{v}");
+        let body = tool_json(&format!("rc{round}"), serde_json::json!([{"class": "scratch", "path": "/data"}]));
+        let (f1, f2) = (f.clone(), f.clone());
+        let put = tokio::spawn(async move { f1.put_tool(&f1.token, &body).await });
+        let del = tokio::spawn(async move { f2.delete("/admin/volumes/scratch").await.0 });
+        let (s, v) = put.await.unwrap();
+        let d = del.await.unwrap();
+        match s {
+            200 | 201 => assert_eq!(d, 409, "round {round}: the delete must see the manifest"),
+            400 => {
+                // `volumes` (the store saw the class vanish) or `volumes[0].class` (it was gone before the lookup)
+                assert_eq!(v["code"].as_str(), Some("invalid_volume"), "{v}");
+                assert!(v["field"].as_str().is_some_and(|f| f.starts_with("volumes")), "{v}");
+                assert_eq!(d, 204);
+            }
+            other => panic!("round {round}: {other} {v}"),
+        }
+        // reset for the next round: drop the tool, then the class when it is still there
+        f.send(reqwest::Method::DELETE, &f.token, &format!("/admin/registry/tools/rc{round}"), None).await;
+        f.delete("/admin/volumes/scratch").await;
+    }
 }

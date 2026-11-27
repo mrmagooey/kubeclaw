@@ -568,7 +568,7 @@ impl std::error::Error for InUse {}
 // ---------- tool_manifest ----------
 
 pub async fn put_tool(pool: &PgPool, m: &ToolManifest) -> anyhow::Result<PutOutcome> {
-    put_tool_guarded(pool, m, true).await.map_err(|e| match e {
+    put_tool_guarded(pool, m, true, &[]).await.map_err(|e| match e {
         PutToolError::Db(e) => e,
         other => anyhow::anyhow!("{other}"),
     })
@@ -581,6 +581,8 @@ pub enum PutToolError {
     NeedsVolumesAdmin(Vec<String>),
     /// The manifest names a volume class that is not registered (or was deleted concurrently).
     UnknownVolumeClass(String),
+    /// A named class's scope differs from the one the caller resolved (the class was deleted and re-registered meanwhile).
+    ScopeChanged(String),
     Db(anyhow::Error),
 }
 
@@ -589,6 +591,7 @@ impl std::fmt::Display for PutToolError {
         match self {
             PutToolError::NeedsVolumesAdmin(c) => write!(f, "adding the volume classes {c:?} needs the admin:volumes permission"),
             PutToolError::UnknownVolumeClass(c) => write!(f, "no volume class named {c:?}"),
+            PutToolError::ScopeChanged(c) => write!(f, "the volume class {c:?} changed while the manifest was checked; retry"),
             PutToolError::Db(e) => write!(f, "{e:#}"),
         }
     }
@@ -604,13 +607,16 @@ impl From<sqlx::Error> for PutToolError {
 
 /// `put_tool` with the volume rules of docs/specs/2026-11-26-v2-managed-volumes.md V4, enforced inside the locked transaction (the
 /// advisory lock on the tool name is taken before the pre-image read, so the comparison cannot race another put of the same tool):
-/// a class the stored pre-image did not name is refused unless `may_add_volume_classes` (the caller holds `admin:volumes`); keeping or
-/// removing classes needs nothing extra. Every named class is locked FOR SHARE in the same transaction, so a concurrent
-/// `volume::delete_class` (FOR UPDATE) either sees this manifest or makes this put fail with `UnknownVolumeClass`.
+/// unless `may_add_volume_classes` (the caller holds `admin:volumes`), any change to the declared volumes other than removing entries is
+/// refused (`volume::widened_classes`: a new class, a changed path, `read_only` flipped to writable). Every named class is locked FOR
+/// SHARE in the same transaction, so a concurrent `volume::delete_class` (FOR UPDATE) either sees this manifest or makes this put fail
+/// with `UnknownVolumeClass`; `resolved_scopes` (`(class, scope)` as the route validated against, empty = unchecked) must still match,
+/// else `ScopeChanged`.
 pub async fn put_tool_guarded(
     pool: &PgPool,
     m: &ToolManifest,
     may_add_volume_classes: bool,
+    resolved_scopes: &[(String, String)],
 ) -> Result<PutOutcome, PutToolError> {
     let mut tx = pool.begin().await?;
     // Transaction-scoped advisory lock, keyed on kind + name, taken BEFORE
@@ -633,15 +639,18 @@ pub async fn put_tool_guarded(
             .await?;
     let classes = crate::volume::declared_classes(&m.volumes);
     if !classes.is_empty() {
-        let old = existing.as_ref().map(|e| crate::volume::classes_of_json(e.2.as_ref())).unwrap_or_default();
-        let added: Vec<String> = classes.iter().filter(|c| !old.contains(*c)).cloned().collect();
-        if !may_add_volume_classes && !added.is_empty() {
-            return Err(PutToolError::NeedsVolumesAdmin(added));
+        let old = crate::volume::old_decls(existing.as_ref().and_then(|e| e.2.as_ref()));
+        let widened = crate::volume::widened_classes(&old, &m.volumes);
+        if !may_add_volume_classes && !widened.is_empty() {
+            return Err(PutToolError::NeedsVolumesAdmin(widened));
         }
-        crate::volume::lock_classes_shared(&mut tx, &classes).await.map_err(|e| match e {
+        let locked = crate::volume::lock_classes_shared(&mut tx, &classes).await.map_err(|e| match e {
             crate::volume::LockError::Unknown(c) => PutToolError::UnknownVolumeClass(c),
             crate::volume::LockError::Db(e) => PutToolError::Db(e),
         })?;
+        if let Some((c, _)) = resolved_scopes.iter().find(|r| !locked.contains(r)) {
+            return Err(PutToolError::ScopeChanged(c.clone()));
+        }
     }
     let volumes_json = crate::volume::decls_to_json(&m.volumes).map_err(PutToolError::Db)?;
     let existing = existing.map(|(a, b, _)| (a, b));

@@ -99,13 +99,17 @@ async fn create_with(
     .await
 }
 
+/// A principal-scope row, created and provisioned, still `busy` and owned by `w.me`.
 async fn create(w: &World, class: &str) -> VolumeRow {
-    create_with(w, class, w.user, None, CAPS).await.unwrap()
+    let r = create_with(w, class, w.user, None, CAPS).await.unwrap();
+    assert!(vol::mark_provisioned(&w.pool, r.id, w.me).await.unwrap());
+    vol::get_instance(&w.pool, r.id).await.unwrap().unwrap()
 }
 
 /// A principal-scope row, created and released: `ready`.
 async fn ready(w: &World, class: &str, principal: Uuid) -> VolumeRow {
     let r = create_with(w, class, principal, None, CAPS).await.unwrap();
+    assert!(vol::mark_provisioned(&w.pool, r.id, w.me).await.unwrap());
     assert!(vol::release(&w.pool, r.id, w.me).await.unwrap());
     vol::get_instance(&w.pool, r.id).await.unwrap().unwrap()
 }
@@ -415,33 +419,50 @@ async fn put_tool_guarded_compares_the_pre_image_and_locks_the_classes() {
     // adding a class without the permission is refused; nothing is written
     let m = tool("t", vec![decl("scratch", "/data")]);
     assert!(
-        matches!(put_tool_guarded(&w.pool, &m, false).await, Err(PutToolError::NeedsVolumesAdmin(c)) if c == ["scratch"])
+        matches!(put_tool_guarded(&w.pool, &m, false, &[]).await, Err(PutToolError::NeedsVolumesAdmin(c)) if c == ["scratch"])
     );
     assert!(get_tool(&w.pool, "t").await.unwrap().is_none());
     // a class that does not exist
     let m2 = tool("t", vec![decl("nope", "/data")]);
     assert!(
-        matches!(put_tool_guarded(&w.pool, &m2, true).await, Err(PutToolError::UnknownVolumeClass(c)) if c == "nope")
+        matches!(put_tool_guarded(&w.pool, &m2, true, &[]).await, Err(PutToolError::UnknownVolumeClass(c)) if c == "nope")
     );
     // with the permission
-    put_tool_guarded(&w.pool, &m, true).await.unwrap();
+    put_tool_guarded(&w.pool, &m, true, &[]).await.unwrap();
     assert_eq!(
         get_tool(&w.pool, "t").await.unwrap().unwrap().volumes,
         m.volumes
     );
-    // keeping the class, changing the path, or removing it needs no permission
-    let kept = tool("t", vec![decl("scratch", "/other")]);
-    put_tool_guarded(&w.pool, &kept, false).await.unwrap();
-    assert_eq!(
-        get_tool(&w.pool, "t").await.unwrap().unwrap().volumes,
-        kept.volumes
-    );
+    // keeping the entry unchanged (other fields may change) needs no permission
+    let mut kept = tool("t", vec![decl("scratch", "/data")]);
+    kept.description = "other text".into();
+    put_tool_guarded(&w.pool, &kept, false, &[]).await.unwrap();
+    // changing the path, or loosening read_only, is a widening; tightening is not
+    let moved = tool("t", vec![decl("scratch", "/other")]);
+    assert!(matches!(put_tool_guarded(&w.pool, &moved, false, &[]).await, Err(PutToolError::NeedsVolumesAdmin(c)) if c == ["scratch"]));
+    let ro = VolumeDecl { class: "scratch".into(), path: "/data".into(), read_only: Some(true) };
+    put_tool_guarded(&w.pool, &tool("t", vec![ro.clone()]), false, &[]).await.unwrap();
+    assert!(matches!(
+        put_tool_guarded(&w.pool, &tool("t", vec![decl("scratch", "/data")]), false, &[]).await,
+        Err(PutToolError::NeedsVolumesAdmin(_))
+    ), "read_only true -> writable needs the permission");
+    let rw = VolumeDecl { class: "scratch".into(), path: "/data".into(), read_only: Some(false) };
+    assert!(matches!(put_tool_guarded(&w.pool, &tool("t", vec![rw]), false, &[]).await, Err(PutToolError::NeedsVolumesAdmin(_))));
+    put_tool_guarded(&w.pool, &tool("t", vec![decl("scratch", "/data")]), true, &[]).await.unwrap();
+    // a changed scope since the route looked is refused, an unchanged one is not
+    let scopes_ok = [("scratch".to_string(), "principal".to_string())];
+    put_tool_guarded(&w.pool, &tool("t", vec![decl("scratch", "/data")]), true, &scopes_ok).await.unwrap();
+    let scopes_bad = [("scratch".to_string(), "conversation".to_string())];
+    assert!(matches!(
+        put_tool_guarded(&w.pool, &tool("t", vec![decl("scratch", "/data")]), true, &scopes_bad).await,
+        Err(PutToolError::ScopeChanged(c)) if c == "scratch"
+    ));
     // adding a second class is refused, keeping the first alone is not
-    let two = tool("t", vec![decl("scratch", "/other"), decl("notes", "/n")]);
+    let two = tool("t", vec![decl("scratch", "/data"), decl("notes", "/n")]);
     assert!(
-        matches!(put_tool_guarded(&w.pool, &two, false).await, Err(PutToolError::NeedsVolumesAdmin(c)) if c == ["notes"])
+        matches!(put_tool_guarded(&w.pool, &two, false, &[]).await, Err(PutToolError::NeedsVolumesAdmin(c)) if c == ["notes"])
     );
-    put_tool_guarded(&w.pool, &tool("t", vec![]), false)
+    put_tool_guarded(&w.pool, &tool("t", vec![]), false, &[])
         .await
         .unwrap();
     assert!(get_tool(&w.pool, "t")
@@ -452,7 +473,7 @@ async fn put_tool_guarded_compares_the_pre_image_and_locks_the_classes() {
         .is_empty());
     // now it is "new" again
     assert!(matches!(
-        put_tool_guarded(&w.pool, &m, false).await,
+        put_tool_guarded(&w.pool, &m, false, &[]).await,
         Err(PutToolError::NeedsVolumesAdmin(_))
     ));
 }
@@ -465,7 +486,7 @@ async fn a_class_delete_racing_a_manifest_put_never_leaves_a_dangling_reference(
         let name = format!("t{i}");
         let (p1, p2) = (w.pool.clone(), w.pool.clone());
         let m = tool(&name, vec![decl("scratch", "/data")]);
-        let put = tokio::spawn(async move { put_tool_guarded(&p1, &m, true).await.is_ok() });
+        let put = tokio::spawn(async move { put_tool_guarded(&p1, &m, true, &[]).await.is_ok() });
         let del = tokio::spawn(async move { vol::delete_class(&p2, "scratch").await });
         let put_ok = put.await.unwrap();
         let del_res = del.await.unwrap();
@@ -504,16 +525,16 @@ async fn put_sandbox_guarded_compares_the_pre_image() {
         volumes: vec![decl("scratch", "/work")],
     };
     assert!(matches!(
-        put_guarded(&w.pool, &m, false).await,
+        put_guarded(&w.pool, &m, false, &[]).await,
         Err(PutToolError::NeedsVolumesAdmin(_))
     ));
     assert!(get(&w.pool, "box").await.unwrap().is_none());
-    put_guarded(&w.pool, &m, true).await.unwrap();
+    put_guarded(&w.pool, &m, true, &[]).await.unwrap();
     assert_eq!(get(&w.pool, "box").await.unwrap().unwrap(), m);
     m.description = "changed".into();
-    put_guarded(&w.pool, &m, false).await.unwrap();
+    put_guarded(&w.pool, &m, false, &[]).await.unwrap();
     m.volumes = vec![];
-    put_guarded(&w.pool, &m, false).await.unwrap();
+    put_guarded(&w.pool, &m, false, &[]).await.unwrap();
     assert!(get(&w.pool, "box")
         .await
         .unwrap()
@@ -960,7 +981,7 @@ async fn a_lapsed_busy_row_is_listed_and_returns_to_ready_only_when_lapsed() {
     let r = create(&w, "scratch").await;
     assert!(vol::lapsed_busy(&w.pool).await.unwrap().is_empty());
     assert!(
-        !vol::return_to_ready(&w.pool, r.id).await.unwrap(),
+        vol::return_to_ready(&w.pool, r.id).await.unwrap().is_none(),
         "a live lease is not lapsed"
     );
     backdate_lease(&w.pool, r.id).await;
@@ -968,7 +989,7 @@ async fn a_lapsed_busy_row_is_listed_and_returns_to_ready_only_when_lapsed() {
     assert_eq!(lapsed.iter().map(|l| l.id).collect::<Vec<_>>(), [r.id]);
     // a heartbeat that raced the sweep saves it
     assert!(vol::heartbeat(&w.pool, r.id, w.me, LEASE).await.unwrap());
-    assert!(!vol::return_to_ready(&w.pool, r.id).await.unwrap());
+    assert!(vol::return_to_ready(&w.pool, r.id).await.unwrap().is_none());
     backdate_lease(&w.pool, r.id).await;
     assert_eq!(
         vol::acquire(&w.pool, r.id, Uuid::new_v4(), LEASE)
@@ -977,7 +998,7 @@ async fn a_lapsed_busy_row_is_listed_and_returns_to_ready_only_when_lapsed() {
         Acquire::Busy,
         "until the sweep returns it"
     );
-    assert!(vol::return_to_ready(&w.pool, r.id).await.unwrap());
+    assert_eq!(vol::return_to_ready(&w.pool, r.id).await.unwrap().as_deref(), Some("ready"));
     let row = vol::get_instance(&w.pool, r.id).await.unwrap().unwrap();
     assert_eq!(
         (row.state.as_str(), row.owner_instance, row.lease_until),
@@ -1414,4 +1435,104 @@ async fn a_create_racing_a_principal_erase_leaves_no_live_row() {
             .state,
         "erasing"
     );
+}
+
+#[tokio::test]
+async fn an_unprovisioned_row_cannot_be_released_and_a_lapse_sends_it_to_erasing() {
+    let w = world().await;
+    let r = create_with(&w, "scratch", w.user, None, CAPS).await.unwrap();
+    assert_eq!(r.provisioned_at, None);
+    assert!(!vol::release(&w.pool, r.id, w.me).await.unwrap(), "release is refused before mark_provisioned");
+    assert_eq!(vol::get_instance(&w.pool, r.id).await.unwrap().unwrap().state, "busy");
+    // a stranger cannot confirm it
+    assert!(!vol::mark_provisioned(&w.pool, r.id, Uuid::new_v4()).await.unwrap());
+    // the creator died: the lapse sweep sends it to erasing so the PVC (if any) is deleted by name
+    backdate_lease(&w.pool, r.id).await;
+    assert_eq!(vol::return_to_ready(&w.pool, r.id).await.unwrap().as_deref(), Some("erasing"));
+    let row = vol::get_instance(&w.pool, r.id).await.unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.stop_reason.as_deref(), row.owner_instance, row.lease_until), ("erasing", Some("unprovisioned"), None, None));
+    assert!(!vol::mark_provisioned(&w.pool, r.id, w.me).await.unwrap(), "too late");
+}
+
+#[tokio::test]
+async fn mark_provisioned_then_release_works_and_abandon_is_owner_conditional() {
+    let w = world().await;
+    let r = create_with(&w, "scratch", w.user, None, CAPS).await.unwrap();
+    assert!(vol::mark_provisioned(&w.pool, r.id, w.me).await.unwrap());
+    assert!(vol::mark_provisioned(&w.pool, r.id, w.me).await.unwrap(), "idempotent");
+    assert!(vol::get_instance(&w.pool, r.id).await.unwrap().unwrap().provisioned_at.is_some());
+    assert!(vol::release(&w.pool, r.id, w.me).await.unwrap());
+    assert!(!vol::mark_provisioned(&w.pool, r.id, w.me).await.unwrap(), "a ready row has no creator");
+
+    let bob = insert_user(&w.pool, "bob", None, "active").await;
+    let f = create_with(&w, "scratch", bob, None, CAPS).await.unwrap();
+    assert!(!vol::abandon(&w.pool, f.id, Uuid::new_v4()).await.unwrap(), "a stranger cannot abandon");
+    assert_eq!(vol::get_instance(&w.pool, f.id).await.unwrap().unwrap().state, "busy");
+    assert!(vol::abandon(&w.pool, f.id, w.me).await.unwrap());
+    let row = vol::get_instance(&w.pool, f.id).await.unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.stop_reason.as_deref(), row.owner_instance), ("erasing", Some("create_failed"), None));
+    assert!(!vol::abandon(&w.pool, f.id, w.me).await.unwrap(), "once");
+    // the scope is free for a fresh row while the half-created PVC is deleted
+    create_with(&w, "scratch", bob, None, CAPS).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_release_racing_the_idle_sweep_wins_or_the_row_is_genuinely_idle() {
+    let w = world().await;
+    let mut c = class("short", "principal", 64);
+    c.idle_days = Some(7);
+    vol::put_class(&w.pool, &c).await.unwrap();
+    for i in 0..8 {
+        let user = insert_user(&w.pool, &format!("racer{i}"), None, "active").await;
+        let r = ready(&w, "short", user).await;
+        backdate_use(&w.pool, r.id, 8).await;
+        // a call acquires and releases (bumping last_used_at) while the sweep runs
+        let (p1, p2, me) = (w.pool.clone(), w.pool.clone(), w.me);
+        let id = r.id;
+        let call = tokio::spawn(async move {
+            if let Acquire::Acquired(_) = vol::acquire(&p1, id, me, LEASE).await.unwrap() {
+                vol::release(&p1, id, me).await.unwrap();
+            }
+        });
+        let sweep = tokio::spawn(async move { vol::stop_idle(&p2).await.unwrap() });
+        call.await.unwrap();
+        let swept = sweep.await.unwrap();
+        let row = vol::get_instance(&w.pool, r.id).await.unwrap().unwrap();
+        // never an erasing row that a call is using, never a busy row the sweep marked
+        assert!(
+            (row.state == "erasing" && row.owner_instance.is_none()) || row.state == "ready",
+            "round {i}: {} swept={}",
+            row.state,
+            swept.len()
+        );
+        if row.state == "erasing" {
+            assert_eq!(row.stop_reason.as_deref(), Some("idle"));
+        } else {
+            assert!(swept.iter().all(|s| s.id != r.id), "a row that stayed ready was not reported idle");
+        }
+    }
+}
+
+#[tokio::test]
+async fn delete_class_tolerates_a_hand_edited_non_array_volumes_value() {
+    let w = world().await;
+    for (i, v) in ["\"text\"", "{}", "5", "null"].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO tool_manifest (name, image, description, args_json_schema, timeout_seconds, needs_workspace, volumes) \
+             VALUES ($1, 'img@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'd', '{}', 10, false, $2::jsonb)",
+        )
+        .bind(format!("t{i}"))
+        .bind(v)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO sandbox_manifest (name, image, description, commands, network, limits, approval, volumes) \
+         VALUES ('b1', 'img@sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', 'd', '{}', 'none', '{}', 'always', '[1, \"x\"]')",
+    )
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert!(vol::delete_class(&w.pool, "scratch").await.unwrap(), "malformed values name no class and do not error");
 }

@@ -27,11 +27,13 @@ pub const DEFAULT_IDLE_DAYS: u32 = 30;
 pub const MIN_SIZE_MIB: u64 = 64;
 /// The most `volumes` a manifest may declare (V4).
 pub const MAX_DECLS: usize = 4;
+/// The longest mount path (bytes).
+pub const MAX_PATH_BYTES: usize = 255;
 
 /// The label a coordinator-created PVC carries; an operator claim carrying it is refused (V3).
 pub const VOLUME_LABEL: &str = "kubeclaw.io/volume";
 
-fn invalid(field: &str, message: impl Into<String>) -> AdminError {
+pub(crate) fn invalid(field: &str, message: impl Into<String>) -> AdminError {
     AdminError::bad_request("invalid_volume", message).with_field(field)
 }
 
@@ -107,6 +109,12 @@ pub fn check_decls(decls: &[VolumeDecl], sandbox: bool) -> Result<(), (String, S
                 "path",
                 format!("path {:?} must be absolute and normalised: no whitespace, control or invisible characters, trailing slash, or empty, `.` or `..` segment", d.path),
             );
+        }
+        if d.path.len() > MAX_PATH_BYTES {
+            return err(i, "path", format!("path is {} bytes; at most {MAX_PATH_BYTES} are allowed", d.path.len()));
+        }
+        if let Some(r) = reserved.iter().find(|r| r.strip_prefix(d.path.as_str()).is_some_and(|rest| rest.starts_with('/'))) {
+            return err(i, "path", format!("path {:?} is a parent of {r}, which the Job already uses", d.path));
         }
         if let Some(r) = reserved.iter().find(|r| is_under(&d.path, r)) {
             return err(
@@ -193,6 +201,25 @@ pub fn resolve_decls(
         out.push(d);
     }
     Ok(out)
+}
+
+/// `(class, scope)` of the classes a manifest was validated against: the store re-checks them under the class lock.
+pub fn scopes_of(classes: &[VolumeClass]) -> Vec<(String, String)> {
+    classes.iter().map(|c| (c.name.clone(), c.scope.clone())).collect()
+}
+
+/// Maps a guarded manifest put's refusal to the admin error, shared by the tool and sandbox routes.
+pub fn put_error(e: kubeclaw_store::registry::PutToolError, what: &str) -> AdminError {
+    use kubeclaw_store::registry::PutToolError as E;
+    match e {
+        E::NeedsVolumesAdmin(_) => AdminError::forbidden(RESOURCE, Verb::Admin),
+        E::UnknownVolumeClass(c) => invalid("volumes", format!("no volume class named {c:?}")),
+        E::ScopeChanged(c) => invalid("volumes", format!("the volume class {c:?} changed while the manifest was checked; retry")),
+        E::Db(e) => {
+            tracing::error!(error = %e, "{what} put failed");
+            AdminError::internal()
+        }
+    }
 }
 
 /// The classes a manifest names that exist, for [`resolve_decls`].
@@ -612,6 +639,14 @@ mod tests {
         ] {
             assert!(check_decls(&[d("c", bad)], false).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_path_may_not_be_a_parent_of_a_reserved_one_nor_longer_than_255_bytes() {
+        assert!(check_decls(&[d("c", "/var/lib")], false).is_ok(), "a sibling of /var/run is fine");
+        assert!(check_decls(&[d("c", "/runtime")], false).is_ok(), "prefix text alone is not a parent");
+        assert!(check_decls(&[d("c", &format!("/{}", "a".repeat(254)))], false).is_ok(), "255 bytes");
+        assert!(check_decls(&[d("c", &format!("/{}", "a".repeat(255)))], false).is_err(), "256 bytes");
     }
 
     #[test]

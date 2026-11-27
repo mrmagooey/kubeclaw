@@ -91,25 +91,43 @@ pub enum LockError {
     Db(anyhow::Error),
 }
 
-/// Locks the named classes FOR SHARE inside the caller's transaction (in name order) and reports the first that does not exist.
-pub async fn lock_classes_shared(
-    tx: &mut PgConnection,
-    classes: &[String],
-) -> Result<(), LockError> {
+/// Locks the named classes FOR SHARE inside the caller's transaction (in name order) and returns `(name, scope)` for each; the first that
+/// does not exist is `LockError::Unknown`.
+pub async fn lock_classes_shared(tx: &mut PgConnection, classes: &[String]) -> Result<Vec<(String, String)>, LockError> {
     let mut sorted: Vec<&String> = classes.iter().collect();
     sorted.sort();
+    let mut out = Vec::with_capacity(sorted.len());
     for c in sorted {
-        let found: Option<i32> =
-            sqlx::query_scalar("SELECT 1 FROM volume_class WHERE name = $1 FOR SHARE")
-                .bind(c)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|e| LockError::Db(e.into()))?;
-        if found.is_none() {
-            return Err(LockError::Unknown(c.clone()));
+        let found: Option<String> = sqlx::query_scalar("SELECT scope FROM volume_class WHERE name = $1 FOR SHARE")
+            .bind(c)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| LockError::Db(e.into()))?;
+        match found {
+            Some(scope) => out.push((c.clone(), scope)),
+            None => return Err(LockError::Unknown(c.clone())),
         }
     }
-    Ok(())
+    Ok(out)
+}
+
+/// The classes of `new` that need `admin:volumes` against the stored `old` list: every class whose entry is not already stored with the
+/// same path and no looser `read_only` (a new class, a changed path, or `read_only` flipped to writable). Removing entries needs nothing.
+pub fn widened_classes(old: &[VolumeDecl], new: &[VolumeDecl]) -> Vec<String> {
+    let ro = |d: &VolumeDecl| d.read_only == Some(true);
+    let mut out: Vec<String> = Vec::new();
+    for n in new {
+        let same_or_tighter = old.iter().any(|o| o.class == n.class && o.path == n.path && (ro(n) || !ro(o)));
+        if !same_or_tighter && !out.contains(&n.class) {
+            out.push(n.class.clone());
+        }
+    }
+    out
+}
+
+/// The parsed pre-image of a stored `volumes` value; unreadable reads as none (so everything counts as widened).
+pub fn old_decls(v: Option<&serde_json::Value>) -> Vec<VolumeDecl> {
+    v.and_then(|v| serde_json::from_value::<Vec<VolumeDecl>>(v.clone()).ok()).unwrap_or_default()
 }
 
 // ---------- classes ----------
@@ -340,10 +358,10 @@ pub async fn delete_class(pool: &PgPool, name: &str) -> Result<bool, ClassDelete
     }
     let mut by: Vec<String> = sqlx::query_scalar(
         "SELECT 'tool:' || t.name FROM tool_manifest t WHERE t.volumes IS NOT NULL AND EXISTS \
-            (SELECT 1 FROM jsonb_array_elements(t.volumes) v WHERE v->>'class' = $1) \
+            (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(t.volumes) = 'array' THEN t.volumes ELSE '[]'::jsonb END) v WHERE v->>'class' = $1) \
          UNION ALL \
          SELECT 'sandbox:' || s.name FROM sandbox_manifest s WHERE s.volumes IS NOT NULL AND EXISTS \
-            (SELECT 1 FROM jsonb_array_elements(s.volumes) v WHERE v->>'class' = $1) \
+            (SELECT 1 FROM jsonb_array_elements(CASE WHEN jsonb_typeof(s.volumes) = 'array' THEN s.volumes ELSE '[]'::jsonb END) v WHERE v->>'class' = $1) \
          ORDER BY 1",
     )
     .bind(name)
@@ -384,13 +402,19 @@ pub struct VolumeRow {
     pub state: String,
     pub owner_instance: Option<Uuid>,
     pub lease_until: Option<DateTime<Utc>>,
+    /// Set by [`mark_provisioned`] once the creator has confirmed the PVC exists; NULL = the PVC may not exist.
+    pub provisioned_at: Option<DateTime<Utc>>,
     pub stop_reason: Option<String>,
     pub created_at: DateTime<Utc>,
     pub last_used_at: DateTime<Utc>,
 }
 
-const COLUMNS: &str = "id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until, stop_reason, \
-    created_at, last_used_at";
+const COLUMNS: &str = "id, class, scope, principal, conversation_id, pvc_name, size_mib, state, owner_instance, lease_until, provisioned_at, \
+    stop_reason, created_at, last_used_at";
+
+/// `COLUMNS` qualified with the alias `m` (for UPDATE ... FROM).
+const COLUMNS_M: &str = "m.id, m.class, m.scope, m.principal, m.conversation_id, m.pvc_name, m.size_mib, m.state, m.owner_instance, \
+    m.lease_until, m.provisioned_at, m.stop_reason, m.created_at, m.last_used_at";
 
 /// The operator caps (`KUBECLAW_VOLUME_PER_PRINCIPAL`, `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB`, `KUBECLAW_VOLUME_TOTAL`). All count every row,
 /// `erasing` included (the PVC still exists).
@@ -468,6 +492,11 @@ impl From<sqlx::Error> for CreateError {
 /// row copies `scope` and `size_mib` from the class (read FOR SHARE, so a class edit cannot interleave) and is created `busy`, owned
 /// by `owner` with a lease of `lease`; `pvc_name` is [`pvc_name`] of `id`. The user (active) and, for a conversation-scoped class, the
 /// conversation are locked FOR SHARE first: an erase committed before the lock yields `Gone`, one after it marks this row `erasing`.
+///
+/// The caller MUST pass the turn's own principal and, for a conversation-scoped class, the conversation of that same turn: the store cannot
+/// check that the pair belongs together (it only checks both exist), so a mismatched pair would create a row under the wrong owner.
+/// The row is `busy` and UNPROVISIONED: the creator creates the PVC, then calls [`mark_provisioned`] (or [`abandon`] on failure); only then can
+/// [`release`] return it to `ready`.
 pub async fn create_instance(
     pool: &PgPool,
     id: Uuid,
@@ -647,12 +676,12 @@ pub async fn heartbeat(
     Ok(res.rows_affected() == 1)
 }
 
-/// Releases a call's hold: conditional on id, owner and state `busy` -> `ready`, `last_used_at = now()`, owner and lease cleared. False =
+/// Releases a call's hold: conditional on id, owner, state `busy` and a provisioned PVC (see [`mark_provisioned`]) -> `ready`, `last_used_at = now()`, owner and lease cleared. False =
 /// the row was erased (or lapsed and was returned) meanwhile.
 pub async fn release(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
     let res = sqlx::query(
         "UPDATE managed_volume SET state = 'ready', last_used_at = now(), owner_instance = NULL, lease_until = NULL \
-         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy' AND provisioned_at IS NOT NULL",
     )
     .bind(id)
     .bind(owner)
@@ -670,14 +699,43 @@ pub async fn lapsed_busy(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
     .await?)
 }
 
-/// `busy` with a lapsed lease -> `ready` (owner and lease cleared; `last_used_at` is left alone). False = it was released, renewed or
-/// erased meanwhile.
-pub async fn return_to_ready(pool: &PgPool, id: Uuid) -> anyhow::Result<bool> {
-    let res = sqlx::query(
-        "UPDATE managed_volume SET state = 'ready', owner_instance = NULL, lease_until = NULL \
-         WHERE id = $1 AND state = 'busy' AND lease_until < now()",
+/// `busy` with a lapsed lease, in ONE statement: -> `ready` when the PVC was confirmed (`provisioned_at` set), else -> `erasing`
+/// (`unprovisioned`: its creator died before confirming the PVC, which may or may not exist, so the sweep deletes by name). Owner and lease
+/// are cleared; `last_used_at` is left alone. Returns the new state; `None` = it was released, renewed or erased meanwhile.
+pub async fn return_to_ready(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<String>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE managed_volume SET owner_instance = NULL, lease_until = NULL, \
+            state = CASE WHEN provisioned_at IS NULL THEN 'erasing' ELSE 'ready' END, \
+            stop_reason = CASE WHEN provisioned_at IS NULL THEN 'unprovisioned' ELSE stop_reason END \
+         WHERE id = $1 AND state = 'busy' AND lease_until < now() RETURNING state",
     )
     .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// The creator confirms the PVC exists: conditional on id, owner and state `busy`. False = the row was erased or lapsed meanwhile.
+pub async fn mark_provisioned(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET provisioned_at = COALESCE(provisioned_at, now()) \
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+    )
+    .bind(id)
+    .bind(owner)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// The creator could not create the PVC: conditional on id and owner, `busy` -> `erasing` (`create_failed`; the sweep deletes by name in
+/// case the PVC half exists). False = the row was erased or lapsed meanwhile.
+pub async fn abandon(pool: &PgPool, id: Uuid, owner: Uuid) -> anyhow::Result<bool> {
+    let res = sqlx::query(
+        "UPDATE managed_volume SET state = 'erasing', stop_reason = 'create_failed', owner_instance = NULL, lease_until = NULL \
+         WHERE id = $1 AND owner_instance = $2 AND state = 'busy'",
+    )
+    .bind(id)
+    .bind(owner)
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
@@ -715,12 +773,14 @@ pub async fn mark_class_erasing(
 
 /// Sweep: `ready` rows whose `last_used_at` is older than their class's `idle_days` -> `erasing` (`idle`). Returns the rows moved.
 pub async fn stop_idle(pool: &PgPool) -> anyhow::Result<Vec<VolumeRow>> {
+    // One statement: the idle condition sits on the target row, so Postgres re-evaluates it after taking the row lock (a release that
+    // committed meanwhile moved `last_used_at` and the row is skipped).
     Ok(sqlx::query_as(&format!(
-        "UPDATE managed_volume SET state = 'erasing', stop_reason = 'idle', owner_instance = NULL, lease_until = NULL \
-         WHERE state = 'ready' AND id IN ( \
-            SELECT m.id FROM managed_volume m JOIN volume_class c ON c.name = m.class \
-            WHERE m.state = 'ready' AND c.idle_days IS NOT NULL AND m.last_used_at + make_interval(days => c.idle_days) < now()) \
-         RETURNING {COLUMNS}"
+        "UPDATE managed_volume m SET state = 'erasing', stop_reason = 'idle', owner_instance = NULL, lease_until = NULL \
+         FROM volume_class c \
+         WHERE c.name = m.class AND m.state = 'ready' AND c.idle_days IS NOT NULL \
+           AND m.last_used_at + make_interval(days => c.idle_days) < now() \
+         RETURNING {COLUMNS_M}"
     ))
     .fetch_all(pool)
     .await?)

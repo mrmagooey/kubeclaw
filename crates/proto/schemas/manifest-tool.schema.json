@@ -37,7 +37,7 @@
         "type": "object", "additionalProperties": false, "required": ["class", "path"],
         "properties": {
           "class": { "type": "string", "pattern": "^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$", "description": "A registered volume class." },
-          "path": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Absolute, normalised mount path." },
+          "path": { "type": "string", "minLength": 1, "maxLength": 255, "description": "Absolute, normalised mount path." },
           "read_only": { "type": "boolean", "description": "Mount read-only. Default false (always true for a deployment class)." }
         }
       }

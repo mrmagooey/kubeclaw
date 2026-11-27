@@ -38,6 +38,8 @@ CREATE TABLE managed_volume (
     state           TEXT NOT NULL CHECK (state IN ('ready', 'busy', 'erasing')),
     owner_instance  UUID NULL,
     lease_until     TIMESTAMPTZ NULL,
+    -- NULL until the creator has confirmed the PVC exists (`mark_provisioned`); an unprovisioned row is never released to `ready`.
+    provisioned_at  TIMESTAMPTZ NULL,
     stop_reason     TEXT NULL,
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     last_used_at    TIMESTAMPTZ NOT NULL DEFAULT now(),

@@ -503,10 +503,12 @@ pub async fn put_sandbox_route(
         Default::default()
     };
     let mut manifest = validate_sandbox(&body, &state.catalog, &service_names, state.sandbox_warm_max_seconds)?;
+    let mut scopes = Vec::new();
     if !manifest.volumes.is_empty() {
         let classes = super::volume_routes::load_classes(&state.pool, &manifest.volumes).await?;
         manifest.volumes = super::volume_routes::resolve_decls(&manifest.volumes, &classes, false)
             .map_err(|(field, msg)| invalid(&field, msg))?;
+        scopes = super::volume_routes::scopes_of(&classes);
     }
     if manifest.name != name {
         return Err(AdminError::bad_request(
@@ -519,14 +521,9 @@ pub async fn put_sandbox_route(
     // V4: naming a volume class the stored sandbox did not needs `admin:volumes` too; compared with the pre-image inside the store's
     // locked transaction (see `put_tool_route`).
     let may_add = manifest.volumes.is_empty() || super::volume_routes::may_add_classes(&state, principal).await?;
-    let outcome = sandbox::put_guarded(&state.pool, &manifest, may_add).await.map_err(|e| match e {
-        kubeclaw_store::registry::PutToolError::NeedsVolumesAdmin(_) => AdminError::forbidden("admin:volumes", Verb::Admin),
-        kubeclaw_store::registry::PutToolError::UnknownVolumeClass(c) => invalid("volumes", format!("no volume class named {c:?}")),
-        kubeclaw_store::registry::PutToolError::Db(e) => {
-            tracing::error!(error = %e, "sandbox put failed");
-            AdminError::internal()
-        }
-    })?;
+    let outcome = sandbox::put_guarded(&state.pool, &manifest, may_add, &scopes)
+        .await
+        .map_err(|e| super::volume_routes::put_error(e, "sandbox"))?;
     let status = match outcome {
         SandboxPutOutcome::Created => StatusCode::CREATED,
         SandboxPutOutcome::Updated => StatusCode::OK,

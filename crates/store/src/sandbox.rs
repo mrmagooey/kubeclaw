@@ -82,19 +82,20 @@ fn from_row(r: Row) -> SandboxManifest {
 
 /// Upsert by name. `created_at` is kept on update; `updated_at` moves.
 pub async fn put(pool: &PgPool, m: &SandboxManifest) -> anyhow::Result<SandboxPutOutcome> {
-    put_guarded(pool, m, true).await.map_err(|e| match e {
+    put_guarded(pool, m, true, &[]).await.map_err(|e| match e {
         crate::registry::PutToolError::Db(e) => e,
         other => anyhow::anyhow!("{other}"),
     })
 }
 
 /// [`put`] with the volume rules of docs/specs/2026-11-26-v2-managed-volumes.md V4, as `registry::put_tool_guarded`: under an advisory
-/// lock on the sandbox name, a class the stored pre-image did not name is refused (`NeedsVolumesAdmin`) unless
-/// `may_add_volume_classes`, and every named class is locked FOR SHARE (a missing one is `UnknownVolumeClass`).
+/// lock on the sandbox name, any widening of the stored `volumes` is refused (`NeedsVolumesAdmin`) unless `may_add_volume_classes`, and
+/// every named class is locked FOR SHARE (a missing one is `UnknownVolumeClass`, a scope other than `resolved_scopes` is `ScopeChanged`).
 pub async fn put_guarded(
     pool: &PgPool,
     m: &SandboxManifest,
     may_add_volume_classes: bool,
+    resolved_scopes: &[(String, String)],
 ) -> Result<SandboxPutOutcome, crate::registry::PutToolError> {
     use crate::registry::PutToolError;
     let mut tx = pool.begin().await?;
@@ -106,15 +107,18 @@ pub async fn put_guarded(
     if !classes.is_empty() {
         let old: Option<Option<serde_json::Value>> =
             sqlx::query_scalar("SELECT volumes FROM sandbox_manifest WHERE name = $1").bind(&m.name).fetch_optional(&mut *tx).await?;
-        let old = crate::volume::classes_of_json(old.flatten().as_ref());
-        let added: Vec<String> = classes.iter().filter(|c| !old.contains(*c)).cloned().collect();
-        if !may_add_volume_classes && !added.is_empty() {
-            return Err(PutToolError::NeedsVolumesAdmin(added));
+        let old = crate::volume::old_decls(old.flatten().as_ref());
+        let widened = crate::volume::widened_classes(&old, &m.volumes);
+        if !may_add_volume_classes && !widened.is_empty() {
+            return Err(PutToolError::NeedsVolumesAdmin(widened));
         }
-        crate::volume::lock_classes_shared(&mut tx, &classes).await.map_err(|e| match e {
+        let locked = crate::volume::lock_classes_shared(&mut tx, &classes).await.map_err(|e| match e {
             crate::volume::LockError::Unknown(c) => PutToolError::UnknownVolumeClass(c),
             crate::volume::LockError::Db(e) => PutToolError::Db(e),
         })?;
+        if let Some((c, _)) = resolved_scopes.iter().find(|r| !locked.contains(r)) {
+            return Err(PutToolError::ScopeChanged(c.clone()));
+        }
     }
     let volumes_json = crate::volume::decls_to_json(&m.volumes).map_err(PutToolError::Db)?;
     let created: bool = sqlx::query_scalar(
