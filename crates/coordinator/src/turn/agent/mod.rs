@@ -793,7 +793,54 @@ pub fn profile_snapshot(p: &AgentProfile) -> Value {
         "timeout_seconds": p.timeout_seconds,
         "default_deadline_seconds": p.default_deadline_seconds,
         "modes": p.modes.as_str(),
+        "thinking_budget_tokens": p.thinking_budget_tokens,
     })
+}
+
+/// Subagent thinking S1: reads a snapshot's `thinking_budget_tokens`. A key that is absent (a run created before the field
+/// existed) or null is inherit; `0` and an integer from 1024 to `i32::MAX` are themselves; any other PRESENT value (negative,
+/// 1..1023, non-integer, string, out of range) reads as off (`Some(0)`), never as inherit: a corrupt value must not turn thinking
+/// on.
+fn snapshot_thinking_budget(v: &Value) -> Option<i32> {
+    match v.get("thinking_budget_tokens") {
+        None | Some(Value::Null) => None,
+        Some(x) => match x.as_i64().and_then(|n| i32::try_from(n).ok()) {
+            Some(n) if n == 0 || n >= 1024 => Some(n),
+            _ => Some(0),
+        },
+    }
+}
+
+/// Why a run's resolved thinking budget was dropped (S2): an inherited budget that does not fit is `info` (the operator was warned
+/// at put), an explicit one `warn`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThinkingDrop {
+    /// The inherited deployment budget is not below the run's output limit.
+    Inherited,
+    /// The profile's own budget is not below the run's output limit.
+    Explicit,
+}
+
+/// Subagent thinking S2: the budget a run thinks with, from the profile field, the deployment budget and the run's resolved output
+/// limit. `0` is off by choice (no drop reason); `n >= 1024` is explicit; `None` inherits the deployment budget; any other value is
+/// off. A budget that is not below `max_out` is dropped with the reason, never sent.
+pub fn resolve_run_thinking(field: Option<i32>, deployment: Option<u32>, max_out: u32) -> (Option<u32>, Option<ThinkingDrop>) {
+    let (budget, reason) = match field {
+        Some(0) => return (None, None),
+        Some(n) => match u32::try_from(n) {
+            Ok(n) if n >= 1024 => (n, ThinkingDrop::Explicit),
+            _ => return (None, None),
+        },
+        None => match deployment {
+            Some(b) => (b, ThinkingDrop::Inherited),
+            None => return (None, None),
+        },
+    };
+    if budget < max_out {
+        (Some(budget), None)
+    } else {
+        (None, Some(reason))
+    }
 }
 
 /// A call that was admitted (a foreground `running` row exists) but then refused by a later admission step (an argument guard, the
@@ -924,6 +971,7 @@ pub fn profile_from_snapshot(v: &Value) -> Option<AgentProfile> {
         timeout_seconds: int("timeout_seconds")?,
         default_deadline_seconds: int("default_deadline_seconds")?,
         modes: agent_profile::AgentMode::parse(v.get("modes")?.as_str()?)?,
+        thinking_budget_tokens: snapshot_thinking_budget(v),
         updated_at: chrono::Utc::now(),
     })
 }
@@ -1193,6 +1241,62 @@ mod tests {
     }
 
     #[test]
+    fn the_thinking_budget_round_trips_and_malformed_values_read_as_off() {
+        let mut p = AgentProfile {
+            name: "r".into(),
+            description: "d".into(),
+            system_prompt: "s".into(),
+            model: None,
+            tools: vec![],
+            max_iterations: 7,
+            max_output_tokens: None,
+            timeout_seconds: 90,
+            default_deadline_seconds: 600,
+            thinking_budget_tokens: None,
+            modes: agent_profile::AgentMode::Both,
+            updated_at: chrono::Utc::now(),
+        };
+        for v in [None, Some(0), Some(1024), Some(i32::MAX)] {
+            p.thinking_budget_tokens = v;
+            let snap = profile_snapshot(&p);
+            assert_eq!(profile_from_snapshot(&snap).unwrap().thinking_budget_tokens, v, "{v:?}");
+        }
+        p.thinking_budget_tokens = None;
+        let mut snap = profile_snapshot(&p);
+        assert!(snap["thinking_budget_tokens"].is_null(), "inherit is stored as null");
+        // A snapshot from before the field existed: inherit.
+        snap.as_object_mut().unwrap().remove("thinking_budget_tokens");
+        assert_eq!(profile_from_snapshot(&snap).unwrap().thinking_budget_tokens, None);
+        // Present but malformed: off, never inherit.
+        for bad in [json!(-1), json!(1), json!(1023), json!(1.5), json!("2000"), json!(true), json!(i64::from(i32::MAX) + 1), json!([]), json!({})] {
+            snap["thinking_budget_tokens"] = bad.clone();
+            assert_eq!(profile_from_snapshot(&snap).unwrap().thinking_budget_tokens, Some(0), "{bad}");
+        }
+    }
+
+    #[test]
+    fn resolve_run_thinking_matrix() {
+        use ThinkingDrop::{Explicit, Inherited};
+        // 0 = off by choice, whatever the deployment.
+        assert_eq!(resolve_run_thinking(Some(0), Some(2000), 4096), (None, None));
+        assert_eq!(resolve_run_thinking(Some(0), None, 4096), (None, None));
+        // Explicit budget: below max_out thinks, at or above is dropped (explicit), even with no deployment budget.
+        assert_eq!(resolve_run_thinking(Some(1024), None, 4096), (Some(1024), None));
+        assert_eq!(resolve_run_thinking(Some(4095), Some(2000), 4096), (Some(4095), None));
+        assert_eq!(resolve_run_thinking(Some(4096), None, 4096), (None, Some(Explicit)));
+        assert_eq!(resolve_run_thinking(Some(5000), None, 4096), (None, Some(Explicit)));
+        // Inherit.
+        assert_eq!(resolve_run_thinking(None, None, 4096), (None, None));
+        assert_eq!(resolve_run_thinking(None, Some(2000), 4096), (Some(2000), None));
+        assert_eq!(resolve_run_thinking(None, Some(2000), 2000), (None, Some(Inherited)));
+        assert_eq!(resolve_run_thinking(None, Some(2000), 1500), (None, Some(Inherited)));
+        // Out-of-range stored values: off, no drop reason.
+        for bad in [-1, 1, 1023, i32::MIN] {
+            assert_eq!(resolve_run_thinking(Some(bad), Some(2000), 4096), (None, None), "{bad}");
+        }
+    }
+
+    #[test]
     fn a_profile_snapshot_round_trips() {
         let p = AgentProfile {
             name: "research".into(),
@@ -1204,6 +1308,7 @@ mod tests {
             max_output_tokens: Some(512),
             timeout_seconds: 90,
             default_deadline_seconds: 600,
+            thinking_budget_tokens: None,
             modes: agent_profile::AgentMode::Background,
             updated_at: chrono::Utc::now(),
         };

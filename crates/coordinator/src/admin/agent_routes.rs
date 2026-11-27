@@ -39,6 +39,7 @@ fn profile_view(p: &AgentProfile) -> Value {
         "timeout_seconds": p.timeout_seconds,
         "default_deadline_seconds": p.default_deadline_seconds,
         "modes": p.modes.as_str(),
+        "thinking_budget_tokens": p.thinking_budget_tokens,
         "updated_at": p.updated_at,
     })
 }
@@ -151,6 +152,12 @@ pub async fn put_agent_profile_route(
         timeout_seconds: int("timeout_seconds", 300),
         default_deadline_seconds: int("default_deadline_seconds", 3600),
         modes: body.get("modes").and_then(Value::as_str).and_then(AgentMode::parse).unwrap_or(AgentMode::Both),
+        thinking_budget_tokens: match body.get("thinking_budget_tokens").and_then(Value::as_i64) {
+            None => None,
+            Some(n) => Some(i32::try_from(n).map_err(|_| {
+                AdminError::bad_request("invalid_agent_profile", "thinking_budget_tokens is out of range").with_field("thinking_budget_tokens")
+            })?),
+        },
         updated_at: chrono::Utc::now(),
     };
     let tool_names: Vec<String> = registry::list_tools(&state.pool)
@@ -165,7 +172,8 @@ pub async fn put_agent_profile_route(
         .into_iter()
         .map(|c| c.name)
         .collect();
-    let warnings = validation::agent_profile_tool_warnings(&profile.tools, &tool_names, &capabilities);
+    let mut warnings = validation::agent_profile_tool_warnings(&profile.tools, &tool_names, &capabilities);
+    warnings.extend(validation::agent_profile_thinking_warnings(profile.thinking_budget_tokens, profile.max_output_tokens, &state.agent_limits));
 
     let outcome = agent_profile::put(&state.pool, &profile).await.map_err(|e| {
         tracing::error!(error = %e, profile = %name, "agent profile put failed");

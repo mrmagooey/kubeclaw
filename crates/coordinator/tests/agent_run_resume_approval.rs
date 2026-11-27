@@ -270,6 +270,7 @@ async fn world_unparked_ex(profile: &str, runs: Vec<Script>, ttl: Duration, max_
             max_output_tokens: None,
             timeout_seconds: 300,
             default_deadline_seconds: 3600,
+            thinking_budget_tokens: None,
             modes: AgentMode::Both,
             updated_at: chrono::Utc::now(),
         },
