@@ -626,3 +626,33 @@ fn replay_after_returns_visible_events_in_seq_order_or_a_distinct_outcome() {
         Replay::Events(_)
     ));
 }
+
+#[test]
+fn broadcast_order_matches_seq_under_concurrency() {
+    let h = ActivityHub::with_broadcast_capacity(ActivityConfig::default(), 4096);
+    let mut rx = h.subscribe();
+    let (a, b) = (h.open(info("a")), h.open(info("b")));
+    let taps = [a.tap(), b.tap()];
+    std::thread::scope(|s| {
+        for t in 0..8usize {
+            let tap = taps[t % 2].clone();
+            s.spawn(move || {
+                for n in 0..200u32 {
+                    tool_started(&tap, n);
+                }
+            });
+        }
+    });
+    let seqs: Vec<u64> = drain(&mut rx)
+        .iter()
+        .filter_map(|p| match &p.item {
+            PublishedItem::Event(e) => Some(e.seq),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seqs.len(), 2 + 8 * 200);
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "broadcast order is seq order"
+    );
+}

@@ -3,7 +3,8 @@
 //! hub, an unknown or ended entry and every bound degrade to dropping (and counting) events.
 //!
 //! Locking rule: one `std::sync::Mutex<State>`, held only for the append, eviction and counter updates and never across an
-//! `.await`; broadcast sends happen after the guard is dropped.
+//! `.await`. Broadcast sends happen inside the critical section, right after the append or eviction that produced them, so the
+//! broadcast order is the seq order (`broadcast::Sender::send` never blocks or awaits).
 
 pub mod access;
 pub mod event;
@@ -363,9 +364,13 @@ impl ActivityHub {
     }
 
     fn build(cfg: ActivityConfig, limits: Limits) -> Arc<Self> {
+        Self::build_with_capacity(cfg, limits, BROADCAST_CAPACITY)
+    }
+
+    fn build_with_capacity(cfg: ActivityConfig, limits: Limits, capacity: usize) -> Arc<Self> {
         Arc::new(ActivityHub {
             state: Mutex::new(State::default()),
-            tx: broadcast::channel(BROADCAST_CAPACITY).0,
+            tx: broadcast::channel(capacity).0,
             epoch: format!("{:016x}", rand::random::<u64>()),
             cfg,
             limits,
@@ -385,6 +390,11 @@ impl ActivityHub {
                 bytes,
             },
         )
+    }
+
+    #[cfg(test)]
+    fn with_broadcast_capacity(cfg: ActivityConfig, capacity: usize) -> Arc<Self> {
+        Self::build_with_capacity(cfg, Limits::default(), capacity)
     }
 
     /// Removes expired entries every 30 s until the hub is dropped (the task holds a weak reference).
@@ -429,25 +439,23 @@ impl ActivityHub {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Runs `f` on the state after expiring entries past their retention, then broadcasts what it (and the expiry) produced, after the
-    /// lock is released.
+    /// Runs `f` on the state after expiring entries past their retention, then broadcasts what it (and the expiry) produced, still
+    /// under the lock so the broadcast order equals the seq order. Send errors (no receivers) are ignored.
     fn with_state<R>(&self, f: impl FnOnce(&mut State) -> R) -> R {
         self.with_state_out(|st, _| f(st))
     }
 
     fn with_state_out<R>(&self, f: impl FnOnce(&mut State, &mut Vec<Published>) -> R) -> R {
         let mut out = Vec::new();
-        let r = {
-            let mut st = self.lock();
-            let now = Instant::now();
-            while let Some((at, id)) = st.oldest_ended() {
-                if now.saturating_duration_since(at) < self.cfg.retention {
-                    break;
-                }
-                st.remove_entry(&id, &mut out);
+        let mut st = self.lock();
+        let now = Instant::now();
+        while let Some((at, id)) = st.oldest_ended() {
+            if now.saturating_duration_since(at) < self.cfg.retention {
+                break;
             }
-            f(&mut st, &mut out)
-        };
+            st.remove_entry(&id, &mut out);
+        }
+        let r = f(&mut st, &mut out);
         for p in out {
             let _ = self.tx.send(Arc::new(p));
         }
