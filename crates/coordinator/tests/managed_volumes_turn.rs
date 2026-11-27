@@ -1730,3 +1730,42 @@ async fn a_declaration_naming_a_class_twice_is_refused() {
     );
     assert!(rows(&w, "v_dup").await.is_empty());
 }
+
+#[tokio::test]
+async fn six_queued_calls_on_one_volume_all_succeed_within_the_deadline() {
+    let w = world(vec![done()], Opts::default()).await;
+    put_class(&w, "v_queue", "principal").await;
+    let decls = vec![VolumeDecl {
+        class: "v_queue".into(),
+        path: "/q".into(),
+        read_only: None,
+    }];
+    let mut handles = Vec::new();
+    for i in 0..6 {
+        let ctx = turn_ctx(&w.pool, w.alice, CHAN, &format!("queue-{i}")).await;
+        let deps = w.deps.clone();
+        let decls = decls.clone();
+        handles.push(tokio::spawn(async move {
+            let mut inv = kubeclaw_coordinator::jobs::ToolInvocation {
+                tool: "t".into(),
+                arguments: Value::Null,
+                turn_id: "t".into(),
+                workspace: "/w".into(),
+                exec_spec: None,
+                mounts: vec![],
+                job_id: None,
+            };
+            let held = volume::prepare(&deps, &ctx, &decls, "t", &mut inv, Duration::from_secs(30))
+                .await
+                .map_err(|e| e.text);
+            // A short "Job".
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            held.map(|_| ())
+        }));
+    }
+    for h in handles {
+        let r = tokio::time::timeout(HANG, h).await.unwrap().unwrap();
+        assert!(r.is_ok(), "{r:?}");
+    }
+    assert_eq!(rows(&w, "v_queue").await.len(), 1);
+}

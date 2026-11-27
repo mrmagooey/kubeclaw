@@ -67,9 +67,8 @@ impl Restore {
                 eprintln!("managed_volumes cleanup failed ({sql}): {e:#}");
             }
         }
-        for class in [CLASS_USER, CLASS_WORK] {
-            let _ = kubectl(&["-n", NAMESPACE, "delete", "pvc", "-l", &format!("kubeclaw.io/volume-class={class}"), "--wait=false", "--ignore-not-found"]);
-        }
+        // Every PVC the coordinator labelled (whatever its class), then the operator's own claim.
+        let _ = kubectl(&["-n", NAMESPACE, "delete", "pvc", "-l", "kubeclaw.io/volume=true", "--wait=false", "--ignore-not-found"]);
         let _ = kubectl(&["-n", NAMESPACE, "delete", "pvc", RO_CLAIM, "--wait=false", "--ignore-not-found"]);
     }
 }
@@ -348,11 +347,14 @@ fn a_deployment_class_is_read_only_and_the_operator_pvc_survives() -> Result<()>
     // The class cannot be deleted while a tool names it; once the tools are gone the delete succeeds and the operator PVC stays.
     let (ok, _, err) = env.admin_cli(&["volume", "delete", CLASS_RO])?;
     ensure!(!ok && err.contains("conflict"), "a class named by a tool must not be deleted: {err}");
+    ensure!(psql_scalar(&format!("SELECT count(*) FROM volume_class WHERE name = '{CLASS_RO}'"))? == "1", "the refused delete must leave the class in place");
     psql_scalar(&format!("DELETE FROM tool_manifest WHERE name IN ('{}', '{}')", RO_TOOLS[0], RO_TOOLS[1]))?;
     let (ok, _, err) = env.admin_cli(&["volume", "delete", CLASS_RO])?;
     ensure!(ok, "volume delete: {err}");
-    // Give the sweep one tick: the operator claim is neither an orphan nor erased.
-    std::thread::sleep(Duration::from_secs(75));
+    ensure!(psql_scalar(&format!("SELECT count(*) FROM volume_class WHERE name = '{CLASS_RO}'"))? == "0", "the class should be gone");
+    // Give the sweep one tick (it runs every 60 s): the operator claim is unlabelled (no `kubeclaw.io/volume`), so the sweep never lists it,
+    // and it is not a managed `kc-vol-*` name, so nothing could delete it.
+    std::thread::sleep(Duration::from_secs(65));
     let claim = kubectl(&["-n", NAMESPACE, "get", "pvc", RO_CLAIM, "-o", "jsonpath={.metadata.name} {.metadata.deletionTimestamp}"])?;
     ensure!(claim.trim() == RO_CLAIM, "the operator PVC must survive the sweep and the class delete: {claim:?}");
     Ok(())

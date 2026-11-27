@@ -567,7 +567,12 @@ async fn run_server_inner(
             // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
             k8s_runner.probe_warm_exec().await;
             // V13: likewise whether it may create PVCs (the optional managed-volumes RBAC component); cached for `volume_available`.
-            k8s_runner.probe_volumes().await;
+            // Skipped with the switch off (nothing offers volumes then); `volume_available` probes lazily, which is all the sweep's cleanup needs.
+            if config.volumes {
+                k8s_runner.probe_volumes().await;
+            } else {
+                tracing::info!("KUBECLAW_VOLUMES is off: the managed volume RBAC probe is skipped at startup");
+            }
             (
                 Arc::new(k8s_runner),
                 Arc::new(

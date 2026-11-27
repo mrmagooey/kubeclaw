@@ -78,9 +78,8 @@ pub async fn tick(deps: &Arc<TurnDeps>) {
     });
 }
 
-/// Rows one step handles per sweep; the rest wait for the next one.
-const ROW_CAP: usize = 200;
-/// Kubernetes calls of one step that run at once.
+/// Kubernetes calls of one step that run at once. There is no per-step row cap: a cap would let rows that never converge (a PVC that
+/// cannot be deleted) starve the rest; every row is visited, eight at a time, and the step's own timeout bounds the sweep.
 const CONCURRENCY: usize = 8;
 /// One step's own bound (three Kubernetes steps fit the whole budget).
 const STEP_BUDGET: Duration = Duration::from_secs(15);
@@ -135,7 +134,7 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
             let Some(rows) = note("lapse", store::lapsed_busy(pool).await) else { return };
             let seen: HashSet<Uuid> = rows.iter().map(|r| r.id).collect();
             STUCK.lock().unwrap_or_else(|p| p.into_inner()).retain(|id, _| seen.contains(id));
-            futures::stream::iter(rows.into_iter().take(ROW_CAP))
+            futures::stream::iter(rows.into_iter())
                 .for_each_concurrent(CONCURRENCY, |row| async move {
                     match tokio::time::timeout(K8S_CALL, jobs.pods_with_volume(row.id)).await {
                         Ok(Ok(0)) => {
@@ -174,7 +173,7 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
     if k8s_ok {
         bounded("erasing", async {
             let Some(rows) = note("erasing", store::erasing_rows(pool).await) else { return };
-            futures::stream::iter(rows.into_iter().take(ROW_CAP))
+            futures::stream::iter(rows.into_iter())
                 .for_each_concurrent(CONCURRENCY, |row| async move {
                     let deleted = match tokio::time::timeout(K8S_CALL, jobs.volume_delete(&row.pvc_name)).await {
                         Ok(Ok(())) => true,
@@ -243,7 +242,6 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
                             && chrono::Utc::now() - pvc.created >= min_age
                     })
                 })
-                .take(ROW_CAP)
                 .collect();
             futures::stream::iter(candidates)
                 .for_each_concurrent(CONCURRENCY, |pvc| async move {

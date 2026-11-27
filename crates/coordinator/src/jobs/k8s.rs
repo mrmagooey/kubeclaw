@@ -1988,7 +1988,7 @@ impl K8sJobRunner {
     }
 
     /// V13: asks the API server whether the coordinator may `create persistentvolumeclaims` in its namespace, logs the answer
-    /// and caches a definitive one for `volume_available`. `main` calls this once at startup, unconditionally (no config switch yet).
+    /// and caches a definitive one for `volume_available`. `main` calls this once at startup when `KUBECLAW_VOLUMES` is on (with it off `volume_available` probes lazily instead).
     /// A timeout or API error is not cached (unknown, false here; `volume_available` re-probes lazily every 30 s).
     pub async fn probe_volumes(&self) -> bool {
         let answer = probe_access(self.client.clone(), &self.namespace, "persistentvolumeclaims", None).await;

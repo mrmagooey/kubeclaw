@@ -349,6 +349,14 @@ pub async fn prepare(
         return Ok(None);
     }
     let mut held = acquire(deps, ctx, decls, call_timeout).await?;
+    // One renewal on every held row right before the Job: a volume erased since it was taken is refused here, before anything is created.
+    for r in &held.rows {
+        match store::heartbeat(&deps.pool, r.id, held.me, held.lease).await {
+            Ok(true) => {}
+            Ok(false) => return Err(being_deleted(&r.class)),
+            Err(e) => return Err(db_refusal(e, &r.class)),
+        }
+    }
     let job_id = Uuid::new_v4();
     inv.mounts = held.mounts.clone();
     inv.job_id = Some(job_id);
@@ -508,12 +516,13 @@ async fn take(
     let (me, lease) = (held.me, held.lease);
     let mut first = Some(first);
     let mut attempts = 0u32;
-    loop {
+    // Only the paths that change the picture without waiting (a lost create race, a row that vanished) count as attempts; a busy volume
+    // is waited for until the shared deadline, however many queued calls it passes through.
+    let mut lost = || {
         attempts += 1;
-        if attempts > MAX_ATTEMPTS {
-            record_busy(&class.name);
-            return Err(busy_refusal(&class.name));
-        }
+        attempts > MAX_ATTEMPTS
+    };
+    loop {
         let looked_up = match first.take() {
             Some(row) => row,
             None => store::get_instance_for(&deps.pool, &class.name, principal, key)
@@ -523,7 +532,13 @@ async fn take(
         let Some(existing) = looked_up else {
             match create(deps, held, class, principal, key, me, lease).await? {
                 Some(row) => return Ok(Taken::Row(row)),
-                None => continue,
+                None => {
+                    if lost() {
+                        record_busy(&class.name);
+                        return Err(busy_refusal(&class.name));
+                    }
+                    continue;
+                }
             }
         };
         match store::acquire(&deps.pool, existing.id, me, lease)
@@ -535,7 +550,13 @@ async fn take(
                 return Ok(Taken::Row(row));
             }
             Acquire::Erasing => return Err(being_deleted(&class.name)),
-            Acquire::None => continue,
+            Acquire::None => {
+                if lost() {
+                    record_busy(&class.name);
+                    return Err(busy_refusal(&class.name));
+                }
+                continue;
+            }
             Acquire::Busy => {
                 if held.highest_id().is_some_and(|h| existing.id < h) {
                     return Ok(Taken::BackOff);
@@ -546,7 +567,13 @@ async fn take(
                         Ok(Some(r)) if r.state == "erasing" => {
                             return Err(being_deleted(&class.name))
                         }
-                        Ok(None) => break,
+                        Ok(None) => {
+                            if lost() {
+                                record_busy(&class.name);
+                                return Err(busy_refusal(&class.name));
+                            }
+                            break;
+                        }
                         Ok(Some(_)) => {}
                         Err(e) => {
                             tracing::warn!(volume = %existing.id, error = ?e, "polling a busy managed volume failed")
