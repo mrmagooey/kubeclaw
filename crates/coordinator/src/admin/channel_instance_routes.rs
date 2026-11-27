@@ -30,6 +30,8 @@ const GRANT: &str = "admin:channel_instances";
 
 const MEMBERS_WARNING: &str = "group_policy is members: in group conversations each sender's tool output is visible to every member of the group";
 
+const OUTPUT_RESET_WARNING: &str = "output was omitted: the stored output settings were reset to the defaults (narrated replies, no tool activity)";
+
 const OUTPUT_DETAIL_GROUPS_WARNING: &str = "output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group";
 
 /// Which install-wide channel verifiers the coordinator has wired (#61). Each is built only when its environment variables
@@ -157,6 +159,18 @@ type PutBody = (
 );
 
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
+    // `"output": null` means absent.
+    let stripped;
+    let body = if body.get("output").is_some_and(serde_json::Value::is_null) {
+        let mut b = body.clone();
+        if let Some(o) = b.as_object_mut() {
+            o.remove("output");
+        }
+        stripped = b;
+        &stripped
+    } else {
+        body
+    };
     validate(SchemaKind::ManifestChannelInstance, body).map_err(|e| e.to_string())?;
     let body_id = body["id"]
         .as_str()
@@ -339,6 +353,7 @@ async fn stored_with_credential(
     id: &str,
     credential: Option<String>,
     warn_unbound: bool,
+    extra_warnings: &[&str],
 ) -> Result<serde_json::Value, AdminError> {
     let instance = registry::get_channel_instance(&state.pool, id)
         .await
@@ -353,7 +368,7 @@ async fn stored_with_credential(
     // The warning is advisory and runs AFTER the write: if this query fails, log it and answer without warnings. A 500 here
     // would lose the one-time credential of a create that already succeeded.
     if warn_unbound {
-        let mut warnings: Vec<&str> = Vec::new();
+        let mut warnings: Vec<&str> = extra_warnings.to_vec();
         match rbac::channel_instance_has_binding(&state.pool, id).await {
             Ok(false) => {
                 warnings.push("no role is bound to this channel instance: its users get no tools")
@@ -501,7 +516,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::CREATED,
-                Json(stored_with_credential(&state, &id, Some(credential), true).await?),
+                Json(stored_with_credential(&state, &id, Some(credential), true, &[]).await?),
             )
                 .into_response())
         }
@@ -509,6 +524,10 @@ pub async fn put_channel_instance_route(
             previous_group_policy,
             previous_output,
         }) => {
+            // A PUT is a full replace: omitting `output` resets non-default stored settings to the (most exposing) defaults.
+            let omitted = body.get("output").is_none_or(serde_json::Value::is_null);
+            let reset_warning: Vec<&str> =
+                if omitted && previous_output != OutputSettings::default() { vec![OUTPUT_RESET_WARNING] } else { vec![] };
             if output != previous_output {
                 audit_output(&state, principal, &id, &previous_output, &output).await;
             }
@@ -523,7 +542,7 @@ pub async fn put_channel_instance_route(
             );
             Ok((
                 StatusCode::OK,
-                Json(stored_with_credential(&state, &id, None, true).await?),
+                Json(stored_with_credential(&state, &id, None, true, &reset_warning).await?),
             )
                 .into_response())
         }
@@ -674,7 +693,7 @@ pub async fn rotate_channel_instance_credential_route(
                 "admin registry rotate -- credential minted, never logged"
             );
             Ok(Json(
-                stored_with_credential(&state, &id, Some(credential), false).await?,
+                stored_with_credential(&state, &id, Some(credential), false, &[]).await?,
             ))
         }
         None => Err(AdminError::not_found(format!("no channel instance `{id}`"))),

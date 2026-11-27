@@ -1950,11 +1950,12 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
         put(OutputSettings::default()).await,
         ChannelInstancePutOutcome::Updated { previous_group_policy: GroupPolicy::DmOnly, previous_output: custom }
     );
-    // a missing instance and an unparseable stored value both read as the defaults
+    // a missing instance reads as the defaults; an unparseable stored value fails closed
     assert_eq!(channel_instance_output(&pool, "nope").await.unwrap(), OutputSettings::default());
     sqlx::query("UPDATE channel_instance SET output = '{\"reply_max\": \"everything\"}' WHERE id = 'out-1'")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(channel_instance_output(&pool, "out-1").await.unwrap(), OutputSettings::default());
+    let closed = channel_instance_output(&pool, "out-1").await.unwrap();
+    assert_eq!((closed.reply_max, closed.reply_default), (ReplyLevel::Summary, ReplyLevel::Summary));
 }

@@ -516,7 +516,8 @@ pub async fn finish_assistant_rows(
 }
 
 /// Records the summary delivered for the final assistant row `message_id` of `conv` (summary reply mode, migration 0085); returns
-/// whether a row was updated. Only an `assistant` row of `conv` that is not retracted is touched.
+/// whether a row was updated. A summary set on an interim row (one with `tool_use`) is harmless: History excludes such rows by
+/// the `tool_use` filter in every mode below narrated. Only an `assistant` row of `conv` that is not retracted is touched.
 pub async fn set_delivered_summary(
     pool: &PgPool,
     conv: ConversationId,

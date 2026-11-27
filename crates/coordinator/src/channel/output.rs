@@ -60,7 +60,25 @@ pub fn effective_output(
     {
         tool_activity = ToolLevel::Status;
     }
-    EffectiveOutput { reply, reply_ceiling: settings.reply_max, tool_activity }
+    EffectiveOutput {
+        reply,
+        reply_ceiling: settings.reply_max,
+        tool_activity,
+    }
+}
+
+/// Only the effective REPLY level of a declaration (what `History` needs): the tool-activity, verification, group and cover
+/// clamps do not apply to it.
+pub fn effective_reply_only(settings: &OutputSettings, declared_reply_mode: i32) -> ReplyLevel {
+    effective_output(
+        settings,
+        declared_reply_mode,
+        0,
+        Verification::None,
+        true,
+        false,
+    )
+    .reply
 }
 
 /// The `Features` echoed at Register (informational; per-turn values are authoritative): the effective values for a DIRECT,
@@ -71,22 +89,34 @@ pub fn echo_features(
     settings: &OutputSettings,
     verification: Verification,
 ) -> Features {
-    let e = effective_output(settings, declared.reply_mode, declared.tool_activity, verification, true, false);
-    let reply_mode = if declared_reply(declared.reply_mode).is_none() && e.reply == ReplyLevel::Narrated {
-        ReplyMode::Unspecified
-    } else {
-        match e.reply {
-            ReplyLevel::Narrated => ReplyMode::Narrated,
-            ReplyLevel::Final => ReplyMode::Final,
-            ReplyLevel::Summary => ReplyMode::Summary,
-        }
-    };
+    let e = effective_output(
+        settings,
+        declared.reply_mode,
+        declared.tool_activity,
+        verification,
+        true,
+        false,
+    );
+    let reply_mode =
+        if declared_reply(declared.reply_mode).is_none() && e.reply == ReplyLevel::Narrated {
+            ReplyMode::Unspecified
+        } else {
+            match e.reply {
+                ReplyLevel::Narrated => ReplyMode::Narrated,
+                ReplyLevel::Final => ReplyMode::Final,
+                ReplyLevel::Summary => ReplyMode::Summary,
+            }
+        };
     let tool_activity = match e.tool_activity {
         ToolLevel::None => ToolActivityLevel::ToolActivityUnspecified,
         ToolLevel::Status => ToolActivityLevel::ToolActivityStatus,
         ToolLevel::Detail => ToolActivityLevel::ToolActivityDetail,
     };
-    Features { reply_mode: reply_mode as i32, tool_activity: tool_activity as i32, ..declared }
+    Features {
+        reply_mode: reply_mode as i32,
+        tool_activity: tool_activity as i32,
+        ..declared
+    }
 }
 
 /// The per-turn resolver the turn layer calls ONCE per turn (and `History` once per request): the instance's CURRENT output
@@ -113,7 +143,12 @@ mod tests {
     use ReplyLevel::*;
 
     fn s(max: ReplyLevel, default: ReplyLevel, tool: ToolLevel, groups: bool) -> OutputSettings {
-        OutputSettings { reply_max: max, reply_default: default, tool_activity_max: tool, detail_in_groups: groups }
+        OutputSettings {
+            reply_max: max,
+            reply_default: default,
+            tool_activity_max: tool,
+            detail_in_groups: groups,
+        }
     }
     const NARR: i32 = ReplyMode::Narrated as i32;
     const FIN: i32 = ReplyMode::Final as i32;
@@ -129,7 +164,14 @@ mod tests {
     #[test]
     fn defaults_with_nothing_declared_are_todays_behaviour() {
         let e = eff(&OutputSettings::default(), 0, 0);
-        assert_eq!(e, EffectiveOutput { reply: Narrated, reply_ceiling: Narrated, tool_activity: ToolLevel::None });
+        assert_eq!(
+            e,
+            EffectiveOutput {
+                reply: Narrated,
+                reply_ceiling: Narrated,
+                tool_activity: ToolLevel::None
+            }
+        );
     }
 
     #[test]
@@ -182,17 +224,36 @@ mod tests {
     #[test]
     fn detail_is_lowered_for_unverified_groups_and_covered_turns() {
         let set = s(Narrated, Narrated, ToolLevel::Detail, false);
-        let go = |v, direct, covered| effective_output(&set, 0, DE, v, direct, covered).tool_activity;
+        let go =
+            |v, direct, covered| effective_output(&set, 0, DE, v, direct, covered).tool_activity;
         assert_eq!(go(V, true, false), ToolLevel::Detail);
-        assert_eq!(go(Verification::None, true, false), ToolLevel::Status, "unverified instance");
-        assert_eq!(go(V, false, false), ToolLevel::Status, "not recorded as direct");
-        assert_eq!(go(V, true, true), ToolLevel::Status, "covered by a reply hook");
-        for v in [Verification::OidcJwt, Verification::MatrixEvent, Verification::SignedWebhook, V] {
+        assert_eq!(
+            go(Verification::None, true, false),
+            ToolLevel::Status,
+            "unverified instance"
+        );
+        assert_eq!(
+            go(V, false, false),
+            ToolLevel::Status,
+            "not recorded as direct"
+        );
+        assert_eq!(
+            go(V, true, true),
+            ToolLevel::Status,
+            "covered by a reply hook"
+        );
+        for v in [
+            Verification::OidcJwt,
+            Verification::MatrixEvent,
+            Verification::SignedWebhook,
+            V,
+        ] {
             assert_eq!(go(v, false, false), ToolLevel::Status, "{v:?} group");
         }
         // detail_in_groups lifts only the group clamp
         let groups = s(Narrated, Narrated, ToolLevel::Detail, true);
-        let g = |v, direct, covered| effective_output(&groups, 0, DE, v, direct, covered).tool_activity;
+        let g =
+            |v, direct, covered| effective_output(&groups, 0, DE, v, direct, covered).tool_activity;
         assert_eq!(g(V, false, false), ToolLevel::Detail);
         assert_eq!(g(Verification::None, false, false), ToolLevel::Status);
         assert_eq!(g(V, false, true), ToolLevel::Status);
@@ -204,22 +265,61 @@ mod tests {
     #[test]
     fn echo_is_effective_but_leaves_an_undeclaring_default_adapter_byte_identical() {
         let echo = |set: &OutputSettings, f: Features| echo_features(f, set, V);
-        let none = Features { streaming: true, ..Default::default() };
+        let none = Features {
+            streaming: true,
+            ..Default::default()
+        };
         assert_eq!(echo(&OutputSettings::default(), none), none);
         // default narrated resolved from UNSPECIFIED stays 0; a lowered default is echoed
         let lowered = echo(&s(Final, Final, ToolLevel::None, false), none);
         assert_eq!(lowered.reply_mode, ReplyMode::Final as i32);
         // a declared mode is echoed as effective
-        let f = Features { reply_mode: SUM, tool_activity: DE, ..none };
+        let f = Features {
+            reply_mode: SUM,
+            tool_activity: DE,
+            ..none
+        };
         let e = echo(&s(Final, Final, ToolLevel::Status, false), f);
         assert_eq!((e.reply_mode, e.tool_activity), (SUM, ST));
-        let n = echo(&OutputSettings::default(), Features { reply_mode: NARR, ..none });
+        let n = echo(
+            &OutputSettings::default(),
+            Features {
+                reply_mode: NARR,
+                ..none
+            },
+        );
         assert_eq!(n.reply_mode, NARR);
         // the declared tool level above the cap is lowered; an unknown number echoes as unspecified
-        assert_eq!(echo(&OutputSettings::default(), Features { tool_activity: DE, ..none }), none);
-        assert_eq!(echo(&OutputSettings::default(), Features { reply_mode: 99, tool_activity: 99, ..none }), none);
+        assert_eq!(
+            echo(
+                &OutputSettings::default(),
+                Features {
+                    tool_activity: DE,
+                    ..none
+                }
+            ),
+            none
+        );
+        assert_eq!(
+            echo(
+                &OutputSettings::default(),
+                Features {
+                    reply_mode: 99,
+                    tool_activity: 99,
+                    ..none
+                }
+            ),
+            none
+        );
         // the unverified clamp shows at Register too
-        let u = echo_features(Features { tool_activity: DE, ..none }, &s(Narrated, Narrated, ToolLevel::Detail, false), Verification::None);
+        let u = echo_features(
+            Features {
+                tool_activity: DE,
+                ..none
+            },
+            &s(Narrated, Narrated, ToolLevel::Detail, false),
+            Verification::None,
+        );
         assert_eq!(u.tool_activity, ST);
     }
 }

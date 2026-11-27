@@ -2380,3 +2380,22 @@ async fn output_validation_refuses_bad_shapes_and_a_default_above_the_max() {
     let ok = put_instance(&client, addr, &token, json!({"id": "o2", "type": "http", "output": {"reply_max": "final", "reply_default": "summary"}})).await;
     assert_eq!(ok.status(), reqwest::StatusCode::CREATED);
 }
+
+#[tokio::test]
+async fn omitting_or_nulling_output_resets_and_warns_only_when_it_was_non_default() {
+    let (pool, addr, client, token, _c) = setup("ci-out3", "correct-horse-battery-o3").await;
+    seed_channel_manifest(&pool, "http").await;
+    put_instance(&client, addr, &token, json!({"id": "o3", "type": "http", "output": {"reply_max": "summary"}})).await;
+    for body in [json!({"id": "o3", "type": "http"}), json!({"id": "o3", "type": "http", "output": null})] {
+        put_instance(&client, addr, &token, json!({"id": "o3", "type": "http", "output": {"reply_max": "summary"}})).await;
+        let r = put_instance(&client, addr, &token, body).await;
+        assert_eq!(r.status(), reqwest::StatusCode::OK);
+        let b: Value = r.json().await.unwrap();
+        assert_eq!(b["output"]["reply_max"], "narrated");
+        assert!(b["warnings"].to_string().contains("output was omitted"), "{b}");
+    }
+    // already default: no warning
+    let r = put_instance(&client, addr, &token, json!({"id": "o3", "type": "http"})).await;
+    let b: Value = r.json().await.unwrap();
+    assert!(!b["warnings"].to_string().contains("output was omitted"), "{b}");
+}

@@ -553,7 +553,7 @@ All keys are optional and unknown keys are refused (`400`): `reply_max` (`narrat
 deliver; by exposure `narrated` > `final` > `summary`), `reply_default` (what an adapter that declares no `reply_mode` gets; defaults to
 `reply_max`, and `400` when it exposes more than `reply_max`), `tool_activity_max` (`none` default, `status`, `detail`) and
 `detail_in_groups` (boolean, default `false`: whether `detail` tool activity may be sent for a conversation not recorded as direct).
-`output` is a full replace like the rest of the body (absent = `{}` = every default = today's behaviour), is read on every turn and every
+`output` is a full replace like the rest of the body (absent or `null` = `{}` = every default = today's behaviour, with the warning `output was omitted: the stored output settings were reset to the defaults ...` when the stored value was not already the defaults). A stored value that cannot be understood (manual edit or downgrade) is read fail closed (unknown level: `summary` / `none` / `false`; not an object: the most restrictive settings) and logged at error, is read on every turn and every
 `History` request (a change applies to the next one), and is returned by GET and LIST with every key filled in. A change is audited as an
 `admin` row on `channel_instance:<id>:output`. A `PUT` leaving `tool_activity_max: detail` with `detail_in_groups: true` carries the warning
 `output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group`.

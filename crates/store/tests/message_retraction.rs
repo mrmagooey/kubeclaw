@@ -823,3 +823,28 @@ async fn summary_history_shows_a_tool_only_final_row_that_has_a_summary() {
     assert_eq!(got[1], ("assistant".to_string(), serde_json::json!("did things")));
     assert_eq!(texts(&pool, ReplyLevel::Final).await.len(), 1, "a text-less row is still not shown in final");
 }
+
+#[tokio::test]
+async fn summary_history_pages_advance_across_filtered_rows() {
+    use kubeclaw_store::conversation::set_delivered_summary;
+    let (pool, _g, conv) = world().await;
+    let mut summarised = vec![];
+    for i in 0..3 {
+        user_row(&pool, conv, &format!("q{i}"), None).await;
+        assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"n"},{"type":"tool_use","id":"a","name":"t","input":{}}])).await;
+        let f = assistant_row(&pool, conv, serde_json::json!([{"type":"text","text":"full"}])).await;
+        set_delivered_summary(&pool, conv, f, &format!("s{i}")).await.unwrap();
+        summarised.push(f);
+    }
+    let mut seen = vec![];
+    let mut before = None;
+    for _ in 0..10 {
+        let (rows, more) = history_page(&pool, "chan", "ref-1", before, 2, ReplyLevel::Summary).await.unwrap().unwrap();
+        seen.extend(rows.iter().map(|r| r.content.as_str().unwrap().to_string()));
+        if !more {
+            break;
+        }
+        before = Some(rows.last().unwrap().id);
+    }
+    assert_eq!(seen, ["s2", "q2", "s1", "q1", "s0", "q0"], "every kept row exactly once, interim rows skipped");
+}

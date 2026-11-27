@@ -33,7 +33,9 @@ impl ReplyLevel {
 }
 
 /// How much tool activity is reported. Ordered `None` < `Status` < `Detail`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolLevel {
     None,
@@ -75,14 +77,13 @@ struct RawOutput {
 }
 
 impl OutputSettings {
-    /// Parses a stored or submitted `output` object, applying defaults. Unknown keys and out-of-enum values are an error.
-    /// A `reply_default` above `reply_max` is an error here only when `strict` (the admin route); the stored-value path
-    /// clamps it to `reply_max` instead (see [`OutputSettings::from_stored`]).
-    fn parse(value: &serde_json::Value, strict: bool) -> anyhow::Result<Self> {
+    /// Strict parse of a submitted `output` object, applying defaults. Unknown keys, out-of-enum values and a `reply_default`
+    /// above `reply_max` are errors. The stored column is read by [`OutputSettings::from_stored`] instead.
+    fn parse_request(value: &serde_json::Value) -> anyhow::Result<Self> {
         let raw: RawOutput = serde_json::from_value(value.clone())?;
         let reply_max = raw.reply_max.unwrap_or(ReplyLevel::Narrated);
         let wanted = raw.reply_default.unwrap_or(reply_max);
-        if strict && wanted.exposure() > reply_max.exposure() {
+        if wanted.exposure() > reply_max.exposure() {
             anyhow::bail!("reply_default must not expose more than reply_max");
         }
         Ok(Self {
@@ -95,19 +96,60 @@ impl OutputSettings {
 
     /// Parses an operator-submitted object (admin PUT): strict, `reply_default` above `reply_max` is an error.
     pub fn from_request(value: &serde_json::Value) -> anyhow::Result<Self> {
-        Self::parse(value, true)
+        Self::parse_request(value)
     }
 
-    /// Parses the stored column. A malformed value cannot be written through the admin route, so this is defensive: it logs at
-    /// error and falls back to the defaults (`{}`, today's behaviour), never to an error that would fail a turn. A
-    /// `reply_default` above `reply_max` (only possible by editing the column) is clamped to `reply_max`.
+    /// Parses the stored column, FAILING CLOSED (distinct from the strict request parse): unknown keys are ignored (a newer
+    /// coordinator may have written them); per field, an absent key takes its default (so `{}` is today's behaviour) but a
+    /// present value this build does not understand takes the most restrictive value: `reply_max` / `reply_default` ->
+    /// `summary`, `tool_activity_max` -> `none`, `detail_in_groups` -> `false`. A non-object value reads as the most restrictive
+    /// settings (summary, summary, none, false). Anything not understood is logged at error. `reply_default` is clamped to
+    /// `reply_max`. The admin route cannot write such values, so this only matters after a manual edit or a downgrade.
     pub fn from_stored(value: &serde_json::Value) -> Self {
-        match Self::parse(value, false) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(error = %e, "unparseable channel_instance.output; using the defaults (today's behaviour)");
-                Self::default()
-            }
+        let restrictive = Self {
+            reply_max: ReplyLevel::Summary,
+            reply_default: ReplyLevel::Summary,
+            tool_activity_max: ToolLevel::None,
+            detail_in_groups: false,
+        };
+        let Some(obj) = value.as_object() else {
+            tracing::error!(
+                "channel_instance.output is not an object; using the most restrictive settings"
+            );
+            return restrictive;
+        };
+        let mut bad = false;
+        let level = |key: &str, default: ReplyLevel, bad: &mut bool| match obj.get(key) {
+            None => default,
+            Some(v) => serde_json::from_value::<ReplyLevel>(v.clone()).unwrap_or_else(|_| {
+                *bad = true;
+                ReplyLevel::Summary
+            }),
+        };
+        let reply_max = level("reply_max", ReplyLevel::Narrated, &mut bad);
+        let reply_default = level("reply_default", reply_max, &mut bad).lower(reply_max);
+        let tool_activity_max = match obj.get("tool_activity_max") {
+            None => ToolLevel::None,
+            Some(v) => serde_json::from_value::<ToolLevel>(v.clone()).unwrap_or_else(|_| {
+                bad = true;
+                ToolLevel::None
+            }),
+        };
+        let detail_in_groups = match obj.get("detail_in_groups") {
+            None => false,
+            Some(v) => v.as_bool().unwrap_or_else(|| {
+                bad = true;
+                false
+            }),
+        };
+        if bad {
+            tracing::error!("channel_instance.output holds a value this build does not understand; failing closed for that field");
+        }
+        Self {
+            reply_max,
+            reply_default,
+            tool_activity_max,
+            detail_in_groups,
         }
     }
 
@@ -117,15 +159,20 @@ impl OutputSettings {
     }
 }
 
-/// The instance's output settings; an unknown instance or an unparseable value reads as the defaults (see
-/// [`OutputSettings::from_stored`]). A database error is an `Err`.
-pub async fn channel_instance_output(pool: &PgPool, instance: &str) -> anyhow::Result<OutputSettings> {
+/// The instance's output settings; an unknown instance reads as the defaults; a stored value is read fail-closed (see
+/// [`OutputSettings::from_stored`], which fails closed). A database error is an `Err`.
+pub async fn channel_instance_output(
+    pool: &PgPool,
+    instance: &str,
+) -> anyhow::Result<OutputSettings> {
     let row: Option<serde_json::Value> =
         sqlx::query_scalar("SELECT output FROM channel_instance WHERE id = $1")
             .bind(instance)
             .fetch_optional(pool)
             .await?;
-    Ok(row.map(|v| OutputSettings::from_stored(&v)).unwrap_or_default())
+    Ok(row
+        .map(|v| OutputSettings::from_stored(&v))
+        .unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -143,22 +190,76 @@ mod tests {
     #[test]
     fn reply_default_follows_reply_max_and_cannot_exceed_it() {
         let s = OutputSettings::from_request(&json!({"reply_max": "final"})).unwrap();
-        assert_eq!((s.reply_max, s.reply_default), (ReplyLevel::Final, ReplyLevel::Final));
-        assert!(OutputSettings::from_request(&json!({"reply_max": "final", "reply_default": "narrated"})).is_err());
-        let ok = OutputSettings::from_request(&json!({"reply_max": "narrated", "reply_default": "summary"})).unwrap();
+        assert_eq!(
+            (s.reply_max, s.reply_default),
+            (ReplyLevel::Final, ReplyLevel::Final)
+        );
+        assert!(OutputSettings::from_request(
+            &json!({"reply_max": "final", "reply_default": "narrated"})
+        )
+        .is_err());
+        let ok = OutputSettings::from_request(
+            &json!({"reply_max": "narrated", "reply_default": "summary"}),
+        )
+        .unwrap();
         assert_eq!(ok.reply_default, ReplyLevel::Summary);
         // the stored path clamps instead of erroring
-        let c = OutputSettings::from_stored(&json!({"reply_max": "summary", "reply_default": "narrated"}));
-        assert_eq!((c.reply_max, c.reply_default), (ReplyLevel::Summary, ReplyLevel::Summary));
+        let c = OutputSettings::from_stored(
+            &json!({"reply_max": "summary", "reply_default": "narrated"}),
+        );
+        assert_eq!(
+            (c.reply_max, c.reply_default),
+            (ReplyLevel::Summary, ReplyLevel::Summary)
+        );
     }
 
     #[test]
-    fn unknown_keys_and_values_are_errors_and_stored_garbage_reads_as_defaults() {
+    fn requests_are_strict() {
         assert!(OutputSettings::from_request(&json!({"bogus": 1})).is_err());
         assert!(OutputSettings::from_request(&json!({"reply_max": "all"})).is_err());
         assert!(OutputSettings::from_request(&json!("x")).is_err());
-        assert_eq!(OutputSettings::from_stored(&json!({"reply_max": "all"})), OutputSettings::default());
-        assert_eq!(OutputSettings::from_stored(&json!(null)), OutputSettings::default());
+    }
+
+    #[test]
+    fn stored_values_fail_closed_and_tolerate_unknown_keys() {
+        let most = OutputSettings {
+            reply_max: ReplyLevel::Summary,
+            reply_default: ReplyLevel::Summary,
+            tool_activity_max: ToolLevel::None,
+            detail_in_groups: false,
+        };
+        // unknown key ignored, known value kept
+        let s = OutputSettings::from_stored(&json!({"reply_max": "summary", "new_key": 1}));
+        assert_eq!(
+            (s.reply_max, s.reply_default),
+            (ReplyLevel::Summary, ReplyLevel::Summary)
+        );
+        // an unknown level fails closed
+        assert_eq!(
+            OutputSettings::from_stored(&json!({"reply_max": "future_level"})),
+            most
+        );
+        let s = OutputSettings::from_stored(&json!({"reply_default": 7}));
+        assert_eq!(
+            (s.reply_max, s.reply_default),
+            (ReplyLevel::Narrated, ReplyLevel::Summary)
+        );
+        let s = OutputSettings::from_stored(
+            &json!({"tool_activity_max": "everything", "detail_in_groups": "yes"}),
+        );
+        assert_eq!(
+            (s.tool_activity_max, s.detail_in_groups),
+            (ToolLevel::None, false)
+        );
+        // non-objects are the most restrictive
+        for v in [json!(null), json!("x"), json!(3), json!([])] {
+            assert_eq!(OutputSettings::from_stored(&v), most, "{v}");
+        }
+        // {} is today's behaviour
+        assert_eq!(
+            OutputSettings::from_stored(&json!({})),
+            OutputSettings::default()
+        );
     }
 
     #[test]
@@ -173,7 +274,10 @@ mod tests {
 
     #[test]
     fn value_round_trips_with_all_keys() {
-        let s = OutputSettings::from_request(&json!({"tool_activity_max": "detail", "detail_in_groups": true})).unwrap();
+        let s = OutputSettings::from_request(
+            &json!({"tool_activity_max": "detail", "detail_in_groups": true}),
+        )
+        .unwrap();
         assert_eq!(
             s.to_value(),
             json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "detail", "detail_in_groups": true})

@@ -152,12 +152,9 @@ pub(super) async fn authenticate<T>(
 /// session, so a looser replica must not widen it); with none live, `reply_default`. Read per request, not cached. A failed read fails the
 /// request (`Internal`), never a default.
 fn history_reply(settings: &kubeclaw_store::OutputSettings, sessions: &[kubeclaw_proto::channel::Features]) -> kubeclaw_store::ReplyLevel {
-    // Only `reply` is used: tool activity, verification, group and cover clamps do not apply to History.
     sessions
         .iter()
-        .map(|f| {
-            super::output::effective_output(settings, f.reply_mode, f.tool_activity, kubeclaw_store::Verification::AdapterAttested, true, false).reply
-        })
+        .map(|f| super::output::effective_reply_only(settings, f.reply_mode))
         .min_by_key(|r| r.exposure())
         .unwrap_or(settings.reply_default)
 }
