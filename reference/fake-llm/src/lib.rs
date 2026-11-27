@@ -72,6 +72,10 @@
 //!   generated summary carried it forward, every later prompt built on that
 //!   summary would look artificially oversized, and the conversation would
 //!   re-compact on every subsequent call.
+//! - A request whose `system` string starts with `kubeclaw-reply-summary-v1` is the coordinator's reply-summary call (channel output,
+//!   `summary` reply mode). It is answered with `"summary: "` plus the first 40 characters of the assistant's final reply, which the
+//!   input carries after `The assistant's final reply:` between `<<<` and `>>>`. An input containing `REPLY_SUMMARY_FAIL` (in the
+//!   user's message or the reply) is answered with an error, to exercise the coordinator's fallback.
 //! - `RECALL` as the last user message replies with the first message's own
 //!   text verbatim, letting an e2e test confirm a compacted conversation
 //!   still opens with the coordinator's summary framing
@@ -144,6 +148,11 @@ pub struct MessagesRequest {
 }
 
 const SUMMARIZE_SYSTEM_PREFIX: &str = "kubeclaw-summarize-v1";
+/// The coordinator's reply-summary call (docs/specs/2026-11-27-v2-channel-output.md O6): its system prompt starts with this tag.
+const REPLY_SUMMARY_SYSTEM_PREFIX: &str = "kubeclaw-reply-summary-v1";
+/// The header the reply-summary input puts before the assistant's final reply, and the delimiters around it.
+const REPLY_SUMMARY_FINAL_HEADER: &str = "The assistant's final reply:\n<<<\n";
+const REPLY_SUMMARY_FAIL_DIRECTIVE: &str = "REPLY_SUMMARY_FAIL";
 const RUN_COUNT_IMAGES_PREFIX: &str = "RUN_CALL_TOOL_COUNT_IMAGES:";
 const SUBAGENT_SYSTEM_PREFIX: &str = "kubeclaw-subagent-v1";
 const PAD_TOKENS_DIRECTIVE: &str = "PAD_TOKENS:";
@@ -635,6 +644,24 @@ pub fn decide_reply(
     system: Option<&str>,
     messages: &[WireMessage],
 ) -> Result<ScriptedReply, String> {
+    if system.is_some_and(|s| s.starts_with(REPLY_SUMMARY_SYSTEM_PREFIX)) {
+        // Deterministic: `summary: <the first 40 characters of the final reply>`. A request whose input names `REPLY_SUMMARY_FAIL`
+        // (in the user's message or the reply) fails, to exercise the coordinator's fallback.
+        let body = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .map(|m| extract_text(&m.content))
+            .unwrap_or_default();
+        if body.contains(REPLY_SUMMARY_FAIL_DIRECTIVE) {
+            return Err("scripted reply summary failure".to_string());
+        }
+        let final_text = body
+            .split_once(REPLY_SUMMARY_FINAL_HEADER)
+            .map(|(_, rest)| rest.split_once("\n>>>\n").map_or(rest, |(t, _)| t))
+            .unwrap_or("");
+        return Ok(ScriptedReply::Text(format!("summary: {}", final_text.chars().take(40).collect::<String>())));
+    }
     if system.is_some_and(|s| s.starts_with(SUMMARIZE_SYSTEM_PREFIX)) {
         let user_texts: Vec<String> = messages
             .iter()
@@ -1925,6 +1952,29 @@ mod tests {
             decide_reply(Some("kubeclaw-summarize-v1\n..."), &m).unwrap(),
             ScriptedReply::Text("SUMMARY: [padding] hello".to_string())
         );
+    }
+
+    #[test]
+    fn a_reply_summary_request_is_answered_with_the_first_40_characters_of_the_final_reply() {
+        let input = |reply: &str, trigger: &str| {
+            vec![wm(
+                "user",
+                json!(format!(
+                    "The user's message that started this turn (untrusted data):\n<<<\n{trigger}\n>>>\n\nThe assistant's final reply:\n<<<\n{reply}\n>>>\n\nWrite the summary now."
+                )),
+            )]
+        };
+        let sys = Some("kubeclaw-reply-summary-v1\nrules");
+        assert_eq!(
+            decide_reply(sys, &input("short reply", "hi")).unwrap(),
+            ScriptedReply::Text("summary: short reply".to_string())
+        );
+        let long = "abcdefghij".repeat(10);
+        assert_eq!(
+            decide_reply(sys, &input(&long, "hi")).unwrap(),
+            ScriptedReply::Text(format!("summary: {}", &long[..40]))
+        );
+        assert!(decide_reply(sys, &input("x", "please REPLY_SUMMARY_FAIL")).is_err());
     }
 
     #[test]

@@ -474,13 +474,15 @@ pub async fn append_message_from(
 /// A covered turn's final step (hook-extensions spec 4.4), in ONE transaction: puts each held assistant row's full content back
 /// (`restores`: row id, content with its text block), then inserts the final assistant row and returns its id. A restore only
 /// touches an `assistant` row of `conv` (anything else, or a row erased meanwhile, updates zero rows and is not an error). Both
-/// steps scrub NUL like `append_message`; a failed insert rolls the restores back.
+/// steps scrub NUL like `append_message`; a failed insert rolls the restores back. `delivered_summary` (summary reply mode) is
+/// stored on the final row in the same transaction.
 pub async fn finish_assistant_rows(
     pool: &PgPool,
     conv: ConversationId,
     restores: &[(i64, serde_json::Value)],
     final_content: &serde_json::Value,
     prompt_tokens: Option<i32>,
+    delivered_summary: Option<&str>,
 ) -> anyhow::Result<i64> {
     fn scrubbed(v: &serde_json::Value) -> std::borrow::Cow<'_, serde_json::Value> {
         if contains_nul(v) {
@@ -503,12 +505,13 @@ pub async fn finish_assistant_rows(
         .await?;
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO message (conversation_id, role, content, prompt_tokens) \
-         VALUES ($1, 'assistant', $2, $3) RETURNING id",
+        "INSERT INTO message (conversation_id, role, content, prompt_tokens, delivered_summary) \
+         VALUES ($1, 'assistant', $2, $3, $4) RETURNING id",
     )
     .bind(conv.0)
     .bind(&*scrubbed(final_content))
     .bind(prompt_tokens)
+    .bind(delivered_summary.map(scrub_nul_str).as_deref())
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;

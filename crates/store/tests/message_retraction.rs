@@ -795,7 +795,7 @@ async fn delivered_summary_is_cleared_by_tombstone_restore_and_gone_after_erase(
     // a covered turn's restore rewrites the held row's content: any summary it carried goes
     let held = assistant_row(&pool, conv, serde_json::json!([{"type":"tool_use","id":"a","name":"t","input":{}}])).await;
     assert!(set_delivered_summary(&pool, conv, held, "stale").await.unwrap());
-    finish_assistant_rows(&pool, conv, &[(held, serde_json::json!([{"type":"text","text":"x"},{"type":"tool_use","id":"a","name":"t","input":{}}]))], &serde_json::json!([{"type":"text","text":"done"}]), None)
+    finish_assistant_rows(&pool, conv, &[(held, serde_json::json!([{"type":"text","text":"x"},{"type":"tool_use","id":"a","name":"t","input":{}}]))], &serde_json::json!([{"type":"text","text":"done"}]), None, None)
         .await
         .unwrap();
     assert_eq!(summary(held).await, None, "the restore clears delivered_summary");
