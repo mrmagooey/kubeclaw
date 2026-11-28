@@ -5025,10 +5025,9 @@ async fn run_turn_inner(
 
     // The activity entry opens once the turn is registered (a turn refused above opens none). A local guard: a panic or any early return
     // below publishes `failed` / `cancelled` through its `Drop`. Its detail and members flags are read once, here.
-    let activity = match activity::open_info(deps, &ctx).await {
-        Some(info) => Some(deps.turn_control.activity().open(info)),
-        None => None,
-    };
+    let activity = activity::open_info(deps, &ctx)
+        .await
+        .map(|info| deps.turn_control.activity().open(info));
     let tap = activity
         .as_ref()
         .map_or_else(ActivityTap::disabled, activity::ActivityTurn::tap);

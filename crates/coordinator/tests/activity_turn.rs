@@ -657,12 +657,11 @@ async fn refused_turn_ends_refused() {
 async fn cancelled_turn_ends_cancelled() {
     let w = aw::world(vec![aw::batch("c1"), done()]).await;
     let (turn, _id, _sha) = aw::start(&w, "c1").await;
-    let report = w.deps.turn_control.cancel_for_owner(
+    let _report = w.deps.turn_control.cancel_for_owner(
         &aw::key("c1"),
         &kubeclaw_coordinator::turn::control::Owner::new(w.alice, aw::NATIVE),
         kubeclaw_coordinator::turn::control::Canceller::Principal(w.alice),
     );
-    drop(report);
     aw::finish(&w, turn).await;
     let r = owner(w.alice);
     let hub = w.deps.turn_control.activity();
@@ -829,7 +828,7 @@ async fn detail_flag_is_read_once_at_open() {
         .collect();
     assert_eq!(
         seen,
-        [id.clone()],
+        std::slice::from_ref(&id),
         "only the first turn (members_allowed at its open) is visible to a member"
     );
 }
