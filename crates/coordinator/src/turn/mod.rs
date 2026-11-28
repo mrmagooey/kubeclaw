@@ -7308,7 +7308,7 @@ mod agent_recursion {
         counts: &'a agent::SharedCounts,
     ) {
         assert_send(&execute_external(env, prepared, dispatched));
-        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts));
+        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts, env.tap));
         assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
         assert_send(&drive_parallel_segment(env, calls, 0..calls.len(), 2, all, ctxw, rich, false));
     }

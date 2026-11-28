@@ -153,13 +153,17 @@ impl TurnAgentLauncher {
         let deadline = tokio::time::Instant::now() + budget;
         let inner = inner_context(deps, &ctx, &adm);
         let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
+        // The run's own activity entry (spec 4.2, E1): a fresh key (the context keeps the parent's turn id), the parent's turn as its
+        // parent, opened after admission so a refused start publishes none. Dropped without `end` (any early exit) it closes as cancelled.
+        let label = crate::activity::RunLabel { id: adm.run_id, profile: adm.profile.name.clone(), mode: "foreground".to_string() };
+        let act = crate::activity::open_run_entry(deps, &ctx, Uuid::new_v4().to_string(), &req.turn_id, label).await;
         // G5: the run is raced against the turn's end. `changed()` returns Err when the turn's entry (and its sender) is dropped; nothing is
         // ever sent, so an Ok is ignored. The loser's future is dropped: a dropped run leaves the row to the finish below.
         let turn_ended = async {
             while end.changed().await.is_ok() {}
         };
         let mut outcome = tokio::select! {
-            outcome = run(deps, &inner, &visible, &adm, deadline, &counts) => outcome,
+            outcome = run(deps, &inner, &visible, &adm, deadline, &counts, act.tap()) => outcome,
             () = turn_ended => {
                 // The same ending as any other: the spent counts, status `cancelled`, recorded once and finished through `settle_foreground`.
                 let spent = adm.guard.as_ref().map(RunRowGuard::current_counts).unwrap_or_default();
@@ -175,6 +179,7 @@ impl TurnAgentLauncher {
                     parked: None,
                 };
                 settle_foreground(deps, &mut adm, &cancelled, started).await;
+                act.end(RunStatus::Cancelled, &cancelled.counts);
                 return Ok(AgentRunOutcome::TurnEnded);
             }
         };
@@ -192,6 +197,7 @@ impl TurnAgentLauncher {
         // G8: the run's files are dropped, never delivered; the fixed line says how many.
         outcome.unforwarded += std::mem::take(&mut outcome.deliveries).len();
         settle_foreground(deps, &mut adm, &outcome, started).await;
+        act.end(outcome.status, &outcome.counts);
         let mut block = result_block_with(adm.run_id, &adm.profile.name, &outcome, capability_not_forwarded_line);
         // G9: the preview is the report text (no header); no parent guard runs over it. It is written AFTER the finish, by design (cycle 1, D4:
         // `agent_run::finish` takes fixed core texts or '' only, and the guarded text goes through `set_result_preview`), so a reader can see

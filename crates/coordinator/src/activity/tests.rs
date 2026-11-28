@@ -687,3 +687,113 @@ fn a_finished_without_started_does_not_close_another_open_call() {
     let closed = h.turn_view(&owner_reader(), "a").unwrap().events.into_iter().filter(|e| matches!(&e.body, EventBody::ToolFinished { code: Some(c), .. } if c == "internal_error")).count();
     assert_eq!(closed, 1);
 }
+
+fn run_tap(h: &Arc<ActivityHub>, turn: &str, run: u128) -> ActivityTap {
+    h.tap(turn).for_run(
+        RunLabel {
+            id: Uuid::from_u128(run),
+            profile: "p".into(),
+            mode: "foreground".into(),
+        },
+        None,
+    )
+}
+
+#[test]
+fn run_scope_publishes_started_and_ended_with_the_counts() {
+    let h = hub();
+    let _t = h.open(info("a"));
+    let tap = run_tap(&h, "a", 7);
+    let scope = tap.run_started(Some(Uuid::from_u128(6)));
+    let counts = RunCounts {
+        model_calls: 2,
+        tool_calls: 3,
+        input_tokens: 40,
+        output_tokens: 5,
+        ..RunCounts::default()
+    };
+    scope.end(RunStatus::MaxIterations, &counts);
+    let evs = events_of(&h, "a");
+    assert!(matches!(
+        &evs[1].body,
+        EventBody::RunStarted { run, parent_run_id: Some(p) } if run.id == Uuid::from_u128(7) && *p == Uuid::from_u128(6)
+    ));
+    assert!(matches!(
+        &evs[2].body,
+        EventBody::RunEnded { status, model_calls: 2, tool_calls: 3, input_tokens: 40, output_tokens: 5 } if status == "max_iterations"
+    ));
+    assert!(evs[1..]
+        .iter()
+        .all(|e| e.run_id == Some(Uuid::from_u128(7))));
+    assert_eq!(evs.len(), 3, "end publishes exactly one run.ended");
+}
+
+#[test]
+fn a_dropped_run_scope_publishes_cancelled_with_zero_counts() {
+    let h = hub();
+    let _t = h.open(info("a"));
+    let tap = run_tap(&h, "a", 7);
+    drop(tap.run_started(None));
+    let ended = events_of(&h, "a").pop().unwrap();
+    assert_eq!(ended.run_id, Some(Uuid::from_u128(7)));
+    assert!(matches!(
+        &ended.body,
+        EventBody::RunEnded { status, model_calls: 0, tool_calls: 0, input_tokens: 0, output_tokens: 0 } if status == "cancelled"
+    ));
+}
+
+#[test]
+fn a_tap_without_a_run_publishes_no_run_events() {
+    let h = hub();
+    let _t = h.open(info("a"));
+    let scope = h.tap("a").run_started(None);
+    scope.end(RunStatus::Completed, &RunCounts::default());
+    drop(h.tap("a").run_started(None));
+    assert_eq!(events_of(&h, "a").len(), 1, "only turn.started");
+}
+
+#[test]
+fn a_run_entry_ends_its_run_before_its_turn() {
+    let h = hub();
+    let turn = h.open(info("r"));
+    let tap = run_tap(&h, "r", 9);
+    let scope = tap.run_started(None);
+    let entry = RunEntry {
+        scope: Some(scope),
+        turn: Some(turn),
+        tap,
+    };
+    entry.wait(&RunCounts::default());
+    let kinds: Vec<_> = events_of(&h, "r").iter().map(|e| e.body.kind()).collect();
+    assert_eq!(
+        kinds,
+        ["turn.started", "run.started", "run.ended", "turn.ended"]
+    );
+    let evs = events_of(&h, "r");
+    assert!(matches!(&evs[2].body, EventBody::RunEnded { status, .. } if status == "waiting"));
+    assert!(matches!(
+        &evs[3].body,
+        EventBody::TurnEnded {
+            outcome: Outcome::Completed,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_dropped_run_entry_closes_run_then_turn_as_cancelled() {
+    let h = hub();
+    let turn = h.open(info("r"));
+    let tap = run_tap(&h, "r", 9);
+    let scope = tap.run_started(None);
+    drop(RunEntry {
+        scope: Some(scope),
+        turn: Some(turn),
+        tap,
+    });
+    let kinds: Vec<_> = events_of(&h, "r").iter().map(|e| e.body.kind()).collect();
+    assert_eq!(
+        kinds,
+        ["turn.started", "run.started", "run.ended", "turn.ended"]
+    );
+}

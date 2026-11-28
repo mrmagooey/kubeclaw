@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use kubeclaw_store::agent_run::{RunCounts, RunStatus};
 use kubeclaw_store::PrincipalId;
 use tokio::sync::broadcast;
 use tokio::time::Instant;
@@ -26,7 +27,7 @@ pub use self::event::{
     summary_json, ConversationKind, EntryKind, EventBody, Outcome, RefusedBy, RunLabel,
     StoredEvent, ToolFinishedDetail, ToolStartedDetail, TurnSummary,
 };
-pub use self::tap::{ActivityTap, ModelCallScope};
+pub use self::tap::{ActivityTap, ModelCallScope, RunScope};
 use crate::turn::approval::ApprovalEvent;
 use crate::turn::{TurnContext, TurnDeps, TurnKind};
 
@@ -986,6 +987,85 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
         detail_allowed,
         members_allowed,
     })
+}
+
+/// How a run's end reads as its entry's `turn.ended` outcome: the run's own ending, with a run that stopped on its limits (iterations,
+/// context) still `completed` (it delivered a report).
+pub fn run_outcome(status: RunStatus) -> Outcome {
+    match status {
+        RunStatus::Failed => Outcome::Failed,
+        RunStatus::Cancelled => Outcome::Cancelled,
+        RunStatus::TimedOut => Outcome::TimedOut,
+        _ => Outcome::Completed,
+    }
+}
+
+/// The entry of a run that has one of its own (a capability-started or a background run, spec 4.2) with its run-tagged tap and the open
+/// `RunScope`. `end` publishes `run.ended` and then `turn.ended`; a drop without it closes both as cancelled (the scope first).
+pub struct RunEntry {
+    // Field order is drop order: `run.ended` precedes `turn.ended`.
+    scope: Option<RunScope>,
+    turn: Option<ActivityTurn>,
+    tap: ActivityTap,
+}
+
+impl RunEntry {
+    /// The tap of the run: its events carry the run's id and land in the run's entry.
+    pub fn tap(&self) -> &ActivityTap {
+        &self.tap
+    }
+
+    /// The run ended with `status`: `run.ended`, then `turn.ended` with the matching outcome.
+    pub fn end(mut self, status: RunStatus, counts: &RunCounts) {
+        if let Some(scope) = self.scope.take() {
+            scope.end(status, counts);
+        }
+        if let Some(turn) = self.turn.take() {
+            turn.end(run_outcome(status));
+        }
+    }
+
+    /// A background run parked on an approval (erratum E6): `run.ended{status:"waiting"}` last, and the entry ends `completed`. The
+    /// resumed execution opens a new entry.
+    pub fn wait(mut self, counts: &RunCounts) {
+        if let Some(scope) = self.scope.take() {
+            scope.end(RunStatus::Waiting, counts);
+        }
+        if let Some(turn) = self.turn.take() {
+            turn.end(Outcome::Completed);
+        }
+    }
+}
+
+/// Opens the entry of a run that has its own (`kind agent_run`, key `key`, parent `parent_turn_id`), registers the run in the hub's run
+/// index so its approvals route there, and publishes `run.started`. The owner, conversation and instance come from `ctx` (for a
+/// capability-started run the delegation's, for a background run the run row's). With the hub disabled it publishes nothing.
+pub async fn open_run_entry(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    key: String,
+    parent_turn_id: &str,
+    label: RunLabel,
+) -> RunEntry {
+    let hub = deps.turn_control.activity();
+    let turn = match open_info(deps, ctx).await {
+        Some(mut info) => {
+            info.turn_id = key;
+            info.kind = EntryKind::AgentRun;
+            info.parent_turn_id = Some(parent_turn_id.to_string());
+            info.run = Some(label.clone());
+            let turn = hub.open(info);
+            hub.register_run(label.id, turn.turn_id());
+            Some(turn)
+        }
+        None => None,
+    };
+    let tap = turn
+        .as_ref()
+        .map_or_else(ActivityTap::disabled, ActivityTurn::tap)
+        .for_run(label, None);
+    let scope = Some(tap.run_started(None));
+    RunEntry { scope, turn, tap }
 }
 
 #[cfg(test)]

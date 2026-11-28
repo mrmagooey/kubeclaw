@@ -125,21 +125,23 @@ impl ActivityTap {
         }
     }
 
-    /// `run.started` of this tap's run; nothing when the tap carries no run.
-    pub fn run_started(&self, parent_run_id: Option<Uuid>) {
-        if let Some(run) = &self.run {
-            self.publish(EventBody::RunStarted {
-                run: run.clone(),
-                parent_run_id,
-            });
+    /// Publishes `run.started` of this tap's run and returns the scope that closes it: `RunScope::end` publishes `run.ended`, and a scope
+    /// dropped without it (the parent's future was dropped) publishes `run.ended{status:"cancelled"}` with zero counts. A tap that carries
+    /// no run publishes nothing and returns an inert scope.
+    pub fn run_started(&self, parent_run_id: Option<Uuid>) -> RunScope {
+        let Some(run) = &self.run else {
+            return RunScope { tap: None };
+        };
+        self.publish(EventBody::RunStarted {
+            run: run.clone(),
+            parent_run_id,
+        });
+        RunScope {
+            tap: Some(self.clone()),
         }
     }
 
-    /// `run.ended` of this tap's run; nothing when the tap carries no run.
-    pub fn run_ended(&self, status: RunStatus, counts: &RunCounts) {
-        if self.run.is_none() {
-            return;
-        }
+    fn publish_run_ended(&self, status: RunStatus, counts: &RunCounts) {
         let n = |v: i32| u32::try_from(v).unwrap_or(0);
         let t = |v: i64| u64::try_from(v).unwrap_or(0);
         self.publish(EventBody::RunEnded {
@@ -164,6 +166,29 @@ impl ActivityTap {
             task_id,
             status: status.to_string(),
         });
+    }
+}
+
+/// An open run: `run.started` was published and `run.ended` is owed (spec 4.5, erratum E4).
+#[must_use = "dropping a RunScope publishes run.ended as cancelled"]
+pub struct RunScope {
+    tap: Option<ActivityTap>,
+}
+
+impl RunScope {
+    /// Publishes `run.ended` with the run's final status and counts. `RunStatus::Waiting` is a background run parked on an approval.
+    pub fn end(mut self, status: RunStatus, counts: &RunCounts) {
+        if let Some(tap) = self.tap.take() {
+            tap.publish_run_ended(status, counts);
+        }
+    }
+}
+
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        if let Some(tap) = self.tap.take() {
+            tap.publish_run_ended(RunStatus::Cancelled, &RunCounts::default());
+        }
     }
 }
 
