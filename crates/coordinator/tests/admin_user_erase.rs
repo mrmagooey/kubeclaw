@@ -351,6 +351,7 @@ async fn erase_removes_the_erased_list_and_keeps_the_tombstone() {
     assert_eq!(body["schedules_removed"], 1);
     assert_eq!(body["services_removed"], 1);
     assert_eq!(body["volumes_pending"], 0, "the managed-volume count is always reported");
+    assert_eq!(body["conversation_members_removed"], 0, "the roster-row count is always reported");
     assert_eq!(body["native_identity_scrubbed"], 1);
     assert_eq!(
         n(

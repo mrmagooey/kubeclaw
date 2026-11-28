@@ -521,6 +521,8 @@ async fn registered_frame(
 /// The features stored on the session: what the adapter declared, minus `approvals` where the scheme does not cover
 /// `Inbound.control` (docs/specs/2026-11-20-v2-structured-approvals.md, 3 and 4.4). Every other field is unchanged, including
 /// `reply_mode` and `tool_activity` as DECLARED (the effective values are `output::effective_output`'s, per turn).
+/// `roster` is likewise echoed as declared: whether a report is accepted is judged per frame (`activity::roster::handle_report`),
+/// so a `not_attested` instance stays distinguishable from a session that never declared it.
 fn effective_features(
     declared: kubeclaw_proto::channel::Features,
     verification: kubeclaw_store::Verification,
@@ -847,6 +849,23 @@ async fn handle_connection_body(
                                     device::handle_identity_event(&deps.pool, &instance_id, ev),
                                 )
                                 .await;
+                            }
+                            // Roster report (spec 10, E16): reserve-then-spawn like a retraction, so the report is ordered behind every
+                            // earlier Inbound's admission AND its conversation row (a first report may follow a group's first
+                            // message), and successive reports apply in arrival order. The read loop never blocks on it, and
+                            // the frame is not registered with `inflight`: it never sends on the session. Unbounded like
+                            // retractions (the slot chain serialises them). The not-declared check is a registry read, no DB call.
+                            Some(ChannelPayload::ConversationRoster(r)) => {
+                                let declared =
+                                    registry.session_declared_roster(&instance_id, session_id);
+                                let slot = gate.reserve();
+                                tokio::spawn(handle_roster(
+                                    deps.clone(),
+                                    instance_id.clone(),
+                                    declared,
+                                    r,
+                                    slot,
+                                ));
                             }
                             // Conversation context (spec 11): reserve-then-spawn like an Inbound. The slot keeps the frame behind every
                             // earlier Inbound's ADMISSION (it never overtakes the message it retracts at admission); whether that
@@ -1840,6 +1859,31 @@ async fn handle_retraction(deps: Arc<TurnDeps>, instance_id: String, r: MessageR
     drop(slot);
 }
 
+/// A `ConversationRoster` frame (E16): wait for the session's ordering turn, then for every earlier admitted Inbound to have
+/// ensured its conversation row (an Inbound releases its slot at admission, just BEFORE `run_accepted` creates the row), then
+/// apply the report. The 10 s bound covers the wait and the apply; a timeout or error is logged and never ends the session.
+/// The slot is held throughout, so later frames queue behind the report.
+async fn handle_roster(
+    deps: Arc<TurnDeps>,
+    instance_id: String,
+    declared: bool,
+    r: kubeclaw_proto::channel::ConversationRoster,
+    slot: gate::SeqSlot,
+) {
+    slot.wait_turn().await;
+    let applied = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        slot.wait_ensured().await;
+        crate::activity::roster::handle_report(&deps.pool, deps.turn_control.activity(), &instance_id, declared, r).await
+    })
+    .await;
+    match applied {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => tracing::warn!(error = %e, instance_id = %instance_id, "applying a conversation roster report failed"),
+        Err(_) => tracing::warn!(instance_id = %instance_id, "applying a conversation roster report timed out"),
+    }
+    drop(slot);
+}
+
 /// Task 10 fix (kept): wrapped in `catch_unwind`. If a panic happens after `accept` but
 /// before `run_turn` sends its `OutboundEnd`, the adapter would otherwise wait forever
 /// after its `OutboundStart`; `bound` says whether the turn is the sink's concern and, if
@@ -2256,6 +2300,8 @@ async fn handle_inbound_body(
             Seen::Proceed => {
                 accept(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
                 admitted.fire();
+                // E16: a roster behind this Inbound waits for `run_accepted` to ensure the conversation row.
+                let ensure = slot.begin_ensure();
                 drop(slot);
                 run_accepted(
                     &deps,
@@ -2265,6 +2311,7 @@ async fn handle_inbound_body(
                     conversation_ref,
                     m,
                     guard,
+                    Some(ensure),
                 )
                 .await;
             }
@@ -2366,6 +2413,7 @@ async fn handle_inbound_body(
                     .await;
                 }
                 Ok(guard) => {
+                    // A queued message ran behind a live turn of its conversation: the row exists already.
                     run_accepted(
                         &deps,
                         &sink,
@@ -2374,6 +2422,7 @@ async fn handle_inbound_body(
                         conversation_ref,
                         m,
                         guard,
+                        None,
                     )
                     .await;
                 }
@@ -2413,6 +2462,7 @@ async fn release_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>)
 /// until it returns (the guard is dropped last: after `on_turn_post` and the live-turn
 /// guard). The dedupe-key lifetime rules of M2d (a pre-turn failure releases the key; a
 /// turn that has started never does) are unchanged.
+#[allow(clippy::too_many_arguments)]
 async fn run_accepted(
     deps: &Arc<TurnDeps>,
     sink: &RegistryOutboundSink,
@@ -2421,8 +2471,11 @@ async fn run_accepted(
     conversation_ref: String,
     m: Accepted,
     guard: SlotGuard,
+    ensure: Option<gate::EnsureToken>,
 ) {
     let _slot = guard;
+    // Dropped as soon as the conversation row is ensured (or on any early return / unwind): see `handle_roster`.
+    let mut ensure = ensure;
     // Only this admitted-message path creates a conversation; originated turns (schedules, task deliveries) use the
     // non-creating `load_conversation` (spec D44) and can never produce a NULL-owner re-creation.
     let conversation = match kubeclaw_store::conversation::claim_or_load(
@@ -2497,6 +2550,7 @@ async fn run_accepted(
             return;
         }
     };
+    drop(ensure.take());
     let ctx = TurnContext {
         started_via: None,
         kind: crate::turn::TurnKind::Inbound,

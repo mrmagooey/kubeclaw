@@ -1185,6 +1185,8 @@ pub struct EraseCounts {
     /// PVC names of the conversation's managed volumes, whose rows this erase moved to `erasing` (docs/specs/2026-11-26-v2-managed-volumes.md V10).
     /// Pending until the sweep confirms each PVC gone; a re-run returns the rows still present. Reported as `volumes_pending: <n>`.
     pub volumes_pending: Vec<String>,
+    /// `conversation_member` (roster) rows deleted with the conversation (docs/specs/2026-11-27-v2-activity.md E13).
+    pub conversation_members_removed: u64,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1490,6 +1492,12 @@ async fn erase_core(
 
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
+    let conversation_members_removed = sqlx::query("DELETE FROM conversation_member WHERE conversation_id = $1")
+        .bind(conv)
+        .execute(&mut *tx)
+        .await
+        .context("erase: delete roster rows")?
+        .rows_affected();
     sqlx::query("DELETE FROM conversation WHERE id = $1")
         .bind(conv)
         .execute(&mut *tx)
@@ -1518,6 +1526,7 @@ async fn erase_core(
         cancelled_approvals,
         warm_pods,
         volumes_pending,
+        conversation_members_removed,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.

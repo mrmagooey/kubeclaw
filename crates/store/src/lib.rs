@@ -24,6 +24,7 @@ pub mod link_code;
 pub mod output;
 pub mod principal_erase;
 pub mod rbac;
+pub mod roster;
 pub mod sandbox;
 pub mod registration_policy;
 pub mod registry;
@@ -87,6 +88,26 @@ pub async fn resolve_principal(
         .fetch_optional(pool)
         .await?;
     Ok(row.map(PrincipalId))
+}
+
+/// Batch form of [`resolve_principal`] for one provider: the distinct principals the given subjects resolve to. Unknown subjects,
+/// `needs_relink` identities and non-human users resolve to nothing. Order is unspecified. The predicate MUST stay identical to
+/// `resolve_principal`'s (the `resolve_principals_matches_resolve_principal` test is the guard).
+pub async fn resolve_principals(
+    pool: &PgPool,
+    provider: &str,
+    subjects: &[String],
+) -> anyhow::Result<Vec<PrincipalId>> {
+    let rows: Vec<uuid::Uuid> = sqlx::query_scalar(
+        r#"SELECT DISTINCT i.user_id FROM identity i JOIN "user" u ON u.id = i.user_id
+           WHERE i.provider = $1 AND i.subject = ANY($2) AND u.kind = 'human'
+             AND NOT i.needs_relink"#,
+    )
+    .bind(provider)
+    .bind(subjects)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(PrincipalId).collect())
 }
 
 /// A channel manifest's declared verification scheme (risk 13, M2d spec

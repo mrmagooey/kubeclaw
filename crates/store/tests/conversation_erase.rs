@@ -727,3 +727,34 @@ async fn plain_conversation_delete_cascades_the_group_and_cancels_running_member
     let completed_gid: Option<Uuid> = sqlx::query_scalar("SELECT group_id FROM task WHERE id = $1").bind(ids[1].0).fetch_one(&pool).await.unwrap();
     assert_eq!(completed_gid, None, "the completed member leaves the deleted group too");
 }
+
+#[tokio::test]
+async fn erase_counts_and_removes_roster_rows() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let u1 = insert_user(&pool, "m1").await;
+    let u2 = insert_user(&pool, "m2").await;
+    let doomed = load_or_create_conversation(&pool, "c1", "doomed").await.unwrap().0;
+    let other = load_or_create_conversation(&pool, "c1", "other").await.unwrap().0;
+    for (conv, u) in [(doomed, u1), (doomed, u2), (other, u1)] {
+        sqlx::query("INSERT INTO conversation_member (conversation_id, principal, reported_at) VALUES ($1, $2, now())")
+            .bind(conv)
+            .bind(u)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let c = erase(&pool, "c1", "doomed").await.unwrap().expect("erased");
+    assert_eq!(c.conversation_members_removed, 2);
+    assert_eq!(count(&pool, &format!("SELECT count(*) FROM conversation_member WHERE conversation_id = '{doomed}'")).await, 0);
+    assert_eq!(count(&pool, &format!("SELECT count(*) FROM conversation_member WHERE conversation_id = '{other}'")).await, 1);
+    assert!(erase(&pool, "c1", "doomed").await.unwrap().is_none());
+}
+
+async fn insert_user(pool: &PgPool, name: &str) -> Uuid {
+    sqlx::query_scalar(r#"INSERT INTO "user" (username, status) VALUES ($1, 'active') RETURNING id"#)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}

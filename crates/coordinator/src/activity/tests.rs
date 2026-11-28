@@ -933,3 +933,34 @@ fn inert_guard_of_a_duplicate_open_yields_a_disabled_tap() {
     assert_eq!(events_of(&h, "a").len(), 1, "only turn.started");
     drop(first);
 }
+
+#[test]
+fn roster_changed_reaches_subscribers_and_never_blocks() {
+    let hub = hub();
+    // No subscriber: no panic.
+    hub.notify_roster_changed(Uuid::from_u128(1));
+    let mut rx = hub.subscribe_roster();
+    hub.notify_roster_changed(Uuid::from_u128(2));
+    assert_eq!(rx.try_recv().unwrap(), Uuid::from_u128(2));
+    // A slow subscriber lags (reported as `Lagged`); the sender never blocks.
+    for n in 0..100u128 {
+        hub.notify_roster_changed(Uuid::from_u128(n));
+    }
+    assert!(matches!(
+        rx.try_recv(),
+        Err(TryRecvError::Lagged(_))
+    ));
+    // A disabled hub still carries the bus.
+    let off = ActivityHub::new(ActivityConfig {
+        enabled: false,
+        ..ActivityConfig::default()
+    });
+    let mut rx = off.subscribe_roster();
+    off.notify_roster_changed(Uuid::from_u128(7));
+    assert_eq!(rx.try_recv().unwrap(), Uuid::from_u128(7));
+}
+
+#[test]
+fn render_includes_roster_counters() {
+    assert!(render().contains("kubeclaw_roster_reports_total"));
+}

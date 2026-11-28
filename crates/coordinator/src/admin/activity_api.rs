@@ -155,6 +155,23 @@ async fn reader(state: &AdminState, headers: &HeaderMap) -> Result<(PrincipalId,
     Ok((principal, Reader { principal, admin, members }))
 }
 
+/// Reloads the reader's roster member set from the member source (an error is an empty set, logged as `reader` does). Returns whether
+/// the set changed. Never touches the credential: a revoked session still ends only at a keepalive.
+async fn reload_members(state: &AdminState, principal: PrincipalId, reader: &mut Reader) -> bool {
+    let members = match state.member_source.members_of(principal).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!(error = %e, "activity API roster lookup failed; the caller has no member access");
+            Default::default()
+        }
+    };
+    if members == reader.members {
+        return false;
+    }
+    reader.members = members;
+    true
+}
+
 /// A non-owner admin first receiving an entry at detail: the hub records it and one `authz_audit` row is written (spec 6.1). A failed
 /// write is logged and the read is still served.
 async fn audit_detail(state: &AdminState, turn_id: &str, admin: PrincipalId) {
@@ -332,6 +349,9 @@ async fn events_route(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
     ensure_enabled(&state)?;
+    // Subscribe before reading anything (the reader loads the member set), so nothing published in between is missed.
+    let mut rx = state.turns.activity().subscribe();
+    let mut roster_rx = state.turns.activity().subscribe_roster();
     let (principal, mut reader) = reader(&state, &headers).await?;
     let q: EventsQuery = parse_query(raw)?;
     let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
@@ -341,8 +361,6 @@ async fn events_route(
             "too many activity event streams are open",
         )
     })?;
-    // Subscribe before reading anything, so nothing published in between is missed.
-    let mut rx = state.turns.activity().subscribe();
     let turn = q.turn;
     let start = start_for(&state, &headers, &reader, turn.as_deref());
     let keepalive = state.approval_keepalive;
@@ -373,8 +391,20 @@ async fn events_route(
             }
         }
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+        let mut roster_open = true;
         loop {
             tokio::select! {
+                r = roster_rx.recv(), if roster_open => match r {
+                    // A lagged receiver missed some conversation ids: reloading the whole set covers any of them.
+                    Ok(_) | Err(RecvError::Lagged(_)) => {
+                        if reload_members(&state, principal, &mut reader).await {
+                            let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
+                            high_water = hw;
+                            yield Ok(frame);
+                        }
+                    }
+                    Err(RecvError::Closed) => roster_open = false,
+                },
                 msg = rx.recv() => match msg {
                     Ok(p) => {
                         if turn.as_deref().is_some_and(|t| t != p.meta.turn_id) {
@@ -409,8 +439,12 @@ async fn events_route(
                     Err(RecvError::Closed) => break,
                 },
                 _ = tick.tick() => {
+                    let mut members_changed = false;
                     match self::reader(&state, &headers).await {
-                        Ok((_, fresh)) => reader = fresh,
+                        Ok((_, fresh)) => {
+                            members_changed = fresh.members != reader.members;
+                            reader = fresh;
+                        }
                         // Only a failed authentication ends the stream; a grants or database failure keeps the last reader.
                         Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
                             yield Ok(sse_event("session_expired", &json!({})));
@@ -421,6 +455,11 @@ async fn events_route(
                         }
                     }
                     yield Ok(Event::default().comment("keepalive"));
+                    if members_changed {
+                        let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
+                        high_water = hw;
+                        yield Ok(frame);
+                    }
                 }
             }
         }

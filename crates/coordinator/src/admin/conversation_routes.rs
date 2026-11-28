@@ -148,7 +148,9 @@ pub async fn delete_conversation_route(
                 crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
                 crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
             }
-            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, "admin conversation erase");
+            // The erased conversation's roster members lose their activity access now, not at the next keepalive.
+            state.turns.activity().notify_roster_changed(c.conversation_id);
+            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)
         }
         None => Err(not_found()),

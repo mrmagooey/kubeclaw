@@ -125,6 +125,8 @@ message Features {
   // Echoed in `Registered.effective_features` as in force at Register for a direct conversation (UNSPECIFIED when none); per-turn
   // values are authoritative. See docs/specs/2026-11-27-v2-thinking.md, T6.
   ThinkingLevel thinking = 15;
+  // Declare only if you send `ConversationRoster` frames; informational otherwise (docs/specs/2026-11-27-v2-activity.md section 10).
+  bool roster = 16;
 }
 
 // Whether thinking is streamed. THINKING_UNSPECIFIED means none.
@@ -336,7 +338,16 @@ message ChannelMsg {
     Error error = 4;
     IdentityEvent identity_event = 5;
     MessageRetracted message_retracted = 6;
+    ConversationRoster conversation_roster = 7;
   }
+}
+
+// The adapter's current member list of a GROUP conversation (docs/specs/2026-11-27-v2-activity.md section 10). Optional: ignored (and counted)
+// unless the session declared `Features.roster`, the instance is `adapter_attested` with `group_policy: members`, and the conversation exists
+// and is a group. A report never creates a conversation; each report replaces the previous member list.
+message ConversationRoster {
+  string conversation_ref = 1;
+  repeated string native_identities = 2;
 }
 
 // Where an `OutboundStart` came from.

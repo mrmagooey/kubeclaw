@@ -208,10 +208,11 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 
 ```json
 {"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
- "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2, "volumes_pending": 0}
+ "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2, "volumes_pending": 0,
+ "conversation_members_removed": 3}
 ```
 
-`volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
+`conversation_members_removed` is the number of conversation roster rows of the user that the erase deleted (INSTALL "Operating activity"); the rows are removed at once and an open stream of the erased user ends within one keepalive (15 s). `volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
 
 | Status | `code` | When |
 |---|---|---|
@@ -556,7 +557,7 @@ deliver; by exposure `narrated` > `final` > `summary`), `reply_default` (what an
 `thinking_max` (`none` default, `stream`: whether the model's thinking may be streamed live to an adapter that declares `thinking`; it only has an effect when the coordinator runs with `KUBECLAW_THINKING_BUDGET_TOKENS`, INSTALL "Operating thinking", and never on an instance whose verification is `none` or on a reply-hook-covered turn) and
 `thinking_in_groups` (boolean, default `false`: whether thinking may be streamed for a conversation not recorded as direct; thinking can quote the system prompt, tool results and other participants' messages),
 `activity_detail` (boolean, default `false`: whether the [Activity](#activity) API shows tool arguments, results and rationale of this instance's turns to the turn's owner and to admins; INSTALL "Operating activity") and
-`activity_members` (boolean, default `false`: whether roster members may watch turns in this instance's group conversations at status level; it only has an effect where a conversation roster is accepted, which needs `adapter_attested` with `group_policy: members`). Both must be booleans on a `PUT` (unknown keys are still refused); a stored value that is absent or not a boolean reads as `false`.
+`activity_members` (boolean, default `false`: whether roster members may watch turns in this instance's group conversations at status level; it has an effect only on an `adapter_attested` instance with `group_policy: members` whose adapter reports conversation rosters). Both must be booleans on a `PUT` (unknown keys are still refused); a stored value that is absent or not a boolean reads as `false`.
 `output` is a full replace like the rest of the body (absent or `null` = `{}` = every default = today's behaviour, with the warning `output was omitted: the stored output settings were reset to the defaults ...` when the stored value was not already the defaults). A stored value that cannot be understood (manual edit or downgrade) is read fail closed (unknown level: `summary` / `none` / `false`; not an object: the most restrictive settings) and logged at error, is read on every turn and every
 `History` request (a change applies to the next one), and is returned by GET and LIST with every key filled in. A change is audited as an
 `admin` row on `channel_instance:<id>:output`. A `PUT` leaving `tool_activity_max: detail` with `detail_in_groups: true` carries the warning
@@ -948,8 +949,11 @@ is the message store and `authz_audit`.
   activity"): `on_tool_result` guards vet results only, so `arguments_json` (the arguments after any `on_tool_call` rewrite, before the result) can be shaped only by an `on_tool_call` rewrite.
   An instance without `output.activity_detail` never has detail stored. `approval_id` is shown only to the owner. A non-owner admin who first receives a turn at `detail` (on any route) causes one `authz_audit` row (verb `read`, resource `activity:turn:<turn_id>`,
   decision `allow`, via `admin`); later deliveries of that turn to that admin write none. A failed audit insert is logged, the read is still served and the row is retried at the next delivery.
-  Status-level reads by admins are not audited. Conversation roster members come from the roster source; an error looking it up means no member access for that read (fail closed). Cycle C1 ships no
-  roster, so `activity_members` has no effect until conversation rosters are accepted.
+  Status-level reads by admins are not audited. Conversation roster members come from the rosters adapters report (channel adapter guide section 6d): a report is believed for `KUBECLAW_ROSTER_MAX_AGE_SECS`
+  (default 1800 s) after it arrives, and only on an `adapter_attested` instance with `group_policy: members`; an error looking it up means no member access for that read (fail closed). A member sees the turns of the
+  conversation that started before they joined (access is decided at read time, not at the turn's start), and sees the tool name of a pending approval in a turn they did not start (never its `approval_id`).
+  The stream reloads membership on a roster change and at each keepalive, and sends a fresh `snapshot` when the viewer's set of visible turns changed. A member removed by an adapter report loses access at once;
+  worst case, an adapter that stops reporting leaves its members in place for `KUBECLAW_ROSTER_MAX_AGE_SECS`.
 
 ### GET /v1/activity/turns
 
