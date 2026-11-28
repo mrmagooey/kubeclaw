@@ -392,8 +392,9 @@ impl ActivityHub {
         })
     }
 
-    #[cfg(test)]
-    fn with_limits(cfg: ActivityConfig, events: usize, entries: usize, bytes: usize) -> Arc<Self> {
+    /// Test support: a hub with explicit per-entry event, entry and byte bounds.
+    #[doc(hidden)]
+    pub fn with_limits(cfg: ActivityConfig, events: usize, entries: usize, bytes: usize) -> Arc<Self> {
         Self::build(
             cfg,
             Limits {
@@ -404,8 +405,9 @@ impl ActivityHub {
         )
     }
 
-    #[cfg(test)]
-    fn with_broadcast_capacity(cfg: ActivityConfig, capacity: usize) -> Arc<Self> {
+    /// Test support: a hub with a tiny broadcast channel, so a slow receiver lags.
+    #[doc(hidden)]
+    pub fn with_broadcast_capacity(cfg: ActivityConfig, capacity: usize) -> Arc<Self> {
         Self::build_with_capacity(cfg, Limits::default(), capacity)
     }
 
@@ -805,23 +807,39 @@ impl ActivityHub {
         conversation: Option<Uuid>,
         turn: Option<&str>,
     ) -> Vec<TurnSummary> {
+        self.snapshot(r, conversation, turn)
+            .1
+            .into_iter()
+            .map(|(s, _)| s)
+            .collect()
+    }
+
+    /// `visible_summaries` with whether the reader owns each entry, and the newest seq published when it was read (taken under the same
+    /// lock): every event with a seq at or below it is reflected in the summaries, so a stream that subscribed first skips those and
+    /// sends the rest.
+    pub fn snapshot(
+        &self,
+        r: &Reader,
+        conversation: Option<Uuid>,
+        turn: Option<&str>,
+    ) -> (u64, Vec<(TurnSummary, bool)>) {
         self.with_state(|st| {
-            let mut v: Vec<TurnSummary> = st
+            let mut v: Vec<(TurnSummary, bool)> = st
                 .entries
                 .values()
                 .filter(|e| {
                     conversation.is_none_or(|c| e.meta.conversation_id == c)
                         && turn.is_none_or(|t| e.meta.turn_id == t)
                 })
-                .filter_map(|e| level_for(r, &e.meta).map(|l| e.summary(l)))
+                .filter_map(|e| level_for(r, &e.meta).map(|l| (e.summary(l), r.is_owner(&e.meta))))
                 .collect();
-            v.sort_by(|a, b| {
+            v.sort_by(|(a, _), (b, _)| {
                 a.ended
                     .cmp(&b.ended)
                     .then(b.started_at.cmp(&a.started_at))
                     .then(a.turn_id.cmp(&b.turn_id))
             });
-            v
+            (st.last_seq, v)
         })
     }
 

@@ -26,6 +26,7 @@ use crate::channel::registry::ConnectionRegistry;
 
 mod agent_routes;
 mod api_key_routes;
+pub mod activity_api;
 pub mod approval_api;
 mod approval_routes;
 mod audit_routes;
@@ -391,6 +392,10 @@ pub struct AdminState {
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
     /// Open `GET /v1/approvals/events` streams, capped per process and per principal.
     pub approval_streams: approval_api::ApprovalStreams,
+    /// Open `GET /v1/activity/events` streams, capped per process and per principal (counted apart from the approvals streams).
+    pub activity_streams: activity_api::ActivityStreams,
+    /// The conversations a principal is a roster member of, for the activity API's member level (spec 6.1).
+    pub member_source: Arc<dyn crate::activity::access::MemberSource>,
     /// How often an approvals stream sends a keepalive and re-checks its credential (spec section 4.5).
     pub approval_keepalive: Duration,
     /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
@@ -444,6 +449,8 @@ impl AdminState {
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
+            activity_streams: activity_api::ActivityStreams::default(),
+            member_source: Arc::new(crate::activity::access::NoMembers),
             approval_keepalive: approval_api::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
             agent_limits,
@@ -465,6 +472,18 @@ impl AdminState {
     /// Test-only: replaces the approvals stream caps (production: 64 per process, 4 per principal).
     pub fn with_approval_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
         self.approval_streams = approval_api::ApprovalStreams::with_caps(global, per_principal);
+        self
+    }
+
+    /// Test-only: replaces the activity stream caps (production: 64 per process, 4 per principal).
+    pub fn with_activity_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
+        self.activity_streams = activity_api::ActivityStreams::with_caps(global, per_principal);
+        self
+    }
+
+    /// The roster source of the activity API's member level (the default knows no members).
+    pub fn with_member_source(mut self, source: Arc<dyn crate::activity::access::MemberSource>) -> Self {
+        self.member_source = source;
         self
     }
 
@@ -562,7 +581,9 @@ impl AdminState {
 pub fn router(state: Arc<AdminState>) -> Router {
     let request_timeout = state.request_timeout;
     // The event stream is long-lived by design, so it is merged outside the whole-request timeout.
-    let streams = approval_api::stream_routes().with_state(state.clone());
+    let streams = approval_api::stream_routes()
+        .merge(activity_api::stream_routes())
+        .with_state(state.clone());
     router_routes()
         .layer(axum::middleware::from_fn_with_state(
             request_timeout,
@@ -616,6 +637,7 @@ fn router_routes() -> Router<Arc<AdminState>> {
                 .put(registration_routes::put_registration_route),
         )
         .merge(approval_api::routes())
+        .merge(activity_api::routes())
         .route("/admin/whoami", get(whoami))
         .route(
             "/admin/identities",

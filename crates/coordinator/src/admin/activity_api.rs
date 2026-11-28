@@ -1,0 +1,412 @@
+//! The user activity API on the admin listener (docs/specs/2026-11-27-v2-activity.md section 6): `GET /v1/activity/turns`,
+//! `GET /v1/activity/turns/:turn_id` and the `GET /v1/activity/events` stream. The credential is a session token (an API key is
+//! refused); what a caller sees of an entry is decided per read by `activity::access::level_for`.
+
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::sse::{Event, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use kubeclaw_policy::Verb;
+use kubeclaw_store::PrincipalId;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
+use uuid::Uuid;
+
+use super::error::AdminError;
+use super::pagination::AdminQuery;
+use super::{authenticated_principal_with_kind, AdminState, Credential};
+use crate::activity::access::{level_for, Level, Reader};
+use crate::activity::event::{project, summary_json};
+use crate::activity::{EntryMeta, PublishedItem, Replay, StoredEvent};
+
+/// Event streams open at once in this process.
+pub const MAX_STREAMS: usize = 64;
+/// Event streams open at once for one principal.
+pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
+/// The most entries one list answers with.
+const MAX_LIMIT: u32 = 100;
+const DEFAULT_LIMIT: u32 = 50;
+
+/// The list and get routes (inside the listener's request timeout).
+pub fn routes() -> Router<Arc<AdminState>> {
+    Router::new()
+        .route("/v1/activity/turns", get(list_route))
+        .route("/v1/activity/turns/:turn_id", get(get_route))
+}
+
+/// The event stream route, merged outside the request timeout.
+pub fn stream_routes() -> Router<Arc<AdminState>> {
+    Router::new().route("/v1/activity/events", get(events_route))
+}
+
+/// Counts open event streams, in total and per principal.
+#[derive(Clone)]
+pub struct ActivityStreams {
+    inner: Arc<StreamsInner>,
+}
+
+struct StreamsInner {
+    global_cap: usize,
+    per_principal_cap: usize,
+    open: Mutex<(usize, HashMap<Uuid, usize>)>,
+}
+
+impl Default for ActivityStreams {
+    fn default() -> Self {
+        Self::with_caps(MAX_STREAMS, MAX_STREAMS_PER_PRINCIPAL)
+    }
+}
+
+impl ActivityStreams {
+    pub fn with_caps(global: usize, per_principal: usize) -> Self {
+        Self {
+            inner: Arc::new(StreamsInner {
+                global_cap: global,
+                per_principal_cap: per_principal,
+                open: Mutex::new((0, HashMap::new())),
+            }),
+        }
+    }
+
+    /// A permit for one more stream, or `None` at either cap.
+    fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
+        let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = open.1.get(&principal.0).copied().unwrap_or(0);
+        if open.0 >= self.inner.global_cap || mine >= self.inner.per_principal_cap {
+            return None;
+        }
+        open.0 += 1;
+        open.1.insert(principal.0, mine + 1);
+        Some(StreamPermit {
+            inner: self.inner.clone(),
+            principal: principal.0,
+        })
+    }
+}
+
+/// Held by a stream for its whole life; dropping it frees the slot.
+struct StreamPermit {
+    inner: Arc<StreamsInner>,
+    principal: Uuid,
+}
+
+impl Drop for StreamPermit {
+    fn drop(&mut self) {
+        let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
+        open.0 = open.0.saturating_sub(1);
+        if let Some(n) = open.1.get_mut(&self.principal) {
+            *n -= 1;
+            if *n == 0 {
+                open.1.remove(&self.principal);
+            }
+        }
+    }
+}
+
+/// 404 `activity_disabled` while the hub is off, before any authentication.
+fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
+    if state.turns.activity().enabled() {
+        Ok(())
+    } else {
+        Err(AdminError::new(
+            StatusCode::NOT_FOUND,
+            "activity_disabled",
+            "the activity view is disabled",
+        ))
+    }
+}
+
+/// Authenticates the caller (a session; never an API key; never the anonymous principal) and loads what a level decision needs:
+/// the admin flag (Read on `admin:turns`, no audit) and the roster member set (an error there is an empty set, fail closed).
+async fn reader(state: &AdminState, headers: &HeaderMap) -> Result<(PrincipalId, Reader), AdminError> {
+    let (principal, credential) = authenticated_principal_with_kind(state, headers).await?;
+    if matches!(credential, Credential::ApiKey { .. }) {
+        return Err(AdminError::forbidden_because(
+            "session_required",
+            "the activity API needs a login session, not an API key",
+        ));
+    }
+    if principal.0 == kubeclaw_store::ANONYMOUS_PRINCIPAL {
+        return Err(AdminError::unauthorized());
+    }
+    let admin = state
+        .policy
+        .effective_grants(principal)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "activity API grant lookup failed");
+            AdminError::internal()
+        })?
+        .allows(Verb::Read, "admin:turns");
+    let members = match state.member_source.members_of(principal).await {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::error!(error = %e, "activity API roster lookup failed; the caller has no member access");
+            Default::default()
+        }
+    };
+    Ok((principal, Reader { principal, admin, members }))
+}
+
+/// A non-owner admin first receiving an entry at detail: the hub records it and one `authz_audit` row is written (spec 6.1). A failed
+/// write is logged and the read is still served.
+async fn audit_detail(state: &AdminState, turn_id: &str, admin: PrincipalId) {
+    if !state.turns.activity().first_detail_by(turn_id, admin) {
+        return;
+    }
+    if let Err(e) = kubeclaw_store::audit::insert_audit(
+        &state.pool,
+        admin.0,
+        "read",
+        &format!("activity:turn:{turn_id}"),
+        "allow",
+        "activity detail read",
+        Some("admin"),
+    )
+    .await
+    {
+        tracing::error!(error = %e, turn_id, "writing the activity detail audit row failed");
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListQuery {
+    limit: Option<u32>,
+    conversation: Option<String>,
+}
+
+/// `GET /v1/activity/turns`: the caller's visible entries, live first, then newest first.
+async fn list_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminQuery(q): AdminQuery<ListQuery>,
+) -> Result<Json<Value>, AdminError> {
+    ensure_enabled(&state)?;
+    let (_, reader) = reader(&state, &headers).await?;
+    let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
+    if !(1..=MAX_LIMIT).contains(&limit) {
+        return Err(AdminError::bad_request("invalid_limit", "limit must be between 1 and 100").with_field("limit"));
+    }
+    let conversation = match q.conversation.as_deref() {
+        None => None,
+        Some(c) => Some(Uuid::parse_str(c).map_err(|_| {
+            AdminError::bad_request("invalid_conversation", "conversation must be a UUID").with_field("conversation")
+        })?),
+    };
+    let hub = state.turns.activity();
+    let items: Vec<Value> = hub
+        .visible_summaries(&reader, conversation, None)
+        .iter()
+        .take(limit as usize)
+        .map(summary_json)
+        .collect();
+    Ok(Json(json!({ "epoch": hub.epoch(), "items": items })))
+}
+
+/// The one answer for an unknown entry and an entry the caller cannot see.
+fn no_such_turn() -> AdminError {
+    AdminError::not_found("no such turn")
+}
+
+/// `GET /v1/activity/turns/:turn_id`: the entry's summary and its buffered events at the caller's level, oldest first.
+async fn get_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Path(turn_id): Path<String>,
+) -> Result<Json<Value>, AdminError> {
+    ensure_enabled(&state)?;
+    let (principal, reader) = reader(&state, &headers).await?;
+    let hub = state.turns.activity();
+    let view = hub.turn_view(&reader, &turn_id).ok_or_else(no_such_turn)?;
+    let level = view.summary.level;
+    let events: Vec<Value> = view
+        .events
+        .iter()
+        .map(|e| project(e, hub.epoch(), level, view.is_owner))
+        .collect();
+    let body = json!({
+        "epoch": hub.epoch(),
+        "turn": summary_json(&view.summary),
+        "events": events,
+        "dropped": view.dropped,
+    });
+    if level == Level::Detail && !view.is_owner {
+        audit_detail(&state, &turn_id, principal).await;
+    }
+    Ok(Json(body))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EventsQuery {
+    turn: Option<String>,
+}
+
+fn sse_event(name: &str, data: &Value) -> Event {
+    Event::default().event(name).data(data.to_string())
+}
+
+fn reset(reason: &str) -> Event {
+    sse_event("reset", &json!({ "reason": reason }))
+}
+
+/// A stored event as its SSE frame, projected for the reader's level.
+fn event_frame(epoch: &str, ev: &StoredEvent, level: Level, is_owner: bool) -> Event {
+    Event::default()
+        .id(format!("{epoch}-{}", ev.seq))
+        .event(ev.body.kind())
+        .data(project(ev, epoch, level, is_owner).to_string())
+}
+
+/// How a stream starts: replaying buffered events (with the seq the client has now seen up to), or a snapshot (after a `reset` with
+/// this reason when the client's `Last-Event-ID` could not be honoured).
+enum Start {
+    Replay(Vec<(Arc<EntryMeta>, StoredEvent)>, u64),
+    Snapshot(Option<&'static str>),
+}
+
+/// Reads a `Last-Event-ID` (`<epoch>-<seq>`) against the hub: replay iff it has the current epoch and a replayable seq.
+fn start_for(state: &AdminState, headers: &HeaderMap, reader: &Reader, turn: Option<&str>) -> Start {
+    let Some(raw) = headers.get("last-event-id") else {
+        return Start::Snapshot(None);
+    };
+    let hub = state.turns.activity();
+    let Some((epoch, seq)) = raw.to_str().ok().and_then(|v| v.rsplit_once('-')) else {
+        return Start::Snapshot(Some("malformed"));
+    };
+    if epoch != hub.epoch() {
+        return Start::Snapshot(Some("epoch"));
+    }
+    let Ok(after) = seq.parse::<u64>() else {
+        return Start::Snapshot(Some("malformed"));
+    };
+    match hub.replay_after(reader, after, turn) {
+        Replay::Events(events) => {
+            let high_water = events.iter().map(|(_, e)| e.seq).max().unwrap_or(0).max(after);
+            Start::Replay(events, high_water)
+        }
+        Replay::TooOld => Start::Snapshot(Some("expired")),
+        Replay::Future => Start::Snapshot(Some("malformed")),
+    }
+}
+
+/// The `snapshot` frame for the reader and the seq it reflects. Entries first shown at detail to a non-owner admin are audited.
+async fn snapshot_frame(state: &AdminState, reader: &Reader, turn: Option<&str>) -> (u64, Event) {
+    let hub = state.turns.activity();
+    let (high_water, entries) = hub.snapshot(reader, None, turn);
+    for (s, owner) in &entries {
+        if s.level == Level::Detail && !owner {
+            audit_detail(state, &s.turn_id, reader.principal).await;
+        }
+    }
+    let items: Vec<Value> = entries.iter().map(|(s, _)| summary_json(s)).collect();
+    (high_water, sse_event("snapshot", &json!({ "epoch": hub.epoch(), "items": items })))
+}
+
+/// `GET /v1/activity/events`: a `snapshot` (or, with a usable `Last-Event-ID`, the missed events), then every event of an entry
+/// visible to the caller. The credential and the caller's levels are re-checked at every keepalive; the stream ends with
+/// `session_expired` when the credential fails.
+async fn events_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    AdminQuery(q): AdminQuery<EventsQuery>,
+) -> Result<Response, AdminError> {
+    ensure_enabled(&state)?;
+    let (principal, mut reader) = reader(&state, &headers).await?;
+    let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
+        AdminError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too_many_streams",
+            "too many activity event streams are open",
+        )
+    })?;
+    // Subscribe before reading anything, so nothing published in between is missed.
+    let mut rx = state.turns.activity().subscribe();
+    let turn = q.turn;
+    let start = start_for(&state, &headers, &reader, turn.as_deref());
+    let keepalive = state.approval_keepalive;
+    let stream = async_stream::stream! {
+        let _permit = permit;
+        let hub = state.turns.activity().clone();
+        // Events at or below this seq were replayed, or are reflected in the snapshot just sent.
+        let mut high_water;
+        match start {
+            Start::Replay(events, hw) => {
+                high_water = hw;
+                for (meta, ev) in events {
+                    let Some(level) = level_for(&reader, &meta) else { continue };
+                    let owner = reader.is_owner(&meta);
+                    if level == Level::Detail && !owner {
+                        audit_detail(&state, &meta.turn_id, principal).await;
+                    }
+                    yield Ok::<_, Infallible>(event_frame(hub.epoch(), &ev, level, owner));
+                }
+            }
+            Start::Snapshot(reason) => {
+                if let Some(reason) = reason {
+                    yield Ok(reset(reason));
+                }
+                let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
+                high_water = hw;
+                yield Ok(frame);
+            }
+        }
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + keepalive, keepalive);
+        loop {
+            tokio::select! {
+                msg = rx.recv() => match msg {
+                    Ok(p) => {
+                        if turn.as_deref().is_some_and(|t| t != p.meta.turn_id) {
+                            continue;
+                        }
+                        let Some(level) = level_for(&reader, &p.meta) else { continue };
+                        match &p.item {
+                            PublishedItem::Event(ev) => {
+                                if ev.seq <= high_water {
+                                    continue;
+                                }
+                                let owner = reader.is_owner(&p.meta);
+                                if level == Level::Detail && !owner {
+                                    audit_detail(&state, &p.meta.turn_id, principal).await;
+                                }
+                                yield Ok(event_frame(hub.epoch(), ev, level, owner));
+                            }
+                            PublishedItem::Dropped { count } => {
+                                yield Ok(sse_event("dropped", &json!({ "turn_id": p.meta.turn_id, "count": count })));
+                            }
+                            PublishedItem::Evicted => {
+                                yield Ok(sse_event("turn.evicted", &json!({ "turn_id": p.meta.turn_id })));
+                            }
+                        }
+                    }
+                    Err(RecvError::Lagged(_)) => {
+                        yield Ok(reset("lagged"));
+                        let (hw, frame) = snapshot_frame(&state, &reader, turn.as_deref()).await;
+                        high_water = hw;
+                        yield Ok(frame);
+                    }
+                    Err(RecvError::Closed) => break,
+                },
+                _ = tick.tick() => {
+                    match self::reader(&state, &headers).await {
+                        Ok((_, fresh)) => reader = fresh,
+                        Err(_) => {
+                            yield Ok(sse_event("session_expired", &json!({})));
+                            break;
+                        }
+                    }
+                    yield Ok(Event::default().comment("keepalive"));
+                }
+            }
+        }
+    };
+    Ok(Sse::new(stream).into_response())
+}
