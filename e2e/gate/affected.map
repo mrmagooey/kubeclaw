@@ -46,9 +46,9 @@ crates/coordinator/src/gateway/* capability capability_conformance capability_cr
 crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/task/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval task_complete_hook typed_tool_failures hook_notices task_progress_output task_join conversation_context subagents agent_run_approvals parked_approval_notices nested_agent_runs
 crates/coordinator/src/admin/approval_* structured_approvals tool_approval admin_api_keys admin_errors agent_run_approvals parked_approval_notices nested_agent_runs
-crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec warm_sandboxes
+crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec warm_sandboxes activity
 crates/coordinator/src/turn/rationale.rs structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs
-crates/coordinator/src/turn/mod.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/turn/mod.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes activity
 crates/coordinator/src/turn/tools.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/audit_routes.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
 crates/store/src/audit.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
@@ -141,7 +141,7 @@ crates/coordinator/src/turn/channel_output.rs thinking
 crates/coordinator/src/turn/mod.rs thinking
 crates/coordinator/src/channel/output.rs thinking
 crates/coordinator/src/channel/* thinking
-crates/store/src/output.rs thinking
+crates/store/src/output.rs thinking activity
 crates/proto/proto/kubeclaw/channel/v1/channel.proto thinking
 reference/channel-http/* thinking
 reference/fake-llm/* thinking
@@ -152,3 +152,5 @@ crates/coordinator/src/admin/* thinking
 crates/coordinator/src/turn/agent/* thinking
 crates/store/src/agent_profile.rs thinking
 crates/store/migrations/* thinking
+crates/coordinator/src/activity/* activity
+crates/coordinator/src/admin/activity_api.rs activity

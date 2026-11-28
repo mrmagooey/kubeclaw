@@ -3004,6 +3004,24 @@ Without the Operator, annotate the coordinator pod template and use the common `
 
 **CNI.** The port is protected only by NetworkPolicy. On a CNI that does not enforce NetworkPolicy (check with `deploy/reference/netpol-probe.yaml`) the port stays open to every pod in the cluster once the listener is on.
 
+## Operating activity
+
+The activity view (`GET /v1/activity/turns`, `GET /v1/activity/turns/:turn_id` and the `GET /v1/activity/events` stream on the admin listener, ADMIN-API "Activity") shows a signed-in user what their
+agent is doing right now and a few minutes back, and an admin holding Read on `admin:turns` what anyone's agent is doing. It needs nothing installed: it is on by default and keeps everything in the
+coordinator's memory.
+
+- **Switches.** `KUBECLAW_ACTIVITY=off` disables it (the routes answer 404 `activity_disabled`). `KUBECLAW_ACTIVITY_RETENTION_SECS` (60 to 3600, default 900) is how long an ended turn stays visible.
+- **What operators can see.** With the default per-instance setting a viewer sees the timeline of a turn: model calls, tool names, outcomes, approvals, subagent runs, background tasks and token counts.
+  `output.activity_detail: true` on a channel instance adds tool arguments, tool results and the sanitized rationale for the turn's owner and for admins; turn it on only where those people may read them.
+  `activity_members` (also under `output`) is reserved for conversation rosters (a later cycle) and has no effect now.
+- **Detail text is untrusted and unscrubbed.** Arguments, results and rationale are model and tool output, shown as they were after the `on_tool_result` guards ran (each cut at 4096 bytes). Nothing else removes
+  secrets from them: a tool that returns a token returns it here too. Redact with `on_tool_result` guards before enabling `activity_detail`, and render the text escaped in any client.
+- **Audit.** An admin who is not the owner first reading a turn at detail writes one `authz_audit` row (`activity:turn:<turn_id>`, verb `read`) per turn; reading at status level is not audited.
+- **Memory and failure.** The hub keeps at most 512 events per turn, 256 turns and about 32 MiB; under pressure ended turns go first, then the detail of the largest live turn is dropped. It cannot fail or
+  slow a turn. Watch `kubeclaw_activity_events_total` and `kubeclaw_activity_entries_over_cap_total` on the coordinator's metrics.
+- **One replica.** The buffers are per process: with more than one coordinator replica a user sees only the turns of the replica their request reaches, and a restart (or rollout) empties them; a streaming
+  client gets `reset` with `epoch` and a fresh snapshot after a restart.
+
 ## Operating subagents
 
 Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a model-and-tool loop the coordinator runs for it with a narrowed tool set and a private transcript, through `kubeclaw/run_agent` (foreground: the report is the tool result) and `kubeclaw/start_agent` (background: a task with source `agent`, delivered by the follow-up path and joinable with `kubeclaw/join_tasks`). The author-facing description is capability author guide section 5p; the routes are in `docs/ADMIN-API.md`, "Subagents". Requires migrations `0072_agent.sql` and `0073_agent_hardening.sql` (the latter adds `chain_depth` to `task` and `agent_run`; roll every coordinator before the tools are used) (tables `agent_profile` and `agent_run`, `authz_audit.agent_run_id`, the `agent_run` quota kind, the `agent` task source); roll every coordinator before granting the tools, because an older one does not know the table or the source.

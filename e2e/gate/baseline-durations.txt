@@ -137,3 +137,5 @@
 0.00 kube_context_pin 6
 0.00 secret_manifests_internal 3
 0.00 standing_probe_pods 9
+0.00 docs_activity 3
+47.56 activity 1
