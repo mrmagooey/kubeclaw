@@ -142,6 +142,7 @@ crates/coordinator/src/turn/mod.rs thinking
 crates/coordinator/src/channel/output.rs thinking
 crates/coordinator/src/channel/* thinking
 crates/store/src/output.rs thinking activity
+crates/store/src/roster.rs activity
 crates/proto/proto/kubeclaw/channel/v1/channel.proto thinking
 reference/channel-http/* thinking
 reference/fake-llm/* thinking

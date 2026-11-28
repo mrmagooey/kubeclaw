@@ -155,6 +155,7 @@ ignore any it receives anyway.
 | `reply_mode` | say how much of a turn's output you want in `OutboundEnd.text`: `NARRATED` (every model call's text, today's behaviour), `FINAL` (only the last call's text) or `SUMMARY` (a model-generated summary), declared as `reply_mode` (field 13) in `Features`; `FINAL` and `SUMMARY` send no `OutboundChunk` (section 6b) |
 | `thinking` | render `ThinkingDelta` frames (the model's thinking, live-only, untrusted text), declared as `thinking` (field 15) in `Features`; shown only when the operator allows it, on a verified instance, in a direct conversation (section 6c) |
 | `tool_activity` | render `ToolActivityEvent` frames: `STATUS` (tool names and outcomes) or `DETAIL` (also arguments and results), declared as `tool_activity` (field 14) in `Features`; the operator's cap and the clamps decide what you get (section 6b) |
+| `roster` | send `ConversationRoster` frames for group conversations, declared as `roster` (`Features.roster`, field 16, echoed in `Registered.effective_features`); optional, and ignored unless the instance is `adapter_attested` with `group_policy: members` (section 6d) |
 
 An old adapter that never heard of field 6 simply does not declare it.
 
@@ -636,6 +637,34 @@ model's thinking.
 The reference adapter `channel-http` declares it for the e2e suite (section 18: `KUBECLAW_CHANNEL_DECLARE_THINKING`) and renders each frame
 as an SSE `thinking` event whose `text` is a JSON string. The conformance advisory `thinking_feature_honoured` is described in section 9.
 
+## 6d. Conversation roster
+
+Spec: `docs/specs/2026-11-27-v2-activity.md` section 10. An adapter that knows who is in a group conversation may tell the coordinator, so
+that the operator can let those members watch the conversation's turns at status level (ADMIN-API "Activity", INSTALL "Operating activity").
+Declare `Features.roster` (field 16) at `Register` and send `ConversationRoster` (`ChannelMsg` field 7, oneof arm `conversation_roster`):
+`{conversation_ref, native_identities}`. It is optional: the frame is useful only on an `adapter_attested` instance whose `group_policy` is
+`members` (section 8, section 13), and `channel-http` and every other adapter that is not attested must never declare it.
+
+**Outcomes.** Every report is counted in `kubeclaw_roster_reports_total{outcome}`; only `ok` changes anything, and a report never creates a
+conversation. The outcomes are `ok`, `not_declared` (the session did not declare `Features.roster`), `not_attested` (the instance is not
+`adapter_attested`, or its `group_policy` is not `members`), `not_group` (the conversation is not recorded as a group), `no_conversation` (no
+conversation with that `conversation_ref` exists on the instance yet: send `Inbound` first), `too_large` (more than 1024 identities) and
+`invalid` (see the limits). A frame failing more than one rule is counted under the first of: declared, size, validity, attestation, group.
+
+**Limits.** At most 1024 identities per frame; each is 1 to 256 characters with no control character (the rule of `Inbound.native_identity`,
+section 3); duplicates collapse to one; an empty list is valid and means nobody. A frame with any invalid identity is refused whole.
+
+**Full replace.** Each accepted report replaces the conversation's previous list: send the complete current membership, and a member you leave
+out is removed. Identity strings are the same `native_identity` values you send on `Inbound`, resolved through `channel:<instance>`;
+identities that resolve to no known user are dropped and nothing is created for them, so a new member counts only once linked to a user.
+
+**When to send.** On connect for each group conversation you know, on every membership change, and at least every
+`KUBECLAW_ROSTER_MAX_AGE_SECS / 2` (default 900 s): the coordinator stops honouring a roster that is older than `KUBECLAW_ROSTER_MAX_AGE_SECS`
+(INSTALL), so an adapter that falls silent loses its members' access.
+
+**Trust.** What the adapter asserts is believed: a wrong roster gives a person status-level viewing of the conversation's turns (PROJECT-STATE
+risks 395-397). Report only what the platform itself says about membership.
+
 ## 7. Multiple sessions and routing
 
 An instance may have several live sessions (replicas, rolling updates). A reply to an Inbound goes to the session that sent that Inbound: every frame of that turn (Start, Chunks, Presence, End, including the flagged ones) targets it while it is live. Features are taken from the session that sent the Inbound (risk 148), so replicas of one instance should still declare the same features. If the session that sent the Inbound ends mid-turn, the Start and End go to the current session and the Chunks and Presence for the rest of that turn are dropped (they are live-only). Redact goes to the session that sent the Inbound (that session holds the stored copy), is live-only, and falls back to the current session if that session is gone. A duplicate Inbound is always answered, on the session the duplicate arrived on: with a Start and an End carrying `duplicate_delivery`, or with an End alone when the Start already went out; a replayed CANCEL is answered `nothing_to_cancel` instead. A revoked or cancelled session is never routed to. Multi-replica adapters are supported for solicited replies: reply routing no longer forces a single replica.
@@ -839,6 +868,8 @@ message is not warned about.
 
 A further OPTIONAL advisory (after `cancel_control_wellformed`, the three above and `tool_events_feature_honoured`), `retraction_is_well_formed` (section 3), is decided only if your adapter sends a `MessageRetracted`: it warns when a frame carries an empty
 `native_message_id` or when you did not declare `Features.retractions`, and it never fails an adapter that does not retract.
+
+Conformance does not exercise `roster`: it sends no `ConversationRoster` and does not check one.
 
 ## 10. Ordering, cancel and the turn deadline
 
