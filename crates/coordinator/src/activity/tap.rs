@@ -30,6 +30,12 @@ impl ActivityTap {
         }
     }
 
+    /// A shared disabled tap, for call sites that hold a reference and publish nothing.
+    pub fn disabled_ref() -> &'static ActivityTap {
+        static DISABLED: std::sync::OnceLock<ActivityTap> = std::sync::OnceLock::new();
+        DISABLED.get_or_init(ActivityTap::disabled)
+    }
+
     /// The same entry, tagged with a subagent run: every event it publishes carries the run's id. Publishes nothing itself.
     pub fn for_run(&self, label: RunLabel, _parent_run_id: Option<Uuid>) -> ActivityTap {
         ActivityTap {
@@ -87,6 +93,21 @@ impl ActivityTap {
             refused_by,
             detail: Some(ToolFinishedDetail::new(result_text)),
         });
+    }
+
+    /// An aborted batch: closes every call of this tap's loop (or run) that has a `tool.started` and no `tool.finished`, in call order,
+    /// with `internal_error`.
+    pub fn close_open_tools(&self) {
+        for (call_id, call_index, tool) in self.hub.open_calls(&self.turn_id, self.run_id()) {
+            self.tool_finished(
+                &call_id,
+                call_index,
+                &tool,
+                Some(FailureCode::InternalError),
+                None,
+                "",
+            );
+        }
     }
 
     /// Publishes `model.started`; dropping the scope publishes `model.finished` with the usage seen.
@@ -157,9 +178,9 @@ pub struct ModelCallScope {
 
 impl ModelCallScope {
     /// The last usage figures seen.
-    pub fn usage(&mut self, input: u32, output: u32) {
+    pub fn usage(&mut self, input: u32, output: impl Into<Option<u32>>) {
         self.input = Some(input);
-        self.output = Some(output);
+        self.output = output.into();
     }
 
     pub fn stop_reason(&mut self, r: &str) {

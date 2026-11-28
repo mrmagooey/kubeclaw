@@ -165,6 +165,7 @@ pub async fn cancel_task_route(
                     &format!("task cancelled by admin {}", principal.0),
                 )
                 .await;
+                crate::task::report_task_settled(state.turns.activity(), &row);
             }
             ("cancelled", false)
         }

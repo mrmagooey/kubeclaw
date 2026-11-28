@@ -107,11 +107,21 @@ struct CancelArgs {
 
 pub struct CancelTaskBuiltin {
     pool: sqlx::PgPool,
+    /// Where a cancel reports `task.settled`; set once at startup (the builtin is built before the turn control exists).
+    activity: std::sync::OnceLock<std::sync::Arc<crate::activity::ActivityHub>>,
 }
 
 impl CancelTaskBuiltin {
     pub fn new(pool: sqlx::PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            activity: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Sets the activity hub once; a second call is ignored.
+    pub fn set_activity(&self, hub: std::sync::Arc<crate::activity::ActivityHub>) {
+        let _ = self.activity.set(hub);
     }
 }
 
@@ -164,6 +174,9 @@ impl BuiltinTool for CancelTaskBuiltin {
                         &format!("task cancelled by tool {}", ctx.principal.0),
                     )
                     .await;
+                    if let Some(hub) = self.activity.get() {
+                        super::report_task_settled(hub, &row);
+                    }
                 }
                 Ok(serde_json::json!({
                     "task_id": id.0.to_string(), "status": "cancelled", "already_finished": false,

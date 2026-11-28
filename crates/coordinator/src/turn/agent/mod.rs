@@ -400,8 +400,12 @@ pub async fn offer(
     Ok(out)
 }
 
-fn refusal(kind: metrics::RefusalKind, text: &str, code: failure::FailureCode) -> PreDispatchRefusal {
-    (kind, super::error_result(text), code)
+fn refusal(
+    kind: metrics::RefusalKind,
+    text: &str,
+    code: failure::FailureCode,
+) -> PreDispatchRefusal {
+    (kind, super::error_result(text), code, None)
 }
 
 fn invalid(text: &str) -> PreDispatchRefusal {
@@ -492,7 +496,10 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
 pub fn validate_run_arguments(arguments: &Value) -> Result<(String, String, Vec<String>), String> {
     match parse_args(AgentToolMode::Foreground, arguments) {
         Ok(a) => Ok((a.profile, a.task, a.attachments)),
-        Err((_, result, _)) => Err(result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()),
+        Err((_, result, _, _)) => Err(result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("invalid arguments")
+            .to_string()),
     }
 }
 
@@ -1111,6 +1118,7 @@ pub(super) async fn dispatch_background(
     }
     cleanup.armed = false;
     crate::task::audit_task(&deps.pool, &row, "allow", "task created").await;
+    crate::task::report_task_started(deps.turn_control.activity(), &row, "agent");
     deps.background.wake_agents();
     Ok(super::DispatchResult::ok(json!({
         "content": [{"type": "text", "text": bg::agent_started(&row.id.0.to_string(), &adm.profile.name, &adm.task)}],

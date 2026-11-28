@@ -191,7 +191,8 @@ struct Entry {
     input_tokens: u64,
     output_tokens: u64,
     last_input_tokens: Option<u32>,
-    open_tools: u32,
+    /// STARTED calls without a FINISHED, by (run, call id): `(call_index, tool)`. A FINISHED with no STARTED (a refused call) changes nothing.
+    open_calls: HashMap<(Option<Uuid>, String), (Option<u32>, String)>,
     pending_approvals: u32,
     /// Admins already audited for detail access (A15).
     audited: HashSet<PrincipalId>,
@@ -211,7 +212,7 @@ impl Entry {
             input_tokens: 0,
             output_tokens: 0,
             last_input_tokens: None,
-            open_tools: 0,
+            open_calls: HashMap::new(),
             pending_approvals: 0,
             audited: HashSet::new(),
             runs: Vec::new(),
@@ -236,8 +237,18 @@ impl Entry {
                     .saturating_add(u64::from(output_tokens.unwrap_or(0)));
                 self.last_input_tokens = *input_tokens;
             }
-            EventBody::ToolStarted { .. } => self.open_tools = self.open_tools.saturating_add(1),
-            EventBody::ToolFinished { .. } => self.open_tools = self.open_tools.saturating_sub(1),
+            EventBody::ToolStarted {
+                call_id,
+                call_index,
+                tool,
+                ..
+            } => {
+                self.open_calls
+                    .insert((ev.run_id, call_id.clone()), (*call_index, tool.clone()));
+            }
+            EventBody::ToolFinished { call_id, .. } => {
+                self.open_calls.remove(&(ev.run_id, call_id.clone()));
+            }
             EventBody::ApprovalPending { .. } => {
                 self.pending_approvals = self.pending_approvals.saturating_add(1)
             }
@@ -270,7 +281,7 @@ impl Entry {
             output_tokens: self.output_tokens,
             context_window_tokens: m.context_window_tokens,
             last_input_tokens: self.last_input_tokens,
-            open_tools: self.open_tools,
+            open_tools: u32::try_from(self.open_calls.len()).unwrap_or(u32::MAX),
             pending_approvals: self.pending_approvals,
             dropped: self.dropped,
             level,
@@ -639,6 +650,29 @@ impl ActivityHub {
         }
     }
 
+    /// The calls of an entry (of one run, or the entry's own loop when `run_id` is `None`) that have a `tool.started` and no `tool.finished`,
+    /// in call order: `(call_id, call_index, tool)`.
+    pub(crate) fn open_calls(
+        &self,
+        turn_id: &str,
+        run_id: Option<Uuid>,
+    ) -> Vec<(String, Option<u32>, String)> {
+        if !self.enabled() {
+            return Vec::new();
+        }
+        let mut open: Vec<_> = self.with_state(|st| {
+            st.entries.get(turn_id).map_or_else(Vec::new, |e| {
+                e.open_calls
+                    .iter()
+                    .filter(|((run, _), _)| *run == run_id)
+                    .map(|((_, id), (index, tool))| (id.clone(), *index, tool.clone()))
+                    .collect()
+            })
+        });
+        open.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+        open
+    }
+
     pub fn tap(self: &Arc<Self>, turn_id: &str) -> ActivityTap {
         ActivityTap {
             hub: self.clone(),
@@ -739,6 +773,15 @@ impl ActivityHub {
                     outcome,
                 });
                 runs = std::mem::take(&mut e.runs);
+                // Nothing of an ended turn is still running. A cancelled, timed-out or failed turn's approvals die with it, but their
+                // `approval.resolved` may arrive after the end (published to an ended entry, so dropped): the counters settle here.
+                e.open_calls.clear();
+                if matches!(
+                    outcome,
+                    Outcome::Cancelled | Outcome::TimedOut | Outcome::Failed
+                ) {
+                    e.pending_approvals = 0;
+                }
             }
             for r in runs {
                 st.runs.remove(&r);

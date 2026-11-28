@@ -662,12 +662,14 @@ async fn run_server_inner(
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
 
+    // Kept by name: its activity hub is set once the turn control exists (below).
+    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
     let mut builtins: Vec<Arc<dyn kubeclaw_coordinator::turn::tools::BuiltinTool>> = vec![
         Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
         Arc::new(ListSchedulesBuiltin::new(pool.clone())),
         Arc::new(CancelScheduleBuiltin::new(pool.clone())),
         Arc::new(ListTasksBuiltin::new(pool.clone())),
-        Arc::new(CancelTaskBuiltin::new(pool.clone())),
+        cancel_task_tool.clone(),
         Arc::new(JoinTasksBuiltin::new(pool.clone())),
         Arc::new(ReadMessageBuiltin::new(
             pool.clone(),
@@ -797,7 +799,9 @@ async fn run_server_inner(
     ));
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
-    let turn_control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::from_config(&config));
+    let turn_control =
+        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::from_config(&config));
+    cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
     // and the prober.
@@ -968,6 +972,7 @@ async fn run_server_inner(
             Arc::downgrade(&(agent_launcher.clone() as Arc<dyn kubeclaw_coordinator::turn::agent::launcher::AgentLauncher>));
         gateway_state.set_agents(weak).context("wiring the agent launcher into the gateway")?;
     }
+    gateway_state.set_activity(turn_control.activity().clone());
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;
@@ -2735,6 +2740,8 @@ mod tests {
         for needle in [
             "Arc::new(ListTasksBuiltin::new(pool.clone()))",
             "Arc::new(CancelTaskBuiltin::new(pool.clone()))",
+            "cancel_task_tool.set_activity(turn_control.activity().clone())",
+            "gateway_state.set_activity(turn_control.activity().clone())",
             "Arc::new(JoinTasksBuiltin::new(pool.clone()))",
             "tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps))",
             "task::background::run_heartbeat(deps.background.clone(), pool.clone())",

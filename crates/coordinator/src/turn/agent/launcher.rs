@@ -125,18 +125,25 @@ impl TurnAgentLauncher {
         if !req.attachments.is_empty() {
             arguments["attachments"] = json!(req.attachments);
         }
-        let (mut adm, mut end, visible) = match admit_for_capability(deps, &ctx, &req.via, &arguments).await? {
-            CapabilityAdmit::Admitted(adm, end, visible) => (*adm, end, visible),
-            CapabilityAdmit::Refused((_, result, _)) => {
-                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
-                return Ok(AgentRunOutcome::Refused(text));
-            }
-            CapabilityAdmit::Denied((_, result, _)) => {
-                let text = result["content"][0]["text"].as_str().unwrap_or_default().to_string();
-                return Ok(AgentRunOutcome::Denied(text));
-            }
-            CapabilityAdmit::TurnEnded => return Ok(AgentRunOutcome::TurnEnded),
-        };
+        let (mut adm, mut end, visible) =
+            match admit_for_capability(deps, &ctx, &req.via, &arguments).await? {
+                CapabilityAdmit::Admitted(adm, end, visible) => (*adm, end, visible),
+                CapabilityAdmit::Refused((_, result, _, _)) => {
+                    let text = result["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    return Ok(AgentRunOutcome::Refused(text));
+                }
+                CapabilityAdmit::Denied((_, result, _, _)) => {
+                    let text = result["content"][0]["text"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    return Ok(AgentRunOutcome::Denied(text));
+                }
+                CapabilityAdmit::TurnEnded => return Ok(AgentRunOutcome::TurnEnded),
+            };
         let started = std::time::Instant::now();
         if let Err(error) = agent_run::set_task_text(&deps.pool, adm.run_id, adm.owner, 0, &adm.task).await {
             tracing::warn!(?error, run = %adm.run_id, "could not store the task text of a capability-started subagent run");

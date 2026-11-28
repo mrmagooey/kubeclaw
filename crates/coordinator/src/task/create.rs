@@ -174,6 +174,7 @@ async fn run(
     Ok(match outcome {
         CreateOutcome::Created(row) => {
             audit_task(&deps.pool, &row, "allow", "task created").await;
+            super::report_task_started(deps.turn_control.activity(), &row, "capability");
             Attach::Started(row)
         }
         // Lost a race with an identical retry: it is the same conversation by construction.

@@ -769,11 +769,34 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
         // An erased task: nothing can complete; the row ends like any ended task.
         None => (RunStatus::Cancelled, stopped_preview(RunStatus::Cancelled)),
     };
-    if !agent_run::finish(&mut tx, run_id, owner, execution, status, ending.counts, preview).await? {
+    let mut settled = None;
+    if !agent_run::finish(
+        &mut tx,
+        run_id,
+        owner,
+        execution,
+        status,
+        ending.counts,
+        preview,
+    )
+    .await?
+    {
         return Ok(None); // fenced: the transaction is dropped, i.e. rolled back
     }
     if running {
-        let (outcome, _) = task::complete_task_in_tx(&mut tx, "agent", profile, &task::agent_external_id(run_id), content, is_error, None).await?;
+        let (outcome, _) = task::complete_task_in_tx(
+            &mut tx,
+            "agent",
+            profile,
+            &task::agent_external_id(run_id),
+            content,
+            is_error,
+            None,
+        )
+        .await?;
+        if let CompleteOutcome::Completed(row) = &outcome {
+            settled = Some(row.clone());
+        }
         if !matches!(outcome, CompleteOutcome::Completed(_)) {
             tracing::error!(run = %run_id, task = %task_id.0, ?outcome, "completing the locked, running task of a background subagent run did not complete it; the attempt is rolled back");
             tx.rollback().await?;
@@ -781,6 +804,9 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
         }
     }
     tx.commit().await?;
+    if let Some(row) = &settled {
+        crate::task::report_task_settled(deps.turn_control.activity(), row);
+    }
     Ok(Some(status))
 }
 
@@ -817,7 +843,12 @@ async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, conten
     let external_id = task::agent_external_id(run_id);
     let attempt = task::complete_task(&deps.pool, "agent", profile, &external_id, content, is_error);
     match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, attempt).await {
-        Ok(Ok(done)) => Some(done),
+        Ok(Ok(done)) => {
+            if let CompleteOutcome::Completed(row) = &done {
+                crate::task::report_task_settled(deps.turn_control.activity(), row);
+            }
+            Some(done)
+        }
         Ok(Err(error)) => {
             tracing::warn!(?error, run = %run_id, "storing a background subagent's result failed");
             None

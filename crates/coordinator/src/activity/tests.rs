@@ -656,3 +656,34 @@ fn broadcast_order_matches_seq_under_concurrency() {
         "broadcast order is seq order"
     );
 }
+
+#[test]
+fn a_finished_without_started_does_not_close_another_open_call() {
+    let h = hub();
+    let t = h.open(info("a"));
+    let tap = t.tap();
+    tool_started(&tap, 1);
+    tap.tool_finished(
+        "orphan",
+        Some(2),
+        "x/y",
+        Some(crate::turn::failure::FailureCode::NotPermitted),
+        Some(RefusedBy::Guard),
+        "",
+    );
+    let open = |h: &Arc<ActivityHub>| {
+        h.turn_view(&owner_reader(), "a")
+            .unwrap()
+            .summary
+            .open_tools
+    };
+    assert_eq!(
+        open(&h),
+        1,
+        "a refused call's FINISHED leaves the running call open"
+    );
+    tap.close_open_tools();
+    assert_eq!(open(&h), 0);
+    let closed = h.turn_view(&owner_reader(), "a").unwrap().events.into_iter().filter(|e| matches!(&e.body, EventBody::ToolFinished { code: Some(c), .. } if c == "internal_error")).count();
+    assert_eq!(closed, 1);
+}
