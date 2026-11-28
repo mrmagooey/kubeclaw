@@ -2882,10 +2882,6 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
 * Existing installs need no change beyond the `patch` verb: nothing runs in the background until an operator registers
   a tool with `background`.
 
-### Activity roster (migration 0087)
-
-Spec `docs/specs/2026-11-27-v2-activity.md` section 10. Migration `0087` adds the conversation roster tables and the index behind them; apply it first (it only adds). `KUBECLAW_ROSTER_MAX_AGE_SECS` is in the table above. Roll every coordinator before an adapter declares `roster` (an older coordinator ignores the frame as an unknown payload). See "Operating activity".
-
 ## Operating channel output (migration 0085)
 
 Spec: `docs/specs/2026-11-27-v2-channel-output.md`; adapter side: `docs/channel-adapter-guide.md` section 6b. Each channel instance has an optional
@@ -3023,10 +3019,11 @@ coordinator's memory.
   (channel adapter guide section 6d), and `output.activity_members: true`. Member visibility requires the instance to be `adapter_attested`, and adapter-attested instances are capped by the protected
   `attested-ceiling` role (seeded empty, migration `0033`): grant `attested-ceiling` the permissions the agent's tools need, or its gated tools are denied. Members see turns of the conversation that
   started before they joined, and the tool name of a pending approval in a turn they did not start. Revocation: removing a member in the adapter's next report takes effect at once; an adapter that stops
-  reporting leaves its members in place until `KUBECLAW_ROSTER_MAX_AGE_SECS` (default 1800 s, 300 to 86400) after its last report, and erasing a user or a conversation removes their roster rows at once.
+  reporting leaves its members in place until `KUBECLAW_ROSTER_MAX_AGE_SECS` (default 1800 s, 300 to 86400) after its last report, and erasing a user or a conversation removes their roster rows at once (an open stream of an erased user ends within one keepalive, 15 s; a conversation erase drops its turns from open streams at once).
+  A roster report racing an uncommitted principal erase can leave a stray `conversation_member` row for the erased user; it grants nothing (the user cannot authenticate), is filtered out on the next report and is removed by a conversation erase.
   Watch `kubeclaw_roster_reports_total{outcome}`: `ok` is applied; `not_declared` (adapter sent a roster without declaring `roster`), `not_attested` (instance not `adapter_attested` or `group_policy` not `members`),
   `not_group` (conversation not recorded as a group), `no_conversation` (unknown `conversation_ref`: not created) and `too_large` / `invalid` (the adapter's frame broke the limits) are refused and change nothing.
-  Migration `0087` adds the roster tables (it only adds): apply it, and roll every coordinator before an adapter declares `roster`, because an older coordinator ignores the frame as an unknown payload.
+  Migration `0087` adds the roster table (`conversation_member`) and its principal index, plus a nullable `conversation.roster_reported_at` column (it only adds): apply it (spec `docs/specs/2026-11-27-v2-activity.md` section 10), and roll every coordinator before an adapter declares `roster`, because an older coordinator ignores the frame as an unknown payload.
 - **Detail text is untrusted and unscrubbed.** Arguments, results and rationale are model and tool output, shown as they were after the `on_tool_result` guards ran (each cut at 4096 bytes). Nothing else removes
   secrets from them: a tool that returns a token returns it here too. Redact results with `on_tool_result` guards before enabling `activity_detail`, and render the text escaped in any client. Those guards vet results only: the arguments shown (`arguments_json`) are the call's arguments after any `on_tool_call` rewrite and before the result, so only an `on_tool_call` rewrite can shape them.
 - **Audit.** An admin who is not the owner first reading a turn at detail writes one `authz_audit` row (`activity:turn:<turn_id>`, verb `read`) per turn; reading at status level is not audited.

@@ -212,7 +212,7 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
  "conversation_members_removed": 3}
 ```
 
-`conversation_members_removed` is the number of conversation roster rows of the user that the erase deleted (INSTALL "Operating activity"); the user loses member viewing at once. `volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
+`conversation_members_removed` is the number of conversation roster rows of the user that the erase deleted (INSTALL "Operating activity"); the rows are removed at once and an open stream of the erased user ends within one keepalive (15 s). `volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
 
 | Status | `code` | When |
 |---|---|---|

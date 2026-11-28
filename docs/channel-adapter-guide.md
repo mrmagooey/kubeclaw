@@ -649,7 +649,7 @@ Declare `Features.roster` (field 16) at `Register` and send `ConversationRoster`
 conversation. The outcomes are `ok`, `not_declared` (the session did not declare `Features.roster`), `not_attested` (the instance is not
 `adapter_attested`, or its `group_policy` is not `members`), `not_group` (the conversation is not recorded as a group), `no_conversation` (no
 conversation with that `conversation_ref` exists on the instance yet: send `Inbound` first), `too_large` (more than 1024 identities) and
-`invalid` (see the limits). A frame failing more than one rule is counted under the first of: declared, size, validity, attestation, group.
+`invalid` (see the limits). A frame failing more than one rule is counted under the first of: declared, size, validity, attestation, conversation, group.
 
 **Limits.** At most 1024 identities per frame; each is 1 to 256 characters with no control character (the rule of `Inbound.native_identity`,
 section 3); duplicates collapse to one; an empty list is valid and means nobody. A frame with any invalid identity is refused whole.

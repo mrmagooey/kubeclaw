@@ -117,8 +117,8 @@ pub fn validate(identities: &[String]) -> Result<Vec<&str>, RosterOutcome> {
 }
 
 /// Applies one report. Every outcome except `Ok` changes nothing. Counts the outcome; on `Ok` broadcasts `roster_changed`
-/// after the commit. A database error is logged at warn and returned as `Err` (not counted: the seven outcomes are the
-/// spec's); the session continues.
+/// after the commit. A database error is returned as `Err` and not counted (the seven outcomes are the spec's; E15); the
+/// caller logs it once and the session continues.
 pub async fn handle_report(
     pool: &PgPool,
     hub: &ActivityHub,
@@ -138,53 +138,30 @@ pub async fn handle_report(
         kubeclaw_store::channel_group_policy(pool, instance),
     ) {
         Ok((v, p)) => v == Verification::AdapterAttested && p == GroupPolicy::Members,
-        Err(e) => {
-            tracing::warn!(error = %e, instance, "roster report: reading verification or group policy failed; refusing");
-            false
-        }
+        Err(e) => return Err(e),
     };
     if !attested {
         return Ok(count(RosterOutcome::NotAttested));
     }
     let ids: Vec<String> = ids.into_iter().map(str::to_owned).collect();
-    let principals = match kubeclaw_store::resolve_principals(
-        pool,
-        &format!("channel:{instance}"),
-        &ids,
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(e) => {
-            tracing::warn!(error = %e, instance, "roster report: resolving identities failed");
-            return Err(e);
-        }
-    };
+    let principals =
+        kubeclaw_store::resolve_principals(pool, &format!("channel:{instance}"), &ids).await?;
     let principals: Vec<uuid::Uuid> = principals
         .into_iter()
         .map(|p| p.0)
         .filter(|p| *p != kubeclaw_store::ANONYMOUS_PRINCIPAL)
         .collect();
-    match kubeclaw_store::roster::replace_roster(
-        pool,
-        instance,
-        &report.conversation_ref,
-        &principals,
-    )
-    .await
+    match kubeclaw_store::roster::replace_roster(pool, instance, &report.conversation_ref, &principals)
+        .await?
     {
-        Ok(RosterReplace::Replaced {
+        RosterReplace::Replaced {
             conversation_id, ..
-        }) => {
+        } => {
             hub.notify_roster_changed(conversation_id);
             Ok(count(RosterOutcome::Ok))
         }
-        Ok(RosterReplace::NoConversation) => Ok(count(RosterOutcome::NoConversation)),
-        Ok(RosterReplace::NotGroup) => Ok(count(RosterOutcome::NotGroup)),
-        Err(e) => {
-            tracing::warn!(error = %e, instance, "roster report: storing the roster failed");
-            Err(e)
-        }
+        RosterReplace::NoConversation => Ok(count(RosterOutcome::NoConversation)),
+        RosterReplace::NotGroup => Ok(count(RosterOutcome::NotGroup)),
     }
 }
 

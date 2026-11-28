@@ -2395,7 +2395,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 394. **Status-level admin viewing of other users' turns is not audited (as `/admin/turns`).**
 395. **Conversation membership is asserted by the channel adapter (an `adapter_attested` instance with `group_policy: members`); a compromised or buggy adapter can add anyone it can name to a conversation's roster and so give them status-level viewing of that conversation's turns, and the operator opts in per instance with `output.activity_members`.**
 396. **Roster revocation lag: a member removed from a conversation loses activity viewing immediately when the adapter reports the change; otherwise up to `KUBECLAW_ROSTER_MAX_AGE_SECS` (default 1800 s) after the adapter's last report, and an adapter that stops reporting leaves members in place until that age.**
-397. **Only channel types whose adapter reports a roster have member viewing (today Signal where its adapter supports it); every other channel type has no member viewing, and members see turns of the conversation that started before they joined and the tool name of a pending approval in a turn they did not start.**
+397. **Only channel types whose adapter reports a roster have member viewing (no adapter shipped with core reports a roster; the Signal adapter does once released with roster support); every other channel type has no member viewing, and members see turns of the conversation that started before they joined and the tool name of a pending approval in a turn they did not start.**
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 

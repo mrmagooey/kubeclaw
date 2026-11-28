@@ -829,3 +829,93 @@ async fn conversation_erase_notifies_roster_changed() {
     assert!(seen.contains(&conv2), "{seen:?}");
     assert!(is_snapshot_with(&sse.next().await, &[]));
 }
+
+// Direct `handle_report` coverage: the RETURNED outcome, which parallel tests cannot disturb (unlike the process-wide counters).
+use kubeclaw_coordinator::activity::roster::RosterOutcome;
+
+async fn direct(aw: &AW, declared: bool, conversation_ref: &str, natives: &[String]) -> RosterOutcome {
+    handle_report(
+        &aw.w.pool,
+        &aw.hub,
+        ACTIVITY_CHAN,
+        declared,
+        ConversationRoster {
+            conversation_ref: conversation_ref.into(),
+            native_identities: natives.to_vec(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+fn natives(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[tokio::test]
+async fn direct_outcome_ok() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    assert_eq!(direct(&aw, true, "g1", &natives(&[BOB_NATIVE])).await, RosterOutcome::Ok);
+}
+
+#[tokio::test]
+async fn direct_outcome_not_declared() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    assert_eq!(
+        direct(&aw, false, "g1", &natives(&[BOB_NATIVE])).await,
+        RosterOutcome::NotDeclared
+    );
+}
+
+#[tokio::test]
+async fn direct_outcome_not_attested() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    sqlx::query("UPDATE channel_instance SET group_policy = 'dm_only' WHERE id = $1")
+        .bind(ACTIVITY_CHAN)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        direct(&aw, true, "g1", &natives(&[BOB_NATIVE])).await,
+        RosterOutcome::NotAttested
+    );
+}
+
+#[tokio::test]
+async fn direct_outcome_not_group() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    sqlx::query("INSERT INTO conversation (channel_instance_id, conversation_ref, kind) VALUES ($1, 'd1', 1)")
+        .bind(ACTIVITY_CHAN)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        direct(&aw, true, "d1", &natives(&[BOB_NATIVE])).await,
+        RosterOutcome::NotGroup
+    );
+}
+
+#[tokio::test]
+async fn direct_outcome_no_conversation() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    assert_eq!(
+        direct(&aw, true, "ghost", &natives(&[BOB_NATIVE])).await,
+        RosterOutcome::NoConversation
+    );
+}
+
+#[tokio::test]
+async fn direct_outcome_too_large() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    let ids: Vec<String> = (0..1025).map(|i| format!("id{i}")).collect();
+    assert_eq!(direct(&aw, true, "g1", &ids).await, RosterOutcome::TooLarge);
+}
+
+#[tokio::test]
+async fn direct_outcome_invalid() {
+    let (aw, _) = rworld(HOUR, HOUR, vec![]).await;
+    assert_eq!(
+        direct(&aw, true, "g1", &natives(&[BOB_NATIVE, &"x".repeat(257)])).await,
+        RosterOutcome::Invalid
+    );
+}

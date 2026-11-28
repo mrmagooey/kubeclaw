@@ -349,6 +349,9 @@ async fn events_route(
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
     ensure_enabled(&state)?;
+    // Subscribe before reading anything (the reader loads the member set), so nothing published in between is missed.
+    let mut rx = state.turns.activity().subscribe();
+    let mut roster_rx = state.turns.activity().subscribe_roster();
     let (principal, mut reader) = reader(&state, &headers).await?;
     let q: EventsQuery = parse_query(raw)?;
     let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
@@ -358,9 +361,6 @@ async fn events_route(
             "too many activity event streams are open",
         )
     })?;
-    // Subscribe before reading anything, so nothing published in between is missed.
-    let mut rx = state.turns.activity().subscribe();
-    let mut roster_rx = state.turns.activity().subscribe_roster();
     let turn = q.turn;
     let start = start_for(&state, &headers, &reader, turn.as_deref());
     let keepalive = state.approval_keepalive;
