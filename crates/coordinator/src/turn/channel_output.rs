@@ -25,7 +25,7 @@ const TRIGGER_MAX_BYTES: usize = 2048;
 /// One tool result excerpt the summary call sees, at `detail` only (O6).
 const EXCERPT_MAX_BYTES: usize = 1024;
 /// `ToolActivityEvent.result_text` is cut here (O10).
-const RESULT_MAX_BYTES: usize = 4096;
+pub(crate) const RESULT_MAX_BYTES: usize = 4096;
 
 /// The summary input as a whole (O6 bound): the final text, the trigger, then the newest notes and interim texts that fit.
 const INPUT_MAX_BYTES: usize = 16 * 1024;
@@ -34,7 +34,7 @@ const FINAL_MAX_BYTES: usize = 8 * 1024;
 /// A summary call that is cut this close to the turn deadline would leave the turn no time to deliver the fallback.
 const DEADLINE_MARGIN: Duration = Duration::from_millis(500);
 /// `ToolActivityEvent.arguments_json` above this is not sent (`arguments_truncated` is set instead): cutting JSON breaks it.
-const ARGUMENTS_MAX_BYTES: usize = 4096;
+pub(crate) const ARGUMENTS_MAX_BYTES: usize = 4096;
 
 /// `kubeclaw_reply_summary_total{outcome}`: `ok`, or one of the three ways the call failed (each of which is a fallback, O6).
 static SUMMARY_OUTCOMES: [AtomicU64; 4] = [
@@ -77,7 +77,7 @@ pub(super) fn summary_limit(now: tokio::time::Instant, deadline: tokio::time::In
 }
 
 /// The longest prefix of `s` of at most `max` bytes that ends on a character boundary, and whether anything was cut.
-pub(super) fn truncate_utf8(s: &str, max: usize) -> (&str, bool) {
+pub(crate) fn truncate_utf8(s: &str, max: usize) -> (&str, bool) {
     if s.len() <= max {
         return (s, false);
     }

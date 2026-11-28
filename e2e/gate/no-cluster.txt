@@ -63,3 +63,4 @@ docs_warm_sandboxes
 docs_channel_output
 docs_thinking
 docs_subagent_thinking
+docs_activity

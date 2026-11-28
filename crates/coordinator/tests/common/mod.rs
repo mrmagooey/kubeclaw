@@ -21,6 +21,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 pub mod admin_http;
+pub mod activity_world;
 pub mod approvals_world;
 pub mod upstream_stub;
 

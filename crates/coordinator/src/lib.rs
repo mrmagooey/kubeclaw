@@ -3,6 +3,7 @@
 //! Task 1) and its connection registry; the turn loop, LLM provider and Job
 //! runner land in later M2a tasks.
 
+pub mod activity;
 pub mod admin;
 pub(crate) mod agent_names;
 pub mod auth;

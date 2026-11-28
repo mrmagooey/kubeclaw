@@ -851,6 +851,75 @@ async fn a_volume_that_becomes_unavailable_after_the_listing_refuses_the_call() 
     assert!(rows(&w, "v_unav2").await.is_empty());
 }
 
+/// The `refused_by` label of the `tool.finished` of call `call` in alice's only activity entry.
+fn refused_by_of(deps: &TurnDeps, alice: PrincipalId, call: &str) -> Option<kubeclaw_coordinator::activity::RefusedBy> {
+    use kubeclaw_coordinator::activity::{access::Reader, EventBody};
+    let hub = deps.turn_control.activity();
+    let r = Reader { principal: alice, admin: false, members: Default::default() };
+    let entry = hub.visible_summaries(&r, None, None).pop().expect("an activity entry");
+    let view = hub.turn_view(&r, &entry.turn_id).expect("the entry");
+    view.events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::ToolFinished { call_id, refused_by, .. } if call_id == call => Some(*refused_by),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool.finished for {call}"))
+}
+
+#[tokio::test]
+async fn a_volume_grant_revoked_after_the_listing_refuses_the_call_as_policy() {
+    let w = world(
+        vec![
+            call_turn(
+                "t1",
+                SANDBOX_EXEC_TOOL,
+                json!({"sandbox": "box_revoked", "argv": ["/bin/echo", "hi"]}),
+            ),
+            done(),
+        ],
+        Opts {
+            tools: vec!["sandbox-box_revoked"],
+            ..Default::default()
+        },
+    )
+    .await;
+    put_class(&w, "v_revoked", "principal").await;
+    add_sandbox(
+        &w,
+        "box_revoked",
+        vec![VolumeDecl {
+            class: "v_revoked".into(),
+            path: "/work".into(),
+            read_only: None,
+        }],
+    )
+    .await;
+    grant_both(&w.pool, &w.alice, CHAN, "volume:v_revoked").await;
+    // Call 1 of the readiness check is the listing's, which comes after the grant check: the grant is revoked then, before the call.
+    let pool = w.pool.clone();
+    w.jobs.set_sandbox_ready_hook(Some(Arc::new(move |n| {
+        let pool = pool.clone();
+        Box::pin(async move {
+            if n == 1 {
+                sqlx::query("DELETE FROM role_permission WHERE resource = 'volume:v_revoked'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+        })
+    })));
+    run(&w, "c1").await;
+    assert!(offered(&w, SANDBOX_EXEC_TOOL));
+    let (text, err) = seen(&w, "t1");
+    assert!(err && text.contains("v_revoked"), "{text}");
+    assert_eq!(
+        refused_by_of(&w.deps, w.alice, "t1"),
+        Some(kubeclaw_coordinator::activity::RefusedBy::Policy)
+    );
+    assert!(w.jobs.volume_jobs().is_empty());
+}
+
 // ---------- the lease ----------
 
 #[tokio::test]

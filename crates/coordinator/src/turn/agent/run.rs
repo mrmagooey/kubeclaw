@@ -4,6 +4,7 @@
 //! `run` never touches the `agent_run` row: the caller (`dispatch_foreground` here, the background start in a later task) finishes it
 //! from the `RunOutcome`. Everything a run needs from its parent comes in as parameters, so the loop is the same for both modes.
 
+use crate::activity::{ActivityTap, ModelCallScope};
 use crate::llm::{CompletionRequest, Message, Role, StreamEvent, ToolDef};
 use crate::task::background::AGENT_ATTEMPT_TIMEOUT;
 use crate::turn::tools::{AgentToolMode, CallMeta, ToolSource, VisibleTool};
@@ -218,12 +219,14 @@ pub(crate) fn run<'a>(
     adm: &'a AgentAdmission,
     deadline: tokio::time::Instant,
     counts: &'a SharedCounts,
+    tap: &'a ActivityTap,
 ) -> BoxFuture<'a, RunOutcome> {
-    run_with(deps, inner, parent_visible, adm, deadline, counts, None)
+    run_with(deps, inner, parent_visible, adm, deadline, counts, None, tap)
 }
 
 /// `run` for a background execution: `bg` carries its execution number, the counters of earlier executions and what a resume loads
 /// (T4, T5, T7). `None` is the foreground run: its transcript is the in-memory one, nothing is persisted.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_with<'a>(
     deps: &'a TurnDeps,
     inner: &'a TurnContext,
@@ -232,8 +235,9 @@ pub(crate) fn run_with<'a>(
     deadline: tokio::time::Instant,
     counts: &'a SharedCounts,
     bg: Option<&'a mut Background>,
+    tap: &'a ActivityTap,
 ) -> BoxFuture<'a, RunOutcome> {
-    Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts, bg))
+    Box::pin(run_inner(deps, inner, parent_visible, adm, deadline, counts, bg, tap))
 }
 
 /// T7: what a background execution brings to the loop. A first start has zero counters, no summary and no rows.
@@ -338,6 +342,7 @@ struct RunState {
     parked: Option<ParkOutcome>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     deps: &TurnDeps,
     inner: &TurnContext,
@@ -346,6 +351,7 @@ async fn run_inner(
     deadline: tokio::time::Instant,
     shared: &SharedCounts,
     bg: Option<&mut Background>,
+    tap: &ActivityTap,
 ) -> RunOutcome {
     // Never widens: only the parent's own visible tools, only the names admission computed, never a built-in, and an agent tool only
     // when it is the foreground `run_agent` that admission's effective list names (N3: an opted-in run below the depth maximum).
@@ -375,7 +381,7 @@ async fn run_inner(
     let guard_authz = hooks::GuardAuthz::default();
     let mut rich = rich::TurnRichState::default();
     let images_enabled = deps.llm.supports_images();
-    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled, bg, deadline)).await;
+    let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled, bg, deadline, tap)).await;
     let (status, text) = match ended {
         Ok(done) => done,
         Err(_elapsed) => (RunStatus::TimedOut, state.last_text.clone()),
@@ -410,7 +416,7 @@ struct Collected {
 
 /// The run's stream collector: text, tool calls (rationale stripped), the stop reason and the provider's own prompt size. Usage is
 /// folded into the run's totals when the call ends, however it ends.
-async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail) -> anyhow::Result<Collected> {
+async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, mut scope: Option<&mut ModelCallScope>) -> anyhow::Result<Collected> {
     let mut stream = deps.llm.complete(req).await?;
     trail.metrics().begin_call();
     let mut usage = metrics::CallUsage::new(&trail.metrics);
@@ -428,10 +434,18 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
                 let rationale = rationale::strip(declares, &mut arguments);
                 out.calls.push(ModelCall { id, name, arguments, rationale });
             }
-            StreamEvent::End { stop_reason } => out.stop_reason = Some(stop_reason),
+            StreamEvent::End { stop_reason } => {
+                if let Some(scope) = scope.as_deref_mut() {
+                    scope.stop_reason(&stop_reason);
+                }
+                out.stop_reason = Some(stop_reason);
+            }
             StreamEvent::Usage { input_tokens, output_tokens } => {
                 out.measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
                 usage.set(input_tokens, output_tokens);
+                if let Some(scope) = scope.as_deref_mut() {
+                    scope.usage(input_tokens, output_tokens);
+                }
             }
         }
     }
@@ -584,6 +598,7 @@ async fn drive(
     images_enabled: bool,
     bg: Option<&mut Background>,
     deadline: tokio::time::Instant,
+    tap: &ActivityTap,
 ) -> (RunStatus, String) {
     let system = format!("{CORE_PROMPT}\n\n{}", adm.profile.system_prompt);
     let model = adm.profile.model.clone().unwrap_or_else(|| deps.model.clone());
@@ -670,7 +685,7 @@ async fn drive(
     }
     // P16: the parked call is answered before the first model call of the loop.
     if let Some(p) = resume_parked {
-        let step = ParkedStep { deps, inner, visible, adm, trail, approvals, guard_authz, shared, images_enabled, deadline, window, mode, transcript, approval_reachable, anonymous, approvals_so_far, user_present };
+        let step = ParkedStep { deps, inner, visible, adm, trail, approvals, guard_authz, shared, images_enabled, deadline, window, mode, transcript, approval_reachable, anonymous, approvals_so_far, user_present, tap };
         match parked_step(&step, state, rich, p).await {
             Ok(None) => {}
             Ok(Some(done)) => return done,
@@ -707,7 +722,10 @@ async fn drive(
             }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
-        let collected = collect(deps, req, visible, trail).await;
+        // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
+        let mut model_scope = tap.model_call(u32::try_from(state.iterations).unwrap_or(u32::MAX), &model);
+        let collected = collect(deps, req, visible, trail, Some(&mut model_scope)).await;
+        drop(model_scope);
         publish(shared, state, trail);
         let mut got = match collected {
             Ok(c) => c,
@@ -771,6 +789,7 @@ async fn drive(
             run_deadline: Some(deadline),
             activity: None,
             call_base: 0,
+            tap,
         };
         let dispatched: Vec<std::sync::atomic::AtomicBool> = calls.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         // D8 (reverses Q12): the normal eligibility. A run's list holds no Builtin tool (an opted-in run may hold the foreground `run_agent`, which takes no permit, N4), and a statically gated tool (kept only in a
@@ -857,7 +876,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS, thinking_budget: None };
     // Its own bound: a hung summariser must not eat the run's whole deadline (the report call still runs under it).
     let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).min(summary_timeout());
-    let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail)).await;
+    let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail, None)).await;
     publish(shared, state, trail);
     let text = match collected {
         Err(_elapsed) => {
@@ -1118,6 +1137,7 @@ struct ParkedStep<'a> {
     anonymous: bool,
     approvals_so_far: i32,
     user_present: bool,
+    tap: &'a ActivityTap,
 }
 
 /// The `tool_use` block `tool_use_id` names in the rows loaded so far, as the model's call (its rationale is not stored).
@@ -1195,6 +1215,7 @@ async fn approved_step(s: &ParkedStep<'_>, state: &mut RunState, rich: &mut rich
         run_deadline: Some(s.deadline),
         activity: None,
         call_base: 0,
+        tap: s.tap,
     };
     let failed = std::sync::atomic::AtomicBool::new(false);
     let dispatched = std::sync::atomic::AtomicBool::new(false);
@@ -1276,7 +1297,7 @@ async fn end_with_report(
         }
     };
     let req = CompletionRequest { model: model.to_string(), system: Some(system.to_string()), messages: rendered, tools: vec![], max_tokens: max_out, thinking_budget: None };
-    let collected = collect(deps, req, &[], trail).await;
+    let collected = collect(deps, req, &[], trail, None).await;
     publish(shared, state, trail);
     match collected {
         Ok(c) if !c.text.is_empty() => {

@@ -421,9 +421,20 @@ pub struct GatewayState {
     pub agents: std::sync::OnceLock<std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>>,
     /// G7: the permit pool of `POST /v1/agent-runs`, separate from `permits` so long run requests cannot starve the run's own `/mcp` calls.
     pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
+    /// The activity hub a capability's task completion reports `task.settled` to, set once at startup; unset in tests (nothing reported).
+    activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
 }
 
 impl GatewayState {
+    /// Sets the activity hub once; a second call is ignored.
+    pub fn set_activity(&self, hub: Arc<crate::activity::ActivityHub>) {
+        let _ = self.activity.set(hub);
+    }
+
+    pub(crate) fn activity(&self) -> Option<&Arc<crate::activity::ActivityHub>> {
+        self.activity.get()
+    }
+
     /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
     pub fn set_agents(&self, launcher: std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>) -> anyhow::Result<()> {
         self.agents.set(launcher).map_err(|_| anyhow::anyhow!("the gateway's agent launcher was already set"))
@@ -476,7 +487,11 @@ impl GatewayState {
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
-            agent_run_permits: agent_runs::AgentRunPermits::new(agent_runs::MAX_AGENT_RUN_REQUESTS, agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY),
+            agent_run_permits: agent_runs::AgentRunPermits::new(
+                agent_runs::MAX_AGENT_RUN_REQUESTS,
+                agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
+            ),
+            activity: std::sync::OnceLock::new(),
         })
     }
 

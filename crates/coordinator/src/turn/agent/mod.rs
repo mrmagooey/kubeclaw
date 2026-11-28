@@ -400,8 +400,12 @@ pub async fn offer(
     Ok(out)
 }
 
-fn refusal(kind: metrics::RefusalKind, text: &str, code: failure::FailureCode) -> PreDispatchRefusal {
-    (kind, super::error_result(text), code)
+fn refusal(
+    kind: metrics::RefusalKind,
+    text: &str,
+    code: failure::FailureCode,
+) -> PreDispatchRefusal {
+    (kind, super::error_result(text), code, None)
 }
 
 fn invalid(text: &str) -> PreDispatchRefusal {
@@ -492,7 +496,10 @@ fn parse_args(mode: AgentToolMode, arguments: &Value) -> Result<Args, PreDispatc
 pub fn validate_run_arguments(arguments: &Value) -> Result<(String, String, Vec<String>), String> {
     match parse_args(AgentToolMode::Foreground, arguments) {
         Ok(a) => Ok((a.profile, a.task, a.attachments)),
-        Err((_, result, _)) => Err(result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()),
+        Err((_, result, _, _)) => Err(result["content"][0]["text"]
+            .as_str()
+            .unwrap_or("invalid arguments")
+            .to_string()),
     }
 }
 
@@ -927,6 +934,12 @@ pub(super) async fn dispatch_foreground(
         tracing::warn!(?error, run = %adm.run_id, "could not store the task text of a foreground subagent run");
     }
     let inner = inner_context(env.deps, env.ctx, &adm);
+    // The run's activity: its events join the PARENT's entry tagged with the run (a nested run names the calling run as its parent).
+    // Published after admission, so a refused `run_agent` publishes none; a drop of this future before `settle_foreground` closes the run
+    // as cancelled (the scope's drop guard).
+    let label = crate::activity::RunLabel { id: adm.run_id, profile: adm.profile.name.clone(), mode: "foreground".to_string() };
+    let tap = env.tap.for_run(label, env.tap.run_id());
+    let run_scope = tap.run_started(env.tap.run_id());
     let timeout = adm.profile.timeout_seconds.clamp(1, 600) as u64;
     // N5: a nested run never outlives the run that called it.
     let own = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout);
@@ -934,13 +947,14 @@ pub(super) async fn dispatch_foreground(
     // D6: the counters are the guard's, so a drop of this future still finishes the row with what the run spent.
     debug_assert!(adm.guard.is_some(), "a foreground admission always carries its row guard");
     let counts = adm.guard.as_ref().map(RunRowGuard::counts).unwrap_or_default();
-    let mut outcome = run(env.deps, &inner, env.visible, &adm, deadline, &counts).await;
+    let mut outcome = run(env.deps, &inner, env.visible, &adm, deadline, &counts, &tap).await;
     // D7: the run's notices join the PARENT's trail at this call's position (the run shares the parent's turn id, so a separate enqueue
     // would collide in `turn_dedupe_key`). They travel in the `DispatchResult` and `finish_call` adds them after the parent's own
     // result-guard notices, so the parent's notice wins a shared (hook, capability).
     let agent_notices = std::mem::take(&mut outcome.notices);
     let deliveries = std::mem::take(&mut outcome.deliveries);
     settle_foreground(env.deps, &mut adm, &outcome, started).await;
+    run_scope.end(outcome.status, &outcome.counts);
     let result = result_block(adm.run_id, &adm.profile.name, &outcome);
     let mut dispatched = match outcome.status {
         RunStatus::TimedOut => super::DispatchResult::failed(failure::FailureCode::AgentTimedOut, result),
@@ -1111,6 +1125,7 @@ pub(super) async fn dispatch_background(
     }
     cleanup.armed = false;
     crate::task::audit_task(&deps.pool, &row, "allow", "task created").await;
+    crate::task::report_task_started(deps.turn_control.activity(), &row, "agent");
     deps.background.wake_agents();
     Ok(super::DispatchResult::ok(json!({
         "content": [{"type": "text", "text": bg::agent_started(&row.id.0.to_string(), &adm.profile.name, &adm.task)}],

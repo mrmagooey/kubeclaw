@@ -2067,6 +2067,8 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_CONTEXT_WINDOW_TOKENS` | `200000` | Model context window the compaction trigger works from; minimum `64000`. | all |
 | `KUBECLAW_MAX_OUTPUT_TOKENS` | `4096` | Output limit per model call on a turn; minimum `256`, maximum the smaller of `128000` and a quarter of `KUBECLAW_CONTEXT_WINDOW_TOKENS`; anything else stops the coordinator at startup. The summary call and the gateway caps are separate. | all |
 | `KUBECLAW_THINKING_BUDGET_TOKENS` | unset (off) | Opt-in model thinking on the turn loop's model calls: unset or `0` is off; otherwise at least `1024` and below `KUBECLAW_MAX_OUTPUT_TOKENS` (thinking counts toward that limit), anything else stops the coordinator at startup. The configured model must support thinking (an upstream rejection fails the turn like any provider error). Compaction and the reply summary never think; subagent runs think by default only when this is set, see "Operating thinking" (agent profiles can override it with `thinking_budget_tokens`). Thinking is billed as output tokens. Showing it to a channel is a separate, per-instance switch (`output.thinking_max`); see "Operating thinking". | all |
+| `KUBECLAW_ACTIVITY` | `on` | `on` or `off`. `off` disables the activity hub; the `/v1/activity/*` routes then answer 404 `activity_disabled`. | all |
+| `KUBECLAW_ACTIVITY_RETENTION_SECS` | `900` | How long an ended turn's activity is kept in memory, 60 to 3600 seconds; anything else stops the coordinator at startup. | all |
 | `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES` | `5242880` | Opt-in large attachment tier: bodies above 5 MiB are accepted up to this many bytes (range `5242880..=67108864`; unset or `5242880` keeps the tier off). See "Large attachments". | all |
 | `KUBECLAW_DEFAULT_SYSTEM_PROMPT` | unset | System prompt sent on channel instances that have none of their own (precedence: instance prompt, else the deployment default, else none). Blank counts as unset; at most `32768` bytes, longer stops the coordinator at startup (it is never truncated). See "Operator system prompt". | all |
 | `KUBECLAW_MODEL` | `claude-3-5-sonnet-fake` | The model name sent on turns, and the default gateway allow-list. Set this to a real model name in production. | all |
@@ -3001,6 +3003,24 @@ Without the Operator, annotate the coordinator pod template and use the common `
 **No TLS.** The listener is plain HTTP; it has no TLS option. A mesh can encrypt the hop if needed.
 
 **CNI.** The port is protected only by NetworkPolicy. On a CNI that does not enforce NetworkPolicy (check with `deploy/reference/netpol-probe.yaml`) the port stays open to every pod in the cluster once the listener is on.
+
+## Operating activity
+
+The activity view (`GET /v1/activity/turns`, `GET /v1/activity/turns/:turn_id` and the `GET /v1/activity/events` stream on the admin listener, ADMIN-API "Activity") shows a signed-in user what their
+agent is doing right now and a few minutes back, and an admin holding Read on `admin:turns` what anyone's agent is doing. It needs nothing installed: it is on by default and keeps everything in the
+coordinator's memory.
+
+- **Switches.** `KUBECLAW_ACTIVITY=off` disables it (the routes answer 404 `activity_disabled`). `KUBECLAW_ACTIVITY_RETENTION_SECS` (60 to 3600, default 900) is how long an ended turn stays visible.
+- **What operators can see.** With the default per-instance setting a viewer sees the timeline of a turn: model calls, tool names, outcomes, approvals, subagent runs, background tasks and token counts.
+  `output.activity_detail: true` on a channel instance adds tool arguments, tool results and the sanitized rationale for the turn's owner and for admins; turn it on only where those people may read them.
+  `activity_members` (also under `output`) is reserved for conversation rosters (a later cycle) and has no effect now.
+- **Detail text is untrusted and unscrubbed.** Arguments, results and rationale are model and tool output, shown as they were after the `on_tool_result` guards ran (each cut at 4096 bytes). Nothing else removes
+  secrets from them: a tool that returns a token returns it here too. Redact results with `on_tool_result` guards before enabling `activity_detail`, and render the text escaped in any client. Those guards vet results only: the arguments shown (`arguments_json`) are the call's arguments after any `on_tool_call` rewrite and before the result, so only an `on_tool_call` rewrite can shape them.
+- **Audit.** An admin who is not the owner first reading a turn at detail writes one `authz_audit` row (`activity:turn:<turn_id>`, verb `read`) per turn; reading at status level is not audited.
+- **Memory and failure.** The hub keeps at most 512 events per turn, 256 turns and about 32 MiB; under pressure ended turns go first, then the detail of the largest live turn is dropped. It cannot fail or
+  slow a turn. Watch `kubeclaw_activity_events_total` and `kubeclaw_activity_entries_over_cap_total` on the coordinator's metrics.
+- **One replica.** The buffers are per process: with more than one coordinator replica a user sees only the turns of the replica their request reaches, and a restart (or rollout) empties them; a streaming
+  client gets `reset` with `epoch` and a fresh snapshot after a restart.
 
 ## Operating subagents
 

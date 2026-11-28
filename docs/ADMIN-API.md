@@ -554,12 +554,15 @@ deliver; by exposure `narrated` > `final` > `summary`), `reply_default` (what an
 `reply_max`, and `400` when it exposes more than `reply_max`), `tool_activity_max` (`none` default, `status`, `detail`) and
 `detail_in_groups` (boolean, default `false`: whether `detail` tool activity may be sent for a conversation not recorded as direct),
 `thinking_max` (`none` default, `stream`: whether the model's thinking may be streamed live to an adapter that declares `thinking`; it only has an effect when the coordinator runs with `KUBECLAW_THINKING_BUDGET_TOKENS`, INSTALL "Operating thinking", and never on an instance whose verification is `none` or on a reply-hook-covered turn) and
-`thinking_in_groups` (boolean, default `false`: whether thinking may be streamed for a conversation not recorded as direct; thinking can quote the system prompt, tool results and other participants' messages).
+`thinking_in_groups` (boolean, default `false`: whether thinking may be streamed for a conversation not recorded as direct; thinking can quote the system prompt, tool results and other participants' messages),
+`activity_detail` (boolean, default `false`: whether the [Activity](#activity) API shows tool arguments, results and rationale of this instance's turns to the turn's owner and to admins; INSTALL "Operating activity") and
+`activity_members` (boolean, default `false`: whether roster members may watch turns in this instance's group conversations at status level; it only has an effect where a conversation roster is accepted, which needs `adapter_attested` with `group_policy: members`). Both must be booleans on a `PUT` (unknown keys are still refused); a stored value that is absent or not a boolean reads as `false`.
 `output` is a full replace like the rest of the body (absent or `null` = `{}` = every default = today's behaviour, with the warning `output was omitted: the stored output settings were reset to the defaults ...` when the stored value was not already the defaults). A stored value that cannot be understood (manual edit or downgrade) is read fail closed (unknown level: `summary` / `none` / `false`; not an object: the most restrictive settings) and logged at error, is read on every turn and every
 `History` request (a change applies to the next one), and is returned by GET and LIST with every key filled in. A change is audited as an
 `admin` row on `channel_instance:<id>:output`. A `PUT` leaving `tool_activity_max: detail` with `detail_in_groups: true` carries the warning
 `output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group`. A `PUT` leaving `thinking_max: stream` with `thinking_in_groups: true` carries the warning
-`output: thinking_max is stream and thinking_in_groups is true: in group conversations the model's thinking is sent to the adapter and visible to every member of the group`.
+`output: thinking_max is stream and thinking_in_groups is true: in group conversations the model's thinking is sent to the adapter and visible to every member of the group`. A `PUT` leaving `activity_members: true` on an instance that is not `adapter_attested` with `group_policy: members` carries the warning
+`output: activity_members is true but this instance is not adapter_attested with group_policy members: no conversation roster is accepted, so it has no effect` (a warning, not an error).
 
 ### GET /admin/channel-instances/:id
 
@@ -921,6 +924,92 @@ data: {"items":[{"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"pending", 
 event: approval.resolved
 data: {"id":"6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11","state":"approved","resolution":"api", ...}
 ```
+
+## Activity
+
+Routes under `/v1/activity` let a signed-in user watch what an agent is doing: which turns are running or recently ended, their model calls, tool calls, approvals, subagent runs and background tasks
+(`docs/specs/2026-11-27-v2-activity.md`). They are served on the admin listener (port 9002) beside `/v1/approvals`, need **no** `admin:*` grant, and use the same JSON error shape. The view is built
+in memory by an activity hub inside the coordinator process: it is per process (one replica) and a restart loses every buffer (PROJECT-STATE risk 390). It is not an audit log; the durable record
+is the message store and `authz_audit`.
+
+- **Credentials.** The user's own session token (from `POST /authenticate`, local or OIDC). An API key is refused `403 session_required`; a missing, unknown or anonymous credential is `401`.
+- **Disabled.** With `KUBECLAW_ACTIVITY=off` every route answers `404 {"code":"activity_disabled"}`, before authentication.
+- **What a caller sees** is decided on every read (a list, a get, a replay and each live event), never when the event is published. For a reader R and a turn entry E:
+
+| R is | R sees E at |
+|---|---|
+| E's owner (the principal the turn runs as) | `detail` if the instance has `output.activity_detail: true`, else `status` |
+| a holder of Read on `admin:turns` | `detail` if the instance has `output.activity_detail: true`, else `status` |
+| a member of E's conversation roster, with `output.activity_members: true` on the instance | `status` |
+| anyone else | nothing: the turn does not exist for R (404, absent from lists, snapshots and streams) |
+
+  `status` is the full event timeline with names, outcomes and counts. `detail` adds `rationale`, `arguments_json` (cut at 4096 bytes; empty with `arguments_truncated: true` above that) and `result_text`
+  (the guard-vetted result, cut at 4096 bytes on a character boundary, with `result_truncated`) to tool events. These texts are untrusted model and tool output and are **not** scrubbed (INSTALL "Operating
+  activity"): `on_tool_result` guards vet results only, so `arguments_json` (the arguments after any `on_tool_call` rewrite, before the result) can be shaped only by an `on_tool_call` rewrite.
+  An instance without `output.activity_detail` never has detail stored. `approval_id` is shown only to the owner. A non-owner admin who first receives a turn at `detail` (on any route) causes one `authz_audit` row (verb `read`, resource `activity:turn:<turn_id>`,
+  decision `allow`, via `admin`); later deliveries of that turn to that admin write none. A failed audit insert is logged, the read is still served and the row is retried at the next delivery.
+  Status-level reads by admins are not audited. Conversation roster members come from the roster source; an error looking it up means no member access for that read (fail closed). Cycle C1 ships no
+  roster, so `activity_members` has no effect until conversation rosters are accepted.
+
+### GET /v1/activity/turns
+
+`?conversation=<uuid>&limit=<1..100>` (default 50). Answers `{"epoch", "items": [summary...]}`: the caller's visible entries, live turns first, then by `started_at` descending. `conversation` filters by the
+conversation id. Errors: `400 invalid_conversation` (not a UUID), `400 invalid_limit` (outside 1..100), `400 invalid_query` (an unknown or malformed parameter).
+
+The summary: `turn_id`, `kind` (`inbound`, `scheduled`, `task_result`, `agent_run`), `parent_turn_id`, `run` (null, or `{id, profile, mode}` for an `agent_run`), `channel_instance`, `conversation_id`,
+`conversation_ref`, `conversation_kind` (`direct`, `group`, `unknown`), `owner` (username or null), `model`, `state` (`running`, `ended`), `outcome` (null while running), `started_at`, `ended_at`,
+`model_calls`, `input_tokens`, `output_tokens`, `context_window_tokens`, `last_input_tokens`, `open_tools` (started, not finished), `pending_approvals`, `dropped` and `level` (the reader's level, `status` or
+`detail`). It is recomputed from the entry on every read.
+
+### GET /v1/activity/turns/:turn_id
+
+Answers `{"epoch", "turn": summary, "events": [event...], "dropped"}`: the buffered events, oldest first, projected to the caller's level. A turn the caller cannot see and a turn that does not exist both
+answer `404 {"code":"not_found"}` with identical bodies. A background run has its own entry (kind `agent_run`, `parent_turn_id` set); a foreground run's events are in its parent turn's entry.
+
+### GET /v1/activity/events
+
+A server-sent event stream (merged outside the request timeout). `?turn=<turn_id>` limits it to one turn; an invisible or unknown `turn` still opens the stream, with an empty snapshot (no existence
+leak). Errors before the stream opens: `401`, `403 session_required`, `404 activity_disabled`, `400 invalid_query`, `429 too_many_streams` (at most 64 streams per process and 4 per principal, counted
+apart from the approvals streams).
+
+1. **Snapshot or replay.** Without `Last-Event-ID` the stream opens with `snapshot {"epoch", "items": [summary...]}`. With a `Last-Event-ID` of the form `<epoch>-<seq>` that has the current epoch and a
+   sequence no older than the oldest buffered event of any visible turn, the stream instead replays, in order, every visible buffered event after it, then goes live (no snapshot). Otherwise it sends
+   `reset {"reason"}` and then a `snapshot`: reason `epoch` (the coordinator restarted since), `expired` (the point was already dropped from the buffers) or `malformed` (unparsable, or a sequence the
+   hub never issued). A client reconnects with the `id` of the last event it saw.
+2. **Live events.** Each event of a visible turn is sent with SSE `id:` `<epoch>-<seq>` (a sequence number is unique and increasing per process), `event:` the kind and `data:` the projected JSON.
+3. **Stream-only control events** (never stored, never replayed): `snapshot`, `reset`, `dropped {"turn_id","count"}` (the turn's ring overflowed; `count` is its new total, equal for every viewer),
+   `turn.evicted {"turn_id"}` (the turn left the buffers; fetch history elsewhere) and `session_expired {}`. A `reset` with reason `lagged` is followed by a fresh `snapshot` when a slow client fell behind; the
+   stream stays open.
+4. **Keepalive.** Every 15 seconds the credential is re-checked with the original headers and the caller's admin flag and member set are reloaded before a `: keepalive` comment is sent. Only an
+   authentication failure (a revoked or expired session, `401` or `403`) ends the stream, with `session_expired {}`; any other error (a database or grant lookup failure) is logged and the stream keeps the
+   previous levels.
+
+An event is a JSON object: `id`, `turn_id`, `at` (RFC 3339, milliseconds, UTC), `kind`, `run_id` (the subagent run it belongs to, else absent) and the kind's fields. `[detail]` marks fields present only at
+`detail`.
+
+| kind | fields |
+|---|---|
+| `turn.started` | `turn`: the summary |
+| `turn.ended` | `outcome` (`completed`, `failed`, `refused`, `cancelled`, `timed_out`), `ended_at`, `model_calls`, `input_tokens`, `output_tokens` |
+| `model.started` | `model_call` (1-based within its loop), `model` |
+| `model.finished` | `model_call`, `input_tokens`, `output_tokens`, `stop_reason` (each may be null) |
+| `tool.started` | `call_id`, `call_index` (null inside a run), `tool`; [detail] `rationale`, `arguments_json`, `arguments_truncated` |
+| `tool.finished` | `call_id`, `call_index`, `tool`, `ok`, `code` (a failure code or null), `refused_by` (`guard`, `policy`, `approval` or null); [detail] `result_text`, `result_truncated` |
+| `approval.pending` | `tool`, `expires_at`, `parked`; `approval_id` for the owner only |
+| `approval.resolved` | `tool`, `state`, `resolution`; `approval_id` for the owner only |
+| `run.started` | `run` (`id`, `profile`, `mode`), `parent_run_id` |
+| `run.ended` | `status` (`completed`, `max_iterations`, `context_exhausted`, `timed_out`, `cancelled`, `failed`, `waiting`), `model_calls`, `tool_calls`, `input_tokens`, `output_tokens` |
+| `task.started` | `task_id`, `source` (`capability`, `job`, `agent`), `tool` |
+| `task.settled` | `task_id`, `status` (`completed`, `failed`, `cancelled`, `timed_out`) |
+
+`turn.ended` tells `timed_out` from `failed`. A foreground run dropped with its parent ends `run.ended` with `cancelled`; a background run parked on an approval ends its own entry `completed` with a last
+`run.ended` of `waiting` (the resumed execution opens a new entry). Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391). A `task.settled` or `approval.resolved` (and the `tool.finished` of a call still open) that
+arrives after its turn ended is shown while the turn is retained: it is added to the ended turn and streamed, and `turn.ended` does not change.
+
+**Bounds.** A turn keeps its last 512 events; the process keeps 256 turns and about 32 MiB of event text. Ended turns are kept for `KUBECLAW_ACTIVITY_RETENTION_SECS` (default 900), then removed. Over the
+caps, ended turns are evicted oldest first (`turn.evicted`); if live turns alone exceed the memory cap, the detail fields of the oldest events of the largest live turn are dropped and those events carry
+the flag `detail_dropped` set to true at `detail` (risk 393). Publishing never blocks, fails or slows a turn. Metrics: `kubeclaw_activity_events_total{outcome}` (`stored`, `no_entry`) and
+`kubeclaw_activity_entries_over_cap_total`.
 
 ## Approvals
 

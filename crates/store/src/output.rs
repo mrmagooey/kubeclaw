@@ -53,7 +53,7 @@ pub enum ThinkingLevel {
     Stream,
 }
 
-/// The `output` object with every default applied. Serialises as the full six-key object.
+/// The `output` object with every default applied. Serialises as the full eight-key object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OutputSettings {
     /// The most the instance may deliver (default `narrated`).
@@ -68,6 +68,10 @@ pub struct OutputSettings {
     pub thinking_max: ThinkingLevel,
     /// Whether thinking may be streamed in conversations not recorded as direct (default false).
     pub thinking_in_groups: bool,
+    /// Whether the live activity view may show tool-call detail (default false).
+    pub activity_detail: bool,
+    /// Whether the live activity view may list conversation members (default false).
+    pub activity_members: bool,
 }
 
 impl Default for OutputSettings {
@@ -79,6 +83,8 @@ impl Default for OutputSettings {
             detail_in_groups: false,
             thinking_max: ThinkingLevel::None,
             thinking_in_groups: false,
+            activity_detail: false,
+            activity_members: false,
         }
     }
 }
@@ -92,6 +98,8 @@ struct RawOutput {
     detail_in_groups: Option<bool>,
     thinking_max: Option<ThinkingLevel>,
     thinking_in_groups: Option<bool>,
+    activity_detail: Option<bool>,
+    activity_members: Option<bool>,
 }
 
 impl OutputSettings {
@@ -111,6 +119,8 @@ impl OutputSettings {
             detail_in_groups: raw.detail_in_groups.unwrap_or(false),
             thinking_max: raw.thinking_max.unwrap_or(ThinkingLevel::None),
             thinking_in_groups: raw.thinking_in_groups.unwrap_or(false),
+            activity_detail: raw.activity_detail.unwrap_or(false),
+            activity_members: raw.activity_members.unwrap_or(false),
         })
     }
 
@@ -122,8 +132,8 @@ impl OutputSettings {
     /// Parses the stored column, FAILING CLOSED (distinct from the strict request parse): unknown keys are ignored (a newer
     /// coordinator may have written them); per field, an absent key takes its default (so `{}` is today's behaviour) but a
     /// present value this build does not understand takes the most restrictive value: `reply_max` / `reply_default` ->
-    /// `summary`, `tool_activity_max` -> `none`, `detail_in_groups` -> `false`, `thinking_max` -> `none`, `thinking_in_groups` -> `false`.
-    /// A non-object value reads as the most restrictive settings (summary, summary, none, false, none, false). Anything not understood is logged at error. `reply_default` is clamped to
+    /// `summary`, `tool_activity_max` -> `none`, `detail_in_groups` -> `false`, `thinking_max` -> `none`, `thinking_in_groups` -> `false`, `activity_detail` / `activity_members` -> `false`.
+    /// A non-object value reads as the most restrictive settings (summary, summary, none, false, none, false, false, false). Anything not understood is logged at error. `reply_default` is clamped to
     /// `reply_max`. The admin route cannot write such values, so this only matters after a manual edit or a downgrade.
     pub fn from_stored(value: &serde_json::Value) -> Self {
         let restrictive = Self {
@@ -133,6 +143,8 @@ impl OutputSettings {
             detail_in_groups: false,
             thinking_max: ThinkingLevel::None,
             thinking_in_groups: false,
+            activity_detail: false,
+            activity_members: false,
         };
         let Some(obj) = value.as_object() else {
             tracing::error!(
@@ -178,6 +190,20 @@ impl OutputSettings {
                 false
             }),
         };
+        let activity_detail = match obj.get("activity_detail") {
+            None => false,
+            Some(v) => v.as_bool().unwrap_or_else(|| {
+                bad = true;
+                false
+            }),
+        };
+        let activity_members = match obj.get("activity_members") {
+            None => false,
+            Some(v) => v.as_bool().unwrap_or_else(|| {
+                bad = true;
+                false
+            }),
+        };
         if bad {
             tracing::error!("channel_instance.output holds a value this build does not understand; failing closed for that field");
         }
@@ -188,10 +214,12 @@ impl OutputSettings {
             detail_in_groups,
             thinking_max,
             thinking_in_groups,
+            activity_detail,
+            activity_members,
         }
     }
 
-    /// The JSON written to the column (all six keys).
+    /// The JSON written to the column (all eight keys).
     pub fn to_value(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("OutputSettings serialises")
     }
@@ -267,6 +295,8 @@ mod tests {
             detail_in_groups: false,
             thinking_max: ThinkingLevel::None,
             thinking_in_groups: false,
+            activity_detail: false,
+            activity_members: false,
         };
         // unknown key ignored, known value kept
         let s = OutputSettings::from_stored(&json!({"reply_max": "summary", "new_key": 1}));
@@ -320,7 +350,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             s.to_value(),
-            json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "detail", "detail_in_groups": true, "thinking_max": "none", "thinking_in_groups": false})
+            json!({"reply_max": "narrated", "reply_default": "narrated", "tool_activity_max": "detail", "detail_in_groups": true, "thinking_max": "none", "thinking_in_groups": false, "activity_detail": false, "activity_members": false})
         );
         assert_eq!(OutputSettings::from_stored(&s.to_value()), s);
     }
@@ -356,5 +386,49 @@ mod tests {
             (ThinkingLevel::None, false)
         );
         assert!(ThinkingLevel::Stream > ThinkingLevel::None);
+    }
+
+    #[test]
+    fn activity_keys_default_false() {
+        let d = OutputSettings::from_request(&json!({})).unwrap();
+        assert_eq!(d, OutputSettings::default());
+        assert!(!d.activity_detail && !d.activity_members);
+        let s = OutputSettings::from_stored(&json!({}));
+        assert_eq!(s, d);
+        assert!(!s.activity_detail && !s.activity_members);
+    }
+
+    #[test]
+    fn request_requires_booleans() {
+        assert!(OutputSettings::from_request(&json!({"activity_detail": "yes"})).is_err());
+        assert!(OutputSettings::from_request(&json!({"activity_members": 1})).is_err());
+        assert!(OutputSettings::from_request(&json!({"activity_bogus": true})).is_err());
+        let s = OutputSettings::from_request(
+            &json!({"activity_detail": true, "activity_members": true}),
+        )
+        .unwrap();
+        assert!(s.activity_detail && s.activity_members);
+    }
+
+    #[test]
+    fn stored_non_boolean_is_false() {
+        let s = OutputSettings::from_stored(
+            &json!({"activity_detail": "yes", "activity_members": null, "reply_max": "final"}),
+        );
+        assert!(!s.activity_detail && !s.activity_members);
+        assert_eq!(s.reply_max, ReplyLevel::Final);
+        let t = OutputSettings::from_stored(&json!({"activity_detail": true}));
+        assert!(t.activity_detail && !t.activity_members);
+        let r = OutputSettings::from_stored(&json!("x"));
+        assert_eq!(r.reply_max, ReplyLevel::Summary);
+        assert!(!r.activity_detail && !r.activity_members);
+    }
+
+    #[test]
+    fn to_value_has_eight_keys() {
+        let v = OutputSettings::default().to_value();
+        assert_eq!(v.as_object().unwrap().len(), 8);
+        assert_eq!(v["activity_detail"], json!(false));
+        assert_eq!(v["activity_members"], json!(false));
     }
 }

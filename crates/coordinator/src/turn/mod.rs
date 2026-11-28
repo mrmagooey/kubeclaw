@@ -7,7 +7,7 @@ pub mod agent;
 pub mod approval;
 pub mod approval_row;
 pub mod attachment_tools;
-mod channel_output;
+pub(crate) mod channel_output;
 pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
@@ -32,6 +32,7 @@ pub mod system_prompt;
 pub mod tools;
 pub(crate) mod workspace;
 
+use crate::activity::{self, ActivityTap};
 use crate::auth::matrix::MatrixVerifier;
 use crate::capability::health::Source;
 use crate::capability::{CallContext, CapabilityClient, McpTarget};
@@ -1334,6 +1335,8 @@ struct CallEnv<'a> {
     activity: Option<&'a channel_output::ToolActivity>,
     /// The number of calls of this turn's earlier batches: `call_index` of a call is `call_base + its position + 1`. 0 for a run's calls.
     call_base: u32,
+    /// The activity entry's publishing handle (`ActivityTap::disabled()` when the turn has none).
+    tap: &'a ActivityTap,
 }
 
 /// P15: what an approval inside a subagent run does when it is asked, computed per batch in `drive`.
@@ -1439,6 +1442,15 @@ struct RunGate<'a> {
     pre_approval: Option<&'a PreApproval>,
 }
 
+/// The `call_index` of a main-loop call in the activity stream: 1-based across the turn's batches; `None` inside a subagent run.
+fn tool_call_index(env: CallEnv<'_>, idx: usize) -> Option<u32> {
+    env.run_gate.is_none().then(|| {
+        env.call_base
+            .saturating_add(u32::try_from(idx).unwrap_or(u32::MAX))
+            .saturating_add(1)
+    })
+}
+
 /// What `admit_call` hands to execute.
 enum Prepared<'a> {
     /// Admitted: dispatch it. `started` is when its own admission began (the duration of the call is measured from here).
@@ -1450,6 +1462,7 @@ enum Prepared<'a> {
         kind: metrics::RefusalKind,
         result: serde_json::Value,
         code: failure::FailureCode,
+        refused_by: Option<activity::RefusedBy>,
         tool_source: metrics::ToolSourceLabel,
         duration_ms: u64,
     },
@@ -1483,6 +1496,8 @@ struct Executed {
     passed: bool,
     /// The typed classification of the UNDERLYING outcome; a result-guard verdict never changes it.
     failure: Option<failure::FailureCode>,
+    /// Which control refused the call before dispatch, for the activity stream; `None` for a dispatched call.
+    refused_by: Option<activity::RefusedBy>,
     /// From the start of the call's own admission to the end of its result guard (docs/specs/2026-11-08-v2-parallel-tool-calls.md 7.5).
     duration_ms: u64,
     /// A guard withheld or replaced a dispatched `read_attachment` result: the post phase also withholds its staged bytes.
@@ -1527,7 +1542,12 @@ impl DispatchResult {
 }
 
 /// A pre-dispatch refusal as `admit_tool_call` returns it: metrics kind, model-visible result, typed code.
-type PreDispatchRefusal = (metrics::RefusalKind, serde_json::Value, failure::FailureCode);
+type PreDispatchRefusal = (
+    metrics::RefusalKind,
+    serde_json::Value,
+    failure::FailureCode,
+    Option<activity::RefusedBy>,
+);
 
 /// Why `admit_tool_call` handed nothing to dispatch.
 enum AdmitStop {
@@ -1622,6 +1642,7 @@ async fn admit_tool_call_steps<'a>(
                 "isError": true,
             }),
             failure::FailureCode::InvalidCall,
+            None,
         ))));
     }
     match quota::check_and_consume(
@@ -1641,6 +1662,7 @@ async fn admit_tool_call_steps<'a>(
                     "isError": true,
                 }),
                 failure::FailureCode::QuotaExceeded,
+                None,
             ))));
         }
         // fu-11: never render this as a numeric retry-after -- see
@@ -1654,6 +1676,7 @@ async fn admit_tool_call_steps<'a>(
                     "isError": true,
                 }),
                 failure::FailureCode::QuotaExceeded,
+                None,
             ))));
         }
     }
@@ -1668,6 +1691,7 @@ async fn admit_tool_call_steps<'a>(
                 "isError": true,
             }),
             failure::FailureCode::InvalidCall,
+            None,
         ))));
     };
 
@@ -1686,14 +1710,19 @@ async fn admit_tool_call_steps<'a>(
         }
         // docs/specs/2026-11-26-v2-sandbox-exec.md S17: the sandbox tool has no `tool:` resource. The sandbox is read leniently from the
         // arguments (they are not schema-checked yet) and must be one this turn's listing offered; then `sandbox:<name>` decides.
-        ToolSource::Sandbox(snapshot) => match sandbox::named(&arguments).filter(|n| snapshot.entries.contains_key(*n)) {
-            Some(sandbox_name) => authorize_sandbox(deps.policy.as_ref(), ctx, sandbox_name, rationale).await?,
-            None => {
-                return Ok(Err(AdmitStop::Refused((
-                    metrics::RefusalKind::Platform,
-                    error_result(sandbox::NO_SUCH_SANDBOX),
-                    failure::FailureCode::InvalidCall,
-                ))));
+        ToolSource::Sandbox(snapshot) => {
+            match sandbox::named(&arguments).filter(|n| snapshot.entries.contains_key(*n)) {
+                Some(sandbox_name) => {
+                    authorize_sandbox(deps.policy.as_ref(), ctx, sandbox_name, rationale).await?
+                }
+                None => {
+                    return Ok(Err(AdmitStop::Refused((
+                        metrics::RefusalKind::Platform,
+                        error_result(sandbox::NO_SUCH_SANDBOX),
+                        failure::FailureCode::InvalidCall,
+                        None,
+                    ))));
+                }
             }
         },
     };
@@ -1709,6 +1738,7 @@ async fn admit_tool_call_steps<'a>(
                 "isError": true,
             }),
             failure::FailureCode::NotPermitted,
+            Some(activity::RefusedBy::Policy),
         ))));
     }
 
@@ -1721,8 +1751,19 @@ async fn admit_tool_call_steps<'a>(
             _ => &[],
         };
         if let Some(refusal) = volume::check_call(deps, ctx, decls, rationale).await? {
-            let kind = if refusal.code == failure::FailureCode::NotPermitted { metrics::RefusalKind::Policy } else { metrics::RefusalKind::Platform };
-            return Ok(Err(AdmitStop::Refused((kind, error_result(&refusal.text), refusal.code))));
+            let kind = if refusal.code == failure::FailureCode::NotPermitted {
+                metrics::RefusalKind::Policy
+            } else {
+                metrics::RefusalKind::Platform
+            };
+            let by = (refusal.code == failure::FailureCode::NotPermitted)
+                .then_some(activity::RefusedBy::Policy);
+            return Ok(Err(AdmitStop::Refused((
+                kind,
+                error_result(&refusal.text),
+                refusal.code,
+                by,
+            ))));
         }
     }
 
@@ -1738,6 +1779,7 @@ async fn admit_tool_call_steps<'a>(
                     "isError": true,
                 }),
                 failure::FailureCode::InvalidCall,
+                None,
             ))));
         }
     }
@@ -1790,7 +1832,12 @@ async fn admit_tool_call_steps<'a>(
         // Fixed core text, except that a deny may carry one sanitised guard message.
         hooks::ToolCallVerdict::Refused(text) => {
             // call_denied, call_guard_failed and call_ambiguous alike (spec 4.3).
-            return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, error_result(&text), failure::FailureCode::NotPermitted))));
+            return Ok(Err(AdmitStop::Refused((
+                metrics::RefusalKind::Policy,
+                error_result(&text),
+                failure::FailureCode::NotPermitted,
+                Some(activity::RefusedBy::Guard),
+            ))));
         }
         hooks::ToolCallVerdict::Rewritten { arguments: new, by } => {
             // S17: the sandbox the call was authorized for is the sandbox it runs in.
@@ -1799,6 +1846,7 @@ async fn admit_tool_call_steps<'a>(
                     metrics::RefusalKind::Policy,
                     error_result(sandbox::GUARD_CHANGED_SANDBOX),
                     failure::FailureCode::NotPermitted,
+                    Some(activity::RefusedBy::Guard),
                 ))));
             }
             arguments = new;
@@ -1832,7 +1880,12 @@ async fn admit_tool_call_steps<'a>(
                 Err(refusal) => {
                     refusal.warn(name);
                     let (text, code) = refusal.text_and_code();
-                    return Ok(Err(AdmitStop::Refused((refusal.kind(), error_result(&text), code))));
+                    return Ok(Err(AdmitStop::Refused((
+                        refusal.kind(),
+                        error_result(&text),
+                        code,
+                        None,
+                    ))));
                 }
             }
         }
@@ -1857,6 +1910,7 @@ async fn admit_tool_call_steps<'a>(
                     metrics::RefusalKind::Policy,
                     error_result(&crate::egress::mismatch_message(name, &profile)),
                     failure::FailureCode::NotPermitted,
+                    None,
                 ))));
             }
         }
@@ -1871,7 +1925,16 @@ async fn admit_tool_call_steps<'a>(
         let gate = approval_gate(deps, ctx, name, canon, tool_use_id, approvals, rewritten_by.as_deref(), &asked_by, statically_gated, gate_source, profile_requires_approval, rationale, admission_slot.as_ref().map(|a| a.profile.name.as_str()), admission_slot.as_ref().map(|a| a.attachments.as_slice()), run_gate, parked).await;
         match gate {
             GateOutcome::Proceed => {}
-            GateOutcome::Refused(code, blocked) => return Ok(Err(AdmitStop::Refused((metrics::RefusalKind::Policy, blocked, code)))),
+            GateOutcome::Refused(code, blocked) => {
+                let by = (code == failure::FailureCode::ApprovalDeclined)
+                    .then_some(activity::RefusedBy::Approval);
+                return Ok(Err(AdmitStop::Refused((
+                    metrics::RefusalKind::Policy,
+                    blocked,
+                    code,
+                    by,
+                ))));
+            }
             GateOutcome::Parked => return Ok(Err(AdmitStop::Parked)),
         }
     }
@@ -1897,7 +1960,8 @@ async fn admit_sandbox(
     snapshot: &sandbox::SandboxSnapshot,
     arguments: &serde_json::Value,
 ) -> Result<(String, ToolSource, bool, Option<uuid::Uuid>), AdmitStop> {
-    let refused = |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code));
+    let refused =
+        |kind, text: &str, code| AdmitStop::Refused((kind, error_result(text), code, None));
     let Some(entry) = sandbox::named(arguments).and_then(|n| snapshot.entries.get(n)) else {
         return Err(refused(metrics::RefusalKind::Platform, sandbox::NO_SUCH_SANDBOX, failure::FailureCode::InvalidCall));
     };
@@ -2724,6 +2788,7 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
             kind: metrics::RefusalKind::Policy,
             result: error_result(NOT_RUN_WAITING_TEXT),
             code: failure::FailureCode::ApprovalDeclined,
+            refused_by: None,
             tool_source,
             duration_ms: elapsed_ms(started),
         };
@@ -2743,10 +2808,21 @@ async fn admit_call<'a>(env: CallEnv<'a>, failed: &std::sync::atomic::AtomicBool
     )
     .await;
     match admitted {
-        Ok(Ok(admitted)) => Prepared::Admitted { call, admitted, tool_source, started },
-        Ok(Err(AdmitStop::Refused((kind, result, code)))) => {
-            Prepared::Refused { call, kind, result, code, tool_source, duration_ms: elapsed_ms(started) }
-        }
+        Ok(Ok(admitted)) => Prepared::Admitted {
+            call,
+            admitted,
+            tool_source,
+            started,
+        },
+        Ok(Err(AdmitStop::Refused((kind, result, code, refused_by)))) => Prepared::Refused {
+            call,
+            kind,
+            result,
+            code,
+            refused_by,
+            tool_source,
+            duration_ms: elapsed_ms(started),
+        },
         Ok(Err(AdmitStop::Parked)) => Prepared::Parked { call },
         Err(error) => {
             failed.store(true, Ordering::SeqCst);
@@ -2854,6 +2930,14 @@ where
             // rationale strip and any hook rewrite, and dispatch (grant and credential resolution) has not run yet.
             // Set before STARTED, so a call that got its STARTED always counts as dispatched.
             dispatched.store(true, std::sync::atomic::Ordering::SeqCst);
+            // The activity hub sees every STARTED, whatever the channel's tool-activity level (a disabled tap publishes nothing).
+            env.tap.tool_started(
+                call.id,
+                tool_call_index(env, call.idx),
+                call.name,
+                call.rationale,
+                &arguments,
+            );
             if let Some(activity) = env.activity {
                 // An admitted call's name is in the visible list (or the platform's task-result marker), so it needs only sanitising;
                 // `post_call` and `settle` derive the same value from the call's source for FINISHED (blank when unknown).
@@ -2861,9 +2945,26 @@ where
                 activity.started(env.deps, env.ctx, env.call_base, call.idx, &visible_name, &arguments).await;
             }
             let dispatch_result = dispatch(tool, arguments, call, agent, sandbox_pre).await;
-            finish_call(env, call, tool, tool_source, rewritten_by, started, dispatch_result).await
+            finish_call(
+                env,
+                call,
+                tool,
+                tool_source,
+                rewritten_by,
+                started,
+                dispatch_result,
+            )
+            .await
         }
-        Prepared::Refused { call, kind, result, code, tool_source, duration_ms } => CallDone::Ready(Executed {
+        Prepared::Refused {
+            call,
+            kind,
+            result,
+            code,
+            refused_by,
+            tool_source,
+            duration_ms,
+        } => CallDone::Ready(Executed {
             idx: call.idx,
             result,
             record: metrics::ToolRecord {
@@ -2872,6 +2973,7 @@ where
             },
             passed: false,
             failure: Some(code),
+            refused_by,
             duration_ms,
             withheld_read: false,
             agent_deliveries: Vec::new(),
@@ -2962,6 +3064,7 @@ async fn finish_call(
         record: metrics::ToolRecord { source: tool_source, outcome },
         passed,
         failure,
+        refused_by: None,
         duration_ms: elapsed_ms(started),
         // A guard that withheld or replaced a read_attachment result also withholds its bytes (clarification 5). Only that built-in's
         // own tool_use_id: a capability's result never staged attachment media, so there is nothing to refund.
@@ -3012,6 +3115,14 @@ async fn post_call(
         normalized.text.push('\n');
         normalized.text.push_str(&line);
     }
+    env.tap.tool_finished(
+        call.id,
+        tool_call_index(env, call.idx),
+        typed_tool,
+        done.failure,
+        done.refused_by,
+        &normalized.text,
+    );
     // O10: FINISHED, serial and in call order; the text is the guard-vetted result the model sees (cut by the frame builder).
     if let Some(activity) = env.activity {
         activity
@@ -3060,6 +3171,23 @@ async fn settle(
         }
         CallDone::Failed { idx, error, duration_ms } => {
             record_failed_call(env, &calls[idx].name, duration_ms);
+            // The hub gets the same FINISHED, whether or not the call got a STARTED (an admission failure has none).
+            {
+                let (_, source) = metrics::tool_identity(env.visible, &calls[idx].name);
+                let typed = if matches!(source, metrics::ToolSourceLabel::Unknown) {
+                    ""
+                } else {
+                    calls[idx].name.as_str()
+                };
+                env.tap.tool_finished(
+                    &calls[idx].id,
+                    tool_call_index(env, idx),
+                    typed,
+                    Some(failure::FailureCode::InternalError),
+                    None,
+                    "",
+                );
+            }
             // O10: an infrastructure failure still closes the call's STARTED (when there was one) with a FINISHED, not ok.
             if let Some(activity) = env.activity {
                 let (reported, source) = metrics::tool_identity(env.visible, &calls[idx].name);
@@ -3222,6 +3350,7 @@ async fn end_batch_on_failure(
     persist_synthetic_error_results(env.deps, env.transcript, ctxw, &calls[failing..], &interrupted).await;
     // O10: a sibling that got its STARTED was cancelled with the batch and never reaches `post_call`: close it, so every STARTED is
     // followed by its FINISHED.
+    env.tap.close_open_tools();
     if let Some(activity) = env.activity {
         activity.close_open(env.deps, env.ctx).await;
     }
@@ -3847,6 +3976,7 @@ async fn run_turn_body(
     group: Option<GroupInjection>,
     // When the turn's deadline drops this body (the summary call ends before it).
     deadline: tokio::time::Instant,
+    tap: &ActivityTap,
 ) -> anyhow::Result<TurnOutput> {
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
@@ -4336,6 +4466,8 @@ async fn run_turn_body(
             max_tokens: deps.max_output_tokens,
             thinking_budget: call_thinking,
         };
+        // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
+        let mut model_scope = tap.model_call(batch_no, &deps.model);
         let mut stream = deps.llm.complete(req).await?;
         trail.metrics().begin_call();
         // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
@@ -4388,7 +4520,10 @@ async fn run_turn_body(
                     let rationale = rationale::strip(declares, &mut arguments);
                     tool_calls.push(ModelCall { id, name, arguments, rationale });
                 }
-                StreamEvent::End { stop_reason: reason } => {
+                StreamEvent::End {
+                    stop_reason: reason,
+                } => {
+                    model_scope.stop_reason(&reason);
                     stop_reason = Some(reason);
                 }
                 StreamEvent::Usage {
@@ -4400,10 +4535,12 @@ async fn run_turn_body(
                     // above `i32::MAX` must clamp rather than go negative.
                     measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
                     call_usage.set(input_tokens, output_tokens);
+                    model_scope.usage(input_tokens, output_tokens);
                 }
             }
         }
         drop(call_usage);
+        drop(model_scope);
         if is_output_truncation(stop_reason.as_deref()) {
             // B4: EVERY tool call of this response is dropped, complete or not (a cut block whose JSON happens to parse is
             // indistinguishable from a whole one). Clearing BEFORE `assistant_blocks` is built means the stored row, the in-memory tail
@@ -4577,6 +4714,7 @@ async fn run_turn_body(
             run_deadline: None,
             activity: activity.as_ref(),
             call_base: u32::try_from(calls_so_far).unwrap_or(u32::MAX),
+            tap,
         };
         calls_so_far += tool_calls.len();
         let dispatched: Vec<std::sync::atomic::AtomicBool> =
@@ -4806,6 +4944,17 @@ fn ending_outcome(ending: &Ending) -> (&'static str, Option<&'static str>) {
     }
 }
 
+/// The activity outcome of an ending. Unlike the log label, a timed-out turn is `timed_out`.
+fn ending_activity_outcome(ending: &Ending) -> activity::Outcome {
+    match ending {
+        Ending::Finished(Ok(_)) => activity::Outcome::Completed,
+        Ending::Finished(Err(e)) if is_refusal(e) => activity::Outcome::Refused,
+        Ending::Finished(Err(_)) => activity::Outcome::Failed,
+        Ending::Interrupted(Interrupt::Cancelled(_)) => activity::Outcome::Cancelled,
+        Ending::Interrupted(Interrupt::TimedOut) => activity::Outcome::TimedOut,
+    }
+}
+
 /// The deepest depth a turn can have: what the stores can hold (`i32::MAX`); never wraps.
 const MAX_CHAIN_DEPTH: u32 = i32::MAX as u32;
 
@@ -4874,6 +5023,15 @@ async fn run_turn_inner(
         }
     };
 
+    // The activity entry opens once the turn is registered (a turn refused above opens none). A local guard: a panic or any early return
+    // below publishes `failed` / `cancelled` through its `Drop`. Its detail and members flags are read once, here.
+    let activity = activity::open_info(deps, &ctx)
+        .await
+        .map(|info| deps.turn_control.activity().open(info));
+    let tap = activity
+        .as_ref()
+        .map_or_else(|| ActivityTap::disabled_ref().clone(), activity::ActivityTurn::tap);
+
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs
     // after `send_end`, on every exit path, and can never be skipped by a
@@ -4890,7 +5048,17 @@ async fn run_turn_inner(
     };
     let deadline_at = tokio::time::Instant::now() + deps.turn_control.max_turn();
     let raced = std::panic::AssertUnwindSafe(async {
-        let body = run_turn_body(deps, &ctx, user_message, attachments, &trail, injections, group, deadline_at);
+        let body = run_turn_body(
+            deps,
+            &ctx,
+            user_message,
+            attachments,
+            &trail,
+            injections,
+            group,
+            deadline_at,
+            &tap,
+        );
         tokio::pin!(body);
         let cancelled = async {
             match &cancel {
@@ -4935,6 +5103,10 @@ async fn run_turn_inner(
     let ending = resolve_end(step, decision);
     let (end_outcome, reason) = ending_outcome(&ending);
     log_finished(end_outcome, reason);
+    // The entry ends BEFORE the adapter's terminal message, so a reader never sees a live turn whose reply has gone.
+    if let Some(a) = activity {
+        a.end(ending_activity_outcome(&ending));
+    }
     // The final assistant text, for an opted-in `on_turn_post`: present iff the turn completed.
     let post_reply = match &ending {
         Ending::Finished(Ok(out)) => Some(out.text.clone()),
@@ -7136,7 +7308,7 @@ mod agent_recursion {
         counts: &'a agent::SharedCounts,
     ) {
         assert_send(&execute_external(env, prepared, dispatched));
-        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts));
+        assert_send(&agent::run(deps, inner, visible, adm, tokio::time::Instant::now(), counts, env.tap));
         assert_send(&drive_serial_segment(env, calls, 0..calls.len(), all, ctxw, rich, false));
         assert_send(&drive_parallel_segment(env, calls, 0..calls.len(), 2, all, ctxw, rich, false));
     }

@@ -725,11 +725,13 @@ impl Inner {
 pub struct ApprovalRegistry {
     inner: Mutex<Inner>,
     events: broadcast::Sender<ApprovalEvent>,
+    /// The activity hub that sees every event before subscribers do (docs/specs/2026-11-27-v2-activity.md E2).
+    activity: Option<std::sync::Arc<crate::activity::ActivityHub>>,
 }
 
 impl Default for ApprovalRegistry {
     fn default() -> Self {
-        ApprovalRegistry { inner: Mutex::default(), events: broadcast::channel(EVENT_CAPACITY).0 }
+        ApprovalRegistry { inner: Mutex::default(), events: broadcast::channel(EVENT_CAPACITY).0, activity: None }
     }
 }
 
@@ -770,6 +772,12 @@ pub struct Registered<'a> {
 impl ApprovalRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Feeds every emitted event to `hub` as well.
+    pub fn with_activity(mut self, hub: std::sync::Arc<crate::activity::ActivityHub>) -> Self {
+        self.activity = Some(hub);
+        self
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -970,6 +978,9 @@ impl ApprovalRegistry {
 
     /// No subscribers is not an error.
     pub fn emit(&self, ev: ApprovalEvent) {
+        if let Some(hub) = &self.activity {
+            hub.approval_event(&ev);
+        }
         let _ = self.events.send(ev);
     }
 

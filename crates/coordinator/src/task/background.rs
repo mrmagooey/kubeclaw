@@ -602,6 +602,9 @@ pub async fn finish(pool: &PgPool, row: &TaskRow, result: JobResult) -> bool {
     finish_with(pool, row, result, &FINISH_BACKOFFS).await
 }
 
+/// The activity hub a finished job reports `task.settled` to (`None` in tests that drive `finish` directly).
+type Hub<'a> = Option<&'a Arc<crate::activity::ActivityHub>>;
+
 /// The replacement result of a row with a finished output (spec 4.6): only when the process exited 0 and its log was unusable
 /// (too large, not one JSON value, not UTF-8). Every other result, including every failed-start result (exit code 1) and a
 /// timeout, is the Job's own.
@@ -613,6 +616,17 @@ pub fn output_replacement(result: &JobResult) -> Option<serde_json::Value> {
 #[doc(hidden)]
 pub async fn finish_with(
     pool: &PgPool,
+    row: &TaskRow,
+    result: JobResult,
+    backoffs: &[Duration],
+) -> bool {
+    finish_reporting(pool, None, row, result, backoffs).await
+}
+
+/// `finish_with`, publishing `task.settled` to the origin turn's activity entry once the row is completed.
+async fn finish_reporting(
+    pool: &PgPool,
+    hub: Hub<'_>,
     row: &TaskRow,
     result: JobResult,
     backoffs: &[Duration],
@@ -662,6 +676,9 @@ pub async fn finish_with(
                     &format!("task completed by tool {}", done.capability),
                 )
                 .await;
+                if let Some(hub) = hub {
+                    super::report_task_settled(hub, &done);
+                }
                 return true;
             }
             Ok(other) => {
@@ -697,11 +714,31 @@ pub fn spawn_supervisor(
     row: TaskRow,
     mode: Mode,
 ) {
+    spawn_supervisor_reporting(pool, jobs, bg, guard, row, mode, None);
+}
+
+/// `spawn_supervisor`, whose job completion also publishes `task.settled` to `hub`.
+pub fn spawn_supervisor_reporting(
+    pool: PgPool,
+    jobs: Arc<dyn JobRunner>,
+    bg: Arc<BackgroundJobs>,
+    guard: InflightGuard,
+    row: TaskRow,
+    mode: Mode,
+    hub: Option<Arc<crate::activity::ActivityHub>>,
+) {
     tokio::spawn(async move {
         let id = row.id;
-        let ran = AssertUnwindSafe(supervise(&pool, jobs.as_ref(), &bg.config, row, mode))
-            .catch_unwind()
-            .await;
+        let ran = AssertUnwindSafe(supervise(
+            &pool,
+            jobs.as_ref(),
+            &bg.config,
+            hub.as_ref(),
+            row,
+            mode,
+        ))
+        .catch_unwind()
+        .await;
         if let Err(panic) = ran {
             tracing::error!(task = %id.0, panic = %crate::panic_message(&*panic), "PANIC in a background Job supervisor -- recovered; the reconciler takes over");
         }
@@ -713,6 +750,7 @@ async fn supervise(
     pool: &PgPool,
     jobs: &dyn JobRunner,
     cfg: &BackgroundConfig,
+    hub: Hub<'_>,
     row: TaskRow,
     mode: Mode,
 ) {
@@ -739,7 +777,7 @@ async fn supervise(
         };
         if let Some(result) = failure {
             // NO delete here (round-3 (a)): the row is now terminal and the reaper deletes the Job within a tick.
-            finish(pool, &row, result).await;
+            finish_reporting(pool, hub, &row, result, &FINISH_BACKOFFS).await;
             return;
         }
     }
@@ -764,7 +802,7 @@ async fn supervise(
                 Decision::Collect => {
                     match bounded(None, cfg.bounds.collect, jobs.collect_background(id)).await {
                         Some(Ok(result)) => {
-                            finish(pool, &row, result).await;
+                            finish_reporting(pool, hub, &row, result, &FINISH_BACKOFFS).await;
                             return;
                         }
                         Some(Err(e)) => {
@@ -776,11 +814,11 @@ async fn supervise(
                     }
                 }
                 Decision::Fail(text) => {
-                    finish(pool, &row, failed_result(text)).await;
+                    finish_reporting(pool, hub, &row, failed_result(text), &FINISH_BACKOFFS).await;
                     return;
                 }
                 Decision::Timeout => {
-                    finish(pool, &row, JobResult::Timeout).await;
+                    finish_reporting(pool, hub, &row, JobResult::Timeout, &FINISH_BACKOFFS).await;
                     return;
                 }
             },
@@ -844,13 +882,14 @@ pub async fn reconcile_until(
             Decision::Adopt => {
                 if let Some(guard) = deps.background.register(row.id) {
                     report.adopted += 1;
-                    spawn_supervisor(
+                    spawn_supervisor_reporting(
                         deps.pool.clone(),
                         deps.jobs.clone(),
                         deps.background.clone(),
                         guard,
                         row,
                         Mode::Adopt,
+                        Some(deps.turn_control.activity().clone()),
                     );
                 }
             }
@@ -863,8 +902,16 @@ pub async fn reconcile_until(
                 .await
                 {
                     Some(Ok(result)) => {
-                        report.completed +=
-                            usize::from(finish_with(&deps.pool, &row, result, &[]).await)
+                        report.completed += usize::from(
+                            finish_reporting(
+                                &deps.pool,
+                                Some(deps.turn_control.activity()),
+                                &row,
+                                result,
+                                &[],
+                            )
+                            .await,
+                        )
                     }
                     Some(Err(e)) => {
                         tracing::warn!(task = %row.id.0, error = ?e, "collecting a background Job's result failed; retrying next tick")
@@ -875,12 +922,28 @@ pub async fn reconcile_until(
                 }
             }
             Decision::Fail(text) => {
-                report.completed +=
-                    usize::from(finish_with(&deps.pool, &row, failed_result(text), &[]).await)
+                report.completed += usize::from(
+                    finish_reporting(
+                        &deps.pool,
+                        Some(deps.turn_control.activity()),
+                        &row,
+                        failed_result(text),
+                        &[],
+                    )
+                    .await,
+                )
             }
             Decision::Timeout => {
-                report.completed +=
-                    usize::from(finish_with(&deps.pool, &row, JobResult::Timeout, &[]).await)
+                report.completed += usize::from(
+                    finish_reporting(
+                        &deps.pool,
+                        Some(deps.turn_control.activity()),
+                        &row,
+                        JobResult::Timeout,
+                        &[],
+                    )
+                    .await,
+                )
             }
         }
     }
@@ -1097,13 +1160,16 @@ async fn start_inner(
                 deadline_seconds: eff,
                 created_at: row.created_at,
             };
-            spawn_supervisor(
+            // Before the spawn: a job that completes at once publishes `task.settled`, which must follow `task.started`.
+            super::report_task_started(deps.turn_control.activity(), &audited, "job");
+            spawn_supervisor_reporting(
                 deps.pool.clone(),
                 deps.jobs.clone(),
                 deps.background.clone(),
                 guard,
                 row,
                 Mode::Fresh(Box::new(req)),
+                Some(deps.turn_control.activity().clone()),
             );
             // After the spawn: no await sits between the insert and the supervisor owning the registration, so a
             // cancel or reconciler tick during the audit write finds a supervised job.

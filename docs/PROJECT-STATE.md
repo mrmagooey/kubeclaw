@@ -2388,6 +2388,11 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 387. **A model without thinking support fails every run of an inheriting profile.** The inherited budget applies to a profile that names another `model`; if that model rejects `thinking`, every run of the profile fails at its first model call like any provider error, until the profile says `0` or the deployment budget is unset. Signatures are model-bound, so a run resumed after its profile's model changed can also be rejected.
 388. **Subagent thinking replay cost grows with the run's iterations.** Each kept thinking block is replayed on every later call of the run (and in its stored transcript), so a run costs up to `max_iterations` x the budget in extra input tokens and reaches its compaction sooner; nothing caps it other than the profile's `max_iterations` and budget.
 389. **A thinking block containing NUL is dropped.** The message stores scrub NUL, so a block whose text, signature or redacted data holds U+0000 cannot be stored unchanged; the parser drops it (main loop and runs), the row lacks its leading thinking block, and the loop continues without thinking for the rest of that loop, silently.
+390. **Activity is per process (one replica); a restart loses every buffer.**
+391. **Background-task settles from store-layer sweeps, principal disable and capability removal are not reported; the UI says "outcome not reported here".**
+392. **Detail text (arguments, results, rationale) is untrusted and unscrubbed; operators redact with `on_tool_result` guards; admins reading it are audited once per turn.**
+393. **Under memory pressure detail of live turns is stripped oldest first (`detail_dropped`).**
+394. **Status-level admin viewing of other users' turns is not audited (as `/admin/turns`).**
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 

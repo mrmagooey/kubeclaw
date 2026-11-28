@@ -31,6 +31,19 @@ fn the_binary_wires_turn_tool_concurrency() {
     assert!(!config.tool_rationale);
     assert!(!TurnControl::from_config(&config).tool_rationale(), "from_config carries tool_rationale=false");
     std::env::remove_var("KUBECLAW_TOOL_RATIONALE");
+    // the activity knobs: NON-default values (the defaults are on / 900 s), so a forgotten `.with_activity(..)` cannot pass by coincidence
+    std::env::set_var("KUBECLAW_ACTIVITY", "off");
+    std::env::set_var("KUBECLAW_ACTIVITY_RETENTION_SECS", "120");
+    let config = CoordinatorConfig::from_env().unwrap();
+    assert!(!config.activity);
+    let wired = TurnControl::from_config(&config);
+    assert!(!wired.activity().enabled(), "from_config carries activity=off");
+    assert_eq!(wired.activity().retention(), std::time::Duration::from_secs(120), "from_config carries the retention");
+    std::env::remove_var("KUBECLAW_ACTIVITY");
+    std::env::remove_var("KUBECLAW_ACTIVITY_RETENTION_SECS");
+    let defaults = TurnControl::from_config(&CoordinatorConfig::from_env().unwrap());
+    assert!(defaults.activity().enabled());
+    assert_eq!(defaults.activity().retention(), std::time::Duration::from_secs(900));
     // the subagent limits: NON-default values, so a forgotten `.with_agent_run_limits(..)` cannot pass by coincidence
     std::env::set_var("KUBECLAW_AGENT_MAX_PER_TURN", "3");
     std::env::set_var("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS", "600");

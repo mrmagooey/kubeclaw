@@ -346,6 +346,9 @@ async fn complete_run(
                 &format!("task completed by capability {}", row.capability),
             )
             .await;
+            if let Some(hub) = state.activity() {
+                crate::task::report_task_settled(hub, &row);
+            }
             Ok((
                 StatusCode::ACCEPTED,
                 Json(json!({"status": "accepted", "task_id": row.id.0.to_string()})),

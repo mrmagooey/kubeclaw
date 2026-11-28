@@ -68,13 +68,17 @@ async fn assert_nothing_spent(w: &W) {
 
 /// The text of a `Refused` (a refusal the core made itself); any other variant fails the test.
 fn refused_text(a: &CapabilityAdmit) -> String {
-    let CapabilityAdmit::Refused((_, result, _)) = a else { panic!("expected Refused") };
+    let CapabilityAdmit::Refused((_, result, _, _)) = a else {
+        panic!("expected Refused")
+    };
     result["content"][0]["text"].as_str().unwrap().to_string()
 }
 
 /// The text of a `Denied` (the policy engine denied an authorization and wrote the deny row); any other variant fails the test.
 fn denied_text(a: &CapabilityAdmit) -> String {
-    let CapabilityAdmit::Denied((_, result, _)) = a else { panic!("expected Denied") };
+    let CapabilityAdmit::Denied((_, result, _, _)) = a else {
+        panic!("expected Denied")
+    };
     result["content"][0]["text"].as_str().unwrap().to_string()
 }
 

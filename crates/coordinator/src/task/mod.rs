@@ -278,6 +278,29 @@ pub async fn task_tick_groups_and_wait(
     outcomes
 }
 
+/// `task.started` on the entry of the turn that started the task (a publish to an evicted entry is dropped and counted). `source` is
+/// `capability`, `job` or `agent`.
+pub(crate) fn report_task_started(
+    hub: &std::sync::Arc<crate::activity::ActivityHub>,
+    row: &kubeclaw_store::task::TaskRow,
+    source: &str,
+) {
+    hub.tap(&row.origin_turn_id)
+        .task_started(row.id.0, source, row.origin_tool.as_deref());
+}
+
+/// `task.settled` on the origin turn's entry, with the row's terminal status (`completed`, `failed`, `cancelled`, `timed_out`).
+/// A row that is still running reports nothing.
+pub(crate) fn report_task_settled(
+    hub: &std::sync::Arc<crate::activity::ActivityHub>,
+    row: &kubeclaw_store::task::TaskRow,
+) {
+    if row.status != kubeclaw_store::task::TaskStatus::Running {
+        hub.tap(&row.origin_turn_id)
+            .task_settled(row.id.0, row.status.as_str());
+    }
+}
+
 /// One `authz_audit` row naming the task as the RESOURCE (`task:<id>`, spec R9), `via` the capability or, for a
 /// job row, the tool (`via_label`).
 /// Best effort: a failed insert is logged and never blocks the transition it records.

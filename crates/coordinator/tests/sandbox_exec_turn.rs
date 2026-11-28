@@ -588,6 +588,22 @@ async fn a_denied_call_does_not_suppress_the_next_prompt_but_the_same_call_is_no
     assert_eq!(seen(&w, "c2"), ("sandbox-out".to_string(), false));
 }
 
+/// The `refused_by` label of the `tool.finished` of call `call` in alice's only activity entry.
+fn refused_by_of(deps: &TurnDeps, alice: PrincipalId, call: &str) -> Option<kubeclaw_coordinator::activity::RefusedBy> {
+    use kubeclaw_coordinator::activity::{access::Reader, EventBody};
+    let hub = deps.turn_control.activity();
+    let r = Reader { principal: alice, admin: false, members: Default::default() };
+    let entry = hub.visible_summaries(&r, None, None).pop().expect("an activity entry");
+    let view = hub.turn_view(&r, &entry.turn_id).expect("the entry");
+    view.events
+        .iter()
+        .find_map(|e| match &e.body {
+            EventBody::ToolFinished { call_id, refused_by, .. } if call_id == call => Some(*refused_by),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no tool.finished for {call}"))
+}
+
 #[tokio::test]
 async fn a_guard_rewrite_that_changes_the_sandbox_is_refused_and_other_rewrites_are_not() {
     let rewrite = |a: Value| Some(json!({"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": a}));
@@ -601,6 +617,11 @@ async fn a_guard_rewrite_that_changes_the_sandbox_is_refused_and_other_rewrites_
     .await;
     run(&w).await;
     assert_eq!(seen(&w, "c1"), ("a guard may not change the sandbox".to_string(), true));
+    assert_eq!(
+        refused_by_of(&w.deps, w.alice, "c1"),
+        Some(kubeclaw_coordinator::activity::RefusedBy::Guard),
+        "the activity entry labels the refusal as the guard's"
+    );
     assert!(w.jobs.received().is_empty(), "no Job for either sandbox");
 
     let w = world(
