@@ -144,7 +144,7 @@ impl H {
             .unwrap();
     }
 
-    /// Reports, then waits until the report has been applied: the read loop applies a roster frame inline, so an Inbound sent
+    /// Reports, then waits until the report has been applied: a roster frame holds its ordering slot while it is applied, so an Inbound sent
     /// after it is answered only once the report is done. The outcome counter is process-wide (other tests move it too), so it
     /// is asserted as "moved by at least one".
     async fn report_counted(&mut self, conv: &str, ids: &[&str], outcome: &str) {
@@ -389,6 +389,53 @@ async fn outcome_no_conversation() {
     h.report_counted("ghost", &[ALICE], "no_conversation").await;
     h.report_counted("", &[ALICE], "no_conversation").await;
     assert_eq!(h.conversations().await, before, "a report never creates a conversation");
+}
+
+/// E16: the first message of a new group conversation, then its roster, on the same session with no wait in between: the
+/// report is ordered behind the Inbound's conversation row, so it is stored (`ok`), never dropped as `no_conversation`.
+#[tokio::test]
+async fn roster_right_after_the_first_inbound_is_stored() {
+    let mut h = H::start(true).await;
+    h.link(ALICE, "alice").await;
+    let before = outcome_count("ok");
+    for round in 0..5 {
+        let conv = format!("fresh-{round}");
+        h.tx
+            .send(ChannelMsg {
+                payload: Some(channel_msg::Payload::Inbound(Inbound {
+                    conversation_ref: conv.clone(),
+                    native_identity: ALICE.into(),
+                    text: "hi".into(),
+                    idempotency_key: format!("k-{conv}"),
+                    conversation_kind: ConversationKind::Group as i32,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        h.report(&conv, &[ALICE]).await;
+        // A barrier Inbound sits behind the report in the session's order, so its End means the report was applied.
+        h.barrier += 1;
+        let key = format!("barrier-{}", h.barrier);
+        h.tx
+            .send(ChannelMsg {
+                payload: Some(channel_msg::Payload::Inbound(Inbound {
+                    conversation_ref: "barrier".into(),
+                    native_identity: ALICE.into(),
+                    text: "hi".into(),
+                    idempotency_key: key,
+                    conversation_kind: ConversationKind::Group as i32,
+                    ..Default::default()
+                })),
+            })
+            .await
+            .unwrap();
+        h.end().await;
+        h.end().await;
+        assert_eq!(h.rows(&conv).await, 1, "round {round}: the roster must be stored");
+        assert!(h.stamped(&conv).await);
+    }
+    assert!(outcome_count("ok") >= before + 5);
 }
 
 #[tokio::test]

@@ -15,6 +15,8 @@ struct Shared {
     /// The lowest sequence number whose slot has not been dropped yet.
     front: watch::Sender<u64>,
     done: Mutex<BTreeSet<u64>>,
+    /// Admitted Inbounds whose conversation row may not exist yet (E16).
+    ensuring: watch::Sender<usize>,
 }
 
 pub struct SeqGate {
@@ -30,6 +32,7 @@ impl Default for SeqGate {
             shared: Arc::new(Shared {
                 front,
                 done: Mutex::new(BTreeSet::new()),
+                ensuring: watch::channel(0usize).0,
             }),
         }
     }
@@ -63,6 +66,35 @@ impl SeqSlot {
     }
 }
 
+impl SeqSlot {
+    /// Marks the Inbound holding this slot as "conversation not ensured yet" (E16). Taken BEFORE the slot is dropped, so a
+    /// successor that gets its turn always sees it; dropped once the conversation row exists (or the turn failed to make it).
+    pub fn begin_ensure(&self) -> EnsureToken {
+        self.shared.ensuring.send_modify(|n| *n += 1);
+        EnsureToken {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// Resolves when no admitted Inbound is still ensuring its conversation. Called by a successor that holds its own turn:
+    /// no new token can appear meanwhile, because later Inbounds are still waiting for this slot.
+    pub async fn wait_ensured(&self) {
+        let mut rx = self.shared.ensuring.subscribe();
+        let _ = rx.wait_for(|n| *n == 0).await;
+    }
+}
+
+/// Released by DROP, like a slot: an unwind or an early return still lets the roster proceed.
+pub struct EnsureToken {
+    shared: Arc<Shared>,
+}
+
+impl Drop for EnsureToken {
+    fn drop(&mut self) {
+        self.shared.ensuring.send_modify(|n| *n -= 1);
+    }
+}
+
 impl Drop for SeqSlot {
     fn drop(&mut self) {
         let mut done = self.shared.done.lock().unwrap_or_else(|e| e.into_inner());
@@ -78,6 +110,20 @@ impl Drop for SeqSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn wait_ensured_holds_until_every_token_is_dropped() {
+        let gate = SeqGate::default();
+        let s0 = gate.reserve();
+        let s1 = gate.reserve();
+        let t = s0.begin_ensure();
+        drop(s0);
+        s1.wait_turn().await;
+        let mut w = Box::pin(s1.wait_ensured());
+        assert!(futures::poll!(&mut w).is_pending());
+        drop(t);
+        assert!(futures::poll!(&mut w).is_ready());
+    }
 
     #[tokio::test]
     async fn a_slot_waits_for_every_lower_slot_to_be_dropped() {

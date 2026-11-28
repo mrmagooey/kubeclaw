@@ -661,6 +661,7 @@ identities that resolve to no known user are dropped and nothing is created for 
 **When to send.** On connect for each group conversation you know, on every membership change, and at least every
 `KUBECLAW_ROSTER_MAX_AGE_SECS / 2` (default 900 s): the coordinator stops honouring a roster that is older than `KUBECLAW_ROSTER_MAX_AGE_SECS`
 (INSTALL), so an adapter that falls silent loses its members' access.
+A report is applied in order behind every `Inbound` you sent earlier on the same session, so you may send a group's first report right after its first message.
 
 **Trust.** What the adapter asserts is believed: a wrong roster gives a person status-level viewing of the conversation's turns (PROJECT-STATE
 risks 395-397). Report only what the platform itself says about membership.
