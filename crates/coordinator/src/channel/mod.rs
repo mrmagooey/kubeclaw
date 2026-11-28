@@ -521,6 +521,8 @@ async fn registered_frame(
 /// The features stored on the session: what the adapter declared, minus `approvals` where the scheme does not cover
 /// `Inbound.control` (docs/specs/2026-11-20-v2-structured-approvals.md, 3 and 4.4). Every other field is unchanged, including
 /// `reply_mode` and `tool_activity` as DECLARED (the effective values are `output::effective_output`'s, per turn).
+/// `roster` is likewise echoed as declared: whether a report is accepted is judged per frame (`activity::roster::handle_report`),
+/// so a `not_attested` instance stays distinguishable from a session that never declared it.
 fn effective_features(
     declared: kubeclaw_proto::channel::Features,
     verification: kubeclaw_store::Verification,
@@ -847,6 +849,32 @@ async fn handle_connection_body(
                                     device::handle_identity_event(&deps.pool, &instance_id, ev),
                                 )
                                 .await;
+                            }
+                            // Roster report (spec 10): applied INLINE so two reports are applied in order (an older one never
+                            // overwrites a newer one). A timeout or error is logged and never ends the session.
+                            Some(ChannelPayload::ConversationRoster(r)) => {
+                                let declared =
+                                    registry.session_declared_roster(&instance_id, session_id);
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(10),
+                                    crate::activity::roster::handle_report(
+                                        &deps.pool,
+                                        deps.turn_control.activity(),
+                                        &instance_id,
+                                        declared,
+                                        r,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(_)) => {}
+                                    Ok(Err(e)) => {
+                                        tracing::warn!(error = %e, instance_id = %instance_id, "applying a conversation roster report failed")
+                                    }
+                                    Err(_) => {
+                                        tracing::warn!(instance_id = %instance_id, "applying a conversation roster report timed out")
+                                    }
+                                }
                             }
                             // Conversation context (spec 11): reserve-then-spawn like an Inbound. The slot keeps the frame behind every
                             // earlier Inbound's ADMISSION (it never overtakes the message it retracts at admission); whether that

@@ -280,6 +280,19 @@ impl ConnectionRegistry {
             })
     }
 
+    /// Whether session `session` of `instance_id` declared `Features.roster` (false for an unknown or ended session).
+    pub fn session_declared_roster(&self, instance_id: &str, session: SessionId) -> bool {
+        self.instances
+            .lock()
+            .unwrap()
+            .get(instance_id)
+            .is_some_and(|s| {
+                s.sessions
+                    .iter()
+                    .any(|l| l.id == session && l.features.roster)
+            })
+    }
+
     /// The live `acks` session a stored end goes to: `session` when named (it must be live and have declared `acks`),
     /// else (the resend) the most recently attached one that already holds a sent-mark for `turn_id`, so a resend
     /// goes back to the session the end was first sent to (#54), else the most recently attached. Callers choose:
@@ -2382,6 +2395,25 @@ mod acks_tests {
             !r.session_declared_acks("chan", acks_id),
             "an ended session no longer counts"
         );
+    }
+
+    #[test]
+    fn session_declared_roster_per_session() {
+        let r = ConnectionRegistry::new();
+        let (tx_p, _rx_p) = mpsc::channel(4);
+        let (_t, plain_id) = r.attach_session("chan".into(), plain(), tx_p, "h".into());
+        assert!(!r.session_declared_roster("chan", plain_id));
+        let roster = kubeclaw_proto::channel::Features {
+            roster: true,
+            ..plain()
+        };
+        let (tx_r, _rx_r) = mpsc::channel(4);
+        let (token_r, roster_id) = r.attach_session("chan".into(), roster, tx_r, "h".into());
+        assert!(r.session_declared_roster("chan", roster_id));
+        assert!(!r.session_declared_roster("chan", plain_id));
+        assert!(!r.session_declared_roster("other", roster_id));
+        r.disconnect("chan", &token_r);
+        assert!(!r.session_declared_roster("chan", roster_id));
     }
 
     #[test]

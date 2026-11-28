@@ -8,6 +8,7 @@
 
 pub mod access;
 pub mod event;
+pub mod roster;
 pub mod tap;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,6 +36,7 @@ pub const MAX_EVENTS_PER_ENTRY: usize = 512;
 pub const MAX_ENTRIES: usize = 256;
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
 pub const BROADCAST_CAPACITY: usize = 1024;
+const ROSTER_BROADCAST_CAPACITY: usize = 64;
 /// Estimated bytes per stored event on top of its field lengths.
 pub const EVENT_OVERHEAD: usize = 128;
 /// How often the sweep task removes expired entries.
@@ -360,7 +362,7 @@ pub fn render() -> String {
         EVENTS_STORED.load(Ordering::Relaxed),
         EVENTS_NO_ENTRY.load(Ordering::Relaxed),
         OVER_CAP.load(Ordering::Relaxed),
-    )
+    ) + &roster::render()
 }
 
 pub struct ActivityHub {
@@ -372,6 +374,8 @@ pub struct ActivityHub {
     stored: AtomicU64,
     no_entry: AtomicU64,
     over_cap: AtomicU64,
+    /// `roster_changed{conversation_id}`: in-process only, independent of `enabled`.
+    roster_tx: broadcast::Sender<Uuid>,
 }
 
 impl ActivityHub {
@@ -394,7 +398,17 @@ impl ActivityHub {
             stored: AtomicU64::new(0),
             no_entry: AtomicU64::new(0),
             over_cap: AtomicU64::new(0),
+            roster_tx: broadcast::channel(ROSTER_BROADCAST_CAPACITY).0,
         })
+    }
+
+    /// Tells in-process subscribers a conversation's roster was replaced. Never blocks; no subscriber is fine.
+    pub fn notify_roster_changed(&self, conversation_id: Uuid) {
+        let _ = self.roster_tx.send(conversation_id);
+    }
+
+    pub fn subscribe_roster(&self) -> broadcast::Receiver<Uuid> {
+        self.roster_tx.subscribe()
     }
 
     /// Test support: a hub with explicit per-entry event, entry and byte bounds.
