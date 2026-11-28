@@ -896,6 +896,15 @@ impl ActivityHub {
                 .is_some_and(|e| e.audited.insert(admin))
         })
     }
+
+    /// Undoes `first_detail_by` for the pair, when the route could not write the audit row (so the next delivery retries it).
+    pub fn forget_detail_by(&self, turn_id: &str, admin: PrincipalId) {
+        self.with_state(|st| {
+            if let Some(e) = st.entries.get_mut(turn_id) {
+                e.audited.remove(&admin);
+            }
+        });
+    }
 }
 
 /// The RAII handle of an open entry. `end` publishes `turn.ended`; dropping it without `end` publishes `failed` when panicking and

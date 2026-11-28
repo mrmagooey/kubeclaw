@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -14,13 +14,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use kubeclaw_policy::Verb;
 use kubeclaw_store::PrincipalId;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use super::error::AdminError;
-use super::pagination::AdminQuery;
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::activity::access::{level_for, Level, Reader};
 use crate::activity::event::{project, summary_json};
@@ -172,8 +172,19 @@ async fn audit_detail(state: &AdminState, turn_id: &str, admin: PrincipalId) {
     )
     .await
     {
-        tracing::error!(error = %e, turn_id, "writing the activity detail audit row failed");
+        tracing::error!(error = %e, turn_id, "writing the activity detail audit row failed; it is retried at the next delivery");
+        // Un-mark the pair, so the next delivery of this entry to this admin writes the row again.
+        state.turns.activity().forget_detail_by(turn_id, admin);
     }
+}
+
+/// Parses the raw query string after the disabled and authentication checks, so those answer first (the codes of `AdminQuery`).
+fn parse_query<T: DeserializeOwned>(raw: Option<String>) -> Result<T, AdminError> {
+    let invalid = || AdminError::bad_request("invalid_query", "a query parameter is missing or invalid");
+    let uri: axum::http::Uri = format!("http://activity/?{}", raw.unwrap_or_default())
+        .parse()
+        .map_err(|_| invalid())?;
+    axum::extract::Query::<T>::try_from_uri(&uri).map(|q| q.0).map_err(|_| invalid())
 }
 
 #[derive(Deserialize)]
@@ -187,10 +198,11 @@ struct ListQuery {
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminQuery(q): AdminQuery<ListQuery>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, AdminError> {
     ensure_enabled(&state)?;
     let (_, reader) = reader(&state, &headers).await?;
+    let q: ListQuery = parse_query(raw)?;
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(AdminError::bad_request("invalid_limit", "limit must be between 1 and 100").with_field("limit"));
@@ -317,10 +329,11 @@ async fn snapshot_frame(state: &AdminState, reader: &Reader, turn: Option<&str>)
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    AdminQuery(q): AdminQuery<EventsQuery>,
+    RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
     ensure_enabled(&state)?;
     let (principal, mut reader) = reader(&state, &headers).await?;
+    let q: EventsQuery = parse_query(raw)?;
     let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
         AdminError::new(
             StatusCode::TOO_MANY_REQUESTS,
@@ -398,9 +411,13 @@ async fn events_route(
                 _ = tick.tick() => {
                     match self::reader(&state, &headers).await {
                         Ok((_, fresh)) => reader = fresh,
-                        Err(_) => {
+                        // Only a failed authentication ends the stream; a grants or database failure keeps the last reader.
+                        Err(e) if matches!(e.status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
                             yield Ok(sse_event("session_expired", &json!({})));
                             break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(code = %e.code, "activity stream credential re-check failed; keeping the previous levels");
                         }
                     }
                     yield Ok(Event::default().comment("keepalive"));

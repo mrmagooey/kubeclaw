@@ -548,6 +548,18 @@ fn first_detail_by_true_once() {
 }
 
 #[test]
+fn forget_detail_by_allows_the_next_first() {
+    let h = hub();
+    let admin = PrincipalId(Uuid::from_u128(9));
+    let _t = h.open(info("a"));
+    assert!(h.first_detail_by("a", admin));
+    h.forget_detail_by("a", admin);
+    assert!(h.first_detail_by("a", admin), "retried after a forget");
+    assert!(!h.first_detail_by("a", admin));
+    h.forget_detail_by("unknown", admin);
+}
+
+#[test]
 fn visible_summaries_filter_and_order_live_first() {
     let h = hub();
     let mut other = info("b");

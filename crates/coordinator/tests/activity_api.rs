@@ -4,7 +4,8 @@
 
 mod common;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use common::activity_world::*;
@@ -48,12 +49,32 @@ async fn disabled_hub_answers_404_activity_disabled_before_auth() {
         "/v1/activity/turns",
         "/v1/activity/turns/t1",
         "/v1/activity/events",
+        "/v1/activity/turns?bogus=1",
+        "/v1/activity/turns?limit=abc",
+        "/v1/activity/events?bogus=1",
     ] {
         let (status, body) = get_raw(&aw, None, path).await;
         assert_eq!(status, 404, "{path}");
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["code"], "activity_disabled", "{path}");
     }
+}
+
+#[tokio::test]
+async fn malformed_query_without_token_is_401() {
+    let aw = world().await;
+    for path in [
+        "/v1/activity/turns?bogus=1",
+        "/v1/activity/turns?limit=abc",
+        "/v1/activity/events?bogus=1",
+    ] {
+        let (status, _) = get_raw(&aw, None, path).await;
+        assert_eq!(status, 401, "{path}");
+    }
+    let (status, v) = get_as(&aw, &aw.w.token, "/v1/activity/turns?bogus=1").await;
+    assert_eq!((status, v["code"].as_str()), (400, Some("invalid_query")));
+    let (status, v) = get_as(&aw, &aw.w.token, "/v1/activity/events?bogus=1").await;
+    assert_eq!((status, v["code"].as_str()), (400, Some("invalid_query")));
 }
 
 #[tokio::test]
@@ -709,6 +730,90 @@ async fn grant_removed_drops_detail_at_next_keepalive() {
         sse.try_next(Duration::from_millis(400)).await.is_none(),
         "an admin who lost the grant gets nothing of another user's turn"
     );
+}
+
+/// The real policy engine, whose grants lookup fails while `fail` is set.
+struct FlakyGrants {
+    inner: kubeclaw_policy::SqlPolicyEngine,
+    fail: Arc<AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl kubeclaw_policy::PolicyEngine for FlakyGrants {
+    async fn authorize(
+        &self,
+        req: &kubeclaw_policy::AuthzRequest,
+    ) -> anyhow::Result<kubeclaw_policy::Decision> {
+        self.inner.authorize(req).await
+    }
+    async fn effective_grants(&self, p: kubeclaw_store::PrincipalId) -> anyhow::Result<kubeclaw_policy::PermissionSet> {
+        if self.fail.load(Ordering::SeqCst) {
+            anyhow::bail!("grants unavailable");
+        }
+        self.inner.effective_grants(p).await
+    }
+}
+
+#[tokio::test]
+async fn failing_grants_lookup_at_keepalive_keeps_the_stream_and_levels() {
+    let fail = Arc::new(AtomicBool::new(false));
+    let flag = fail.clone();
+    let aw = world_with(None, vec![], move |mut s| {
+        s.policy = Arc::new(FlakyGrants {
+            inner: kubeclaw_policy::SqlPolicyEngine::new(s.pool.clone()),
+            fail: flag,
+        });
+        s.with_approval_keepalive(Duration::from_millis(50))
+    })
+    .await;
+    let t = open_entry(&aw, "t1", aw.w.alice, Uuid::new_v4(), true, false);
+    let mut sse = Sse::open(&aw, &aw.admin_token, "", None).await.unwrap();
+    assert_eq!(sse.event().await.0, "snapshot");
+    fail.store(true, Ordering::SeqCst);
+    for _ in 0..3 {
+        let frame = sse.frame(HANG).await.expect("the stream must stay open");
+        assert!(frame.starts_with(':'), "only keepalives, no session_expired: {frame}");
+    }
+    t.tap().tool_started("c1", None, "echo__a", Some("why"), &json!({}));
+    let f = sse.next().await;
+    assert_eq!((f.name.as_str(), f.data["rationale"].as_str()), ("tool.started", Some("why")), "previous reader kept");
+    fail.store(false, Ordering::SeqCst);
+    t.tap().tool_finished("c1", None, "echo__a", None, None, "");
+    assert_eq!(sse.next().await.name, "tool.finished");
+}
+
+#[tokio::test]
+async fn approval_id_owner_only_on_stream() {
+    let aw = world_with(None, vec![batch("c1"), done()], |s| s).await;
+    let (run, id, sha) = start(&aw.w, "c1").await;
+    let header = format!("{}-0", aw.hub.epoch());
+    // Replay: the pending event is already buffered.
+    let mut owner = Sse::open(&aw, &aw.w.token, "", Some(&header)).await.unwrap();
+    let mut admin = Sse::open(&aw, &aw.admin_token, "", Some(&header)).await.unwrap();
+    for (sse, is_owner) in [(&mut owner, true), (&mut admin, false)] {
+        let pending = loop {
+            let f = sse.next().await;
+            if f.name == "approval.pending" {
+                break f.data;
+            }
+        };
+        assert_eq!(pending.get("approval_id").is_some(), is_owner, "replay owner={is_owner}");
+        if is_owner {
+            assert_eq!(pending["approval_id"], id.to_string());
+        }
+    }
+    // Live: the resolution reaches both streams.
+    assert_eq!(decide(&aw.w, id, "approve", &sha).await.0, 200);
+    for (sse, is_owner) in [(&mut owner, true), (&mut admin, false)] {
+        let resolved = loop {
+            let f = sse.next().await;
+            if f.name == "approval.resolved" {
+                break f.data;
+            }
+        };
+        assert_eq!(resolved.get("approval_id").is_some(), is_owner, "live owner={is_owner}");
+    }
+    finish(&aw.w, run).await;
 }
 
 #[tokio::test]
