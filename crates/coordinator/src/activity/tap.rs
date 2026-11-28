@@ -179,6 +179,7 @@ impl RunScope {
     /// Publishes `run.ended` with the run's final status and counts. `RunStatus::Waiting` is a background run parked on an approval.
     pub fn end(mut self, status: RunStatus, counts: &RunCounts) {
         if let Some(tap) = self.tap.take() {
+            tap.close_open_tools();
             tap.publish_run_ended(status, counts);
         }
     }
@@ -187,6 +188,7 @@ impl RunScope {
 impl Drop for RunScope {
     fn drop(&mut self) {
         if let Some(tap) = self.tap.take() {
+            tap.close_open_tools();
             tap.publish_run_ended(RunStatus::Cancelled, &RunCounts::default());
         }
     }

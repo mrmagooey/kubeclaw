@@ -281,7 +281,7 @@ fn event_frame(epoch: &str, ev: &StoredEvent, level: Level, is_owner: bool) -> E
 /// How a stream starts: replaying buffered events (with the seq the client has now seen up to), or a snapshot (after a `reset` with
 /// this reason when the client's `Last-Event-ID` could not be honoured).
 enum Start {
-    Replay(Vec<(Arc<EntryMeta>, StoredEvent)>, u64),
+    Replay(Vec<(Arc<EntryMeta>, Arc<StoredEvent>)>, u64),
     Snapshot(Option<&'static str>),
 }
 

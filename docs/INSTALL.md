@@ -3015,7 +3015,7 @@ coordinator's memory.
   `output.activity_detail: true` on a channel instance adds tool arguments, tool results and the sanitized rationale for the turn's owner and for admins; turn it on only where those people may read them.
   `activity_members` (also under `output`) is reserved for conversation rosters (a later cycle) and has no effect now.
 - **Detail text is untrusted and unscrubbed.** Arguments, results and rationale are model and tool output, shown as they were after the `on_tool_result` guards ran (each cut at 4096 bytes). Nothing else removes
-  secrets from them: a tool that returns a token returns it here too. Redact with `on_tool_result` guards before enabling `activity_detail`, and render the text escaped in any client.
+  secrets from them: a tool that returns a token returns it here too. Redact results with `on_tool_result` guards before enabling `activity_detail`, and render the text escaped in any client. Those guards vet results only: the arguments shown (`arguments_json`) are the call's arguments after any `on_tool_call` rewrite and before the result, so only an `on_tool_call` rewrite can shape them.
 - **Audit.** An admin who is not the owner first reading a turn at detail writes one `authz_audit` row (`activity:turn:<turn_id>`, verb `read`) per turn; reading at status level is not audited.
 - **Memory and failure.** The hub keeps at most 512 events per turn, 256 turns and about 32 MiB; under pressure ended turns go first, then the detail of the largest live turn is dropped. It cannot fail or
   slow a turn. Watch `kubeclaw_activity_events_total` and `kubeclaw_activity_entries_over_cap_total` on the coordinator's metrics.

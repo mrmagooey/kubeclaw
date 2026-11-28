@@ -945,7 +945,8 @@ is the message store and `authz_audit`.
 
   `status` is the full event timeline with names, outcomes and counts. `detail` adds `rationale`, `arguments_json` (cut at 4096 bytes; empty with `arguments_truncated: true` above that) and `result_text`
   (the guard-vetted result, cut at 4096 bytes on a character boundary, with `result_truncated`) to tool events. These texts are untrusted model and tool output and are **not** scrubbed (INSTALL "Operating
-  activity"). `approval_id` is shown only to the owner. A non-owner admin who first receives a turn at `detail` (on any route) causes one `authz_audit` row (verb `read`, resource `activity:turn:<turn_id>`,
+  activity"): `on_tool_result` guards vet results only, so `arguments_json` (the arguments after any `on_tool_call` rewrite, before the result) can be shaped only by an `on_tool_call` rewrite.
+  An instance without `output.activity_detail` never has detail stored. `approval_id` is shown only to the owner. A non-owner admin who first receives a turn at `detail` (on any route) causes one `authz_audit` row (verb `read`, resource `activity:turn:<turn_id>`,
   decision `allow`, via `admin`); later deliveries of that turn to that admin write none. A failed audit insert is logged, the read is still served and the row is retried at the next delivery.
   Status-level reads by admins are not audited. Conversation roster members come from the roster source; an error looking it up means no member access for that read (fail closed). Cycle C1 ships no
   roster, so `activity_members` has no effect until conversation rosters are accepted.
@@ -1002,7 +1003,8 @@ An event is a JSON object: `id`, `turn_id`, `at` (RFC 3339, milliseconds, UTC), 
 | `task.settled` | `task_id`, `status` (`completed`, `failed`, `cancelled`, `timed_out`) |
 
 `turn.ended` tells `timed_out` from `failed`. A foreground run dropped with its parent ends `run.ended` with `cancelled`; a background run parked on an approval ends its own entry `completed` with a last
-`run.ended` of `waiting` (the resumed execution opens a new entry). Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391).
+`run.ended` of `waiting` (the resumed execution opens a new entry). Background-task settles from store-layer sweeps, a disabled principal or a removed capability are not reported (risk 391). A `task.settled` or `approval.resolved` (and the `tool.finished` of a call still open) that
+arrives after its turn ended is shown while the turn is retained: it is added to the ended turn and streamed, and `turn.ended` does not change.
 
 **Bounds.** A turn keeps its last 512 events; the process keeps 256 turns and about 32 MiB of event text. Ended turns are kept for `KUBECLAW_ACTIVITY_RETENTION_SECS` (default 900), then removed. Over the
 caps, ended turns are evicted oldest first (`turn.evicted`); if live turns alone exceed the memory cap, the detail fields of the oldest events of the largest live turn are dropped and those events carry

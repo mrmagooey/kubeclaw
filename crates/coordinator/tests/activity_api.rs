@@ -423,6 +423,36 @@ async fn admin_audit_row_written_once() {
     assert_eq!(activity_audit(&aw.w.pool).await.len(), 3);
 }
 
+#[tokio::test]
+async fn admin_audit_row_written_once_on_the_replay_path() {
+    let aw = world().await;
+    let t1 = open_entry(&aw, "t1", aw.w.alice, Uuid::new_v4(), true, false);
+    tool_pair(&t1, "a", json!({"x": 1}));
+    assert!(activity_audit(&aw.w.pool).await.is_empty());
+    // The admin resumes from before everything: the buffered detail events are replayed, and the first one audits.
+    let last = format!("{}-0", aw.hub.epoch());
+    let mut sse = Sse::open(&aw, &aw.admin_token, "", Some(&last)).await.unwrap();
+    let mut names = vec![];
+    for _ in 0..3 {
+        let f = sse.next().await;
+        assert_ne!(f.name, "snapshot", "a replay sends no snapshot");
+        names.push(f.name);
+    }
+    assert_eq!(names, ["turn.started", "tool.started", "tool.finished"]);
+    // A second resume and a live event add no row.
+    let mut again = Sse::open(&aw, &aw.admin_token, "", Some(&last)).await.unwrap();
+    for _ in 0..3 {
+        again.next().await;
+    }
+    t1.tap().tool_started("b", Some(1), "echo__a", None, &json!({}));
+    assert_eq!(sse.event().await.0, "tool.started");
+    let rows = activity_audit(&aw.w.pool).await;
+    assert_eq!(
+        rows,
+        vec![(aw.admin.0, "read".into(), "activity:turn:t1".into(), "allow".into())]
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------- SSE
 
 #[tokio::test]

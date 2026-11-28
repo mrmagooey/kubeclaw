@@ -41,7 +41,7 @@ fn drain(rx: &mut broadcast::Receiver<Arc<Published>>) -> Vec<Arc<Published>> {
     v
 }
 
-fn events_of(h: &ActivityHub, turn: &str) -> Vec<StoredEvent> {
+fn events_of(h: &ActivityHub, turn: &str) -> Vec<Arc<StoredEvent>> {
     h.turn_view(&owner_reader(), turn)
         .map(|v| v.events)
         .unwrap_or_default()
@@ -365,9 +365,10 @@ fn publish_after_end_is_dropped_and_counted() {
         h.no_entry.load(Ordering::Relaxed),
     );
     let mut rx = h.subscribe();
+    drop(tap.model_call(1, "m"));
     tool_started(&tap, 1);
     assert_eq!(h.stored.load(Ordering::Relaxed), stored);
-    assert_eq!(h.no_entry.load(Ordering::Relaxed), no_entry + 1);
+    assert_eq!(h.no_entry.load(Ordering::Relaxed), no_entry + 3);
     assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
     assert_eq!(
         events_of(&h, "a").len(),
@@ -808,4 +809,127 @@ fn a_dropped_run_entry_closes_run_then_turn_as_cancelled() {
         kinds,
         ["turn.started", "run.started", "run.ended", "turn.ended"]
     );
+}
+
+#[test]
+fn task_settled_after_end_is_stored() {
+    let h = hub();
+    let t = h.open(info("a"));
+    let tap = t.tap();
+    let task = Uuid::from_u128(7);
+    tap.task_started(task, "job", Some("x/y"));
+    t.end(Outcome::Completed);
+    let mut rx = h.subscribe();
+    tap.task_settled(task, "completed");
+    let evs = events_of(&h, "a");
+    let kinds: Vec<_> = evs.iter().map(|e| e.body.kind()).collect();
+    assert_eq!(
+        kinds,
+        ["turn.started", "task.started", "turn.ended", "task.settled"]
+    );
+    assert!(matches!(
+        &evs[2].body,
+        EventBody::TurnEnded {
+            outcome: Outcome::Completed,
+            ..
+        }
+    ));
+    let p = rx.try_recv().expect("the settle is broadcast");
+    assert!(matches!(&p.item, PublishedItem::Event(e) if e.body.kind() == "task.settled"));
+    let view = h.turn_view(&owner_reader(), "a").unwrap();
+    assert!(view.summary.ended, "the entry stays ended");
+}
+
+#[test]
+fn approval_resolved_after_end_is_stored() {
+    let h = hub();
+    let t = h.open(info("a"));
+    h.approval_event(&ApprovalEvent::Created(approval_view("a", None)));
+    t.end(Outcome::Completed);
+    assert_eq!(
+        h.turn_view(&owner_reader(), "a")
+            .unwrap()
+            .summary
+            .pending_approvals,
+        1
+    );
+    let mut v = approval_view("a", None);
+    v.state = ApprovalState::Approved;
+    h.approval_event(&ApprovalEvent::Resolved(v));
+    let view = h.turn_view(&owner_reader(), "a").unwrap();
+    assert_eq!(view.summary.pending_approvals, 0);
+    assert_eq!(view.events.last().unwrap().body.kind(), "approval.resolved");
+    assert!(view.summary.ended);
+}
+
+#[test]
+fn tool_finished_after_end_closes_only_a_call_open_in_the_entry() {
+    let h = hub();
+    let t = h.open(info("a"));
+    let tap = t.tap();
+    tool_started(&tap, 1);
+    t.end(Outcome::Failed);
+    assert_eq!(h.turn_view(&owner_reader(), "a").unwrap().summary.open_tools, 0);
+    tap.tool_finished("c1", Some(1), "x/y", None, None, "ok");
+    tap.tool_finished("c9", Some(9), "x/y", None, None, "ok");
+    let kinds: Vec<_> = events_of(&h, "a").iter().map(|e| e.body.kind()).collect();
+    assert_eq!(
+        kinds,
+        ["turn.started", "tool.started", "turn.ended", "tool.finished"]
+    );
+}
+
+#[test]
+fn detail_not_stored_when_not_allowed() {
+    let h = hub();
+    let t = h.open(test_info("a", owner(), Uuid::from_u128(100), false, false));
+    let tap = t.tap();
+    tap.tool_started("c1", Some(1), "x/y", Some("why"), &json!({"k": "v".repeat(10_000)}));
+    tap.tool_finished("c1", Some(1), "x/y", None, None, &"r".repeat(10_000));
+    let evs = events_of(&h, "a");
+    for e in &evs {
+        match &e.body {
+            EventBody::ToolStarted { detail, .. } => assert!(detail.is_none()),
+            EventBody::ToolFinished { detail, .. } => assert!(detail.is_none()),
+            _ => {}
+        }
+        assert!(!e.detail_dropped, "no marker: nothing was ever stored");
+    }
+    let bytes: usize = h.lock().bytes;
+    assert!(bytes < 4_000, "bytes stayed small: {bytes}");
+}
+
+#[test]
+fn run_scope_end_and_drop_close_the_runs_open_tools_first() {
+    let h = hub();
+    let t = h.open(info("a"));
+    let tap = run_tap(&h, "a", 9);
+    let scope = tap.run_started(None);
+    tool_started(&tap, 1);
+    scope.end(RunStatus::TimedOut, &RunCounts::default());
+    let kinds: Vec<_> = events_of(&h, "a").iter().map(|e| e.body.kind()).collect();
+    assert_eq!(
+        kinds,
+        ["turn.started", "run.started", "tool.started", "tool.finished", "run.ended"]
+    );
+    assert_eq!(h.turn_view(&owner_reader(), "a").unwrap().summary.open_tools, 0);
+
+    let tap = run_tap(&h, "a", 10);
+    let scope = tap.run_started(None);
+    tool_started(&tap, 2);
+    drop(scope);
+    let evs = events_of(&h, "a");
+    let tail: Vec<_> = evs.iter().rev().take(2).map(|e| e.body.kind()).collect();
+    assert_eq!(tail, ["run.ended", "tool.finished"]);
+    drop(t);
+}
+
+#[test]
+fn inert_guard_of_a_duplicate_open_yields_a_disabled_tap() {
+    let h = hub();
+    let first = h.open(info("a"));
+    let second = h.open(info("a"));
+    drop(second.tap().model_call(1, "m"));
+    assert_eq!(events_of(&h, "a").len(), 1, "only turn.started");
+    drop(first);
 }

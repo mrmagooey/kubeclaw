@@ -138,7 +138,7 @@ impl From<EntryInfo> for EntryMeta {
 
 #[derive(Debug, Clone)]
 pub enum PublishedItem {
-    Event(StoredEvent),
+    Event(Arc<StoredEvent>),
     /// The entry's new total of events dropped from its ring (never stored).
     Dropped {
         count: u64,
@@ -161,14 +161,14 @@ pub struct TurnView {
     pub summary: TurnSummary,
     pub is_owner: bool,
     /// Oldest first, unprojected.
-    pub events: Vec<StoredEvent>,
+    pub events: Vec<Arc<StoredEvent>>,
     pub dropped: u64,
 }
 
 #[derive(Debug)]
 pub enum Replay {
     /// Every visible buffered event with a higher seq, in seq order.
-    Events(Vec<(Arc<EntryMeta>, StoredEvent)>),
+    Events(Vec<(Arc<EntryMeta>, Arc<StoredEvent>)>),
     /// A visible entry dropped events the reader has not seen.
     TooOld,
     /// The seq is above the newest stored event (a malformed `Last-Event-ID`, erratum E5).
@@ -183,7 +183,7 @@ struct Ended {
 
 struct Entry {
     meta: Arc<EntryMeta>,
-    events: VecDeque<StoredEvent>,
+    events: VecDeque<Arc<StoredEvent>>,
     dropped: u64,
     /// The seq of the newest event dropped from the ring (0 = none).
     last_dropped_seq: u64,
@@ -282,7 +282,12 @@ impl Entry {
             output_tokens: self.output_tokens,
             context_window_tokens: m.context_window_tokens,
             last_input_tokens: self.last_input_tokens,
-            open_tools: u32::try_from(self.open_calls.len()).unwrap_or(u32::MAX),
+            // Nothing of an ended turn is still running, whatever calls a late `tool.finished` may yet close.
+            open_tools: if self.ended.is_some() {
+                0
+            } else {
+                u32::try_from(self.open_calls.len()).unwrap_or(u32::MAX)
+            },
             pending_approvals: self.pending_approvals,
             dropped: self.dropped,
             level,
@@ -327,7 +332,7 @@ impl State {
         };
         self.bytes = self
             .bytes
-            .saturating_sub(e.events.iter().map(StoredEvent::estimated_bytes).sum());
+            .saturating_sub(e.events.iter().map(|ev| ev.estimated_bytes()).sum());
         for run in &e.runs {
             self.runs.remove(run);
         }
@@ -500,7 +505,26 @@ impl ActivityHub {
             return false;
         };
         if entry.ended.is_some() {
-            return false;
+            // Erratum E8: what a turn leaves behind may still settle while the entry is retained.
+            let accepted = match &body {
+                EventBody::TaskSettled { .. } | EventBody::ApprovalResolved { .. } => true,
+                EventBody::ToolFinished { call_id, .. } => entry
+                    .open_calls
+                    .contains_key(&(run_id, call_id.clone())),
+                _ => false,
+            };
+            if !accepted {
+                return false;
+            }
+        }
+        let mut body = body;
+        if !entry.meta.detail_allowed {
+            // Erratum E9: no reader can be served detail of this entry, so it is not kept.
+            match &mut body {
+                EventBody::ToolStarted { detail, .. } => *detail = None,
+                EventBody::ToolFinished { detail, .. } => *detail = None,
+                _ => {}
+            }
         }
         st.last_seq += 1;
         let ev = StoredEvent {
@@ -513,6 +537,7 @@ impl ActivityHub {
         };
         entry.apply(&ev);
         st.bytes += ev.estimated_bytes();
+        let ev = Arc::new(ev);
         entry.events.push_back(ev.clone());
         out.push(Published {
             meta: entry.meta.clone(),
@@ -564,7 +589,7 @@ impl ActivityHub {
                 .max_by_key(|(_, e)| {
                     e.events
                         .iter()
-                        .map(StoredEvent::estimated_bytes)
+                        .map(|ev| ev.estimated_bytes())
                         .sum::<usize>()
                 })
                 .map(|(id, _)| id.clone());
@@ -578,8 +603,11 @@ impl ActivityHub {
                     break;
                 }
                 let before = ev.estimated_bytes();
-                if ev.strip_detail() {
-                    *bytes = bytes.saturating_sub(before - ev.estimated_bytes());
+                // Readers and broadcast receivers may hold the event: strip a private copy and replace the shared one.
+                let mut stripped = (**ev).clone();
+                if stripped.strip_detail() {
+                    *bytes = bytes.saturating_sub(before - stripped.estimated_bytes());
+                    *ev = Arc::new(stripped);
                 }
             }
         }
@@ -730,14 +758,14 @@ impl ActivityHub {
         let body = if pending {
             EventBody::ApprovalPending {
                 approval_id: view.id,
-                tool: view.tool.clone(),
+                tool: crate::turn::failure::sanitize_tool_name(&view.tool),
                 expires_at: view.expires_at,
                 parked: view.parked,
             }
         } else {
             EventBody::ApprovalResolved {
                 approval_id: view.id,
-                tool: view.tool.clone(),
+                tool: crate::turn::failure::sanitize_tool_name(&view.tool),
                 state: view.state.as_str().to_string(),
                 resolution: view.resolution.map(|r| r.as_str().to_string()),
             }
@@ -776,9 +804,7 @@ impl ActivityHub {
                     outcome,
                 });
                 runs = std::mem::take(&mut e.runs);
-                // Nothing of an ended turn is still running. A cancelled, timed-out or failed turn's approvals die with it, but their
-                // `approval.resolved` may arrive after the end (published to an ended entry, so dropped): the counters settle here.
-                e.open_calls.clear();
+                // A cancelled, timed-out or failed turn's approvals die with it; their later `approval.resolved` saturates at zero.
                 if matches!(
                     outcome,
                     Outcome::Cancelled | Outcome::TimedOut | Outcome::Failed
@@ -917,6 +943,10 @@ pub struct ActivityTurn {
 
 impl ActivityTurn {
     pub fn tap(&self) -> ActivityTap {
+        if self.ended {
+            // An inert guard (disabled hub, or a duplicate open) must not publish into the entry that exists.
+            return ActivityTap::disabled_ref().clone();
+        }
         self.hub.tap(&self.turn_id)
     }
 
@@ -1089,7 +1119,7 @@ pub async fn open_run_entry(
     };
     let tap = turn
         .as_ref()
-        .map_or_else(ActivityTap::disabled, ActivityTurn::tap)
+        .map_or_else(|| ActivityTap::disabled_ref().clone(), ActivityTurn::tap)
         .for_run(label, None);
     let scope = Some(tap.run_started(None));
     RunEntry { scope, turn, tap }

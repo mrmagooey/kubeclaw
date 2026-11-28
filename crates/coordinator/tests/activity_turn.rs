@@ -705,6 +705,8 @@ async fn huge_arguments_do_not_enter_the_ring() {
         echo_cap(&["a"]),
     )
     .await;
+    // Detail is only stored for an entry that allows it (erratum E9).
+    set_output(&w.pool, true, false).await;
     let (id, r) = run(&w).await;
     r.unwrap();
     let v = view(&w, &id);
@@ -888,6 +890,8 @@ async fn rationale_appears_only_in_detail_fields() {
         echo_cap(&["a"]),
     )
     .await;
+    // Detail is only stored for an entry that allows it (erratum E9).
+    set_output(&w.pool, true, false).await;
     let (id, r) = run(&w).await;
     r.unwrap();
     let v = view(&w, &id);
@@ -1074,4 +1078,43 @@ async fn cancel_route_settles_the_task_cancelled() {
         .expect("no hang")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test]
+async fn task_settling_after_the_turn_ended_is_shown() {
+    let t = task_world().await;
+    let (id, handle, task_id) = start_held(&t).await;
+    // The turn ends first; the job outlives it.
+    t.never.open();
+    tokio::time::timeout(HANG, handle)
+        .await
+        .expect("no hang")
+        .unwrap()
+        .unwrap();
+    assert!(view(&t.w, &id).summary.ended);
+    assert!(settled(&t.w, &id).is_empty());
+    t.fake.script_observations(
+        kubeclaw_store::task::TaskId(task_id),
+        vec![Ok(kubeclaw_coordinator::jobs::BgObservation::Finished {
+            exit_code: 0,
+            reason: None,
+            fed: true,
+        })],
+    );
+    t.fake
+        .script_collect(kubeclaw_store::task::TaskId(task_id), vec![Ok(job_ok())]);
+    tokio::time::timeout(HANG, async {
+        while settled(&t.w, &id).is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("task.settled reached the ended entry");
+    assert_eq!(settled(&t.w, &id), [(task_id, "completed".to_string())]);
+    let v = view(&t.w, &id);
+    assert!(v.summary.ended, "the entry stays ended");
+    assert!(matches!(outcome(&v), Outcome::Completed));
+    let k = kinds(&v);
+    let at = |kind: &str| k.iter().position(|x| *x == kind).unwrap();
+    assert!(at("task.started") < at("turn.ended") && at("turn.ended") < at("task.settled"), "{k:?}");
 }

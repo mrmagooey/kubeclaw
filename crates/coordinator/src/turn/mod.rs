@@ -5030,7 +5030,7 @@ async fn run_turn_inner(
         .map(|info| deps.turn_control.activity().open(info));
     let tap = activity
         .as_ref()
-        .map_or_else(ActivityTap::disabled, activity::ActivityTurn::tap);
+        .map_or_else(|| ActivityTap::disabled_ref().clone(), activity::ActivityTurn::tap);
 
     // No `?` anywhere in this match -- captured in `outcome` rather than
     // returned directly -- so step 10's `on_turn_post` below always runs

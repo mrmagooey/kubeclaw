@@ -1160,6 +1160,8 @@ async fn start_inner(
                 deadline_seconds: eff,
                 created_at: row.created_at,
             };
+            // Before the spawn: a job that completes at once publishes `task.settled`, which must follow `task.started`.
+            super::report_task_started(deps.turn_control.activity(), &audited, "job");
             spawn_supervisor_reporting(
                 deps.pool.clone(),
                 deps.jobs.clone(),
@@ -1172,7 +1174,6 @@ async fn start_inner(
             // After the spawn: no await sits between the insert and the supervisor owning the registration, so a
             // cancel or reconciler tick during the audit write finds a supervised job.
             audit_task(&deps.pool, &audited, "allow", "task created").await;
-            super::report_task_started(deps.turn_control.activity(), &audited, "job");
             started
         }
         Ok(CreateOutcome::Refused { row, reason }) => {

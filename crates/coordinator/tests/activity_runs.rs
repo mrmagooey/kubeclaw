@@ -660,6 +660,49 @@ async fn cancelled_parent_closes_foreground_run() {
         kinds(&v)
     );
     assert_eq!(outcome(&v), Outcome::Cancelled);
+    // E10: the run's in-flight call is finished (internal_error) before `run.ended`.
+    let finished = v
+        .events
+        .iter()
+        .position(|e| {
+            e.run_id == Some(run)
+                && matches!(&e.body, EventBody::ToolFinished { call_id, code: Some(c), .. }
+                    if call_id == "r1" && c == "internal_error")
+        })
+        .unwrap_or_else(|| panic!("no FINISHED for the run's call: {:?}", kinds(&v)));
+    assert!(finished < end, "{:?}", kinds(&v));
+    assert_eq!(v.summary.open_tools, 0);
+}
+
+#[tokio::test]
+async fn run_timeout_closes_its_open_tools() {
+    let router = Router::new(vec![
+        calls(&[run_call("c1", "slow", "S")]),
+        text_turn("parent done"),
+    ])
+    .run("S", vec![calls(&[("s1", "plain", json!({}))])]);
+    // `plain` is held for an hour: only the run's 10 s budget ends the call.
+    let w = world(router, true).await;
+    let turn = parent_turn(&w).await;
+    let v = view(&w, &turn);
+    let run = started_runs(&v)[0].0;
+    assert_eq!(ended_of(&v, run).0, "timed_out", "{:?}", kinds(&v));
+    let end = v
+        .events
+        .iter()
+        .position(|e| matches!(e.body, EventBody::RunEnded { .. }))
+        .unwrap();
+    let finished = v
+        .events
+        .iter()
+        .position(|e| {
+            e.run_id == Some(run)
+                && matches!(&e.body, EventBody::ToolFinished { call_id, code: Some(c), .. }
+                    if call_id == "s1" && c == "internal_error")
+        })
+        .unwrap_or_else(|| panic!("no FINISHED for the run's call: {:?}", kinds(&v)));
+    assert!(finished < end, "{:?}", kinds(&v));
+    assert_eq!(v.summary.open_tools, 0);
 }
 
 // ------------------------------------------------------------------------------------------------ capability-started
@@ -912,7 +955,8 @@ async fn parked_background_approval_goes_to_the_run_entry() {
     );
     assert_eq!(pv.summary.pending_approvals, 0);
 
-    // Decided: the run's entry has ended, so nothing more reaches it, and nothing reaches the parent's entry either.
+    // Decided: the run's entry has ended but is retained, so it takes the `approval.resolved` (erratum E8) and stays ended; nothing
+    // reaches the parent's entry.
     let (id, sha): (Uuid, String) =
         sqlx::query_as("SELECT id, arguments_sha256 FROM approval_request")
             .fetch_one(&w.pool)
@@ -928,13 +972,14 @@ async fn parked_background_approval_goes_to_the_run_entry() {
         .await
         .unwrap();
     assert_eq!(r.status().as_u16(), 200);
+    let after = view(&w, &run_entry);
     assert_eq!(
-        (
-            view(&w, &run_entry).events.len(),
-            view(&w, &parent).events.len()
-        ),
-        before
+        (after.events.len(), view(&w, &parent).events.len()),
+        (before.0 + 1, before.1)
     );
+    assert_eq!(after.events.last().unwrap().body.kind(), "approval.resolved");
+    assert!(after.summary.ended);
+    assert_eq!(after.summary.pending_approvals, 0);
 }
 
 #[tokio::test]
@@ -985,8 +1030,11 @@ async fn resumed_background_run_reuses_nothing_stale() {
     );
     assert_eq!(new.parent_turn_id, old.parent_turn_id);
     assert!(old.ended && new.ended);
-    // The old entry is untouched by the resume; the new one is a complete run of its own.
-    assert_eq!(view(&w, &old.turn_id).events.len(), first_events);
+    // The old entry gains only the decision's `approval.resolved` (erratum E8) and nothing of the resume; the new one is a complete run
+    // of its own.
+    let ov = view(&w, &old.turn_id);
+    assert_eq!(ov.events.len(), first_events + 1);
+    assert_eq!(ov.events.last().unwrap().body.kind(), "approval.resolved");
     let nv = view(&w, &new.turn_id);
     let k = kinds(&nv);
     assert_eq!(&k[..2], ["turn.started", "run.started"], "{k:?}");
