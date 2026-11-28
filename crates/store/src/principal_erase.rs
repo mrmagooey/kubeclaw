@@ -28,6 +28,8 @@ pub struct PrincipalEraseCounts {
     /// Parked approvals cancelled by this erase as `(id, run profile, run mode)` (the run row is deleted). The caller announces them.
     pub cancelled_approvals: Vec<(uuid::Uuid, String, String)>,
     pub group_memberships_removed: u64,
+    /// `conversation_member` (roster) rows deleted for the principal (docs/specs/2026-11-27-v2-activity.md E13).
+    pub conversation_members_removed: u64,
     /// Pod names of the principal's warm sandboxes, whose rows this erase moved to `stopping` (docs/specs/2026-11-26-v2-warm-sandboxes.md
     /// W8). The caller deletes the pods after commit (best effort; the sweep retries). A re-run returns the pods of rows still present.
     pub warm_pods: Vec<String>,
@@ -205,6 +207,11 @@ pub async fn erase_principal_rows(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    c.conversation_members_removed = sqlx::query("DELETE FROM conversation_member WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     c.role_bindings_removed = sqlx::query(
         "DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1::text",
     )
@@ -253,10 +260,10 @@ pub async fn erase_principal_rows(
         .bind(format!("user:{user}"))
         .bind(format!(
             "principal data erased: native_identity_scrubbed={} schedules_removed={} tasks_scrubbed={} tasks_cancelled={} \
-             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={}",
+             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={}",
             c.native_identity_scrubbed, c.schedules_removed, c.tasks_scrubbed, c.tasks_cancelled,
             c.role_bindings_removed, c.api_keys_removed, c.link_codes_removed, c.quota_buckets_removed,
-            c.group_memberships_removed
+            c.group_memberships_removed, c.conversation_members_removed
         ))
         .execute(&mut *tx)
         .await?;

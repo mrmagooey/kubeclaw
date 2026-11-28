@@ -1,7 +1,7 @@
 use kubeclaw_proto::channel::{
     Approval, ApprovalRequest, ApprovalResolved, channel_msg, coordinator_msg, Ack, AttachmentRef, ChannelMsg, Control, ConversationKind,
     CoordinatorMsg, DeleteConversationRequest, DeleteConversationResponse, Error, Features, IdentityEvent,
-    IdentityEventKind, Inbound, Link, MessageRetracted, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
+    IdentityEventKind, Inbound, Link, ConversationRoster, MessageRetracted, OutboundEnd, OutboundOrigin, OutboundStart, Presence, Redact,
     SignedRequest, ToolFailure,
 };
 use prost::Message;
@@ -914,4 +914,32 @@ fn thinking_feature_and_delta_roundtrip() {
     let bytes = msg.encode_to_vec();
     assert_eq!(bytes[0], (10 << 3) | 2, "oneof field 10, length-delimited");
     assert_eq!(CoordinatorMsg::decode(&bytes[..]).unwrap(), msg);
+}
+
+#[test]
+fn conversation_roster_roundtrip_and_field_numbers() {
+    let msg = ChannelMsg {
+        payload: Some(channel_msg::Payload::ConversationRoster(ConversationRoster {
+            conversation_ref: "grp-1".into(),
+            native_identities: vec!["u1".into(), "u2".into()],
+        })),
+    };
+    let bytes = msg.encode_to_vec();
+    // field 7, length-delimited
+    assert_eq!(bytes[0], 0x3a);
+    assert_eq!(ChannelMsg::decode(&bytes[..]).unwrap(), msg);
+    // hand-built frame: field 7 { ref = "g" (field 1), identities = "a" (field 2) }
+    let frame = [0x3a, 0x06, 0x0a, 0x01, b'g', 0x12, 0x01, b'a'];
+    let Some(channel_msg::Payload::ConversationRoster(r)) = ChannelMsg::decode(&frame[..]).unwrap().payload else {
+        panic!("not a roster")
+    };
+    assert_eq!(r.conversation_ref, "g");
+    assert_eq!(r.native_identities, vec!["a".to_string()]);
+}
+
+#[test]
+fn features_roster_defaults_false_and_is_field_16() {
+    assert!(!Features::default().roster);
+    let bytes = Features { roster: true, ..Default::default() }.encode_to_vec();
+    assert_eq!(bytes, vec![0x80, 0x01, 0x01]);
 }

@@ -436,3 +436,41 @@ async fn erasure_deletes_agent_run_transcripts() {
     };
     assert_eq!((n(runs[0]).await, n(runs[1]).await), (0, 1));
 }
+
+#[tokio::test]
+async fn principal_erase_removes_roster_rows_and_counts() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    insert_channel(&pool, "c1", "none").await;
+    let victim = insert_user(&pool, "victim", None, "active").await;
+    let other = insert_user(&pool, "other", None, "active").await;
+    let admin = insert_user(&pool, "admin", None, "active").await;
+    let mut convs = Vec::new();
+    for r in ["g1", "g2"] {
+        let Claimed::Owned(row) = claim_or_load(&pool, "c1", r, admin, false).await.unwrap() else { panic!("conv") };
+        convs.push(row.id.0);
+    }
+    for (c, u) in [(convs[0], victim), (convs[1], victim), (convs[0], other)] {
+        sqlx::query("INSERT INTO conversation_member (conversation_id, principal, reported_at) VALUES ($1, $2, now())")
+            .bind(c)
+            .bind(u)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(victim).execute(&pool).await.unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(admin)).await.unwrap();
+    assert_eq!(c.conversation_members_removed, 2);
+    let left: Vec<Uuid> = sqlx::query_scalar("SELECT principal FROM conversation_member").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec![other]);
+    let only_this = PrincipalEraseCounts { conversation_members_removed: 1, ..Default::default() };
+    assert!(only_this.erased_something());
+    let reason: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1 ORDER BY created_at DESC LIMIT 1")
+        .bind(format!("user:{victim}"))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(reason.contains("conversation_members_removed=2"), "{reason}");
+    let again = erase_principal_rows(&pool, victim, PrincipalId(admin)).await.unwrap();
+    assert_eq!(again.conversation_members_removed, 0);
+    assert!(!again.erased_something());
+}
