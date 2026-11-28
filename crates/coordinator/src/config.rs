@@ -107,6 +107,9 @@ pub struct CoordinatorConfig {
     pub activity: bool,
     /// `KUBECLAW_ACTIVITY_RETENTION_SECS` (`60..=3600`, default 900): how long an ended turn's activity entry is kept.
     pub activity_retention: std::time::Duration,
+    /// `KUBECLAW_ROSTER_MAX_AGE_SECS` (`300..=86400`, default 1800, docs/specs/2026-11-27-v2-activity.md section 10): how long a
+    /// conversation roster report grants member access to activity entries.
+    pub roster_max_age: std::time::Duration,
     /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
     /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
     pub parked_approval_notices: bool,
@@ -278,6 +281,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("tool_rationale", &self.tool_rationale)
             .field("activity", &self.activity)
             .field("activity_retention", &self.activity_retention)
+            .field("roster_max_age", &self.roster_max_age)
             .field("parked_approval_notices", &self.parked_approval_notices)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
@@ -532,6 +536,7 @@ impl CoordinatorConfig {
         let tool_rationale = parse_tool_rationale(std::env::var_os("KUBECLAW_TOOL_RATIONALE").as_deref())?;
         let activity = parse_activity(std::env::var_os("KUBECLAW_ACTIVITY").as_deref())?;
         let activity_retention = parse_activity_retention(std::env::var_os("KUBECLAW_ACTIVITY_RETENTION_SECS").as_deref())?;
+        let roster_max_age = parse_roster_max_age(std::env::var_os("KUBECLAW_ROSTER_MAX_AGE_SECS").as_deref())?;
         let parked_approval_notices =
             parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
@@ -612,6 +617,7 @@ impl CoordinatorConfig {
             tool_rationale,
             activity,
             activity_retention,
+            roster_max_age,
             parked_approval_notices,
             approval_notice_arguments,
             sandbox_exec,
@@ -1127,6 +1133,17 @@ pub fn parse_activity_retention(raw: Option<&std::ffi::OsStr>) -> anyhow::Result
     Ok(std::time::Duration::from_secs(secs))
 }
 
+/// Parses `KUBECLAW_ROSTER_MAX_AGE_SECS`: unset = 1800; otherwise whole seconds in `300..=86400`.
+pub fn parse_roster_max_age(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time::Duration> {
+    let Some(raw) = raw else { return Ok(std::time::Duration::from_secs(1800)) };
+    let secs = raw
+        .to_str()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|n| (300..=86400).contains(n))
+        .ok_or_else(|| anyhow::anyhow!("KUBECLAW_ROSTER_MAX_AGE_SECS must be a whole number of seconds from 300 to 86400"))?;
+    Ok(std::time::Duration::from_secs(secs))
+}
+
 /// Parses a boolean variable: unset = `default`; otherwise exactly `true` or `false` (lowercase, UTF-8). Anything else is a startup error
 /// naming the variable.
 pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool) -> anyhow::Result<bool> {
@@ -1531,6 +1548,7 @@ mod tests {
             tool_rationale: true,
             activity: true,
             activity_retention: crate::activity::DEFAULT_RETENTION,
+            roster_max_age: std::time::Duration::from_secs(1800),
             parked_approval_notices: true,
             approval_notice_arguments: false,
             sandbox_exec: false,
@@ -2288,6 +2306,19 @@ mod tests {
         for bad in ["59", "3601", "abc", "", "-5", "60.5"] {
             let e = p(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_ACTIVITY_RETENTION_SECS"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_roster_max_age_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_roster_max_age(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), std::time::Duration::from_secs(1800));
+        assert_eq!(p(Some("300")).unwrap(), std::time::Duration::from_secs(300));
+        assert_eq!(p(Some("86400")).unwrap(), std::time::Duration::from_secs(86400));
+        for bad in ["299", "86401", "", "abc", "-1", "1.5"] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_ROSTER_MAX_AGE_SECS"), "{bad:?}: {e}");
         }
     }
 

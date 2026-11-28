@@ -2,18 +2,43 @@
 //! adapter on a `group_policy: members` instance tells the coordinator who is in a group conversation. Every other
 //! report is ignored and counted; a report never creates a conversation.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use kubeclaw_proto::channel::ConversationRoster;
 use kubeclaw_store::roster::RosterReplace;
-use kubeclaw_store::{GroupPolicy, Verification};
+use kubeclaw_store::{GroupPolicy, PrincipalId, Verification};
 use sqlx::PgPool;
+use uuid::Uuid;
 
+use super::access::MemberSource;
 use super::ActivityHub;
 use crate::channel::valid_native;
 
 /// The most identities one report may carry.
 pub const MAX_IDENTITIES: usize = 1024;
+
+/// The roster-backed `MemberSource`: the conversations a principal is in the fresh roster of (reported within `max_age`, on an
+/// `adapter_attested` instance whose `group_policy` is `members`). A database error propagates; the caller fails closed.
+pub struct RosterMembers {
+    pool: PgPool,
+    max_age: Duration,
+}
+
+impl RosterMembers {
+    pub fn new(pool: PgPool, max_age: Duration) -> Self {
+        Self { pool, max_age }
+    }
+}
+
+#[async_trait]
+impl MemberSource for RosterMembers {
+    async fn members_of(&self, principal: PrincipalId) -> anyhow::Result<HashSet<Uuid>> {
+        kubeclaw_store::roster::member_conversations(&self.pool, principal.0, self.max_age.as_secs() as i64).await
+    }
+}
 
 /// What became of one report: exactly the spec's seven outcomes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

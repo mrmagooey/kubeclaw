@@ -1142,6 +1142,10 @@ async fn run_server_inner(
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)
         .with_volume_max_mib(config.volume_max_mib)
+        .with_member_source(Arc::new(kubeclaw_coordinator::activity::roster::RosterMembers::new(
+            pool.clone(),
+            config.roster_max_age,
+        )))
         .with_jobs(jobs_for_admin.clone())
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())
@@ -2746,6 +2750,19 @@ mod tests {
             "tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps))",
             "task::background::run_heartbeat(deps.background.clone(), pool.clone())",
             "background_for_shutdown.shutdown_agents(&pool)",
+        ] {
+            assert!(main_src.contains(needle), "main lost: {needle}");
+        }
+    }
+
+    /// The activity API's member source is the roster-backed one, aged by `KUBECLAW_ROSTER_MAX_AGE_SECS`; `NoMembers` is only the default.
+    #[test]
+    fn main_wires_the_roster_member_source() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        for needle in [
+            ".with_member_source(Arc::new(kubeclaw_coordinator::activity::roster::RosterMembers::new(",
+            "config.roster_max_age",
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }

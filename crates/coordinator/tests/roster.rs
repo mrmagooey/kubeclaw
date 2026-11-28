@@ -484,3 +484,348 @@ async fn policy_switched_after_register_is_not_attested() {
     h.report_counted("g1", &[ALICE], "not_attested").await;
     assert_eq!(h.rows("g1").await, 0);
 }
+
+// ------------------------------------------------------------------------------------------------ roster-backed activity members
+
+use common::activity_world::{get_as, open_entry, tool_pair, url, world_with, world_with_source, Sse, AW};
+use common::approvals_world::{batch, decide, finish, start, CHAN as ACTIVITY_CHAN};
+use common::done;
+use kubeclaw_coordinator::activity::roster::{handle_report, RosterMembers};
+use serde_json::json;
+
+const BOB_NATIVE: &str = "bob-native";
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// The activity world over `RosterMembers`: the instance is `adapter_attested` with `group_policy = members`, bob is linked to
+/// `BOB_NATIVE`, and the group conversation `g1` exists.
+async fn rworld(max_age: Duration, keepalive: Duration, script: Vec<Vec<kubeclaw_coordinator::llm::StreamEvent>>) -> (AW, Uuid) {
+    let aw = world_with_source(
+        script,
+        |pool| Arc::new(RosterMembers::new(pool.clone(), max_age)),
+        move |s| s.with_approval_keepalive(keepalive),
+    )
+    .await;
+    let conv = prepare(&aw).await;
+    (aw, conv)
+}
+
+/// Makes the instance `adapter_attested` with `group_policy = members`, links bob to `BOB_NATIVE`, and creates the group `g1`.
+async fn prepare(aw: &AW) -> Uuid {
+    sqlx::query("UPDATE channel_manifest SET verification = 'adapter_attested' WHERE type = 'test-channel'")
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE channel_instance SET group_policy = 'members' WHERE id = $1")
+        .bind(ACTIVITY_CHAN)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(format!("channel:{ACTIVITY_CHAN}"))
+        .bind(BOB_NATIVE)
+        .bind(aw.bob.0)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    group_conversation(aw, "g1").await
+}
+
+async fn group_conversation(aw: &AW, conversation_ref: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO conversation (channel_instance_id, conversation_ref, kind) VALUES ($1, $2, 2) RETURNING id",
+    )
+    .bind(ACTIVITY_CHAN)
+    .bind(conversation_ref)
+    .fetch_one(&aw.w.pool)
+    .await
+    .unwrap()
+}
+
+/// A roster report for `conversation_ref` through the real handler (store write, then the hub notification).
+async fn report_roster(aw: &AW, conversation_ref: &str, natives: &[&str]) {
+    let outcome = handle_report(
+        &aw.w.pool,
+        &aw.hub,
+        ACTIVITY_CHAN,
+        true,
+        ConversationRoster {
+            conversation_ref: conversation_ref.into(),
+            native_identities: natives.iter().map(|s| s.to_string()).collect(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome.as_str(), "ok");
+}
+
+async fn age_roster(aw: &AW, conv: Uuid, secs: i64) {
+    sqlx::query("UPDATE conversation SET roster_reported_at = now() - make_interval(secs => $2) WHERE id = $1")
+        .bind(conv)
+        .bind(secs as f64)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn member_source_returns_fresh_member_conversations() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    let other = group_conversation(&aw, "g2").await;
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    report_roster(&aw, "g2", &["stranger"]).await;
+    let src = RosterMembers::new(aw.w.pool.clone(), Duration::from_secs(1800));
+    use kubeclaw_coordinator::activity::access::MemberSource;
+    assert_eq!(src.members_of(aw.bob).await.unwrap(), [conv].into_iter().collect());
+    assert!(src.members_of(aw.w.alice).await.unwrap().is_empty());
+    assert_ne!(conv, other);
+}
+
+#[tokio::test]
+async fn stale_roster_grants_nothing() {
+    use kubeclaw_coordinator::activity::access::MemberSource;
+    let (aw, conv) = rworld(Duration::from_secs(300), HOUR, vec![]).await;
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    let short = RosterMembers::new(aw.w.pool.clone(), Duration::from_secs(300));
+    let long = RosterMembers::new(aw.w.pool.clone(), Duration::from_secs(1800));
+    assert_eq!(short.members_of(aw.bob).await.unwrap().len(), 1);
+    // 600 s old: stale for 300 s, fresh for 1800 s.
+    age_roster(&aw, conv, 600).await;
+    assert!(short.members_of(aw.bob).await.unwrap().is_empty());
+    assert_eq!(long.members_of(aw.bob).await.unwrap().len(), 1);
+    age_roster(&aw, conv, 3600).await;
+    assert!(long.members_of(aw.bob).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn member_source_requires_members_policy_and_attestation() {
+    use kubeclaw_coordinator::activity::access::MemberSource;
+    let (aw, _conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    let src = RosterMembers::new(aw.w.pool.clone(), Duration::from_secs(1800));
+    assert_eq!(src.members_of(aw.bob).await.unwrap().len(), 1);
+    sqlx::query("UPDATE channel_instance SET group_policy = 'dm_only' WHERE id = $1")
+        .bind(ACTIVITY_CHAN)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    assert!(src.members_of(aw.bob).await.unwrap().is_empty());
+    sqlx::query("UPDATE channel_instance SET group_policy = 'members' WHERE id = $1")
+        .bind(ACTIVITY_CHAN)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(src.members_of(aw.bob).await.unwrap().len(), 1);
+    sqlx::query("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'test-channel'")
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    assert!(src.members_of(aw.bob).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn member_level_end_to_end_in_process() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    let carol = common::insert_user(&aw.w.pool, "carol").await;
+    common::approvals_world::seed_password(&aw.w.pool, carol).await;
+    let carol_token = common::http_login(aw.w.addr, "carol", common::approvals_world::PASSWORD).await;
+    let t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    tool_pair(&t, "c1", json!({"x": 1}));
+    let _off = open_entry(&aw, "t2", aw.w.alice, conv, true, false);
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    let (status, v) = get_as(&aw, &aw.bob_token, "/v1/activity/turns/t1").await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["turn"]["level"], "status");
+    let events = v["events"].as_array().unwrap();
+    assert!(!events.is_empty());
+    for e in events {
+        assert!(e.get("arguments_json").is_none() && e.get("approval_id").is_none(), "{e}");
+    }
+    assert_eq!(get_as(&aw, &carol_token, "/v1/activity/turns/t1").await.0, 404);
+    // members_allowed off: bob sees nothing of t2 whatever the roster says.
+    assert_eq!(get_as(&aw, &aw.bob_token, "/v1/activity/turns/t2").await.0, 404);
+    // A report without bob removes the access; a report with bob restores it.
+    report_roster(&aw, "g1", &["stranger"]).await;
+    assert_eq!(get_as(&aw, &aw.bob_token, "/v1/activity/turns/t1").await.0, 404);
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    assert_eq!(get_as(&aw, &aw.bob_token, "/v1/activity/turns/t1").await.0, 200);
+    assert_eq!(get_as(&aw, &aw.bob_token, "/v1/activity/turns/t2").await.0, 404);
+}
+
+#[tokio::test]
+async fn member_sees_buffered_turn_started_before_joining() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    let t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    tool_pair(&t, "c1", json!({}));
+    assert_eq!(get_as(&aw, &aw.bob_token, "/v1/activity/turns/t1").await.0, 404);
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    let (status, v) = get_as(&aw, &aw.bob_token, "/v1/activity/turns/t1").await;
+    assert_eq!(status, 200);
+    let kinds: Vec<&str> = v["events"].as_array().unwrap().iter().map(|e| e["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["turn.started", "tool.started", "tool.finished"]);
+}
+
+#[tokio::test]
+async fn member_sees_pending_approval_tool_name_but_no_id() {
+    // The gated turn runs first on the plain instance; it becomes an attested group afterwards.
+    let aw = world_with_source(
+        vec![batch("c1"), done()],
+        |pool| Arc::new(RosterMembers::new(pool.clone(), Duration::from_secs(1800))),
+        |s| s,
+    )
+    .await;
+    sqlx::query("UPDATE channel_instance SET output = $2 WHERE id = $1")
+        .bind(ACTIVITY_CHAN)
+        .bind(json!({"activity_detail": false, "activity_members": true}))
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    let (run, id, sha) = start(&aw.w, "c1").await;
+    // The real turn's conversation becomes a group whose roster has bob.
+    prepare(&aw).await;
+    sqlx::query("UPDATE conversation SET kind = 2 WHERE channel_instance_id = $1 AND conversation_ref = 'c1'")
+        .bind(ACTIVITY_CHAN)
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    report_roster(&aw, "c1", &[BOB_NATIVE]).await;
+    let (_, list) = get_as(&aw, &aw.bob_token, "/v1/activity/turns").await;
+    let turn_id = list["items"][0]["turn_id"].as_str().expect("bob sees the turn").to_string();
+    let (status, v) = get_as(&aw, &aw.bob_token, &format!("/v1/activity/turns/{turn_id}")).await;
+    assert_eq!(status, 200);
+    let pending = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "approval.pending")
+        .expect("approval.pending");
+    assert!(pending["tool"].is_string(), "{pending}");
+    assert!(pending.get("approval_id").is_none(), "{pending}");
+    assert_eq!(decide(&aw.w, id, "approve", &sha).await.0, 200);
+    finish(&aw.w, run).await;
+}
+
+fn is_snapshot_with(frame: &common::activity_world::Frame, turn_ids: &[&str]) -> bool {
+    let ids: Vec<&str> = frame.data["items"]
+        .as_array()
+        .map(|a| a.iter().map(|i| i["turn_id"].as_str().unwrap()).collect())
+        .unwrap_or_default();
+    frame.name == "snapshot" && ids == turn_ids
+}
+
+#[tokio::test]
+async fn stream_reloads_on_roster_changed() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    let t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    let mut sse = Sse::open(&aw, &aw.bob_token, "", None).await.unwrap();
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    assert!(is_snapshot_with(&sse.next().await, &["t1"]));
+    // The keepalive is an hour: only the reload can have granted this.
+    tool_pair(&t, "c1", json!({}));
+    assert_eq!(sse.next().await.name, "tool.started");
+    assert_eq!(sse.next().await.name, "tool.finished");
+}
+
+#[tokio::test]
+async fn stream_resnapshots_when_membership_changes() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    let t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    let mut sse = Sse::open(&aw, &aw.bob_token, "", None).await.unwrap();
+    assert!(is_snapshot_with(&sse.next().await, &["t1"]));
+    report_roster(&aw, "g1", &["stranger"]).await;
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+    tool_pair(&t, "c1", json!({}));
+    assert!(sse.try_next(Duration::from_millis(500)).await.is_none(), "no further events of the turn");
+}
+
+#[tokio::test]
+async fn stream_reloads_at_keepalive_without_a_broadcast() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), Duration::from_secs(1), vec![]).await;
+    let _t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    let mut sse = Sse::open(&aw, &aw.bob_token, "", None).await.unwrap();
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+    // Changed behind the hub's back: no notification.
+    kubeclaw_store::roster::replace_roster(&aw.w.pool, ACTIVITY_CHAN, "g1", &[aw.bob.0]).await.unwrap();
+    let frame = sse.try_next(Duration::from_secs(10)).await.expect("a snapshot at the keepalive");
+    assert!(is_snapshot_with(&frame, &["t1"]));
+}
+
+#[tokio::test]
+async fn member_source_error_keeps_previous_set_empty() {
+    use std::sync::atomic::Ordering;
+    let aw = world_with(None, vec![], |s| s.with_approval_keepalive(HOUR)).await;
+    let conv = Uuid::new_v4();
+    let t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    aw.members.set(aw.bob, &[conv]);
+    aw.members.fail.store(true, Ordering::SeqCst);
+    let mut sse = Sse::open(&aw, &aw.bob_token, "", None).await.unwrap();
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+    // A failing reload is an empty set: nothing changes, nothing is granted, and the stream stays open.
+    aw.hub.notify_roster_changed(conv);
+    tool_pair(&t, "c1", json!({}));
+    assert!(sse.try_next(Duration::from_millis(500)).await.is_none());
+    // The stream is alive: once the source answers, the next change reloads.
+    aw.members.fail.store(false, Ordering::SeqCst);
+    aw.hub.notify_roster_changed(conv);
+    assert!(is_snapshot_with(&sse.next().await, &["t1"]));
+    // And an error later drops the access again (fail closed).
+    aw.members.fail.store(true, Ordering::SeqCst);
+    aw.hub.notify_roster_changed(conv);
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+}
+
+#[tokio::test]
+async fn conversation_erase_notifies_roster_changed() {
+    let (aw, conv) = rworld(Duration::from_secs(1800), HOUR, vec![]).await;
+    let _t = open_entry(&aw, "t1", aw.w.alice, conv, true, true);
+    report_roster(&aw, "g1", &[BOB_NATIVE]).await;
+    let mut rx = aw.hub.subscribe_roster();
+    let mut sse = Sse::open(&aw, &aw.bob_token, "", None).await.unwrap();
+    assert!(is_snapshot_with(&sse.next().await, &["t1"]));
+
+    // Through the channel RPC.
+    let cred = "erase-cred";
+    sqlx::query("UPDATE channel_instance SET credential_ref = $2 WHERE id = $1")
+        .bind(ACTIVITY_CHAN)
+        .bind(kubeclaw_store::registry::hash_credential(cred))
+        .execute(&aw.w.pool)
+        .await
+        .unwrap();
+    let mut req = Request::new(kubeclaw_proto::channel::DeleteConversationRequest {
+        conversation_ref: "g1".into(),
+    });
+    req.metadata_mut().insert(
+        kubeclaw_coordinator::channel::history::INSTANCE_HEADER,
+        MetadataValue::try_from(ACTIVITY_CHAN).unwrap(),
+    );
+    req.metadata_mut().insert(CRED_HEADER, MetadataValue::try_from(cred).unwrap());
+    kubeclaw_coordinator::channel::delete::delete_conversation(&aw.w.deps, Duration::from_secs(5), req)
+        .await
+        .unwrap();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap(), conv);
+    // Bob's open stream drops the turn at once (the keepalive is an hour away).
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+
+    // Through the admin route.
+    let conv2 = group_conversation(&aw, "g2").await;
+    let _t2 = open_entry(&aw, "t2", aw.w.alice, conv2, true, true);
+    report_roster(&aw, "g2", &[BOB_NATIVE]).await;
+    assert!(is_snapshot_with(&sse.next().await, &["t2"]));
+    common::grant_role(&aw.w.pool, "user", &aw.admin.0.to_string(), "admin", "admin:conversations").await;
+    let resp = aw
+        .w
+        .http
+        .delete(url(&aw, &format!("/admin/conversations/{conv2}")))
+        .bearer_auth(&aw.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 204);
+    let mut seen = Vec::new();
+    while let Ok(Ok(id)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+        seen.push(id);
+    }
+    assert!(seen.contains(&conv2), "{seen:?}");
+    assert!(is_snapshot_with(&sse.next().await, &[]));
+}

@@ -81,10 +81,13 @@ pub async fn delete_conversation(
             crate::turn::approval_row::announce_erased_approvals(&deps.pool, &deps.turn_control, &c.cancelled_approvals).await;
             crate::turn::warm::delete_pods(deps.jobs.as_ref(), &c.warm_pods).await;
             crate::turn::volume::delete_pvcs(deps.jobs.as_ref(), &c.volumes_pending).await;
+            // The erased conversation's roster members lose their activity access now, not at the next keepalive.
+            deps.turn_control.activity().notify_roster_changed(c.conversation_id);
             tracing::info!(
                 instance_id = ?instance, conversation_id = %c.conversation_id, messages = c.messages,
                 attachments = c.attachments, blobs = c.blobs, tasks_scrubbed = c.tasks_scrubbed,
                 schedules_cancelled = c.schedules_cancelled, task_groups_removed = c.task_groups_removed,
+                conversation_members_removed = c.conversation_members_removed,
                 "conversation erased"
             );
             Ok(Response::new(DeleteConversationResponse {}))
