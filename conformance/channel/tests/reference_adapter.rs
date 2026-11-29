@@ -39,7 +39,13 @@ fn reference_adapter_binary() -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop(); // conformance/
     path.pop(); // workspace root
-    path.push("target/debug/kubeclaw-channel-http");
+    // `cargo build` above wrote into CARGO_TARGET_DIR when it is set (CI jobs and scripts/ci.sh may relocate it).
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        path = PathBuf::from(dir);
+    } else {
+        path.push("target");
+    }
+    path.push("debug/kubeclaw-channel-http");
     assert!(
         path.exists(),
         "expected reference adapter binary at {path:?}; did the package name change?"

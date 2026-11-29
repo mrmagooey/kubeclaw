@@ -54,14 +54,22 @@ not documented fails. Never add an entry to make a new gap pass.
 ## Running them
 
 ```
-# the e2e doc tests (every no-cluster file; no cluster needed)
-cd e2e && CARGO_BUILD_JOBS=6 cargo test --no-fail-fast $(grep -v '^#' gate/no-cluster.txt | awk 'NF{print "--test " $1}')
-# one file
+# everything: the coordinator doc tests, the e2e cluster-free set (needs `kubectl` on PATH for `kubectl kustomize`, no cluster),
+# release_test.sh and the CI self-test
+scripts/ci.sh docs
+```
+
+The pieces, for a quicker loop while editing one file:
+
+```
+# one e2e doc test file
 cd e2e && CARGO_BUILD_JOBS=6 cargo test --test docs_thinking
 # the derived checks
 CARGO_BUILD_JOBS=6 scripts/test.sh -p kubeclaw-coordinator --test docs_derived --test docs_env_reference --test docs_admin_api
 ```
 
-<!-- ci.sh: replace this line and the commands above with `scripts/ci.sh docs` when that job exists (spec 2026-11-29-v2-ci-and-doc-tests.md C2). -->
-`install_render` is in the no-cluster list and holds one test that needs a cluster (`production_overlay_passes_a_server_side_dry_run`;
-the spec's D1 moves it); it fails with no cluster until then.
+The same command is the `docs` job of `.github/workflows/ci.yml`.
+
+`install_render` is cluster-free: its one test that needs an API server (`production_overlay_passes_a_server_side_dry_run`) lives in
+`install_e2e.rs`. `scripts/ci.sh docs` runs the cluster-free set with an empty kubeconfig and a context that does not exist, so a
+test that reaches for a cluster fails loudly.

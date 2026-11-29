@@ -1,0 +1,45 @@
+# UNVERIFIED: this workflow has never run on any runner. It is a starting point, written from e2e/cluster-up.sh and from the
+# sibling repositories' e2e workflows (kubeclaw-capability-rag, kc-postgres-capability), not from a run.
+#
+# Manual only (workflow_dispatch). It brings up ONE minikube cluster (profile kubeclaw-v2) with e2e/cluster-up.sh, then runs the
+# smoke tier of the gate on it (e2e/gate.sh --tier smoke; the file list is e2e/gate/smoke.txt). cluster-up.sh builds every e2e
+# image from source, so a cold run is long (the timeout below is a guess, not a measurement). Needs Docker, about 4 CPUs and
+# 8 GiB for the node (KUBECLAW_E2E_CPUS / KUBECLAW_E2E_MEMORY default to 4 / 8192): a standard hosted runner with about 7 GB of
+# memory does not have enough, so set a larger runner by editing runs-on or lower KUBECLAW_E2E_MEMORY (untested).
+#
+# The full four-cluster gate is a LOCAL procedure (e2e/gate-shards.sh); it is not attempted here. Files that need the host
+# fixtures (e2e/gate/shard1-only.txt) run on the fixture profile, which cluster-up.sh creates by default.
+name: e2e
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  KUBECLAW_E2E_PROFILE: kubeclaw-v2
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            e2e
+      - uses: medyagh/setup-minikube@v0.0.19
+        with:
+          start: false
+      - uses: azure/setup-kubectl@v4
+      - name: Bring up the e2e cluster
+        run: e2e/cluster-up.sh
+      - name: Smoke tier of the gate
+        run: e2e/gate.sh --out "$RUNNER_TEMP/gate-out" --tier smoke
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: e2e-gate-out
+          path: ${{ runner.temp }}/gate-out

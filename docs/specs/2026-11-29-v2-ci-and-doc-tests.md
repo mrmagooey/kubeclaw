@@ -69,3 +69,45 @@ large jobs gated on a variable, needle lists compared rather than counted, bound
 
 All 67 stems of `e2e/gate/no-cluster.txt` in one cargo invocation with no reachable cluster: 66 binaries ok, 1 failed
 (`install_render`, only `production_overlay_passes_a_server_side_dry_run`, which needs a cluster; D1 moves it); 517 tests passed.
+
+After D1 (the test now lives in `install_e2e.rs`, which is already in `gate/shard1-only.txt`; it needs only an API server, has no `zz_` teardown and its `kubeclaw` namespace is not the `kubeclaw-e2e` one every other test of that file uses): all 67 stems (now 68 with `ci_workflows`) run with `KUBECONFIG` an empty file and `KUBECLAW_E2E_PROFILE=does-not-exist`: 67 of 67 binaries ok, 517 tests passed, 16 s. `scripts/ci.sh docs` runs the set the same way (profile `no-cluster`). `install_e2e.rs` was compiled (`cargo check --tests`) but not run (it needs a cluster). The kustomize render helper moved to `tests/support` (`kustomize`), so `install_render.rs` and the moved test share it.
+
+### 4.3 CI jobs: measurements (C3)
+
+`scripts/ci.sh` exports `CARGO_PROFILE_DEV_DEBUG=0`, `CARGO_PROFILE_TEST_DEBUG=0`, `CARGO_INCREMENTAL=0`, `CARGO_BUILD_JOBS` (default 4) for its children only.
+Each job was run through `scripts/ci.sh <job>` on a 20-core, 29 GiB host, `CARGO_BUILD_JOBS=6`, `CARGO_TARGET_DIR=~/work/kc-ci-target`, the target
+directory deleted before every cargo job (a cold CI job), other work running on the host. "Max RSS" is the largest single process of the tree
+(`getrusage(RUSAGE_CHILDREN)`); "extra host memory" is the peak of `free -m` used, sampled every 5 s, minus the value before the job (noisy: it includes
+the throwaway Postgres containers and whatever else the host was doing).
+
+| job | wall time | target size | max RSS (largest process) | peak extra host memory | result |
+|---|---|---|---|---|---|
+| `lint` (fmt + clippy, root and e2e) | 109 s | 1.0 GB | 2.6 GB | 2.6-4.1 GB | green |
+| `test-core` | 372 s | 6.7 GB | 2.8 GB | 1.2 GB | green (first run failed, see below) |
+| `test-coordinator-lib` | 98 s | 1.6 GB | 3.9 GB | 2.7 GB | green |
+| `test-coordinator-it 1/4` | 197 s | 4.3 GB | 2.8 GB | 2.1 GB | green |
+| `test-coordinator-it 2/4` | 311 s | 4.3 GB | 2.8 GB | 2.2 GB | green |
+| `test-coordinator-it 3/4` | 311 s | 4.5 GB | 2.8 GB | 2.1 GB | green |
+| `test-coordinator-it 4/4` | 219 s | 4.2 GB | 2.8 GB | 2.2 GB | green |
+| `docs` | 93 s | 2.2 GB | 2.8 GB | 2.1 GB | green |
+| `backup-scripts` | 72 s | no cargo build | 46 MB (script; the containers are Docker's) | not meaningful | green |
+| comparison: `it 1/4` with the default debug profile (`CARGO_INCREMENTAL=0` only) | 290 s | 23 GB | 3.3 GB | 2.1 GB | green |
+
+All four coordinator shards were measured cold and are green. The trimmed profile cuts one shard's target from 23 GB to 4.3 GB, and its build is faster.
+Fits a standard hosted runner (about 14 GB free disk, 7 GB memory, 4 cores)? On these numbers every job fits: the largest target is 6.7 GB
+(`test-core`), the largest single process 3.9 GB (`test-coordinator-lib`). Memory is the closer margin (a 4-core runner runs at most four rustc at once,
+fewer than the six measured), so the answer is yes, with the caveat that this host has 20 cores and the hosted wall times will be several times longer
+(timeouts in `ci.yml` are 20 to 60 minutes against 1 to 6 minutes measured). None needs `CI_LARGE_RUNNER`; the workflow keeps that mechanism documented in its
+header but every job is `ubuntu-latest`. `Swatinem/rust-cache` is used on every job whose target is under 5 GB (not `test-core`, 6.7 GB). The jobs needing Docker
+(`test-core`, `test-coordinator-it`, `backup-scripts`) assume the hosted image's Docker daemon.
+
+What the first runs found:
+- `test-core` failed 12 tests in four crates (`channel-irc`, `channel-matrix`, `conformance-channel`): their test helpers hard-coded `<repo>/target/debug/<binary>`
+  after a nested `cargo build`, so any `CARGO_TARGET_DIR` broke them. Not a profile problem; the four helpers now honour `CARGO_TARGET_DIR`. Green afterwards.
+- The first `docs` runs failed `gate_selection`'s Ctrl-C test because the measuring shell started the job in the background with SIGINT ignored (inherited);
+  an artifact of the measurement, gone when SIGINT is not ignored. One `docs` run died with a linker error in `ring`'s build script (a truncated object
+  file), not reproducible; the rerun is the figure above.
+- Lint ratchets: the formatting ratchet flagged a helper I had edited and the clippy ratchet a new `needless_lifetimes` in a new test, both fixed (the ratchets work).
+- Baselines: 542 files not rustfmt-clean (`scripts/fmt-baseline.txt`); 37 clippy lints, 374 warnings (`scripts/clippy-baseline.txt`; both workspaces, de-duplicated
+  per lint, file, line, column and message, a macro from outside the repository counted at its call site).
+- Not verified: no hosted runner, no Forgejo runner, `actionlint` not installed here.

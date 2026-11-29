@@ -3,6 +3,10 @@
 # FALLBACK that applies only when no other rule matched the path. `e2e/tests/<x>.rs` (selects <x>) is built into gate.sh.
 # Anything under crates/ reference/ conformance/ deploy/ e2e/ that no rule matches selects @full.
 docs/* @docs
+.github/* @docs
+scripts/ci.sh @docs
+scripts/*-baseline.txt @docs
+scripts/tests/ci_test.sh @docs
 CHANGELOG.md @docs
 README* @docs
 e2e/tests/support/* @full
