@@ -5,7 +5,9 @@
 //!
 //! Non-disruptive on the shared cluster: only the component's four objects are applied (PVC, ConfigMap, CronJob, NetworkPolicy), and
 //! the test removes them again, with the Jobs it created and the scratch database, even when it panics (Drop guard, and a sweep at
-//! the start for what a killed run left behind). The coordinator is not touched.
+//! the start for what a killed run left behind). The coordinator is not touched. Everything the test applies carries the label
+//! `kubeclaw.io/e2e-test=postgres-backup` and cleanup deletes by that label only; the test refuses to start (before deleting or
+//! applying anything) if one of the four names already exists in the namespace without the label, i.e. a real component.
 //!
 //! Notes:
 //! * The component is rendered with `kubectl kustomize` through a temporary overlay that sets `namespace:` to the harness namespace
@@ -34,6 +36,10 @@ const COMPONENT_OBJECTS: [(&str, &str); 4] = [
     ("networkpolicy", "postgres-maintenance-egress"),
     ("persistentvolumeclaim", "postgres-backup"),
 ];
+/// Everything this test applies or creates carries this label, and cleanup deletes by it (never by a bare object name, which
+/// could belong to a real backup component installed in the same namespace).
+const E2E_LABEL: &str = "kubeclaw.io/e2e-test";
+const E2E_LABEL_VALUE: &str = "postgres-backup";
 const JOB_BUDGET: Duration = Duration::from_secs(180);
 
 fn repo_root() -> std::path::PathBuf {
@@ -56,7 +62,8 @@ fn names(run: &str) -> Names {
     }
 }
 
-/// Removes everything this test creates; idempotent, never panics.
+/// Removes everything this test creates; idempotent, never panics. Only labelled objects are deleted (plus the Jobs, whose names
+/// are unique to this run).
 fn cleanup(n: &Names) {
     let del = |args: &[&str]| {
         let _ = kubectl_cmd()
@@ -68,14 +75,45 @@ fn cleanup(n: &Names) {
     for job in n.backups.iter().chain(std::iter::once(&n.restore)) {
         del(&["job", job]);
     }
-    for (kind, name) in COMPONENT_OBJECTS {
-        del(&[kind, name]);
-    }
+    let selector = format!("{E2E_LABEL}={E2E_LABEL_VALUE}");
+    del(&[
+        "job,cronjob,configmap,networkpolicy,persistentvolumeclaim",
+        "-l",
+        &selector,
+    ]);
     if let Err(e) = psql_scalar(&format!(
         "DROP DATABASE IF EXISTS {SCRATCH_DB} WITH (FORCE)"
     )) {
         eprintln!("postgres_backup cleanup: dropping {SCRATCH_DB} failed: {e:#}");
     }
+}
+
+/// Fails fast, before anything is applied or deleted, if an object the test would create or overwrite already exists in the
+/// namespace without this test's label: that is a real backup component, and its dumps are not ours to touch.
+fn refuse_foreign_component() -> Result<()> {
+    for (kind, name) in COMPONENT_OBJECTS {
+        let out = kubectl_cmd()
+            .args(["-n", NAMESPACE, "get", kind, name, "--ignore-not-found", "-o", "json"])
+            .output()
+            .context("spawning kubectl get")?;
+        anyhow::ensure!(
+            out.status.success(),
+            "kubectl get {kind} {name} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8_lossy(&out.stdout);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(&text)?;
+        anyhow::ensure!(
+            v["metadata"]["labels"][E2E_LABEL] == E2E_LABEL_VALUE,
+            "{kind} {name} already exists in namespace {NAMESPACE} without the label {E2E_LABEL}={E2E_LABEL_VALUE}: it belongs to a real \
+             postgres-backup component, not to a leftover of this test. Refusing to run: the test would overwrite it, and deleting its \
+             claim would delete real dumps. Point the harness at a namespace without the component."
+        );
+    }
+    Ok(())
 }
 
 struct Guard(Names);
@@ -91,7 +129,7 @@ fn render_component() -> Result<String> {
     let dir = repo_root().join("e2e/target").join(&id);
     std::fs::create_dir_all(&dir)?;
     let kustomization = format!(
-        "namespace: {NAMESPACE}\ncomponents:\n  - ../../../deploy/components/postgres-backup\npatches:\n  - target: {{kind: PersistentVolumeClaim, name: postgres-backup}}\n    patch: |-\n      apiVersion: v1\n      kind: PersistentVolumeClaim\n      metadata:\n        name: postgres-backup\n      spec:\n        resources:\n          requests:\n            storage: 1Gi\n"
+        "namespace: {NAMESPACE}\ncomponents:\n  - ../../../deploy/components/postgres-backup\nlabels:\n  - pairs:\n      {E2E_LABEL}: {E2E_LABEL_VALUE}\npatches:\n  - target: {{kind: PersistentVolumeClaim, name: postgres-backup}}\n    patch: |-\n      apiVersion: v1\n      kind: PersistentVolumeClaim\n      metadata:\n        name: postgres-backup\n      spec:\n        resources:\n          requests:\n            storage: 1Gi\n"
     );
     std::fs::write(dir.join("kustomization.yaml"), kustomization)?;
     let out = kubectl_cmd()
@@ -122,8 +160,9 @@ fn render_component() -> Result<String> {
             rendered
                 .split("\n---\n")
                 .any(|d| format!("\n{d}").contains(&kind_line)
-                    && d.contains(&format!("\n  name: {name}\n"))),
-            "the rendered component lacks {kind} {name}"
+                    && d.contains(&format!("\n  name: {name}\n"))
+                    && d.contains(&format!("\n    {E2E_LABEL}: {E2E_LABEL_VALUE}\n"))),
+            "the rendered component lacks {kind} {name} (with the {E2E_LABEL} label)"
         );
     }
     Ok(rendered)
@@ -208,7 +247,11 @@ fn restore_job_json(job: &str, file: &str) -> Result<String> {
     let text =
         std::fs::read_to_string(repo_root().join("deploy/reference/postgres-restore-job.yaml"))?;
     let mut v: serde_json::Value = serde_yaml::from_str(&text)?;
+    // serde_yaml reads YAML 1.2, kubectl YAML 1.1 (`0444` is an octal integer only to kubectl): the manifest writes defaultMode in
+    // decimal, and this fails here, not at the apiserver, if a field ever changes type.
+    check_k8s_field_types(&v).context("deploy/reference/postgres-restore-job.yaml re-typed by serde_yaml")?;
     v["metadata"]["name"] = job.into();
+    v["metadata"]["labels"][E2E_LABEL] = E2E_LABEL_VALUE.into();
     let env = v["spec"]["template"]["spec"]["containers"][0]["env"]
         .as_array_mut()
         .ok_or_else(|| anyhow!("restore Job has no env"))?;
@@ -245,7 +288,8 @@ fn a_scheduled_backup_can_be_run_and_restored_into_a_scratch_database() -> Resul
             % 100_000
     );
     let n = names(&run);
-    cleanup(&n); // what an earlier, killed run left behind
+    refuse_foreign_component()?; // before anything is deleted or applied
+    cleanup(&n); // what an earlier, killed run left behind (labelled objects only)
     let _guard = Guard(names(&run));
 
     // The component's four objects (and nothing else).
@@ -261,6 +305,14 @@ fn a_scheduled_backup_can_be_run_and_restored_into_a_scratch_database() -> Resul
             "job",
             job,
             "--from=cronjob/postgres-backup",
+        ])?;
+        kubectl(&[
+            "-n",
+            NAMESPACE,
+            "label",
+            "job",
+            job,
+            &format!("{E2E_LABEL}={E2E_LABEL_VALUE}"),
         ])?;
         match wait_for_job(job, JOB_BUDGET)? {
             Outcome::Succeeded => {

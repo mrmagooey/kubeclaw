@@ -89,6 +89,6 @@ spec:
         - name: scripts
           configMap:
             name: postgres-backup-scripts
-            defaultMode: 0444
+            defaultMode: 292 # 0444 in decimal: YAML 1.1 and 1.2 parsers disagree on a leading 0
         - name: tmp
           emptyDir: {}

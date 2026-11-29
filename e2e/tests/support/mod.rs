@@ -3383,3 +3383,70 @@ impl SseCollector {
         )
     }
 }
+
+/// Fails unless every field of a manifest that Kubernetes types as an integer, boolean or string has that JSON type in `v`.
+///
+/// Manifests the tests read with `serde_yaml` (YAML 1.2 rules) and re-serialise as JSON for `kubectl apply` are not read the way
+/// kubectl reads them (YAML 1.1): `defaultMode: 0444` is an octal integer to kubectl but a string (or a decimal 444) to serde_yaml,
+/// and the apiserver then rejects the object. This catches that without a cluster.
+pub fn check_k8s_field_types(v: &serde_json::Value) -> Result<()> {
+    use serde_json::Value;
+    const INTS: [&str; 6] = [
+        "defaultMode",
+        "runAsUser",
+        "runAsGroup",
+        "fsGroup",
+        "backoffLimit",
+        "activeDeadlineSeconds",
+    ];
+    const BOOLS: [&str; 5] = [
+        "runAsNonRoot",
+        "allowPrivilegeEscalation",
+        "readOnlyRootFilesystem",
+        "automountServiceAccountToken",
+        "readOnly",
+    ];
+    fn walk(path: &str, v: &Value) -> Result<()> {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    let here = format!("{path}.{k}");
+                    if INTS.contains(&k.as_str()) {
+                        ensure!(
+                            child.is_i64() || child.is_u64(),
+                            "{here} must be an integer, got {child}"
+                        );
+                    }
+                    if BOOLS.contains(&k.as_str()) {
+                        ensure!(child.is_boolean(), "{here} must be a boolean, got {child}");
+                    }
+                    if k == "labels" || k == "annotations" {
+                        for (lk, lv) in child.as_object().into_iter().flatten() {
+                            ensure!(lv.is_string(), "{here}.{lk} must be a string, got {lv}");
+                        }
+                    }
+                    if k == "env" {
+                        for e in child.as_array().into_iter().flatten() {
+                            if let Some(val) = e.get("value") {
+                                ensure!(
+                                    val.is_string(),
+                                    "{here}: env {} value must be a string, got {val}",
+                                    e["name"]
+                                );
+                            }
+                        }
+                    }
+                    walk(&here, child)?;
+                }
+            }
+            Value::Array(a) => {
+                for (i, child) in a.iter().enumerate() {
+                    walk(&format!("{path}[{i}]"), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk("$", v)
+}

@@ -2244,13 +2244,13 @@ fn postgres_backup_component_adds_exactly_its_four_objects_with_the_specified_ha
     // (The scripts ConfigMap legitimately mentions them in its comments.)
     for d in docs.iter().filter(|d| !d.contains("\nkind: ConfigMap\n")) {
         assert!(
-            !d.contains("BACKUP_TIMESTAMP") && !d.contains("BACKUP_TEST_MODE"),
+            !d.contains("BACKUP_TIMESTAMP") && !d.contains("BACKUP_TEST_MODE") && !d.contains("RESTORE_SKIP_PRECHECK"),
             "no manifest may set the test-only backup variables:\n{d}"
         );
     }
     let restore = read_doc("deploy/reference/postgres-restore-job.yaml");
     assert!(
-        !restore.contains("BACKUP_TIMESTAMP") && !restore.contains("BACKUP_TEST_MODE"),
+        !restore.contains("BACKUP_TIMESTAMP") && !restore.contains("BACKUP_TEST_MODE") && !restore.contains("RESTORE_SKIP_PRECHECK"),
         "the restore Job must not set the test-only variables"
     );
     assert!(!cj.contains("PGHOST"), "PGHOST must stay unset so the script defaults it from POSTGRES_SERVICE_HOST");
@@ -2295,6 +2295,59 @@ fn postgres_backup_component_composes_with_single_namespace_and_keeps_its_policy
         doc_of(&docs, "NetworkPolicy", "postgres-maintenance-egress"),
         doc_of(&render_docs(&alone), "NetworkPolicy", "postgres-maintenance-egress"),
         "single-namespace must not change the maintenance policy"
+    );
+}
+
+/// Every `defaultMode` in `v`, as found.
+fn default_modes(v: &serde_json::Value, out: &mut Vec<serde_json::Value>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, c) in m {
+                if k == "defaultMode" {
+                    out.push(c.clone());
+                }
+                default_modes(c, out);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|c| default_modes(c, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn the_postgres_backup_manifests_keep_their_field_types_under_a_yaml_1_2_parser() {
+    // The e2e test reads the restore Job with serde_yaml (YAML 1.2) and re-serialises it as JSON for kubectl apply. `0444` is an
+    // octal integer only to kubectl (YAML 1.1); serde_yaml makes it a string, and the apiserver rejects that. The manifests
+    // therefore write defaultMode in decimal (292 = 0444), which means the same under every parser.
+    for rel in ["deploy/reference/postgres-restore-job.yaml", "deploy/components/postgres-backup/cronjob.yaml"] {
+        let v: serde_json::Value = serde_yaml::from_str(&read_doc(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        support::check_k8s_field_types(&v).unwrap_or_else(|e| panic!("{rel}: {e:#}"));
+        let mut modes = Vec::new();
+        default_modes(&v, &mut modes);
+        assert_eq!(modes, vec![serde_json::json!(292)], "{rel}: the one defaultMode must be the integer 292");
+        // And in the JSON the e2e test sends to kubectl.
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(json.contains("\"defaultMode\":292"), "{rel}: {json}");
+    }
+    let job: serde_json::Value = serde_yaml::from_str(&read_doc("deploy/reference/postgres-restore-job.yaml")).unwrap();
+    let pod = &job["spec"]["template"]["spec"];
+    assert_eq!(job["spec"]["backoffLimit"], 0);
+    assert_eq!(job["spec"]["activeDeadlineSeconds"], 3600);
+    for f in ["runAsUser", "runAsGroup", "fsGroup"] {
+        assert_eq!(pod["securityContext"][f], 70, "{f}");
+    }
+    // Env values are strings (a quoted "5432" stays a string; an unquoted number would not).
+    for e in pod["containers"][0]["env"].as_array().unwrap() {
+        if let Some(v) = e.get("value") {
+            assert!(v.is_string(), "env {} must be a string: {v}", e["name"]);
+        }
+    }
+    // The checker itself: an unquoted 0444 must be caught, whatever serde_yaml turns it into.
+    let bad: serde_json::Value = serde_yaml::from_str("spec:\n  volumes:\n    - configMap:\n        defaultMode: 0444\n").unwrap();
+    assert!(
+        support::check_k8s_field_types(&bad).is_err(),
+        "serde_yaml reads 0444 as {}: the checker must reject it",
+        bad["spec"]["volumes"][0]["configMap"]["defaultMode"]
     );
 }
 
