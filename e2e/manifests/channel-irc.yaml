@@ -126,7 +126,7 @@ spec:
         - name: channel-irc-ca
           secret:
             # Created by e2e/tests/irc.rs's test setup by reading
-            # cluster-up.sh's git-ignored e2e/.ergo-tls/ca.pem (NOT created
+            # ca.pem in cluster-up.sh's HARNESS_ERGO_TLS_DIR (NOT created
             # by cluster-up.sh itself -- controller ruling). Data key:
             # "ca.pem" (mounted file: .../irc-ca/ca.pem), the same
             # self-signed CA that signed the cert ergo-ext presents.
