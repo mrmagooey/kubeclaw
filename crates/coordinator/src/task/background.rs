@@ -126,6 +126,8 @@ pub struct BackgroundJobs {
     agent_pass_gate: tokio::sync::Mutex<()>,
     /// The pauses between attempts to store a subagent run's result (production: the supervisor's 1 s, 5 s, 15 s).
     agent_backoffs: Mutex<Vec<Duration>>,
+    /// The tool output rules a finished Job's result is filtered by (the empty handle until `with_output_rules`).
+    rules: Arc<crate::output_rules::OutputRules>,
 }
 
 /// Test seam (`BackgroundJobs::set_beat_hook`): a heartbeat that has taken its registry snapshot signals `reached` and waits for `proceed`
@@ -289,7 +291,18 @@ impl BackgroundJobs {
             stopped: Notify::new(),
             agent_pass_gate: tokio::sync::Mutex::new(()),
             agent_backoffs: Mutex::new(AGENT_FINISH_BACKOFFS.to_vec()),
+            rules: crate::output_rules::OutputRules::empty(),
         }
+    }
+
+    /// Hands the one rules handle to the finish paths.
+    pub fn with_output_rules(mut self, rules: Arc<crate::output_rules::OutputRules>) -> Self {
+        self.rules = rules;
+        self
+    }
+
+    pub(crate) fn output_rules(&self) -> &Arc<crate::output_rules::OutputRules> {
+        &self.rules
     }
 
     /// `None` when a run of this task is already in flight in this process.
@@ -620,12 +633,25 @@ pub async fn finish_with(
     result: JobResult,
     backoffs: &[Duration],
 ) -> bool {
-    finish_reporting(pool, None, row, result, backoffs).await
+    finish_reporting(pool, &crate::output_rules::OutputRules::empty(), None, row, result, backoffs).await
+}
+
+/// `finish_with` over the given rules (tests of the output rules; production passes its handle through `supervise`).
+#[doc(hidden)]
+pub async fn finish_with_rules(
+    pool: &PgPool,
+    rules: &crate::output_rules::OutputRules,
+    row: &TaskRow,
+    result: JobResult,
+    backoffs: &[Duration],
+) -> bool {
+    finish_reporting(pool, rules, None, row, result, backoffs).await
 }
 
 /// `finish_with`, publishing `task.settled` to the origin turn's activity entry once the row is completed.
 async fn finish_reporting(
     pool: &PgPool,
+    rules: &crate::output_rules::OutputRules,
     hub: Hub<'_>,
     row: &TaskRow,
     result: JobResult,
@@ -656,18 +682,18 @@ async fn finish_reporting(
         .get("content")
         .cloned()
         .unwrap_or_else(|| serde_json::json!([]));
+    // The scan runs ONCE, before the retry loop: a retry never rescans or double counts. The replacement above is core text and is
+    // never scanned. A failed scan stores nothing (the reconciler retries the row).
+    let writer = super::store_result::Writer::for_row(row);
+    let prepared = match super::store_result::prepare(rules, &writer, &content, is_error).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(task = %row.id.0, error = ?e, "filtering a background Job's result failed; nothing was stored");
+            return false;
+        }
+    };
     for attempt in 0..=backoffs.len() {
-        match task::complete_task_preferring_output(
-            pool,
-            "job",
-            &row.capability,
-            &row.external_id,
-            &content,
-            is_error,
-            replacement.as_ref(),
-            task::ResultFiltered::None,
-        )
-        .await
+        match super::store_result::complete(pool, &writer, prepared.clone(), replacement.as_ref()).await
         {
             Ok(CompleteOutcome::Completed(done)) => {
                 audit_task(
@@ -734,6 +760,7 @@ pub fn spawn_supervisor_reporting(
             &pool,
             jobs.as_ref(),
             &bg.config,
+            bg.output_rules(),
             hub.as_ref(),
             row,
             mode,
@@ -751,6 +778,7 @@ async fn supervise(
     pool: &PgPool,
     jobs: &dyn JobRunner,
     cfg: &BackgroundConfig,
+    rules: &crate::output_rules::OutputRules,
     hub: Hub<'_>,
     row: TaskRow,
     mode: Mode,
@@ -778,7 +806,7 @@ async fn supervise(
         };
         if let Some(result) = failure {
             // NO delete here (round-3 (a)): the row is now terminal and the reaper deletes the Job within a tick.
-            finish_reporting(pool, hub, &row, result, &FINISH_BACKOFFS).await;
+            finish_reporting(pool, rules, hub, &row, result, &FINISH_BACKOFFS).await;
             return;
         }
     }
@@ -803,7 +831,7 @@ async fn supervise(
                 Decision::Collect => {
                     match bounded(None, cfg.bounds.collect, jobs.collect_background(id)).await {
                         Some(Ok(result)) => {
-                            finish_reporting(pool, hub, &row, result, &FINISH_BACKOFFS).await;
+                            finish_reporting(pool, rules, hub, &row, result, &FINISH_BACKOFFS).await;
                             return;
                         }
                         Some(Err(e)) => {
@@ -815,11 +843,11 @@ async fn supervise(
                     }
                 }
                 Decision::Fail(text) => {
-                    finish_reporting(pool, hub, &row, failed_result(text), &FINISH_BACKOFFS).await;
+                    finish_reporting(pool, rules, hub, &row, failed_result(text), &FINISH_BACKOFFS).await;
                     return;
                 }
                 Decision::Timeout => {
-                    finish_reporting(pool, hub, &row, JobResult::Timeout, &FINISH_BACKOFFS).await;
+                    finish_reporting(pool, rules, hub, &row, JobResult::Timeout, &FINISH_BACKOFFS).await;
                     return;
                 }
             },
@@ -906,6 +934,7 @@ pub async fn reconcile_until(
                         report.completed += usize::from(
                             finish_reporting(
                                 &deps.pool,
+                                deps.background.output_rules(),
                                 Some(deps.turn_control.activity()),
                                 &row,
                                 result,
@@ -926,6 +955,7 @@ pub async fn reconcile_until(
                 report.completed += usize::from(
                     finish_reporting(
                         &deps.pool,
+                        deps.background.output_rules(),
                         Some(deps.turn_control.activity()),
                         &row,
                         failed_result(text),
@@ -938,6 +968,7 @@ pub async fn reconcile_until(
                 report.completed += usize::from(
                     finish_reporting(
                         &deps.pool,
+                        deps.background.output_rules(),
                         Some(deps.turn_control.activity()),
                         &row,
                         JobResult::Timeout,

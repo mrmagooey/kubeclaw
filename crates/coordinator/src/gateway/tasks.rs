@@ -327,17 +327,16 @@ async fn complete_run(
     // 4. Authority.
     let caller = admit_caller(state, &claims, identity).await?;
     // 5. The durable write, then the answer. A database failure is a 500: never a 404 or a 409.
-    let outcome = task::complete_task(
-        &state.pool,
-        "capability",
-        &caller.capability,
-        external_id,
-        &completion.content,
-        completion.is_error,
-        task::ResultFiltered::None,
-    )
-    .await
-    .map_err(internal("gateway task completion failed"))?;
+    // The rules select by the model-visible tool name; a failed read of it fails the completion (500), never stores unfiltered.
+    let writer = crate::task::store_result::Writer::capability(&state.pool, &caller.capability, external_id)
+        .await
+        .map_err(internal("gateway task completion failed"))?;
+    let prepared = crate::task::store_result::prepare(&state.output_rules(), &writer, &completion.content, completion.is_error)
+        .await
+        .map_err(internal("gateway task completion failed"))?;
+    let outcome = crate::task::store_result::complete(&state.pool, &writer, prepared, None)
+        .await
+        .map_err(internal("gateway task completion failed"))?;
     match outcome {
         CompleteOutcome::Completed(row) => {
             crate::task::audit_task(

@@ -196,6 +196,8 @@ pub enum EventBody {
         ok: bool,
         code: Option<String>,
         refused_by: Option<RefusedBy>,
+        /// What the tool output rules did to the result (`none`, `redacted`, `withheld`): a status field, no content, rule or count.
+        filtered: crate::output_rules::Filtered,
         detail: Option<ToolFinishedDetail>,
     },
     ApprovalPending {
@@ -442,6 +444,7 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             ok,
             code,
             refused_by,
+            filtered,
             detail: d,
         } => {
             put("call_id", json!(call_id));
@@ -450,6 +453,7 @@ pub fn project(ev: &StoredEvent, epoch: &str, level: Level, is_owner: bool) -> V
             put("ok", json!(ok));
             put("code", json!(code));
             put("refused_by", json!(refused_by.map(RefusedBy::as_str)));
+            put("filtered", json!(filtered.as_str()));
             if let (true, Some(d)) = (detail, d) {
                 put("result_text", json!(d.result_text));
                 put("result_truncated", json!(d.result_truncated));
@@ -553,6 +557,7 @@ mod tests {
             ok: true,
             code: None,
             refused_by: None,
+            filtered: crate::output_rules::Filtered::None,
             detail: Some(ToolFinishedDetail::new("hello")),
         })
     }

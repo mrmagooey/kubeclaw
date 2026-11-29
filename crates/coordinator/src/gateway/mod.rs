@@ -423,6 +423,8 @@ pub struct GatewayState {
     pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
     /// The activity hub a capability's task completion reports `task.settled` to, set once at startup; unset in tests (nothing reported).
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
+    /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
+    output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
 }
 
 impl GatewayState {
@@ -433,6 +435,16 @@ impl GatewayState {
 
     pub(crate) fn activity(&self) -> Option<&Arc<crate::activity::ActivityHub>> {
         self.activity.get()
+    }
+
+    /// Sets the tool output rules once; a second call is ignored.
+    pub fn set_output_rules(&self, rules: Arc<crate::output_rules::OutputRules>) {
+        let _ = self.output_rules.set(rules);
+    }
+
+    /// The rules handle; the empty one (no rules) when none was set.
+    pub(crate) fn output_rules(&self) -> Arc<crate::output_rules::OutputRules> {
+        self.output_rules.get().cloned().unwrap_or_else(crate::output_rules::OutputRules::empty)
     }
 
     /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
@@ -492,6 +504,7 @@ impl GatewayState {
                 agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
             ),
             activity: std::sync::OnceLock::new(),
+            output_rules: std::sync::OnceLock::new(),
         })
     }
 

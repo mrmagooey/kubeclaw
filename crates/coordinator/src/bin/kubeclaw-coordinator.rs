@@ -921,7 +921,7 @@ async fn run_server_inner(
     let jobs_for_admin = jobs.clone();
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
-        background: Arc::new(BackgroundJobs::new(config.background.clone())),
+        background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,
@@ -979,6 +979,7 @@ async fn run_server_inner(
         gateway_state.set_agents(weak).context("wiring the agent launcher into the gateway")?;
     }
     gateway_state.set_activity(turn_control.activity().clone());
+    gateway_state.set_output_rules(output_rules.clone());
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;

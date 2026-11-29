@@ -6,6 +6,7 @@
 //! watcher that re-reads the task row and the principal every `poll_interval` (P3), and completes the task through the ordinary
 //! `complete_task` path, so delivery, `on_task_complete`, groups and `join_tasks` are the existing ones.
 
+use super::store_result;
 use super::background::{RegisterRefused, RunHandle, RunStopped, AGENT_ATTEMPT_TIMEOUT};
 use crate::turn::agent::{effective_tools, nests, EffectiveRules, finish_preview, profile_from_snapshot, result_block, run_metrics, run_with, AgentAdmission, Background, ParkedOutcome, ResumeParked, RunOutcome, RunRowGuard};
 use crate::turn::tools::visible_tool_list_with_agent_models;
@@ -513,13 +514,26 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
             let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
             let content = block.get_mut("content").map_or_else(|| json!([]), std::mem::take);
             drop(block);
+            // The output rules scan the result HERE, before the transaction opens: the scan never holds a row lock, and the retries of
+            // `complete_run` reuse this one pass. A scan that cannot run stores nothing: the guard stays armed and the sweep completes the task.
+            let writer = start_agent_writer(&adm.profile.name, row.id);
+            let prepared = store_result::prepare(deps.turn_control.output_rules(), &writer, &content, is_error).await;
+            drop(content);
             // L6: the row decides. One transaction: lock the task, finish the row (the run's own ending if the task is still running and
             // inside its deadline, else `stopped_status`), and only if that wrote, complete the task. A fenced owner writes nothing.
             let ending = Ending { status: outcome.status, counts: &outcome.counts, preview: finish_preview(&outcome) };
             let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let end = RunEnd { task_id, profile: &adm.profile.name, run_id: row.id, owner, execution: row.execution, ending: &ending, content: &content, is_error };
             // Every attempt errored (`false`): the guard stays armed and its drop closes the row; the state-keyed sweep completes the task.
-            let completion = complete_run(deps, &end).await;
+            let completion = match &prepared {
+                Ok(prepared) => {
+                    let end = RunEnd { task_id, profile: &adm.profile.name, run_id: row.id, owner, execution: row.execution, ending: &ending, prepared };
+                    complete_run(deps, &end).await
+                }
+                Err(error) => {
+                    tracing::error!(?error, run = %row.id, task = %task_id.0, "filtering a background subagent's result failed; nothing was stored");
+                    Completion::Errored
+                }
+            };
             // The row decides (L6): a task that ended meanwhile gives the run its `stopped_status`; a fenced owner wrote nothing.
             let status = match &completion {
                 Completion::Wrote(status) => *status,
@@ -631,9 +645,9 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
         }
         Ok(Park::TaskEnded) => {
             let ending = Ending { status: RunStatus::Cancelled, counts: &outcome.counts, preview: "" };
-            let content = json!([]);
+            let prepared = store_result::Prepared::prefiltered(json!([]), true);
             let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let end = RunEnd { task_id, profile, run_id: row.id, owner, execution: row.execution, ending: &ending, content: &content, is_error: true };
+            let end = RunEnd { task_id, profile, run_id: row.id, owner, execution: row.execution, ending: &ending, prepared: &prepared };
             // The task is not running, so `complete_run` ends the row with `stopped_status` of the locked task and completes nothing.
             complete_run(deps, &end).await.settle(guard, millis, outcome.counts.input_tokens, outcome.counts.output_tokens);
             Some(RunStatus::Cancelled)
@@ -752,6 +766,16 @@ impl Completion {
     }
 }
 
+/// The task writer of a background subagent run: the rules select by `kubeclaw/start_agent`.
+fn start_agent_writer(profile: &str, run_id: Uuid) -> store_result::Writer {
+    store_result::Writer {
+        source: "agent",
+        capability: profile.to_string(),
+        external_id: task::agent_external_id(run_id),
+        tool: Some(crate::turn::agent::START_AGENT_TOOL.to_string()),
+    }
+}
+
 /// What one completion is about: the task, the run row and its owner, the run's own ending and the task result.
 struct RunEnd<'a> {
     task_id: TaskId,
@@ -761,8 +785,8 @@ struct RunEnd<'a> {
     /// T14: the execution of the claim this run is.
     execution: i32,
     ending: &'a Ending<'a>,
-    content: &'a Value,
-    is_error: bool,
+    /// The result, scanned BEFORE any transaction opened (a retry reuses it: never a rescan or a second count), or a prefiltered fixed text.
+    prepared: &'a store_result::Prepared,
 }
 
 /// L6, one attempt: ONE transaction, bounded by `AGENT_ATTEMPT_TIMEOUT` as a whole (acquire to commit); a timeout is an `Err`, i.e. a
@@ -778,15 +802,15 @@ struct RunEnd<'a> {
 ///    is not touched: the row already got `stopped_status`, and the sweeper owns the task's own flip.
 /// 4. Commit. If `finish` did not write (fenced) the transaction is dropped (rolled back) and nothing else happens.
 /// Returns `Ok(None)` when fenced.
-async fn complete_attempt(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Option<RunStatus>> {
+async fn complete_attempt(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Option<(RunStatus, Option<kubeclaw_store::task::TaskRow>)>> {
     match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, attempt_in_tx(deps, end)).await {
         Ok(result) => result,
         Err(_) => anyhow::bail!("the completion attempt exceeded {AGENT_ATTEMPT_TIMEOUT:?}"),
     }
 }
 
-async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Option<RunStatus>> {
-    let RunEnd { task_id, profile, run_id, owner, execution, ending, content, is_error } = *end;
+async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Option<(RunStatus, Option<kubeclaw_store::task::TaskRow>)>> {
+    let RunEnd { task_id, profile, run_id, owner, execution, ending, prepared } = *end;
     let mut tx = deps.pool.begin().await?;
     sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
     sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
@@ -819,17 +843,8 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
         return Ok(None); // fenced: the transaction is dropped, i.e. rolled back
     }
     if running {
-        let (outcome, _) = task::complete_task_in_tx(
-            &mut tx,
-            "agent",
-            profile,
-            &task::agent_external_id(run_id),
-            content,
-            is_error,
-            None,
-            task::ResultFiltered::None,
-        )
-        .await?;
+        let writer = start_agent_writer(profile, run_id);
+        let (outcome, _) = store_result::complete_in_tx(&mut tx, &writer, prepared).await?;
         if let CompleteOutcome::Completed(row) = &outcome {
             settled = Some(row.clone());
         }
@@ -843,7 +858,7 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
     if let Some(row) = &settled {
         crate::task::report_task_settled(deps.turn_control.activity(), row);
     }
-    Ok(Some(status))
+    Ok(Some((status, settled)))
 }
 
 /// `complete_attempt` with the supervisor's backoffs: one transaction per attempt, the sleep OUTSIDE it. The whole budget
@@ -859,7 +874,19 @@ async fn complete_run(deps: &TurnDeps, end: &RunEnd<'_>) -> Completion {
     let backoffs = deps.background.agent_backoffs();
     for attempt in 0..=backoffs.len() {
         match complete_attempt(deps, end).await {
-            Ok(Some(status)) => return Completion::Wrote(status),
+            Ok(Some((status, settled))) => {
+                // Once, after the commit and outside any transaction: the audit rows of the pass that `prepare` ran.
+                if let Some(row) = settled {
+                    let subject = store_result::AuditSubject {
+                        principal: Some(row.principal.0),
+                        subject: format!("task:{}", row.id.0),
+                        tool: Some(crate::turn::agent::START_AGENT_TOOL.to_string()),
+                        agent_run: None,
+                    };
+                    store_result::record_hits(&deps.pool, end.prepared, &subject).await;
+                }
+                return Completion::Wrote(status);
+            }
             Ok(None) => return Completion::Fenced,
             Err(error) => {
                 tracing::warn!(?error, run = %end.run_id, "completing a background subagent run failed");
@@ -876,8 +903,10 @@ async fn complete_run(deps: &TurnDeps, end: &RunEnd<'_>) -> Completion {
 /// row another statement already ended, up to `RECOVERY_LIMIT` rows each, and run BEFORE `claim_pending`, so a failing database must not
 /// stall the pass. The sweep of the next pass is the retry. `None`: the attempt errored or timed out.
 async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, content: &Value, is_error: bool) -> Option<CompleteOutcome> {
-    let external_id = task::agent_external_id(run_id);
-    let attempt = task::complete_task(&deps.pool, "agent", profile, &external_id, content, is_error, task::ResultFiltered::None);
+    // A fixed core text (RESTART_TEXT, RESULT_LOST_TEXT): no tool output, so nothing is scanned or counted.
+    let writer = start_agent_writer(profile, run_id);
+    let prepared = store_result::Prepared::prefiltered(content.clone(), is_error);
+    let attempt = store_result::complete(&deps.pool, &writer, prepared, None);
     match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, attempt).await {
         Ok(Ok(done)) => {
             if let CompleteOutcome::Completed(row) = &done {
@@ -913,7 +942,9 @@ async fn end_failed(deps: &TurnDeps, run_id: Uuid, owner: Uuid, task_id: TaskId,
     let spent = guard.current_counts();
     let ending = Ending { status: RunStatus::Failed, counts: &spent, preview: text };
     let millis = u64::try_from(guard.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let end = RunEnd { task_id, profile, run_id, owner, execution: guard.execution(), ending: &ending, content: &content, is_error: true };
+    // A fixed core text: nothing is scanned or counted.
+    let prepared = store_result::Prepared::prefiltered(content, true);
+    let end = RunEnd { task_id, profile, run_id, owner, execution: guard.execution(), ending: &ending, prepared: &prepared };
     if !complete_run(deps, &end).await.settle(guard, millis, spent.input_tokens, spent.output_tokens) {
         tracing::error!(task = %task_id.0, run = %run_id, "could not complete the task of a failed background subagent run");
     }

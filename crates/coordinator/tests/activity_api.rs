@@ -481,7 +481,7 @@ async fn snapshot_then_live_tool_and_model_events() {
     assert_eq!(sse.event().await.0, "model.finished");
     // Bob's events never reach alice.
     _bob.tap().tool_started("c9", None, "echo__a", None, &json!({}));
-    tap.tool_finished("c1", Some(0), "echo__a", None, None, "r");
+    tap.tool_finished("c1", Some(0), "echo__a", None, None, "r", kubeclaw_coordinator::output_rules::Filtered::None);
     assert_eq!(sse.event().await.0, "tool.finished");
 }
 
@@ -527,7 +527,7 @@ async fn last_event_id_replays_in_seq_order_without_duplicates() {
     t1.tap().tool_started("a", None, "echo__a", None, &json!({})); // 4
     t2.tap().tool_started("b", None, "echo__a", None, &json!({})); // 5
     _bob.tap().tool_started("x", None, "echo__a", None, &json!({})); // 6
-    t1.tap().tool_finished("a", None, "echo__a", None, None, ""); // 7
+    t1.tap().tool_finished("a", None, "echo__a", None, None, "", kubeclaw_coordinator::output_rules::Filtered::None); // 7
     let last = format!("{}-2", aw.hub.epoch());
     let mut sse = Sse::open(&aw, &aw.w.token, "", Some(&last)).await.unwrap();
     let mut ids = vec![];
@@ -539,7 +539,7 @@ async fn last_event_id_replays_in_seq_order_without_duplicates() {
     }
     assert_eq!(ids, [4, 5, 7]);
     // Live from then on, with no duplicate of the replayed events.
-    t2.tap().tool_finished("b", None, "echo__a", None, None, "");
+    t2.tap().tool_finished("b", None, "echo__a", None, None, "", kubeclaw_coordinator::output_rules::Filtered::None);
     let f = sse.next().await;
     assert_eq!(seq_of(&f.id.unwrap()), 8);
 }
@@ -655,7 +655,7 @@ async fn dropped_and_evicted_announced_only_for_visible_entries() {
     for i in 0..4 {
         a_new.tap().tool_started(&format!("a{i}"), None, "echo__a", None, &json!({}));
     }
-    a_new.tap().tool_finished("marker", None, "echo__a", None, None, "");
+    a_new.tap().tool_finished("marker", None, "echo__a", None, None, "", kubeclaw_coordinator::output_rules::Filtered::None);
     let mut seen = vec![];
     loop {
         let (name, data) = sse.event().await;
@@ -808,7 +808,7 @@ async fn failing_grants_lookup_at_keepalive_keeps_the_stream_and_levels() {
     let f = sse.next().await;
     assert_eq!((f.name.as_str(), f.data["rationale"].as_str()), ("tool.started", Some("why")), "previous reader kept");
     fail.store(false, Ordering::SeqCst);
-    t.tap().tool_finished("c1", None, "echo__a", None, None, "");
+    t.tap().tool_finished("c1", None, "echo__a", None, None, "", kubeclaw_coordinator::output_rules::Filtered::None);
     assert_eq!(sse.next().await.name, "tool.finished");
 }
 
@@ -910,7 +910,7 @@ async fn subagent_foreground_events_tagged_with_run_id() {
     let rt = t.tap().for_run(run.clone(), None);
     let scope = rt.run_started(None);
     rt.tool_started("c1", Some(0), "echo__a", None, &json!({}));
-    rt.tool_finished("c1", Some(0), "echo__a", None, None, "ok");
+    rt.tool_finished("c1", Some(0), "echo__a", None, None, "ok", kubeclaw_coordinator::output_rules::Filtered::None);
     scope.end(
         kubeclaw_store::agent_run::RunStatus::Completed,
         &Default::default(),
@@ -966,6 +966,7 @@ async fn guard_refusal_shows_refused_by_guard() {
         Some(FailureCode::NotPermitted),
         Some(RefusedBy::Guard),
         "",
+        kubeclaw_coordinator::output_rules::Filtered::None,
     );
     let (_, v) = get_as(&aw, &aw.w.token, "/v1/activity/turns/t1").await;
     let f = v["events"]

@@ -200,10 +200,10 @@ impl TurnAgentLauncher {
         act.end(outcome.status, &outcome.counts);
         let mut block = result_block_with(adm.run_id, &adm.profile.name, &outcome, capability_not_forwarded_line);
         // G9: the preview is the report text (no header); no parent guard runs over it. It is written AFTER the finish, by design (cycle 1, D4:
-        // `agent_run::finish` takes fixed core texts or '' only, and the guarded text goes through `set_result_preview`), so a reader can see
+        // `agent_run::finish` takes fixed core texts or '' only, and the guarded text goes through `store_result::set_preview`, which scans it), so a reader can see
         // the row `completed` with an empty preview for a moment, and a failed write below (logged) leaves it empty.
         let preview = super::guarded_preview_text(&block);
-        if let Err(error) = agent_run::set_result_preview(&deps.pool, adm.run_id, None, &preview).await {
+        if let Err(error) = crate::task::store_result::set_preview(deps.turn_control.output_rules(), &deps.pool, Some(super::RUN_AGENT_TOOL), adm.run_id, None, &preview).await {
             tracing::warn!(?error, run = %adm.run_id, "could not store the preview of a capability-started subagent run");
         }
         let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);
