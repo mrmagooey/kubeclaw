@@ -1,0 +1,80 @@
+//! Runtime visibility V6: a real `run_turn` over Postgres with `FakeLlm` moves `kubeclaw_turns_total`, `kubeclaw_turn_seconds` and
+//! `kubeclaw_llm_requests_total`. The families are process-global, so everything is asserted on deltas, and the whole scenario is
+//! ONE test: this file's process runs nothing else that finishes a turn.
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{done, grant_both, insert_channel, insert_user, rich_deps, turn_ctx, RecordingSink};
+use kubeclaw_coordinator::llm::FakeLlm;
+use kubeclaw_coordinator::{run_turn, FakeCapability};
+
+const CHAN: &str = "chan-1";
+
+fn sample(series: &str) -> f64 {
+    kubeclaw_coordinator::metrics::render_all()
+        .lines()
+        .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+        .map_or(0.0, |v| v.parse().unwrap())
+}
+
+#[tokio::test]
+async fn a_turn_counts_once_and_its_llm_request_is_counted() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    insert_channel(&pool, CHAN).await;
+    grant_both(&pool, &alice, CHAN, "capability:echo").await;
+    // One scripted reply; the second turn finds the script exhausted, so its LLM request fails.
+    let llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    let deps = rich_deps(
+        pool.clone(),
+        llm,
+        Arc::new(FakeCapability::new(vec![], Default::default())),
+        Arc::new(RecordingSink::default()),
+    );
+
+    let completed = "kubeclaw_turns_total{kind=\"inbound\",outcome=\"completed\"}";
+    let failed = "kubeclaw_turns_total{kind=\"inbound\",outcome=\"failed\"}";
+    let llm_ok = "kubeclaw_llm_requests_total{outcome=\"ok\"}";
+    let llm_transport = "kubeclaw_llm_requests_total{outcome=\"transport\"}";
+    let (c0, f0, ok0, tr0, n0) = (
+        sample(completed),
+        sample(failed),
+        sample(llm_ok),
+        sample(llm_transport),
+        sample("kubeclaw_turn_seconds_count"),
+    );
+
+    let ctx = turn_ctx(&pool, alice, CHAN, "c1").await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_turn(&deps, ctx, Some("go".into()), Vec::new()),
+    )
+    .await
+    .expect("the turn hung")
+    .expect("turn ends");
+    assert_eq!(sample(completed) - c0, 1.0);
+    assert_eq!(sample(failed) - f0, 0.0);
+    assert_eq!(sample(llm_ok) - ok0, 1.0);
+    assert_eq!(sample("kubeclaw_turn_seconds_count") - n0, 1.0);
+    assert!(sample("kubeclaw_llm_request_seconds_count") >= 1.0);
+
+    let ctx = turn_ctx(&pool, alice, CHAN, "c2").await;
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        run_turn(&deps, ctx, Some("again".into()), Vec::new()),
+    )
+    .await
+    .expect("the turn hung")
+    .expect("turn ends");
+    assert_eq!(
+        sample(completed) - c0,
+        1.0,
+        "the failed turn is not a completed one"
+    );
+    assert_eq!(sample(failed) - f0, 1.0);
+    assert_eq!(sample(llm_transport) - tr0, 1.0, "a fake error is classified as transport");
+    assert_eq!(sample("kubeclaw_turn_seconds_count") - n0, 2.0);
+}

@@ -161,6 +161,44 @@ pub trait LlmProvider: Send + Sync {
     }
 }
 
+/// `provider.complete(req)` with the request counted in `kubeclaw_llm_requests_total` / `kubeclaw_llm_request_seconds`: the one
+/// boundary every turn-loop call (main loop, summaries, compaction, subagent runs) goes through, for the real and the fake provider.
+/// A failed `complete` records at once; a stream records when it yields its `End` event, ends, or yields an error. A stream dropped
+/// before any of those (a cancelled turn) records nothing.
+pub async fn complete_metered(provider: &dyn LlmProvider, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+    use crate::turn::metrics::{LlmOutcome, LlmTimer};
+    let mut timer = LlmTimer::start();
+    match provider.complete(req).await {
+        Err(e) => {
+            timer.finish(LlmOutcome::from_error(&e));
+            Err(e)
+        }
+        Ok(inner) => Ok(Box::pin(MeteredStream { inner, timer })),
+    }
+}
+
+struct MeteredStream {
+    inner: CompletionStream,
+    timer: crate::turn::metrics::LlmTimer,
+}
+
+impl futures::Stream for MeteredStream {
+    type Item = anyhow::Result<StreamEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use crate::turn::metrics::LlmOutcome;
+        let polled = self.inner.as_mut().poll_next(cx);
+        if let std::task::Poll::Ready(item) = &polled {
+            match item {
+                Some(Err(e)) => self.timer.finish(LlmOutcome::from_error(e)),
+                Some(Ok(StreamEvent::End { .. })) | None => self.timer.finish(LlmOutcome::Ok),
+                Some(Ok(_)) => {}
+            }
+        }
+        polled
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

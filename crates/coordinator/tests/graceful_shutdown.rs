@@ -272,6 +272,10 @@ async fn readyz_is_200_and_pool_gauges_are_exposed() {
     }
     let body = scrape(c.ports.last().unwrap());
     assert!(body.contains("\nkubeclaw_db_pool_max_connections 10\n"), "{body}");
+    // Runtime visibility V6: the turn families are present from the start and the idle queue gauges read zero.
+    assert!(body.contains("# TYPE kubeclaw_turn_seconds histogram\n"), "{body}");
+    assert!(body.contains("\nkubeclaw_turn_queue_depth 0\n"), "{body}");
+    assert!(body.contains("\nkubeclaw_turns_in_flight 0\n"), "{body}");
     sigterm(&c.child);
     let st = wait_exit(&mut c.child, Duration::from_secs(5));
     assert!(st.success(), "expected exit 0, got {st}");

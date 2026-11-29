@@ -222,6 +222,386 @@ impl Drop for CallUsage<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------------------
+// Runtime visibility (docs/specs, decision V6): process-wide turn, LLM-request and queue families on `/metrics`. Every label is a
+// fixed word from a closed enum; no user, principal, conversation, model output or error text ever reaches one.
+//
+// Turn outcomes (`kubeclaw_turns_total{kind,outcome}`), as `run_turn_inner` and the subagent `run_inner` decide them:
+//   completed - the turn produced its reply (an agent run: completed, or parked on an approval, which ends the execution cleanly);
+//   refused   - a guard or the quota refused it before or instead of the model answering (`is_refusal`);
+//   failed    - the body returned any other error, or an agent run ended failed / max_iterations / context_exhausted;
+//   cancelled - an admin or user cancel stopped it;
+//   timed_out - the turn deadline stopped it;
+//   aborted   - the default when nothing set an outcome before the guard dropped: a panic, or the future being dropped (e.g. a
+//               shutdown that abandons it). Never set explicitly.
+// ---------------------------------------------------------------------------------------------------------------------------
+
+use super::TurnKind;
+use kubeclaw_metrics::{CounterVec, Gauge, Histogram};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Instant;
+
+/// How a turn execution ended; the `outcome` label of `kubeclaw_turns_total`. See the section comment above for each meaning.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    Completed,
+    Refused,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Aborted,
+}
+
+impl TurnOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnOutcome::Completed => "completed",
+            TurnOutcome::Refused => "refused",
+            TurnOutcome::Failed => "failed",
+            TurnOutcome::Cancelled => "cancelled",
+            TurnOutcome::TimedOut => "timed_out",
+            TurnOutcome::Aborted => "aborted",
+        }
+    }
+
+    /// Maps the end-of-turn word `ending_outcome` logs (`completed`, `refused`, `failed`, `cancelled`); anything else is `failed`.
+    pub fn from_ending(word: &str) -> TurnOutcome {
+        match word {
+            "completed" => TurnOutcome::Completed,
+            "refused" => TurnOutcome::Refused,
+            "cancelled" => TurnOutcome::Cancelled,
+            _ => TurnOutcome::Failed,
+        }
+    }
+
+    /// A subagent run's final status.
+    pub fn from_run_status(status: kubeclaw_store::agent_run::RunStatus) -> TurnOutcome {
+        use kubeclaw_store::agent_run::RunStatus as S;
+        match status {
+            S::Completed | S::Waiting => TurnOutcome::Completed,
+            S::TimedOut => TurnOutcome::TimedOut,
+            S::Cancelled => TurnOutcome::Cancelled,
+            S::Pending | S::Running | S::MaxIterations | S::ContextExhausted | S::Failed => TurnOutcome::Failed,
+        }
+    }
+}
+
+const TURN_BUCKETS: &[f64] = &[0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0];
+const LLM_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
+
+static TURNS: CounterVec = CounterVec::new(
+    "kubeclaw_turns_total",
+    "Turn executions by kind (inbound, scheduled, task_result, agent_run) and outcome (completed, refused, failed, cancelled, timed_out, aborted).",
+    &["kind", "outcome"],
+);
+static TURN_SECONDS: Histogram = Histogram::new(
+    "kubeclaw_turn_seconds",
+    "Execution time of a turn in seconds, from the start of its execution to its end; time spent queued for its conversation is not included.",
+    TURN_BUCKETS,
+);
+static LLM_REQUESTS: CounterVec = CounterVec::new(
+    "kubeclaw_llm_requests_total",
+    "LLM requests by outcome (ok, http_4xx, http_429, http_5xx, timeout, transport); each provider attempt that is retried counts as its own request.",
+    &["outcome"],
+);
+static LLM_SECONDS: Histogram = Histogram::new(
+    "kubeclaw_llm_request_seconds",
+    "Duration of an LLM request in seconds; a streamed request lasts until its stream ends or fails.",
+    LLM_BUCKETS,
+);
+
+/// Records one turn execution when dropped, on every exit path (return, `?`, panic, the future being dropped). Created at the
+/// start of the execution (not at admission), so queue time is not in the duration. The outcome defaults to `aborted`.
+#[derive(Debug)]
+pub struct TurnTimer {
+    kind: TurnKind,
+    started: Instant,
+    outcome: TurnOutcome,
+}
+
+impl TurnTimer {
+    pub fn start(kind: TurnKind) -> Self {
+        TurnTimer { kind, started: Instant::now(), outcome: TurnOutcome::Aborted }
+    }
+
+    pub fn set_outcome(&mut self, outcome: TurnOutcome) {
+        self.outcome = outcome;
+    }
+}
+
+impl Drop for TurnTimer {
+    fn drop(&mut self) {
+        TURNS.inc(&[self.kind.as_str(), self.outcome.as_str()]);
+        TURN_SECONDS.observe(self.started.elapsed().as_secs_f64());
+    }
+}
+
+/// The `outcome` label of `kubeclaw_llm_requests_total`. Any failure that is not an HTTP status or a timeout (connection errors,
+/// a broken or malformed stream, a token that could not be minted) is `transport`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LlmOutcome {
+    Ok,
+    Http4xx,
+    Http429,
+    Http5xx,
+    Timeout,
+    Transport,
+}
+
+impl LlmOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LlmOutcome::Ok => "ok",
+            LlmOutcome::Http4xx => "http_4xx",
+            LlmOutcome::Http429 => "http_429",
+            LlmOutcome::Http5xx => "http_5xx",
+            LlmOutcome::Timeout => "timeout",
+            LlmOutcome::Transport => "transport",
+        }
+    }
+
+    /// The outcome of an HTTP status the broker answered with (a non-success one).
+    pub fn from_status(status: u16) -> LlmOutcome {
+        match status {
+            429 => LlmOutcome::Http429,
+            500..=599 => LlmOutcome::Http5xx,
+            400..=499 => LlmOutcome::Http4xx,
+            _ => LlmOutcome::Transport,
+        }
+    }
+
+    /// Classifies a failed request from its error chain: a typed HTTP status, else a `reqwest` timeout, else transport.
+    pub fn from_error(err: &anyhow::Error) -> LlmOutcome {
+        for cause in err.chain() {
+            if let Some(s) = cause.downcast_ref::<crate::llm::anthropic::HttpStatusError>() {
+                return LlmOutcome::from_status(s.0);
+            }
+            if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
+                return if e.is_timeout() { LlmOutcome::Timeout } else { LlmOutcome::Transport };
+            }
+        }
+        LlmOutcome::Transport
+    }
+}
+
+/// Counts one LLM request and observes its duration.
+pub fn record_llm_request(outcome: LlmOutcome, seconds: f64) {
+    LLM_REQUESTS.inc(&[outcome.as_str()]);
+    LLM_SECONDS.observe(seconds);
+}
+
+/// Times one LLM request; records exactly once through [`LlmTimer::finish`]. Dropped unfinished (the caller abandoned the
+/// request, e.g. a cancelled turn), it records nothing.
+#[derive(Debug)]
+pub struct LlmTimer {
+    started: Instant,
+    done: bool,
+}
+
+impl LlmTimer {
+    pub fn start() -> Self {
+        LlmTimer { started: Instant::now(), done: false }
+    }
+
+    pub fn finish(&mut self, outcome: LlmOutcome) {
+        if !self.done {
+            self.done = true;
+            record_llm_request(outcome, self.started.elapsed().as_secs_f64());
+        }
+    }
+}
+
+static CONTROL: OnceLock<Weak<super::control::TurnControl>> = OnceLock::new();
+
+/// Registers the live `TurnControl` for the queue gauges. Only the first call has an effect; the registration is weak, so the
+/// gauges disappear when the control is dropped.
+pub fn set_control(control: &Arc<super::control::TurnControl>) {
+    let _ = CONTROL.set(Arc::downgrade(control));
+}
+
+/// Appends the turn, LLM and (when a control is registered and alive) queue families.
+pub fn render(out: &mut String) {
+    TURNS.render(out);
+    TURN_SECONDS.render(out);
+    LLM_REQUESTS.render(out);
+    LLM_SECONDS.render(out);
+    if let Some(control) = CONTROL.get().and_then(Weak::upgrade) {
+        render_counts(control.counts(), out);
+    }
+}
+
+/// The two queue gauges for `counts` (the registered control's body, separately testable).
+pub fn render_counts(counts: super::control::TurnCounts, out: &mut String) {
+    let depth = Gauge::new(
+        "kubeclaw_turn_queue_depth",
+        "Turns queued behind a running turn of their conversation, summed over every conversation.",
+    );
+    let in_flight = Gauge::new("kubeclaw_turns_in_flight", "Turns currently holding a conversation slot (running).");
+    depth.set(counts.queued as f64);
+    in_flight.set(counts.running as f64);
+    depth.render(out);
+    in_flight.render(out);
+}
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+    use crate::turn::control::TurnCounts;
+
+    /// The value of the series line starting with `series` (e.g. `name{a="b"}`), 0 when absent.
+    fn value(text: &str, series: &str) -> f64 {
+        text.lines()
+            .find_map(|l| l.strip_prefix(series).and_then(|r| r.strip_prefix(' ')))
+            .map_or(0.0, |v| v.parse().unwrap())
+    }
+
+    fn rendered() -> String {
+        let mut s = String::new();
+        render(&mut s);
+        s
+    }
+
+    #[test]
+    fn label_words_are_the_closed_sets() {
+        let outcomes = [
+            (TurnOutcome::Completed, "completed"),
+            (TurnOutcome::Refused, "refused"),
+            (TurnOutcome::Failed, "failed"),
+            (TurnOutcome::Cancelled, "cancelled"),
+            (TurnOutcome::TimedOut, "timed_out"),
+            (TurnOutcome::Aborted, "aborted"),
+        ];
+        for (o, w) in outcomes {
+            assert_eq!(o.as_str(), w);
+        }
+        assert_eq!(TurnOutcome::from_ending("completed"), TurnOutcome::Completed);
+        assert_eq!(TurnOutcome::from_ending("refused"), TurnOutcome::Refused);
+        assert_eq!(TurnOutcome::from_ending("cancelled"), TurnOutcome::Cancelled);
+        assert_eq!(TurnOutcome::from_ending("failed"), TurnOutcome::Failed);
+        let llm = [
+            (LlmOutcome::Ok, "ok"),
+            (LlmOutcome::Http4xx, "http_4xx"),
+            (LlmOutcome::Http429, "http_429"),
+            (LlmOutcome::Http5xx, "http_5xx"),
+            (LlmOutcome::Timeout, "timeout"),
+            (LlmOutcome::Transport, "transport"),
+        ];
+        for (o, w) in llm {
+            assert_eq!(o.as_str(), w);
+        }
+        assert_eq!(TurnKind::Inbound.as_str(), "inbound");
+        assert_eq!(TurnKind::Scheduled.as_str(), "scheduled");
+        assert_eq!(TurnKind::TaskResult.as_str(), "task_result");
+    }
+
+    #[test]
+    fn run_statuses_map_to_outcomes() {
+        use kubeclaw_store::agent_run::RunStatus as S;
+        assert_eq!(TurnOutcome::from_run_status(S::Completed), TurnOutcome::Completed);
+        assert_eq!(TurnOutcome::from_run_status(S::Waiting), TurnOutcome::Completed);
+        assert_eq!(TurnOutcome::from_run_status(S::TimedOut), TurnOutcome::TimedOut);
+        assert_eq!(TurnOutcome::from_run_status(S::Cancelled), TurnOutcome::Cancelled);
+        assert_eq!(TurnOutcome::from_run_status(S::MaxIterations), TurnOutcome::Failed);
+        assert_eq!(TurnOutcome::from_run_status(S::Failed), TurnOutcome::Failed);
+    }
+
+    #[test]
+    fn the_guard_records_once_with_the_set_outcome_and_defaults_to_aborted() {
+        // Process-global families: other tests may run scheduled turns concurrently, so deltas are lower bounds.
+        let kind = TurnKind::Scheduled;
+        let series = |o: &str| format!("kubeclaw_turns_total{{kind=\"scheduled\",outcome=\"{o}\"}}");
+        let before = rendered();
+        let count_before = value(&before, "kubeclaw_turn_seconds_count");
+        let (c0, a0) = (value(&before, &series("cancelled")), value(&before, &series("aborted")));
+        {
+            let mut t = TurnTimer::start(kind);
+            t.set_outcome(TurnOutcome::Failed);
+            t.set_outcome(TurnOutcome::Cancelled);
+        }
+        drop(TurnTimer::start(kind));
+        let after = rendered();
+        assert!(value(&after, &series("cancelled")) - c0 >= 1.0, "{after}");
+        assert!(value(&after, &series("aborted")) - a0 >= 1.0, "{after}");
+        assert!(value(&after, "kubeclaw_turn_seconds_count") - count_before >= 2.0, "{after}");
+        assert!(after.contains("# TYPE kubeclaw_turn_seconds histogram\n"), "{after}");
+        assert!(after.contains("kubeclaw_turn_seconds_bucket{le=\"600\"}"), "{after}");
+    }
+
+    #[test]
+    fn a_panicking_turn_still_counts_as_aborted() {
+        let before = value(&rendered(), "kubeclaw_turns_total{kind=\"task_result\",outcome=\"aborted\"}");
+        let r = std::panic::catch_unwind(|| {
+            let _t = TurnTimer::start(TurnKind::TaskResult);
+            panic!("boom");
+        });
+        assert!(r.is_err());
+        let after = value(&rendered(), "kubeclaw_turns_total{kind=\"task_result\",outcome=\"aborted\"}");
+        assert_eq!(after - before, 1.0);
+    }
+
+    #[test]
+    fn statuses_classify() {
+        assert_eq!(LlmOutcome::from_status(429), LlmOutcome::Http429);
+        assert_eq!(LlmOutcome::from_status(400), LlmOutcome::Http4xx);
+        assert_eq!(LlmOutcome::from_status(404), LlmOutcome::Http4xx);
+        assert_eq!(LlmOutcome::from_status(500), LlmOutcome::Http5xx);
+        assert_eq!(LlmOutcome::from_status(529), LlmOutcome::Http5xx);
+    }
+
+    #[test]
+    fn errors_classify_through_context_layers() {
+        use crate::llm::anthropic::HttpStatusError;
+        let e = anyhow::Error::new(HttpStatusError(503)).context("broker rejected LLM request: secret text");
+        assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Http5xx);
+        let e = anyhow::Error::new(HttpStatusError(429)).context("x");
+        assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Http429);
+        assert_eq!(LlmOutcome::from_error(&anyhow::anyhow!("malformed SSE data line")), LlmOutcome::Transport);
+    }
+
+    #[tokio::test]
+    async fn reqwest_timeouts_and_connection_errors_classify() {
+        // A listener that accepts and never answers: the client's own timeout fires.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok(s) = listener.accept().await {
+                held.push(s);
+            }
+        });
+        let client = reqwest::Client::builder().timeout(std::time::Duration::from_millis(50)).build().unwrap();
+        let err = client.get(format!("http://{addr}/")).send().await.unwrap_err();
+        let e = anyhow::Error::new(err).context("calling broker");
+        assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Timeout);
+        // Nothing listens on port 1.
+        let err = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert_eq!(LlmOutcome::from_error(&anyhow::Error::new(err)), LlmOutcome::Transport);
+    }
+
+    #[test]
+    fn an_llm_timer_records_once_and_nothing_when_abandoned() {
+        let series = "kubeclaw_llm_requests_total{outcome=\"http_4xx\"}";
+        let before = value(&rendered(), series);
+        let count0 = value(&rendered(), "kubeclaw_llm_request_seconds_count");
+        let mut t = LlmTimer::start();
+        t.finish(LlmOutcome::Http4xx);
+        t.finish(LlmOutcome::Ok);
+        let _abandoned = LlmTimer::start();
+        let after = rendered();
+        assert_eq!(value(&after, series) - before, 1.0, "{after}");
+        assert!(value(&after, "kubeclaw_llm_request_seconds_count") - count0 >= 1.0);
+        assert!(after.contains("# TYPE kubeclaw_llm_request_seconds histogram\n"));
+    }
+
+    #[test]
+    fn queue_gauges_render_the_counts() {
+        let mut out = String::new();
+        render_counts(TurnCounts { queued: 3, running: 2 }, &mut out);
+        assert!(out.contains("# TYPE kubeclaw_turn_queue_depth gauge\nkubeclaw_turn_queue_depth 3\n"), "{out}");
+        assert!(out.contains("# TYPE kubeclaw_turns_in_flight gauge\nkubeclaw_turns_in_flight 2\n"), "{out}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

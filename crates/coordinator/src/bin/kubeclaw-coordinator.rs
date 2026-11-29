@@ -815,6 +815,7 @@ async fn run_server_inner(
     let turn_control = Arc::new(
         kubeclaw_coordinator::turn::control::TurnControl::from_config(&config).with_output_rules(output_rules.clone()),
     );
+    kubeclaw_coordinator::turn::metrics::set_control(&turn_control);
     cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface

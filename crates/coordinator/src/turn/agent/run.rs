@@ -365,6 +365,8 @@ async fn run_inner(
         })
         .map(VisibleTool::duplicate)
         .collect();
+    // One count per run execution (a background run's resume is another execution), on every exit, incl. a dropped future.
+    let mut timer = crate::turn::metrics::TurnTimer::start(inner.kind);
     let mut state = RunState::default();
     if let Some(bg) = bg.as_deref() {
         // T7: a resumed run continues its counters and its iteration, so `max_iterations` is total and `finish` never writes less.
@@ -386,6 +388,7 @@ async fn run_inner(
         Ok(done) => done,
         Err(_elapsed) => (RunStatus::TimedOut, state.last_text.clone()),
     };
+    timer.set_outcome(crate::turn::metrics::TurnOutcome::from_run_status(status));
     publish(shared, &state, &trail);
     let counts = *shared.lock().unwrap_or_else(|p| p.into_inner());
     // No cap here (M2): `result_block` de-duplicates first and then caps, so a duplicate-heavy run cannot crowd out its later links.
@@ -417,7 +420,7 @@ struct Collected {
 /// The run's stream collector: text, tool calls (rationale stripped), the stop reason and the provider's own prompt size. Usage is
 /// folded into the run's totals when the call ends, however it ends.
 async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, mut scope: Option<&mut ModelCallScope>) -> anyhow::Result<Collected> {
-    let mut stream = deps.llm.complete(req).await?;
+    let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     trail.metrics().begin_call();
     let mut usage = metrics::CallUsage::new(&trail.metrics);
     let mut out = Collected { text: String::new(), thinking: Vec::new(), calls: Vec::new(), stop_reason: None, measured: None };

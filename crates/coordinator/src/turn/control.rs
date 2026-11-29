@@ -334,6 +334,13 @@ pub struct TurnInfo {
     pub cancelling: bool,
 }
 
+/// What [`TurnControl::counts`] reports: turns waiting for their key's slot, and turns holding one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnCounts {
+    pub queued: usize,
+    pub running: usize,
+}
+
 pub struct TurnControl {
     inner: Mutex<Inner>,
     /// Notified whenever a key goes idle (`wait_idle`).
@@ -724,6 +731,18 @@ impl TurnControl {
     /// The bound `handle_inbound_body` puts on one `Inbound`'s PREPARE phase.
     pub fn prepare_timeout(&self) -> Duration {
         self.prepare_timeout
+    }
+
+    /// Running and queued turns over every key, read under the one lock (the `kubeclaw_turns_in_flight` and
+    /// `kubeclaw_turn_queue_depth` gauges). A running turn that is ending still counts as running until its guard drops.
+    pub fn counts(&self) -> TurnCounts {
+        let inner = self.lock();
+        let (mut running, mut queued) = (0, 0);
+        for slot in inner.slots.values() {
+            running += usize::from(slot.running.is_some());
+            queued += slot.queue.len();
+        }
+        TurnCounts { queued, running }
     }
 
     /// The wall-clock turn deadline `run_turn` applies (spec D13).
@@ -1261,6 +1280,22 @@ mod tests {
             Entered::Queued(w) => w,
             _ => panic!("expected Queued"),
         }
+    }
+
+    #[tokio::test]
+    async fn counts_sum_running_and_queued_turns_over_every_key() {
+        let c = Arc::new(TurnControl::default());
+        assert_eq!(c.counts(), TurnCounts { queued: 0, running: 0 });
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let _w2 = queued(c.enter(key(), adm("t2", 1, None)));
+        let _w3 = queued(c.enter(key(), adm("t3", 1, None)));
+        let other = SlotKey::new("chan", "other");
+        let _g4 = running(c.enter(other.clone(), adm("t4", 1, None)));
+        let _w5 = queued(c.enter(other, adm("t5", 1, None)));
+        assert_eq!(c.counts(), TurnCounts { queued: 3, running: 2 });
+        drop(g1);
+        // t2 was handed the slot: one fewer queued, still two running.
+        assert_eq!(c.counts(), TurnCounts { queued: 2, running: 2 });
     }
 
     #[tokio::test]

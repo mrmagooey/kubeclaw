@@ -16,7 +16,7 @@ pub mod failure;
 mod held;
 pub mod hooks;
 pub mod live;
-mod metrics;
+pub mod metrics;
 pub mod notice;
 pub mod presence;
 pub mod rationale;
@@ -3864,7 +3864,7 @@ async fn compact(
         max_tokens: context::SUMMARY_MAX_TOKENS,
         thinking_budget: None,
     };
-    let mut stream = deps.llm.complete(req).await?;
+    let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     let mut text = String::new();
     while let Some(ev) = stream.next().await {
         if let StreamEvent::TextDelta(d) = ev? {
@@ -4545,7 +4545,7 @@ async fn run_turn_body(
         };
         // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
         let mut model_scope = tap.model_call(batch_no, &deps.model);
-        let mut stream = deps.llm.complete(req).await?;
+        let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
         trail.metrics().begin_call();
         // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
         let mut call_usage = metrics::CallUsage::new(&trail.metrics);
@@ -5049,6 +5049,8 @@ async fn run_turn_inner(
     injections: Vec<TaskInjection>,
     group: Option<GroupInjection>,
 ) -> anyhow::Result<RouteOutcome> {
+    // Counts this execution once, whatever way the function is left (outcome `aborted` unless set below: a panic or a dropped future).
+    let mut timer = metrics::TurnTimer::start(ctx.kind);
     // Issue #71 (Decision 19): one info line at start and one at end; ids only, never a token, name or text.
     let started = std::time::Instant::now();
     let log_finished = |outcome: &'static str, reason: Option<&'static str>| {
@@ -5088,6 +5090,7 @@ async fn run_turn_inner(
         Err(_) => {
             tracing::error!(turn_id = %ctx.turn_id.0, "turn refused: its id is already live");
             log_finished("refused", None);
+            timer.set_outcome(metrics::TurnOutcome::Refused);
             return deps
                 .outbound
                 .send_end(
@@ -5180,6 +5183,10 @@ async fn run_turn_inner(
     let ending = resolve_end(step, decision);
     let (end_outcome, reason) = ending_outcome(&ending);
     log_finished(end_outcome, reason);
+    timer.set_outcome(match &ending {
+        Ending::Interrupted(Interrupt::TimedOut) => metrics::TurnOutcome::TimedOut,
+        _ => metrics::TurnOutcome::from_ending(end_outcome),
+    });
     // The entry ends BEFORE the adapter's terminal message, so a reader never sees a live turn whose reply has gone.
     if let Some(a) = activity {
         a.end(ending_activity_outcome(&ending));

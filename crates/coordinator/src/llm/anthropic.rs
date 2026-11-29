@@ -57,6 +57,18 @@ pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
 /// failed turn.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The broker's non-success HTTP status, kept typed in the error chain so the request metrics can classify it without parsing text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpStatusError(pub u16);
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP status {}", self.0)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
 /// Bounded retry for the request/response-status phase only (architecture
 /// spec §7.2's failure-mode table: "LLM 429 / overload -> bounded retry
 /// with backoff, then a turn error to the channel"). This never touches an
@@ -673,7 +685,10 @@ fn sse_to_events(
         let mut buf = String::new();
         let mut state = DecodeState::default();
         while let Some(chunk) = bytes.next().await {
-            let chunk = chunk.map_err(|e| anyhow::anyhow!("reading broker response stream: {e}"))?;
+            let chunk = chunk.map_err(|e| {
+                let text = format!("reading broker response stream: {e}");
+                anyhow::Error::new(e).context(text)
+            })?;
             buf.push_str(&String::from_utf8_lossy(&chunk));
             check_buffer_within_cap(&buf)?;
             while let Some(pos) = buf.find("\n\n") {
@@ -716,6 +731,7 @@ impl LlmProvider for AnthropicProvider {
             // local signature, not a network round trip (see its own TTL
             // comment above), so there is nothing to amortize by reusing one.
             let token = self.mint_token()?;
+            let attempt_started = std::time::Instant::now();
             let resp = self
                 .http
                 .post(&url)
@@ -724,7 +740,11 @@ impl LlmProvider for AnthropicProvider {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| anyhow::anyhow!("calling broker at {url}: {e}"))?;
+                .map_err(|e| {
+                    // Same text as before; the `reqwest` error stays in the chain for the request metrics' timeout/transport split.
+                    let text = format!("calling broker at {url}: {e}");
+                    anyhow::Error::new(e).context(text)
+                })?;
 
             let status = resp.status();
             if status.is_success() {
@@ -734,8 +754,13 @@ impl LlmProvider for AnthropicProvider {
                 let err = resp
                     .error_for_status()
                     .expect_err("a non-success status must produce an error here");
-                return Err(anyhow::anyhow!("broker rejected LLM request: {err}"));
+                return Err(anyhow::Error::new(HttpStatusError(status.as_u16())).context(format!("broker rejected LLM request: {err}")));
             }
+            // A retried attempt is its own request for the metrics; the final attempt is counted by the caller of `complete`.
+            crate::turn::metrics::record_llm_request(
+                crate::turn::metrics::LlmOutcome::from_status(status.as_u16()),
+                attempt_started.elapsed().as_secs_f64(),
+            );
             let delay = retry_delay(attempt, parse_retry_after(resp.headers()));
             tracing::warn!(
                 %status,
