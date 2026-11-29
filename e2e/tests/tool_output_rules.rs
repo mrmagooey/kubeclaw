@@ -51,6 +51,7 @@ impl Cleanup {
     fn sweep() {
         for sql in [
             "DELETE FROM tool_output_rule WHERE name LIKE 'e2e-tor-%'".to_string(),
+            "DELETE FROM authz_audit WHERE resource LIKE 'tool_output_rule:e2e-tor-%'".to_string(),
             format!("UPDATE channel_instance SET output = '{{}}'::jsonb WHERE id = '{INSTANCE}'"),
             format!("DELETE FROM conversation WHERE channel_instance_id = '{INSTANCE}'"),
             format!("DELETE FROM role WHERE name = '{ROLE}'"),

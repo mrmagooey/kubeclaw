@@ -112,9 +112,9 @@ fn project_state_has_risks_398_to_404() {
         "398. Files and non-text content are not scanned. Images, audio, documents, attachments, resource blocks and a task's spilled output file are never matched; `rich: drop` can remove a rule-matched result's non-text blocks but a result with only non-text blocks never matches. The spilled file itself and its attachment bytes are never scanned; only the up-to-16 000-character preview that delivery gives the model is filtered, so the model can still be given the rest of the file through a tool that reads it. A capability task whose row has no `origin_tool` is filtered only by `*` rules.",
         "399. Rules are not retroactive. A rule applies to results produced after the snapshot refresh (at most 5 s after a write on another replica); stored results, conversation history, delivered task results and activity buffers keep what they held.",
         "400. Guards never see redacted spans, and matching is literal. `on_tool_result` guards see the result after the rules; a guard `replace` text is filtered again before it is applied, at `finish_call` and at delivery. A match never spans two text blocks, nothing is normalised or decoded, and a tool that encodes, splits or paraphrases a secret defeats a rule.",
-        "401. Capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged. Rules apply to tool results that reach a model or a task row; they are not applied to capability-authored notices, to `/mcp` service-mode responses, to blobs downloaded through the gateway or to the model's own replies (use `on_turn_reply` guards).",
+        "401. Capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged. Rules apply to tool results that reach a model or a task row; they are not applied to capability-authored notices (including a capability's `progress_note` text, which is not filtered), to `/mcp` service-mode responses, to blobs downloaded through the gateway or to the model's own replies (use `on_turn_reply` guards).",
         "402. The foreground cap is a coordinator-side ceiling under the kubelet's. A cap above the kubelet `containerLogMaxSize` (default 10 MiB) cannot be enforced for logs the kubelet already rotated; the background path keeps its own fixed 8 MiB cap and does not follow `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`; tools whose output legitimately exceeded the cap now fail.",
-        "403. Matcher values are stored and shown in plaintext. A literal rule may be a secret; any reader of `admin:tool_output_rules` (and `admin:*`) and the database sees it. Audit rows, metrics and logs carry rule names only.",
+        "403. Matcher values are stored and shown in plaintext. A literal rule may be a secret; any reader of `admin:tool_output_rules` (and `admin:*`) and the database sees it. Audit rows carry rule names, never matcher values or matched text; metrics carry no rule names (the hit counter is labelled by action only, and per-rule hits are read through the authenticated admin API); logs carry no matcher values.",
         "404. Fail-closed means availability cost. A scan overrun, an expansion past the growth bound or an uncompilable stored rule withholds results; a slow rule set can withhold large results until fixed; replicas converge within 5 s of a write.",
     ];
     let plain = doc.replace("**", "");
@@ -125,5 +125,20 @@ fn project_state_has_risks_398_to_404() {
             "docs/PROJECT-STATE.md has no risk entry numbered {n}"
         );
         assert!(plain.contains(r), "docs/PROJECT-STATE.md lacks risk: {r}");
+    }
+}
+
+#[test]
+fn docs_never_say_metrics_carry_rule_names() {
+    // Ruling P1: /metrics is unauthenticated, so no metric carries a rule name. The correct wording ("metrics carry no rule names")
+    // has "no" between the words and does not match.
+    for rel in ["docs/INSTALL.md", "docs/PROJECT-STATE.md", "docs/ADMIN-API.md"] {
+        let doc = read_norm(rel).to_lowercase();
+        for sentence in doc.split(['.', ';']) {
+            assert!(
+                !(sentence.contains("metrics carry rule names") || sentence.contains("metrics and logs carry rule names")),
+                "{rel} says metrics carry rule names: {sentence}"
+            );
+        }
     }
 }

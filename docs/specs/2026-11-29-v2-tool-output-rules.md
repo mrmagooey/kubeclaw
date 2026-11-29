@@ -68,7 +68,7 @@ Goals:
 - G2. An operator can define rules that remove or withhold text matching a literal or regex in the output of chosen tools,
   with the effect applied by core at every foreground and task-result path, before a result reaches the model, the
   conversation store, the channel tool events, the activity hub or an agent-run preview.
-- G3. The effect is visible to operators (metrics, audit rows, activity and admin task `filtered` flag) and not to the model
+- G3. The effect is visible to operators (metrics without rule names, audit rows, activity and admin task `filtered` flag) and not to the model
   (the model sees a fixed marker, never the rule).
 
 Non-goals (each is also a recorded residual, section 15):
@@ -94,13 +94,13 @@ Approved before this spec (binding):
 | D1 | Foreground wrapper, exec-template and sandbox Job logs are read with `limit_bytes = cap + 1` through `log_read_to_result` (its UTF-8 cut handling and error mapping included; `fetch_output`'s `unwrap_or_default` swallow goes). Past the cap: "tool output too large" (`tool_unavailable`). `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, default 8388608, bounds 65536..=67108864, invalid fails startup. Release note: behaviour change. |
 | D2 | Stored rows `tool_output_rule` (migration 0088): `name` (unique, `^[a-z0-9_-]{1,64}$`), matcher `{kind: literal\|regex, value <= 1 KiB}`, `action` `redact\|withhold`, `tools` (required: non-empty list of tool names as the model sees them, or exactly `["*"]`), optional public `label` (<= 40 chars `[A-Za-z0-9 _-]`), `rich` `keep\|drop` (default `keep`), `enabled`, timestamps; at most 100 rules. |
 | D3 | `regex` crate with `size_limit` 1 MiB and `dfa_size_limit` 2 MiB (invalid or over-limit is a 400 at save); one detection pass (`RegexSet` for patterns, `aho-corasick` for literals), replacement only for hit rules; runs in `spawn_blocking`; per-result budget `KUBECLAW_TOOL_OUTPUT_SCAN_BUDGET_MS` (default 2000, 100..=10000); overrun withholds (fail closed) and counts. Only text blocks and the plain-text form of a result are matched; redact leaves non-text blocks; withhold drops everything; `rich: drop` removes the result's non-text blocks whenever that rule matched. |
-| D4 | Redact replaces each match with `[redacted]` or `[redacted: <label>]`; withhold replaces the whole result with a fixed text that never names the rule. Real rule names appear only in admin-only metrics and audit rows. |
+| D4 | Redact replaces each match with `[redacted]` or `[redacted: <label>]`; withhold replaces the whole result with a fixed text that never names the rule. Real rule names appear only in audit rows and the authenticated admin API, never in metrics. Amended 2026-11-29 (ruling P1): `/metrics` is an unauthenticated listener, so no metric carries a rule name. |
 | D5 | One engine `output_rules::apply`. (a) `finish_call`: applied to the raw result BEFORE `on_tool_result` guards (guards never see redacted spans); a guard `replace` text is filtered again before `apply_verdict`. (b) One coordinator wrapper `task::store_result` used by EVERY task-result writer (gateway capability completion, background job completion, agent task finish), and by the launcher's agent-run preview; the two `turn/mod.rs` `set_result_preview` sites derive from already-filtered content, and an "already-filtered" variant of the wrapper is the only other permitted caller. A source-scan test asserts the store's `complete_task*` and `set_result_preview` are called only from the wrapper. |
 | D6 | Tool name per writer: capability completion `cap__tool` of the task's tool; job completion the tool name on the task row; agent task the agent tool name. A result from a tool named in no rule is unfiltered unless a rule uses `["*"]`. |
 | D7 | Text filtered at store time is not re-scanned at delivery (a filtered marker is carried); counters count distinct filter passes; rule changes are not retroactive. |
 | D8 | A compiled rule snapshot, rebuilt on every admin write and refreshed from the database every 5 s; rules take effect on the next tool call. |
 | D9 | `GET /admin/tool-output-rules`, `GET\|PUT\|DELETE /admin/tool-output-rules/:name`; grant `admin:tool_output_rules`; field-specific 400s (`code` `invalid_rule`, `field`); PUT 201/200; writes audited; `kubeclaw-admin tool-output-rule ls\|get\|put --file\|delete`. |
-| D10 | `filtered: none\|redacted\|withheld`, set by the coordinator, carried on the executed result into activity `tool.finished` and the admin task view; channel tool events show only the filtered text; `kubeclaw_tool_output_rule_hits_total{rule,action}` and `kubeclaw_tool_output_scan_overruns_total` on the admin-only `/metrics`. |
+| D10 | `filtered: none\|redacted\|withheld`, set by the coordinator, carried on the executed result into activity `tool.finished` and the admin task view; channel tool events show only the filtered text; `kubeclaw_tool_output_rule_hits_total{action}` (no rule label) and `kubeclaw_tool_output_scan_overruns_total` on `/metrics`; per-rule hits are read through the authenticated admin `GET` (per replica, since start). Amended 2026-11-29 (ruling P1). |
 | D11 | Tests as in section 14. |
 | D12 | No merge in this cycle. |
 
@@ -426,12 +426,12 @@ no flag. `docs/ADMIN-API.md` "Activity" documents the field; a client that does 
 
 ### 9.3 Metrics and audit
 
-- `kubeclaw_tool_output_rule_hits_total{rule,action}`: one increment per (rule, filter pass) in which the rule hit, however
+- `kubeclaw_tool_output_rule_hits_total{action}`: one increment per (rule, filter pass) in which the rule hit, however
   many matches it had, and only for a rule applicable to the tool. A pass is one `apply` call: `finish_call` step 2, step 5,
   one task-writer call, one launcher preview. Prefiltered calls and the delivery of stored result text count nothing; the two delivery passes (8.5) count.
 - `kubeclaw_tool_output_scan_overruns_total`: one per overrun or growth-bound withhold.
 - `kubeclaw_tool_output_rule_build_errors_total` (7.1).
-- `/metrics` is the admin listener's route (admin-only); rule names appear only there, in audit rows and in the admin API.
+- Amended 2026-11-29 (ruling P1): `/metrics` is the opt-in, unauthenticated metrics listener, so no metric carries a rule name; the hit counter is labelled by `action` only. Rule names appear only in audit rows and the authenticated admin API, where each rule's `hits` counts matches per replica since process start.
 - Audit: one `authz_audit` row per (filter pass, hit rule): principal = the turn's or task's principal, verb `invoke`,
   resource `tool_output_rule:<name>`, verdict `allow` for `redact` and `deny` for `withhold`, `via` `tool_output_rules`,
   `reason` `<action>: <tool or "-"> (<turn:<id> | task:<id>>)`, `agent_run_id` set inside a subagent run. Rows are best effort
@@ -567,7 +567,7 @@ Integration (cargo, in-process with the fake runner and fake LLM: `crates/coordi
 - admin: grant enforcement for every route and verb (read-only holder can GET not PUT; no grant 403; `admin:*` works); PUT 201
   then 200; every field error in 6.3 returns `invalid_rule` with the right `field`; `too_many_rules` at the 101st; audit rows
   for PUT and DELETE (no values) and for hits (names, no values); `GET /admin/tasks/:id` shows `result_filtered`; `/metrics`
-  shows the counters on the admin listener and is absent from the user listener; CLI round trip (`admin_cli.rs`: put, ls,
+  shows the counters (hit counter labelled by action only, no rule names) and is absent from the user listener; CLI round trip (`admin_cli.rs`: put, ls,
   get, delete, warnings on stderr);
 - performance (`#[cfg(not(debug_assertions))]`, run with `cargo test --release`): 100 enabled rules (50 regex of typical key
   shapes, 50 literals) over an 8 MiB text with scattered hits completes inside the default 2000 ms budget on the gate host,
@@ -619,9 +619,9 @@ Risks (`PROJECT-STATE.md` section 4, a new subsection "From tool output defences
 - 398. **Files and non-text content are not scanned.** Images, audio, documents, attachments, resource blocks and a task's spilled output file are never matched; `rich: drop` can remove a rule-matched result's non-text blocks but a result with only non-text blocks never matches. The spilled file itself and its attachment bytes are never scanned; only the up-to-16 000-character preview that delivery gives the model is filtered, so the model can still be given the rest of the file through a tool that reads it. A capability task whose row has no `origin_tool` is filtered only by `*` rules.
 - 399. **Rules are not retroactive.** A rule applies to results produced after the snapshot refresh (at most 5 s after a write on another replica); stored results, conversation history, delivered task results and activity buffers keep what they held.
 - 400. **Guards never see redacted spans, and matching is literal.** `on_tool_result` guards see the result after the rules; a guard `replace` text is filtered again before it is applied, at `finish_call` and at delivery. A match never spans two text blocks, nothing is normalised or decoded, and a tool that encodes, splits or paraphrases a secret defeats a rule.
-- 401. **Capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged.** Rules apply to tool results that reach a model or a task row; they are not applied to capability-authored notices, to `/mcp` service-mode responses, to blobs downloaded through the gateway or to the model's own replies (use `on_turn_reply` guards).
+- 401. **Capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged.** Rules apply to tool results that reach a model or a task row; they are not applied to capability-authored notices (including a capability's `progress_note` text, which is not filtered), to `/mcp` service-mode responses, to blobs downloaded through the gateway or to the model's own replies (use `on_turn_reply` guards).
 - 402. **The foreground cap is a coordinator-side ceiling under the kubelet's.** A cap above the kubelet `containerLogMaxSize` (default 10 MiB) cannot be enforced for logs the kubelet already rotated; the background path keeps its own fixed 8 MiB cap and does not follow `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`; tools whose output legitimately exceeded the cap now fail.
-- 403. **Matcher values are stored and shown in plaintext.** A literal rule may be a secret; any reader of `admin:tool_output_rules` (and `admin:*`) and the database sees it. Audit rows, metrics and logs carry rule names only.
+- 403. **Matcher values are stored and shown in plaintext.** A literal rule may be a secret; any reader of `admin:tool_output_rules` (and `admin:*`) and the database sees it. Audit rows carry rule names, never matcher values or matched text; metrics carry no rule names (the hit counter is labelled by action only, and per-rule hits are read through the authenticated admin API); logs carry no matcher values.
 - 404. **Fail-closed means availability cost.** A scan overrun, an expansion past the growth bound or an uncompilable stored rule withholds results; a slow rule set can withhold large results until fixed; replicas converge within 5 s of a write.
 
 ## 16. Spec choices

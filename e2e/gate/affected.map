@@ -32,14 +32,14 @@ crates/store/migrations/* @full
 crates/coordinator/src/config.rs @full
 crates/coordinator/src/lib.rs @full
 crates/coordinator/src/bin/* @full
-crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy attachment_handles task_complete_hook small_interface_items guard_hooks hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions attachment_hook_contract subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates
+crates/store/src/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval triage_batch_a registration_policy attachment_handles task_complete_hook small_interface_items guard_hooks hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions attachment_hook_contract subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates tool_output_rules
 crates/policy/* registry registry_authz_dod identity principal_lifecycle audit_admin quota_admin user_disable conversation_ownership background_tasks schedule_lifecycle group_admin unverified_ceiling tool_approval subagents
 crates/broker/src/proxy* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket capability_upstream
 crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 ~crates/broker/* cred_positions secret_backends capability_credentials capability_user_credentials capability_auth_proxy turn workload_identity triage_batch_a task_complete_hook conversation_context capability_upstream
-crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes tool_output_rules
 crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items
 crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks typed_tool_failures mandatory_hook_scope parallel_tool_calls capability_upstream capability_tools attachment_hook_contract
 crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents activity tool_output_rules
@@ -134,7 +134,7 @@ crates/coordinator/src/channel/* channel_output
 crates/store/src/conversation.rs channel_output
 crates/store/src/registry.rs channel_output
 crates/coordinator/src/admin/* channel_output
-crates/coordinator/src/turn/agent/* channel_output
+crates/coordinator/src/turn/agent/* channel_output tool_output_rules
 crates/coordinator/src/turn/context.rs thinking
 crates/coordinator/src/turn/held.rs thinking
 crates/coordinator/src/turn/channel_output.rs thinking
@@ -154,10 +154,10 @@ conformance/* thinking
 crates/coordinator/src/llm/* thinking
 crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
 crates/coordinator/src/admin/* thinking
-crates/coordinator/src/turn/agent/* thinking activity
+crates/coordinator/src/turn/agent/* thinking activity tool_output_rules
 crates/store/src/agent_profile.rs thinking
 crates/store/migrations/* thinking
-crates/coordinator/src/activity/* activity
+crates/coordinator/src/activity/* activity tool_output_rules
 crates/coordinator/src/admin/activity_api.rs activity
 crates/coordinator/src/admin/task_routes.rs activity
-crates/coordinator/src/turn/control.rs activity
+crates/coordinator/src/turn/control.rs activity tool_output_rules
