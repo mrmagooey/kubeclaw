@@ -251,6 +251,32 @@ fn scrape(addr: &str) -> String {
     resp
 }
 
+/// Spec V2/V3: `/readyz` on the blob listener is 200 once the coordinator serves, and `/metrics` carries the pool gauges with the
+/// default max of 10.
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_is_200_and_pool_gauges_are_exposed() {
+    let mut c = start().await;
+    let blob = c.ports[1].clone();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{blob}/readyz");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = client.get(&url).send().await.unwrap();
+        if r.status() == 200 {
+            assert_eq!(r.text().await.unwrap(), "ok");
+            break;
+        }
+        assert_eq!(r.status(), 503);
+        assert!(Instant::now() < deadline, "/readyz never became 200");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let body = scrape(c.ports.last().unwrap());
+    assert!(body.contains("\nkubeclaw_db_pool_max_connections 10\n"), "{body}");
+    sigterm(&c.child);
+    let st = wait_exit(&mut c.child, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+}
+
 /// Spec V5: every always-on background loop is registered and running once the coordinator serves, and a clean shutdown is not
 /// reported as a dead loop.
 #[tokio::test(flavor = "multi_thread")]

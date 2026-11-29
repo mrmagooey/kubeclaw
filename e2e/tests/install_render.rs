@@ -995,12 +995,12 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
             !coord.contains("tcpSocket"),
             "{path}: coordinator probes must not be tcpSocket"
         );
-        for kind in ["readinessProbe", "livenessProbe"] {
+        for (kind, probe_path) in [("readinessProbe", "/readyz"), ("livenessProbe", "/healthz"), ("startupProbe", "/healthz")] {
             assert!(
                 coord.contains(&format!(
-                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9001\n"
+                    "{kind}:\n          httpGet:\n            path: {probe_path}\n            port: 9001\n"
                 )),
-                "{path}: coordinator {kind} is GET /healthz on 9001:\n{coord}"
+                "{path}: coordinator {kind} is GET {probe_path} on 9001:\n{coord}"
             );
         }
         assert!(!coord.contains("grpc:"), "{path}: no grpc probe (k8s minimum stays 1.22)");

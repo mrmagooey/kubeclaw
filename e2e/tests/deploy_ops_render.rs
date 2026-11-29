@@ -80,6 +80,12 @@ fn liveness_and_readiness_are_unchanged() {
     let ready = block(&dep, "readinessProbe");
     assert_eq!(int(&ready, "initialDelaySeconds"), 3);
     assert_eq!(int(&ready, "periodSeconds"), 3);
+    assert_eq!(int(&ready, "failureThreshold"), 3);
+    // Readiness reads the database-backed state; startup and liveness stay on the static endpoint.
+    assert!(ready.contains(&"path: /readyz".to_string()), "{ready:?}");
+    assert!(live.contains(&"path: /healthz".to_string()), "{live:?}");
+    let startup = block(&dep, "startupProbe");
+    assert!(startup.contains(&"path: /healthz".to_string()), "{startup:?}");
 }
 
 #[test]

@@ -481,13 +481,19 @@ async fn run_server_inner(
     };
 
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(config.db_max_connections)
         .connect(&config.database_url)
         .await
         .context("connecting to Postgres")?;
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;
+    kubeclaw_coordinator::db_metrics::set_pool(&pool);
+    // Spec V3: the dedicated readiness checker (own one-connection pool, outside the main pool's limit) starts before any listener
+    // serves; `/readyz` on the blob listener reads its state.
+    let readiness = kubeclaw_coordinator::readiness::Readiness::new(kubeclaw_coordinator::readiness::CHECK_INTERVAL);
+    kubeclaw_coordinator::readiness::spawn_checker(readiness.clone(), &config.database_url)
+        .context("starting the readiness checker")?;
     // No live approval registry survives a restart, so every `pending` approval row is stale. Before any listener serves.
     // Correct only because the coordinator is a single replica with strategy `Recreate` (deploy/base/coordinator.yaml), so no
     // peer can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3).
@@ -1197,7 +1203,7 @@ async fn run_server_inner(
     let blob_shutdown = shutdown.clone();
     let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
     let blob_task = tokio::spawn(async move {
-        if let Err(e) = serve_blob(blob_bind, blob_state, blob_shutdown, blob_tls).await {
+        if let Err(e) = serve_blob(blob_bind, blob_state, readiness, blob_shutdown, blob_tls).await {
             tracing::error!(error = %e, "blob upload server exited");
         }
     });
@@ -1295,10 +1301,12 @@ async fn serve_admin(
 async fn serve_blob(
     bind: std::net::SocketAddr,
     state: Arc<BlobState>,
+    readiness: kubeclaw_coordinator::readiness::Readiness,
     shutdown: Shutdown,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> anyhow::Result<()> {
-    let app = kubeclaw_coordinator::blob_router(state);
+    // `/readyz` merges outside the router's timeout and concurrency layers, like the `/healthz` already merged by `blob_router`.
+    let app = kubeclaw_coordinator::blob_router(state).merge(kubeclaw_coordinator::net::readyz_router(readiness));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding blob upload listener on {bind}"))?;

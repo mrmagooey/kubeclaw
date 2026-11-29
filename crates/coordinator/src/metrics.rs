@@ -20,6 +20,7 @@ pub fn render_all() -> String {
     out.push_str(&crate::activity::render());
     out.push_str(&crate::output_rules::metrics::render());
     crate::supervise::render(&mut out);
+    crate::db_metrics::render(&mut out);
     out
 }
 

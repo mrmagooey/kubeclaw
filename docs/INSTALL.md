@@ -1597,14 +1597,23 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 | Where | Probe |
 |---|---|
 | Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9001 (blob) | also `GET /readyz`: 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
 | Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
 | Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
 | Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
 
-`deploy/base` now uses them: both coordinator probes are `httpGet` `/healthz` on 9001 and the broker's are `httpGet`
-`/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
-The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
-the broker.
+`deploy/base` now uses them: the coordinator's startup and liveness probes are `httpGet` `/healthz` on 9001, its readiness probe is
+`httpGet` `/readyz` on 9001, and the broker's are `httpGet` `/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
+The 9002 (admin) and 9001 `/healthz` endpoints are the same handler. `/healthz` reports that the process is serving, not the state of
+Postgres or the broker.
+
+**Readiness (`/readyz`, 9001 only).** A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
+one-connection pool, so a busy main pool never makes the pod unready and a probe never queries the database. The pod is unready
+until the first check succeeds, after 3 consecutive failures (database unreachable, or the checker's dedicated connection cannot be
+obtained, for example because Postgres is out of connection slots), and when no check has completed for 9 s (a dead checker cannot hold the
+pod ready); one success makes it ready again. After the readinessProbe's `failureThreshold` (3 probes, 3 s apart) the pod leaves the
+Service endpoints: new connections to 9000-9003 through the Service are refused, while gRPC streams that are already open stay open. The
+coordinator is not restarted (liveness stays on `/healthz`).
 
 ## Single-namespace mode
 
@@ -2115,6 +2124,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_PARKED_APPROVAL_NOTICES` | `true` | `true` or `false` (exact, lowercase; anything else aborts startup). `true` announces a parked background run's approval request in the run's own conversation (a `kubeclaw: ...` message with the tool, the profile, a fingerprint of the arguments, the expiry and `/deny CODE`) and, once it was announced, sends one follow-up when the request is resolved elsewhere. The announcement needs a live adapter session; it is queued while the adapter is offline and dropped when the request expires. `false` sends no notices and creates no codes (the request is still decided in the approval UI). Read once at startup. | all |
 | `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` | `false` | `true` or `false` (exact, lowercase). `false`: the notice shows only a fingerprint, and the channel can only `/deny CODE`; approving needs the approval UI. `true`: the notice also shows the canonical arguments (escaped like a turn's prompt) and accepts `/approve CODE` from the owning user in that conversation, but only when the arguments fit `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`; otherwise that notice falls back to `/deny` only. The arguments then appear in the conversation history. Read once at startup. | all |
 | `KUBECLAW_APPROVAL_UI_URL` | unset | The public address of the approval UI. Must be `https`, with a host and no userinfo, query or fragment (a path is allowed); anything else aborts startup. When set, notices link to `<url>#approval=<id>`. Unrelated to the UI's own `KCA_PUBLIC_ORIGIN`. | all |
+| `KUBECLAW_DB_MAX_CONNECTIONS` | `10` | Size of the coordinator's main Postgres connection pool, `2..=100`, digits only; anything else aborts startup. The readiness checker holds one additional connection outside this limit, so Postgres must allow at least this value plus 1 for the coordinator. | all |
 | `KUBECLAW_AGENT_MAX_PER_TURN` | `8` | Subagents: how many `kubeclaw/run_agent` and `kubeclaw/start_agent` calls one turn may start, `1..=32`, digits only (the next is refused `subagent limit reached for this turn`); anything else aborts startup. | all |
 | `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` | `3600` | Subagents: the largest `deadline_seconds` a `kubeclaw/start_agent` run may have, `30..=86400`, digits only; a larger request (and a profile default above it) is clamped. Anything else aborts startup. | all |
 | `KUBECLAW_AGENT_MAX_BACKGROUND` | `50` | Subagents: the global cap on pending plus running background (`kubeclaw/start_agent`) runs, `1..=1000`, digits only; anything else aborts startup. | all |

@@ -1,0 +1,213 @@
+//! Database-backed readiness (spec V3, V13). A registered loop (`readiness_checker`) pings Postgres over its own one-connection pool
+//! and records the outcome in a [`Readiness`]; `GET /readyz` ([`crate::net::readyz_router`]) reads only that state, so a saturated
+//! main pool never makes the pod unready and a probe never touches the database.
+//!
+//! Rules: unready until the first success; unready after [`FAILURES_TO_UNREADY`] consecutive failures; any success makes it ready
+//! and resets the count; unready when the last completed check (success or failure) is older than [`STALE_INTERVALS`] intervals, so
+//! a dead checker cannot hold the pod ready.
+
+use crate::supervise::{self, PassResult};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The production check interval.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(3);
+/// Deadline of one `SELECT 1` (also the checker pool's `acquire_timeout`).
+pub const CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+/// Consecutive failures that make the state unready.
+pub const FAILURES_TO_UNREADY: u32 = 3;
+/// A last completed check older than this many intervals makes the state unready.
+pub const STALE_INTERVALS: u32 = 3;
+
+#[derive(Debug)]
+struct State {
+    ready: bool,
+    failures: u32,
+    last_check: Option<Instant>,
+}
+
+/// Shared readiness state (cheap to clone).
+#[derive(Debug, Clone)]
+pub struct Readiness {
+    inner: Arc<Mutex<State>>,
+    interval: Duration,
+}
+
+impl Readiness {
+    /// Starts unready. `interval` is the checker's period (the staleness bound is `STALE_INTERVALS` times it).
+    pub fn new(interval: Duration) -> Self {
+        Readiness {
+            inner: Arc::new(Mutex::new(State {
+                ready: false,
+                failures: 0,
+                last_check: None,
+            })),
+            interval,
+        }
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn record_success(&self, now: Instant) {
+        let mut s = self.state();
+        s.ready = true;
+        s.failures = 0;
+        s.last_check = Some(now);
+    }
+
+    pub fn record_failure(&self, now: Instant) {
+        let mut s = self.state();
+        s.failures = s.failures.saturating_add(1);
+        if s.failures >= FAILURES_TO_UNREADY {
+            s.ready = false;
+        }
+        s.last_check = Some(now);
+    }
+
+    pub fn is_ready(&self, now: Instant) -> bool {
+        let s = self.state();
+        let Some(last) = s.last_check else {
+            return false;
+        };
+        s.ready && now.saturating_duration_since(last) <= self.interval * STALE_INTERVALS
+    }
+}
+
+/// Starts the `readiness_checker` loop: its own pool (max 1 connection, lazy, `acquire_timeout` 1 s) pings `SELECT 1` every
+/// `readiness.interval()` under a 1 s timeout. The loop never ends on its own.
+pub fn spawn_checker(
+    readiness: Readiness,
+    database_url: &str,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(CHECK_TIMEOUT)
+        .connect_lazy(database_url)?;
+    Ok(supervise::spawn_loop(
+        "readiness_checker",
+        |handle| async move {
+            let mut tick = tokio::time::interval(readiness.interval());
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let ping =
+                    tokio::time::timeout(CHECK_TIMEOUT, sqlx::query("SELECT 1").execute(&pool))
+                        .await;
+                match ping {
+                    Ok(Ok(_)) => {
+                        readiness.record_success(Instant::now());
+                        handle.pass(PassResult::Ok);
+                    }
+                    other => {
+                        match other {
+                            Ok(Err(e)) => tracing::warn!(error = %e, "readiness check failed"),
+                            _ => tracing::warn!("readiness check timed out"),
+                        }
+                        readiness.record_failure(Instant::now());
+                        handle.pass(PassResult::Failed);
+                    }
+                }
+            }
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use tower::ServiceExt;
+
+    const I: Duration = Duration::from_secs(3);
+
+    #[test]
+    fn starts_unready_and_the_first_success_makes_it_ready() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        assert!(!r.is_ready(t));
+        r.record_success(t);
+        assert!(r.is_ready(t));
+    }
+
+    #[test]
+    fn two_failures_stay_ready_and_the_third_makes_it_unready() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        r.record_success(t);
+        r.record_failure(t);
+        r.record_failure(t);
+        assert!(r.is_ready(t));
+        r.record_failure(t);
+        assert!(!r.is_ready(t));
+    }
+
+    #[test]
+    fn a_success_recovers_and_resets_the_failure_count() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        r.record_success(t);
+        for _ in 0..3 {
+            r.record_failure(t);
+        }
+        assert!(!r.is_ready(t));
+        r.record_success(t);
+        assert!(r.is_ready(t));
+        r.record_failure(t);
+        r.record_failure(t);
+        assert!(r.is_ready(t), "the count restarted after the success");
+    }
+
+    #[test]
+    fn failures_before_any_success_stay_unready() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        r.record_failure(t);
+        assert!(!r.is_ready(t));
+    }
+
+    #[test]
+    fn a_stale_last_check_is_unready() {
+        let r = Readiness::new(I);
+        let t = Instant::now();
+        r.record_success(t);
+        assert!(r.is_ready(t + I * 3));
+        assert!(!r.is_ready(t + I * 3 + Duration::from_millis(1)));
+        r.record_success(t + I * 4);
+        assert!(r.is_ready(t + I * 4));
+    }
+
+    async fn status(r: &Readiness) -> (StatusCode, String) {
+        let resp = crate::net::readyz_router(r.clone())
+            .oneshot(Request::get("/readyz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let st = resp.status();
+        let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+        (st, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn readyz_is_503_until_ready_then_200() {
+        let r = Readiness::new(I);
+        assert_eq!(
+            status(&r).await,
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "database unavailable".into()
+            )
+        );
+        r.record_success(Instant::now());
+        assert_eq!(status(&r).await, (StatusCode::OK, "ok".into()));
+        for _ in 0..3 {
+            r.record_failure(Instant::now());
+        }
+        assert_eq!(status(&r).await.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+}
