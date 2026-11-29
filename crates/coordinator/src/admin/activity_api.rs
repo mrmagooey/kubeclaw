@@ -128,6 +128,16 @@ fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
     }
 }
 
+/// 404 `activity_disabled` for an `/v1/activity` route while the hub is off. The access middleware calls this before it authenticates,
+/// so the order is the one the handlers always had: a disabled hub answers 404 to everyone, before any authentication.
+pub(crate) fn pre_auth_gate(state: &AdminState, template: &str) -> Option<AdminError> {
+    if template.starts_with("/v1/activity/") {
+        ensure_enabled(state).err()
+    } else {
+        None
+    }
+}
+
 /// Authenticates the caller (a session; never an API key; never the anonymous principal) and loads what a level decision needs:
 /// the admin flag (Read on `admin:turns`, no audit) and the roster member set (an error there is an empty set, fail closed).
 async fn reader(state: &AdminState, headers: &HeaderMap) -> Result<(PrincipalId, Reader), AdminError> {

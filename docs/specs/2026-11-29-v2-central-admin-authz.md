@@ -44,3 +44,21 @@ pinned doc allow-list.
   Session authentication is read-only (in-memory lookup plus a `SELECT` on `"user"`).
 - The two stream routes are one router layered once; the main router already contains the approvals and activity list/get
   routes. Both get `.route_layer(enforce)` before the merges, and `/healthz` stays outside.
+- Final handler-enforced list (`Authenticated { handler_enforced: Some(..) }`): the four self-service API-key routes
+  (`GET|POST /admin/users/:username/api-keys`, `GET|DELETE /admin/users/:username/api-keys/:id`; the rule is "self, or `admin:users` with
+  the route's verb": the grant behind it is `admin:users`, not `admin:api_keys`, which is only the audit label); `GET /v1/approvals`,
+  `GET /v1/approvals/:id`, `POST /v1/approvals/:id/decision`, `GET /v1/approvals/events`; `GET /v1/activity/turns`,
+  `GET /v1/activity/turns/:turn_id`, `GET /v1/activity/events`. Plain `Authenticated { handler_enforced: None }`: `POST /admin/logout`
+  (also reads the bearer token itself to refuse API keys), `GET /admin/whoami`. Pinned in `admin_access_table.rs`.
+- `SECOND_CHECK_ROUTES` (Grant routes whose handler authorizes again): `PUT` and `DELETE /admin/registry/capabilities/:name`
+  (`admin:roles`/Admin, the mandatory-scope check, refusal is `escalation_refused`), `PUT /admin/registry/tools/:name` and
+  `PUT /admin/sandboxes/:name` (`admin:volumes`/Admin via `may_add_classes`, only when the manifest names volume classes, never a
+  refusal, it only decides whether new classes may be added). A caller without the primary grant is refused by the middleware first,
+  so one audit row; a holder of the primary grant produces two (`admin_registry.rs`, the mandatory-scope test).
+- Ordering changes: on Grant routes 401 and 403 now precede the body and query extractors (400, 422), as A7 says. On the
+  handler-enforced approvals routes the query and body extractors also used to run before the handler's authentication, so an
+  unauthenticated request with a malformed query or body is now 401, not 400 (a valid session is unchanged). The `/v1/activity` routes
+  keep "404 `activity_disabled` before any authentication": the middleware asks `activity_api::pre_auth_gate` before it authenticates.
+  Helper functions that carried the authenticate and grant pair for several routes (`user_routes::set_user_status_route`,
+  `service_routes::transition`) now take the already authenticated principal. The audit log lists its own reads, so a test that walks
+  pages of `/admin/audit/authz` after rejected requests sees the extra rows.

@@ -210,6 +210,9 @@ pub async fn enforce(State(st): State<EnforceState>, mut req: Request, next: Nex
         }
         return resp;
     };
+    if let Some(e) = super::activity_api::pre_auth_gate(&st.state, &template) {
+        return e.into_response();
+    }
     let grant = match access {
         Access::Public => return next.run(req).await,
         Access::Authenticated { .. } => None,

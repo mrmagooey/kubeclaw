@@ -4153,6 +4153,30 @@ async fn stored(c: &reqwest::Client, addr: std::net::SocketAddr, token: &str, na
 
 const ROLES_REFUSAL: &str = "changing a capability with a mandatory (scope all) guard hook requires the `admin admin:roles` permission";
 
+/// Spec 2026-11-29-v2-central-admin-authz A8.2: a second in-handler authorize call (the mandatory-scope role check) is a second,
+/// separate audit row after the middleware's own one for the route's grant.
+#[tokio::test]
+async fn the_mandatory_scope_check_writes_a_second_audit_row_after_the_middleware_grant() {
+    let (pool, _g, addr, c, caps, _both) = two_admins().await;
+    let r = put_cap(&c, addr, &caps, "rgrows", &reply_guard("rgrows", Some("all"))).await;
+    assert_eq!(r.status(), 403);
+    assert_eq!(r.json::<serde_json::Value>().await.unwrap()["code"], "escalation_refused");
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        r#"SELECT resource, verb, verdict FROM authz_audit
+           WHERE principal = (SELECT id FROM "user" WHERE username = 'capsadmin') AND resource LIKE 'admin:%' ORDER BY id"#,
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            ("admin:capabilities".to_string(), "admin".to_string(), "allow".to_string()),
+            ("admin:roles".to_string(), "admin".to_string(), "deny".to_string()),
+        ]
+    );
+}
+
 #[tokio::test]
 async fn put_all_scope_without_admin_roles_is_403_escalation_refused() {
     let log = shared_log_buf();

@@ -5,6 +5,7 @@ mod common;
 
 use common::{grant_role, http_login, spawn_admin_server};
 use kubeclaw_coordinator::admin::access::Access;
+use kubeclaw_coordinator::admin::grants::ADMIN_RESOURCES;
 use kubeclaw_coordinator::admin::{route_table, RouteSpec};
 use reqwest::Method;
 use std::collections::BTreeSet;
@@ -50,6 +51,10 @@ struct World {
     addr: std::net::SocketAddr,
     http: reqwest::Client,
     admin: String,
+    /// An active user holding no grants at all.
+    plain: String,
+    plain_id: uuid::Uuid,
+    pool: sqlx::PgPool,
     _guard: kubeclaw_test_support::Guard,
 }
 
@@ -70,11 +75,21 @@ async fn world() -> World {
     .await
     .unwrap();
     grant_role(&pool, "user", &id.to_string(), "admin", "admin:*").await;
-    let addr = spawn_admin_server(pool).await;
+    let plain_id: uuid::Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, password_hash) VALUES ('plain', 'active', $1) RETURNING id"#,
+    )
+    .bind(&hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let addr = spawn_admin_server(pool.clone()).await;
     World {
         addr,
         http: reqwest::Client::new(),
         admin: http_login(addr, "root", PW).await,
+        plain: http_login(addr, "plain", PW).await,
+        plain_id,
+        pool,
         _guard: guard,
     }
 }
@@ -193,4 +208,198 @@ async fn unknown_paths_are_404_and_unlisted_methods_are_405_with_allow() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200);
+}
+
+// ---------- A8.2, A8.4, A8.5, A8.6 ----------
+
+type Route = (&'static str, &'static str);
+
+/// Grant routes whose handler makes a second authorize call after the middleware's one: the mandatory-scope role check
+/// (`admin:roles`, registry capabilities put and delete) and the volume-class check (`admin:volumes`, only when the manifest names
+/// volume classes: registry tools and sandboxes put). A principal with no grants never gets that far.
+const SECOND_CHECK_ROUTES: &[Route] = &[
+    ("PUT", "/admin/registry/capabilities/:name"),
+    ("DELETE", "/admin/registry/capabilities/:name"),
+    ("PUT", "/admin/registry/tools/:name"),
+    ("PUT", "/admin/sandboxes/:name"),
+];
+
+/// Authenticated routes whose handler enforces a rule of its own.
+const HANDLER_ENFORCED: &[Route] = &[
+    ("GET", "/admin/users/:username/api-keys"),
+    ("POST", "/admin/users/:username/api-keys"),
+    ("GET", "/admin/users/:username/api-keys/:id"),
+    ("DELETE", "/admin/users/:username/api-keys/:id"),
+    ("GET", "/v1/approvals"),
+    ("GET", "/v1/approvals/:id"),
+    ("POST", "/v1/approvals/:id/decision"),
+    ("GET", "/v1/approvals/events"),
+    ("GET", "/v1/activity/turns"),
+    ("GET", "/v1/activity/turns/:turn_id"),
+    ("GET", "/v1/activity/events"),
+];
+
+/// Any valid credential and nothing else.
+const PLAIN_AUTHENTICATED: &[Route] = &[("POST", "/admin/logout"), ("GET", "/admin/whoami")];
+
+fn routes_where(f: impl Fn(&Access) -> bool) -> BTreeSet<Route> {
+    let table: &'static [RouteSpec] = Box::leak(route_table().into_boxed_slice());
+    table
+        .iter()
+        .filter(|s| f(&s.access))
+        .map(|s| (s.method.as_str(), s.path))
+        .collect()
+}
+
+#[test]
+fn access_kinds_match_the_pinned_sets() {
+    let handler_enforced = routes_where(|a| matches!(a, Access::Authenticated { handler_enforced: Some(_) }));
+    assert_eq!(handler_enforced, HANDLER_ENFORCED.iter().copied().collect::<BTreeSet<_>>());
+    let plain = routes_where(|a| matches!(a, Access::Authenticated { handler_enforced: None }));
+    assert_eq!(plain, PLAIN_AUTHENTICATED.iter().copied().collect::<BTreeSet<_>>());
+    assert_eq!(routes_where(|a| *a == Access::Public), BTreeSet::from([("POST", "/authenticate")]));
+    let grants = routes_where(|a| matches!(a, Access::Grant { .. }));
+    for r in SECOND_CHECK_ROUTES {
+        assert!(grants.contains(r), "{r:?} is not a Grant route");
+    }
+    for s in route_table() {
+        if let Access::Authenticated { handler_enforced: Some(why) } = s.access {
+            assert!(!why.to_lowercase().contains("migration"), "{} {}: {why}", s.method, s.path);
+        }
+    }
+}
+
+#[test]
+fn every_grant_resource_is_a_canonical_admin_resource() {
+    for s in route_table() {
+        if let Access::Grant { resource, .. } = s.access {
+            let name = resource.strip_prefix("admin:").unwrap_or_else(|| panic!("{} {}: {resource}", s.method, s.path));
+            assert!(ADMIN_RESOURCES.contains(&name), "{} {}: `{resource}` is not canonical", s.method, s.path);
+        }
+    }
+}
+
+type AuditRow = (String, String, String, Option<String>, Option<String>, Option<uuid::Uuid>);
+
+async fn audit_rows(w: &World) -> Vec<AuditRow> {
+    sqlx::query_as(
+        "SELECT resource, verb, verdict, via, rationale, agent_run_id FROM authz_audit WHERE principal = $1 ORDER BY id",
+    )
+    .bind(w.plain_id)
+    .fetch_all(&w.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_principal_without_grants_is_refused_with_one_audit_row_on_every_grant_route() {
+    let w = world().await;
+    let mut checked = 0;
+    for spec in route_table() {
+        let Access::Grant { resource, verb } = spec.access else { continue };
+        let verb = if verb == kubeclaw_policy::Verb::Read { "read" } else { "admin" };
+        let before = audit_rows(&w).await.len();
+        let r = call(&w.http, w.addr, &spec, Some(&w.plain)).await;
+        let label = format!("{} {}", spec.method, spec.path);
+        assert_eq!(r.status(), 403, "{label}");
+        let body: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(body["code"], "forbidden", "{label}: {body}");
+        assert_eq!(body["required_permission"], resource, "{label}");
+        assert_eq!(body["required_verb"], verb, "{label}");
+        assert_eq!(body["message"], format!("this operation requires the `{verb} {resource}` permission"), "{label}");
+        let rows = audit_rows(&w).await;
+        assert_eq!(rows.len(), before + 1, "{label}: exactly one new audit row (second-check routes included: the middleware refuses first)");
+        assert_eq!(
+            rows.last().unwrap(),
+            &(resource.to_string(), verb.to_string(), "deny".to_string(), None, None, None),
+            "{label}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 100, "only {checked} grant routes");
+}
+
+#[tokio::test]
+async fn authorization_precedes_validation_on_grant_routes() {
+    let w = world().await;
+    let raw = |method: Method, path: &str, body: &'static str| {
+        w.http
+            .request(method, format!("http://{}{path}", w.addr))
+            .bearer_auth(&w.plain)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+    };
+    for (m, p) in [(Method::POST, "/admin/users"), (Method::PUT, "/admin/registry/tools/x")] {
+        for body in ["{}", "{not json", "[]"] {
+            let r = raw(m.clone(), p, body).await.unwrap();
+            assert_eq!(r.status(), 403, "{m} {p} body {body}");
+        }
+    }
+    // A bad query on a Grant route too.
+    let r = w
+        .http
+        .get(format!("http://{}/admin/users?limit=abc", w.addr))
+        .bearer_auth(&w.plain)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test]
+async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
+    let w = world().await;
+    // Handler-enforced: a valid session reaches the handler, whose own validation then answers 400.
+    for q in ["state=bogus", "limit=abc"] {
+        let r = w
+            .http
+            .get(format!("http://{}/v1/approvals?{q}", w.addr))
+            .bearer_auth(&w.plain)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "/v1/approvals?{q}");
+    }
+    let r = w
+        .http
+        .post(format!("http://{}/v1/approvals/{}/decision", w.addr, "00000000-0000-0000-0000-000000000000"))
+        .bearer_auth(&w.plain)
+        .header("content-type", "application/json")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "an invalid decision body is still a 400 for a valid session");
+    // Handler-enforced API-key routes: the self check runs after loading the target, so another user's keys are 403 and an
+    // unknown user's are 403 too (no existence oracle), whatever the body.
+    let r = w
+        .http
+        .post(format!("http://{}/admin/users/root/api-keys", w.addr))
+        .bearer_auth(&w.plain)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "the body extractor still runs before the handler's own check on this route");
+    // Plain Authenticated: no validation at all, a valid session is served whatever else is sent.
+    let r = w
+        .http
+        .get(format!("http://{}/admin/whoami?bogus=1", w.addr))
+        .bearer_auth(&w.plain)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = w
+        .http
+        .post(format!("http://{}/admin/logout", w.addr))
+        .bearer_auth(&w.plain)
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204);
 }

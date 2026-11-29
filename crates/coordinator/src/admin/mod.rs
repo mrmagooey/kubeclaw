@@ -44,7 +44,7 @@ pub(crate) use channel_token_routes::{
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
-mod grants;
+pub mod grants;
 mod group_routes;
 mod identity_routes;
 mod login_limiter;
