@@ -163,11 +163,20 @@ pub trait LlmProvider: Send + Sync {
 
 /// `provider.complete(req)` with the request counted in `kubeclaw_llm_requests_total` / `kubeclaw_llm_request_seconds`: the one
 /// boundary every turn-loop call (main loop, summaries, compaction, subagent runs) goes through, for the real and the fake provider.
-/// A failed `complete` records at once; a stream records when it yields its `End` event, ends, or yields an error. A stream dropped
-/// before any of those (a cancelled turn) records nothing.
+/// A failed `complete` records at once; a stream records when it yields its `End` event, ends, or yields an error. A request dropped
+/// before any of those (the pending `complete` future or the stream, abandoned by a cancelled turn or the turn deadline) records
+/// `cancelled`.
 pub async fn complete_metered(provider: &dyn LlmProvider, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
-    use crate::turn::metrics::{LlmOutcome, LlmTimer};
-    let mut timer = LlmTimer::start();
+    complete_metered_with(provider, req, crate::turn::metrics::LlmTimer::start()).await
+}
+
+/// [`complete_metered`] recording through `timer` (a local one in tests).
+async fn complete_metered_with(
+    provider: &dyn LlmProvider,
+    req: CompletionRequest,
+    mut timer: crate::turn::metrics::LlmTimer<'static>,
+) -> anyhow::Result<CompletionStream> {
+    use crate::turn::metrics::LlmOutcome;
     match provider.complete(req).await {
         Err(e) => {
             timer.finish(LlmOutcome::from_error(&e));
@@ -179,7 +188,7 @@ pub async fn complete_metered(provider: &dyn LlmProvider, req: CompletionRequest
 
 struct MeteredStream {
     inner: CompletionStream,
-    timer: crate::turn::metrics::LlmTimer,
+    timer: crate::turn::metrics::LlmTimer<'static>,
 }
 
 impl futures::Stream for MeteredStream {
@@ -202,6 +211,69 @@ impl futures::Stream for MeteredStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+    use kubeclaw_metrics::{CounterVec, Histogram};
+
+    /// A provider whose `complete` returns `events` as a stream that then stays pending forever (a hung model), or never returns
+    /// at all when `events` is `None`.
+    struct Scripted(Option<Vec<anyhow::Result<StreamEvent>>>);
+    #[async_trait]
+    impl LlmProvider for Scripted {
+        async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+            match &self.0 {
+                None => std::future::pending().await,
+                Some(_) => {
+                    let events = vec![Ok(StreamEvent::TextDelta("hi".into()))];
+                    Ok(Box::pin(futures::stream::iter(events).chain(futures::stream::pending())))
+                }
+            }
+        }
+    }
+
+    fn families() -> (&'static CounterVec, &'static Histogram) {
+        (
+            Box::leak(Box::new(CounterVec::new("l_total", "h", &["outcome"]))),
+            Box::leak(Box::new(Histogram::new("l_seconds", "h", &[1.0]))),
+        )
+    }
+    fn count(c: &CounterVec, outcome: &str) -> u64 {
+        c.with(&[outcome]).get()
+    }
+    fn req() -> CompletionRequest {
+        CompletionRequest { model: "m".into(), system: None, messages: vec![], tools: vec![], max_tokens: 1, thinking_budget: None }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unfinished_metered_stream_records_cancelled_once() {
+        let (c, h) = families();
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h);
+        let mut s = complete_metered_with(&Scripted(Some(vec![])), req(), timer).await.unwrap();
+        assert!(matches!(s.next().await, Some(Ok(StreamEvent::TextDelta(_)))));
+        assert_eq!(count(c, "cancelled"), 0, "still streaming");
+        drop(s);
+        assert_eq!((count(c, "cancelled"), count(c, "ok")), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_finished_metered_stream_does_not_also_record_cancelled() {
+        let (c, h) = families();
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h);
+        let inner: CompletionStream = Box::pin(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })]));
+        let mut s = MeteredStream { inner, timer };
+        assert!(matches!(s.next().await, Some(Ok(StreamEvent::End { .. }))));
+        drop(s);
+        assert_eq!((count(c, "ok"), count(c, "cancelled")), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_pending_complete_future_records_cancelled() {
+        let (c, h) = families();
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h);
+        let p = Scripted(None);
+        let r = tokio::time::timeout(std::time::Duration::from_millis(20), complete_metered_with(&p, req(), timer)).await;
+        assert!(r.is_err(), "the provider never answers");
+        assert_eq!(count(c, "cancelled"), 1);
+    }
 
     #[test]
     fn content_parts_serialise_to_the_documented_blocks() {

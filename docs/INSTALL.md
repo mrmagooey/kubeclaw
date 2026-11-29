@@ -3021,7 +3021,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_tool_output_rule_refresh_failures_total` | counter | failed refreshes of the stored output rules; the replica keeps its last good rules |
 | `kubeclaw_turns_total{kind,outcome}` | counter | turn executions; `kind` `inbound`, `scheduled`, `task_result` or `agent_run`; `outcome` `completed`, `refused`, `failed`, `cancelled`, `timed_out` or `aborted` |
 | `kubeclaw_turn_seconds` | histogram | execution time of a turn; queue wait is not included |
-| `kubeclaw_llm_requests_total{outcome}` | counter | LLM requests; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout` or `transport`; each retried provider attempt counts as its own request |
+| `kubeclaw_llm_requests_total{outcome}` | counter | LLM requests; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled` (a request abandoned by turn cancellation or the turn deadline before it ended); each retried provider attempt counts as its own request |
 | `kubeclaw_llm_request_seconds` | histogram | duration of an LLM request, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff |
 | `kubeclaw_turn_queue_depth` | gauge | turns queued behind a running turn of their conversation, summed over all conversations (appears once the turn control is up) |
 | `kubeclaw_turns_in_flight` | gauge | turns currently holding a conversation slot (appears with `kubeclaw_turn_queue_depth`) |
@@ -3100,7 +3100,7 @@ The coordinator runs background loops (delivery workers, pruners, the scheduler 
 - **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`) and `activity_sweeper` (the activity hub enabled).
 - **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends is logged as an error and is not restarted automatically. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
 
-**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state.
+**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
 
 **Reading the numbers.** Counters reset when the pod restarts (use `rate()` and `increase()`). `kubeclaw_turn_seconds` measures the execution of a turn from its start to its end and excludes the time it queued behind another turn of its conversation, which is `kubeclaw_turn_queue_depth`'s concern. All labels are fixed words or operator-chosen names, never content. The thresholds below are examples to adapt, not defaults shipped with KubeClaw; the right staleness bound depends on each loop's interval.
 
@@ -3109,6 +3109,7 @@ The coordinator runs background loops (delivery workers, pruners, the scheduler 
 kubeclaw_loop_running == 0
 
 # EXAMPLE: a loop has not succeeded for 10 minutes (pick N per loop; 0 means never succeeded since start)
+# Also apply it to loop="outbox_sampler" (about 15 s interval, so a bound of a few minutes): the outbox gauges keep their last value when sampling fails.
 time() - kubeclaw_loop_last_success_timestamp_seconds{loop="scheduler"} > 600
 
 # EXAMPLE: an outbox is not draining (oldest undelivered row older than 5 minutes)
@@ -3120,7 +3121,7 @@ kubeclaw_outbox_gave_up > 0
 # EXAMPLE: the database pool is saturated
 kubeclaw_db_pool_in_use_connections / kubeclaw_db_pool_max_connections > 0.9
 
-# EXAMPLE: more than 10% of LLM requests fail
+# EXAMPLE: more than 10% of LLM requests fail (`cancelled` counts as a failure here; use outcome!~"ok|cancelled" to leave user cancellations out)
 sum(rate(kubeclaw_llm_requests_total{outcome!="ok"}[5m])) / sum(rate(kubeclaw_llm_requests_total[5m])) > 0.1
 
 # EXAMPLE: p95 turn latency above 2 minutes

@@ -301,7 +301,7 @@ static TURN_SECONDS: Histogram = Histogram::new(
 );
 static LLM_REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_llm_requests_total",
-    "LLM requests by outcome (ok, http_4xx, http_429, http_5xx, timeout, transport); each provider attempt that is retried counts as its own request.",
+    "LLM requests by outcome (ok, http_4xx, http_429, http_5xx, timeout, transport, cancelled); each provider attempt that is retried counts as its own request.",
     &["outcome"],
 );
 static LLM_SECONDS: Histogram = Histogram::new(
@@ -313,15 +313,26 @@ static LLM_SECONDS: Histogram = Histogram::new(
 /// Records one turn execution when dropped, on every exit path (return, `?`, panic, the future being dropped). Created at the
 /// start of the execution (not at admission), so queue time is not in the duration. The outcome defaults to `aborted`.
 #[derive(Debug)]
-pub struct TurnTimer {
+pub struct TurnTimer<'a> {
     kind: TurnKind,
     started: Instant,
     outcome: TurnOutcome,
+    counts: &'a CounterVec,
+    seconds: &'a Histogram,
 }
 
-impl TurnTimer {
+impl TurnTimer<'static> {
+    /// Records into the process-wide turn families.
     pub fn start(kind: TurnKind) -> Self {
-        TurnTimer { kind, started: Instant::now(), outcome: TurnOutcome::Aborted }
+        Self::start_into(kind, &TURNS, &TURN_SECONDS)
+    }
+}
+
+impl<'a> TurnTimer<'a> {
+    /// Records into the given families (the production ones through [`TurnTimer::start`]; local ones in tests, which can then
+    /// assert exact counts regardless of what runs in parallel).
+    pub fn start_into(kind: TurnKind, counts: &'a CounterVec, seconds: &'a Histogram) -> Self {
+        TurnTimer { kind, started: Instant::now(), outcome: TurnOutcome::Aborted, counts, seconds }
     }
 
     pub fn set_outcome(&mut self, outcome: TurnOutcome) {
@@ -329,10 +340,10 @@ impl TurnTimer {
     }
 }
 
-impl Drop for TurnTimer {
+impl Drop for TurnTimer<'_> {
     fn drop(&mut self) {
-        TURNS.inc(&[self.kind.as_str(), self.outcome.as_str()]);
-        TURN_SECONDS.observe(self.started.elapsed().as_secs_f64());
+        self.counts.inc(&[self.kind.as_str(), self.outcome.as_str()]);
+        self.seconds.observe(self.started.elapsed().as_secs_f64());
     }
 }
 
@@ -346,6 +357,8 @@ pub enum LlmOutcome {
     Http5xx,
     Timeout,
     Transport,
+    /// The request was abandoned before it ended: the turn was cancelled or hit its deadline while the call was pending or streaming.
+    Cancelled,
 }
 
 impl LlmOutcome {
@@ -357,6 +370,7 @@ impl LlmOutcome {
             LlmOutcome::Http5xx => "http_5xx",
             LlmOutcome::Timeout => "timeout",
             LlmOutcome::Transport => "transport",
+            LlmOutcome::Cancelled => "cancelled",
         }
     }
 
@@ -386,28 +400,48 @@ impl LlmOutcome {
 
 /// Counts one LLM request and observes its duration.
 pub fn record_llm_request(outcome: LlmOutcome, seconds: f64) {
-    LLM_REQUESTS.inc(&[outcome.as_str()]);
-    LLM_SECONDS.observe(seconds);
+    record_llm_into(&LLM_REQUESTS, &LLM_SECONDS, outcome, seconds);
 }
 
-/// Times one LLM request; records exactly once through [`LlmTimer::finish`]. Dropped unfinished (the caller abandoned the
-/// request, e.g. a cancelled turn), it records nothing.
+fn record_llm_into(requests: &CounterVec, hist: &Histogram, outcome: LlmOutcome, seconds: f64) {
+    requests.inc(&[outcome.as_str()]);
+    hist.observe(seconds);
+}
+
+/// Times one LLM request; records exactly once, through [`LlmTimer::finish`] or, when dropped unfinished (the caller abandoned the
+/// request: a cancelled turn, the turn deadline), as `cancelled`.
 #[derive(Debug)]
-pub struct LlmTimer {
+pub struct LlmTimer<'a> {
     started: Instant,
     done: bool,
+    requests: &'a CounterVec,
+    seconds: &'a Histogram,
 }
 
-impl LlmTimer {
+impl LlmTimer<'static> {
+    /// Records into the process-wide LLM families.
     pub fn start() -> Self {
-        LlmTimer { started: Instant::now(), done: false }
+        Self::start_into(&LLM_REQUESTS, &LLM_SECONDS)
+    }
+}
+
+impl<'a> LlmTimer<'a> {
+    /// Records into the given families (local ones in tests).
+    pub fn start_into(requests: &'a CounterVec, seconds: &'a Histogram) -> Self {
+        LlmTimer { started: Instant::now(), done: false, requests, seconds }
     }
 
     pub fn finish(&mut self, outcome: LlmOutcome) {
         if !self.done {
             self.done = true;
-            record_llm_request(outcome, self.started.elapsed().as_secs_f64());
+            record_llm_into(self.requests, self.seconds, outcome, self.started.elapsed().as_secs_f64());
         }
+    }
+}
+
+impl Drop for LlmTimer<'_> {
+    fn drop(&mut self) {
+        self.finish(LlmOutcome::Cancelled);
     }
 }
 
@@ -485,6 +519,7 @@ mod runtime_tests {
             (LlmOutcome::Http5xx, "http_5xx"),
             (LlmOutcome::Timeout, "timeout"),
             (LlmOutcome::Transport, "transport"),
+            (LlmOutcome::Cancelled, "cancelled"),
         ];
         for (o, w) in llm {
             assert_eq!(o.as_str(), w);
@@ -527,16 +562,39 @@ mod runtime_tests {
         assert!(after.contains("kubeclaw_turn_seconds_bucket{le=\"600\"}"), "{after}");
     }
 
+    /// The value of `series` in one local family's rendering, 0 when absent.
+    fn local(render: impl FnOnce(&mut String), series: &str) -> f64 {
+        let mut out = String::new();
+        render(&mut out);
+        value(&out, series)
+    }
+
     #[test]
     fn a_panicking_turn_still_counts_as_aborted() {
-        let before = value(&rendered(), "kubeclaw_turns_total{kind=\"task_result\",outcome=\"aborted\"}");
-        let r = std::panic::catch_unwind(|| {
-            let _t = TurnTimer::start(TurnKind::TaskResult);
+        // Local families: the count is exact whatever else runs in this binary.
+        let counts = CounterVec::new("t_total", "h", &["kind", "outcome"]);
+        let secs = Histogram::new("t_seconds", "h", TURN_BUCKETS);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _t = TurnTimer::start_into(TurnKind::TaskResult, &counts, &secs);
             panic!("boom");
-        });
+        }));
         assert!(r.is_err());
-        let after = value(&rendered(), "kubeclaw_turns_total{kind=\"task_result\",outcome=\"aborted\"}");
-        assert_eq!(after - before, 1.0);
+        assert_eq!(local(|o| counts.render(o), "t_total{kind=\"task_result\",outcome=\"aborted\"}"), 1.0);
+        assert_eq!(local(|o| secs.render(o), "t_seconds_count"), 1.0);
+    }
+
+    #[test]
+    fn a_turn_guard_records_exactly_once_with_the_last_set_outcome() {
+        let counts = CounterVec::new("t_total", "h", &["kind", "outcome"]);
+        let secs = Histogram::new("t_seconds", "h", TURN_BUCKETS);
+        {
+            let mut t = TurnTimer::start_into(TurnKind::Inbound, &counts, &secs);
+            t.set_outcome(TurnOutcome::Failed);
+            t.set_outcome(TurnOutcome::TimedOut);
+        }
+        assert_eq!(local(|o| counts.render(o), "t_total{kind=\"inbound\",outcome=\"timed_out\"}"), 1.0);
+        assert_eq!(local(|o| counts.render(o), "t_total{kind=\"inbound\",outcome=\"failed\"}"), 0.0);
+        assert_eq!(local(|o| secs.render(o), "t_seconds_count"), 1.0);
     }
 
     #[test]
@@ -579,22 +637,33 @@ mod runtime_tests {
     }
 
     #[test]
-    fn an_llm_timer_records_once_and_nothing_when_abandoned() {
-        let series = "kubeclaw_llm_requests_total{outcome=\"http_4xx\"}";
-        let before = value(&rendered(), series);
-        let count0 = value(&rendered(), "kubeclaw_llm_request_seconds_count");
-        let mut t = LlmTimer::start();
+    fn an_llm_timer_records_once_and_an_abandoned_one_records_cancelled() {
+        let req = CounterVec::new("l_total", "h", &["outcome"]);
+        let secs = Histogram::new("l_seconds", "h", LLM_BUCKETS);
+        let mut t = LlmTimer::start_into(&req, &secs);
         t.finish(LlmOutcome::Http4xx);
         t.finish(LlmOutcome::Ok);
-        let _abandoned = LlmTimer::start();
+        drop(t); // finished: the drop adds nothing
+        let _ = LlmTimer::start_into(&req, &secs); // abandoned
+        let c = |o: &str| local(|out| req.render(out), &format!("l_total{{outcome=\"{o}\"}}"));
+        assert_eq!((c("http_4xx"), c("ok"), c("cancelled")), (1.0, 0.0, 1.0));
+        assert_eq!(local(|o| secs.render(o), "l_seconds_count"), 2.0);
+    }
+
+    #[test]
+    fn the_global_llm_families_render_with_their_help() {
+        let t = LlmTimer::start();
+        let mut t = t;
+        t.finish(LlmOutcome::Ok);
         let after = rendered();
-        assert_eq!(value(&after, series) - before, 1.0, "{after}");
-        assert!(value(&after, "kubeclaw_llm_request_seconds_count") - count0 >= 1.0);
+        assert!(value(&after, "kubeclaw_llm_requests_total{outcome=\"ok\"}") >= 1.0, "{after}");
+        assert!(value(&after, "kubeclaw_llm_request_seconds_count") >= 1.0);
         assert!(after.contains("# TYPE kubeclaw_llm_request_seconds histogram\n"));
         assert!(
             after.contains("a retried request's final observation includes earlier attempts and backoff"),
             "the HELP text states what the duration covers"
         );
+        assert!(after.contains("http_5xx, timeout, transport, cancelled)"), "the HELP lists the seven outcome words: {after}");
     }
 
     #[test]
