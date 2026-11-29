@@ -295,6 +295,7 @@ async fn a_retried_tools_call_returns_the_current_state_and_never_a_second_row()
         "retry-1",
         &json!([{"type":"text","text":"r"}]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap();
@@ -437,7 +438,7 @@ async fn task_create_quota_is_charged_to_the_original_principal_and_exhaustion_b
     );
     assert!(
         matches!(
-            task::complete_task(&w.pool, "capability", "echo", "q-2", &json!([]), false)
+            task::complete_task(&w.pool, "capability", "echo", "q-2", &json!([]), false, task::ResultFiltered::None)
                 .await
                 .unwrap(),
             task::CompleteOutcome::NotRunning

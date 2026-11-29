@@ -611,7 +611,7 @@ async fn with_output(w: &World, tool: &str, bytes: &[u8]) -> (TaskId, String) {
 }
 
 async fn complete_job(w: &World, id: TaskId, tool: &str, content: serde_json::Value, is_error: bool, repl: Option<&serde_json::Value>) -> CompleteOutcome {
-    task::complete_task_preferring_output(&w.pool, "job", tool, &ext(id), &content, is_error, repl).await.unwrap()
+    task::complete_task_preferring_output(&w.pool, "job", tool, &ext(id), &content, is_error, repl, task::ResultFiltered::None).await.unwrap()
 }
 
 #[tokio::test]
@@ -662,7 +662,7 @@ async fn the_replacement_result_applies_only_to_a_row_with_a_finished_output() {
     // 3. the plain wrapper never replaces, even with an output
     let (c, _) = with_output(&w, "scan", b"report2").await;
     let CompleteOutcome::Completed(row) =
-        task::complete_task(&w.pool, "job", "scan", &ext(c), &too_large, true).await.unwrap() else { panic!() };
+        task::complete_task(&w.pool, "job", "scan", &ext(c), &too_large, true, task::ResultFiltered::None).await.unwrap() else { panic!() };
     assert_eq!((row.status, row.result_content), (task::TaskStatus::Failed, Some(too_large.clone())));
     // 4. an output and a result with exit code != 0 (the caller passes no replacement): failed, output kept for the failed-run label
     let (d, _) = with_output(&w, "scan", b"report3").await;

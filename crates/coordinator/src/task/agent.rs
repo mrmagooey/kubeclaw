@@ -827,6 +827,7 @@ async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Opti
             content,
             is_error,
             None,
+            task::ResultFiltered::None,
         )
         .await?;
         if let CompleteOutcome::Completed(row) = &outcome {
@@ -876,7 +877,7 @@ async fn complete_run(deps: &TurnDeps, end: &RunEnd<'_>) -> Completion {
 /// stall the pass. The sweep of the next pass is the retry. `None`: the attempt errored or timed out.
 async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, content: &Value, is_error: bool) -> Option<CompleteOutcome> {
     let external_id = task::agent_external_id(run_id);
-    let attempt = task::complete_task(&deps.pool, "agent", profile, &external_id, content, is_error);
+    let attempt = task::complete_task(&deps.pool, "agent", profile, &external_id, content, is_error, task::ResultFiltered::None);
     match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, attempt).await {
         Ok(Ok(done)) => {
             if let CompleteOutcome::Completed(row) = &done {

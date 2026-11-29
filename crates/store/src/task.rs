@@ -186,6 +186,35 @@ pub fn preview_of(content: &serde_json::Value) -> String {
     joined.chars().take(PREVIEW_CHARS).collect()
 }
 
+/// The outcome of the store-time tool output filter (docs/specs/2026-11-29-v2-tool-output-rules.md 6.1): what happened to the
+/// stored result of a task. A row stored before the filter existed, or by a pass that found nothing, is `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResultFiltered {
+    #[default]
+    None,
+    Redacted,
+    Withheld,
+}
+
+impl ResultFiltered {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResultFiltered::None => "none",
+            ResultFiltered::Redacted => "redacted",
+            ResultFiltered::Withheld => "withheld",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "none" => Some(ResultFiltered::None),
+            "redacted" => Some(ResultFiltered::Redacted),
+            "withheld" => Some(ResultFiltered::Withheld),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TaskRow {
     pub id: TaskId,
@@ -212,6 +241,8 @@ pub struct TaskRow {
     pub result_is_error: Option<bool>,
     pub result_preview: Option<String>,
     pub result_content: Option<serde_json::Value>,
+    /// What the store-time output filter did to `result_content` / `result_preview`.
+    pub result_filtered: ResultFiltered,
     pub nested_calls: i32,
     pub cap_notified_at: Option<DateTime<Utc>>,
     pub cap_notify_attempts: i32,
@@ -255,6 +286,7 @@ pub(crate) struct TaskRowRaw {
     result_is_error: Option<bool>,
     result_preview: Option<String>,
     result_content: Option<serde_json::Value>,
+    result_filtered: String,
     nested_calls: i32,
     cap_notified_at: Option<DateTime<Utc>>,
     cap_notify_attempts: i32,
@@ -298,6 +330,8 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             result_is_error: r.result_is_error,
             result_preview: r.result_preview,
             result_content: r.result_content,
+            result_filtered: ResultFiltered::parse(&r.result_filtered)
+                .ok_or_else(|| anyhow::anyhow!("unknown task.result_filtered {:?}", r.result_filtered))?,
             nested_calls: r.nested_calls,
             cap_notified_at: r.cap_notified_at,
             cap_notify_attempts: r.cap_notify_attempts,
@@ -315,7 +349,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     conversation_ref, conversation_id, origin_turn_id, description, status, delivery_status, \
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
-    nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
+    result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
     progress_note, progress_at, origin_tool, group_id";
 
 pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
@@ -610,8 +644,9 @@ pub async fn complete_task(
     external_id: &str,
     content: &serde_json::Value,
     is_error: bool,
+    filtered: ResultFiltered,
 ) -> anyhow::Result<CompleteOutcome> {
-    complete_task_preferring_output(pool, source, capability, external_id, content, is_error, None).await
+    complete_task_preferring_output(pool, source, capability, external_id, content, is_error, None, filtered).await
 }
 
 /// `complete_task` for a background Job whose log result was unusable but whose process exited 0
@@ -619,6 +654,7 @@ pub async fn complete_task(
 /// locked row has a finished output (`output_sha256 IS NOT NULL`), the row completes with THAT content and `is_error = false`
 /// instead of `content` / `is_error`; the preview, the stored content and the outbox event text all use it (the spilled file never
 /// reaches a hook). In every other case, and always for `None`, it is `complete_task`.
+#[allow(clippy::too_many_arguments)] // the brief fixes the trailing `filtered` parameter
 pub async fn complete_task_preferring_output(
     pool: &PgPool,
     source: &str,
@@ -627,10 +663,20 @@ pub async fn complete_task_preferring_output(
     content: &serde_json::Value,
     is_error: bool,
     output_content: Option<&serde_json::Value>,
+    filtered: ResultFiltered,
 ) -> anyhow::Result<CompleteOutcome> {
     let mut tx = pool.begin().await?;
-    let (outcome, commit) =
-        complete_task_in_tx(&mut tx, source, capability, external_id, content, is_error, output_content).await?;
+    let (outcome, commit) = complete_task_in_tx(
+        &mut tx,
+        source,
+        capability,
+        external_id,
+        content,
+        is_error,
+        output_content,
+        filtered,
+    )
+    .await?;
     if commit {
         tx.commit().await?;
     }
@@ -642,6 +688,7 @@ pub async fn complete_task_preferring_output(
 /// from a deadline flip to `timed_out`); when `false` nothing was written and dropping the transaction is equivalent.
 /// Lock order: the task row first (`FOR UPDATE` here), then `agent_run` rows. A caller that also writes an `agent_run` row in this
 /// transaction must lock the task first, as this function does, so it never inverts the order against `admin_cancel_task`.
+#[allow(clippy::too_many_arguments)] // the brief fixes the trailing `filtered` parameter
 pub async fn complete_task_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     source: &str,
@@ -650,6 +697,7 @@ pub async fn complete_task_in_tx(
     content: &serde_json::Value,
     is_error: bool,
     output_content: Option<&serde_json::Value>,
+    filtered: ResultFiltered,
 ) -> anyhow::Result<(CompleteOutcome, bool)> {
     let scrubbed;
     let content = if contains_nul(content) {
@@ -717,7 +765,7 @@ pub async fn complete_task_in_tx(
     let done: TaskRowRaw = sqlx::query_as(&format!(
         "UPDATE task SET status = CASE WHEN $2 THEN 'failed' ELSE 'completed' END, \
                 ended_at = now(), delivery_status = 'pending', next_attempt_at = now(), \
-                result_is_error = $2, result_preview = $3, result_content = $4 \
+                result_is_error = $2, result_preview = $3, result_content = $4, result_filtered = $5 \
          WHERE id = $1 AND status = 'running' AND deadline_at > now() \
          RETURNING {COLS}"
     ))
@@ -725,6 +773,7 @@ pub async fn complete_task_in_tx(
     .bind(is_error)
     .bind(scrub_nul_str(&preview).as_ref())
     .bind(content)
+    .bind(filtered.as_str())
     .fetch_one(&mut **tx)
     .await?;
     let (result_text, result_truncated) = crate::task_event_outbox::result_text_of(
@@ -1388,6 +1437,25 @@ pub enum ProgressOutcome {
     NotRunning,
     /// Unknown id, another capability's id, or a `source = job` row (the caller passes `source = "capability"`).
     NotFound,
+}
+
+/// The `origin_tool` of the row `(source, capability, external_id)`. Outer `None`: no such row; inner `None`: a row without an
+/// origin tool (a job, or an older row).
+pub async fn tool_of(
+    pool: &PgPool,
+    source: &str,
+    capability: &str,
+    external_id: &str,
+) -> anyhow::Result<Option<Option<String>>> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT origin_tool FROM task WHERE source = $1 AND capability = $2 AND external_key = $3",
+    )
+    .bind(source)
+    .bind(capability)
+    .bind(external_key(external_id))
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(tool,)| tool))
 }
 
 /// Stores the capability's progress note on a RUNNING task. One transaction shaped like `complete_task`: lock the row by

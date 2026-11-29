@@ -82,6 +82,7 @@ async fn list_tasks_shows_only_this_conversations_own_tasks_and_never_a_result()
         "done",
         &json!([{"type":"text","text":"SECRET RESULT"}]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap();
@@ -226,7 +227,7 @@ async fn cancel_task_is_scoped_idempotent_and_a_noop_that_keeps_a_pending_delive
             "done",
             &json!([{"type":"text","text":"r"}]),
             false
-        )
+        , task::ResultFiltered::None)
         .await
         .unwrap(),
         CompleteOutcome::Completed(_)
@@ -554,6 +555,7 @@ async fn list_tasks_shows_progress_and_progress_at_for_running_and_finished_task
         "done",
         &json!([{"type":"text","text":"r"}]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap();

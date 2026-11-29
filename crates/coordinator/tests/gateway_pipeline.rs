@@ -5923,7 +5923,7 @@ async fn a_task_token_is_task_ended_the_moment_the_task_ends_whatever_its_exp() 
                     .unwrap();
             }
             "complete" => {
-                task::complete_task(&gw.pool, "capability", "rag", &ext, &json!([]), false)
+                task::complete_task(&gw.pool, "capability", "rag", &ext, &json!([]), false, task::ResultFiltered::None)
                     .await
                     .unwrap();
             }

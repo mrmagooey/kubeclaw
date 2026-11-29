@@ -334,6 +334,7 @@ async fn complete_run(
         external_id,
         &completion.content,
         completion.is_error,
+        task::ResultFiltered::None,
     )
     .await
     .map_err(internal("gateway task completion failed"))?;

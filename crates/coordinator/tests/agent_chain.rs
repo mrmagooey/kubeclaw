@@ -184,9 +184,9 @@ async fn follow_up_depth_is_one_plus_the_max_of_delivered_tasks() {
         set_depth(&w.pool, row.id, depth).await;
     }
     for ext in ["ga", "gb"] {
-        store_task::complete_task(&w.pool, "capability", "echo", ext, &text(), false).await.unwrap();
+        store_task::complete_task(&w.pool, "capability", "echo", ext, &text(), false, store_task::ResultFiltered::None).await.unwrap();
     }
-    store_task::complete_task(&w.pool, "job", "slow", &job.external_id, &text(), false).await.unwrap();
+    store_task::complete_task(&w.pool, "job", "slow", &job.external_id, &text(), false, store_task::ResultFiltered::None).await.unwrap();
     let (_rows, groups) = tokio::time::timeout(WAIT, task_tick_groups_and_wait(&w.deps)).await.expect("a tick must not hang");
     assert_eq!(groups.len(), 1, "one group follow-up: {groups:?}");
     assert_eq!(task_depths(&w.pool, "agent").await, [5], "1 + max(1, 0, 4)");
@@ -247,7 +247,7 @@ async fn a_chain_through_a_job_task_is_still_counted() {
         let id: Uuid = sqlx::query_scalar("SELECT id FROM task WHERE source = 'job'").fetch_one(&w.pool).await.unwrap();
         store_task::get_task(&w.pool, TaskId(id)).await.unwrap().unwrap()
     };
-    store_task::complete_task(&w.pool, "job", &job.capability, &job.external_id, &text(), false).await.unwrap();
+    store_task::complete_task(&w.pool, "job", &job.capability, &job.external_id, &text(), false, store_task::ResultFiltered::None).await.unwrap();
     tick(&w).await; // F2: the Job's follow-up, depth 2
     assert_eq!(parent_saw(&w, "s1"), CHAIN_LIMIT_REACHED);
     assert!(task_depths(&w.pool, "agent").await.is_empty());

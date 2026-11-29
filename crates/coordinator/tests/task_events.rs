@@ -127,7 +127,7 @@ async fn finished(w: &World, channel: &str, ext: &str, text: &str, is_error: boo
         CreateOutcome::Created(r) => r.id,
         other => panic!("{other:?}"),
     };
-    task::complete_task(&w.pool, "capability", "scanner", ext, &json!([{"type": "text", "text": text}]), is_error).await.unwrap();
+    task::complete_task(&w.pool, "capability", "scanner", ext, &json!([{"type": "text", "text": text}]), is_error, task::ResultFiltered::None).await.unwrap();
     id
 }
 
@@ -792,7 +792,7 @@ async fn a_job_completed_by_its_output_sends_the_replacement_text_to_an_include_
     kubeclaw_store::task_output::finish_output(&w.pool, row.id).await.unwrap();
     let replacement = json!([{"type": "text", "text": kubeclaw_coordinator::task::background_text::OUTPUT_RESULT_TEXT}]);
     let too_large = json!([{"type": "text", "text": "tool exited 0: tool output too large"}]);
-    task::complete_task_preferring_output(&w.pool, "job", "slow", &ext, &too_large, true, Some(&replacement)).await.unwrap();
+    task::complete_task_preferring_output(&w.pool, "job", "slow", &ext, &too_large, true, Some(&replacement), task::ResultFiltered::None).await.unwrap();
     assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(1, 0, 0));
     let args = tool_calls(&server).await[0].0["params"]["arguments"].clone();
     assert_eq!(args["status"], "completed", "the replacement made the task completed");

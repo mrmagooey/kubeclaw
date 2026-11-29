@@ -1166,6 +1166,7 @@ mod tests {
             result_is_error: is_error,
             result_preview: Some(String::new()),
             result_content: content,
+            result_filtered: kubeclaw_store::task::ResultFiltered::None,
             nested_calls: 0,
             cap_notified_at: None,
             cap_notify_attempts: 0,

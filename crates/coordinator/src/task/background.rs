@@ -665,6 +665,7 @@ async fn finish_reporting(
             &content,
             is_error,
             replacement.as_ref(),
+            task::ResultFiltered::None,
         )
         .await
         {

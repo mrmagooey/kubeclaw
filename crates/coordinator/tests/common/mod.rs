@@ -1083,7 +1083,7 @@ pub async fn completed_task(
     is_error: bool,
 ) -> kubeclaw_store::task::TaskRow {
     running_task(pool, principal, conv_ref, ext).await;
-    match kubeclaw_store::task::complete_task(pool, "capability", "echo", ext, &content, is_error)
+    match kubeclaw_store::task::complete_task(pool, "capability", "echo", ext, &content, is_error, kubeclaw_store::task::ResultFiltered::None)
         .await
         .unwrap()
     {
@@ -1176,6 +1176,7 @@ pub async fn completed_job(
         &row.external_id,
         &content,
         is_error,
+        kubeclaw_store::task::ResultFiltered::None,
     )
     .await
     .unwrap()

@@ -117,6 +117,7 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         "a-2",
         &json!([{"type":"text","text":"the result"}]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap();

@@ -2,7 +2,7 @@ use chrono::Utc;
 use kubeclaw_store::conversation::{load_or_create_conversation, ConversationId};
 use kubeclaw_store::task::{
     self, CancelTaskOutcome, CompleteOutcome, CreateOutcome, DeliveryStatus, InjectOutcome,
-    NewTask, TaskBudget, TaskId, TaskStatus, MAX_RUNNING_TASKS_PER_PRINCIPAL,
+    NewTask, ResultFiltered, TaskBudget, TaskId, TaskStatus, MAX_RUNNING_TASKS_PER_PRINCIPAL,
 };
 use kubeclaw_store::PrincipalId;
 use kubeclaw_test_support::fixtures::{insert_channel, insert_user};
@@ -276,7 +276,7 @@ async fn the_running_cap_is_per_principal_and_exact() {
             "t-0",
             &json!([{"type":"text","text":"x"}]),
             false
-        )
+        , task::ResultFiltered::None)
         .await
         .unwrap(),
         CompleteOutcome::Completed(_)
@@ -294,7 +294,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     let w = world().await;
     created(&w, "echo", "a").await;
     let first = json!([{"type":"text","text":"first result"}]);
-    match task::complete_task(&w.pool, "capability", "echo", "A", &first, false)
+    match task::complete_task(&w.pool, "capability", "echo", "A", &first, false, task::ResultFiltered::None)
         .await
         .unwrap()
     {
@@ -315,6 +315,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
         "a",
         &json!([{"type":"text","text":"SECOND"}]),
         true,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap()
@@ -327,7 +328,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     }
     // isError => failed.
     created(&w, "echo", "b").await;
-    match task::complete_task(&w.pool, "capability", "echo", "b", &first, true)
+    match task::complete_task(&w.pool, "capability", "echo", "b", &first, true, task::ResultFiltered::None)
         .await
         .unwrap()
     {
@@ -343,7 +344,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
         CancelTaskOutcome::Cancelled
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "echo", "c", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "c", &first, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -361,7 +362,7 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
         .await
         .unwrap();
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "echo", "d", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "d", &first, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -374,19 +375,19 @@ async fn complete_is_first_result_wins_and_final_after_cancel_or_timeout() {
     // Unknown id and another capability's id are the same NotFound (positive control: the owner works).
     created(&w, "echo", "e").await;
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "other", "e", &first, false)
+        task::complete_task(&w.pool, "capability", "other", "e", &first, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotFound
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "echo", "never", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "never", &first, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotFound
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "echo", "e", &first, false)
+        task::complete_task(&w.pool, "capability", "echo", "e", &first, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::Completed(_)
@@ -398,7 +399,7 @@ async fn a_nul_byte_in_a_result_is_scrubbed_not_a_failure() {
     let w = world().await;
     created(&w, "echo", "nul").await;
     let content = json!([{"type":"text","text":"a\u{0}b"}]);
-    let row = match task::complete_task(&w.pool, "capability", "echo", "nul", &content, false)
+    let row = match task::complete_task(&w.pool, "capability", "echo", "nul", &content, false, task::ResultFiltered::None)
         .await
         .unwrap()
     {
@@ -460,6 +461,7 @@ async fn cancel_is_scoped_for_the_tool_unscoped_for_the_admin_and_a_noop_on_fini
         "done",
         &json!([{"type":"text","text":"r"}]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap();
@@ -697,7 +699,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
         .await
         .unwrap();
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "echo", "late", &json!([]), false)
+        task::complete_task(&w.pool, "capability", "echo", "late", &json!([]), false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -707,7 +709,7 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
     assert_eq!(n, 1);
     // The lease: a due pending row is leased out of the queue and no attempt is counted.
     let t = created(&w, "echo", "leased").await;
-    task::complete_task(&w.pool, "capability", "echo", "leased", &json!([]), false)
+    task::complete_task(&w.pool, "capability", "echo", "leased", &json!([]), false, task::ResultFiltered::None)
         .await
         .unwrap();
     assert!(
@@ -748,6 +750,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
         "inj",
         &json!([{"type":"text","text":"result"}]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap()
@@ -802,7 +805,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     assert_eq!(n, 2);
     // A different conversation id never matches (the row is bound to its conversation).
     created(&w, "echo", "inj2").await;
-    task::complete_task(&w.pool, "capability", "echo", "inj2", &json!([]), false)
+    task::complete_task(&w.pool, "capability", "echo", "inj2", &json!([]), false, task::ResultFiltered::None)
         .await
         .unwrap();
     let id2 = task::find_by_external_id(&w.pool, "capability", "echo", "inj2")
@@ -823,7 +826,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
 async fn deferral_counts_attempts_backs_off_and_hides_the_row_until_due() {
     let w = world().await;
     created(&w, "echo", "defer").await;
-    let row = match task::complete_task(&w.pool, "capability", "echo", "defer", &json!([]), false)
+    let row = match task::complete_task(&w.pool, "capability", "echo", "defer", &json!([]), false, task::ResultFiltered::None)
         .await
         .unwrap()
     {
@@ -907,7 +910,7 @@ async fn notice_claims_and_capability_notifications_are_once_and_bounded() {
         .await
         .unwrap();
     let ended = created(&w, "echo", "ok").await;
-    task::complete_task(&w.pool, "capability", "echo", "ok", &json!([]), false)
+    task::complete_task(&w.pool, "capability", "echo", "ok", &json!([]), false, task::ResultFiltered::None)
         .await
         .unwrap();
     let pending = task::pending_capability_notices(&w.pool, 10).await.unwrap();
@@ -1161,7 +1164,7 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
     created(&w, "echo", "big").await;
     // ~2 MiB of text: the batch read must not carry it.
     let content = json!([{"type": "text", "text": "x".repeat(2 * 1024 * 1024)}]);
-    let row = match task::complete_task(&w.pool, "capability", "echo", "big", &content, false)
+    let row = match task::complete_task(&w.pool, "capability", "echo", "big", &content, false, task::ResultFiltered::None)
         .await
         .unwrap()
     {
@@ -1258,6 +1261,7 @@ async fn the_lease_is_a_compare_and_set_on_a_still_due_row() {
         "lease-cas",
         &json!([]),
         false,
+        task::ResultFiltered::None,
     )
     .await
     .unwrap()
@@ -1560,7 +1564,7 @@ async fn job_rows_live_in_their_own_key_space_and_every_lookup_is_source_qualifi
             &j.external_id,
             &content,
             false
-        )
+        , task::ResultFiltered::None)
         .await
         .unwrap(),
         CompleteOutcome::NotFound
@@ -1570,7 +1574,7 @@ async fn job_rows_live_in_their_own_key_space_and_every_lookup_is_source_qualifi
         TaskStatus::Running
     );
     assert!(matches!(
-        task::complete_task(&w.pool, "job", "slow", "scan-1", &content, false)
+        task::complete_task(&w.pool, "job", "slow", "scan-1", &content, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotFound
@@ -1585,7 +1589,7 @@ async fn job_rows_live_in_their_own_key_space_and_every_lookup_is_source_qualifi
     );
     // Positive control: the right source completes it.
     assert!(matches!(
-        task::complete_task(&w.pool, "job", "slow", &j.external_id, &content, false)
+        task::complete_task(&w.pool, "job", "slow", &j.external_id, &content, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::Completed(_)
@@ -1871,13 +1875,13 @@ async fn the_audit_via_follows_the_row_s_source_in_timeouts_and_late_completions
         .unwrap();
     let content = json!([{"type": "text", "text": "late"}]);
     assert!(matches!(
-        task::complete_task(&w.pool, "job", "slow", &j2.external_id, &content, false)
+        task::complete_task(&w.pool, "job", "slow", &j2.external_id, &content, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
     ));
     assert!(matches!(
-        task::complete_task(&w.pool, "capability", "slow", "cap-late", &content, false)
+        task::complete_task(&w.pool, "capability", "slow", "cap-late", &content, false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -2174,7 +2178,7 @@ async fn record_progress_twice_inside_ten_seconds_is_rate_limited_with_retry_aft
 async fn record_progress_on_completed_cancelled_and_timed_out_tasks_is_not_running_and_writes_nothing() {
     let w = world().await;
     let done = created(&w, "echo", "done").await;
-    task::complete_task(&w.pool, "capability", "echo", "done", &json!([]), false).await.unwrap();
+    task::complete_task(&w.pool, "capability", "echo", "done", &json!([]), false, task::ResultFiltered::None).await.unwrap();
     let cancelled = created(&w, "echo", "cancelled").await;
     end_job(&w.pool, cancelled.id).await; // generic: marks any row cancelled
     let late = created(&w, "echo", "late").await;
@@ -2183,7 +2187,7 @@ async fn record_progress_on_completed_cancelled_and_timed_out_tasks_is_not_runni
         .execute(&w.pool)
         .await
         .unwrap();
-    task::complete_task(&w.pool, "capability", "echo", "late", &json!([]), false).await.unwrap(); // -> timed_out
+    task::complete_task(&w.pool, "capability", "echo", "late", &json!([]), false, task::ResultFiltered::None).await.unwrap(); // -> timed_out
     for (ext, id) in [("done", done.id), ("cancelled", cancelled.id), ("late", late.id)] {
         assert!(matches!(progress(&w, "echo", ext, "x").await, task::ProgressOutcome::NotRunning), "{ext}");
         let r = task::get_task(&w.pool, id).await.unwrap().unwrap();
@@ -2264,7 +2268,7 @@ async fn the_note_survives_completion() {
     let w = world().await;
     let row = created(&w, "echo", "scan-1").await;
     recorded(progress(&w, "echo", "scan-1", "almost done").await);
-    task::complete_task(&w.pool, "capability", "echo", "scan-1", &json!([]), false).await.unwrap();
+    task::complete_task(&w.pool, "capability", "echo", "scan-1", &json!([]), false, task::ResultFiltered::None).await.unwrap();
     let r = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
     assert_eq!(r.status, TaskStatus::Completed);
     assert_eq!(r.progress_note.as_deref(), Some("almost done"));
@@ -2724,27 +2728,27 @@ async fn complete_task_in_tx_matches_the_pool_version_and_never_commits() {
     // Completed: flag true; nothing visible until the caller commits, and a dropped transaction rolls back.
     let a = created(&w, "echo", "tx-a").await;
     let mut tx = w.pool.begin().await.unwrap();
-    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None).await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::Completed(_)) && commit);
     assert_eq!(task::get_task(&w.pool, a.id).await.unwrap().unwrap().status, TaskStatus::Running, "not committed yet");
     drop(tx);
     assert_eq!(task::get_task(&w.pool, a.id).await.unwrap().unwrap().status, TaskStatus::Running, "a dropped tx rolls back");
     let mut tx = w.pool.begin().await.unwrap();
-    let (_, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None).await.unwrap();
+    let (_, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None, task::ResultFiltered::None).await.unwrap();
     assert!(commit);
     tx.commit().await.unwrap();
     let done = task::get_task(&w.pool, a.id).await.unwrap().unwrap();
     assert_eq!((done.status, done.delivery), (TaskStatus::Completed, DeliveryStatus::Pending));
     // The same call again: AlreadyCompleted, nothing to commit.
     let mut tx = w.pool.begin().await.unwrap();
-    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None).await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-a", &content, false, None, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::AlreadyCompleted(_)) && !commit);
 
     // Deadline passed: NotRunning WITH a write to commit (the timed_out flip), exactly what the pool version commits.
     let d = created(&w, "echo", "tx-d").await;
     sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(d.id.0).execute(&w.pool).await.unwrap();
     let mut tx = w.pool.begin().await.unwrap();
-    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-d", &content, false, None).await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-d", &content, false, None, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::NotRunning) && commit);
     assert_eq!(task::get_task(&w.pool, d.id).await.unwrap().unwrap().status, TaskStatus::Running, "the flip is not committed by the function");
     tx.commit().await.unwrap();
@@ -2755,8 +2759,77 @@ async fn complete_task_in_tx_matches_the_pool_version_and_never_commits() {
     let c = created(&w, "echo", "tx-c").await;
     task::cancel_owned_task(&w.pool, w.principal, "chan-1", "c1", TaskId(c.id.0)).await.unwrap();
     let mut tx = w.pool.begin().await.unwrap();
-    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-c", &content, false, None).await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "tx-c", &content, false, None, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::NotRunning) && !commit);
-    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "nope", &content, false, None).await.unwrap();
+    let (out, commit) = task::complete_task_in_tx(&mut tx, "capability", "echo", "nope", &content, false, None, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::NotFound) && !commit);
+}
+
+#[tokio::test]
+async fn result_filtered_is_written_with_the_completion() {
+    let w = world().await;
+    sqlx::query(
+        "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, hook_config, uses) \
+         VALUES ('echo', $1, 'http://echo:8080/mcp', '{}'::text[], ARRAY['kubeclaw.on_task_complete'], \
+                 '{\"kubeclaw.on_task_complete\": {\"include_result\": true}}'::jsonb, '{\"tasks\": true}'::jsonb)",
+    )
+    .bind(format!("registry.example/echo@sha256:{}", "0".repeat(64)))
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let old = created(&w, "echo", "old").await;
+    assert_eq!(old.result_filtered, ResultFiltered::None, "a row never completed reads none");
+    created(&w, "echo", "red").await;
+    created(&w, "echo", "plain").await;
+    created(&w, "echo", "wh").await;
+    let content = json!([{"type": "text", "text": "the [redacted] result"}]);
+    let row = match task::complete_task(&w.pool, "capability", "echo", "red", &content, false, ResultFiltered::Redacted)
+        .await
+        .unwrap()
+    {
+        CompleteOutcome::Completed(row) => row,
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(row.result_filtered, ResultFiltered::Redacted);
+    let fresh = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(fresh.result_filtered, ResultFiltered::Redacted);
+    assert_eq!(fresh.result_content.as_ref(), Some(&content));
+    assert_eq!(fresh.result_preview.as_deref(), Some("the [redacted] result"));
+    let raw: String = sqlx::query_scalar("SELECT result_filtered FROM task WHERE id = $1")
+        .bind(row.id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(raw, "redacted");
+    let event: (String, Option<String>) = sqlx::query_as("SELECT status, result_text FROM task_event_outbox WHERE task_id = $1")
+        .bind(row.id.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(event, ("completed".to_string(), Some("the [redacted] result".to_string())));
+    match task::complete_task(&w.pool, "capability", "echo", "plain", &content, false, ResultFiltered::None).await.unwrap() {
+        CompleteOutcome::Completed(row) => assert_eq!(row.result_filtered, ResultFiltered::None),
+        other => panic!("{other:?}"),
+    }
+    match task::complete_task(&w.pool, "capability", "echo", "wh", &content, true, ResultFiltered::Withheld).await.unwrap() {
+        CompleteOutcome::Completed(row) => assert_eq!(row.result_filtered, ResultFiltered::Withheld),
+        other => panic!("{other:?}"),
+    }
+    for f in [ResultFiltered::None, ResultFiltered::Redacted, ResultFiltered::Withheld] {
+        assert_eq!(ResultFiltered::parse(f.as_str()), Some(f));
+    }
+    assert_eq!(ResultFiltered::parse("other"), None);
+    assert_eq!(ResultFiltered::default(), ResultFiltered::None);
+}
+
+#[tokio::test]
+async fn tool_of_returns_origin_tool() {
+    let w = world().await;
+    let mut with = nt(&w, "echo", "t-1");
+    with.origin_tool = Some("x");
+    assert!(matches!(task::create_task(&w.pool, &with).await.unwrap(), CreateOutcome::Created(_)));
+    created(&w, "echo", "t-2").await;
+    assert_eq!(task::tool_of(&w.pool, "capability", "echo", "t-1").await.unwrap(), Some(Some("x".to_string())));
+    assert_eq!(task::tool_of(&w.pool, "capability", "echo", "t-2").await.unwrap(), Some(None));
+    assert_eq!(task::tool_of(&w.pool, "capability", "echo", "nope").await.unwrap(), None);
 }

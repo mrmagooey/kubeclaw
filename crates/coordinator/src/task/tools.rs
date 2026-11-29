@@ -373,6 +373,7 @@ mod tests {
             result_is_error: None,
             result_preview: Some("SECRET RESULT".into()),
             result_content: Some(json!([{"type": "text", "text": "SECRET RESULT"}])),
+            result_filtered: kubeclaw_store::task::ResultFiltered::None,
             nested_calls: 0,
             cap_notified_at: None,
             cap_notify_attempts: 0,
