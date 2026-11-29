@@ -5,8 +5,13 @@
 #
 # Environment: PGHOST (default $POSTGRES_SERVICE_HOST), PGPORT, PGUSER, PGDATABASE, PGPASSWORD (never printed),
 #   BACKUP_DIR (default /backup), BACKUP_KEEP (default 7, a positive integer).
-#   BACKUP_TIMESTAMP is TEST ONLY: it replaces the UTC clock reading so tests can make distinct names within one second.
-# Nothing is deleted unless the new dump was verified and renamed.
+#   An empty BACKUP_KEEP is treated as unset (default 7). BACKUP_TIMESTAMP is TEST ONLY: it replaces the UTC clock reading
+#   so tests can make distinct names within one second, and is honoured only when BACKUP_TEST_MODE=1 is also set (the
+#   manifests never set either); in production it is ignored and the real clock is used.
+# Nothing is deleted unless the new dump was verified and renamed. Pruning considers ONLY files named exactly
+#   kubeclaw-YYYYmmddTHHMMSSZ.dump (what this script writes) and never deletes the file written by this run. Any other file
+#   on the claim is never touched or counted: e.g. a dump an operator renamed to keep it (kubeclaw-before-upgrade.dump) is
+#   never pruned. Rename a dump to keep it from the rotation.
 set -eu
 
 log() { echo "backup: $*"; }
@@ -23,7 +28,8 @@ esac
 [ "$BACKUP_KEEP" -ge 1 ] || die "BACKUP_KEEP must be a positive integer, got '$BACKUP_KEEP'"
 [ -d "$BACKUP_DIR" ] && [ -w "$BACKUP_DIR" ] || die "BACKUP_DIR '$BACKUP_DIR' is not a writable directory"
 
-ts="${BACKUP_TIMESTAMP:-$(date -u +%Y%m%dT%H%M%SZ)}"
+ts="$(date -u +%Y%m%dT%H%M%SZ)"
+if [ "${BACKUP_TEST_MODE:-}" = 1 ] && [ -n "${BACKUP_TIMESTAMP:-}" ]; then ts="$BACKUP_TIMESTAMP"; fi
 case "$ts" in
   [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
   *) die "bad timestamp '$ts'" ;;
@@ -51,35 +57,44 @@ log "dump written"
 
 log "verifying the archive with pg_restore --list"
 pg_restore --list "$partial" > "$list" || die "pg_restore --list could not read the archive"
-grep -Eq 'TABLE[[:space:]]+[^[:space:]]+[[:space:]]+_sqlx_migrations([[:space:]]|$)' "$list" ||
-  die "the archive does not list the _sqlx_migrations table; this is not a KubeClaw database dump"
+grep -Eq '^[0-9]+; [0-9]+ [0-9]+ TABLE public _sqlx_migrations( |$)' "$list" ||
+  die "the archive does not list the public._sqlx_migrations table; this is not a KubeClaw database dump"
 log "archive readable and lists _sqlx_migrations"
 
 mv "$partial" "$final"
 renamed=1
 log "renamed to $name"
 
-# Prune: keep the newest BACKUP_KEEP files named exactly kubeclaw-*.dump (the UTC timestamp sorts lexically, and the shell
-# expands globs in sorted order); anything else in the directory is left alone.
+# Prune: of the files named exactly kubeclaw-YYYYmmddTHHMMSSZ.dump (the UTC timestamp sorts lexically, and the shell expands
+# globs in sorted order) keep the newest BACKUP_KEEP and remove the rest, but never this run's file whatever the ordering.
+# Any other name is neither counted nor removed.
+is_generated() {
+  case "$1" in
+    kubeclaw-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.dump) return 0 ;;
+    *) return 1 ;;
+  esac
+}
 total=0
 for f in "$BACKUP_DIR"/kubeclaw-*.dump; do
-  [ -f "$f" ] && total=$((total + 1))
+  [ -f "$f" ] && is_generated "${f##*/}" && total=$((total + 1))
 done
 excess=$((total - BACKUP_KEEP))
 removed=0
 if [ "$excess" -gt 0 ]; then
   for f in "$BACKUP_DIR"/kubeclaw-*.dump; do
-    [ -f "$f" ] || continue
     [ "$removed" -lt "$excess" ] || break
+    [ -f "$f" ] && is_generated "${f##*/}" || continue
+    [ "${f##*/}" != "$name" ] || continue
     rm -f -- "$f"
     removed=$((removed + 1))
   done
 fi
-log "kept the newest $BACKUP_KEEP dump(s), removed $removed older"
+log "kept at most $BACKUP_KEEP generated dump(s) (never this run's), removed $removed older"
 
 # Stale partial files: concurrencyPolicy Forbid means no scheduled run is in progress, but a manual Job could be, so only
-# partial files untouched for over 24 hours are removed.
-find "$BACKUP_DIR" -maxdepth 1 -type f -name 'kubeclaw-*.dump.partial' -mmin +1440 -exec rm -f {} \;
+# partial files untouched for over 24 hours are removed. The dump is already safe, so a failure here is only a warning.
+find "$BACKUP_DIR" -maxdepth 1 -type f -name 'kubeclaw-*.dump.partial' -mmin +1440 -exec rm -f {} \; ||
+  log "WARNING: could not remove stale partial files (the new dump is unaffected)"
 log "removed partial files older than 24 hours, if any"
 
 size="$(wc -c < "$final")"
