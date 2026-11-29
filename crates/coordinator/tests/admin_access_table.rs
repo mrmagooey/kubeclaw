@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 const PW: &str = "correct-horse-battery-22";
 
 /// A concrete path for a route template: `:id`-like segments get the nil UUID, others `x`.
-pub fn concrete_path(template: &str) -> String {
+fn concrete_path(template: &str) -> String {
     template
         .split('/')
         .map(|seg| match seg.strip_prefix(':') {
@@ -25,12 +25,12 @@ pub fn concrete_path(template: &str) -> String {
         .join("/")
 }
 
-pub fn method_of(spec: &RouteSpec) -> Method {
+fn method_of(spec: &RouteSpec) -> Method {
     Method::from_bytes(spec.method.as_str().as_bytes()).unwrap()
 }
 
 /// Sends `spec`'s method to its concrete path, with an empty JSON body on body-carrying methods.
-pub async fn call(
+async fn call(
     http: &reqwest::Client,
     addr: std::net::SocketAddr,
     spec: &RouteSpec,

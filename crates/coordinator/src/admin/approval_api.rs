@@ -41,13 +41,13 @@ pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 /// coordinator is a single replica, so nothing else can still be about to resolve a row that old.
 const STALE_AFTER_EXPIRY: Duration = Duration::from_secs(30);
 
-/// The list, get and decision routes (inside the listener's request timeout).
 /// Session or approvals key; own approvals only (the handlers enforce both).
 const APPROVALS: Access = Access::Authenticated {
     handler_enforced: Some("session or approvals key; own approvals only"),
 };
 
-pub fn routes() -> AdminRoutes {
+/// The list, get and decision routes (inside the listener's request timeout).
+pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/approvals", list_route, APPROVALS)
         .get("/v1/approvals/:id", get_route, APPROVALS)
@@ -55,7 +55,7 @@ pub fn routes() -> AdminRoutes {
 }
 
 /// The event stream route, merged outside the request timeout.
-pub fn stream_routes() -> AdminRoutes {
+pub(crate) fn stream_routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/approvals/events", events_route, APPROVALS)
 }
 

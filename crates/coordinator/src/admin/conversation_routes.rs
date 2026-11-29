@@ -16,7 +16,6 @@ use super::{AdminJson, AdminState};
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::control::{Canceller, SlotKey};
 
-
 fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %format!("{e:#}"), "admin conversation route failed");
     AdminError::from(StatusCode::INTERNAL_SERVER_ERROR)

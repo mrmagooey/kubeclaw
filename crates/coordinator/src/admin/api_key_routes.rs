@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use kubeclaw_policy::Verb;
@@ -20,7 +20,7 @@ use super::error::AdminError;
 use super::escalation;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::access::Authed;
-use super::{require_admin_grant, AdminJson, AdminState};
+use super::{require_admin_grant, AdminJson, AdminState, Credential};
 
 const GRANT: &str = "admin:users";
 const MIN_EXPIRES_IN_SECS: u64 = 60;
@@ -142,14 +142,13 @@ pub(crate) struct CreateResponse {
 
 pub async fn create_api_key_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
-    Authed { principal: caller, .. }: Authed,
+    Authed { principal: caller, credential }: Authed,
     Path(username): Path<String>,
     AdminJson(body): AdminJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
     let t = authorize(&state, caller, &username, Verb::Admin).await?;
     // A leaked key must not be able to make itself persistent by minting successors.
-    if super::bearer_token(&headers).is_some_and(|t| t.starts_with(api_key::KEY_PREFIX)) {
+    if matches!(credential, Credential::ApiKey { .. }) {
         return Err(AdminError::forbidden_because(
             "api_key_cannot_mint",
             "API keys cannot create API keys; authenticate with a session",

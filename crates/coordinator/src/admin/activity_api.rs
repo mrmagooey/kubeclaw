@@ -34,20 +34,20 @@ pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 const MAX_LIMIT: u32 = 100;
 const DEFAULT_LIMIT: u32 = 50;
 
-/// The list and get routes (inside the listener's request timeout).
 /// A login session (never an API key); the handlers scope every answer to the caller's own activity.
 const ACTIVITY: Access = Access::Authenticated {
     handler_enforced: Some("own activity only"),
 };
 
-pub fn routes() -> AdminRoutes {
+/// The list and get routes (inside the listener's request timeout).
+pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/activity/turns", list_route, ACTIVITY)
         .get("/v1/activity/turns/:turn_id", get_route, ACTIVITY)
 }
 
 /// The event stream route, merged outside the request timeout.
-pub fn stream_routes() -> AdminRoutes {
+pub(crate) fn stream_routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/activity/events", events_route, ACTIVITY)
 }
 

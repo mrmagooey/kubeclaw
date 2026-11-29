@@ -19,7 +19,6 @@ use super::escalation;
 use super::access::Authed;
 use super::{AdminJson, AdminState};
 
-
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }

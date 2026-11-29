@@ -81,10 +81,18 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("reading {}: {e}", p.display()))
 }
 
-/// The route headings of the doc: `### METHOD /path`, with the line index of each.
+/// The route headings of the doc: `### METHOD /path`, with the line index of each. Lines inside fenced code blocks are skipped.
 fn route_headings(doc: &str) -> Vec<(usize, String, String)> {
     let mut out = Vec::new();
+    let mut fenced = false;
     for (i, line) in doc.lines().enumerate() {
+        if line.trim_start().starts_with("```") || line.trim_start().starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
         let Some(rest) = line.strip_prefix("### ") else {
             continue;
         };
@@ -123,6 +131,18 @@ fn group_intro(doc: &str, at: usize) -> String {
     section(doc, start)
 }
 
+/// `METHOD /path` strings that appear as a heading more than once.
+fn duplicate_headings(doc: &str) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut dups = BTreeSet::new();
+    for (_, m, p) in route_headings(doc) {
+        if !seen.insert((m.clone(), p.clone())) {
+            dups.insert(format!("{m} {p}"));
+        }
+    }
+    dups.into_iter().collect()
+}
+
 fn doc_set(doc: &str) -> BTreeSet<(String, String)> {
     route_headings(doc)
         .into_iter()
@@ -157,6 +177,25 @@ fn the_route_extractor_reads_the_known_shapes() {
             ("PUT".to_string(), "/b/:id".to_string()),
         ]
     );
+}
+
+#[test]
+fn the_heading_parser_skips_fences_and_finds_duplicates() {
+    let doc = "### GET /a\n\n```\n### POST /in-fence\n```\n\n~~~\n### PUT /tilde\n~~~\n### POST /b\n### GET /a\n### not a route\n";
+    let got: Vec<_> = route_headings(doc)
+        .into_iter()
+        .map(|(_, m, p)| format!("{m} {p}"))
+        .collect();
+    assert_eq!(got, vec!["GET /a", "POST /b", "GET /a"]);
+    assert_eq!(duplicate_headings(doc), vec!["GET /a".to_string()]);
+    assert!(duplicate_headings("### GET /a\n### POST /a\n").is_empty());
+}
+
+#[test]
+fn no_route_heading_appears_twice() {
+    let doc = read("../../docs/ADMIN-API.md");
+    let dups = duplicate_headings(&doc);
+    assert!(dups.is_empty(), "duplicate `### METHOD /path` headings: {dups:#?}");
 }
 
 #[test]
