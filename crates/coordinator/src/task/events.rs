@@ -152,6 +152,7 @@ async fn finish(
 async fn give_up(deps: &TaskEventDeps, row: &OutboxRow, reason: &str, attempts: i32, last_error: Option<&str>) -> Outcome {
     match finish(deps, row, Some(reason), attempts, false, last_error).await {
         Ok(true) => {
+            crate::outbox_metrics::note_gave_up("task_event", 1);
             tracing::warn!(capability = %row.capability, task = %row.task_id, event_id = %row.event_id, reason, "task event given up");
             Outcome::GaveUp
         }
@@ -409,7 +410,7 @@ mod tests {
             deadline_at: at(3_600_000_000), ended_at: Some(at(123_456)), delivered_at: None, cancelled_by: None, cancel_reason: None,
             result_is_error: Some(false), result_preview: Some("p".into()), result_content: None, result_filtered: kubeclaw_store::task::ResultFiltered::None, nested_calls: 0,
             cap_notified_at: None, cap_notify_attempts: 0, notice_sent_at: None, progress_note: Some("halfway".into()),
-            progress_at: None, origin_tool: Some("start_scan".into()), group_id: None, username: None,
+            progress_at: None, origin_tool: Some("start_scan".into()), group_id: None, result_pruned_at: None, username: None,
         }
     }
 

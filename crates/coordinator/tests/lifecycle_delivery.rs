@@ -346,6 +346,8 @@ async fn an_is_error_result_is_a_retry_not_a_delivery() {
 
 #[tokio::test]
 async fn a_deleted_capability_is_given_up_without_a_request_and_audited() {
+    // The counter is process-global and other tests here also give up rows: assert it rose by at least this row.
+    let before = kubeclaw_coordinator::outbox_metrics::gave_up_total("lifecycle");
     let w = world().await;
     let server = mcp_server(ok_result()).await;
     let u = insert_user(&w.pool, "u1", None, "disabled").await;
@@ -372,6 +374,7 @@ async fn a_deleted_capability_is_given_up_without_a_request_and_audited() {
             .await
             .unwrap();
     assert!(gave_up.is_some());
+    assert!(kubeclaw_coordinator::outbox_metrics::gave_up_total("lifecycle") > before, "kubeclaw_outbox_gave_up_total{{outbox=lifecycle}} counts the give-up");
     assert_eq!(err.as_deref(), Some("capability_unregistered"));
     let a = audits(&w.pool, u).await;
     assert_eq!(a.len(), 1);

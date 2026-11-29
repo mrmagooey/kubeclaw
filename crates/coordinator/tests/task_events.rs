@@ -298,6 +298,8 @@ async fn an_erase_deletes_the_pending_event_and_a_row_for_an_erased_user_gives_u
 
 #[tokio::test]
 async fn a_missing_channel_instance_gives_up_without_asking_the_policy_engine() {
+    // Process-global counter, parallel tests: assert it rose by at least this row.
+    let before = kubeclaw_coordinator::outbox_metrics::gave_up_total("task_event");
     let w = world().await;
     let server = mcp_server_with(ok_reply()).await;
     register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
@@ -306,6 +308,7 @@ async fn a_missing_channel_instance_gives_up_without_asking_the_policy_engine() 
     sqlx::query("DELETE FROM channel_instance WHERE id = 'chan'").execute(&w.pool).await.unwrap();
     assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 0, 1));
     assert_eq!(row_state(&w.pool).await.1.as_deref(), Some("channel_missing"));
+    assert!(kubeclaw_coordinator::outbox_metrics::gave_up_total("task_event") > before, "kubeclaw_outbox_gave_up_total{{outbox=task_event}} counts the give-up");
     assert_eq!(policy_rows(&w.pool, "allow").await + policy_rows(&w.pool, "deny").await, 0, "no authorize call against a ceiling that does not exist");
     assert!(tool_calls(&server).await.is_empty());
 }

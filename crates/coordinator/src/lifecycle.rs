@@ -204,6 +204,7 @@ async fn finish(
 async fn give_up(deps: &LifecycleDeps, row: &OutboxRow, reason: &str, attempts: i32) -> Outcome {
     match finish(deps, row, Some(reason), attempts).await {
         Ok(true) => {
+            crate::outbox_metrics::note_gave_up("lifecycle", 1);
             tracing::warn!(capability = %row.capability, event = %row.event, event_id = %row.event_id, reason, "lifecycle delivery given up");
             Outcome::GaveUp
         }

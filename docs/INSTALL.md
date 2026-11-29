@@ -1705,9 +1705,85 @@ done
 
 ## Retention
 
-Nothing prunes conversation data. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
+Nothing prunes conversation data by age. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
 are kept **indefinitely** (PROJECT-STATE risk 33) until an adapter erases the conversation with `ChannelService.DeleteConversation`
 (see the channel adapter guide, "Deleting a conversation"), an operator erases it (below), or you delete the channel instance.
+Operational rows (the audit log, finished outbox rows, retained task results, finished agent runs, orphaned blobs and a set of short-lived
+queues) are a different matter: a retention loop and a handful of fixed pruners remove them, as described next.
+
+### What is pruned automatically
+
+| Data | Removed when | Setting | Default |
+|---|---|---|---|
+| `authz_audit` rows | older than N days (oldest first) | `KUBECLAW_RETENTION_AUDIT_DAYS` (`7..=3650`) | `0`: kept forever |
+| Finished rows of `principal_lifecycle_outbox` and `task_event_outbox` (delivered or given up) | N days after `delivered_at` or `gave_up_at`; pending rows are never touched | `KUBECLAW_RETENTION_OUTBOX_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
+| `result_content` of tasks whose delivery ended `undeliverable` or `refused` (the row and `result_preview` stay) | N days after the task ended | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (`1..=3650`) | `0`: kept forever |
+| Finished `agent_run` rows (every terminal status) | N days after the run ended | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (`1..=3650`) | `0`: kept forever |
+| Blobs no message references | older than 1 hour; in every retention pass and on each blob upload | fixed | 1 hour |
+| Decided `approval_request` rows | 30 days after the decision (hourly) | fixed | 30 days |
+| `channel_outbound` rows that are `failed` or `expired` | 7 days after they ended; a pending row expires after 7 days | fixed | 7 days |
+| `inbound_seen` dedupe rows | 7 days (hourly) | fixed | 7 days |
+| `link_code` rows | 24 hours after they expired or were used (hourly) | fixed | 24 hours |
+| `hook_notice` rows, sent or not | 24 hours after creation | fixed | 24 hours |
+| `service_notice` rows | not sent within 24 hours | fixed | 24 hours |
+| `approval_notice` rows | `resolved` ones after 24 hours; `created` ones once the request is no longer pending | fixed | 24 hours |
+| `pending_retraction` rows | 24 hours after creation | fixed | 24 hours |
+| `warm_sandbox_scope` rows no warm sandbox uses | untouched for 30 days | fixed | 30 days |
+| Agent-run transcripts | deleted when the run finishes | fixed | at finish |
+| Task output chunks | swept within a tick once the task ended | fixed | at end of task |
+| Activity viewer entries (in memory, not in Postgres) | after the turn ended | `KUBECLAW_ACTIVITY_RETENTION_SECS` (`60..=3600`) | 900 s |
+
+Upgrading changes one default: delivered and given-up rows of the two outboxes are now deleted after 30 days. Nothing reads them
+after they finish; set `KUBECLAW_RETENTION_OUTBOX_DAYS=0` to keep them.
+
+### What is never pruned
+
+- **Conversation data**: messages, summaries, attachment links and the blobs they reference, until the conversation is deleted or the
+  user is erased (PROJECT-STATE risk 33 stays open; age-based deletion of conversations is a data-governance decision this release does not take).
+- **Task rows.** Only a large result can be cleared (below); the row stays because its `(capability, external_id)` key must never be reused.
+- **`authz_audit`**, unless `KUBECLAW_RETENTION_AUDIT_DAYS` is set.
+- **Agent-run rows**, unless `KUBECLAW_RETENTION_AGENT_RUN_DAYS` is set.
+- **The raw result of an `undeliverable` or `refused` task**, unless `KUBECLAW_RETENTION_TASK_RESULT_DAYS` is set. Each can hold up to 16 MiB,
+  and nothing else removes it before the user is deleted. Set it (for example `30`) on any install that runs background tasks: it caps the
+  growth from tasks that could not be delivered, while an admin still sees the row, its status and the preview, and `result_pruned_at` says when the result was cleared.
+
+### How the retention loop works
+
+The `retention` loop starts with the coordinator: its first pass runs 5 minutes after start and it repeats hourly. A pass handles six
+classes in turn (`audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `blob`) and each class is independent:
+a failure in one is logged and makes the pass `failed`, and the others still run. A class whose setting keeps data does nothing.
+Each class deletes in batches of 5000 rows and at most 20 batches per pass, so a pass removes at most about **100,000 rows per class per hour**.
+A large backlog, for example when you first enable audit retention on an old install, drains over many hours rather than in one pass.
+
+Watch it with `kubeclaw_retention_deleted_total{class}` (a counter; cleared task results are counted too) and
+`kubeclaw_loop_last_success_timestamp_seconds{loop="retention"}` (see "Metrics"). Deleting rows frees the space for reuse inside Postgres but does not shrink the
+files on disk: autovacuum reclaims dead tuples, and `VACUUM FULL` or `pg_repack` to return space to the operating system is your choice and your maintenance window.
+
+Effects to know:
+
+- Because finished outbox rows are deleted, the gauge `kubeclaw_outbox_gave_up` (the dead letters still stored) falls as they age out, so `delta()` on it can miss a new dead letter. Alert on the counter `kubeclaw_outbox_gave_up_total`, not the gauge (see "Metrics").
+- A pruned agent run leaves the approvals and child runs that referenced it with a null run or parent.
+- A task whose result was cleared shows `result_pruned_at` and no `result_content` on `task get` and `GET /admin/tasks/:id`; `result_preview` is kept. A user erase clears the result without setting `result_pruned_at`.
+- Migration `0090` builds three partial indexes (the two outboxes and the task results) once, at the first start after the upgrade. The build blocks writes to those tables while it runs, before the listeners serve, so the first start of a large install takes correspondingly longer. The three builds run inside the startup migration, before any listener binds, within the `startupProbe` budget (60 x 5 s = 5 minutes in `deploy/base/coordinator.yaml`). On an install with very large `task`, `principal_lifecycle_outbox` or `task_event_outbox` tables, either raise the `startupProbe` `failureThreshold` for that one rollout, or build the indexes before upgrading, while the old version runs and without blocking writes:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS task_result_retention_idx
+      ON task (ended_at)
+      WHERE result_content IS NOT NULL AND delivery_status IN ('undeliverable', 'refused');
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS principal_lifecycle_outbox_finished
+      ON principal_lifecycle_outbox ((COALESCE(delivered_at, gave_up_at)))
+      WHERE delivered_at IS NOT NULL OR gave_up_at IS NOT NULL;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS task_event_outbox_finished
+      ON task_event_outbox ((COALESCE(delivered_at, gave_up_at)))
+      WHERE delivered_at IS NOT NULL OR gave_up_at IS NOT NULL;
+  ```
+
+  The migration's `IF NOT EXISTS` then accepts them and the startup build is a no-op. Run each statement on its own (not in a transaction). An interrupted concurrent build leaves an `INVALID` index that the migration would also accept: find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, then `DROP INDEX` it and rebuild. The same applies to migration `0089` (two small partial indexes on the same two outboxes, `principal_lifecycle_outbox_gave_up` and `task_event_outbox_gave_up`): build those with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` first on a very large install.
+- Blob storage is unchanged: attachments still live in Postgres. Only the sweep timing changed: unreferenced blobs older than 1 hour are now also removed by the hourly pass, not only when the next upload arrives.
+
+**Sizing.** The database is the only store, so its backup and disk planning is yours. Conversation data and task rows always grow, and by default so do
+the audit log, agent-run rows and undeliverable task results: size the Postgres volume for that growth, or set the three opt-in settings above to bound the latter three.
+Finished outbox rows, orphaned blobs, notices, dedupe rows and decided approvals are bounded by the pruners in the table.
 
 **Conversation ownership.** On an `oidc_jwt` channel the coordinator records the verified user who creates a (non-room)
 conversation as its owner and refuses any other user with `conversation_not_owned`. This protects only conversations created after
@@ -1734,7 +1810,7 @@ The erase keeps the account as a disabled tombstone, together with its identity 
 the tombstone and is refused rather than provisioned afresh. It is re-runnable: if an owned conversation is busy the request answers
 `409 conversation_busy`; run it again. Each accepted request writes one `authz_audit` row. What is retained, by design:
 
-- authz_audit rows are retained (they hold a UUID, the security record);
+- authz_audit rows are retained (they hold a UUID, the security record; only `KUBECLAW_RETENTION_AUDIT_DAYS`, off by default, ages them out);
 - messages in shared-room conversations are retained (room content belongs to the room);
 - messages in conversations with no owner are retained (legacy conversations and non-`oidc_jwt` schemes); only the
   `native_identity` label is scrubbed there. Erase or bind them with `conversation ls --unowned`;
@@ -1752,12 +1828,10 @@ still needs its own retention policy or a periodic reconcile to cover users disa
 
 Other retention behaviour, unrelated to the erase lists above:
 
-- **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
-  older than that. A blob that has been attached to a message is not swept; it is removed with its conversation.
+- **Uploaded blobs that no message references** are swept after **1 hour**: the hourly retention pass deletes unreferenced blobs
+  older than that, and each upload also does. A blob that has been attached to a message is not swept; it is removed with its conversation.
 - **Retained attachment text** (`message_attachment.retained`, written when an `on_attachment` hook that the operator opted in with `hook_config.retain` returns `_meta["kubeclaw/retain"]`) lives with the attachment binding row: conversation erase, `user erase` and message retraction delete it with the rows, and blob garbage collection never strands it. Not recalled: text already read into a tool row (a `retained_text` result) or folded into a summary, copies a capability keeps itself, and text retained under an earlier send of the same file (retracting a later send leaves it). Removing `retain`, or removing the capability, hides its text from later reads and from `list_attachments` without deleting it, and registering it again restores the reads. Group conversations share it as they share the bytes, and a read does not recheck the hook's `hook_scope` or the capability's invoke grant. Parts are matched to capabilities by name, so removing a capability and later registering a different one under the same name with retain on makes the old text readable again — erase the conversation (or retract the message) to remove it for good. At small context windows a read whose result shares its assistant message with other tool results may be shortened when the prompt is rendered (head and tail kept), and the model pages the rest with `kubeclaw/read_message`.
-- **Undeliverable task results** keep their existing behaviour (see "Operating background tasks"): there is no retention job, and
-  such rows keep their raw result until the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results).
-- The database is the only store, so its backup and disk-growth planning is yours: size the Postgres volume for unbounded growth.
+- **Undeliverable task results** keep their raw result (up to 16 MiB per row) until `KUBECLAW_RETENTION_TASK_RESULT_DAYS` clears it (default: never), the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results). See "What is never pruned" above and "Operating background tasks".
 
 ## Upgrading to capability composition (migration 0025)
 
@@ -2075,6 +2149,11 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_OIDC_ISSUER` | unset | `iss` an OIDC ID token must carry. The three OIDC variables are a group: an OIDC verifier is wired only when `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` are all set; otherwise OIDC credentials are refused (fail closed) and local accounts still work. | all |
 | `KUBECLAW_OIDC_CLOCK_SKEW_SECS` | `60` | Leeway, in seconds, applied to the `exp` of every OIDC ID token the coordinator verifies (channel-instance `oidc_jwt` and the admin OIDC login): a token is still accepted this long after its `exp`. `0..=300`, digits only; anything else aborts startup. A larger value lets an expired token stay usable longer; the e2e overlay sets 5 so expiry tests do not wait a minute. | all |
 | `KUBECLAW_HOOK_NOTICE_TICK_SECS` | `10` | **Test only.** Seconds between the coordinator's hook-notice delivery passes (a queued `_meta["kubeclaw/notice"]` reaches its conversation on the next pass). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2 so the notice tests do not wait out 10 s ticks. | all |
+| `KUBECLAW_RETENTION_AUDIT_DAYS` | `0` | Days to keep `authz_audit` rows. `0` or unset keeps them forever (the default); otherwise `7..=3650`, digits only; anything else aborts startup. The retention loop deletes older rows in batches. | all |
+| `KUBECLAW_RETENTION_OUTBOX_DAYS` | `30` | Days to keep finished (delivered or given-up) rows of the lifecycle and task-event outboxes; pending rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. This is the one retention default that deletes rows on upgrade: finished rows older than 30 days go on the first passes, and the gauge `kubeclaw_outbox_gave_up` falls as dead letters age out (alert on `kubeclaw_outbox_gave_up_total`). | all |
+| `KUBECLAW_RETENTION_TASK_RESULT_DAYS` | `0` | Days after which the retained `result_content` of an undeliverable or refused task is cleared (the task row and its preview stay, and `result_pruned_at` is set). `0` or unset keeps results forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_AGENT_RUN_DAYS` | `0` | Days after which a finished agent run (any terminal status) is deleted. `0` or unset keeps them forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_TICK_SECS` | unset | **Test only.** Sets both the initial delay and the period of the retention loop, in seconds (`1..=3600`, digits only; anything else aborts startup). Unset: the first pass runs 300 s after start and then hourly. Leave it unset in production. | all |
 | `KUBECLAW_TASK_EVENT_TICK_SECS` | `5` | **Test only.** Seconds between the coordinator's `kubeclaw.on_task_complete` delivery passes over the task-event outbox (the retry backoff after a failed delivery is unchanged). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2. | all |
 | `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` | `30` | **Test only.** Base interval, in seconds, of the background capability prober (`initialize` + `tools/list` per capability; the +-20% jitter and the 5 s probe timeout still apply). A shorter value moves health (`degraded` / `unreachable` / `healthy`) and the recorded tool surface faster and dials every capability more often. `1..=300`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 10. | all |
 | `KUBECLAW_OIDC_AUDIENCE` | unset | `aud` an OIDC ID token must carry (the web adapter's client id). Part of the OIDC group above. | all |
@@ -2724,8 +2803,8 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   capability was deleted, or whose manifest no longer declares `uses.tasks`, is cancelled by the coordinator within one tick (5 s) and the capability is notified.
 - **Deleting a conversation or a channel instance cancels its running tasks** (a database trigger). The task rows
   stay (their `external_id` must stay unique for ever); `result_content` is dropped once a result is delivered.
-  There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
-  until the user is deleted (risk 185).
+  Rows of undeliverable or refused results keep their raw result (up to 16 MiB each) until the user is deleted (risk 185),
+  unless `KUBECLAW_RETENTION_TASK_RESULT_DAYS` is set: the retention loop then clears `result_content` after that many days, sets `result_pruned_at` and keeps the row and its preview (see "Retention").
   An adapter can now erase a conversation (`DeleteConversation`, #50): that cancels its running tasks and scrubs the
   `description`, `result_preview`, `result_content` and `progress_note` of its tasks (the rows remain; risk 185 still holds for the shells).
 - **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
@@ -2851,8 +2930,8 @@ Worst cases:
   (`BODY_READ_TIMEOUT`, 30 seconds). A Job that sends its body slowly can therefore make other reporting Jobs receive
   `503 output_busy`, which they retry.
 * Staged chunks of an ended task are dropped by the sweeper within one tick (5 s).
-* The blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed by the next adapter blob upload after the
-  1 hour grace (accepted).
+* The blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed by the hourly retention pass (or the next adapter blob upload) after the
+  1 hour grace.
 * Each finished output writes an audit row `task output finished: <n> bytes` (resource `task:<id>`, via `tool:<name>`).
 
 ### RBAC
@@ -3034,7 +3113,9 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_loop_running{loop}` | gauge | 1 while a loop's task is alive, 0 once it has ended |
 | `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
-| `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state, only for outboxes that have one |
+| `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
+| `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `lifecycle` and `task_event`; never falls |
+| `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `blob` |
 
 The `kubeclaw_db_pool_*` gauges are read from the pool when scraped (no query is made) and the two queue gauges from the turn control; neither group appears before the coordinator has registered its pool or turn control, the other families are always rendered. The broker has its own listener and families (see "Broker metrics").
 
@@ -3096,11 +3177,11 @@ The broker serves its own families on a separate opt-in listener, with no databa
 
 The coordinator runs background loops (delivery workers, pruners, the scheduler and others) that are otherwise invisible: a loop that stopped, or that fails every pass, leaves no sign except missing work. Each loop reports `kubeclaw_loop_passes_total{loop,result}`, `kubeclaw_loop_last_success_timestamp_seconds{loop}` and `kubeclaw_loop_running{loop}`.
 
-- **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker` and `outbox_sampler`.
+- **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker`, `outbox_sampler` and `retention` (the retention pass, see "Retention").
 - **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`) and `activity_sweeper` (the activity hub enabled).
 - **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends is logged as an error and is not restarted automatically. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
 
-**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
+**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: it is the number of dead letters still stored, and the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as they age out and `delta()` on it can miss a new one. Alert on the counter `kubeclaw_outbox_gave_up_total{outbox}` instead, which each coordinator increments when it marks a row given up (for `channel_outbound`, when a row becomes `failed` or `expired`) and which never falls; it counts per process since start, so use `increase()` or `rate()` (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
 
 **Reading the numbers.** Counters reset when the pod restarts (use `rate()` and `increase()`). `kubeclaw_turn_seconds` measures the execution of a turn from its start to its end and excludes the time it queued behind another turn of its conversation, which is `kubeclaw_turn_queue_depth`'s concern. All labels are fixed words or operator-chosen names, never content. The thresholds below are examples to adapt, not defaults shipped with KubeClaw; the right staleness bound depends on each loop's interval.
 
@@ -3115,8 +3196,9 @@ time() - kubeclaw_loop_last_success_timestamp_seconds{loop="scheduler"} > 600
 # EXAMPLE: an outbox is not draining (oldest undelivered row older than 5 minutes)
 kubeclaw_outbox_oldest_age_seconds > 300
 
-# EXAMPLE: dead letters (rows the outbox gave up on)
-kubeclaw_outbox_gave_up > 0
+# EXAMPLE: new dead letters (rows the outbox gave up on). Alert on the counter, not the gauge: the gauge shows the dead letters still stored
+# and falls as retention deletes finished rows (KUBECLAW_RETENTION_OUTBOX_DAYS, default 30), so delta() on it can miss a new one.
+increase(kubeclaw_outbox_gave_up_total[1h]) > 0
 
 # EXAMPLE: the database pool is saturated
 kubeclaw_db_pool_in_use_connections / kubeclaw_db_pool_max_connections > 0.9

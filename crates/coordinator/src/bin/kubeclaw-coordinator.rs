@@ -493,6 +493,11 @@ async fn run_server_inner(
         .context("running database migrations")?;
     kubeclaw_coordinator::db_metrics::set_pool(&pool);
     kubeclaw_coordinator::outbox_metrics::spawn_sampler(pool.clone(), kubeclaw_coordinator::outbox_metrics::SAMPLE_INTERVAL);
+    kubeclaw_coordinator::retention::spawn(
+        pool.clone(),
+        kubeclaw_coordinator::retention::RetentionSettings::from_config(&config),
+        config.retention_tick_secs,
+    );
     // Spec V3: the dedicated readiness checker (own one-connection pool, outside the main pool's limit) starts before any listener
     // serves; `/readyz` on the blob listener reads its state.
     let readiness = kubeclaw_coordinator::readiness::Readiness::new(kubeclaw_coordinator::readiness::CHECK_INTERVAL);

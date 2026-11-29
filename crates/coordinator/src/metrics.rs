@@ -22,6 +22,7 @@ pub fn render_all() -> String {
     crate::supervise::render(&mut out);
     crate::db_metrics::render(&mut out);
     crate::outbox_metrics::render(&mut out);
+    crate::retention::render(&mut out);
     crate::turn::metrics::render(&mut out);
     out
 }
@@ -85,6 +86,8 @@ mod tests {
             ("kubeclaw_outbox_backlog", "gauge"),
             ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
             ("kubeclaw_outbox_gave_up", "gauge"),
+            ("kubeclaw_outbox_gave_up_total", "counter"),
+            ("kubeclaw_retention_deleted_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turn_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),

@@ -41,6 +41,7 @@ const ALWAYS_ON_LOOPS: &[&str] = &[
     "task_event_worker",
     "readiness_checker",
     "outbox_sampler",
+    "retention",
 ];
 
 fn delete_ns(name: &str) {

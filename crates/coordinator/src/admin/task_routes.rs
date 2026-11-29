@@ -61,6 +61,7 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "result_is_error": row.result_is_error,
         "result_preview": row.result_preview,
         "result_filtered": row.result_filtered.as_str(),
+        "result_pruned_at": row.result_pruned_at.map(|t| t.to_rfc3339()),
         "nested_calls": row.nested_calls,
     })
 }
