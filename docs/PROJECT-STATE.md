@@ -123,12 +123,14 @@ Plus a follow-up that shaped the whole security design:
 | **Tool output defences** | Operator-managed tool output rules (redact or withhold literal or regex matches, `admin:tool_output_rules`, `/admin/tool-output-rules`, `kubeclaw-admin` CLI), applied at every tool-result path, a foreground output cap `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, audit rows and action-only metrics (`docs/specs/2026-11-29-v2-tool-output-rules.md`) | **Implemented on branch `feat/tool-output-rules`, NOT merged** (gate pending: `tool_output_rules` and the files mapped from the changed paths) |
 | **Runtime visibility** | Metrics for the turn loop and LLM calls, the Postgres pool, the background loops (alive, last success, pass results) and the six outbox backlogs; `KUBECLAW_DB_MAX_CONNECTIONS`; a database-aware `/readyz` readiness probe on 9001; opt-in broker metrics (`KUBECLAW_BROKER_METRICS_BIND`, `broker-metrics-ingress`) (`docs/specs/2026-11-29-v2-runtime-visibility.md`; INSTALL "Metrics"). Addresses the thin-metrics, shallow-readiness and fixed-pool gaps; no numbered risk covered them | **Implemented on branch `feat/runtime-visibility`, NOT merged** (gate pending: `runtime_visibility`, `install_render` and the files mapped from the changed paths) |
 | **Central admin authorization** | The admin listener's routes are declared in one access table (`kubeclaw_coordinator::admin::route_table()`, `admin/access.rs`: `Public`, `Authenticated` (optionally handler-enforced) or `Grant`) and one middleware authenticates and authorizes before any handler runs, so a route cannot exist without an access entry. Ordering change: on grant-gated routes 401/403 now precede body and query validation, and `/v1/approvals*` answers an unauthenticated malformed request 401; no change to who may do what. `docs_admin_api.rs` now checks ADMIN-API.md headings against the table in both directions (`docs/specs/2026-11-29-v2-central-admin-authz.md`) | **Implemented on branch `feat/central-admin-authz`, NOT merged** (programme/arch-review; gate pending: `admin_access_table`, `docs_admin_api` and the admin e2e files mapped from `crates/coordinator/src/admin/*`) |
+| **Retention** | An always-on `retention` loop (first pass 5 minutes after start, then hourly; 5000 rows per batch, at most 20 batches per class per pass) prunes operational rows: `authz_audit` (`KUBECLAW_RETENTION_AUDIT_DAYS`, default keep), finished rows of the lifecycle and task-event outboxes (`KUBECLAW_RETENTION_OUTBOX_DAYS`, **default 30 days, the one default that newly deletes data**), the raw result of undeliverable or refused tasks (`KUBECLAW_RETENTION_TASK_RESULT_DAYS`, default keep; `task.result_pruned_at`), finished agent runs (`KUBECLAW_RETENTION_AGENT_RUN_DAYS`, default keep) and unreferenced blobs older than 1 hour (every pass). Migration `0090`; counter `kubeclaw_retention_deleted_total{class}`. Conversation data is still kept until deleted or erased (risk 33 stays open); task rows are never deleted (risk 185 stays open for the shells); blobs still live in Postgres (`docs/specs/2026-11-29-v2-retention.md`; INSTALL "Retention") | **Implemented on branch `feat/retention` (programme/arch-review), NOT merged** (gate pending: `retention`, the full gate for migration `0090`) |
 
 ### Current numbers
 
 - **Tool output defences (`docs/specs/2026-11-29-v2-tool-output-rules.md`, branch `feat/tool-output-rules`, not yet merged):** highest migration `0088` (`tool_output_rule`, `task.result_filtered`); highest accepted risk 404 (next is 405); highest admin resource list gains `admin:tool_output_rules`. Gate numbers are recorded by the merge, not here.
 - **Runtime visibility (`docs/specs/2026-11-29-v2-runtime-visibility.md`, branch `feat/runtime-visibility`, not yet merged):** highest migration `0089` (`outbox_gave_up` index; no table change); no proto change; no new numbered risk. Gate numbers are recorded by the merge, not here.
 - **Central admin authorization (`docs/specs/2026-11-29-v2-central-admin-authz.md`, branch `feat/central-admin-authz`, not yet merged):** no migration, no proto change, no new numbered risk. Gate numbers are recorded by the merge, not here.
+- **Retention (`docs/specs/2026-11-29-v2-retention.md`, branch `feat/retention`, not yet merged):** highest migration `0090` (`task.result_pruned_at` and three partial indexes); no proto change; no new numbered risk. Gate numbers are recorded by the merge, not here.
 
 - **Latest merged gate (forgejo issues #1-#49, v2 @ `f6a5a52c`, 2026-10-14): 3692 workspace tests passed, 0 failed, 2 ignored; full e2e run green** after 4 test-only harness fixes (see the §2 row). The bullets below are historical.
 
@@ -2100,7 +2102,8 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      `(capability, external_id)` uniqueness must outlive the task, so terminal rows are never
      deleted by this cycle (a user delete cascades). `result_content` is nulled after delivery, but
      rows for `undeliverable` / `refused` results keep up to 16 MiB each until an operator removes
-     the user. No retention job exists.
+     the user. PARTLY ADDRESSED by the retention work (`feat/retention`): `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (default off) clears those
+     results after N days and sets `result_pruned_at`; the rows themselves are still never deleted, so the shell growth stays open.
 186. **A conversation that is busy for longer than 24 hours (or 50 backed-off attempts) loses the result.**
      The row becomes `undeliverable` and the channel gets one generic notice; the result stays in
      the row for `admin task get`. A conversation that is continuously busy starves its tasks'
@@ -2127,6 +2130,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
 191. **Audit volume.**
      Every admitted task-mode gateway call writes one extra `authz_audit` row (R9) on top of
      `authorize()`'s own, up to the per-task budget of 256 per task.
+     Audit growth can now be bounded with `KUBECLAW_RETENTION_AUDIT_DAYS` (`feat/retention`; default keeps everything).
 192. **A refused or undeliverable follow-up is silent to the user.**
      `refused` (access lost) deliberately sends no notice, and `undeliverable` for a vanished
      conversation or channel has no one to tell; only the audit rows and `task list --status` show
@@ -2157,6 +2161,7 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      therefore grows the table at the rate of its refused calls, with no retention job and no
      per-capability cap. The rows are small (no result) and are removed only with the user. An
      operator sees them as `cancelled` with `cancel_reason` `quota` / `task_limit`.
+     The retention work does not change this: task rows are still never deleted (no per-capability cap either).
 197. **`list_conversation_tasks` sorts the whole conversation.**
      `ORDER BY (status <> 'running'), created_at DESC` cannot use `task_conversation_idx`, and
      rows are permanent, so a conversation that has started many tasks sorts an ever-growing set
@@ -2492,7 +2497,7 @@ Accepted risks and follow-ups:
 - Guards do not see the output: `kubeclaw.on_tool_result` guards run on the raw Job result, not the preview or the file; a guard can only suppress the whole output by withholding or replacing the result. Do not enable `reporting` for a tool whose output a policy capability must review. `on_task_complete` sees only the result text.
 - Chunk bytes live in Postgres: worst case `KUBECLAW_BACKGROUND_JOBS_MAX` x cap staged (1 GiB at defaults), plus finished outputs awaiting delivery; there is no global staged cap.
 - Finish memory is two to three times the cap per finish, with two output permits (192 MiB at the default cap, 384 MiB at 64 MiB).
-- Orphan reclaim is opportunistic: the blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed only by a later adapter blob upload after the 1 hour grace.
+- Orphan reclaim: the blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed after the 1 hour grace by the hourly retention pass (`feat/retention`) or a later adapter blob upload, whichever comes first.
 - Delivery failures lose the file for the user, not for the conversation: after the flip the blob is bound (the handle works) even if the channel never got the ref.
 - Text only, one output per task; binary output is not supported.
 - `self` is a reserved capability task external id; a capability task already stored with it loses its `complete` / `delegation` routes (none known).

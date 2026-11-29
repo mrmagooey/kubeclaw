@@ -842,11 +842,11 @@ Grant `admin:schedules`, admin. Cancels the schedule.
 
 ### GET /admin/tasks
 
-Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`) and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)).
+Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`), `result_pruned_at` (`null`, or the time the retention loop cleared the result of an `undeliverable` or `refused` task, see INSTALL "Retention") and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)).
 
 ### GET /admin/tasks/:id
 
-Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key. Both views carry `result_filtered` (`none`, `redacted` or `withheld`): whether a [tool output rule](#tool-output-rules) changed the result when it was stored. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
+Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key and `result_pruned_at`: once `KUBECLAW_RETENTION_TASK_RESULT_DAYS` has cleared a result, `result_content` is absent and `result_pruned_at` is set, while `result_preview` and the rest of the row remain. Both views carry `result_filtered` (`none`, `redacted` or `withheld`): whether a [tool output rule](#tool-output-rules) changed the result when it was stored. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
 ### DELETE /admin/tasks/:id
 
