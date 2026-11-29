@@ -115,6 +115,40 @@ pub fn is_shutting_down() -> bool {
     SHUTTING_DOWN.load(Ordering::SeqCst) || SHUTDOWN.get().is_some_and(|s| s.is_triggered())
 }
 
+/// What one observation of a repeatedly checked thing changed about its failure episode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// It was fine (or never checked) and just failed: log once, with the error.
+    Failed,
+    /// It was failing and just succeeded: log once.
+    Recovered,
+    /// Nothing changed: log nothing (the failure is still going on, or all is well).
+    Unchanged,
+}
+
+/// Tracks one thing's failure episodes so a loop logs on transitions only (one warn when it starts failing, one info when it
+/// recovers) instead of once per pass for as long as, say, the database is down.
+#[derive(Debug, Default)]
+pub struct FailureEpisode {
+    failing: bool,
+}
+
+impl FailureEpisode {
+    pub fn observe(&mut self, failed: bool) -> Transition {
+        match (self.failing, failed) {
+            (false, true) => {
+                self.failing = true;
+                Transition::Failed
+            }
+            (true, false) => {
+                self.failing = false;
+                Transition::Recovered
+            }
+            _ => Transition::Unchanged,
+        }
+    }
+}
+
 /// A loop's reporting handle (cheap to clone).
 #[derive(Debug, Clone, Copy)]
 pub struct LoopHandle {
@@ -259,6 +293,14 @@ mod tests {
             (1, 2, 1)
         );
         assert!(LAST_SUCCESS.with(&["t_counting"]).get() > 1.6e9);
+    }
+
+    #[test]
+    fn a_failure_episode_reports_only_its_start_and_its_end() {
+        let mut e = FailureEpisode::default();
+        let seen: Vec<_> = [false, true, true, true, false, false, true].map(|f| e.observe(f)).into();
+        use Transition::*;
+        assert_eq!(seen, [Unchanged, Failed, Unchanged, Unchanged, Recovered, Unchanged, Failed]);
     }
 
     #[tokio::test]

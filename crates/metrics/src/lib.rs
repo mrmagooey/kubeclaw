@@ -329,7 +329,11 @@ impl Histogram {
             }),
         }
     }
+    /// Records one observation. NaN is ignored: it belongs to no bucket and would poison `_sum` for the life of the process.
     pub fn observe(&self, v: f64) {
+        if v.is_nan() {
+            return;
+        }
         let mut g = lock(&self.inner);
         if g.counts.is_empty() {
             g.counts = vec![0; self.bounds.len() + 1];
@@ -363,6 +367,16 @@ mod tests {
 
     static C: Counter = Counter::new("c_total", "A counter.");
     static CV: CounterVec = CounterVec::new("cv_total", "Vec.", &["a", "b"]);
+
+    #[test]
+    fn histogram_ignores_nan() {
+        let h = Histogram::new("h_nan", "h", &[1.0]);
+        h.observe(f64::NAN);
+        h.observe(0.5);
+        let mut s = String::new();
+        h.render(&mut s);
+        assert!(s.contains("h_nan_count 1\n") && s.contains("h_nan_sum 0.5\n"), "{s}");
+    }
 
     #[test]
     fn counter_gauge_basics() {

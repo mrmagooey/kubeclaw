@@ -8,7 +8,8 @@
 //!
 //! A failed query keeps that outbox's previous values and fails the pass.
 
-use crate::supervise::{self, PassResult};
+use crate::supervise::{self, FailureEpisode, PassResult, Transition};
+use std::collections::BTreeMap;
 use kubeclaw_metrics::GaugeVec;
 use kubeclaw_store::Backlog;
 use sqlx::PgPool;
@@ -51,9 +52,9 @@ fn record(outbox: &str, b: &Backlog) {
     }
 }
 
-/// One pass: every outbox is sampled even when an earlier one fails. Returns the outboxes whose query failed (their gauges keep the
-/// previous values).
-pub async fn sample_once(pool: &PgPool) -> Vec<&'static str> {
+/// One pass: every outbox is sampled even when an earlier one fails. Returns the outboxes whose query failed with the error text
+/// (their gauges keep the previous values). It logs nothing: [`spawn_sampler`] logs failure episodes.
+pub async fn sample_once(pool: &PgPool) -> Vec<(&'static str, String)> {
     use kubeclaw_store as s;
     let results = [
         ("channel_outbound", s::channel_outbound::backlog(pool).await),
@@ -67,13 +68,27 @@ pub async fn sample_once(pool: &PgPool) -> Vec<&'static str> {
     for (name, r) in results {
         match r {
             Ok(b) => record(name, &b),
-            Err(e) => {
-                tracing::warn!(outbox = name, error = %e, "outbox backlog sample failed");
-                failed.push(name);
-            }
+            Err(e) => failed.push((name, e.to_string())),
         }
     }
     failed
+}
+
+/// Folds one pass's failures into the per-outbox episodes: the outboxes whose episode started or ended, with their error text (empty
+/// on recovery). An outbox that keeps failing, or keeps working, is not listed.
+fn transitions(
+    episodes: &mut BTreeMap<&'static str, FailureEpisode>,
+    failed: &[(&'static str, String)],
+) -> Vec<(&'static str, Transition, String)> {
+    let mut out = Vec::new();
+    for outbox in OUTBOXES {
+        let error = failed.iter().find(|(n, _)| n == outbox).map(|(_, e)| e.as_str());
+        let t = episodes.entry(outbox).or_default().observe(error.is_some());
+        if t != Transition::Unchanged {
+            out.push((*outbox, t, error.unwrap_or("").to_string()));
+        }
+    }
+    out
 }
 
 /// Starts the `outbox_sampler` loop: a first sample immediately, then one every `interval`.
@@ -81,9 +96,17 @@ pub fn spawn_sampler(pool: PgPool, interval: Duration) -> tokio::task::JoinHandl
     supervise::spawn_loop("outbox_sampler", |handle| async move {
         let mut tick = tokio::time::interval(interval);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut episodes: BTreeMap<&'static str, FailureEpisode> = BTreeMap::new();
         loop {
             tick.tick().await;
             let failed = sample_once(&pool).await;
+            for (outbox, t, error) in transitions(&mut episodes, &failed) {
+                match t {
+                    Transition::Failed => tracing::warn!(outbox, error = %error, "outbox backlog sample failed; its gauges keep their last values"),
+                    Transition::Recovered => tracing::info!(outbox, "outbox backlog sampling recovered"),
+                    Transition::Unchanged => {}
+                }
+            }
             handle.pass(if failed.is_empty() {
                 PassResult::Ok
             } else {
@@ -156,6 +179,26 @@ mod tests {
             !out.contains("kubeclaw_outbox_gave_up{outbox=\"hook_notice\"}"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn failures_log_per_outbox_on_transitions_only() {
+        let mut ep = BTreeMap::new();
+        let fail = |names: &[&'static str]| names.iter().map(|n| (*n, format!("{n} boom"))).collect::<Vec<_>>();
+        assert!(transitions(&mut ep, &[]).is_empty());
+        let t = transitions(&mut ep, &fail(&["lifecycle", "hook_notice"]));
+        assert_eq!(
+            t,
+            [("lifecycle", Transition::Failed, "lifecycle boom".into()), ("hook_notice", Transition::Failed, "hook_notice boom".into())]
+        );
+        assert!(transitions(&mut ep, &fail(&["lifecycle", "hook_notice"])).is_empty(), "nothing while it persists");
+        // One recovers, another starts failing.
+        let t = transitions(&mut ep, &fail(&["hook_notice", "task_event"]));
+        assert_eq!(
+            t,
+            [("lifecycle", Transition::Recovered, String::new()), ("task_event", Transition::Failed, "task_event boom".into())]
+        );
+        assert!(transitions(&mut ep, &[]).iter().all(|(_, t, _)| *t == Transition::Recovered));
     }
 
     #[test]

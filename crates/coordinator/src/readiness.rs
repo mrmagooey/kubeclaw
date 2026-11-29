@@ -94,28 +94,40 @@ pub fn spawn_checker(
         |handle| async move {
             let mut tick = tokio::time::interval(readiness.interval());
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut episode = supervise::FailureEpisode::default();
             loop {
                 tick.tick().await;
                 let ping =
                     tokio::time::timeout(CHECK_TIMEOUT, sqlx::query("SELECT 1").execute(&pool))
                         .await;
-                match ping {
-                    Ok(Ok(_)) => {
-                        readiness.record_success(Instant::now());
-                        handle.pass(PassResult::Ok);
-                    }
-                    other => {
-                        match other {
-                            Ok(Err(e)) => tracing::warn!(error = %e, "readiness check failed"),
-                            _ => tracing::warn!("readiness check timed out"),
-                        }
-                        readiness.record_failure(Instant::now());
-                        handle.pass(PassResult::Failed);
-                    }
+                let error = match &ping {
+                    Ok(Ok(_)) => None,
+                    Ok(Err(e)) => Some(e.to_string()),
+                    Err(_) => Some("timed out".to_string()),
+                };
+                log_transition(episode.observe(error.is_some()), error.as_deref());
+                if error.is_none() {
+                    readiness.record_success(Instant::now());
+                    handle.pass(PassResult::Ok);
+                } else {
+                    readiness.record_failure(Instant::now());
+                    handle.pass(PassResult::Failed);
                 }
             }
         },
     ))
+}
+
+/// One warn when the database checks start failing (with the error), one info when they recover; nothing in between, so a database
+/// that stays down logs once rather than every interval.
+fn log_transition(t: supervise::Transition, error: Option<&str>) {
+    match t {
+        supervise::Transition::Failed => {
+            tracing::warn!(error = error.unwrap_or(""), "readiness check failed; the pod stays unready until the database answers");
+        }
+        supervise::Transition::Recovered => tracing::info!("readiness check recovered"),
+        supervise::Transition::Unchanged => {}
+    }
 }
 
 #[cfg(test)]
