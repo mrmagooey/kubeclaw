@@ -113,6 +113,25 @@ async fn direct_insert_applies_within_the_refresh() {
 }
 
 #[tokio::test]
+async fn failed_refreshes_are_counted_and_keep_the_rules() {
+    use kubeclaw_coordinator::output_rules::metrics;
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    store::put(&pool, &new_rule("a", "SECRET", &["t"])).await.unwrap();
+    let rules = OutputRules::load(&pool, Duration::from_secs(2)).await.unwrap();
+    rules.spawn_refresher(pool.clone(), Duration::from_millis(30));
+    // Healthy ticks (nothing changed) count nothing: the other tests of this binary never fail a refresh.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let healthy = metrics::refresh_failures_total();
+    pool.close().await;
+    // Four failed ticks pass the error threshold; the counter is one per failed refresh.
+    assert!(until(Duration::from_secs(3), || metrics::refresh_failures_total() >= healthy + 4).await, "{}", metrics::refresh_failures_total());
+    assert_eq!(run(&rules, "a SECRET b", "t").await, (Filtered::Redacted, "a [redacted] b".to_string()), "the last good rules stay");
+    let text = metrics::render();
+    assert!(text.contains("# TYPE kubeclaw_tool_output_rule_refresh_failures_total counter\n"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("kubeclaw_tool_output_rule_refresh_failures_total ") && !l.contains('{')), "no labels: {text}");
+}
+
+#[tokio::test]
 async fn refresher_stops_when_the_handle_is_dropped() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let rules = OutputRules::load(&pool, Duration::from_secs(2)).await.unwrap();

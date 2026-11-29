@@ -9,6 +9,7 @@ static HITS_REDACT: AtomicU64 = AtomicU64::new(0);
 static HITS_WITHHOLD: AtomicU64 = AtomicU64::new(0);
 static OVERRUNS: AtomicU64 = AtomicU64::new(0);
 static BUILD_ERRORS: AtomicU64 = AtomicU64::new(0);
+static REFRESH_FAILURES: AtomicU64 = AtomicU64::new(0);
 
 /// One hit rule in one filter pass. `action` is `redact` or `withhold`.
 pub(crate) fn record_hit(withhold: bool) {
@@ -24,6 +25,16 @@ pub(crate) fn record_overrun() {
 /// One stored rule that could not be compiled into a snapshot (it became a synthetic withhold).
 pub(crate) fn record_build_error() {
     BUILD_ERRORS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// One refresh of the stored rules that failed (the fingerprint or the rows could not be read, or the reload failed).
+pub(crate) fn record_refresh_failure() {
+    REFRESH_FAILURES.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `kubeclaw_tool_output_rule_refresh_failures_total`.
+pub fn refresh_failures_total() -> u64 {
+    REFRESH_FAILURES.load(Ordering::Relaxed)
 }
 
 /// `kubeclaw_tool_output_rule_hits_total` for one action (`redact` or `withhold`).
@@ -45,7 +56,7 @@ pub fn build_errors_total() -> u64 {
     BUILD_ERRORS.load(Ordering::Relaxed)
 }
 
-/// The Prometheus text of the three families; `# HELP` and `# TYPE` are always present.
+/// The Prometheus text of the four families; `# HELP` and `# TYPE` are always present.
 pub fn render() -> String {
     let mut out = String::new();
     out.push_str("# HELP kubeclaw_tool_output_rule_hits_total Output rules that hit a tool result, one per rule per filter pass, by the rule's action.\n");
@@ -59,6 +70,9 @@ pub fn render() -> String {
     out.push_str("# HELP kubeclaw_tool_output_rule_build_errors_total Stored output rules that could not be compiled and withhold their tools instead.\n");
     out.push_str("# TYPE kubeclaw_tool_output_rule_build_errors_total counter\n");
     out.push_str(&format!("kubeclaw_tool_output_rule_build_errors_total {}\n", build_errors_total()));
+    out.push_str("# HELP kubeclaw_tool_output_rule_refresh_failures_total Refreshes of the stored output rules that failed; the replica keeps its last good rules.\n");
+    out.push_str("# TYPE kubeclaw_tool_output_rule_refresh_failures_total counter\n");
+    out.push_str(&format!("kubeclaw_tool_output_rule_refresh_failures_total {}\n", refresh_failures_total()));
     out
 }
 
@@ -75,6 +89,7 @@ mod tests {
             "kubeclaw_tool_output_rule_hits_total",
             "kubeclaw_tool_output_scan_overruns_total",
             "kubeclaw_tool_output_rule_build_errors_total",
+            "kubeclaw_tool_output_rule_refresh_failures_total",
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{text}");
             assert!(text.contains(&format!("# TYPE {name} counter\n")), "{text}");

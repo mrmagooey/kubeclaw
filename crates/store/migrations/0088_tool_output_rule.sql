@@ -12,6 +12,9 @@ CREATE TABLE tool_output_rule (
     updated_at    TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- The column first (a constant default, no table rewrite), then the CHECK added NOT VALID and validated separately, so the large `task`
+-- table is not scanned under the ACCESS EXCLUSIVE lock of the ALTER. The constraint name is the one an inline CHECK would get.
+ALTER TABLE task ADD COLUMN result_filtered TEXT NOT NULL DEFAULT 'none';
 ALTER TABLE task
-    ADD COLUMN result_filtered TEXT NOT NULL DEFAULT 'none'
-    CHECK (result_filtered IN ('none', 'redacted', 'withheld'));
+    ADD CONSTRAINT task_result_filtered_check CHECK (result_filtered IN ('none', 'redacted', 'withheld')) NOT VALID;
+ALTER TABLE task VALIDATE CONSTRAINT task_result_filtered_check;

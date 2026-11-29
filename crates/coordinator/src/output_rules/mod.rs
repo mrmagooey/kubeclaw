@@ -29,6 +29,9 @@ pub const WITHHELD: &str = "tool output withheld";
 /// How often the refresher looks at the stored rows' fingerprint.
 pub const REFRESH_EVERY: Duration = Duration::from_secs(5);
 
+/// Consecutive failed refreshes after which the log line is an error rather than a warning.
+const REFRESH_ERROR_AFTER: u32 = 3;
+
 /// What the rules did to a result. Ordered: `None < Redacted < Withheld`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, PartialOrd, Ord)]
 pub enum Filtered {
@@ -175,32 +178,42 @@ impl OutputRules {
         self.rule_hits.lock().unwrap_or_else(|p| p.into_inner()).retain(|name, _| names.contains(name));
     }
 
-    /// Starts the periodic refresh. It reloads only when the stored rows' fingerprint differs from the installed snapshot's, logs a
-    /// failed read at warn (no rule data) and keeps the old snapshot. It holds a `Weak` and stops when the handle is dropped.
+    /// Starts the periodic refresh. It reloads only when the stored rows' fingerprint differs from the installed snapshot's, counts a
+    /// failed read in `kubeclaw_tool_output_rule_refresh_failures_total` (no labels), logs it at warn (at error from the third
+    /// consecutive failure; no rule data either way) and keeps the old snapshot. It holds a `Weak` and stops when the handle is dropped.
     pub fn spawn_refresher(self: &Arc<Self>, pool: sqlx::PgPool, every: Duration) {
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            let mut consecutive_failures = 0u32;
             loop {
                 tick.tick().await;
                 let Some(this) = weak.upgrade() else { break };
-                let fingerprint = match kubeclaw_store::tool_output_rule::fingerprint(&pool).await {
-                    Ok(fp) => fp,
+                match this.refresh_once(&pool).await {
+                    Ok(()) => consecutive_failures = 0,
                     Err(e) => {
-                        tracing::warn!(error = %e, "tool output rule refresh could not read the stored rules; keeping the current ones");
-                        continue;
+                        consecutive_failures = consecutive_failures.saturating_add(1);
+                        metrics::record_refresh_failure();
+                        if consecutive_failures >= REFRESH_ERROR_AFTER {
+                            tracing::error!(error = %e, failures = consecutive_failures, "tool output rule refresh keeps failing; this replica is running on stale rules");
+                        } else {
+                            tracing::warn!(error = %e, "tool output rule refresh failed; keeping the current rules");
+                        }
                     }
-                };
-                let known = this.last_fingerprint.lock().unwrap_or_else(|p| p.into_inner()).clone();
-                if known.as_deref() == Some(fingerprint.as_str()) {
-                    continue;
-                }
-                if let Err(e) = this.reload(&pool).await {
-                    tracing::warn!(error = %e, "tool output rule refresh failed; keeping the current rules");
                 }
             }
         });
+    }
+
+    /// One refresher tick: reloads when the stored fingerprint differs from the installed one. An `Err` keeps the current snapshot.
+    pub(crate) async fn refresh_once(&self, pool: &sqlx::PgPool) -> anyhow::Result<()> {
+        let fingerprint = kubeclaw_store::tool_output_rule::fingerprint(pool).await?;
+        let known = self.last_fingerprint.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if known.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(());
+        }
+        self.reload(pool).await
     }
 
     /// Applies the rules to one tool result. Owns the value: with no hit it comes back untouched. A rule applies to `tool` when it
