@@ -34,6 +34,8 @@ enum Field {
     Text,
     /// `{"type":"resource","resource":{"text"}}` without a `blob`: model-visible text exactly like a text block (`turn/rich.rs`).
     ResourceText,
+    /// `{"type":"resource","resource":{"uri"}}` of a text resource: the user-visible attachment filename (`name_hint` in `turn/rich.rs`).
+    ResourceUri,
     /// `{"type":"resource_link","uri"}`: the model sees `[link: <uri>]`.
     LinkUri,
     /// `{"type":"resource_link","title"}`: staged for the user as the link title.
@@ -42,19 +44,31 @@ enum Field {
     LinkName,
 }
 
-const FIELDS: [Field; 5] = [Field::Text, Field::ResourceText, Field::LinkUri, Field::LinkTitle, Field::LinkName];
+const FIELDS: [Field; 6] = [Field::Text, Field::ResourceText, Field::ResourceUri, Field::LinkUri, Field::LinkTitle, Field::LinkName];
+
+/// The resource of a text resource block: binary exactly when `blob` is a string (`turn/rich.rs`), so a null or non-string `blob` is
+/// still rendered, and therefore scanned, as text.
+fn text_resource(block: &Value) -> Option<&Value> {
+    let res = block.get("resource")?;
+    if res.get("blob").and_then(Value::as_str).is_some() {
+        return None;
+    }
+    Some(res)
+}
 
 fn field_slot(block: &Value, field: Field) -> Option<&Value> {
     let ty = block.get("type").and_then(Value::as_str);
     let slot = match (field, ty) {
         (Field::Text, Some("text")) => block.get("text"),
         (Field::ResourceText, Some("resource")) => {
-            let res = block.get("resource")?;
-            // A blob resource is binary: exempt, as is any resource that also carries a blob.
-            if res.get("blob").is_some() {
-                return None;
-            }
-            res.get("text")
+            // A string `blob` makes the resource binary: exempt.
+            text_resource(block)?.get("text")
+        }
+        (Field::ResourceUri, Some("resource")) => {
+            let res = text_resource(block)?;
+            // Only a resource rendered as text (`text` is a string) names an attachment.
+            res.get("text").filter(|t| t.is_string())?;
+            res.get("uri")
         }
         (Field::LinkUri, Some("resource_link")) => block.get("uri"),
         (Field::LinkTitle, Some("resource_link")) => block.get("title"),
@@ -72,6 +86,7 @@ fn set_field(block: &mut Value, field: Field, text: String) {
     let slot = match field {
         Field::Text => block.get_mut("text"),
         Field::ResourceText => block.get_mut("resource").and_then(|r| r.get_mut("text")),
+        Field::ResourceUri => block.get_mut("resource").and_then(|r| r.get_mut("uri")),
         Field::LinkUri => block.get_mut("uri"),
         Field::LinkTitle => block.get_mut("title"),
         Field::LinkName => block.get_mut("name"),

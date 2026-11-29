@@ -527,3 +527,52 @@ async fn a_set_too_large_withholds_every_regex_rule() {
     let a = plain(&rules, "harmless").await;
     assert_eq!(a.filtered, Filtered::Withheld, "fail closed");
 }
+
+fn odd_blob_resources() -> Vec<Value> {
+    [json!(null), json!(5), json!({})]
+        .into_iter()
+        .map(|blob| json!({"type": "resource", "resource": {"uri": "file:///x", "text": "has SECRET", "blob": blob}}))
+        .collect()
+}
+
+#[tokio::test]
+async fn non_string_blob_resource_is_scanned_as_text() {
+    for res in odd_blob_resources() {
+        let rules = handle(vec![lit("l", "SECRET", None)]);
+        let a = rules.apply(mcp(json!([res.clone()])), Shape::McpResult, Some("t")).await;
+        assert_eq!(a.filtered, Filtered::Redacted, "{res}");
+        let mut want = res.clone();
+        want["resource"]["text"] = json!("has [redacted]");
+        assert_eq!(a.value, mcp(json!([want])));
+
+        let rules = handle(vec![rule("w", "literal", "SECRET", "withhold", &["*"], None, "keep")]);
+        let a = rules.apply(mcp(json!([res.clone()])), Shape::McpResult, Some("t")).await;
+        assert_eq!(a.filtered, Filtered::Withheld, "{res}");
+
+        let rules = handle(vec![rule("d", "literal", "SECRET", "redact", &["*"], None, "drop")]);
+        let a = rules.apply(mcp(json!([res.clone()])), Shape::McpResult, Some("t")).await;
+        assert_eq!(a.value["content"].as_array().unwrap().len(), 1, "{res}");
+    }
+}
+
+#[tokio::test]
+async fn string_blob_resource_with_text_stays_exempt() {
+    let rules = handle(vec![lit("l", "SECRET", None)]);
+    let res = json!({"type": "resource", "resource": {"uri": "file:///x/SECRET", "text": "SECRET", "blob": "AAAA"}});
+    let a = rules.apply(mcp(json!([res.clone()])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::None);
+    assert_eq!(a.value, mcp(json!([res])));
+}
+
+#[tokio::test]
+async fn text_resource_uri_is_scanned() {
+    let res = json!({"type": "resource", "resource": {"uri": "file:///x/SECRET.txt", "text": "fine"}});
+    let rules = handle(vec![lit("l", "SECRET", None)]);
+    let a = rules.apply(mcp(json!([res.clone()])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::Redacted);
+    assert_eq!(a.value, mcp(json!([{"type": "resource", "resource": {"uri": "file:///x/[redacted].txt", "text": "fine"}}])));
+
+    let rules = handle(vec![rule("w", "literal", "SECRET", "withhold", &["*"], None, "keep")]);
+    let a = rules.apply(mcp(json!([res])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::Withheld);
+}

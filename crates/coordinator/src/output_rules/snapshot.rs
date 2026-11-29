@@ -80,6 +80,9 @@ impl Snapshot {
 
 impl Snapshot {
     /// One synthetic withhold rule over every tool: what an unwired handle uses so that a missing wiring fails closed.
+    ///
+    /// The synthetic rule fires on every non-empty text unit; a result with only non-text blocks (images, blobs) is not withheld,
+    /// consistent with "non-text never matches".
     pub(crate) fn withhold_all() -> Snapshot {
         let mut snap = Snapshot::empty();
         snap.rules.push(CompiledRule {
