@@ -2354,6 +2354,14 @@ patches:
       kind: NetworkPolicy
       metadata:
         name: unused
+  # The coordinator's egress rule 0 admitted app=postgres pods; point it at the server instead (use your server's address).
+  - target: {kind: NetworkPolicy, name: coordinator-egress}
+    patch: |-
+      - op: replace
+        path: /spec/egress/0/to
+        value:
+          - ipBlock:
+              cidr: 192.0.2.10/32
 "#;
 
 #[test]
@@ -2375,4 +2383,10 @@ fn an_external_postgres_overlay_deletes_every_bundled_postgres_object_and_keeps_
     assert!(!rendered.contains("claimName: postgres-data"), "no dangling reference to the deleted claim");
     // The coordinator still reads its database URL from the operator's Secret.
     assert!(rendered.contains("name: postgres-credentials"), "{rendered}");
+    // Rule 0 of coordinator-egress now names the server's address, not the bundled pods, and the other rules are untouched.
+    let egress = doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("coordinator-egress");
+    let first_rule = egress.split("  egress:\n").nth(1).expect("egress rules").split("\n  - ").next().unwrap_or("");
+    assert!(first_rule.contains("cidr: 192.0.2.10/32"), "rule 0 must be the ipBlock:\n{egress}");
+    assert!(!first_rule.contains("app: postgres"), "rule 0 must no longer select the bundled pods:\n{egress}");
+    assert!(egress.contains("port: 5432"), "the port stays 5432:\n{egress}");
 }
