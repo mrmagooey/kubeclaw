@@ -326,9 +326,9 @@ async fn put_replaces_an_existing_tool_and_reports_200_not_201() {
 
 /// R5: each per-kind grant gates its own kind and not the others; `admin:*`
 /// gates all three. Mutation that must make this fail: change
-/// `require_admin_grant(..., "admin:tools")` in `put_capability_route` (or
-/// any other kind's handler) to check `"admin:tools"` instead of its own
-/// kind's grant string.
+/// the `Access::Grant` entry of `PUT /admin/registry/capabilities/:name` (or
+/// any other kind's route) in the admin access table to `"admin:tools"`
+/// instead of its own kind's grant string.
 #[tokio::test]
 async fn each_per_kind_grant_gates_only_its_own_kind_and_admin_star_gates_all_three() {
     let (pool, _c) = test_pool().await;
@@ -1295,9 +1295,9 @@ fn channel_json(type_: &str) -> serde_json::Value {
 /// R5, the gap `each_per_kind_grant_gates_only_its_own_kind_and_admin_star_
 /// gates_all_three` above leaves open: that test only exercises the three
 /// PUT routes. GET-single, LIST and DELETE (9 routes total: 3 kinds x 3
-/// route shapes) call `require_admin_grant` too, but nothing proved it --
-/// deleting that call from any one of them would have passed every test in
-/// this file until now, because every read/delete test seeds a principal
+/// route shapes) are gated by the access table too, but nothing proved it --
+/// dropping or changing the `Access::Grant` entry of any one of them would
+/// have passed every test in this file until now, because every read/delete test seeds a principal
 /// holding the matching grant and never tries a wrong one.
 ///
 /// Table-driven over the 3 kinds: for each, a principal holding only a
@@ -1308,11 +1308,9 @@ fn channel_json(type_: &str) -> serde_json::Value {
 /// consumes the fixture row; the 403 attempt is checked first (row must
 /// still exist), then the 204 attempt actually removes it.
 ///
-/// Mutation-verified directly against the handlers (not just described
-/// here): temporarily deleting the `require_admin_grant` call from
-/// `get_tool_route`, from `list_capabilities_route`, and from
-/// `delete_channel_route` each made this test fail (see the implementation
-/// report for the exact failing assertions).
+/// Mutation this guards against: changing the `Access::Grant` entry of
+/// `GET /admin/registry/tools/:name`, `GET /admin/registry/capabilities`
+/// or `DELETE /admin/registry/channels/:name` in the admin access table.
 #[tokio::test]
 async fn read_list_and_delete_routes_each_require_their_own_kinds_grant_not_a_different_kinds() {
     let (pool, _c) = test_pool().await;

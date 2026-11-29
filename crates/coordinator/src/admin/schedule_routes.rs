@@ -116,7 +116,7 @@ pub async fn get_schedule_route(
 
 /// Soft cancel, idempotent. The audit trail is one `info` line naming the
 /// operator (the existing admin-mutation mechanism), the `authz_audit` row
-/// `require_admin_grant` writes, and the durable `cancelled_by =
+/// the access middleware's grant check writes, and the durable `cancelled_by =
 /// 'admin:<operator>'` the store records.
 pub async fn cancel_schedule_route(
     State(state): State<Arc<AdminState>>,

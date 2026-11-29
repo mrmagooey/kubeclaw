@@ -12,7 +12,7 @@
 //!
 //! No escalation/dominance check: same ruling as piece A's tunnel route
 //! (this route names no target principal to dominate), gated purely by
-//! `require_admin_grant(.., "admin:channel_tokens")`.
+//! its `Access::Grant` entry on `admin:channel_tokens` in the admin access table.
 
 use std::collections::HashSet;
 use std::sync::Arc;

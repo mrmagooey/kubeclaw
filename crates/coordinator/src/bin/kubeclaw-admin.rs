@@ -2281,7 +2281,7 @@ fn output_credential(credential: &str, out: &CredentialOutArg) -> anyhow::Result
 /// can carry a body too: the shared escalation guard (A9/A10, `admin::
 /// escalation::not_dominated`) reports the exact missing grant as text
 /// (e.g. "actor does not hold invoke tool:y"), distinct from a bare missing-
-/// admin-grant 403 (`require_admin_grant`), which carries no body at all.
+/// admin-grant 403 (the access middleware's), which carries no body at all.
 /// Showing the body when present, and falling back to a generic message
 /// when it is empty, surfaces the escalation reason to the operator without
 /// inventing text the server never sent.

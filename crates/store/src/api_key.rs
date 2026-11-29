@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// Every admin API key starts with this; `authenticated_principal` branches on it.
+/// Every admin API key starts with this; admin authentication (`authenticated_principal_with_kind`) branches on it.
 pub const KEY_PREFIX: &str = "kcak_";
 /// Characters of the random part kept for display.
 const DISPLAY_PREFIX_LEN: usize = 8;

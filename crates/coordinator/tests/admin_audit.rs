@@ -176,7 +176,7 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     let client = reqwest::Client::new();
     let token = login(&client, addr, "audit-admin-1", "correct-horse-battery-1").await;
 
-    // Note: `require_admin_grant` itself calls `authorize()` for the
+    // Note: the access middleware (`admin::access::enforce`) calls `authorize()` for the
     // caller's own `admin:audit` grant -- same as every other admin route
     // -- so EVERY call this test makes to the route below writes its own
     // `resource = "admin:audit"` row too. Every assertion in this test

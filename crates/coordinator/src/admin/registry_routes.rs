@@ -1,10 +1,11 @@
 //! `PUT|GET|DELETE /admin/registry/{tools,capabilities,channels}/:name` and
 //! `GET /admin/registry/{tools,capabilities,channels}` (spec R1/R9). Each
-//! handler: authenticate, per-kind grant check (R5), schema validation then
-//! semantic checks (R3), write via `kubeclaw_store::registry`, a structured
-//! log line (R8/R2). Sibling submodule of `admin::mod` -- reaches its
-//! private `authenticated_principal`/`require_admin_grant` directly, the
-//! same way `link_identity_route` does today from inside `mod.rs` itself.
+//! handler: schema validation then semantic checks (R3), write via
+//! `kubeclaw_store::registry`, a structured log line (R8/R2). Authentication
+//! and the per-kind grant check (R5) are the route's `Access::Grant` entry in
+//! the admin access table (`admin::access`), enforced by the middleware before
+//! the handler runs; the handler only makes the second checks that depend on the
+//! manifest (the mandatory-scope `admin:roles` check, the volume-class check).
 
 use std::sync::Arc;
 

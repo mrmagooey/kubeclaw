@@ -565,10 +565,9 @@ async fn unlink_identity_target_guard_refuses_unlink_from_a_more_privileged_user
 /// dominated target) succeeds. Covers LIST, CREATE, set-password, link,
 /// unlink -- unlink runs last since it consumes the link the test creates.
 ///
-/// Mutation-verified directly against the handlers: temporarily removing
-/// the `require_admin_grant` call from `create_user_route` and, separately,
-/// from `set_password_route`, each made this test fail (see the
-/// implementation report for the exact failing lines).
+/// Mutation this guards against: changing the `Access::Grant` entry of
+/// `POST /admin/users` or `POST /admin/users/:username/password` in the
+/// admin access table (router registration) to a different kind.
 #[tokio::test]
 async fn each_user_route_requires_admin_users_not_a_different_kind() {
     let (pool, _c) = test_pool().await;

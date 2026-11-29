@@ -7,7 +7,7 @@
 //! No escalation guard here (unlike `role_routes.rs`/`binding_routes.rs`):
 //! a quota bucket bounds resource consumption, it grants no permission, so
 //! there is nothing for `admin:quota` to dominate or be dominated by --
-//! `require_admin_grant` is the whole authorization story for this route.
+//! the route's `admin:quota` grant (its access-table entry) is the whole authorization story.
 //!
 //! `subject.user = "anonymous"` is not special-cased: it resolves through
 //! the exact same `"user"` table lookup as any other username (the

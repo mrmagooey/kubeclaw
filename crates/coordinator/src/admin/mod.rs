@@ -225,7 +225,7 @@ struct Session {
     /// Postgres `TIMESTAMPTZ`, so a second, wall-clock timestamp is needed
     /// to compare against `"user".status_changed_at`. This is the field
     /// that makes `enable` not silently resurrect a session issued before
-    /// the principal was disabled: `authenticated_principal` refuses any
+    /// the principal was disabled: `authenticated_principal_with_kind` refuses any
     /// session whose `issued_at` predates the principal's most recent
     /// status transition, disable or enable either way.
     ///
@@ -271,7 +271,7 @@ impl SessionStore {
     /// than the coordinator's wall clock -- see `Session::issued_at`'s doc
     /// comment for why. One extra query per login only: `/authenticate` is
     /// a rare, human-driven operation, never the hot per-request lookup
-    /// path (`authenticated_principal`, which does its own separate query
+    /// path (`authenticated_principal_with_kind`, which does its own separate query
     /// already and does not go through this function at all). Fails
     /// closed on a DB error -- `?` propagates before any session is
     /// created, so a DB outage refuses login rather than issuing a session
