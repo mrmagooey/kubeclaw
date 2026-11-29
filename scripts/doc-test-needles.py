@@ -43,6 +43,8 @@ KNOWN_HELPERS = {
     "fnrepo_root()->PathBuf{PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).parent().expect(\"e2ecratehasaparent\").to_path_buf()}",
     "fnroot()->PathBuf{PathBuf::from(env!(\"CARGO_MANIFEST_DIR\")).parent().expect(\"e2ecratehasaparent\").to_path_buf()}",
 }
+# The helper's own self-test is not a doc test (it asserts the helper, not a document).
+EXCLUDE = {"docs_support_selftest.rs"}
 HELPER_NAMES = {"assert_mentions", "assert_absent", "read_norm", "read_raw", "repo_root", "root"}
 ASSERT_NEEDLE = {"assert_mentions": "must-appear", "assert_absent": "must-not-appear"}
 ASSERT_MACROS = {"assert", "assert_eq", "assert_ne", "debug_assert"}
@@ -451,6 +453,8 @@ def main():
             sys.exit(__doc__)
     all_lines, per_file = [], {}
     for p in sorted(glob.glob(os.path.join(d, "docs_*.rs"))):
+        if os.path.basename(p) in EXCLUDE:
+            continue
         lines, notes, dropped = extract(p)
         per_file[os.path.basename(p)] = lines
         all_lines += lines

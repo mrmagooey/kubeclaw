@@ -6,6 +6,8 @@ docs/* @docs
 CHANGELOG.md @docs
 README* @docs
 e2e/tests/support/* @full
+e2e/tests/support_docs/* @docs
+scripts/doc-test-needles.* @docs
 e2e/gate.sh @none
 e2e/gate/* @none
 ~e2e/*.sh install_e2e harness_safety keyring_adoption
