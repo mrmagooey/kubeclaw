@@ -75,6 +75,10 @@ async fn a_turn_counts_once_and_its_llm_request_is_counted() {
         "the failed turn is not a completed one"
     );
     assert_eq!(sample(failed) - f0, 1.0);
-    assert_eq!(sample(llm_transport) - tr0, 1.0, "a fake error is classified as transport");
+    assert_eq!(
+        sample(llm_transport) - tr0,
+        1.0,
+        "a fake error is classified as transport"
+    );
     assert_eq!(sample("kubeclaw_turn_seconds_count") - n0, 2.0);
 }
