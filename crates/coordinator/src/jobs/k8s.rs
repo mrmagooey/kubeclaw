@@ -1482,6 +1482,11 @@ pub(crate) fn log_read_to_result(
 /// kubelet's message, whatever the read did: the log's tail is kept only when the read succeeded within `cap`.
 fn foreground_result(exit: PodExit, read: Result<String, kube::Error>, cap: usize) -> anyhow::Result<JobResult> {
     match exit {
+        // An OOM kill wins over whatever the read did (unlike the background path, which maps the read first): the model must
+        // see the resource-limit diagnosis, not "too large" or a read error. The log body is not used.
+        PodExit::Exited { exit_code, reason } if reason.as_deref() == Some(OOM_KILLED_REASON) => {
+            Ok(interpret_completion(exit_code, reason.as_deref(), "", ""))
+        }
         PodExit::Exited { exit_code, reason } => log_read_to_result(exit_code, reason.as_deref(), read, cap),
         exit @ PodExit::Evicted { .. } => {
             let text = match read {
@@ -10621,6 +10626,30 @@ mod foreground_cap_tests {
     }
 
     #[test]
+    fn foreground_result_oom_kill_wins_over_the_read() {
+        use crate::turn::failure::{from_job_result, FailureCode};
+        let oom = || PodExit::Exited { exit_code: 137, reason: Some(OOM_KILLED_REASON.into()) };
+        let reads = [
+            Ok("x".repeat(1001)),
+            Err(api_err(500)),
+            Err(utf8_err({
+                let mut v = vec![b'x'; 1000];
+                v.push(0xC3);
+                v
+            })),
+            Ok("tail".into()),
+        ];
+        for read in reads {
+            let res = foreground_result(oom(), read, 1000).unwrap();
+            let JobResult::Error { exit_code, stderr_tail } = &res else { panic!("{res:?}") };
+            assert_eq!(*exit_code, 137);
+            assert!(stderr_tail.contains("killed: OOMKilled (exceeded its memory limit)"), "{stderr_tail}");
+            assert!(!stderr_tail.contains(TOOL_OUTPUT_TOO_LARGE), "{stderr_tail}");
+            assert_eq!(from_job_result(&res), Some(FailureCode::ToolResourceLimit));
+        }
+    }
+
+    #[test]
     fn foreground_result_eviction_keeps_the_message() {
         let evicted = || PodExit::Evicted { exit_code: 137, message: "Usage of EmptyDir exceeds".into() };
         let reads = [
@@ -10653,16 +10682,17 @@ mod foreground_cap_tests {
     type Seen = Arc<Mutex<Vec<(String, String)>>>;
     type Handler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
 
-    #[allow(clippy::result_large_err)]
     async fn serve_connection(
         mut tcp: tokio::net::TcpStream,
         handler: Handler,
         seen: Seen,
     ) {
         let mut peeked = vec![0u8; 16 * 1024];
+        let mut tries = 0;
         let head_len = loop {
             let n = tcp.peek(&mut peeked).await.unwrap_or(0);
-            if n == 0 {
+            tries += 1;
+            if n == 0 || tries > 5000 {
                 return;
             }
             if let Some(i) = peeked[..n].windows(4).position(|w| w == b"\r\n\r\n") {
@@ -10675,6 +10705,8 @@ mod foreground_cap_tests {
         let (method, path) = (first.next().unwrap_or_default().to_string(), first.next().unwrap_or_default().to_string());
         seen.lock().unwrap().push((method.clone(), path.clone()));
         if head.to_ascii_lowercase().contains("upgrade: websocket") {
+            // the handshake callback's Err type is the library's, not ours
+            #[allow(clippy::result_large_err)]
             let mut ws = tokio_tungstenite::accept_hdr_async(
                 tcp,
                 |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
@@ -10843,10 +10875,13 @@ mod foreground_cap_tests {
 
     async fn run(tool: &ToolManifestRow, status: u16, log: String, cap: usize) -> (JobResult, Seen) {
         let (client, seen) = fake_apiserver(pod_routes(status, log)).await;
-        let res = runner(client, cap)
-            .attempt(tool, &invocation(&tool.name), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None)
-            .await
-            .expect("a log read problem fails only the tool call, never the turn");
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            runner(client, cap).attempt(tool, &invocation(&tool.name), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
+        )
+        .await
+        .expect("the attempt hung")
+        .expect("a log read problem fails only the tool call, never the turn");
         (res, seen)
     }
 
