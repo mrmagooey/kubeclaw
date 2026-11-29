@@ -102,7 +102,7 @@ header but every job is `ubuntu-latest`. `Swatinem/rust-cache` is used on every 
 (`test-core`, `test-coordinator-it`, `backup-scripts`) assume the hosted image's Docker daemon.
 
 What the first runs found:
-- `test-core` failed 12 tests in four crates (`channel-irc`, `channel-matrix`, `conformance-channel`): their test helpers hard-coded `<repo>/target/debug/<binary>`
+- `test-core` failed 16 tests in three crates (`channel-irc`, `channel-matrix`, `conformance-channel`): their test helpers hard-coded `<repo>/target/debug/<binary>`
   after a nested `cargo build`, so any `CARGO_TARGET_DIR` broke them. Not a profile problem; the four helpers now honour `CARGO_TARGET_DIR`. Green afterwards.
 - The first `docs` runs failed `gate_selection`'s Ctrl-C test because the measuring shell started the job in the background with SIGINT ignored (inherited);
   an artifact of the measurement, gone when SIGINT is not ignored. One `docs` run died with a linker error in `ring`'s build script (a truncated object
