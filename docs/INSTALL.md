@@ -3051,6 +3051,30 @@ Without the component, 9004 is closed even if you set the variable: the base ing
 
 **Trust boundary.** The listeners have no authentication. `coordinator-metrics-ingress` and `broker-metrics-ingress` each have ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The coordinator's counters carry profile names, sandbox names, volume classes and usage totals, no message content; the broker's carry catalog entry names and fixed words.
 
+**Scraping.** With the Prometheus Operator, a PodMonitor in the monitoring namespace (its pods must carry the label, for example through the Prometheus `podMetadata`):
+
+```yaml
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: kubeclaw-coordinator
+  namespace: monitoring
+spec:
+  namespaceSelector: {matchNames: [kubeclaw]}
+  selector: {matchLabels: {app: coordinator}}
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+```
+
+Without the Operator, annotate the coordinator pod template and use the common `prometheus.io/*` pod-discovery relabelling: `prometheus.io/scrape: "true"`, `prometheus.io/port: "9004"`, `prometheus.io/path: "/metrics"`. The component does not add these annotations.
+
+**Per pod, and resets.** Each coordinator pod counts only its own work and the counters live in memory: they reset to zero when the pod restarts, and a Service would load-balance across pods, so scrape pods individually (as the PodMonitor does) and use `rate()` / `increase()`, which handle resets. A background subagent run that was in progress is requeued and resumed after a restart (see "Operating subagents"), and run ONE coordinator replica.
+
+**No TLS.** The listener is plain HTTP; it has no TLS option. A mesh can encrypt the hop if needed.
+
+**CNI.** The port is protected only by NetworkPolicy. On a CNI that does not enforce NetworkPolicy (check with `deploy/reference/netpol-probe.yaml`) the port stays open to every pod in the cluster once the listener is on.
+
 ### Broker metrics
 
 The broker serves its own families on a separate opt-in listener, with no database behind it: every value is process memory and resets when the broker pod restarts.
@@ -3104,30 +3128,6 @@ histogram_quantile(0.95, sum by (le) (rate(kubeclaw_turn_seconds_bucket[10m]))) 
 ```
 
 If the pool is saturated, raise `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, range 2 to 100) and keep it below Postgres's own connection limit across replicas. Readiness (`/readyz`, see "Health endpoints") uses a separate one-connection pool, so a saturated main pool alone does not make the pod unready.
-
-**Scraping.** With the Prometheus Operator, a PodMonitor in the monitoring namespace (its pods must carry the label, for example through the Prometheus `podMetadata`):
-
-```yaml
-apiVersion: monitoring.coreos.com/v1
-kind: PodMonitor
-metadata:
-  name: kubeclaw-coordinator
-  namespace: monitoring
-spec:
-  namespaceSelector: {matchNames: [kubeclaw]}
-  selector: {matchLabels: {app: coordinator}}
-  podMetricsEndpoints:
-    - port: metrics
-      path: /metrics
-```
-
-Without the Operator, annotate the coordinator pod template and use the common `prometheus.io/*` pod-discovery relabelling: `prometheus.io/scrape: "true"`, `prometheus.io/port: "9004"`, `prometheus.io/path: "/metrics"`. The component does not add these annotations.
-
-**Per pod, and resets.** Each coordinator pod counts only its own work and the counters live in memory: they reset to zero when the pod restarts, and a Service would load-balance across pods, so scrape pods individually (as the PodMonitor does) and use `rate()` / `increase()`, which handle resets. A background subagent run that was in progress is requeued and resumed after a restart (see "Operating subagents"), and run ONE coordinator replica.
-
-**No TLS.** The listener is plain HTTP; it has no TLS option. A mesh can encrypt the hop if needed.
-
-**CNI.** The port is protected only by NetworkPolicy. On a CNI that does not enforce NetworkPolicy (check with `deploy/reference/netpol-probe.yaml`) the port stays open to every pod in the cluster once the listener is on.
 
 ## Operating activity
 
