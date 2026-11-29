@@ -15,6 +15,8 @@ overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`,
 The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
 (see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
 
+**Upgrading any install? Take a backup first and follow [Upgrading](#upgrading); the bundled Postgres has no replication, and migrations only go forward (see [Backup and restore](#backup-and-restore)).**
+
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
 
 **Upgrading an install that uses OIDC admin login? Admin OIDC login stops working until you set `KUBECLAW_ADMIN_OIDC_AUDIENCE`** (see [Admin OIDC login](#admin-oidc-login-and-per-channel-oidc) below). The coordinator logs once at startup, at info level, that admin OIDC login is disabled when it is unset.
@@ -35,6 +37,9 @@ itself dates to the kustomize v4.5.x series; if you're on an older
 and upgrade if your bundled kustomize predates v4.5.5, or install a
 standalone `kustomize` binary at v5.8.1+ and use `kustomize build | kubectl
 apply -f -` instead of `kubectl apply -k`.)
+
+**PostgreSQL.** The bundled Postgres image is PostgreSQL 16. An external database must be PostgreSQL **15 or newer**
+(see "Backup and restore", "External PostgreSQL" for the other requirements).
 
 ## 1. Build and push images to a real registry
 
@@ -1781,7 +1786,7 @@ Effects to know:
   The migration's `IF NOT EXISTS` then accepts them and the startup build is a no-op. Run each statement on its own (not in a transaction). An interrupted concurrent build leaves an `INVALID` index that the migration would also accept: find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, then `DROP INDEX` it and rebuild. The same applies to migration `0089` (two small partial indexes on the same two outboxes, `principal_lifecycle_outbox_gave_up` and `task_event_outbox_gave_up`): build those with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` first on a very large install.
 - Blob storage is unchanged: attachments still live in Postgres. Only the sweep timing changed: unreferenced blobs older than 1 hour are now also removed by the hourly pass, not only when the next upload arrives.
 
-**Sizing.** The database is the only store, so its backup and disk planning is yours. Conversation data and task rows always grow, and by default so do
+**Sizing.** The database is the only store, so its backup and disk planning is yours (see "Backup and restore" for dumps, restores and claim sizing). Conversation data and task rows always grow, and by default so do
 the audit log, agent-run rows and undeliverable task results: size the Postgres volume for that growth, or set the three opt-in settings above to bound the latter three.
 Finished outbox rows, orphaned blobs, notices, dedupe rows and decided approvals are bounded by the pruners in the table.
 
@@ -1832,6 +1837,325 @@ Other retention behaviour, unrelated to the erase lists above:
   older than that, and each upload also does. A blob that has been attached to a message is not swept; it is removed with its conversation.
 - **Retained attachment text** (`message_attachment.retained`, written when an `on_attachment` hook that the operator opted in with `hook_config.retain` returns `_meta["kubeclaw/retain"]`) lives with the attachment binding row: conversation erase, `user erase` and message retraction delete it with the rows, and blob garbage collection never strands it. Not recalled: text already read into a tool row (a `retained_text` result) or folded into a summary, copies a capability keeps itself, and text retained under an earlier send of the same file (retracting a later send leaves it). Removing `retain`, or removing the capability, hides its text from later reads and from `list_attachments` without deleting it, and registering it again restores the reads. Group conversations share it as they share the bytes, and a read does not recheck the hook's `hook_scope` or the capability's invoke grant. Parts are matched to capabilities by name, so removing a capability and later registering a different one under the same name with retain on makes the old text readable again — erase the conversation (or retract the message) to remove it for good. At small context windows a read whose result shares its assistant message with other tool results may be shortened when the prompt is rendered (head and tail kept), and the model pages the rest with `kubeclaw/read_message`.
 - **Undeliverable task results** keep their raw result (up to 16 MiB per row) until `KUBECLAW_RETENTION_TASK_RESULT_DAYS` clears it (default: never), the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results). See "What is never pruned" above and "Operating background tasks".
+
+## Backup and restore
+
+Everything KubeClaw stores about users, conversations, tasks, schedules, grants, registered manifests and attachment blobs is in one PostgreSQL database. The bundled Postgres (`deploy/base/postgres.yaml`) is one pod on one volume (`postgres-data`, 10Gi in the production overlay). It has **no replication and no point-in-time recovery**: a lost or damaged volume loses everything since your last copy, and the migrations only move forward (an older coordinator refuses to start against a newer schema), so a rollback means restoring a dump. This section gives you the tooling for dumps and restores of the bundled Postgres. For replication or point-in-time recovery, run an external PostgreSQL (below); that is a deployment decision this repository does not make for you.
+
+**The bundled Postgres restarts with `Recreate`.** Its Deployment uses `strategy: Recreate`, because one replica on a ReadWriteOnce volume can never run two pods at once and the default rolling update would stall. The consequence: any change to the Postgres pod template (an image bump, a new environment variable, a patch of its resources) stops the database for the restart. While it is down the coordinator's `/readyz` answers `503 database unavailable` and the pod leaves the Service endpoints (see "Readiness"); it is not restarted, and it becomes ready again by itself once the database answers. Plan such changes for a quiet moment, and take a dump first.
+
+### Enabling the backup component
+
+`deploy/components/postgres-backup` is opt-in and applies to the **bundled** Postgres only (it does nothing useful if you replaced it with an external server). Add it to your overlay, and set `namespace:` in that overlay: a component's objects take the namespace of the kustomization that lists them, and without one they would land in whatever namespace `kubectl` defaults to.
+
+```yaml
+# <your overlay>/kustomization.yaml (for example deploy/overlays/mysite/kustomization.yaml)
+namespace: kubeclaw
+resources:
+  - ../production
+components:
+  - ../../components/postgres-backup
+```
+
+It adds four objects: the PersistentVolumeClaim `postgres-backup` (20Gi, ReadWriteOnce) where the dumps are kept; the ConfigMap `postgres-backup-scripts` (fixed name, no hash suffix) holding `backup.sh` and `restore.sh`; the CronJob `postgres-backup` (daily at 02:17 in the time zone of the kube-controller-manager, which is UTC on most clusters; see "What you may patch"; `concurrencyPolicy: Forbid`, `backoffLimit: 1`, `activeDeadlineSeconds: 3600`, three finished Jobs of each result kept); and the NetworkPolicy `postgres-maintenance-egress`, which lets pods labelled `kubeclaw.io/postgres-maintenance: "true"` reach `app=postgres` on TCP 5432 and nothing else (no DNS and no internet; the scripts take the address from the `POSTGRES_SERVICE_HOST` variable the kubelet injects). The pods use the same digest-pinned image as the Postgres Deployment, run as uid 70 with a read-only root filesystem, no capabilities and no service-account token, and carry the labels `kubeclaw.io/postgres-client: "true"` (which `postgres-ingress` admits) and `kubeclaw.io/postgres-maintenance: "true"`.
+
+What you may patch: the schedule (`spec.schedule`), the number of dumps kept (the `BACKUP_KEEP` variable, default 7), the claim size and the Job deadline. A strategic-merge patch in your overlay (rendered with the production overlay and checked with `kubectl kustomize`):
+
+```yaml
+patches:
+  - target: {kind: CronJob, name: postgres-backup}
+    patch: |-
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: postgres-backup
+      spec:
+        schedule: "30 3 * * *"
+        jobTemplate:
+          spec:
+            activeDeadlineSeconds: 14400
+            template:
+              spec:
+                containers:
+                  - name: backup
+                    env:
+                      - name: BACKUP_KEEP
+                        value: "14"
+  - target: {kind: PersistentVolumeClaim, name: postgres-backup}
+    patch: |-
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: postgres-backup
+      spec:
+        resources:
+          requests:
+            storage: 50Gi
+```
+
+Growing a claim that is already bound needs a storage class that allows volume expansion; otherwise choose the size before the first apply.
+
+**Time zone.** The CronJob sets no `spec.timeZone`, because this document's minimum is Kubernetes 1.22 and the field exists from 1.25 (beta) and is stable in 1.27. Without it the schedule is evaluated in the time zone of the kube-controller-manager (UTC on most clusters, but not guaranteed). On Kubernetes 1.27 or newer you can pin it by adding `timeZone: "Etc/UTC"` (or another IANA zone) next to `schedule` in the patch above.
+
+**Removing the component deletes the claim.** `postgres-backup` is an ordinary PVC of your overlay. If you drop the component from the overlay and apply with `kubectl apply --prune`, or run `kubectl delete -k <overlay>`, the claim is deleted, and with a storage class whose reclaim policy is `Delete` (the default of most dynamic provisioners) **every dump on it is deleted with it**. Copy the dumps off the cluster first ("Off-site copy" below), and check the reclaim policy of the storage class (`kubectl get storageclass`).
+
+**Resources.** The backup and restore pods declare no resource requests or limits, like the other pods in `deploy/` (none of them declares any). Add them in your overlay if your cluster requires them (a `LimitRange` or quota that demands them will refuse the pods otherwise).
+
+### What a backup run does
+
+`backup.sh` runs these steps in order and stops at the first failure:
+
+1. It refuses to start if `PGHOST` is empty and `POSTGRES_SERVICE_HOST` is not set, if `BACKUP_KEEP` is not a whole number from 1 to 365 without a leading zero (`08` and `010` would be read as octal by the shell), or if `/backup` is not writable.
+2. It names the file `kubeclaw-<UTC timestamp>.dump` (for example `kubeclaw-20261129T021700Z.dump`) and refuses to overwrite an existing file of that name or its `.partial`.
+3. `pg_dump --format=custom` writes `kubeclaw-<timestamp>.dump.partial` (log line `backup: dump written`). `pg_dump` takes one consistent snapshot of the whole database, attachment blobs included.
+4. `pg_restore --list` must read the archive and list the table `public._sqlx_migrations`; otherwise the run fails and the partial file is removed.
+5. The partial file is renamed to `.dump`, so a file named `*.dump` has always passed step 4.
+6. Only after the rename does it prune: of the files named exactly `kubeclaw-YYYYmmddTHHMMSSZ.dump` (the names it generates; the timestamp sorts lexically) it keeps the newest `BACKUP_KEEP` and deletes older ones, and it never deletes the file it just wrote. **Every other file on the claim is never touched and does not count**, so a dump you rename to keep it (for example `kubeclaw-before-upgrade.dump`) is never pruned. An empty `BACKUP_KEEP=` means the default, 7. At the start of every run and again at its end it deletes `kubeclaw-*.dump.partial` files that have not been written for more than `BACKUP_STALE_PARTIAL_MINUTES` minutes (default 120, range 1 to 10080), which are what a killed run leaves behind; a file that is still growing is never stale, and a failure of this clean-up only logs a warning. When you raise `activeDeadlineSeconds`, set `BACKUP_STALE_PARTIAL_MINUTES` to at least twice the deadline in minutes. (`BACKUP_TIMESTAMP`, which replaces the clock reading, exists only for the script tests and is honoured only together with `BACKUP_TEST_MODE=1`; no manifest sets either.)
+
+A failed run deletes its own partial file and deletes nothing else, so the earlier dumps are still there. This includes a run that is stopped: when `activeDeadlineSeconds` expires or the pod is deleted, the script receives the TERM as PID 1, stops `pg_dump`, removes its partial file and exits with code 143 within a moment (it does not wait for the grace period to end in a SIGKILL). A run killed hard (a node loss) can still leave a `.partial` file; every run removes `.partial` files that were last written more than `BACKUP_STALE_PARTIAL_MINUTES` minutes ago (default 120), at its start and again at its end (the deadline is 1 hour; set that variable to at least twice the deadline in minutes if you raise the deadline). A younger partial file might belong to a manual Job that is still running, so **never run a manual backup while another run may still be going**; the CronJob's `concurrencyPolicy: Forbid` only covers the scheduled runs. Look at the results with:
+
+```bash
+kubectl -n kubeclaw get cronjob,job -l app=postgres-backup
+kubectl -n kubeclaw logs job/<job name>       # ends with: backup: done kubeclaw-<timestamp>.dump <bytes> bytes
+```
+
+Run one on demand (not around the scheduled time, see the limits below):
+
+```bash
+kubectl -n kubeclaw create job --from=cronjob/postgres-backup manual-$(date -u +%Y%m%d%H%M)
+kubectl -n kubeclaw wait --for=condition=complete job/manual-<same name> --timeout=15m
+```
+
+### Limits you must know
+
+- **A consistent snapshot holds a transaction open for the whole dump.** On a large database that is a long transaction; it does not block writers, but it delays vacuum's cleanup of old row versions while it runs.
+- **Time and size scale with the attachment blobs**, which live in Postgres. Content that is already compressed (images, archives, PDFs) does not get smaller in the dump. Raise `activeDeadlineSeconds` (default one hour) when a run approaches it.
+- **`pg_restore --list` proves the archive is readable, not that every row is intact.** The only proof of a dump is restoring it; the end-to-end test of this repository does that into a scratch database, and you can do the same (see "Restore" below, `PGDATABASE`).
+- **No point-in-time recovery.** A restore returns the database to the moment of the dump and loses everything written since.
+- **The in-cluster claim is not an off-site copy.** It shares the cluster, the storage class and usually the failure domain of the database it protects. Copy dumps out regularly. A short-lived reader pod that mounts the claim read-only and `kubectl cp` is enough; it needs no network, so it carries none of the labels above:
+
+  ```yaml
+  # postgres-backup-reader.yaml (apply with kubectl -n kubeclaw apply -f)
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: postgres-backup-reader
+    labels:
+      app: postgres-backup-reader
+  spec:
+    restartPolicy: Never
+    automountServiceAccountToken: false
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 70
+      runAsGroup: 70
+      fsGroup: 70
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: reader
+        image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea   # the digest in deploy/base/postgres.yaml
+        command: ["sleep", "3600"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+          - name: backup
+            mountPath: /backup
+            readOnly: true
+    volumes:
+      - name: backup
+        persistentVolumeClaim:
+          claimName: postgres-backup
+          readOnly: true
+  ```
+
+  ```bash
+  kubectl -n kubeclaw apply -f postgres-backup-reader.yaml
+  kubectl -n kubeclaw wait --for=condition=Ready pod/postgres-backup-reader --timeout=120s
+  kubectl -n kubeclaw exec postgres-backup-reader -- ls -l /backup
+  kubectl -n kubeclaw cp postgres-backup-reader:/backup/kubeclaw-<timestamp>.dump ./kubeclaw-<timestamp>.dump
+  kubectl -n kubeclaw delete pod postgres-backup-reader
+  ```
+
+  The claim is **ReadWriteOnce**: a reader pod, a manual Job and the scheduled run can block one another. On a cluster with more than one node, a second pod that lands on another node stays in `ContainerCreating` until the first one is gone, and the CronJob's run is then late or skipped (`concurrencyPolicy: Forbid`). Always use `kubectl wait --timeout`, delete the reader pod when you are done, and do not start a manual job or a reader around the scheduled time (02:17 in the controller manager's time zone unless you changed it).
+
+### Sizing
+
+- **Backup claim:** at least the largest dump times (`BACKUP_KEEP` + 1), because the new dump is written before the oldest is pruned. The dump of a database is usually smaller than its data directory, except for already-compressed attachments, which do not shrink.
+- **Data claim (`postgres-data`):** see "Retention" for what grows without bound (conversations, task rows, and by default the audit log and agent runs) and for the settings that bound the rest. A restore runs as **one transaction** that drops the old contents and loads the dump, so the old and the new contents of the tables exist side by side until it commits: leave write-ahead-log and table headroom on the data volume of roughly the size of the restored data, or the restore fails for lack of space (and then leaves the database as it was).
+- **Deadline:** raise `activeDeadlineSeconds` of the CronJob (patch above) and of your copy of the restore Job for a database that takes a while to dump.
+
+### Restore
+
+The restore is a Job you apply by hand, from `deploy/reference/postgres-restore-job.yaml`; the backup component must be installed (the Job uses its claim, scripts and egress policy). It is an **exact, all-or-nothing** restore over the live database: afterwards the database is the dump, and if anything fails it is exactly as it was (see "What the restore does, exactly" below).
+
+> **Warning: restoring a dump older than a managed volume deletes that volume and its data.** Read "Managed volumes after a restore" under step 4 BEFORE you start the coordinator again. If you use managed volumes (`deploy/components/managed-volumes`), the first sweep after the restore deletes every volume PVC created since the dump.
+
+1. **Stop every writer.** Only the coordinator connects to Postgres.
+
+   ```bash
+   kubectl -n kubeclaw scale deployment/coordinator --replicas=0
+   kubectl -n kubeclaw wait --for=delete pod -l app=coordinator --timeout=120s
+   ```
+
+2. **Choose the dump.** Use the reader pod above (`ls -l /backup`; names sort by time), then delete the reader pod: the claim is ReadWriteOnce.
+3. **Take a safety copy if the database is still readable** (a manual backup Job, above), so a restore of the wrong dump can be undone. It is written before anything is dropped.
+4. **Managed volumes after a restore (decide this before step 7).** The volume sweep of every coordinator process runs about once a minute and deletes a PVC named `kc-vol-<12 hex>` that carries the managed-volume labels, has no owner reference and is no class's claim, once it is older than 10 minutes and **no row of the database accounts for it** (`crates/coordinator/src/task/volume_sweep.rs`, step "orphans"). After restoring a dump that is older than a volume, that volume has no row, so its PVC is deleted **with its data**. This was verified by reading the code, not by running it. What switches it off, also verified from the code:
+   - `KUBECLAW_VOLUMES=false` does **not** stop it: the sweep runs with the feature off.
+   - The sweep's Kubernetes steps (the orphan deletion among them) run only when the coordinator may create PVCs: it asks the API server (a `SelfSubjectAccessReview` for `create persistentvolumeclaims`, at start with `KUBECLAW_VOLUMES=true`, otherwise at the first sweep) and **caches the answer for the life of the process**. That is allowed only when the `managed-volumes` component's Role is installed. So: remove `../../components/managed-volumes` from your overlay and apply it (the Role and RoleBinding go away), and only then start the coordinator (step 7). It logs `the coordinator may not create persistentvolumeclaims ... the feature is unavailable`, nothing is deleted, and tools that declare `volumes` are not offered while it stays so.
+   - That only postpones the deletion. When you add the component back and restart the coordinator, the next sweep deletes every PVC without a row. Before that, copy the data you need out of the `kc-vol-*` claims (`kubectl -n kubeclaw get pvc -l kubeclaw.io/volume=true`; mount one in a pod of your own), or accept the loss. There is **no setting that keeps volumes without a row while volumes stay usable**. A volume whose row is in the restored database is not touched.
+   - If you do not use managed volumes there are no such PVCs and nothing to decide.
+5. **Edit and apply the Job.** Copy `deploy/reference/postgres-restore-job.yaml`, set `BACKUP_FILE` to the file name (the literal `CHANGEME` is rejected), and apply it into the namespace:
+
+   ```bash
+   kubectl -n kubeclaw delete job/postgres-restore --ignore-not-found
+   kubectl -n kubeclaw apply -f postgres-restore-job.yaml
+   kubectl -n kubeclaw wait --for=condition=complete job/postgres-restore --timeout=1h
+   kubectl -n kubeclaw logs job/postgres-restore
+   ```
+
+   A good run prints `restore: verifying <file> with pg_restore --list`, `restore: restoring <file> into 'kubeclaw' on <ip>:5432 (exact restore: ...)`, `restore: restore complete` and a last line such as `restore: <N> migrations applied, latest version <V>`. Compare that line with what you expect of that dump (the count and latest version the coordinator that wrote it had applied). If the Job fails the wait runs to its timeout instead of returning early, so read the log; a failed restore (`restore: ERROR: the restore did not commit ...`) leaves the database exactly as it was.
+
+   The script **refuses to run while other client sessions are connected to the target database** (`restore: ERROR: N other session(s) are connected to 'kubeclaw'; stop the coordinator ... or set FORCE=1`), for example because step 1 was skipped or an operator has a `psql` or port-forward open. Sessions on other databases do not count. Setting `FORCE=1` in the Job's `env` overrides that. The guard is a safety net, not a lock: nothing stops a client from connecting after the check, which is why step 1 comes first.
+6. **Delete the finished Job** (`kubectl -n kubeclaw delete job/postgres-restore`); it has no automatic clean-up and its log is the record you just read. Treat the log of a **failed** restore as sensitive and delete the Job after reading it: `psql` and `pg_restore` error lines (for example a `COPY` error with its `CONTEXT` line) can include the content of the row that failed.
+7. **Start the coordinator with an image that is the same as, or newer than, the one that wrote the dump** (and only after step 4). An older binary refuses to start against a newer schema (see the rollback note under "Upgrading"); a newer one applies its migrations forward at startup, before it listens. Then `kubectl -n kubeclaw scale deployment/coordinator --replicas=1`.
+8. **Verify:** `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m`; `/readyz` on 9001 answers `200 ok` (for example `kubectl -n kubeclaw port-forward deploy/coordinator 9001:9001`, then `curl -s localhost:9001/readyz`); an admin call works (`kubeclaw-admin` against the port-forward in "Operator tools"); and read "After a restore: other state" below.
+
+**What the restore does, exactly.** `restore.sh` makes the database equal the dump. In **one transaction** it drops schema `public` with everything in it (`DROP SCHEMA public CASCADE`, which includes the `pgcrypto` extension the first migration created), creates it again with the owner (`pg_database_owner`), privileges (`USAGE` for everyone) and comment of a freshly initialised database, and loads the archive (`pg_restore` renders it as SQL and `psql` runs it). Consequences:
+
+- **Objects that are not in the dump are gone**: a table, column, index or constraint added by a migration newer than the dump, extra rows of `_sqlx_migrations`, tables you created by hand. (Plain `pg_restore --clean` would leave them behind, so the database matched neither version and the newer coordinator then failed re-applying its migrations with "already exists".) So **rolling back to an older schema needs no preparation**: restore the pre-upgrade dump, start the older coordinator, or a newer one, which migrates forward again.
+- **Only a KubeClaw dump is accepted.** Before the transaction starts the script requires `pg_restore --list` to list the table `public._sqlx_migrations` (the check `backup.sh` applies when it writes a dump), so a hand-placed `kubeclaw-*.dump` taken from another database is refused and nothing changes. The transaction repeats the check before it commits: it fails, and rolls back, if the restored database has no `public._sqlx_migrations` table or no row in it.
+- **Stopping a restore is safe.** If the Job is deleted or hits its deadline, the script stops `psql` on the TERM and exits with code 143; the server rolls back the open transaction when the connection drops, so the database is as it was.
+- **All or nothing.** The `COMMIT` is written only after `pg_restore` exited successfully and the script checks that `psql` reached it; a truncated archive, a failed `pg_restore` or any SQL error (for example a `GRANT` to a role that does not exist in this server) rolls the whole transaction back, including the `DROP SCHEMA`.
+- **Only schema `public` is supported.** A target database or a dump with another user schema is refused before anything changes (KubeClaw uses none). Roles are not part of a dump and are not created.
+- **The cost:** the old contents are deleted in the same transaction, so old and new exist side by side until it commits (see "Sizing"), and the transaction holds locks on every table; that is why the coordinator is stopped.
+- **Verified by `scripts/tests/postgres_backup_test.sh`** (it needs docker; it builds a database with the repository's real migrations in the pinned Postgres image): the restored database equals a fresh database loaded from the same dump, schema and data, including a database with an extra table that has a foreign key to a dumped table, an extra column, an extra index and an extra migration row; `public`'s owner, privileges and comment, `pgcrypto` (`digest()`, `gen_random_uuid()`) and 16 MiB of `bytea` come back; a **rollback from migration 90 to a dump taken at migration 85** leaves exactly the schema and rows of that dump, and applying migrations 86 to 90 again succeeds and gives the schema of a fresh run; a truncated archive and a restore that fails late (a `GRANT` to a missing role) leave the database byte-for-byte unchanged; a session on another database does not trigger the guard. What the tests do not cover: a non-superuser target role (the bundled Postgres's `kubeclaw` role is the bootstrap superuser), a cluster run of a rollback, and PostgreSQL versions other than the pinned 16.
+
+**Restoring into a scratch database.** To prove a dump without touching the live data, create an empty database (`kubectl -n kubeclaw exec deploy/postgres -- psql -U kubeclaw -d postgres -c 'CREATE DATABASE kubeclaw_scratch'`), set `PGDATABASE` in your copy of the restore Job to that name, and compare `SELECT count(*), max(version) FROM _sqlx_migrations` in both. The target database must exist; the restore Job does not create it.
+
+### Disaster recovery into a new cluster or a new volume
+
+1. Re-create the Secrets from "What else to back up" before the apply (above all `broker-signing-key`), or the restored data refers to credentials the new cluster does not have. Then install the **same version** as the one that wrote the dump (sections 1-13 and the overlay you saved), with the `postgres-backup` component, so the new `postgres-backup` claim, the scripts and the egress policy exist. The bundled Postgres initialises an empty database `kubeclaw`.
+2. Keep the coordinator at 0 replicas: `kubectl -n kubeclaw scale deployment/coordinator --replicas=0` right after the apply. (If it ran and migrated the empty database first, that is fine for a same-version restore: the schemas match.)
+3. Copy the dump onto the new claim: use the reader pod manifest above with `readOnly: true` removed from both places, then `kubectl -n kubeclaw cp ./kubeclaw-<timestamp>.dump postgres-backup-reader:/backup/`, check with `ls -l`, and delete the pod.
+4. Run the restore Job (steps 5-6 above), then start the coordinator (steps 7-8). A new cluster has no managed volumes yet, so step 4 does not apply.
+
+### What else to back up
+
+The database dump is not a full backup. Keep these too, and keep them as carefully as the credentials they are:
+
+| What | Where it lives | If it is missing or different after a restore |
+|---|---|---|
+| `broker-signing-key` Secret (key `keyring.json`) | the cluster | The database holds no token and nothing encrypted with this key. Tokens are signed JWTs whose header names the key id, and a different keyring cannot verify them: every outstanding token stops working. The coordinator mints its per-turn and per-Job tokens again by itself on the next use; the long-lived ones an operator handed out (capability service tokens, channel tokens) must be minted again by an operator. A new keyring from `init-keyring` is always `k1` with a new key, so old tokens fail on signature. Keep the original keyring with your dump. |
+| `broker-credentials` Secret, and with the `kubernetes` secret backend the Secrets in `kubeclaw-secrets` and `kubeclaw-secrets-external` | the cluster (never the database: the database holds only the metadata of secrets) | A secret value is not in the dump. A service whose key row is missing from the restored database is not usable until the key is stored again; a secret stored after the dump has its value in the backend but no row. Export the Secrets with the dump. |
+| `postgres-credentials` Secret | the cluster | The dump holds no role or password (it is one database, restored with `--no-owner`). The Secret must match the data volume you keep: the password is set when the volume is first initialised. Its `database-url` is what the coordinator reads. |
+| `broker-catalog` ConfigMap | your overlay | The database names catalog entries in registered manifests (`allowed_entries` of channel types, `upstream.credential` of capabilities). A channel-token mint is refused with `entries unknown to the current catalog` for an entry the catalog lacks. Keep the catalog in step with the database; what a capability call does for a missing upstream entry is not described here. |
+| Managed-volume PVCs (`kc-vol-*`) | the cluster | The dump holds the table of volumes, not their contents. See the warning below. |
+| Your overlay (`kustomization.yaml`, patches, image refs) | your repository | Not recoverable from the cluster as written. |
+
+```bash
+umask 077   # these files hold secrets
+kubectl -n kubeclaw get secret broker-signing-key broker-credentials postgres-credentials -o yaml > kubeclaw-secrets.yaml
+kubectl -n kubeclaw get configmap broker-catalog -o yaml > broker-catalog.yaml
+# with the kubernetes secret backend:
+kubectl -n kubeclaw-secrets get secret -o yaml > kubeclaw-managed-secrets.yaml
+```
+
+These files are **sensitive** (the Secrets are base64, not encrypted): store them where you keep other credentials, never in the repository. They carry cluster-assigned fields (`uid`, `resourceVersion`, `creationTimestamp`) that you must remove before applying them to another cluster, or you can recreate the Secrets with the commands in sections 5 and 6.
+
+### After a restore: other state
+
+Read from the code, these are the effects of putting an older database next to a cluster and secret backends that moved on:
+
+- **Managed volumes can lose data.** **Read step 4 of "Restore" before you start the coordinator.** The volume sweep deletes a PVC named `kc-vol-<12 hex>` that no database row accounts for once it is older than 10 minutes, so a volume created after the dump, and its data, is deleted. `KUBECLAW_VOLUMES=false` does not prevent it; the only thing that does is starting the coordinator without the `managed-volumes` RBAC component (the answer is cached per process), and that only postpones the deletion until the component is back. Rows for PVCs that no longer exist are not reconciled by the sweep.
+- **Revocations are rolled back with the database.** A capability service token carries the epoch of its service principal and is refused when the principal's stored epoch is higher. Restoring a database from before a `service-token/rotate` brings the lower epoch back, so tokens revoked since the dump verify again until they expire (default 30 days, at most 90). Admin API keys revoked after the dump (`revoked_at`) are valid again. Rotate or revoke again after a restore.
+- **Schedules due since the dump fire again.** The restored `next_fire_at` values are the dump's: the scheduler finds every schedule whose time has passed on its first tick. A cron schedule fires once and moves past now (not once per missed slot); a one-shot schedule that ran after the dump runs again.
+- **Approvals and tasks.** Pending approvals that are not parked are cancelled at every coordinator start (`coordinator_restart`); parked ones remain. Overdue running tasks are timed out by the task sweeper.
+- **Inbound deduplication is rolled back.** The `inbound_seen` keys recorded after the dump are gone, so an event that a channel delivers again could start a second turn.
+
+Everything else in a restored cluster (running Jobs and pods of tasks the old database does not know, what a user sees for a secret whose value was deleted after the dump) has not been verified; test it after your first restore.
+
+### External PostgreSQL
+
+To get replication, point-in-time recovery or provider-managed backups, run PostgreSQL outside the bundled pod.
+
+- **Requirements:** PostgreSQL **15 or newer** (migration `0034` uses `UNIQUE NULLS NOT DISTINCT`); one database; a role that can create tables, indexes and functions in it and that may run `CREATE EXTENSION IF NOT EXISTS pgcrypto` (the first migration does; `pgcrypto` ships with PostgreSQL's contrib set and is a trusted extension from PostgreSQL 13, so the database owner can create it; check that your provider allows it). No other extension is required.
+- **Credentials:** the coordinator reads only `database-url` from the `postgres-credentials` Secret; create the Secret with that key (step 5, with your server's DSN). Use a connection string with the TLS mode your provider requires.
+- **Overlay:** delete the bundled objects and send the coordinator's egress rule 0 (`podSelector app: postgres`, TCP 5432) to your server instead. Patch the rule in place rather than removing it: the `single-namespace` component patches `/spec/egress/3` by index. The overlay below is the one `e2e/tests/install_render.rs` renders; set the `cidr` to your server's address. The patch replaces only the peer; the rule keeps port 5432, so if your server listens elsewhere also replace `/spec/egress/0/ports/0/port`:
+
+  ```yaml
+  resources:
+    - ../production   # a sibling of deploy/overlays/production (the test renders the same overlay by its path)
+  patches:
+    - target: {kind: Deployment, name: postgres}
+      patch: |-
+        $patch: delete
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: postgres
+    - target: {kind: Service, name: postgres}
+      patch: |-
+        $patch: delete
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: postgres
+    - target: {kind: PersistentVolumeClaim, name: postgres-data}
+      patch: |-
+        $patch: delete
+        apiVersion: v1
+        kind: PersistentVolumeClaim
+        metadata:
+          name: postgres-data
+    - target: {kind: NetworkPolicy, name: "postgres-ingress|postgres-egress"}
+      patch: |-
+        $patch: delete
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        metadata:
+          name: unused
+    # The coordinator's egress rule 0 admitted app=postgres pods; point it at the server instead (use your server's address).
+    - target: {kind: NetworkPolicy, name: coordinator-egress}
+      patch: |-
+        - op: replace
+          path: /spec/egress/0/to
+          value:
+            - ipBlock:
+                cidr: 192.0.2.10/32
+  ```
+
+  Pods that connect to the database from inside the cluster (the `kubeclaw.io/postgres-client` label, "Operator tools") need their own egress to your server; the bundled `postgres-ingress` policy no longer exists in this overlay.
+- **Backups:** the `postgres-backup` component and the restore Job do not apply to an external server (they connect to `app=postgres`). Use your provider's backups and its restore procedure; the rules about the coordinator (scale it to 0, start an image the same as or newer than the one that wrote the data) and the non-database state above still apply.
+
+## Upgrading
+
+The general order for every upgrade; features that have their own upgrade notes keep them in their own sections, linked below.
+
+1. **Read the release notes.** In `CHANGELOG.md` read the `Unreleased` section and every version between yours and the target for behaviour changes, new settings and one-time costs. One kind matters for planning: migrations that build an index at the first start. `0089` and `0090` build indexes that block writes to their tables while they run, before the coordinator listens, so the first start of a large install is slower; "Retention" describes how to pre-build them with `CREATE INDEX CONCURRENTLY` and when you need to.
+2. **Take a backup** (see "Backup and restore"); this is the restore point that makes a rollback possible, because migrations only go forward:
+
+   ```bash
+   kubectl -n kubeclaw create job --from=cronjob/postgres-backup pre-upgrade-$(date -u +%Y%m%d%H%M)
+   kubectl -n kubeclaw wait --for=condition=complete job/pre-upgrade-<same name> --timeout=15m
+   kubectl -n kubeclaw logs job/pre-upgrade-<same name> | tail -n 1     # backup: done kubeclaw-<timestamp>.dump <bytes> bytes
+   ```
+
+   Not at the scheduled time (the claim is ReadWriteOnce). Without the component, take a dump by your own means; there is no other restore point.
+3. **Record what is running**, for the rollback:
+
+   ```bash
+   kubectl -n kubeclaw get deployment coordinator broker -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.spec.containers[*].image}{"\n"}{end}'
+   ```
+
+4. **Re-run `deploy/reference/admin-bootstrap.sh <your overlay>` as a cluster admin** if you installed without cluster-admin (step 4) and the new version changes a Namespace or RBAC object; the deployer's apply is refused until you do.
+5. **Apply through your overlay**, with the new image refs: `kubectl apply -k <your overlay>` (the production overlay or one built on it; never `deploy/base` on its own, which carries the e2e cluster's values).
+6. **The coordinator restarts and migrates.** Its Deployment uses `Recreate`: the old pod stops before the new one starts, so expect a gap. The new pod applies the pending migrations at startup, before any listener binds; the `startupProbe` allows 5 minutes (60 probes, 5 s apart) for that. Watch `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m` and `kubectl -n kubeclaw logs deploy/coordinator`. If the Postgres pod template changed in the same release, the database restarts too, and the coordinator is unready until it answers.
+7. **Verify:** `/readyz` is `200 ok`; an admin call works; then the feature-specific steps in the sections the release notes name (for example "Upgrading to capability composition (migration 0025)", "Upgrade notes: verifier ordering, admin OIDC and the startup probe", the "Existing-install checklist (secret backends)", the migration notes in "Retention").
+8. **Rollback.** A **binary** rollback alone does not work once new migrations have run: the store refuses migrations it does not know, so an older coordinator does not start (`VersionMissing`). To go back: scale the coordinator to 0, restore the pre-upgrade dump ("Restore": the restore is exact, so it also removes the objects of the newer migrations and needs no emptying first; the script tests restore a migration-90 database to a migration-85 dump and migrate forward again), set the recorded images in your overlay, apply, and start the coordinator. Managed volumes created since the dump are deleted by the sweep unless you act first (step 4 of "Restore"). A **configuration** rollback (for example the secret backend) that does not touch migrations needs no database change; the feature sections say which is which. Mind "After a restore: other state": a rollback is a restore.
 
 ## Upgrading to capability composition (migration 0025)
 
@@ -2375,7 +2699,7 @@ What does **not** work without Kubernetes (`KUBECLAW_JOB_RUNNER=none`):
 Conversations, the admin API, users, roles, bindings, channel instances, schedules and the turn loop all work.
 
 ```bash
-# 1. Postgres (any 14+ instance; this one is disposable)
+# 1. Postgres (any 15 or newer instance; this one is disposable)
 docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 127.0.0.1:5432:5432 postgres:16
 export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
 # a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
@@ -3124,9 +3448,15 @@ Label values are escaped. A family appears with its `HELP` and `TYPE` lines even
 **Enabling it.** Add the component `deploy/components/metrics` to your overlay. It sets `KUBECLAW_METRICS_BIND=0.0.0.0:9004` and adds the `metrics` containerPort 9004 and the NetworkPolicy `coordinator-metrics-ingress` on the coordinator, and sets `KUBECLAW_BROKER_METRICS_BIND=0.0.0.0:9005`, adds the `metrics` containerPort 9005 and the NetworkPolicy `broker-metrics-ingress` on the broker:
 
 ```yaml
+# <your overlay>/kustomization.yaml
+namespace: kubeclaw
+resources:
+  - ../production
 components:
-  - ../../deploy/components/metrics
+  - ../../components/metrics
 ```
+
+Set `namespace:` in the overlay that lists the component: a component's objects take the namespace of the kustomization that includes them, and without one the two NetworkPolicies would be applied to whatever namespace `kubectl` defaults to.
 
 Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003. The same holds for the broker: its base ingress policy admits only the broker listener, so 9005 is closed without `broker-metrics-ingress`.
 
@@ -4126,7 +4456,7 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
 
 1. Apply the new coordinator and broker images; the coordinator's migration run applies `0034_secret_backends.sql` through
    `0037_service_notice.sql`. Nothing else changes for an install that stays on `file` and never creates a service.
-2. Apply `deploy/base` again: the broker `8444` Service port and container port, the `broker-ingress` rule and the coordinator's
+2. Apply your overlay again (`kubectl apply -k <your overlay>`, never `deploy/base` on its own): the broker `8444` Service port and container port, the `broker-ingress` rule and the coordinator's
    egress to 8444, and the optional policy mount and new env on the coordinator. The broker pod keeps
    `automountServiceAccountToken: false` unless you add the `secret-backend-kubernetes` component.
 3. `credential_ref.kind` in the catalog schema is now `"Secret" | "file" | "k8s" | "vault"` (`vault` takes `path` and `field`);
@@ -4140,9 +4470,9 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
 7. Rollback: a **config** rollback to `file` needs no database change (see "Switching backends: order, smoke test and rollback"
    above). A **binary** rollback does not work against the migrated schema: the store runs its migrations without ignoring
    unknown ones, so an older coordinator refuses to start (`VersionMissing`) once `0034`-`0037` are applied. Restore the database
-   from a backup taken before the upgrade, or drop the four migrations' objects by hand and delete their rows from
+   from a backup taken before the upgrade (see "Backup and restore" and "Upgrading"), or drop the four migrations' objects by hand and delete their rows from
    `_sqlx_migrations`. Managed secrets stay in the backend and are simply unused.
-8. Postgres 15 or newer is required (`0034` uses `UNIQUE NULLS NOT DISTINCT`).
+8. Postgres 15 or newer is required (`0034` uses `UNIQUE NULLS NOT DISTINCT`); the bundled image is 16.
 
 ## Open items carried from the design
 
