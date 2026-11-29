@@ -257,7 +257,8 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) -> PassResult {
 /// functions are otherwise unreachable from an integration test.
 ///
 /// Reports to the `scheduler` loop: a pass is a whole tick (the schedule poll and the task tick's awaited steps; its detached warm/volume sweeps are not
-/// included) or a wake-up agent pass. Registered when this is CALLED, not when the future is first polled.
+/// included). The wake-up agent pass is NOT reported as a scheduler pass: an `Ok` wake would otherwise move the scheduler's
+/// last-success timestamp while full ticks keep failing. Registered when this is CALLED, not when the future is first polled.
 pub fn run_scheduler(deps: Arc<TurnDeps>) -> impl std::future::Future<Output = ()> + Send + 'static {
     crate::supervise::guarded("scheduler", move |handle| async move {
         let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
@@ -266,7 +267,7 @@ pub fn run_scheduler(deps: Arc<TurnDeps>) -> impl std::future::Future<Output = (
                 _ = interval.tick() => handle.pass(scheduler_tick(&deps).await),
                 // `kubeclaw/start_agent` wakes the agent pass so a background run starts at once, not a tick later (Q16). Only the agent
                 // pass: schedules, the sweeper and delivery keep their own cadence.
-                () = deps.background.wake_notified() => handle.pass(crate::task::agent_pass(&deps).await),
+                () = deps.background.wake_notified() => { crate::task::agent_pass(&deps).await; }
             }
         }
     })
