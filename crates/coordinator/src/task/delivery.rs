@@ -213,6 +213,7 @@ pub fn build_injection(mut row: TaskRow) -> anyhow::Result<TaskInjection> {
         raw_is_error: false,
         lazy_output: None,
         agent_run: (row.source == "agent").then_some(row.id.0),
+        rule_tool: super::store_result::rule_tool_of(&row),
     })
 }
 
@@ -242,6 +243,7 @@ pub fn build_group_injection(row: &TaskRow) -> anyhow::Result<TaskInjection> {
         raw_is_error,
         lazy_output: (row.source == "job").then(|| row.channel_instance.clone()),
         agent_run: (row.source == "agent").then_some(row.id.0),
+        rule_tool: super::store_result::rule_tool_of(row),
     })
 }
 
@@ -1166,6 +1168,7 @@ mod tests {
             result_is_error: is_error,
             result_preview: Some(String::new()),
             result_content: content,
+            result_filtered: kubeclaw_store::task::ResultFiltered::None,
             nested_calls: 0,
             cap_notified_at: None,
             cap_notify_attempts: 0,

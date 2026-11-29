@@ -2120,6 +2120,7 @@ dependencies = [
 name = "kubeclaw-coordinator"
 version = "0.1.0"
 dependencies = [
+ "aho-corasick",
  "anyhow",
  "argon2",
  "async-stream",
@@ -2150,6 +2151,7 @@ dependencies = [
  "percent-encoding",
  "rand 0.8.8",
  "rcgen",
+ "regex",
  "reqwest",
  "rsa",
  "rustls",

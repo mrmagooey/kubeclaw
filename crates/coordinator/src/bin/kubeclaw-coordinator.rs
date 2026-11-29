@@ -567,6 +567,7 @@ async fn run_server_inner(
             )
             .with_scratch_max_mib(config.background.scratch_max_mib)
             .with_shm_max_mib(config.background.shm_max_mib)
+            .with_tool_output_max_bytes(config.tool_output_max_bytes)
             .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
             .with_egress_profiles(egress_profiles.clone());
             // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).
@@ -799,8 +800,13 @@ async fn run_server_inner(
     ));
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
-    let turn_control =
-        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::from_config(&config));
+    // Tool output rules: the first snapshot is built BEFORE any listener opens (an unreadable table fails startup).
+    let output_rules = kubeclaw_coordinator::output_rules::OutputRules::load(&pool, config.tool_output_scan_budget)
+        .await
+        .context("loading tool output rules")?;
+    let turn_control = Arc::new(
+        kubeclaw_coordinator::turn::control::TurnControl::from_config(&config).with_output_rules(output_rules.clone()),
+    );
     cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
@@ -915,7 +921,7 @@ async fn run_server_inner(
     let jobs_for_admin = jobs.clone();
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
-        background: Arc::new(BackgroundJobs::new(config.background.clone())),
+        background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
         llm,
@@ -973,6 +979,7 @@ async fn run_server_inner(
         gateway_state.set_agents(weak).context("wiring the agent launcher into the gateway")?;
     }
     gateway_state.set_activity(turn_control.activity().clone());
+    gateway_state.set_output_rules(output_rules.clone());
     // Bound inline: a bind failure aborts startup rather than leaving a
     // coordinator running with no gateway.
     let gateway_bind = config.gateway_bind;
@@ -1054,6 +1061,8 @@ async fn run_server_inner(
     );
     // The activity hub's retention sweep (docs/specs/2026-11-27-v2-activity.md section 4.2); stops with the hub.
     turn_control.activity().spawn_sweeper();
+    // Picks up rule edits made through another replica or directly in the database.
+    output_rules.spawn_refresher(pool.clone(), kubeclaw_coordinator::output_rules::REFRESH_EVERY);
     tokio::spawn(kubeclaw_coordinator::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
@@ -2765,6 +2774,33 @@ mod tests {
             "config.roster_max_age",
         ] {
             assert!(main_src.contains(needle), "main lost: {needle}");
+        }
+    }
+
+    /// The tool output rules are loaded before the first listener binds, handed to the turn registry, and refreshed in the background.
+    #[test]
+    fn main_wires_output_rules() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let load = main_src.find("OutputRules::load(").expect("main lost: OutputRules::load(");
+        for later in ["TcpListener::bind(", "serve_admin("] {
+            let at = main_src.find(later).unwrap_or_else(|| panic!("main lost: {later}"));
+            assert!(load < at, "OutputRules::load( must come before {later}");
+        }
+        assert!(main_src.contains("spawn_refresher("), "main lost: spawn_refresher(");
+        // Each of the three sites that hand the handle on is pinned on its own and must precede the first listener or gateway start.
+        let first_serve = ["serve_gateway(", "supervise_gateway(", "TcpListener::bind("]
+            .iter()
+            .filter_map(|n| main_src.find(n))
+            .min()
+            .expect("main lost: the gateway listener");
+        for site in [
+            "TurnControl::from_config(&config).with_output_rules(",
+            "BackgroundJobs::new(config.background.clone()).with_output_rules(",
+            "gateway_state.set_output_rules(",
+        ] {
+            let at = main_src.find(site).unwrap_or_else(|| panic!("main lost: {site}"));
+            assert!(at < first_serve, "{site} must come before the first listener or gateway start");
         }
     }
 

@@ -31,7 +31,7 @@ Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoam
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
-`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
+`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
@@ -53,11 +53,11 @@ parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
-| 409 | `conflict`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | the request conflicts with current state |
+| 409 | `conflict`, `too_many_rules`, `already_linked`, `external_name`, `backend_read_only`, `conversation_busy`, `conversation_already_owned`, `user_not_disabled`, `user_erased`, `cannot_disable_self`, `cannot_enable_self`, `cannot_erase_self` | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
@@ -492,6 +492,40 @@ Grant `admin:sandboxes`, admin. `204`, or `404`. A turn that listed the sandbox 
 An approval for a sandbox call has the approval source `sandbox` (`source.kind`) on `/v1/approvals` and `/admin/approvals`; its `arguments` is the canonical call `{sandbox, argv, stdin, cwd, timeout_seconds, settings}` (the argv already resolved to the absolute path) and its `reasons[].kind` includes `sandbox_approval` (plus `egress_profile` when a bound profile requires approval).
 
 
+## Tool output rules
+
+Operator-managed rules that redact, or withhold, text matching a literal or a regex in the output of the tools they name (spec `docs/specs/2026-11-29-v2-tool-output-rules.md`). Grant `admin:tool_output_rules`: read for `GET`, admin for `PUT` and `DELETE`; `admin:*` also implies it, and no other grant does. A rule is `{name, matcher: {kind, value}, action, tools, label, rich, enabled, created_at, updated_at}`. The matcher value is returned as stored to a reader of the grant. A write takes effect on the next tool result of the replica that answered (other replicas converge within seconds).
+
+### GET /admin/tool-output-rules
+
+Grant `admin:tool_output_rules`, read. A page of rules (the usual `limit` and `cursor`), by name. Each rule also carries `hits`: the matches since the answering replica started (a counter per rule that is never a metric label).
+
+### GET /admin/tool-output-rules/:name
+
+Grant `admin:tool_output_rules`, read. The rule with `hits`, or `404` `not_found`.
+
+### PUT /admin/tool-output-rules/:name
+
+Grant `admin:tool_output_rules`, admin. Body `{name, matcher: {kind, value}, action, tools, label?, rich?, enabled?}`; `name` must equal `:name`. `201` when created, `200` when updated, with the stored rule plus `warnings` (always present, possibly empty): a `tools` entry that names an unregistered capability or registry tool, and a `withhold` rule with `rich: drop`. A refused rule is a `400` `{"code": "invalid_rule", "field": "<path>", "message": "..."}` (`field` is `name`, `matcher.kind`, `matcher.value`, `action`, `tools`, `tools[<i>]`, `label`, `rich`, `enabled` or an unknown field's own name); a 101st rule is `409` `too_many_rules`. Each write records one `authz_audit` row (verb `admin`, resource `tool_output_rule:<name>`, reason `created`, `updated: <changed field names>`, `unchanged` (an idempotent PUT that changes nothing still writes its row) or `deleted`; never a value).
+
+Body fields and limits, as the server enforces them: `name` 1 to 64 characters from `a-z`, `0-9`, `_` and `-`, equal to `:name`. `matcher.kind` is `literal` or `regex`; `matcher.value` is 1 to 1024 bytes and, for `regex`, must compile (a regex error message is the regex engine's own text and never repeats the value otherwise). `action` is `redact` or `withhold`. `tools` is a list of 1 to 64 tool names (each 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `_`, `.`, `/`, `:` and `-`), sorted and de-duplicated on store; `*` is only allowed alone (`["*"]`). `label` is optional (default none), 1 to 40 characters from `A-Z`, `a-z`, `0-9`, space, `_` and `-`; `null` means none. `rich` defaults to `keep` (the other value is `drop`). `enabled` defaults to `true`. Unknown fields are refused. At most 100 rules may exist and disabled rules count toward the limit (`409` `too_many_rules`); the set of enabled rules must also compile together, else `400` `invalid_rule` on `matcher.value`.
+
+### DELETE /admin/tool-output-rules/:name
+
+Grant `admin:tool_output_rules`, admin. `204`, or `404` `not_found`. DELETE always works: it is the way back when the stored set cannot be edited (see "Rule set size" below).
+
+### What a rule does
+
+A rule applies to the text blocks of a tool result (text `resource` blocks, including the `uri` that names their attachment, and a `resource_link`'s `uri`, `title` and `name` included; a secret split across two blocks is not matched) that name a tool in `tools` (`["*"]` means every tool), before the model, the channel or a task row sees it. A `redact` rule replaces every match with `[redacted]`, or `[redacted: <label>]` when the rule has a `label` (the label is shown to the model and to viewers: it is not a secret). A `withhold` rule replaces the whole result with the error text `tool output withheld` (it names no rule, tool or count). `rich: drop` also removes the non-text blocks (images, audio, resources) of a result a rule matched; a result with only non-text blocks never matches. Images, audio, blob (binary) resources, files and attachment bytes are never scanned. A result already stored but not yet delivered is not rescanned when a rule is added or changed (cancel or delete the task to stop it), and each hit writes one audit row inline, so a `*` rule that matches often adds one insert per hit.
+
+Order: rules run first, then `on_tool_result` guards see the redacted text (never a redacted span or a withheld original); a guard's `replace` text is filtered again before it is applied. Rules are not retroactive: a write applies to results produced after it, and stored results, conversation history and delivered task results keep what they held. A result stored by a task writer is filtered once, when stored; at delivery only the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text are filtered again. A capability's `progress_note` text (the notes shown by `task_status` and `list_tasks`, and task events) is not filtered.
+
+Where it shows: `result_filtered` on the task views, and `filtered` on `tool.finished` in [Activity](#activity) (the activity `result_text` is the redacted text). Both carry the status only. The model never sees a flag.
+
+### Rule set size
+
+The enabled rules are compiled together. The check of the whole candidate set (the stored rules with this PUT applied) runs inside the store's transaction under the same lock as the write, so concurrent PUTs cannot together make the stored set uncompilable; an over-large set is refused `400 invalid_rule` (`field: matcher.value`) and the message names the number of enabled regex (or literal) rules. Unicode counted repeats such as `\w{n}` or `\d{n}` are expensive in the regex set (about 83 rules of `\w{16}` exhaust the size limit). Write `[A-Za-z0-9_]{16}` or `(?-u:\w){16}` instead. If the stored set is already over the limit by more than one rule, a PUT that only disables a rule can itself be rejected; DELETE always works, so delete rules until the set fits. A stored rule that cannot be compiled withholds the tools it names (fail closed) and is counted in `kubeclaw_tool_output_rule_build_errors_total`. A refresh that fails to read the stored rules keeps the replica's last good rules and is counted in `kubeclaw_tool_output_rule_refresh_failures_total`.
+
 ## Volumes
 
 Managed volume classes (spec `docs/specs/2026-11-26-v2-managed-volumes.md`): persistent PVC storage that tools and per-call sandboxes mount through a `volumes` list. A class has a `scope`: `deployment` (the operator's own existing PVC, `claim`, always mounted read-only), `principal` (one coordinator-created PVC per user) or `conversation` (one per user per conversation). Grant `admin:volumes`; widening the `volumes` of a tool or sandbox manifest (naming a class it did not name, changing an entry's path, or flipping `read_only` to writable) also needs `admin:volumes`, besides `admin:tools` or `admin:sandboxes` (keeping, removing or tightening an entry does not). A refused class is a `400` with `{"code": "invalid_volume", "field": "<member>", "message": "..."}`.
@@ -792,11 +826,11 @@ Grant `admin:schedules`, admin. Cancels the schedule.
 
 ### GET /admin/tasks
 
-Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`).
+Grant `admin:tasks`, read. List of background tasks (no `result_content`). Filters: `user=<username>`, `status=`. Each task carries `group` (the task group id from `kubeclaw/join_tasks`, or `null`) and `result_filtered` (`none`, `redacted` or `withheld`, see [Tool output rules](#tool-output-rules)).
 
 ### GET /admin/tasks/:id
 
-Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
+Grant `admin:tasks`, read. One task, with its retained `result_content`. `400` for a non-UUID id. The same `group` key. Both views carry `result_filtered` (`none`, `redacted` or `withheld`): whether a [tool output rule](#tool-output-rules) changed the result when it was stored. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
 ### DELETE /admin/tasks/:id
 
@@ -998,7 +1032,7 @@ An event is a JSON object: `id`, `turn_id`, `at` (RFC 3339, milliseconds, UTC), 
 | `model.started` | `model_call` (1-based within its loop), `model` |
 | `model.finished` | `model_call`, `input_tokens`, `output_tokens`, `stop_reason` (each may be null) |
 | `tool.started` | `call_id`, `call_index` (null inside a run), `tool`; [detail] `rationale`, `arguments_json`, `arguments_truncated` |
-| `tool.finished` | `call_id`, `call_index`, `tool`, `ok`, `code` (a failure code or null), `refused_by` (`guard`, `policy`, `approval` or null); [detail] `result_text`, `result_truncated` |
+| `tool.finished` | `call_id`, `call_index`, `tool`, `ok`, `code` (a failure code or null), `refused_by` (`guard`, `policy`, `approval` or null), `filtered` (`none`, `redacted` or `withheld`), whether a [tool output rule](#tool-output-rules) changed the result (a status field, shown at both levels, with no rule name, count or content); [detail] `result_text`, `result_truncated` |
 | `approval.pending` | `tool`, `expires_at`, `parked`; `approval_id` for the owner only |
 | `approval.resolved` | `tool`, `state`, `resolution`; `approval_id` for the owner only |
 | `run.started` | `run` (`id`, `profile`, `mode`), `parent_run_id` |

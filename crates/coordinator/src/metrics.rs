@@ -18,6 +18,7 @@ pub fn render_all() -> String {
     out.push_str(&crate::turn::sandbox::render());
     out.push_str(&crate::turn::volume::render());
     out.push_str(&crate::activity::render());
+    out.push_str(&crate::output_rules::metrics::render());
     out
 }
 
@@ -71,6 +72,9 @@ mod tests {
             ("kubeclaw_volume_active", "gauge"),
             ("kubeclaw_activity_events_total", "counter"),
             ("kubeclaw_activity_entries_over_cap_total", "counter"),
+            ("kubeclaw_tool_output_rule_hits_total", "counter"),
+            ("kubeclaw_tool_output_scan_overruns_total", "counter"),
+            ("kubeclaw_tool_output_rule_build_errors_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

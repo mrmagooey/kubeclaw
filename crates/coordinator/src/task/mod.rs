@@ -9,6 +9,7 @@ pub mod create;
 pub mod delivery;
 pub mod events;
 pub mod meta;
+pub mod store_result;
 pub mod sweep;
 pub mod tools;
 pub mod volume_sweep;

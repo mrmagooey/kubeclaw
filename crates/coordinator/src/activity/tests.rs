@@ -392,7 +392,7 @@ fn orphan_finished_is_stored_without_underflow() {
     let h = hub();
     let t = h.open(info("a"));
     t.tap()
-        .tool_finished("c1", Some(1), "x/y", None, None, "res");
+        .tool_finished("c1", Some(1), "x/y", None, None, "res", crate::output_rules::Filtered::None);
     let v = h.turn_view(&owner_reader(), "a").unwrap();
     assert_eq!(v.summary.open_tools, 0);
     assert!(matches!(
@@ -417,6 +417,7 @@ fn orphan_finished_is_stored_without_underflow() {
         Some(crate::turn::failure::FailureCode::ToolError),
         Some(RefusedBy::Policy),
         "bad",
+        crate::output_rules::Filtered::None,
     );
     assert_eq!(
         h.turn_view(&owner_reader(), "a")
@@ -683,6 +684,7 @@ fn a_finished_without_started_does_not_close_another_open_call() {
         Some(crate::turn::failure::FailureCode::NotPermitted),
         Some(RefusedBy::Guard),
         "",
+        crate::output_rules::Filtered::None,
     );
     let open = |h: &Arc<ActivityHub>| {
         h.turn_view(&owner_reader(), "a")
@@ -870,8 +872,8 @@ fn tool_finished_after_end_closes_only_a_call_open_in_the_entry() {
     tool_started(&tap, 1);
     t.end(Outcome::Failed);
     assert_eq!(h.turn_view(&owner_reader(), "a").unwrap().summary.open_tools, 0);
-    tap.tool_finished("c1", Some(1), "x/y", None, None, "ok");
-    tap.tool_finished("c9", Some(9), "x/y", None, None, "ok");
+    tap.tool_finished("c1", Some(1), "x/y", None, None, "ok", crate::output_rules::Filtered::None);
+    tap.tool_finished("c9", Some(9), "x/y", None, None, "ok", crate::output_rules::Filtered::None);
     let kinds: Vec<_> = events_of(&h, "a").iter().map(|e| e.body.kind()).collect();
     assert_eq!(
         kinds,
@@ -885,7 +887,7 @@ fn detail_not_stored_when_not_allowed() {
     let t = h.open(test_info("a", owner(), Uuid::from_u128(100), false, false));
     let tap = t.tap();
     tap.tool_started("c1", Some(1), "x/y", Some("why"), &json!({"k": "v".repeat(10_000)}));
-    tap.tool_finished("c1", Some(1), "x/y", None, None, &"r".repeat(10_000));
+    tap.tool_finished("c1", Some(1), "x/y", None, None, &"r".repeat(10_000), crate::output_rules::Filtered::None);
     let evs = events_of(&h, "a");
     for e in &evs {
         match &e.body {
@@ -963,4 +965,39 @@ fn roster_changed_reaches_subscribers_and_never_blocks() {
 #[test]
 fn render_includes_roster_counters() {
     assert!(render().contains("kubeclaw_roster_reports_total"));
+}
+
+#[test]
+fn tool_finished_carries_filtered_at_both_levels() {
+    use crate::output_rules::Filtered;
+    let h = hub();
+    let t = h.open(info("a"));
+    let tap = t.tap();
+    for (n, f) in [(1u32, Filtered::None), (2, Filtered::Redacted), (3, Filtered::Withheld)] {
+        tool_started(&tap, n);
+        tap.tool_finished(&format!("c{n}"), Some(n), "x/y", None, None, "text", f);
+    }
+    let evs = events_of(&h, "a");
+    let finished: Vec<&Arc<StoredEvent>> = evs.iter().filter(|e| matches!(e.body, EventBody::ToolFinished { .. })).collect();
+    assert_eq!(finished.len(), 3);
+    for (e, want) in finished.iter().zip(["none", "redacted", "withheld"]) {
+        let status = event::project(e, h.epoch(), Level::Status, true);
+        let detail = event::project(e, h.epoch(), Level::Detail, true);
+        assert_eq!(status["filtered"], want, "{status}");
+        assert_eq!(detail["filtered"], want, "{detail}");
+        assert!(status.get("result_text").is_none(), "the status level carries no content: {status}");
+    }
+}
+
+#[test]
+fn filtered_survives_strip() {
+    use crate::output_rules::Filtered;
+    let h = hub();
+    let t = h.open(info("a"));
+    t.tap().tool_finished("c1", Some(1), "x/y", None, None, "text", Filtered::Redacted);
+    let mut ev = events_of(&h, "a").iter().find(|e| matches!(e.body, EventBody::ToolFinished { .. })).map(|e| (**e).clone()).unwrap();
+    assert!(ev.strip_detail());
+    assert!(matches!(ev.body, EventBody::ToolFinished { filtered: Filtered::Redacted, detail: None, .. }));
+    let status = event::project(&ev, h.epoch(), Level::Status, true);
+    assert_eq!(status["filtered"], "redacted");
 }

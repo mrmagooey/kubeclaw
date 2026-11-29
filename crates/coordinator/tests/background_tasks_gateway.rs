@@ -56,6 +56,8 @@ async fn start_on(
         state = state.with_max_concurrent_completions(n);
     }
     let state = Arc::new(state);
+    // An unwired gateway withholds every completion (fail closed); these tests are about the completion protocol, not the rules.
+    state.set_output_rules(kubeclaw_coordinator::output_rules::OutputRules::empty());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
@@ -970,7 +972,7 @@ async fn a_task_delegation_is_refused_unless_the_task_is_running_and_before_its_
         .await
         .unwrap();
     new_task(&gw, "echo", "d").await;
-    task::complete_task(&gw.pool, "capability", "echo", "d", &json!([]), false)
+    task::complete_task(&gw.pool, "capability", "echo", "d", &json!([]), false, task::ResultFiltered::None)
         .await
         .unwrap();
     let past = new_task(&gw, "echo", "p").await;

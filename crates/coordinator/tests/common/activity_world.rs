@@ -196,7 +196,7 @@ pub fn open_entry(aw: &AW, turn_id: &str, owner: PrincipalId, conversation: Uuid
 pub fn tool_pair(turn: &ActivityTurn, id: &str, args: Value) {
     let tap = turn.tap();
     tap.tool_started(id, Some(0), "echo__a", Some("because"), &args);
-    tap.tool_finished(id, Some(0), "echo__a", None, None, "result-text");
+    tap.tool_finished(id, Some(0), "echo__a", None, None, "result-text", kubeclaw_coordinator::output_rules::Filtered::None);
 }
 
 pub fn url(aw: &AW, path: &str) -> String {

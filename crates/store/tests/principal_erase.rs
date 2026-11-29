@@ -55,6 +55,7 @@ async fn populate(pool: &PgPool, u: Uuid, conv: Uuid, tag: &str, identity_subjec
                 &ext,
                 &serde_json::json!("result text"),
                 false,
+                task::ResultFiltered::None,
             )
             .await
             .unwrap();

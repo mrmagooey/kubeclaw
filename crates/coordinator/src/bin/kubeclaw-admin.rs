@@ -87,6 +87,9 @@ enum Command {
     /// Register (PUT), inspect (GET/LIST) or remove (DELETE) a managed volume class, and list or erase its instances
     /// (docs/specs/2026-11-26-v2-managed-volumes.md). Requires the admin:volumes grant.
     Volume(VolumeArgs),
+    /// Register (PUT), inspect (GET/LS) or remove (DELETE) a tool output rule: text matching a literal or regex is redacted from, or
+    /// withholds, the output of the tools it names (docs/specs/2026-11-29-v2-tool-output-rules.md). Requires admin:tool_output_rules.
+    ToolOutputRule(ToolOutputRuleArgs),
     /// Create a local user, or set/reset one's password (A16). Requires
     /// admin:users. `create` needs no escalation guard -- a brand-new user
     /// starts with zero grants -- but `set-password` is guarded (A10): the
@@ -267,6 +270,47 @@ enum VolumeAction {
     Delete(VolumeNameArgs),
     /// List a class's instances (per-principal or per-conversation volumes), or mark one or all of them for deletion.
     Instances(VolumeInstancesArgs),
+}
+
+#[derive(Args)]
+struct ToolOutputRuleArgs {
+    #[command(subcommand)]
+    action: ToolOutputRuleAction,
+}
+
+#[derive(Subcommand)]
+enum ToolOutputRuleAction {
+    /// List every tool output rule (with its hit count since the answering replica started).
+    Ls(ToolOutputRuleListArgs),
+    /// Fetch one rule by name.
+    Get(ToolOutputRuleNameArgs),
+    /// Upsert a rule from a JSON file. The file's own "name" is what gets PUT to.
+    Put(ToolOutputRulePutArgs),
+    /// Remove a rule by name.
+    Delete(ToolOutputRuleNameArgs),
+}
+
+#[derive(Args)]
+struct ToolOutputRulePutArgs {
+    /// Path to the rule JSON file.
+    #[arg(long)]
+    file: std::path::PathBuf,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct ToolOutputRuleNameArgs {
+    /// The rule's name.
+    name: String,
+    #[command(flatten)]
+    token: TokenArg,
+}
+
+#[derive(Args)]
+struct ToolOutputRuleListArgs {
+    #[command(flatten)]
+    token: TokenArg,
 }
 
 #[derive(Args)]
@@ -2144,6 +2188,36 @@ fn volume_error_message(status: reqwest::StatusCode, body: &str, name: Option<&s
     registry_error_message(status, body)
 }
 
+/// Tool output rule errors: 400 and 409 show the server's `field` and `message`; a 404 names the rule.
+fn tool_output_rule_error_message(status: reqwest::StatusCode, body: &str, name: Option<&str>) -> String {
+    let parsed: Option<serde_json::Value> = serde_json::from_str(body).ok();
+    let clean = |v: &serde_json::Value, key: &str, max: usize| -> Option<String> {
+        let t: String = v.get(key)?.as_str()?.chars().filter(|c| !c.is_control()).take(max).collect();
+        let t = t.trim().to_string();
+        (!t.is_empty()).then_some(t)
+    };
+    let word = match status {
+        reqwest::StatusCode::BAD_REQUEST => Some("rule rejected"),
+        reqwest::StatusCode::CONFLICT => Some("conflict"),
+        _ => None,
+    };
+    if let (Some(word), Some(v)) = (word, &parsed) {
+        if let Some(message) = clean(v, "message", 500) {
+            return match clean(v, "field", 100) {
+                Some(field) => format!("{word}: {field}: {message}"),
+                None => format!("{word}: {message}"),
+            };
+        }
+    }
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return match name {
+            Some(n) => format!("not found: no tool output rule named `{}`", n.chars().filter(|c| !c.is_control()).collect::<String>()),
+            None => "not found".to_string(),
+        };
+    }
+    registry_error_message(status, body)
+}
+
 /// Spec §4.6: the `warnings` array of a successful registry put response, if any.
 fn registry_put_warnings(body: &str) -> Vec<String> {
     serde_json::from_str::<serde_json::Value>(body)
@@ -2628,6 +2702,70 @@ async fn run() -> anyhow::Result<()> {
                     )
                     .await?;
                     println!("{}", render_manifest_json(&parsed));
+                }
+            }
+        },
+        Command::ToolOutputRule(ToolOutputRuleArgs { action }) => match action {
+            ToolOutputRuleAction::Put(ToolOutputRulePutArgs { file, token: TokenArg { token } }) => {
+                let raw = std::fs::read_to_string(&file)
+                    .with_context(|| format!("reading tool output rule file {}", file.display()))?;
+                let body: serde_json::Value = serde_json::from_str(&raw)
+                    .with_context(|| format!("{} was not valid JSON", file.display()))?;
+                let name = body["name"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("tool output rule file has no string \"name\" field"))?
+                    .to_string();
+                let resp = client
+                    .put(admin_url(&cli.url, &["tool-output-rules", &name])?)
+                    .bearer_auth(&token)
+                    .json(&body)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(tool_output_rule_error_message(status, &response_body, Some(&name)));
+                }
+                for w in registry_put_warnings(&response_body) {
+                    eprintln!("warning: {w}");
+                }
+            }
+            ToolOutputRuleAction::Get(ToolOutputRuleNameArgs { name, token: TokenArg { token } }) => {
+                let resp = client
+                    .get(admin_url(&cli.url, &["tool-output-rules", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let response_body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(tool_output_rule_error_message(status, &response_body, Some(&name)));
+                }
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&response_body).context("parsing tool output rule GET response")?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            ToolOutputRuleAction::Ls(ToolOutputRuleListArgs { token: TokenArg { token } }) => {
+                let parsed = list_all(
+                    &client,
+                    admin_url(&cli.url, &["tool-output-rules"])?,
+                    &token,
+                    cli.limit,
+                    registry_error_message,
+                )
+                .await?;
+                println!("{}", render_manifest_json(&parsed));
+            }
+            ToolOutputRuleAction::Delete(ToolOutputRuleNameArgs { name, token: TokenArg { token } }) => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["tool-output-rules", &name])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let response_body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(tool_output_rule_error_message(status, &response_body, Some(&name)));
                 }
             }
         },

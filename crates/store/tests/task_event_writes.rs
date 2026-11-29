@@ -85,7 +85,7 @@ async fn complete_task_writes_one_row_per_declaring_capability_for_completed_and
     cap(&w.pool, "silent", &[], json!({}), json!({})).await;
     for (ext, is_error, want) in [("ok-1", false, "completed"), ("bad-1", true, "failed")] {
         let id = mk(&w.pool, w.alice, "capability", "echo", ext, "c1").await;
-        let out = task::complete_task(&w.pool, "capability", "echo", ext, &text("done"), is_error).await.unwrap();
+        let out = task::complete_task(&w.pool, "capability", "echo", ext, &text("done"), is_error, task::ResultFiltered::None).await.unwrap();
         assert!(matches!(out, CompleteOutcome::Completed(_)));
         let mut rows: Vec<_> = outbox(&w.pool).await.into_iter().filter(|r| r.1 == id.0).collect();
         rows.sort_by(|a, b| a.2.cmp(&b.2)); // fan-out insertion order is the planner's, not ours
@@ -95,7 +95,7 @@ async fn complete_task_writes_one_row_per_declaring_capability_for_completed_and
     }
     // a second completion of the same task is AlreadyCompleted and writes nothing more (first result wins)
     let before = outbox(&w.pool).await.len();
-    let again = task::complete_task(&w.pool, "capability", "echo", "ok-1", &text("again"), false).await.unwrap();
+    let again = task::complete_task(&w.pool, "capability", "echo", "ok-1", &text("again"), false, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(again, CompleteOutcome::AlreadyCompleted(_)));
     assert_eq!(outbox(&w.pool).await.len(), before);
 }
@@ -106,13 +106,13 @@ async fn the_past_deadline_branch_writes_a_timed_out_event_although_it_returns_n
     cap(&w.pool, "echo", &HOOK, json!({}), json!({"tasks": true})).await;
     let id = mk(&w.pool, w.alice, "capability", "echo", "late-1", "c1").await;
     sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(id.0).execute(&w.pool).await.unwrap();
-    let out = task::complete_task(&w.pool, "capability", "echo", "late-1", &text("too late, with a result"), false).await.unwrap();
+    let out = task::complete_task(&w.pool, "capability", "echo", "late-1", &text("too late, with a result"), false, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::NotRunning));
     let rows = outbox(&w.pool).await;
     assert_eq!(rows.len(), 1, "the early-returning branch must enqueue BEFORE its commit");
     assert_eq!((rows[0].3.as_str(), rows[0].4.clone()), ("timed_out", None), "a timeout has no result, even when the late result was posted");
     // the same call again: the task is terminal (NotRunning at the top), nothing more is written
-    let again = task::complete_task(&w.pool, "capability", "echo", "late-1", &text("x"), false).await.unwrap();
+    let again = task::complete_task(&w.pool, "capability", "echo", "late-1", &text("x"), false, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(again, CompleteOutcome::NotRunning));
     assert_eq!(outbox(&w.pool).await.len(), 1);
 }
@@ -153,7 +153,7 @@ async fn a_job_source_task_completed_through_complete_task_writes_with_the_tool_
     cap(&w.pool, "notifier", &HOOK, json!({}), json!({})).await;
     let id = mk(&w.pool, w.alice, "job", "slow", "ignored", "c1").await;
     let ext = ext_of(&w.pool, id).await;
-    let out = task::complete_task(&w.pool, "job", "slow", &ext, &text("hello"), false).await.unwrap();
+    let out = task::complete_task(&w.pool, "job", "slow", &ext, &text("hello"), false, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::Completed(_)));
     let rows = outbox(&w.pool).await;
     assert_eq!((rows.len(), rows[0].1, rows[0].2.as_str(), rows[0].3.as_str()), (1, id.0, "notifier", "completed"));
@@ -167,7 +167,7 @@ async fn include_result_is_snapshotted_at_completion_cut_at_16000_characters_and
     cap(&w.pool, "echo", &[], json!({}), json!({"tasks": true})).await;
     let long: String = "\u{20ac}".repeat(20_000);
     mk(&w.pool, w.alice, "capability", "echo", "r-1", "c1").await;
-    task::complete_task(&w.pool, "capability", "echo", "r-1", &text(&long), false).await.unwrap();
+    task::complete_task(&w.pool, "capability", "echo", "r-1", &text(&long), false, task::ResultFiltered::None).await.unwrap();
     let rows = outbox(&w.pool).await;
     let flagged = rows.iter().find(|r| r.2 == "flagged").unwrap();
     assert_eq!(flagged.4.as_ref().unwrap().chars().count(), 16_000);
@@ -176,13 +176,13 @@ async fn include_result_is_snapshotted_at_completion_cut_at_16000_characters_and
     assert_eq!((plain.4.clone(), plain.5), (None, None));
     // a short result: not truncated
     mk(&w.pool, w.alice, "capability", "echo", "r-2", "c1").await;
-    task::complete_task(&w.pool, "capability", "echo", "r-2", &text("short"), false).await.unwrap();
+    task::complete_task(&w.pool, "capability", "echo", "r-2", &text("short"), false, task::ResultFiltered::None).await.unwrap();
     let r2 = outbox(&w.pool).await.into_iter().find(|r| r.2 == "flagged" && r.4.as_deref() == Some("short")).unwrap();
     assert_eq!(r2.5, Some(false));
     // seeded garbage include_result never breaks a completion (Review Focus 1)
     cap(&w.pool, "garbage", &HOOK, json!({"kubeclaw.on_task_complete": {"include_result": "soon"}}), json!({})).await;
     mk(&w.pool, w.alice, "capability", "echo", "r-3", "c1").await;
-    let out = task::complete_task(&w.pool, "capability", "echo", "r-3", &text("still completes"), false).await.unwrap();
+    let out = task::complete_task(&w.pool, "capability", "echo", "r-3", &text("still completes"), false, task::ResultFiltered::None).await.unwrap();
     assert!(matches!(out, CompleteOutcome::Completed(_)));
     assert!(outbox(&w.pool).await.iter().any(|r| r.2 == "garbage" && r.4.is_none()));
 }
@@ -196,12 +196,12 @@ async fn an_outbox_write_failure_rolls_the_whole_transition_back() {
     sqlx::query("UPDATE task SET deadline_at = now() - interval '1 second' WHERE id = $1").bind(late.0).execute(&w.pool).await.unwrap();
     // Positive control FIRST: with the table healthy a completion works (so the failure below is the CHECK, not the fixture).
     let ok = mk(&w.pool, w.alice, "capability", "echo", "atom-ok", "c1").await;
-    assert!(matches!(task::complete_task(&w.pool, "capability", "echo", "atom-ok", &text("x"), false).await.unwrap(), CompleteOutcome::Completed(_)));
+    assert!(matches!(task::complete_task(&w.pool, "capability", "echo", "atom-ok", &text("x"), false, task::ResultFiltered::None).await.unwrap(), CompleteOutcome::Completed(_)));
     let _ = ok;
     sqlx::query("ALTER TABLE task_event_outbox ADD CONSTRAINT force_fail CHECK (false) NOT VALID").execute(&w.pool).await.unwrap();
-    let r = task::complete_task(&w.pool, "capability", "echo", "atom-1", &text("x"), false).await;
+    let r = task::complete_task(&w.pool, "capability", "echo", "atom-1", &text("x"), false, task::ResultFiltered::None).await;
     assert!(r.is_err(), "the normal branch propagates the write error");
-    let r = task::complete_task(&w.pool, "capability", "echo", "atom-2", &text("x"), false).await;
+    let r = task::complete_task(&w.pool, "capability", "echo", "atom-2", &text("x"), false, task::ResultFiltered::None).await;
     assert!(r.is_err(), "the past-deadline branch propagates it too");
     let status = |id: TaskId| sqlx::query_scalar::<_, String>("SELECT status || '/' || delivery_status FROM task WHERE id = $1").bind(id.0).fetch_one(&w.pool);
     assert_eq!(status(normal).await.unwrap(), "running/none", "rolled back: still running, no delivery pending");
@@ -253,7 +253,7 @@ async fn no_cancel_path_writes_an_event_and_a_completion_afterwards_still_does()
     assert_eq!(outbox(&w.pool).await.len(), 0, "a cancel writes no event, on any of the seven paths");
     // positive control: a completion in the same database writes
     mk(&w.pool, w.alice, "capability", "echo", "c-done", "c1").await;
-    task::complete_task(&w.pool, "capability", "echo", "c-done", &text("ok"), false).await.unwrap();
+    task::complete_task(&w.pool, "capability", "echo", "c-done", &text("ok"), false, task::ResultFiltered::None).await.unwrap();
     assert_eq!(outbox(&w.pool).await.len(), 1);
 }
 
@@ -268,7 +268,7 @@ async fn principal_erase_deletes_the_undelivered_events_and_keeps_delivered_ones
     let a2 = mk(&w.pool, w.alice, "capability", "echo", "a-2", "c1").await;
     let b1 = mk(&w.pool, bob, "capability", "echo", "b-1", "c1").await;
     for (ext, _) in [("a-1", a1), ("a-2", a2), ("b-1", b1)] {
-        task::complete_task(&w.pool, "capability", "echo", ext, &text("secret result"), false).await.unwrap();
+        task::complete_task(&w.pool, "capability", "echo", ext, &text("secret result"), false, task::ResultFiltered::None).await.unwrap();
     }
     sqlx::query("UPDATE task_event_outbox SET delivered_at = now(), result_text = NULL WHERE task_id = $1").bind(a1.0).execute(&w.pool).await.unwrap();
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.alice.0).execute(&w.pool).await.unwrap();
@@ -296,7 +296,7 @@ async fn conversation_erase_nulls_the_snapshotted_result_text_but_keeps_the_even
     mk(&w.pool, w.alice, "capability", "echo", "k-1", "doomed").await;
     mk(&w.pool, w.alice, "capability", "echo", "k-2", "kept").await;
     for ext in ["k-1", "k-2"] {
-        task::complete_task(&w.pool, "capability", "echo", ext, &text("private result"), false).await.unwrap();
+        task::complete_task(&w.pool, "capability", "echo", ext, &text("private result"), false, task::ResultFiltered::None).await.unwrap();
     }
     assert!(erase(&w.pool, "chan-1", "doomed").await.unwrap().is_some());
     let rows: Vec<(String, Option<String>, Option<bool>)> = sqlx::query_as(
@@ -321,7 +321,7 @@ async fn completing_and_the_sweeper_racing_on_an_overdue_task_make_exactly_one_t
         // two separate pool connections, started together
         let late = text("late");
         let (completed, swept) = tokio::join!(
-            task::complete_task(&w.pool, "capability", "echo", &ext, &late, false),
+            task::complete_task(&w.pool, "capability", "echo", &ext, &late, false, task::ResultFiltered::None),
             task::timeout_overdue(&w.pool, 100),
         );
         // whether the sweeper or complete_task won is the race; the invariants below hold either way

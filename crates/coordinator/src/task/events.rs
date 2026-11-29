@@ -399,7 +399,7 @@ mod tests {
             origin_turn_id: "t1".into(), description: "scan example.org".into(), status, delivery: DeliveryStatus::Pending,
             delivery_attempts: 0, delivery_reason: None, next_attempt_at: None, created_at: at(-3_600_000_000),
             deadline_at: at(3_600_000_000), ended_at: Some(at(123_456)), delivered_at: None, cancelled_by: None, cancel_reason: None,
-            result_is_error: Some(false), result_preview: Some("p".into()), result_content: None, nested_calls: 0,
+            result_is_error: Some(false), result_preview: Some("p".into()), result_content: None, result_filtered: kubeclaw_store::task::ResultFiltered::None, nested_calls: 0,
             cap_notified_at: None, cap_notify_attempts: 0, notice_sent_at: None, progress_note: Some("halfway".into()),
             progress_at: None, origin_tool: Some("start_scan".into()), group_id: None, username: None,
         }

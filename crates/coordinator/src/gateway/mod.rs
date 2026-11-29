@@ -423,6 +423,8 @@ pub struct GatewayState {
     pub(crate) agent_run_permits: agent_runs::AgentRunPermits,
     /// The activity hub a capability's task completion reports `task.settled` to, set once at startup; unset in tests (nothing reported).
     activity: std::sync::OnceLock<Arc<crate::activity::ActivityHub>>,
+    /// The tool output rules a capability's task completion is filtered by, set once at startup; unset in tests (the empty handle).
+    output_rules: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>>,
 }
 
 impl GatewayState {
@@ -433,6 +435,29 @@ impl GatewayState {
 
     pub(crate) fn activity(&self) -> Option<&Arc<crate::activity::ActivityHub>> {
         self.activity.get()
+    }
+
+    /// Sets the tool output rules once. A second call is a startup bug and panics: the first handle would silently stay in use.
+    pub fn set_output_rules(&self, rules: Arc<crate::output_rules::OutputRules>) {
+        assert!(self.output_rules.set(rules).is_ok(), "the gateway's tool output rules were already set");
+    }
+
+    /// The rules handle. Unset is a wiring bug: outside unit tests it is logged and every result is withheld (fail closed); the
+    /// empty handle (no rules) is only for unit tests of this crate.
+    pub(crate) fn output_rules(&self) -> Arc<crate::output_rules::OutputRules> {
+        if let Some(rules) = self.output_rules.get() {
+            return rules.clone();
+        }
+        #[cfg(test)]
+        {
+            crate::output_rules::OutputRules::empty()
+        }
+        #[cfg(not(test))]
+        {
+            static FAIL_CLOSED: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>> = std::sync::OnceLock::new();
+            tracing::error!("the gateway has no tool output rules handle (startup wiring bug); every task result is withheld");
+            FAIL_CLOSED.get_or_init(crate::output_rules::OutputRules::withhold_all).clone()
+        }
     }
 
     /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
@@ -492,6 +517,7 @@ impl GatewayState {
                 agent_runs::MAX_AGENT_RUN_REQUESTS_PER_CAPABILITY,
             ),
             activity: std::sync::OnceLock::new(),
+            output_rules: std::sync::OnceLock::new(),
         })
     }
 

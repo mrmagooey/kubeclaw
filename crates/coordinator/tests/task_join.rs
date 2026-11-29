@@ -673,7 +673,7 @@ async fn a_group_waits_for_the_slowest_member_and_delivers_on_the_tick_after_it_
     assert!(per_row.is_empty() && per_group.is_empty(), "one member still runs: nothing is delivered, not even the finished one");
     assert!(d.llm.requests().is_empty());
     assert_eq!(fresh(&d, done.id).await.delivery, DeliveryStatus::Pending);
-    task::complete_task(&d.pool, "capability", "echo", "slow", &text("result of slow"), false).await.unwrap();
+    task::complete_task(&d.pool, "capability", "echo", "slow", &text("result of slow"), false, task::ResultFiltered::None).await.unwrap();
     let (_, per_group) = gtick(&d).await;
     assert_eq!(per_group, vec![(g, DeliveryOutcome::Started)]);
     assert_eq!(roles(&d).await, vec!["assistant", "tool", "tool", "assistant"]);
@@ -693,7 +693,7 @@ async fn wait_expiry_delivers_the_finished_members_and_the_runner_delivers_alone
     assert_eq!(fresh(&d, slow.id).await.group_id, None, "the running member left the group");
     assert_eq!(roles(&d).await, vec!["assistant", "tool", "assistant"], "a group with one survivor still uses the group path");
     // later: the runner completes and delivers ALONE with its own turn (positive control for "two replies")
-    task::complete_task(&d.pool, "capability", "echo", "slow", &text("result of slow"), false).await.unwrap();
+    task::complete_task(&d.pool, "capability", "echo", "slow", &text("result of slow"), false, task::ResultFiltered::None).await.unwrap();
     let (per_row, per_group) = gtick(&d).await;
     assert_eq!((per_row, per_group), (vec![(slow.id, DeliveryOutcome::Started)], vec![]));
     assert_eq!(d.llm.requests().len(), 2);
@@ -716,10 +716,10 @@ async fn wait_expiry_with_every_member_still_running_empties_the_group_and_each_
     assert_eq!((d.llm.requests().len(), d.sink.starts().len(), d.sink.ends().len()), (0, 0, 0), "no follow-up turn");
     assert_eq!(llm_turn_tokens(&d).await, 5.0, "no quota spend");
     // each member later delivers INDIVIDUALLY, one turn each (completed one at a time so the two ordinary rows never race a slot)
-    task::complete_task(&d.pool, "capability", "echo", "a", &text("result of a"), false).await.unwrap();
+    task::complete_task(&d.pool, "capability", "echo", "a", &text("result of a"), false, task::ResultFiltered::None).await.unwrap();
     let (per_row, per_group) = gtick(&d).await;
     assert_eq!((per_row, per_group), (vec![(a.id, DeliveryOutcome::Started)], vec![]));
-    task::complete_task(&d.pool, "capability", "echo", "b", &text("result of b"), false).await.unwrap();
+    task::complete_task(&d.pool, "capability", "echo", "b", &text("result of b"), false, task::ResultFiltered::None).await.unwrap();
     let (per_row, per_group) = gtick(&d).await;
     assert_eq!((per_row, per_group), (vec![(b.id, DeliveryOutcome::Started)], vec![]));
     assert_eq!(d.llm.requests().len(), 2, "two separate turns, positive control for 'no follow-up for the group'");
@@ -873,7 +873,7 @@ async fn an_anonymous_owner_without_an_llm_turn_bucket_has_every_member_refused(
         create_task_row(&d.pool, anon, "chan-1", "c1", "echo", "anon-b", None).await,
     );
     for e in ["anon-a", "anon-b"] {
-        task::complete_task(&d.pool, "capability", "echo", e, &text("r"), false).await.unwrap();
+        task::complete_task(&d.pool, "capability", "echo", e, &text("r"), false, task::ResultFiltered::None).await.unwrap();
     }
     let out = task_group::join_group(&d.pool, anon, "chan-1", "c1", d.conv, &[a.id, b.id], 3600).await.unwrap();
     let JoinOutcome::Joined { group } = out else { panic!("{out:?}") };
@@ -1251,7 +1251,7 @@ async fn a_timed_out_grouped_member_waits_for_its_group_and_never_delivers_alone
     assert_eq!((f.status, f.delivery), (task::TaskStatus::TimedOut, DeliveryStatus::Pending));
     assert!(d.llm.requests().is_empty());
     // the other member completes: ONE follow-up carries both, the timed-out one with its core text
-    task::complete_task(&d.pool, "capability", "echo", "other", &text("result of other"), false).await.unwrap();
+    task::complete_task(&d.pool, "capability", "echo", "other", &text("result of other"), false, task::ResultFiltered::None).await.unwrap();
     assert_eq!(gtick(&d).await.1, vec![(g, DeliveryOutcome::Started)]);
     let req = &d.llm.requests()[0];
     assert!(result_text(req, &tool_use_id_of(&timed_out)).contains("finished: timed_out;"));

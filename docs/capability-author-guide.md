@@ -730,6 +730,10 @@ A capability or tool whose manifest sets `uses.attachments: true` receives a del
 
 Group conversations: every conversation participant's capability can fetch any attachment posted to that conversation. Each fetch is audited. Example of chunked processing: the model passes the handle in the tool's arguments; the tool fetches the bytes and chunks them itself (KubeClaw parses nothing). The hook route (`kubeclaw/on_attachment`, [capability server guide, section 6](capability-server-guide.md#6-hooks)) still delivers the bytes of the message being processed.
 
+## 5e-1. Output rules: your result may be filtered
+
+An operator can define output rules (`docs/ADMIN-API.md` "Tool output rules") that redact or withhold text matching a literal or regex in the results of the tools they name. They apply to your tool results (capability tools are named `<capability>__<tool>`), to a background task's stored result and to an agent run's preview, in core, before the model, the channel, the activity stream or the task row sees them, so your output may be filtered: a match becomes `[redacted]` or `[redacted: <label>]`, and a withhold rule replaces the whole result with the error `tool output withheld`. You are not told which rule fired. Notices, service-mode `/mcp` responses and the `progress_note` text of a task are not filtered. A Job-based tool's log is capped at `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB): past it the call fails with `tool output too large`.
+
 ## 5f. Cancellation, the turn deadline and long work
 
 A turn can be stopped while your capability or tool is working: the user cancels, an operator

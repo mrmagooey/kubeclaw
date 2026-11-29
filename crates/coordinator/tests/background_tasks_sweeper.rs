@@ -331,7 +331,7 @@ async fn deleting_the_conversation_cancels_its_running_tasks() {
     );
     assert_eq!(fresh(&s, survivor.id).await.status, TaskStatus::Running);
     assert!(matches!(
-        task::complete_task(&s.pool, "capability", "echo", "doomed", &json!([]), false)
+        task::complete_task(&s.pool, "capability", "echo", "doomed", &json!([]), false, task::ResultFiltered::None)
             .await
             .unwrap(),
         CompleteOutcome::NotRunning
@@ -379,7 +379,7 @@ async fn deleting_the_channel_instance_cancels_its_tasks_through_the_cascade() {
             "chan-task",
             &json!([]),
             false
-        )
+        , task::ResultFiltered::None)
         .await
         .unwrap(),
         CompleteOutcome::NotRunning

@@ -1448,6 +1448,7 @@ pub(crate) fn log_read_to_result(
     exit_code: i32,
     reason: Option<&str>,
     read: Result<String, kube::Error>,
+    limit: usize,
 ) -> anyhow::Result<JobResult> {
     use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_OUTPUT_TOO_LARGE};
     // The process's own exit code, so exit 0 with an unusable log can be told from a crash (spec 4.6).
@@ -1456,7 +1457,7 @@ pub(crate) fn log_read_to_result(
         stderr_tail: TOOL_OUTPUT_TOO_LARGE.to_string(),
     };
     match read {
-        Ok(log) if log.len() > BACKGROUND_LOG_LIMIT_BYTES => Ok(too_large()),
+        Ok(log) if log.len() > limit => Ok(too_large()),
         Ok(log) => Ok(interpret_completion(exit_code, reason, &log, &log)),
         // The log is gone with its pod: definitive.
         Err(kube::Error::Api(e)) if e.code == 404 => Ok(JobResult::Error {
@@ -1465,14 +1466,41 @@ pub(crate) fn log_read_to_result(
         }),
         // `limit_bytes` can cut inside a multi-byte character: the read then fails with the RAW bytes (P3). If those
         // exceed the limit the log was too large; otherwise it is genuinely not UTF-8 (definitive, not a retry loop).
-        Err(kube::Error::FromUtf8(e)) if e.as_bytes().len() > BACKGROUND_LOG_LIMIT_BYTES => {
+        Err(kube::Error::FromUtf8(e)) if e.as_bytes().len() > limit => {
             Ok(too_large())
         }
         Err(kube::Error::FromUtf8(_)) => Ok(JobResult::Error {
             exit_code,
             stderr_tail: TOOL_OUTPUT_NOT_UTF8.to_string(),
         }),
-        Err(e) => Err(anyhow::Error::new(e).context("reading the background Job's log")),
+        Err(e) => Err(anyhow::Error::new(e).context("reading the tool Job's log")),
+    }
+}
+
+/// A foreground tool Job's outcome from how its pod ended and its (capped) log read. An ordinary exit maps through
+/// `log_read_to_result` (too large, not UTF-8, gone, or `interpret_completion`), except that a non-zero OOM kill with an unusable
+/// read (oversized, 404, errored, not UTF-8) takes the OOM diagnosis, not the read's mapping; an eviction is ALWAYS an error carrying the
+/// kubelet's message, whatever the read did: the log's tail is kept only when the read succeeded within `cap`.
+fn foreground_result(exit: PodExit, read: Result<String, kube::Error>, cap: usize) -> anyhow::Result<JobResult> {
+    match exit {
+        // A non-zero OOM kill whose log is unusable (oversized, errored, not UTF-8) wins over the read (unlike the background path,
+        // which maps the read first): the model must see the resource-limit diagnosis, not "too large" or a read error. A usable
+        // log falls through, so the diagnosis keeps its tail.
+        PodExit::Exited { exit_code, reason }
+            if exit_code != 0
+                && reason.as_deref() == Some(OOM_KILLED_REASON)
+                && !matches!(&read, Ok(log) if log.len() <= cap) =>
+        {
+            Ok(interpret_completion(exit_code, reason.as_deref(), "", ""))
+        }
+        PodExit::Exited { exit_code, reason } => log_read_to_result(exit_code, reason.as_deref(), read, cap),
+        exit @ PodExit::Evicted { .. } => {
+            let text = match read {
+                Ok(log) if log.len() <= cap => log,
+                _ => String::new(),
+            };
+            Ok(interpret_pod_exit(exit, &text))
+        }
     }
 }
 
@@ -1674,6 +1702,8 @@ pub struct K8sJobRunner {
     scratch_max_mib: u32,
     /// The operator ceiling on a tool Job's `/dev/shm`; see `with_shm_max_mib`.
     shm_max_mib: u32,
+    /// The most log bytes a foreground tool Job's output may take; see `with_tool_output_max_bytes`.
+    tool_output_max_bytes: usize,
     /// `KUBECLAW_BROKER_PROXY_URL`'s `host:port`; `None` = no proxy injection.
     broker_proxy: Option<String>,
     /// P3: the operator's profiles; empty = no profile applies to any tool.
@@ -1968,6 +1998,7 @@ impl K8sJobRunner {
             workspace_init_image,
             scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
+            tool_output_max_bytes: crate::config::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             broker_proxy: None,
             egress: std::sync::Arc::new(crate::egress::EgressProfiles::default()),
             sandbox_ready: ReadyCache::default(),
@@ -2037,6 +2068,12 @@ impl K8sJobRunner {
     /// The operator ceiling `KUBECLAW_TOOL_SHM_MAX_MIB` (spec M7); `main` passes `config.background.shm_max_mib`.
     pub fn with_shm_max_mib(mut self, mib: u32) -> Self {
         self.shm_max_mib = mib;
+        self
+    }
+
+    /// The operator ceiling `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` on a foreground tool Job's log; `main` passes `config.tool_output_max_bytes`.
+    pub fn with_tool_output_max_bytes(mut self, bytes: usize) -> Self {
+        self.tool_output_max_bytes = bytes;
         self
     }
 
@@ -2418,11 +2455,11 @@ impl K8sJobRunner {
                 "the tool's pod was evicted by the kubelet (scratch overrun or node pressure)"
             );
         }
-        // `fetch_output` already swallows its own log-fetch failure into
-        // an empty string (never a bare `?`) -- no change needed here;
-        // see the report's per-site list for why that's already correct.
-        let output = self.fetch_output(&pods, &pod_name).await;
-        Ok(interpret_pod_exit(exit, &output))
+        // A failed or oversized log read fails only this tool call (never a bare `?`); an eviction keeps its message.
+        match foreground_result(exit, self.read_output(&pods, &pod_name).await, self.tool_output_max_bytes) {
+            Ok(r) => Ok(r),
+            Err(e) => Ok(tool_job_failed(job_name, tool, inv, e)),
+        }
     }
 
     /// R-TA4 (fix round 1): pushes this call's attachments into the
@@ -2577,11 +2614,10 @@ impl K8sJobRunner {
         }
     }
 
-    /// `pods/log` scoped to one named container -- `fetch_output`'s
-    /// existing call has no `container` set at all, which only works
-    /// because today it is always called on a single-container pod; a
-    /// failed init container needs ITS OWN log, not whatever
-    /// `LogParams::default()` happens to pick once two containers exist.
+    /// `pods/log` scoped to one named container -- a failed init
+    /// container needs ITS OWN log, not whatever `LogParams::default()`
+    /// happens to pick once two containers exist (`read_output` names
+    /// the tool container and caps the read).
     async fn fetch_container_log(
         &self,
         pods: &Api<Pod>,
@@ -2629,7 +2665,7 @@ impl K8sJobRunner {
     /// `initContainers` -- so a pod now carrying both the main "tool"
     /// container and (when attachments exist) the init container needs
     /// this named explicitly for either. Does not read the attach
-    /// stream's own stdout/stderr back; see `fetch_output`'s doc
+    /// stream's own stdout/stderr back; see `read_output`'s doc
     /// comment for why.
     async fn attach_and_feed_stdin(
         &self,
@@ -2693,10 +2729,16 @@ impl K8sJobRunner {
     /// into one log — so `run_and_collect` passes this same text as both
     /// of `interpret_completion`'s parameters: the JSON result the tool
     /// contract requires on success, or its diagnostic output on failure.
-    async fn fetch_output(&self, pods: &Api<Pod>, pod_name: &str) -> String {
-        pods.logs(pod_name, &LogParams::default())
-            .await
-            .unwrap_or_default()
+    async fn read_output(&self, pods: &Api<Pod>, pod_name: &str) -> Result<String, kube::Error> {
+        pods.logs(
+            pod_name,
+            &LogParams {
+                container: Some(super::TOOL_CONTAINER_NAME.to_string()),
+                limit_bytes: Some(self.tool_output_max_bytes as i64 + 1), // +1: detects "more than the cap"
+                ..LogParams::default()
+            },
+        )
+        .await
     }
 
     /// Returns how the tool container's pod ended (`wait_for_pod_exit`): a terminated container with Kubernetes' own
@@ -3421,7 +3463,8 @@ impl JobRunner for K8sJobRunner {
                 },
             )
             .await;
-        log_read_to_result(exit_code, reason.as_deref(), read)
+        // Unlike the foreground path, an oversized or unreadable log wins over an OOM kill here (pinned behaviour).
+        log_read_to_result(exit_code, reason.as_deref(), read, BACKGROUND_LOG_LIMIT_BYTES)
     }
 
     async fn delete_background(&self, task: TaskId) -> anyhow::Result<DeleteOutcome> {
@@ -6189,10 +6232,10 @@ mod tool_job_failed_tests {
         let cause = || anyhow::anyhow!("cause");
         assert_eq!(from_job_result(&tool_job_failed("j", &tool(), &invocation(), cause())), Some(F::ToolUnavailable));
         assert_eq!(from_job_result(&workspace_failed("j", &tool(), &invocation(), cause())), Some(F::ToolUnavailable));
-        let too_large = log_read_to_result(0, None, Ok("x".repeat(BACKGROUND_LOG_LIMIT_BYTES + 1))).unwrap();
+        let too_large = log_read_to_result(0, None, Ok("x".repeat(BACKGROUND_LOG_LIMIT_BYTES + 1)), BACKGROUND_LOG_LIMIT_BYTES).unwrap();
         assert_eq!(from_job_result(&too_large), Some(F::ToolUnavailable));
         let bad = kube::Error::FromUtf8(String::from_utf8(vec![b'o', b'k', 0xFF]).unwrap_err());
-        assert_eq!(from_job_result(&log_read_to_result(0, None, Err(bad)).unwrap()), Some(F::ToolUnavailable));
+        assert_eq!(from_job_result(&log_read_to_result(0, None, Err(bad), BACKGROUND_LOG_LIMIT_BYTES).unwrap()), Some(F::ToolUnavailable));
         let oom = interpret_completion(137, Some("OOMKilled"), "", "tail");
         assert_eq!(from_job_result(&oom), Some(F::ToolResourceLimit));
         let evicted = interpret_pod_exit(PodExit::Evicted { exit_code: 137, message: "Usage of EmptyDir".into() }, "log");
@@ -7939,14 +7982,14 @@ mod background_tests {
         assert_eq!(exact.len(), BACKGROUND_LOG_LIMIT_BYTES);
         assert!(
             matches!(
-                log_read_to_result(0, Some("Completed"), Ok(exact)).unwrap(),
+                log_read_to_result(0, Some("Completed"), Ok(exact), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
                 JobResult::Ok(_)
             ),
             "exactly 8 MiB parses"
         );
         let over = json_of(BACKGROUND_LOG_LIMIT_BYTES + 1);
         assert_eq!(
-            log_read_to_result(0, Some("Completed"), Ok(over)).unwrap(),
+            log_read_to_result(0, Some("Completed"), Ok(over), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error {
                 exit_code: 0,
                 stderr_tail: "tool output too large".into()
@@ -7958,14 +8001,14 @@ mod background_tests {
         cut.push(0xC3); // first byte of a two-byte character; the limit (LIMIT + 1) ends here
         let e = kube::Error::FromUtf8(String::from_utf8(cut).unwrap_err());
         assert_eq!(
-            log_read_to_result(0, None, Err(e)).unwrap(),
+            log_read_to_result(0, None, Err(e), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error { exit_code: 0, stderr_tail: "tool output too large".into() },
             "a truncated oversized log is too large, never an 'invalid UTF-8' success-looking error"
         );
         // A genuinely invalid short log is a definitive error carrying the container's own exit code.
         let bad = kube::Error::FromUtf8(String::from_utf8(vec![b'o', b'k', 0xFF]).unwrap_err());
         assert_eq!(
-            log_read_to_result(0, None, Err(bad)).unwrap(),
+            log_read_to_result(0, None, Err(bad), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error {
                 exit_code: 0,
                 stderr_tail: "tool output was not valid UTF-8".into()
@@ -7974,19 +8017,19 @@ mod background_tests {
         // A non-zero exit keeps its real code in the too-large arms (spec 4.6): `tool exited 3: tool output too large`.
         let over = "x".repeat(BACKGROUND_LOG_LIMIT_BYTES + 1);
         assert_eq!(
-            log_read_to_result(3, None, Ok(over)).unwrap(),
+            log_read_to_result(3, None, Ok(over), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error { exit_code: 3, stderr_tail: "tool output too large".into() }
         );
         let mut cut = vec![b'x'; BACKGROUND_LOG_LIMIT_BYTES];
         cut.push(0xC3);
         let e = kube::Error::FromUtf8(String::from_utf8(cut).unwrap_err());
         assert_eq!(
-            log_read_to_result(137, Some("OOMKilled"), Err(e)).unwrap(),
+            log_read_to_result(137, Some("OOMKilled"), Err(e), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error { exit_code: 137, stderr_tail: "tool output too large".into() }
         );
         // the 404 arm is NOT a process result: it keeps the fixed placeholder 1
         assert!(matches!(
-            log_read_to_result(0, None, Err(api_err(404))).unwrap(),
+            log_read_to_result(0, None, Err(api_err(404)), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error { exit_code: 1, .. }
         ));
     }
@@ -7994,7 +8037,7 @@ mod background_tests {
     #[test]
     fn the_log_result_distinguishes_a_definitive_404_from_a_retryable_error_and_keeps_the_foreground_mapping(
     ) {
-        let gone = log_read_to_result(0, None, Err(api_err(404))).unwrap();
+        let gone = log_read_to_result(0, None, Err(api_err(404)), BACKGROUND_LOG_LIMIT_BYTES).unwrap();
         assert_eq!(
             gone,
             JobResult::Error {
@@ -8004,33 +8047,33 @@ mod background_tests {
         );
         for code in [500u16, 503, 429, 403] {
             assert!(
-                log_read_to_result(0, None, Err(api_err(code))).is_err(),
+                log_read_to_result(0, None, Err(api_err(code)), BACKGROUND_LOG_LIMIT_BYTES).is_err(),
                 "{code} is retried, not a result"
             );
         }
         assert_eq!(
-            log_read_to_result(0, None, Ok(r#"{"a": 1}"#.into())).unwrap(),
+            log_read_to_result(0, None, Ok(r#"{"a": 1}"#.into()), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Ok(json!({"a": 1}))
         );
         assert!(matches!(
-            log_read_to_result(0, None, Ok("not json".into())).unwrap(),
+            log_read_to_result(0, None, Ok("not json".into()), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
             JobResult::Error { exit_code: 0, .. }
         ));
         assert!(
             matches!(
-                log_read_to_result(0, None, Ok("{\"a\":1}\nWARN x".into())).unwrap(),
+                log_read_to_result(0, None, Ok("{\"a\":1}\nWARN x".into()), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
                 JobResult::Error { exit_code: 0, .. }
             ),
             "trailing garbage after the JSON"
         );
         assert!(
             matches!(
-                log_read_to_result(0, None, Ok("{\"a\":1}\u{0}".into())).unwrap(),
+                log_read_to_result(0, None, Ok("{\"a\":1}\u{0}".into()), BACKGROUND_LOG_LIMIT_BYTES).unwrap(),
                 JobResult::Error { exit_code: 0, .. }
             ),
             "a stray NUL"
         );
-        match log_read_to_result(137, Some("OOMKilled"), Ok("partial".into())).unwrap() {
+        match log_read_to_result(137, Some("OOMKilled"), Ok("partial".into()), BACKGROUND_LOG_LIMIT_BYTES).unwrap() {
             JobResult::Error {
                 exit_code: 137,
                 stderr_tail,
@@ -10509,5 +10552,390 @@ mod volume_tests {
         let d = seen.iter().find(|(m, _, _)| m == "DELETE").unwrap();
         let body: Value = serde_json::from_slice(&d.2).unwrap();
         assert_eq!(body["preconditions"]["uid"], "uid-1");
+    }
+}
+
+/// The foreground log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`): the error mapping of `log_read_to_result` / `foreground_result`, and the
+/// cap through the real `attempt` path against a local fake apiserver (REST routes plus one attach websocket).
+#[cfg(test)]
+mod foreground_cap_tests {
+    use super::*;
+    use crate::jobs::{JobResult, SandboxJob, SandboxNetwork, ToolInvocation, ToolManifestRow};
+    use crate::task::background_text::{TOOL_COULD_NOT_BE_RUN, TOOL_OUTPUT_TOO_LARGE};
+    use futures::StreamExt;
+    use serde_json::{json, Value};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    fn api_err(code: u16) -> kube::Error {
+        kube::Error::Api(kube::core::ErrorResponse {
+            status: "Failure".into(),
+            message: "m".into(),
+            reason: "r".into(),
+            code,
+        })
+    }
+
+    fn utf8_err(raw: Vec<u8>) -> kube::Error {
+        kube::Error::FromUtf8(String::from_utf8(raw).unwrap_err())
+    }
+
+    fn too_large(exit_code: i32) -> JobResult {
+        JobResult::Error { exit_code, stderr_tail: TOOL_OUTPUT_TOO_LARGE.into() }
+    }
+
+    #[test]
+    fn log_read_to_result_custom_limit() {
+        // exactly the limit is fine, one byte more is too large, with the process's own exit code
+        let ok = log_read_to_result(0, None, Ok(format!("{{\"p\":\"{}\"}}", "a".repeat(1000 - 8))), 1000).unwrap();
+        assert!(matches!(ok, JobResult::Ok(_)), "{ok:?}");
+        assert_eq!(log_read_to_result(0, None, Ok("x".repeat(1001)), 1000).unwrap(), too_large(0));
+        assert_eq!(log_read_to_result(3, None, Ok("x".repeat(1001)), 1000).unwrap(), too_large(3));
+        // a cut inside a multi-byte character reads as FromUtf8 with the raw bytes
+        let mut raw = vec![b'x'; 1000];
+        raw.push(0xC3);
+        assert_eq!(log_read_to_result(0, None, Err(utf8_err(raw)), 1000).unwrap(), too_large(0));
+        let mut short = vec![b'x'; 899];
+        short.push(0xFF);
+        assert_eq!(
+            log_read_to_result(0, None, Err(utf8_err(short)), 1000).unwrap(),
+            JobResult::Error { exit_code: 0, stderr_tail: TOOL_OUTPUT_NOT_UTF8.into() }
+        );
+        // a log gone with its pod is definitive; any other API error is an Err
+        assert_eq!(
+            log_read_to_result(0, None, Err(api_err(404)), 1000).unwrap(),
+            JobResult::Error { exit_code: 1, stderr_tail: TOOL_COULD_NOT_BE_RUN.into() }
+        );
+        let e = log_read_to_result(0, None, Err(api_err(500)), 1000).unwrap_err();
+        assert!(format!("{e:#}").contains("reading the tool Job's log"), "{e:#}");
+    }
+
+    #[test]
+    fn log_read_to_result_multibyte_straddling_the_cut() {
+        // 999 ASCII bytes then a 3-byte character, read with limit_bytes = limit + 1 = 1001: the cut keeps 2 of its 3 bytes
+        let mut raw = vec![b'x'; 999];
+        raw.extend_from_slice(&"\u{20AC}".as_bytes()[..2]);
+        assert_eq!(raw.len(), 1001);
+        assert_eq!(log_read_to_result(0, None, Err(utf8_err(raw)), 1000).unwrap(), too_large(0));
+    }
+
+    fn exited(code: i32) -> PodExit {
+        PodExit::Exited { exit_code: code, reason: Some("Completed".into()) }
+    }
+
+    #[test]
+    fn foreground_result_exited_maps_through_log_read() {
+        let ok = foreground_result(exited(0), Ok(r#"{"a":1}"#.into()), 1000).unwrap();
+        assert_eq!(ok, interpret_pod_exit(exited(0), r#"{"a":1}"#));
+        assert_eq!(foreground_result(exited(0), Ok("x".repeat(1001)), 1000).unwrap(), too_large(0));
+        assert!(foreground_result(exited(0), Err(api_err(503)), 1000).is_err());
+    }
+
+    #[test]
+    fn foreground_result_oom_kill_wins_over_the_read() {
+        use crate::turn::failure::{from_job_result, FailureCode};
+        let oom = || PodExit::Exited { exit_code: 137, reason: Some(OOM_KILLED_REASON.into()) };
+        let reads = [
+            Ok("x".repeat(1001)),
+            Err(api_err(404)),
+            Err(api_err(500)),
+            Err(utf8_err({
+                let mut v = vec![b'x'; 1000];
+                v.push(0xC3);
+                v
+            })),
+        ];
+        for read in reads {
+            let res = foreground_result(oom(), read, 1000).unwrap();
+            let JobResult::Error { exit_code, stderr_tail } = &res else { panic!("{res:?}") };
+            assert_eq!(*exit_code, 137);
+            assert!(stderr_tail.contains("killed: OOMKilled (exceeded its memory limit)"), "{stderr_tail}");
+            assert!(!stderr_tail.contains(TOOL_OUTPUT_TOO_LARGE), "{stderr_tail}");
+            assert_eq!(from_job_result(&res), Some(FailureCode::ToolResourceLimit));
+        }
+    }
+
+    #[test]
+    fn foreground_result_oom_keeps_its_tail_and_exit_zero_is_not_an_oom() {
+        let oom = || PodExit::Exited { exit_code: 137, reason: Some(OOM_KILLED_REASON.into()) };
+        let JobResult::Error { stderr_tail, .. } = foreground_result(oom(), Ok("last words".into()), 1000).unwrap() else {
+            panic!("error")
+        };
+        assert!(stderr_tail.contains("killed: OOMKilled") && stderr_tail.ends_with("last words"), "{stderr_tail}");
+        // exit 0 carrying the reason keeps the normal path: a successful result, or the read's own mapping
+        let zero = || PodExit::Exited { exit_code: 0, reason: Some(OOM_KILLED_REASON.into()) };
+        assert!(matches!(foreground_result(zero(), Ok(r#"{"a":1}"#.into()), 1000).unwrap(), JobResult::Ok(_)));
+        assert_eq!(foreground_result(zero(), Ok("x".repeat(1001)), 1000).unwrap(), too_large(0));
+    }
+
+    #[test]
+    fn foreground_result_eviction_keeps_the_message() {
+        let evicted = || PodExit::Evicted { exit_code: 137, message: "Usage of EmptyDir exceeds".into() };
+        let reads = [
+            Err(api_err(500)),
+            Ok("x".repeat(1001)),
+            Err(utf8_err({
+                let mut v = vec![b'x'; 1000];
+                v.push(0xC3);
+                v
+            })),
+        ];
+        for read in reads {
+            let JobResult::Error { exit_code, stderr_tail } = foreground_result(evicted(), read, 1000).unwrap() else {
+                panic!("an eviction is always an error");
+            };
+            assert_eq!(exit_code, 137);
+            assert!(stderr_tail.starts_with(KILLED_EVICTED_PREFIX), "{stderr_tail}");
+            assert!(stderr_tail.contains("Usage of EmptyDir exceeds"), "{stderr_tail}");
+            assert!(!stderr_tail.contains(TOOL_OUTPUT_TOO_LARGE), "{stderr_tail}");
+        }
+        // a small log keeps its tail after the message
+        let JobResult::Error { stderr_tail, .. } = foreground_result(evicted(), Ok("last words".into()), 1000).unwrap() else {
+            panic!("error")
+        };
+        assert!(stderr_tail.starts_with(KILLED_EVICTED_PREFIX) && stderr_tail.ends_with("last words"), "{stderr_tail}");
+    }
+
+    // ----- a fake apiserver over TCP: REST routes plus the attach websocket -----
+
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+    type Handler = Arc<dyn Fn(&str, &str) -> (u16, String) + Send + Sync>;
+
+    async fn serve_connection(
+        mut tcp: tokio::net::TcpStream,
+        handler: Handler,
+        seen: Seen,
+    ) {
+        let mut peeked = vec![0u8; 16 * 1024];
+        let mut tries = 0;
+        let head_len = loop {
+            let n = tcp.peek(&mut peeked).await.unwrap_or(0);
+            tries += 1;
+            if n == 0 || tries > 5000 {
+                return;
+            }
+            if let Some(i) = peeked[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let head = String::from_utf8_lossy(&peeked[..head_len]).to_string();
+        let mut first = head.lines().next().unwrap_or_default().split(' ');
+        let (method, path) = (first.next().unwrap_or_default().to_string(), first.next().unwrap_or_default().to_string());
+        seen.lock().unwrap().push((method.clone(), path.clone()));
+        if head.to_ascii_lowercase().contains("upgrade: websocket") {
+            // the handshake callback's Err type is the library's, not ours
+            #[allow(clippy::result_large_err)]
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                tcp,
+                |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    resp.headers_mut().insert("sec-websocket-protocol", "v4.channel.k8s.io".parse().unwrap());
+                    Ok(resp)
+                },
+            )
+            .await
+            .expect("ws upgrade");
+            while let Some(Ok(_)) = ws.next().await {}
+            return;
+        }
+        let mut head_bytes = vec![0u8; head_len];
+        tcp.read_exact(&mut head_bytes).await.unwrap();
+        let len = head
+            .lines()
+            .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+            .unwrap_or(0);
+        let mut body = vec![0u8; len];
+        tcp.read_exact(&mut body).await.unwrap();
+        let (status, text) = if method == "POST" {
+            (201, String::from_utf8_lossy(&body).to_string())
+        } else {
+            handler(&method, &path)
+        };
+        let resp = format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+            text.len()
+        );
+        use tokio::io::AsyncWriteExt as _;
+        let _ = tcp.write_all(resp.as_bytes()).await;
+        let _ = tcp.shutdown().await;
+    }
+
+    async fn fake_apiserver(
+        handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+    ) -> (kube::Client, Seen) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Arc::default();
+        let handler: Handler = Arc::new(handler);
+        let seen_task = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else { return };
+                tokio::spawn(serve_connection(tcp, handler.clone(), seen_task.clone()));
+            }
+        });
+        let cfg = kube::Config::new(format!("http://127.0.0.1:{port}").parse().unwrap());
+        (kube::Client::try_from(cfg).unwrap(), seen)
+    }
+
+    fn pod_body(phase: &str, state: Value) -> Value {
+        json!({"metadata": {"name": "p1"}, "status": {"phase": phase, "containerStatuses": [
+            {"name": "tool", "ready": false, "restartCount": 0, "image": "i", "imageID": "", "state": state}]}})
+    }
+
+    /// Routes for a tool pod that runs, terminates with exit 0 and has `log` as its log (or `log_status` instead).
+    fn pod_routes(log_status: u16, log: String) -> impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static {
+        move |method, path| {
+            let p = path.split('?').next().unwrap();
+            match (method, p) {
+                ("GET", p) if p.ends_with("/pods") => (
+                    200,
+                    json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": [
+                        pod_body("Running", json!({"running": {"startedAt": "2026-10-07T00:00:00Z"}}))]})
+                    .to_string(),
+                ),
+                ("GET", p) if p.ends_with("/pods/p1") => (
+                    200,
+                    pod_body(
+                        "Succeeded",
+                        json!({"terminated": {"exitCode": 0, "reason": "Completed",
+                            "startedAt": "2026-10-07T00:00:00Z", "finishedAt": "2026-10-07T00:00:01Z"}}),
+                    )
+                    .to_string(),
+                ),
+                ("GET", p) if p.ends_with("/pods/p1/log") => (log_status, log.clone()),
+                ("GET", p) if p.ends_with("/events") => {
+                    (200, json!({"apiVersion": "v1", "kind": "EventList", "metadata": {}, "items": []}).to_string())
+                }
+                ("GET", p) if p.ends_with("/networkpolicies/kubeclaw-sandbox-deny") => (
+                    200,
+                    json!({"apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy",
+                        "metadata": {"name": "kubeclaw-sandbox-deny"}, "spec": {"podSelector": {}}})
+                    .to_string(),
+                ),
+                ("DELETE", _) => (200, json!({"kind": "Status", "apiVersion": "v1", "status": "Success"}).to_string()),
+                _ => (404, json!({"kind": "Status", "apiVersion": "v1", "metadata": {}, "status": "Failure",
+                    "message": "x", "reason": "NotFound", "code": 404})
+                .to_string()),
+            }
+        }
+    }
+
+    fn wrapper_tool() -> ToolManifestRow {
+        ToolManifestRow {
+            sandbox: None,
+            volumes: Vec::new(),
+            requires_approval: false,
+            parallel_safe: false,
+            user_services: false,
+            uses: Default::default(),
+            name: "http_get".to_string(),
+            image: "example.com/tool@sha256:5555555555555555555555555555555555555555555555555555555555555555".to_string(),
+            description: "fetches a URL".to_string(),
+            args_json_schema: json!({}),
+            credentials: vec![],
+            resources: json!({}),
+            timeout_seconds: 30,
+            needs_workspace: false,
+            identity_claims: None,
+            background_deadline_seconds: None,
+            background_reporting: false,
+            scratch_mib: None,
+            run_as: None,
+            shm_mib: None,
+            exec: None,
+        }
+    }
+
+    fn exec_tool() -> ToolManifestRow {
+        let mut t = wrapper_tool();
+        t.name = "x_tool".into();
+        t.exec = Some(json!({"argv": ["/bin/true"]}));
+        t
+    }
+
+    fn sandbox_tool() -> ToolManifestRow {
+        let mut t = exec_tool();
+        t.name = "sandbox-box".into();
+        t.sandbox = Some(SandboxJob {
+            name: "box".into(),
+            network: SandboxNetwork::None,
+            egress_name: "sandbox:box".into(),
+            runtime_class: None,
+            work_mib: 64,
+        });
+        t
+    }
+
+    fn invocation(tool: &str) -> ToolInvocation {
+        ToolInvocation {
+            exec_spec: Some(json!({"v": 1, "argv": ["/bin/true"], "stdin": "", "cwd": "/tmp", "timeout_ms": 25000, "output_max_bytes": 262144})),
+            mounts: Vec::new(),
+            job_id: None,
+            tool: tool.to_string(),
+            arguments: json!({}),
+            turn_id: "turn-00000001".to_string(),
+            workspace: "/workspace/turn-00000001".to_string(),
+        }
+    }
+
+    fn runner(client: kube::Client, cap: usize) -> K8sJobRunner {
+        K8sJobRunner::new(
+            client,
+            "kubeclaw".into(),
+            KeyRing::generate("k1"),
+            Catalog::default(),
+            "10.96.0.53".into(),
+            "kubeclaw-coordinator:test".into(),
+        )
+        .with_tool_output_max_bytes(cap)
+    }
+
+    async fn run(tool: &ToolManifestRow, status: u16, log: String, cap: usize) -> (JobResult, Seen) {
+        let (client, seen) = fake_apiserver(pod_routes(status, log)).await;
+        let res = tokio::time::timeout(
+            Duration::from_secs(30),
+            runner(client, cap).attempt(tool, &invocation(&tool.name), &PrincipalId(uuid::Uuid::new_v4()), &[], None, None),
+        )
+        .await
+        .expect("the attempt hung")
+        .expect("a log read problem fails only the tool call, never the turn");
+        (res, seen)
+    }
+
+    fn log_request(seen: &Seen) -> String {
+        let s = seen.lock().unwrap();
+        let (_, path) = s.iter().find(|(m, p)| m == "GET" && p.split('?').next().unwrap().ends_with("/log")).expect("a log read");
+        path.clone()
+    }
+
+    #[tokio::test]
+    async fn foreground_cap_wrapper_job() {
+        let (res, seen) = run(&wrapper_tool(), 200, "x".repeat(1025), 1024).await;
+        assert_eq!(res, too_large(0));
+        assert_eq!(crate::turn::failure::from_job_result(&res), Some(crate::turn::failure::FailureCode::ToolUnavailable));
+        let q = log_request(&seen);
+        assert!(q.contains(&format!("container={}", super::super::TOOL_CONTAINER_NAME)), "{q}");
+        assert!(q.contains("limitBytes=1025"), "{q}");
+        // positive control: exactly the cap is the tool's own result
+        let (res, _) = run(&wrapper_tool(), 200, format!(r#"{{"p":"{}"}}"#, "a".repeat(1024 - 8)), 1024).await;
+        assert!(matches!(res, JobResult::Ok(_)), "{res:?}");
+        // a transient read failure fails only this call, with the opaque text of the wait-for-exit failure
+        let (res, _) = run(&wrapper_tool(), 503, "{}".into(), 1024).await;
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: "the tool could not be run".into() });
+        // a log gone with its pod
+        let (res, _) = run(&wrapper_tool(), 404, "{}".into(), 1024).await;
+        assert_eq!(res, JobResult::Error { exit_code: 1, stderr_tail: TOOL_COULD_NOT_BE_RUN.into() });
+    }
+
+    #[tokio::test]
+    async fn foreground_cap_exec_and_sandbox_share_run_and_collect() {
+        for t in [exec_tool(), sandbox_tool()] {
+            let (res, seen) = run(&t, 200, "x".repeat(1025), 1024).await;
+            assert_eq!(res, too_large(0), "{}", t.name);
+            assert!(log_request(&seen).contains("limitBytes=1025"), "{}", t.name);
+        }
     }
 }

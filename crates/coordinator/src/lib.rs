@@ -23,6 +23,7 @@ pub mod lifecycle;
 pub mod llm;
 pub mod metrics;
 pub mod net;
+pub mod output_rules;
 pub mod principal_claims;
 pub mod quota;
 pub mod registration;

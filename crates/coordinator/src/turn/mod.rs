@@ -1504,6 +1504,8 @@ struct Executed {
     withheld_read: bool,
     /// A5/A6: a completed foreground run's files; empty unless the parent's verdict passed.
     agent_deliveries: Vec<rich::OutboundBlob>,
+    /// What the tool output rules did to this result (the stronger of the result pass and a guard replacement's pass).
+    filtered: crate::output_rules::Filtered,
 }
 
 /// What execute yields for one call.
@@ -2977,6 +2979,7 @@ where
             duration_ms,
             withheld_read: false,
             agent_deliveries: Vec::new(),
+            filtered: crate::output_rules::Filtered::None,
         }),
         Prepared::Failed { call, error, duration_ms } => CallDone::Failed { idx: call.idx, error, duration_ms },
         Prepared::Skipped { call } => CallDone::Skipped { idx: call.idx },
@@ -3014,12 +3017,30 @@ async fn finish_call(
     started: std::time::Instant,
     dispatched: anyhow::Result<DispatchResult>,
 ) -> CallDone {
-    let DispatchResult { mut result, failure, agent_run, agent_notices, agent_deliveries } = match dispatched {
+    let DispatchResult { result, failure, agent_run, agent_notices, agent_deliveries } = match dispatched {
         Ok(d) => d,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
     };
-    // The note is part of the RAW result: it leads the content before rich normalisation and before `on_tool_result` runs, so a
-    // result guard sees it. History keeps the model's original `tool_use` (it was appended before the loop).
+    // The typed classification of the call as the tool returned it: a rule never changes it (a withheld result is still the tool's own
+    // outcome in the metric).
+    let original_is_error = hooks::result_is_error(&result);
+    // The tool output rules run on the RAW result, before the rewrite note and before any guard: a guard, the model, the channel, the
+    // activity stream and the stored row see only what survives them. A withhold is the fixed text; a drop rule removes the rich blocks.
+    let rules = env.deps.turn_control.output_rules();
+    let subject = crate::task::store_result::AuditSubject {
+        principal: Some(env.ctx.principal.0),
+        subject: format!("turn:{}", env.ctx.turn_id.0),
+        tool: Some(call.name.to_string()),
+        agent_run: env.ctx.agent_run(),
+    };
+    let applied = rules.apply(result, crate::output_rules::Shape::McpResult, Some(call.name)).await;
+    crate::task::store_result::record_pass(&env.deps.pool, Some(call.name), &applied.hits, applied.overrun, &subject).await;
+    let mut filtered = applied.filtered;
+    let dropped_rich = applied.dropped_rich;
+    let mut result = applied.value;
+    // The note is part of the result the guards see: it leads the content before rich normalisation and before `on_tool_result` runs,
+    // so a result guard sees it. It is core text and is never scanned. History keeps the model's original `tool_use` (it was appended
+    // before the loop).
     if let Some(by) = &rewritten_by {
         hooks::prepend_modified_note(&mut result, by);
     }
@@ -3036,7 +3057,6 @@ async fn finish_call(
         result: &result,
         max_response_bytes: context::response_budget_bytes(env.window, env.meta.group_size),
     };
-    let original_is_error = hooks::result_is_error(&result);
     let guarded = match hooks::run_tool_result_hooks(env.deps, env.ctx, &hook_call, env.guard_authz).await {
         Ok(g) => g,
         Err(error) => return CallDone::Failed { idx: call.idx, error, duration_ms: elapsed_ms(started) },
@@ -3046,15 +3066,24 @@ async fn finish_call(
     env.trail.add_notices(guarded.notices, pos);
     // D7: the run's own notices come second: on an equal position the first added wins, so the parent's notice beats the run's.
     env.trail.add_notices(agent_notices, pos);
-    let verdict = guarded.verdict;
-    let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_));
+    // A guard's replacement text is a second filter pass (the guard could echo what the first pass left); a withhold from either wins.
+    let (verdict, replacement_filtered) =
+        filter_replacement(rules, &env.deps.pool, Some(call.name), &subject, guarded.verdict).await;
+    filtered = filtered.max(replacement_filtered);
+    let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_)) || filtered == crate::output_rules::Filtered::Withheld;
     let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
-    let passed = matches!(verdict, hooks::ToolResultVerdict::Pass);
-    let result = hooks::apply_verdict(result, verdict);
+    let passed = matches!(verdict, hooks::ToolResultVerdict::Pass) && filtered != crate::output_rules::Filtered::Withheld && !dropped_rich;
+    let mut result = hooks::apply_verdict(result, verdict);
+    // Whenever the combined outcome is a withhold, what the model and the stored row get is the fixed withheld form, even when a
+    // guard answered `Replaced` over a result a rule had already withheld.
+    if filtered == crate::output_rules::Filtered::Withheld {
+        result = crate::output_rules::withheld_value(crate::output_rules::Shape::McpResult);
+    }
     if let Some(run) = agent_run {
-        // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the guard's verdict.
+        // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the rules and the guard's verdict.
+        // Derived from a result both already filtered: no second scan (and no second count).
         let text = agent::guarded_preview_text(&result);
-        if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&env.deps.pool, run, None, &text).await {
+        if let Err(error) = crate::task::store_result::set_preview_prefiltered(&env.deps.pool, run, None, &text).await {
             tracing::warn!(?error, %run, "could not store the guarded preview of a foreground subagent run");
         }
     }
@@ -3071,7 +3100,32 @@ async fn finish_call(
         withheld_read: call.name == attachment_tools::READ_ATTACHMENT_TOOL && !passed,
         // A5: withheld, rewritten and held results forward nothing: the buffer is dropped here.
         agent_deliveries: if passed { agent_deliveries } else { Vec::new() },
+        filtered,
     })
+}
+
+/// The second filter pass over a guard's `Replaced(text)` (spec 8.1 step 5, 8.5): a withhold outcome becomes `Withheld(WITHHELD)`
+/// (never a replacement that keeps the original text), a redaction a `Replaced` of the filtered text. `Pass` and `Withheld` verdicts
+/// carry no scannable guard text and come back as they are. Returns the verdict and what this pass found.
+async fn filter_replacement(
+    rules: &crate::output_rules::OutputRules,
+    pool: &sqlx::PgPool,
+    tool: Option<&str>,
+    subject: &crate::task::store_result::AuditSubject,
+    verdict: hooks::ToolResultVerdict,
+) -> (hooks::ToolResultVerdict, crate::output_rules::Filtered) {
+    use crate::output_rules::{Filtered, Shape, WITHHELD};
+    let hooks::ToolResultVerdict::Replaced(text) = verdict else {
+        return (verdict, Filtered::None);
+    };
+    let applied = rules.apply(serde_json::Value::String(text), Shape::Plain, tool).await;
+    crate::task::store_result::record_pass(pool, tool, &applied.hits, applied.overrun, subject).await;
+    let verdict = match (applied.filtered, applied.value) {
+        (Filtered::Withheld, _) => hooks::ToolResultVerdict::Withheld(WITHHELD.to_string()),
+        (_, serde_json::Value::String(t)) => hooks::ToolResultVerdict::Replaced(t),
+        (_, _) => hooks::ToolResultVerdict::Withheld(WITHHELD.to_string()),
+    };
+    (verdict, applied.filtered)
 }
 
 /// Phase 3 of a call, serial and in call order: the metric and typed failure (recorded BEFORE the row is persisted, so a persist
@@ -3122,6 +3176,7 @@ async fn post_call(
         done.failure,
         done.refused_by,
         &normalized.text,
+        done.filtered,
     );
     // O10: FINISHED, serial and in call order; the text is the guard-vetted result the model sees (cut by the frame builder).
     if let Some(activity) = env.activity {
@@ -3186,6 +3241,7 @@ async fn settle(
                     Some(failure::FailureCode::InternalError),
                     None,
                     "",
+                    crate::output_rules::Filtered::None,
                 );
             }
             // O10: an infrastructure failure still closes the call's STARTED (when there was one) with a FINISHED, not ok.
@@ -4166,6 +4222,26 @@ async fn run_turn_body(
         let mut finished: Vec<FinishedMemberEntry> = Vec::with_capacity(n);
         for mut inj in injections {
             crate::task::delivery::load_lazy(deps, &mut inj).await?;
+            // The stored result text was filtered by its writer and is never rescanned. Delivery filters exactly the two texts it
+            // creates itself: the spill preview below (file content the model is about to read) and a guard's replacement text.
+            let rules = deps.turn_control.output_rules();
+            let subject = crate::task::store_result::AuditSubject {
+                principal: Some(ctx.principal.0),
+                subject: format!("task:{}", inj.task_id.0),
+                tool: inj.rule_tool.clone(),
+                agent_run: None,
+            };
+            if let Some(preview) = inj.output.as_mut().and_then(|o| o.text.take()) {
+                let applied = rules.apply(serde_json::Value::String(preview), crate::output_rules::Shape::Plain, inj.rule_tool.as_deref()).await;
+                crate::task::store_result::record_pass(&deps.pool, inj.rule_tool.as_deref(), &applied.hits, applied.overrun, &subject).await;
+                let text = match applied.value {
+                    serde_json::Value::String(t) => t,
+                    _ => crate::output_rules::WITHHELD.to_string(),
+                };
+                if let Some(o) = inj.output.as_mut() {
+                    o.text = Some(text);
+                }
+            }
             // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE anything is persisted. A core
             // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
             // pending, the worker defers, and the redelivery is guarded again. The budget is split across the n members.
@@ -4181,7 +4257,7 @@ async fn run_turn_body(
                 };
                 let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
                 trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it
-                guarded.verdict
+                filter_replacement(rules, &deps.pool, inj.rule_tool.as_deref(), &subject, guarded.verdict).await.0
             };
             let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
             let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
@@ -4191,7 +4267,8 @@ async fn run_turn_body(
         persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
         // D4: the follow-up committed, so these results are what the parent model now sees; the previews follow the delivery.
         for (run, text) in previews {
-            if let Err(error) = kubeclaw_store::agent_run::set_result_preview(&deps.pool, run, None, &text).await {
+            // Derived from the delivered content, which its writer filtered, and from the passes above: no scan.
+            if let Err(error) = crate::task::store_result::set_preview_prefiltered(&deps.pool, run, None, &text).await {
                 tracing::warn!(?error, %run, "could not store the guarded preview of a delivered subagent run");
             }
         }
@@ -5547,6 +5624,9 @@ pub struct TaskInjection {
     pub lazy_output: Option<String>,
     /// D4: the run a delivered `source = 'agent'` task belongs to (the task id IS the run id); `None` for every other source.
     pub agent_run: Option<uuid::Uuid>,
+    /// The tool name the output rules select by (`task::store_result::rule_tool_of`, the writers' own rule): NOT `tool`, which is the
+    /// row's `capability` column.
+    pub rule_tool: Option<String>,
 }
 
 /// A task's finished output as the follow-up turn sees it (docs/specs/2026-10-30-v2-task-progress-and-output.md 4.7).

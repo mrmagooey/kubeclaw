@@ -80,6 +80,7 @@ impl ActivityTap {
         failure: Option<FailureCode>,
         refused_by: Option<RefusedBy>,
         result_text: &str,
+        filtered: crate::output_rules::Filtered,
     ) {
         if !self.hub.enabled() {
             return;
@@ -91,6 +92,7 @@ impl ActivityTap {
             ok: failure.is_none(),
             code: failure.map(|f| f.code().to_string()),
             refused_by,
+            filtered,
             detail: Some(ToolFinishedDetail::new(result_text)),
         });
     }
@@ -106,6 +108,7 @@ impl ActivityTap {
                 Some(FailureCode::InternalError),
                 None,
                 "",
+                crate::output_rules::Filtered::None,
             );
         }
     }

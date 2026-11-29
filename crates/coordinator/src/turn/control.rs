@@ -368,6 +368,8 @@ pub struct TurnControl {
     volume_barrier: Duration,
     /// The subagent limits (`KUBECLAW_AGENT_*`, docs/specs/2026-11-21-v2-subagents.md Q12).
     agent_run_limits: AgentRunLimits,
+    /// The tool output rules (docs/specs/2026-11-29-v2-tool-output-rules.md); empty until the binary installs the loaded handle.
+    output_rules: Arc<crate::output_rules::OutputRules>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -487,6 +489,7 @@ impl TurnControl {
             volumes: ManagedVolumes::default(),
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
             agent_run_limits: AgentRunLimits::default(),
+            output_rules: crate::output_rules::OutputRules::empty(),
         }
     }
 
@@ -554,6 +557,16 @@ impl TurnControl {
 
     pub fn activity(&self) -> &Arc<crate::activity::ActivityHub> {
         &self.activity
+    }
+
+    /// Installs the tool output rule handle (the binary loads it before any listener opens; the admin routes reload the same one).
+    pub fn with_output_rules(mut self, rules: Arc<crate::output_rules::OutputRules>) -> Self {
+        self.output_rules = rules;
+        self
+    }
+
+    pub fn output_rules(&self) -> &Arc<crate::output_rules::OutputRules> {
+        &self.output_rules
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
@@ -1162,6 +1175,15 @@ mod tests {
         let c = TurnControl::default().with_activity(hub.clone());
         assert!(Arc::ptr_eq(c.activity(), &hub));
         assert!(!c.activity().enabled());
+    }
+
+    #[test]
+    fn output_rules_default_to_empty_and_can_be_replaced() {
+        let c = TurnControl::default();
+        assert_eq!(c.output_rules().generation(), 0);
+        let rules = crate::output_rules::OutputRules::empty();
+        let c = c.with_output_rules(rules.clone());
+        assert!(Arc::ptr_eq(c.output_rules(), &rules));
     }
 
     #[test]
