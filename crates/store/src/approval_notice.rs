@@ -456,12 +456,15 @@ mod tests {
     }
 }
 
-/// Backlog gauges' read. A delivered notice is DELETED by `commit_delivered`, so every row present is undelivered; oldest age from
-/// `created_at`. No give-up state (`gave_up` is `None`): `resolved` rows are pruned by age, `created` rows when their request is no
+/// Backlog gauges' read. A delivered notice is DELETED by `commit_delivered`, so a row present is undelivered, but only one `claim_next`
+/// could take counts: the same eligibility predicate (a `created` notice needs its request pending and unexpired), without any
+/// lease/backoff/due condition. Oldest age from `created_at`. No give-up state (`gave_up` is `None`): `resolved` rows are pruned by age, `created` rows when their request is no
 /// longer pending. Rows are bounded by those prunes, so the unindexed scan is small.
 pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
     let (pending, oldest): (i64, Option<f64>) = sqlx::query_as(
-        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM approval_notice",
+        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(n.created_at))::float8 \
+         FROM approval_notice n JOIN approval_request r ON r.id = n.approval_id \
+         WHERE (n.kind <> 'created' OR (r.state = 'pending' AND r.expires_at > now()))",
     )
     .fetch_one(pool)
     .await?;

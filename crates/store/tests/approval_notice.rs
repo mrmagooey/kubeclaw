@@ -900,3 +900,18 @@ async fn backlog_counts_present_notices_and_has_no_give_up_state() {
     deliver(&w).await;
     assert_eq!(an::backlog(&w.pool).await.unwrap().pending, 1);
 }
+
+#[tokio::test]
+async fn backlog_skips_created_notices_of_requests_no_longer_pending() {
+    // The claim query never takes a `created` notice whose request is not pending and unexpired; it is not undelivered work.
+    let w = world().await;
+    let (_r, _t, a) = parked_with(&w, "AAA111", false).await;
+    parked_with(&w, "BBB222", false).await;
+    assert_eq!(an::backlog(&w.pool).await.unwrap().pending, 2);
+    sqlx::query("UPDATE approval_request SET state = 'expired' WHERE id = $1")
+        .bind(a)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(an::backlog(&w.pool).await.unwrap().pending, 1);
+}
