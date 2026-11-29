@@ -129,3 +129,19 @@ async fn due_live_skips_offline_adapters_but_still_returns_droppable_rows() {
         .unwrap();
     assert!(aged.age_secs >= 25 * 3600 - 5, "{}", aged.age_secs);
 }
+
+#[tokio::test]
+async fn backlog_counts_present_rows_and_has_no_give_up_state() {
+    let (pool, _g) = pool().await;
+    let b = kubeclaw_store::service_notice::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, None));
+    let a = service(&pool).await;
+    let c = service(&pool).await;
+    enqueue(&pool, a, NoticeOutcome::Approved).await.unwrap();
+    enqueue(&pool, c, NoticeOutcome::Rejected).await.unwrap();
+    let b = kubeclaw_store::service_notice::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (2, None));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    assert!(claim(&pool, a).await.unwrap());
+    assert_eq!(kubeclaw_store::service_notice::backlog(&pool).await.unwrap().pending, 1);
+}

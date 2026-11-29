@@ -34,6 +34,7 @@ pub const LOOP_NAMES: &[&str] = &[
     "lifecycle_worker",
     "task_event_worker",
     "readiness_checker",
+    "outbox_sampler",
 ];
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled).

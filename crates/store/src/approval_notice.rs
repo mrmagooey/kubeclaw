@@ -9,6 +9,7 @@
 //! exactly one `resolved`" or "never delivered" the only outcomes: the worker re-checks `pending` and `expires_at` under the lock and
 //! sets `announced_at` in the same commit that deletes the notice, and a resolver reads `announced_at` under the same lock.
 use anyhow::Context;
+use crate::Backlog;
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -453,4 +454,16 @@ mod tests {
         };
         assert!(!format!("{p:?}").contains("ABC123"));
     }
+}
+
+/// Backlog gauges' read. A delivered notice is DELETED by `commit_delivered`, so every row present is undelivered; oldest age from
+/// `created_at`. No give-up state (`gave_up` is `None`): `resolved` rows are pruned by age, `created` rows when their request is no
+/// longer pending. Rows are bounded by those prunes, so the unindexed scan is small.
+pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
+    let (pending, oldest): (i64, Option<f64>) = sqlx::query_as(
+        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM approval_notice",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: None })
 }

@@ -886,3 +886,17 @@ async fn prune_also_removes_created_rows_of_requests_no_longer_pending() {
     assert!(kinds(&w, a).await.is_empty());
     assert_eq!(kinds(&w, b).await, ["created"], "the pending request keeps its notice");
 }
+
+#[tokio::test]
+async fn backlog_counts_present_notices_and_has_no_give_up_state() {
+    let w = world().await;
+    let b = an::backlog(&w.pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, None));
+    parked_with(&w, "code-a", true).await;
+    parked_with(&w, "code-b", true).await;
+    let b = an::backlog(&w.pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (2, None));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    deliver(&w).await;
+    assert_eq!(an::backlog(&w.pool).await.unwrap().pending, 1);
+}

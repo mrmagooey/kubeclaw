@@ -27,6 +27,7 @@ pub mod net;
 pub mod output_rules;
 pub mod principal_claims;
 pub mod quota;
+pub mod outbox_metrics;
 pub mod readiness;
 pub mod registration;
 pub mod schedule;

@@ -21,6 +21,7 @@ pub fn render_all() -> String {
     out.push_str(&crate::output_rules::metrics::render());
     crate::supervise::render(&mut out);
     crate::db_metrics::render(&mut out);
+    crate::outbox_metrics::render(&mut out);
     crate::turn::metrics::render(&mut out);
     out
 }
@@ -81,6 +82,9 @@ mod tests {
             ("kubeclaw_loop_passes_total", "counter"),
             ("kubeclaw_loop_last_success_timestamp_seconds", "gauge"),
             ("kubeclaw_loop_running", "gauge"),
+            ("kubeclaw_outbox_backlog", "gauge"),
+            ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
+            ("kubeclaw_outbox_gave_up", "gauge"),
             ("kubeclaw_turns_total", "counter"),
             ("kubeclaw_turn_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),

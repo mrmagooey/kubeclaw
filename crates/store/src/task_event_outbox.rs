@@ -9,6 +9,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::hook_names::HookKind;
+use crate::Backlog;
 
 /// Most characters of a result the outbox snapshots (`MODEL_RESULT_MAX_CHARS` in the coordinator is the same number).
 pub const RESULT_MAX_CHARS: usize = 16_000;
@@ -222,4 +223,18 @@ pub async fn principal_erased(pool: &PgPool, principal: Uuid) -> anyhow::Result<
             .fetch_optional(pool)
             .await?;
     Ok(erased.unwrap_or(true))
+}
+
+/// Backlog gauges' read: pending = neither delivered nor given up (a leased row still counts), the oldest pending age from `occurred_at`,
+/// and the given-up count. One statement; the pending subset is served by the `task_event_outbox_pending` partial index. NOTE no index serves
+/// `gave_up_at IS NOT NULL` (delivered and given-up rows are never pruned), so that count scans the table.
+pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
+    let (pending, oldest, gave_up): (i64, Option<f64>, i64) = sqlx::query_as(
+        "SELECT p.n, p.oldest, (SELECT count(*) FROM task_event_outbox WHERE gave_up_at IS NOT NULL) \
+         FROM (SELECT count(*) AS n, EXTRACT(EPOCH FROM now() - min(occurred_at))::float8 AS oldest \
+               FROM task_event_outbox WHERE delivered_at IS NULL AND gave_up_at IS NULL) p",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: Some(gave_up) })
 }
