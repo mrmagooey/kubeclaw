@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 mod support;
 
-use support::kubectl_cmd;
+use support::kustomize;
 
 use kubeclaw_broker::Catalog;
 
@@ -15,20 +15,6 @@ fn repo_root() -> std::path::PathBuf {
         .join("..")
         .canonicalize()
         .expect("repo root")
-}
-
-fn kustomize(rel_path: &str) -> String {
-    let out = kubectl_cmd()
-        .args(["kustomize", rel_path])
-        .current_dir(repo_root())
-        .output()
-        .expect("failed to spawn kubectl kustomize -- is kubectl on PATH?");
-    assert!(
-        out.status.success(),
-        "kubectl kustomize {rel_path} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).expect("kustomize output is valid UTF-8")
 }
 
 #[test]
@@ -584,131 +570,6 @@ fn production_and_e2e_broker_dns_corefiles_differ_only_in_the_forward_line() {
         extract_corefile(&prod),
         extract_corefile(&e2e),
         "broker-dns's Corefile must differ from production's only in the forward line"
-    );
-}
-
-/// RAII guard for `production_overlay_passes_a_server_side_dry_run`'s
-/// `kubeclaw` namespace: deletes it on drop -- including on assertion
-/// panic, since `Drop` still runs during unwind -- but only if this test
-/// run is the one that created it. If `kubeclaw` already existed before
-/// this test ran (another test run, or an operator's own install on this
-/// shared cluster), this must not delete a namespace it doesn't own.
-struct NamespaceGuard {
-    created_by_this_run: bool,
-}
-
-impl Drop for NamespaceGuard {
-    fn drop(&mut self) {
-        if self.created_by_this_run {
-            let _ = kubectl_cmd()
-                .args([
-                    "delete",
-                    "namespace",
-                    "kubeclaw",
-                    "--ignore-not-found",
-                    "--wait=false",
-                ])
-                .output();
-        }
-    }
-}
-
-// Integration level (spec §4): confirms the API server actually accepts
-// the production overlay's objects, not just that kustomize can render
-// them. Runs against the live e2e cluster's `kubeclaw` namespace,
-// created idempotently for this purpose (dry-run=server still requires
-// the target namespace to exist -- NamespaceLifecycle admission rejects
-// otherwise). --dry-run=server never persists anything past this call,
-// and `NamespaceGuard` above cleans up the namespace itself afterwards
-// (fix round 1: leaving it behind forever was the earlier defect --
-// this cluster's own hygiene practice already treats accumulating
-// leftover namespaces as a real problem, not a harmless one).
-//
-// The namespace name is kept as the fixed literal `kubeclaw` rather than
-// a per-run unique scratch namespace: kustomize bakes `namespace:
-// kubeclaw` into every rendered object at render time (this overlay's
-// own `kustomization.yaml`), so a differently-named namespace would
-// require rewriting that baked-in string before piping into `kubectl
-// apply` -- real extra work for marginal benefit, since this test is not
-// run concurrently by multiple callers and needs no per-run isolation.
-//
-// Note on pinned Service ClusterIPs (10.96.0.53/.54, deploy/base/
-// restricted-dns.yaml and broker-dns.yaml): confirmed from Kubernetes
-// source, not assumed, that a server-side dry-run does NOT reject an
-// already-allocated ClusterIP. Both allocator generations skip the
-// "is this IP already taken" check specifically under dry-run:
-// - legacy bitmap allocator (pkg/registry/core/service/ipallocator/
-//   bitmap.go, `func (r *Range) allocate`): "if dryRun { // Don't
-//   bother to check whether the IP is actually free. It's racy and
-//   not worth the effort to plumb any further. return nil }" -- this
-//   runs *before* the real `r.alloc.Allocate(offset)` call that would
-//   return `ErrAllocated`.
-// - current IPAddress-object-based allocator (pkg/registry/core/
-//   service/ipallocator/ipallocator.go, `func (a *Allocator)
-//   allocateService`): same shape -- `if dryRun { return nil }` runs
-//   before `a.createIPAddress(...)`, after only an in-range check.
-// Both only validate the requested IP falls within the CIDR
-// (`ErrNotInRange`); neither ever calls into the code path that would
-// detect a collision with an already-allocated IP. So this test's
-// pinned ClusterIPs colliding with the live e2e install's own
-// restricted-dns/broker-dns Services is not a real risk here, and the
-// rendered YAML is piped into the dry-run unmodified (no ClusterIP
-// stripping needed).
-#[test]
-fn production_overlay_passes_a_server_side_dry_run() {
-    // Ownership is decided by a single atomic `kubectl create namespace`
-    // call, not by a prior `get` -- a get-then-create pair is a TOCTOU
-    // race (another process could create the namespace between the get
-    // and this run's own apply, and this run would then wrongly believe
-    // it owns -- and later delete -- a namespace it never created).
-    // Namespace creation at the API server is atomic: at most one racing
-    // `create` for the same name can ever succeed, so this command's own
-    // exit status is the single source of truth for ownership.
-    let create = kubectl_cmd()
-        .args(["create", "namespace", "kubeclaw"])
-        .output()
-        .expect("failed to spawn kubectl create namespace");
-    let created_by_this_run = if create.status.success() {
-        true
-    } else if String::from_utf8_lossy(&create.stderr).contains("AlreadyExists") {
-        // Pre-existing (another test run, or an operator's own install
-        // on this shared cluster) -- not ours to delete.
-        false
-    } else {
-        panic!(
-            "kubectl create namespace kubeclaw failed unexpectedly:\n{}",
-            String::from_utf8_lossy(&create.stderr)
-        );
-    };
-    let _guard = NamespaceGuard {
-        created_by_this_run,
-    };
-
-    let rendered = kustomize("deploy/overlays/production");
-    // The production overlay's images are unresolvable placeholders
-    // (REGISTRY/CHANGEME, Step 3) -- fine for a schema/admission
-    // dry-run, which never pulls an image, only validates the object.
-    let mut apply = kubectl_cmd()
-        .args(["apply", "--dry-run=server", "-f", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("failed to spawn kubectl apply --dry-run=server");
-    {
-        use std::io::Write;
-        apply
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(rendered.as_bytes())
-            .unwrap();
-    }
-    let out = apply.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "server-side dry-run of the production overlay failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
     );
 }
 
