@@ -1,25 +1,7 @@
 //! Docs gate for per-user capability credentials (#118). No cluster: string presence in the shipped docs, whitespace-normalised.
-use std::path::PathBuf;
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, read_raw};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("e2e crate has a parent")
-        .to_path_buf()
-}
-fn read_raw(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-}
-fn read_norm(rel: &str) -> String {
-    read_raw(rel)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
 /// From `start` to the next `### ` or `## ` heading (newline- or, in normalised text, space-separated) or the end.
 fn subsection<'a>(doc: &'a str, start: &str) -> &'a str {
     let at = doc

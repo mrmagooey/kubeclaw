@@ -1,21 +1,8 @@
 //! Docs gate for mandatory hook coverage (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md section 6). No cluster: string presence in
 //! the shipped docs, whitespace-normalised.
 use std::path::PathBuf;
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
 /// The gap-3 carve-out, word for word, in the author guide, INSTALL and ADMIN-API (spec 4.6).
 const CARVE_OUT: &str = "A mandatory (`scope: \"all\"`) `kubeclaw.on_turn_reply` guard reviews every model reply. It does not review capability notices (`kubeclaw/notice`): those are capability-authored, sanitised and attributed text that does not pass through `on_turn_reply`.";
