@@ -1761,10 +1761,24 @@ files on disk: autovacuum reclaims dead tuples, and `VACUUM FULL` or `pg_repack`
 
 Effects to know:
 
-- Because finished outbox rows are deleted, `kubeclaw_outbox_gave_up` falls as dead letters age out. Alert on an increase, not on the level (see "Metrics").
+- Because finished outbox rows are deleted, the gauge `kubeclaw_outbox_gave_up` (the dead letters still stored) falls as they age out, so `delta()` on it can miss a new dead letter. Alert on the counter `kubeclaw_outbox_gave_up_total`, not the gauge (see "Metrics").
 - A pruned agent run leaves the approvals and child runs that referenced it with a null run or parent.
 - A task whose result was cleared shows `result_pruned_at` and no `result_content` on `task get` and `GET /admin/tasks/:id`; `result_preview` is kept. A user erase clears the result without setting `result_pruned_at`.
-- Migration `0090` builds three partial indexes (the two outboxes and the task results) once, at the first start after the upgrade. The build blocks writes to those tables while it runs, before the listeners serve, so the first start of a large install takes correspondingly longer (the `startupProbe` allows 5 minutes).
+- Migration `0090` builds three partial indexes (the two outboxes and the task results) once, at the first start after the upgrade. The build blocks writes to those tables while it runs, before the listeners serve, so the first start of a large install takes correspondingly longer. The three builds run inside the startup migration, before any listener binds, within the `startupProbe` budget (60 x 5 s = 5 minutes in `deploy/base/coordinator.yaml`). On an install with very large `task`, `principal_lifecycle_outbox` or `task_event_outbox` tables, either raise the `startupProbe` `failureThreshold` for that one rollout, or build the indexes before upgrading, while the old version runs and without blocking writes:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS task_result_retention_idx
+      ON task (ended_at)
+      WHERE result_content IS NOT NULL AND delivery_status IN ('undeliverable', 'refused');
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS principal_lifecycle_outbox_finished
+      ON principal_lifecycle_outbox ((COALESCE(delivered_at, gave_up_at)))
+      WHERE delivered_at IS NOT NULL OR gave_up_at IS NOT NULL;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS task_event_outbox_finished
+      ON task_event_outbox ((COALESCE(delivered_at, gave_up_at)))
+      WHERE delivered_at IS NOT NULL OR gave_up_at IS NOT NULL;
+  ```
+
+  The migration's `IF NOT EXISTS` then accepts them and the startup build is a no-op. Run each statement on its own (not in a transaction). An interrupted concurrent build leaves an `INVALID` index that the migration would also accept: find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, then `DROP INDEX` it and rebuild. The same applies to migration `0089` (two small partial indexes on the same two outboxes, `principal_lifecycle_outbox_gave_up` and `task_event_outbox_gave_up`): build those with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` first on a very large install.
 - Blob storage is unchanged: attachments still live in Postgres. Only the sweep timing changed: unreferenced blobs older than 1 hour are now also removed by the hourly pass, not only when the next upload arrives.
 
 **Sizing.** The database is the only store, so its backup and disk planning is yours. Conversation data and task rows always grow, and by default so do
@@ -2136,7 +2150,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_OIDC_CLOCK_SKEW_SECS` | `60` | Leeway, in seconds, applied to the `exp` of every OIDC ID token the coordinator verifies (channel-instance `oidc_jwt` and the admin OIDC login): a token is still accepted this long after its `exp`. `0..=300`, digits only; anything else aborts startup. A larger value lets an expired token stay usable longer; the e2e overlay sets 5 so expiry tests do not wait a minute. | all |
 | `KUBECLAW_HOOK_NOTICE_TICK_SECS` | `10` | **Test only.** Seconds between the coordinator's hook-notice delivery passes (a queued `_meta["kubeclaw/notice"]` reaches its conversation on the next pass). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2 so the notice tests do not wait out 10 s ticks. | all |
 | `KUBECLAW_RETENTION_AUDIT_DAYS` | `0` | Days to keep `authz_audit` rows. `0` or unset keeps them forever (the default); otherwise `7..=3650`, digits only; anything else aborts startup. The retention loop deletes older rows in batches. | all |
-| `KUBECLAW_RETENTION_OUTBOX_DAYS` | `30` | Days to keep finished (delivered or given-up) rows of the lifecycle and task-event outboxes; pending rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. This is the one retention default that deletes rows on upgrade: finished rows older than 30 days go on the first passes, and `kubeclaw_outbox_gave_up` falls as dead letters age out. | all |
+| `KUBECLAW_RETENTION_OUTBOX_DAYS` | `30` | Days to keep finished (delivered or given-up) rows of the lifecycle and task-event outboxes; pending rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. This is the one retention default that deletes rows on upgrade: finished rows older than 30 days go on the first passes, and the gauge `kubeclaw_outbox_gave_up` falls as dead letters age out (alert on `kubeclaw_outbox_gave_up_total`). | all |
 | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` | `0` | Days after which the retained `result_content` of an undeliverable or refused task is cleared (the task row and its preview stay, and `result_pruned_at` is set). `0` or unset keeps results forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` | `0` | Days after which a finished agent run (any terminal status) is deleted. `0` or unset keeps them forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_TICK_SECS` | unset | **Test only.** Sets both the initial delay and the period of the retention loop, in seconds (`1..=3600`, digits only; anything else aborts startup). Unset: the first pass runs 300 s after start and then hourly. Leave it unset in production. | all |
@@ -3099,7 +3113,8 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_loop_running{loop}` | gauge | 1 while a loop's task is alive, 0 once it has ended |
 | `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
-| `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state, only for outboxes that have one |
+| `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
+| `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `lifecycle` and `task_event`; never falls |
 | `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `blob` |
 
 The `kubeclaw_db_pool_*` gauges are read from the pool when scraped (no query is made) and the two queue gauges from the turn control; neither group appears before the coordinator has registered its pool or turn control, the other families are always rendered. The broker has its own listener and families (see "Broker metrics").
@@ -3166,7 +3181,7 @@ The coordinator runs background loops (delivery workers, pruners, the scheduler 
 - **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`) and `activity_sweeper` (the activity hub enabled).
 - **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends is logged as an error and is not restarted automatically. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
 
-**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as dead letters age out and an alert should fire on an increase (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
+**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: it is the number of dead letters still stored, and the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as they age out and `delta()` on it can miss a new one. Alert on the counter `kubeclaw_outbox_gave_up_total{outbox}` instead, which each coordinator increments when it marks a row given up (for `channel_outbound`, when a row becomes `failed` or `expired`) and which never falls; it counts per process since start, so use `increase()` or `rate()` (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
 
 **Reading the numbers.** Counters reset when the pod restarts (use `rate()` and `increase()`). `kubeclaw_turn_seconds` measures the execution of a turn from its start to its end and excludes the time it queued behind another turn of its conversation, which is `kubeclaw_turn_queue_depth`'s concern. All labels are fixed words or operator-chosen names, never content. The thresholds below are examples to adapt, not defaults shipped with KubeClaw; the right staleness bound depends on each loop's interval.
 
@@ -3181,9 +3196,9 @@ time() - kubeclaw_loop_last_success_timestamp_seconds{loop="scheduler"} > 600
 # EXAMPLE: an outbox is not draining (oldest undelivered row older than 5 minutes)
 kubeclaw_outbox_oldest_age_seconds > 300
 
-# EXAMPLE: new dead letters (rows the outbox gave up on). Alert on an increase, not on the level: finished outbox rows are deleted after
-# KUBECLAW_RETENTION_OUTBOX_DAYS (default 30), so the gauge falls again as old dead letters age out.
-delta(kubeclaw_outbox_gave_up[1h]) > 0
+# EXAMPLE: new dead letters (rows the outbox gave up on). Alert on the counter, not the gauge: the gauge shows the dead letters still stored
+# and falls as retention deletes finished rows (KUBECLAW_RETENTION_OUTBOX_DAYS, default 30), so delta() on it can miss a new one.
+increase(kubeclaw_outbox_gave_up_total[1h]) > 0
 
 # EXAMPLE: the database pool is saturated
 kubeclaw_db_pool_in_use_connections / kubeclaw_db_pool_max_connections > 0.9

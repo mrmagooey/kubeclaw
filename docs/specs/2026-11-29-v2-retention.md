@@ -44,3 +44,23 @@ tick sets both delays; notes applied: out-of-order audit rows, per-pass cursor, 
 - Ruling: the retention pass sets only `result_content` to NULL and `result_pruned_at` to now(). `result_preview` stays: it is small
   and capped, still useful to an admin looking at the task, and keeping it needs no constraint change and no placeholder. The partial
   index predicate is `result_content IS NOT NULL AND delivery_status IN ('undeliverable','refused')`.
+- Review fixes (second round):
+  - Audit loop: a batch that took fewer rows than the batch size (`taken < batch`) also ends the class, so an empty or drained table is one
+    statement, not 20. Other stop rules: counted classes stop when a batch affects fewer than `batch` rows; agent runs stop when no cursor
+    is returned; every class stops at `max_batches`. They are small pure functions in `crates/coordinator/src/retention.rs`, unit-tested.
+  - The agent-run window is bounded by `created_at < now() - age`: a deletable run has `created_at <= ended_at < cutoff`, so the scan ends at
+    the cutoff and never re-reads retained, too-new rows. Status and `ended_at` filters are unchanged; `RunBatch.examined` reports the window size.
+  - Concurrency: candidates are selected `ORDER BY <index order>, id LIMIT n FOR UPDATE SKIP LOCKED` and the outer UPDATE/DELETE repeats the
+    state predicate (finished outbox rows; `result_content IS NOT NULL AND delivery_status IN (...)`; terminal status and `ended_at`), so a row
+    a user or conversation erase nulled concurrently never gets `result_pruned_at`. The agent-run window is not locked (a skipped row must not
+    shorten it and stall the cursor): a separate candidate CTE locks `FOR UPDATE OF r SKIP LOCKED`. Audit rows are immutable, so the audit
+    batch keeps its CTE shape without SKIP LOCKED and only repeats the cutoff predicate. Every batch runs in a transaction with
+    `SET LOCAL lock_timeout = '2s'` and `statement_timeout = '60s'`; a timeout is an error for that class in that pass.
+  - The loop wraps each pass in `catch_unwind` (`PassResult::Panicked`), sleeps 50 ms between batches (zero in tests) and stops between
+    batches and classes when `supervise::is_shutting_down()`; the stop predicate is a parameter (`run_pass_until`), so tests drive it without the global flag.
+  - New counter `kubeclaw_outbox_gave_up_total{outbox}` (`channel_outbound`, `lifecycle`, `task_event`), incremented when a row is marked given up
+    (`channel_outbound`: `failed` or `expired`). The gauge `kubeclaw_outbox_gave_up` falls as retention prunes dead letters, so `delta()` on it
+    can miss a new one; the counter never falls. Alert on `increase(kubeclaw_outbox_gave_up_total[1h]) > 0`.
+  - Migration 0090 on large installs: the three index builds run inside the startup migration within the `startupProbe` budget (5 minutes).
+    Operators of very large installs raise `failureThreshold` for that rollout or pre-build the indexes with `CREATE INDEX CONCURRENTLY IF NOT
+    EXISTS` (INSTALL "Retention"); an interrupted concurrent build leaves an INVALID index to drop and rebuild. The same holds for migration 0089.
