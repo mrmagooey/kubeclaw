@@ -995,10 +995,15 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
             !coord.contains("tcpSocket"),
             "{path}: coordinator probes must not be tcpSocket"
         );
-        for (kind, probe_path) in [("readinessProbe", "/readyz"), ("livenessProbe", "/healthz"), ("startupProbe", "/healthz")] {
+        // kustomize sorts keys, so the readiness probe's explicit failureThreshold renders ahead of httpGet.
+        for (kind, lead, probe_path) in [
+            ("readinessProbe", "failureThreshold: 3\n          ", "/readyz"),
+            ("livenessProbe", "", "/healthz"),
+            ("startupProbe", "failureThreshold: 60\n          ", "/healthz"),
+        ] {
             assert!(
                 coord.contains(&format!(
-                    "{kind}:\n          httpGet:\n            path: {probe_path}\n            port: 9001\n"
+                    "{kind}:\n          {lead}httpGet:\n            path: {probe_path}\n            port: 9001\n"
                 )),
                 "{path}: coordinator {kind} is GET {probe_path} on 9001:\n{coord}"
             );
