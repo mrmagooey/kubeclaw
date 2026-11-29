@@ -1177,6 +1177,7 @@ mod tests {
             progress_at: None,
             origin_tool: None,
             group_id: None,
+            result_pruned_at: None,
             username: None,
         }
     }

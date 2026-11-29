@@ -175,6 +175,21 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_HOOK_NOTICE_TICK_SECS` (test-only; default 10, `1..=60`): how often the hook-notice worker sweeps
     /// (`crate::hook_notice::TICK`). The e2e overlay shortens it so tests do not wait out a 10 s tick.
     pub hook_notice_tick_secs: u64,
+    /// `KUBECLAW_RETENTION_AUDIT_DAYS` (default 0 = keep forever; else `7..=3650`): `authz_audit` rows older than this are deleted
+    /// by the retention loop (docs/specs/2026-11-29-v2-retention.md T2).
+    pub retention_audit_days: u32,
+    /// `KUBECLAW_RETENTION_OUTBOX_DAYS` (default 30; 0 = keep forever; else `1..=3650`): finished rows of the lifecycle and task-event
+    /// outboxes older than this are deleted (T3).
+    pub retention_outbox_days: u32,
+    /// `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (default 0 = keep forever; else `1..=3650`): the `result_content` of undeliverable and
+    /// refused tasks ended longer ago than this is cleared (T4).
+    pub retention_task_result_days: u32,
+    /// `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (default 0 = keep forever; else `1..=3650`): terminal agent runs ended longer ago than this
+    /// are deleted (T5).
+    pub retention_agent_run_days: u32,
+    /// `KUBECLAW_RETENTION_TICK_SECS` (test-only; `1..=3600`): both the initial delay and the period of the retention loop. `None`:
+    /// 300 s initial delay, 3600 s period (T7).
+    pub retention_tick_secs: Option<u64>,
     /// `KUBECLAW_TASK_EVENT_TICK_SECS` (test-only; default 5, `1..=60`): how often the `kubeclaw.on_task_complete` worker sweeps
     /// `task_event_outbox` (`crate::task::events::TASK_EVENT_TICK`).
     pub task_event_tick_secs: u64,
@@ -310,6 +325,11 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
             .field("hook_notice_tick_secs", &self.hook_notice_tick_secs)
+            .field("retention_audit_days", &self.retention_audit_days)
+            .field("retention_outbox_days", &self.retention_outbox_days)
+            .field("retention_task_result_days", &self.retention_task_result_days)
+            .field("retention_agent_run_days", &self.retention_agent_run_days)
+            .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
             .field("oidc_audience", &self.oidc_audience)
@@ -519,6 +539,11 @@ impl CoordinatorConfig {
             parse_oidc_clock_skew(std::env::var_os("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
         let hook_notice_tick_secs =
             parse_hook_notice_tick(std::env::var_os("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
+        let retention_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", std::env::var_os("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
+        let retention_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", std::env::var_os("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
+        let retention_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", std::env::var_os("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
+        let retention_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", std::env::var_os("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
+        let retention_tick_secs = parse_retention_tick(std::env::var_os("KUBECLAW_RETENTION_TICK_SECS").as_deref())?;
         let task_event_tick_secs =
             parse_task_event_tick(std::env::var_os("KUBECLAW_TASK_EVENT_TICK_SECS").as_deref())?;
         let capability_probe_interval_secs =
@@ -659,6 +684,11 @@ impl CoordinatorConfig {
             oidc_issuer,
             oidc_clock_skew_secs,
             hook_notice_tick_secs,
+            retention_audit_days,
+            retention_outbox_days,
+            retention_task_result_days,
+            retention_agent_run_days,
+            retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
             oidc_audience,
@@ -935,6 +965,34 @@ pub fn parse_bounded_seconds(
         return Err(bad());
     }
     Ok(n)
+}
+
+/// Parses one `KUBECLAW_RETENTION_*_DAYS` variable: unset or empty = `default`; `0` = keep forever; otherwise ASCII digits within
+/// `min..=max`. Anything else is a startup error naming the variable.
+pub fn parse_retention_days(var: &str, raw: Option<&std::ffi::OsStr>, default: u32, min: u32, max: u32) -> anyhow::Result<u32> {
+    let Some(raw) = raw else { return Ok(default) };
+    let bad = || anyhow::anyhow!("{var} must be 0 (keep forever) or an integer between {min} and {max}, got {raw:?}");
+    let s = raw.to_str().ok_or_else(bad)?;
+    if s.is_empty() {
+        return Ok(default);
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u32 = s.parse().map_err(|_| bad())?;
+    if n != 0 && !(min..=max).contains(&n) {
+        return Err(bad());
+    }
+    Ok(n)
+}
+
+/// Parses `KUBECLAW_RETENTION_TICK_SECS` (test-only): unset or empty = `None`; otherwise whole seconds in `1..=3600`.
+pub fn parse_retention_tick(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<u64>> {
+    match raw {
+        None => Ok(None),
+        Some(r) if r.is_empty() => Ok(None),
+        Some(r) => parse_bounded_seconds("KUBECLAW_RETENTION_TICK_SECS", Some(r), 0, 1, 3600).map(Some),
+    }
 }
 
 /// Default for KUBECLAW_OIDC_CLOCK_SKEW_SECS: the leeway applied to an OIDC ID token's `exp`.
@@ -1630,6 +1688,11 @@ mod tests {
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
+            retention_audit_days: 0,
+            retention_outbox_days: 30,
+            retention_task_result_days: 0,
+            retention_agent_run_days: 0,
+            retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
             oidc_audience: None,
@@ -2366,6 +2429,45 @@ mod tests {
         for bad in ["", "ON", "true", " on", "off "] {
             let e = p(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_ACTIVITY"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_retention_days_bounds() {
+        use std::ffi::OsStr;
+        let p = |var: &str, s: Option<&str>, d, min, max| parse_retention_days(var, s.map(OsStr::new), d, min, max);
+        // (variable, default, min, max)
+        for (var, d, min, max) in [
+            ("KUBECLAW_RETENTION_AUDIT_DAYS", 0, 7, 3650),
+            ("KUBECLAW_RETENTION_OUTBOX_DAYS", 30, 1, 3650),
+            ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", 0, 1, 3650),
+            ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
+        ] {
+            assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
+            assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");
+            assert_eq!(p(var, Some("0"), d, min, max).unwrap(), 0, "{var} zero");
+            assert_eq!(p(var, Some(&min.to_string()), d, min, max).unwrap(), min);
+            assert_eq!(p(var, Some("3650"), d, min, max).unwrap(), 3650);
+            for bad in ["3651", "abc", "-1", "1.5", " 7", "99999999999"] {
+                let e = p(var, Some(bad), d, min, max).unwrap_err().to_string();
+                assert!(e.contains(var), "{var} {bad:?}: {e}");
+            }
+        }
+        let e = p("KUBECLAW_RETENTION_AUDIT_DAYS", Some("3"), 0, 7, 3650).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_RETENTION_AUDIT_DAYS"), "{e}");
+    }
+
+    #[test]
+    fn parse_retention_tick_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_retention_tick(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), None);
+        assert_eq!(p(Some("")).unwrap(), None);
+        assert_eq!(p(Some("1")).unwrap(), Some(1));
+        assert_eq!(p(Some("3600")).unwrap(), Some(3600));
+        for bad in ["0", "3601", "abc", "-1"] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_RETENTION_TICK_SECS"), "{bad:?}: {e}");
         }
     }
 
