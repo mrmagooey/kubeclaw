@@ -120,22 +120,31 @@ fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
     if state.turns.activity().enabled() {
         Ok(())
     } else {
-        Err(AdminError::new(
-            StatusCode::NOT_FOUND,
-            "activity_disabled",
-            "the activity view is disabled",
-        ))
+        Err(disabled_error())
     }
 }
 
 /// 404 `activity_disabled` for an `/v1/activity` route while the hub is off. The access middleware calls this before it authenticates,
 /// so the order is the one the handlers always had: a disabled hub answers 404 to everyone, before any authentication.
 pub(crate) fn pre_auth_gate(state: &AdminState, template: &str) -> Option<AdminError> {
-    if template.starts_with("/v1/activity/") {
-        ensure_enabled(state).err()
+    gate(state.turns.activity().enabled(), template)
+}
+
+/// [`pre_auth_gate`] without the state: only an `/v1/activity/` route template can be refused, and only while the hub is off.
+fn gate(enabled: bool, template: &str) -> Option<AdminError> {
+    if !enabled && template.starts_with("/v1/activity/") {
+        Some(disabled_error())
     } else {
         None
     }
+}
+
+fn disabled_error() -> AdminError {
+    AdminError::new(
+        StatusCode::NOT_FOUND,
+        "activity_disabled",
+        "the activity view is disabled",
+    )
 }
 
 /// Authenticates the caller (a session; never an API key; never the anonymous principal) and loads what a level decision needs:
@@ -241,6 +250,7 @@ async fn list_route(
     Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, AdminError> {
+    // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     let (_, reader) = reader_for(&state, principal, credential).await?;
     let q: ListQuery = parse_query(raw)?;
@@ -275,6 +285,7 @@ async fn get_route(
     Authed { principal, credential }: Authed,
     Path(turn_id): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
+    // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     let (principal, reader) = reader_for(&state, principal, credential).await?;
     let hub = state.turns.activity();
@@ -373,6 +384,7 @@ async fn events_route(
     Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
+    // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     // Subscribe before reading anything (the reader loads the member set), so nothing published in between is missed.
     let mut rx = state.turns.activity().subscribe();
@@ -490,4 +502,30 @@ async fn events_route(
         }
     };
     Ok(Sse::new(stream).into_response())
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::gate;
+
+    #[test]
+    fn the_pre_auth_gate_only_ever_refuses_activity_templates_while_the_hub_is_off() {
+        for template in ["/admin/users", "/v1/approvals", "/v1/approvals/events", "/v1/activityx", "/healthz"] {
+            assert!(gate(false, template).is_none(), "{template} must not consult the activity switch");
+        }
+        for template in ["/v1/activity/turns", "/v1/activity/turns/:turn_id", "/v1/activity/events"] {
+            assert!(gate(true, template).is_none(), "{template}: enabled hub");
+            let e = gate(false, template).expect("disabled hub refuses");
+            assert_eq!(e.status, axum::http::StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn every_activity_route_in_the_table_is_covered_by_the_gate_prefix() {
+        let activity: Vec<_> = crate::admin::route_table().into_iter().filter(|s| s.path.contains("activity")).collect();
+        assert_eq!(activity.len(), 3);
+        for s in activity {
+            assert!(s.path.starts_with("/v1/activity/"), "{}", s.path);
+        }
+    }
 }

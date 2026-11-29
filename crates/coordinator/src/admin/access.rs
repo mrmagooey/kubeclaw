@@ -210,6 +210,7 @@ pub async fn enforce(State(st): State<EnforceState>, mut req: Request, next: Nex
         }
         return resp;
     };
+    // A disabled activity hub answers 404 to everyone before authentication; the activity handlers re-check it (defence in depth).
     if let Some(e) = super::activity_api::pre_auth_gate(&st.state, &template) {
         return e.into_response();
     }
@@ -342,6 +343,77 @@ mod tests {
         assert!(
             offences.is_empty(),
             "raw route registration outside access.rs: {offences:#?}"
+        );
+    }
+
+    /// The (file, enclosing fn) pairs of every call of `needle` in the admin sources except access.rs: comment lines and test modules
+    /// are ignored, a `fn needle(` definition counts as a pair of its own.
+    fn call_sites(needle: &str) -> std::collections::BTreeSet<(String, String)> {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
+        let mut out = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let file = path.file_name().unwrap().to_string_lossy().to_string();
+            if !file.ends_with(".rs") || file == "access.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            let src = src.split("#[cfg(test)]").next().unwrap();
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let norm = code.split_whitespace().collect::<Vec<_>>().join(" ").replace(" (", "(");
+            let mut from = 0;
+            while let Some(i) = norm[from..].find(needle) {
+                let at = from + i;
+                from = at + needle.len();
+                // Whole identifier only (`_with_kind` suffixes and longer names are different functions).
+                if norm[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
+                    continue;
+                }
+                let head = &norm[..at];
+                let enclosing = if head.ends_with("fn ") {
+                    needle.trim_end_matches('(').to_string()
+                } else {
+                    let f = head.rfind("fn ").expect("a call outside any fn");
+                    let name = &head[f + 3..];
+                    name.split(['(', '<']).next().unwrap().to_string()
+                };
+                out.insert((file.clone(), enclosing));
+            }
+        }
+        out
+    }
+
+    fn set(pairs: &[(&str, &str)]) -> std::collections::BTreeSet<(String, String)> {
+        pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    /// An in-handler authorization or authentication outside the middleware is a conscious exception. A new one must be added HERE and,
+    /// for a second grant check on a Grant route, to `SECOND_CHECK_ROUTES` (and for a handler-enforced rule to `HANDLER_ENFORCED`)
+    /// in `tests/admin_access_table.rs`, which pins the audit-row count and the access kind of each.
+    #[test]
+    fn in_handler_grant_checks_are_exactly_the_known_second_checks() {
+        assert_eq!(
+            call_sites("require_admin_grant("),
+            set(&[
+                ("mod.rs", "require_admin_grant"),
+                ("api_key_routes.rs", "authorize"),
+                ("registry_routes.rs", "require_roles_for_mandatory_scope"),
+                ("volume_routes.rs", "may_add_classes"),
+            ]),
+            "update this list AND SECOND_CHECK_ROUTES / HANDLER_ENFORCED in tests/admin_access_table.rs"
+        );
+        assert_eq!(
+            call_sites("authenticated_principal_with_kind("),
+            set(&[
+                ("mod.rs", "authenticated_principal_with_kind"),
+                ("approval_api.rs", "approver"),
+                ("activity_api.rs", "reader"),
+            ]),
+            "update this list AND HANDLER_ENFORCED in tests/admin_access_table.rs"
         );
     }
 }

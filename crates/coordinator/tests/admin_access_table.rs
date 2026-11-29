@@ -371,8 +371,8 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400, "an invalid decision body is still a 400 for a valid session");
-    // Handler-enforced API-key routes: the self check runs after loading the target, so another user's keys are 403 and an
-    // unknown user's are 403 too (no existence oracle), whatever the body.
+    // Handler-enforced API-key routes: the body extractor runs inside the handler, before the handler's own self-or-admin check,
+    // so for an authenticated caller a malformed body is still a 400 here (the 403 for another user's keys needs a parsable body).
     let r = w
         .http
         .post(format!("http://{}/admin/users/root/api-keys", w.addr))
@@ -402,4 +402,47 @@ async fn handler_enforced_and_plain_authenticated_routes_keep_their_ordering() {
         .await
         .unwrap();
     assert_eq!(r.status(), 204);
+}
+
+#[tokio::test]
+async fn head_is_authorized_like_get() {
+    let w = world().await;
+    let url = format!("http://{}/admin/users", w.addr);
+    let r = w.http.head(&url).send().await.unwrap();
+    assert_eq!(r.status(), 401, "an unauthenticated HEAD is never served");
+    let r = w.http.head(&url).bearer_auth(&w.plain).send().await.unwrap();
+    assert_eq!(r.status(), 403, "HEAD needs the grant GET needs");
+    let r = w.http.head(&url).bearer_auth(&w.admin).send().await.unwrap();
+    assert_eq!(r.status(), 200, "axum answers HEAD from the GET handler");
+}
+
+#[tokio::test]
+async fn an_unauthenticated_malformed_request_to_a_handler_enforced_route_is_401() {
+    let w = world().await;
+    let r = w
+        .http
+        .get(format!("http://{}/v1/approvals?state=bogus", w.addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    let r = w
+        .http
+        .post(format!("http://{}/admin/users/x/api-keys", w.addr))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // A plain Authenticated route too.
+    let r = w
+        .http
+        .post(format!("http://{}/admin/logout", w.addr))
+        .header("content-type", "application/json")
+        .body("{not json")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
 }
