@@ -294,6 +294,13 @@ fn plain_response(status: StatusCode, msg: &'static str) -> Response {
 /// has an intact `OnUpgrade` to take -- same precondition `connect::handle`
 /// relies on (see that function's own doc comment).
 pub(crate) async fn handle(state: Arc<AppState>, req: Request) -> Response {
+    let entry = crate::proxy::entry_label(&state, req.uri().path());
+    let resp = handle_inner(state, req).await;
+    crate::metrics::record_response(&entry, &resp);
+    resp
+}
+
+async fn handle_inner(state: Arc<AppState>, req: Request) -> Response {
     // W14: reject a body before dialing anything -- this branch runs
     // ahead of axum's Router, so it never gets DefaultBodyLimit for free.
     let has_body = req

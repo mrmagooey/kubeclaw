@@ -2167,6 +2167,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
 | `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
 | `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
+| `KUBECLAW_BROKER_METRICS_BIND` | unset (no listener) | Socket address of the opt-in Prometheus `GET /metrics` listener (plain HTTP, unauthenticated, counters only, fixed-word and catalog-entry-name labels). Unset or empty starts no listener; an invalid value or a failed bind aborts startup. Started only when the broker serves (not by `init-keyring`). Reachable only where NetworkPolicy allows it. | all |
 | `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` or `public` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
 | `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`. An unknown or empty value is a startup error. | all |
 | `KUBECLAW_SECRET_CACHE_SECONDS` | `60` | TTL cache for shared secret values; `0` disables it, more than `3600` is refused. | all |

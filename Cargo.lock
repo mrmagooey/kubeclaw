@@ -1914,6 +1914,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kubeclaw-broker",
+ "kubeclaw-metrics",
  "kubeclaw-proto",
  "kubeclaw-test-support",
  "libc",

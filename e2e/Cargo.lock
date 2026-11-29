@@ -1239,6 +1239,7 @@ dependencies = [
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
+ "kubeclaw-metrics",
  "kubeclaw-proto",
  "percent-encoding",
  "rand 0.8.8",
@@ -1298,6 +1299,10 @@ dependencies = [
  "tokio",
  "tokio-rustls",
 ]
+
+[[package]]
+name = "kubeclaw-metrics"
+version = "0.1.0"
 
 [[package]]
 name = "kubeclaw-proto"
