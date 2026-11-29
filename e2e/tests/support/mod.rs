@@ -675,6 +675,25 @@ pub fn job_image(name: &str) -> Result<String> {
 /// on a healthy cluster — failing while the product is entirely correct.
 /// The conversation row the turn writes is permanent, so assertions belong
 /// there instead.
+/// Where the fixture profile's IRC server keeps its TLS material (`ca.pem` is what `irc.rs` trusts), resolved exactly like
+/// harness-lib.sh's `HARNESS_ERGO_TLS_DIR`: `KUBECLAW_E2E_ERGO_TLS_DIR`, else `$XDG_STATE_HOME/kubeclaw-e2e/ergo-tls`, else
+/// `$HOME/.local/state/kubeclaw-e2e/ergo-tls` (an empty variable counts as unset, as in bash `${X:-}`). It is outside
+/// every checkout, so the test reads the CA the running server uses whichever worktree it is built from.
+pub fn ergo_tls_dir() -> std::path::PathBuf {
+    let var = |k: &str| std::env::var(k).ok();
+    ergo_tls_dir_from(var("KUBECLAW_E2E_ERGO_TLS_DIR").as_deref(), var("XDG_STATE_HOME").as_deref(), var("HOME").as_deref())
+}
+
+/// `ergo_tls_dir` over explicit values (the override, `XDG_STATE_HOME`, `HOME`), for the harness_safety parity test.
+pub fn ergo_tls_dir_from(over: Option<&str>, xdg: Option<&str>, home: Option<&str>) -> std::path::PathBuf {
+    let set = |v: Option<&str>| v.filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(d) = set(over) {
+        return d.into();
+    }
+    let state = set(xdg).unwrap_or_else(|| format!("{}/.local/state", home.unwrap_or("")));
+    format!("{state}/kubeclaw-e2e/ergo-tls").into()
+}
+
 pub fn psql_scalar(sql: &str) -> Result<String> {
     let pod = kubectl(&[
         "get",

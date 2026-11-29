@@ -1,9 +1,9 @@
 /target
-# IRC channel (Task 6): the self-signed CA + server cert cluster-up.sh
-# generates fresh every run for the e2e Ergo server (ergo-ext), plus the
-# Ergo config file it derives from the image's own default.yaml. Never
-# committed -- Task 7's test reads .ergo-tls/ca.pem to create the
-# channel-irc-ca Secret.
+# IRC channel: the e2e Ergo server's CA, cert and config used to live here;
+# since 2026-11-29 cluster-up.sh writes them outside every checkout
+# (harness-lib.sh HARNESS_ERGO_TLS_DIR, default
+# ~/.local/state/kubeclaw-e2e/ergo-tls). Still ignored so an old copy is
+# never committed.
 /.ergo-tls
 
 # secret-backends e2e (secret-backends-up.sh): the throwaway CA + server cert for the acme.test HTTPS fixture, regenerated when absent.

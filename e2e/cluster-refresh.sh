@@ -29,10 +29,11 @@
 #            them BY DIGEST, which changes with the image; tests read the digest from the node at test time); the overlay
 #            and secret-namespaces apply (resets the catalog ConfigMap etc. to the manifests); the rollout of stale
 #            Deployments (same tag, new image ID; or a changed overlay ConfigMap/Secret); Vault's `post` configuration (dev mode is in-memory and idempotent);
-#            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed (host fixtures only).
+#            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed, and ergo-ext with fresh TLS material when it does not
+#            serve HARNESS_ERGO_TLS_DIR (host fixtures only).
 #   keeps    the profile, Cilium, the registry addon, every Secret (conduit-registration is random per cluster and Conduit
 #            only reads it at start, so regenerating it would break the matrix tests; broker-signing-key and the marker
-#            annotations are the tests' adoption state; dynamic-ca and .acme-tls/.ergo-tls match the running fixtures), the
+#            annotations are the tests' adoption state; dynamic-ca and .acme-tls match the running fixtures), the
 #            host fixture containers, and the DB unless --reset-db.
 #
 # Safety: the profile must exist and pass the same ownership check cluster-up.sh runs before it deletes one (harness-lib.sh);
@@ -192,6 +193,14 @@ if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && [ "$(host_docker inspect -f '{{.Image}}
   echo "== tcp-echo-ext runs an older kubeclaw-tcp-echo:e2e: recreating the host fixture =="
   harness_rm_container tcp-echo-ext
   host_docker run -d --name tcp-echo-ext --label kubeclaw.e2e=1 --network "${PROFILE}" --ip 192.168.58.11 kubeclaw-tcp-echo:e2e >/dev/null
+fi
+
+# ergo-ext started from another checkout (the pre-2026-11-29 e2e/.ergo-tls location, or a since-deleted worktree) serves a
+# CA the tests cannot read: regenerate HARNESS_ERGO_TLS_DIR and recreate it. Its datastore starts empty; the IRC test
+# registers its accounts itself.
+if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && ! harness_ergo_current; then
+  echo "== ergo-ext does not serve ${HARNESS_ERGO_TLS_DIR}: regenerating its TLS material and recreating the host fixture =="
+  harness_ergo_up >/dev/null
 fi
 
 harness_apply_overlay

@@ -15,10 +15,13 @@
 #                               that overlaps any other docker network. On a subnet other than 192.168.58.0/24 the overlay is
 #                               applied with every 192.168.58.x rewritten to the profile's own a.b.c.x (harness_apply_overlay).
 #   KUBECLAW_E2E_HOST_FIXTURES  1 (default): this profile owns the four fixed-name host fixtures (HARNESS_CONTAINERS) at
-#                               192.168.58.10-.13 and the TLS material in e2e/.ergo-tls and e2e/.acme-tls; only allowed on
+#                               192.168.58.10-.13 and the TLS material in HARNESS_ERGO_TLS_DIR and e2e/.acme-tls; only allowed on
 #                               192.168.58.0/24, because the tests dial those addresses literally. 0: a fixture-less shard:
-#                               no host container is created or removed, nothing under e2e/.ergo-tls or .acme-tls is written,
+#                               no host container is created or removed, nothing under HARNESS_ERGO_TLS_DIR or .acme-tls is written,
 #                               and the dynamic-ca Secret is made from the fixture profile's existing .acme-tls/ca.pem.
+#   KUBECLAW_E2E_ERGO_TLS_DIR   where the fixture profile's ergo-ext keeps its CA, cert, config and datastore (default
+#                               ${XDG_STATE_HOME:-~/.local/state}/kubeclaw-e2e/ergo-tls, outside every checkout); e2e/tests/irc.rs
+#                               resolves the same default (support::ergo_tls_dir).
 #   KUBECLAW_E2E_MEMORY / KUBECLAW_E2E_CPUS  minikube --memory (MiB, default 8192) / --cpus (default 4).
 #   Host containers are only ever removed by the profile whose docker network they are attached to (cluster-down.sh), so
 #   tearing down a shard can never take the fixture profile's containers with it.
@@ -37,6 +40,11 @@ HARNESS_HOST_FIXTURES="${KUBECLAW_E2E_HOST_FIXTURES:-1}"
 # The acme.test fixture CA (secret-backends-up.sh). A fixture-less shard reads ca.pem from here; point it at the fixture
 # profile's checkout when that profile was brought up from another worktree.
 HARNESS_ACME_TLS_DIR="${KUBECLAW_E2E_ACME_TLS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.acme-tls}"
+# The e2e Ergo server's TLS material and datastore (harness_ergo_up), shared by every checkout: it lives outside any
+# worktree so deleting the checkout that ran cluster-up.sh cannot pull the directory out from under the running ergo-ext,
+# and e2e/tests/irc.rs (which resolves the same default) reads the CA the server really uses whichever checkout it is
+# built from. Only the fixture profile (192.168.58.0/24) has ergo-ext, so one directory per host is enough.
+HARNESS_ERGO_TLS_DIR="${KUBECLAW_E2E_ERGO_TLS_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/kubeclaw-e2e/ergo-tls}"
 # Which HARNESS_CONTAINERS a script may remove: all (cluster-up.sh with fixtures), none (a fixture-less shard), or
 # profile-network (cluster-down.sh: only those attached to this profile's docker network).
 HARNESS_CONTAINER_SCOPE=all
@@ -116,6 +124,180 @@ harness_check_fixture_ca() {
     echo "  KUBECLAW_E2E_ACME_TLS_DIR at the e2e/.acme-tls of the checkout it was brought up from." >&2
     return 1
   fi
+}
+
+# The e2e Ergo IRC server (ergo-ext, 192.168.58.12) and its TLS material in HARNESS_ERGO_TLS_DIR: a fresh CA + server
+# cert, a derived ircd.yaml, and the container bind-mounting the directory at /ircd. Called by cluster-up.sh's
+# host_fixtures_up, and by cluster-refresh.sh when the running ergo-ext does not mount HARNESS_ERGO_TLS_DIR or its CA is
+# gone (harness_ergo_current). The body is cluster-up.sh's original top-level code, unindented on purpose.
+harness_ergo_up() {
+# IRC channel (I3/I12/I17): `irc-ergo`'s target, on the SAME docker bridge
+# and for the identical "off-cluster, so a Tunnel connect is ever allowed
+# to succeed" reason as tcp-echo-ext above -- see that block's comment.
+# 192.168.58.12 is the next free address after .10 (range-target-ext) and
+# .11 (tcp-echo-ext). This is a REAL ghcr.io/ergochat/ergo server, not a
+# stub, pinned by its multi-arch INDEX digest (verified with `docker buildx
+# imagetools inspect ghcr.io/ergochat/ergo:v2.14.0` against the platform
+# this host's docker actually runs) so the same reference resolves on any
+# architecture, unlike a single-platform manifest digest.
+ERGO_IMAGE="ghcr.io/ergochat/ergo:v2.14.0@sha256:ef4040d18044a53c8c995defb3159018cf2e83030e5db068c3976d9343c826a5"
+echo "== generating a self-signed CA + server cert for the e2e Ergo server (SAN IP:192.168.58.12) =="
+# Kept OUTSIDE every checkout (HARNESS_ERGO_TLS_DIR) and regenerated fresh
+# every bring-up -- never committed. Task 7's e2e test setup reads ERGO_TLS_DIR/ca.pem to create
+# the channel-irc-ca Secret the adapter mounts (KUBECLAW_IRC_CA_FILE);
+# cluster-up.sh itself does NOT create that Secret (controller ruling).
+ERGO_TLS_DIR="${HARNESS_ERGO_TLS_DIR}"
+case "${ERGO_TLS_DIR}" in
+  /*/*) ;;
+  *) echo "REFUSING: HARNESS_ERGO_TLS_DIR '${ERGO_TLS_DIR}' must be an absolute path at least two levels deep" >&2; exit 1 ;;
+esac
+rm -rf "${ERGO_TLS_DIR}"
+mkdir -p "${ERGO_TLS_DIR}"
+openssl genrsa -out "${ERGO_TLS_DIR}/ca-key.pem" 2048 >/dev/null 2>&1
+openssl req -x509 -new -nodes -key "${ERGO_TLS_DIR}/ca-key.pem" -sha256 -days 3650 \
+  -subj "/CN=KubeClaw E2E IRC CA" -out "${ERGO_TLS_DIR}/ca.pem" >/dev/null 2>&1
+openssl genrsa -out "${ERGO_TLS_DIR}/privkey.pem" 2048 >/dev/null 2>&1
+openssl req -new -key "${ERGO_TLS_DIR}/privkey.pem" -subj "/CN=192.168.58.12" \
+  -out "${ERGO_TLS_DIR}/server.csr" >/dev/null 2>&1
+openssl x509 -req -in "${ERGO_TLS_DIR}/server.csr" \
+  -CA "${ERGO_TLS_DIR}/ca.pem" -CAkey "${ERGO_TLS_DIR}/ca-key.pem" -CAcreateserial \
+  -out "${ERGO_TLS_DIR}/fullchain.pem" -days 3650 -sha256 \
+  -extfile <(printf "subjectAltName=IP:192.168.58.12") >/dev/null 2>&1
+rm -f "${ERGO_TLS_DIR}/server.csr"
+# Private keys, not just the certs -- 0600 (owner read/write only), same
+# posture as any other key material this repo generates.
+chmod 600 "${ERGO_TLS_DIR}/ca-key.pem" "${ERGO_TLS_DIR}/privkey.pem"
+
+echo "== writing the e2e Ergo config (I12: registration enabled, no email verification) =="
+# Start from Ergo's OWN default.yaml (extracted from the image, not
+# hand-copied into this script) and change the minimum:
+#   - network.name / server.name: cosmetic, but server.name defaults to
+#     "ergo.test", which is confusing sitting next to a real IP-addressed
+#     e2e fixture.
+#   - server.casemapping: "ascii" (default) -> "rfc1459". Verified live
+#     (RPL_ISUPPORT CASEMAPPING=rfc1459, e2e run 2026-09-26) that Ergo
+#     v2.14.0 ships "rfc1459" as a first-class option (its own
+#     default.yaml documents it as one of five: ascii/precis/permissive/
+#     rfc1459/rfc1459-strict) -- an EXACT match for this adapter's own
+#     rfc1459_fold nick comparison (reference/channel-irc/src/lib.rs), not
+#     just an ASCII approximation of it.
+#   - accounts.registration.enabled / .allow-before-connect / .email-
+#     verification.enabled are ALREADY true/true/false in Ergo's own
+#     default.yaml (I12) -- nothing to change there. Likewise the :6697
+#     TLS listener (cert/key: fullchain.pem/privkey.pem, relative to the
+#     image's WORKDIR /ircd) and datastore.path (ircd.db, same directory)
+#     are already exactly what this bind mount provides, so no listeners/
+#     datastore edit is needed either.
+#   - languages.path ("languages", relative) resolves against WORKDIR
+#     /ircd, where our own config/cert/db live, not the image's
+#     /ircd-bin/languages -- the SAME fix the image's own /ircd-bin/run.sh
+#     applies via awk when it generates a config, applied here by hand
+#     since we supply ircd.yaml directly and its own auto-generation path
+#     never runs.
+# account-tag/message-tags (I14) are core IRCv3 capabilities Ergo always
+# advertises -- not configurable, so nothing to set. Verified live via a
+# raw CAP LS 302 against the running server (account-tag and message-tags
+# both present).
+host_docker run --rm --entrypoint cat "${ERGO_IMAGE}" /ircd-bin/default.yaml > "${ERGO_TLS_DIR}/ircd.yaml"
+sed -i \
+  -e 's/^    name: ErgoTest$/    name: KubeClawE2E/' \
+  -e 's/^    name: ergo\.test$/    name: 192.168.58.12/' \
+  -e 's/casemapping: "ascii"/casemapping: "rfc1459"/' \
+  -e 's/^    path: languages$/    path: \/ircd-bin\/languages/' \
+  "${ERGO_TLS_DIR}/ircd.yaml"
+
+echo "== verifying the derived Ergo config kept every setting this e2e depends on =="
+# Fix round 1 (quality review): none of the 4 sed edits above was ever
+# checked -- a future Ergo image bump could rename or reformat any of the
+# strings they target and every sed would silently become a no-op (`set
+# -euo pipefail` does not catch a sed that matched zero lines). Flatten
+# the derived YAML into fully-qualified "dotted.path=value" lines, keyed
+# by indentation depth (not a plain grep), so that e.g.
+# accounts.registration.enabled and accounts.registration.email-
+# verification.enabled -- two different keys both literally named
+# "enabled", one nested inside the other -- can never be confused with
+# each other, with a comment, or with an unrelated section. No new tool
+# added: mawk (checked live on this host) is enough.
+ERGO_YAML_FLAT="$(awk '
+{
+    line = $0
+    if (line ~ /^[ \t]*$/) next
+    match(line, /^ */)
+    indent = RLENGTH
+    rest = substr(line, indent + 1)
+    if (rest ~ /^#/) next
+    depth = int(indent / 4)
+    if (rest ~ /^"[^"]*":/) {
+        # a quoted key, e.g. ":6697": -- find the SECOND quote, not the
+        # first ":", since the key content itself contains a colon.
+        p2 = index(substr(rest, 2), "\"") + 1
+        key = substr(rest, 1, p2)
+        rem = substr(rest, p2 + 2)
+        sub(/^[ \t]*/, "", rem)
+        val = rem
+    } else if (rest ~ /^[A-Za-z0-9_.-]+:/) {
+        colonpos = index(rest, ":")
+        key = substr(rest, 1, colonpos - 1)
+        rem = substr(rest, colonpos + 1)
+        sub(/^[ \t]*/, "", rem)
+        val = rem
+    } else {
+        next
+    }
+    sub(/[ \t]+#.*$/, "", val)
+    path_at[depth] = key
+    for (d = depth + 1; d in path_at; d++) delete path_at[d]
+    full = path_at[0]
+    for (d = 1; d <= depth; d++) full = full "." path_at[d]
+    print full "=" val
+}
+' "${ERGO_TLS_DIR}/ircd.yaml")"
+
+ergo_config_requires() {
+  # $1: the exact "dotted.path=value" line that must be present verbatim.
+  if ! grep -qxF "$1" <<<"${ERGO_YAML_FLAT}"; then
+    echo "FATAL: derived Ergo config ${ERGO_TLS_DIR}/ircd.yaml is missing '$1' -- either a sed edit above silently became a no-op, or an inherited Ergo default changed. Refusing to start ergo-ext against a config that no longer matches what this e2e setup verified live (I12/I14/I17)." >&2
+    exit 1
+  fi
+}
+
+# The four values this script itself sed'd in above:
+ergo_config_requires 'network.name=KubeClawE2E'
+ergo_config_requires 'server.name=192.168.58.12'
+ergo_config_requires 'server.casemapping="rfc1459"'
+ergo_config_requires 'languages.path=/ircd-bin/languages'
+# The inherited Ergo defaults this e2e setup depends on and never edits --
+# a TLS listener on :6697, SASL/account authentication, and registration
+# enabled with email verification off (I12):
+ergo_config_requires 'server.listeners.":6697".tls.cert=fullchain.pem'
+ergo_config_requires 'server.listeners.":6697".tls.key=privkey.pem'
+ergo_config_requires 'accounts.authentication-enabled=true'
+ergo_config_requires 'accounts.registration.enabled=true'
+ergo_config_requires 'accounts.registration.email-verification.enabled=false'
+
+echo "== starting the e2e Ergo IRC server on the profile's docker bridge =="
+# No entrypoint override: the image's own /ircd-bin/run.sh already does
+# exactly what's needed here when /ircd/ircd.yaml pre-exists (skips its own
+# config generation) and /ircd/fullchain.pem+privkey.pem pre-exist ("ergo
+# mkcerts" logs "Preexisting TLS cert and/or key files", verified live, and
+# leaves them alone) -- then `exec ergo run` picks up ./ircd.yaml (its
+# documented default --conf) relative to WORKDIR /ircd. The mount is
+# read-write (not :ro): Ergo writes its datastore (ircd.db) into the same
+# directory on first run.
+harness_rm_container ergo-ext
+host_docker run -d --name ergo-ext --label kubeclaw.e2e=1 \
+  --network "${PROFILE}" --ip 192.168.58.12 \
+  -v "${ERGO_TLS_DIR}:/ircd" \
+  "${ERGO_IMAGE}"
+}
+
+# 0 when ergo-ext bind-mounts HARNESS_ERGO_TLS_DIR at /ircd and that directory still holds the CA and server cert the
+# tests read (e2e/tests/irc.rs). A container started from a since-deleted worktree, or from another checkout's
+# e2e/.ergo-tls (the pre-2026-11-29 location), is not current.
+harness_ergo_current() {
+  local src
+  src="$(host_docker inspect -f '{{range .Mounts}}{{if eq .Destination "/ircd"}}{{.Source}}{{end}}{{end}}' ergo-ext 2>/dev/null || true)"
+  [ "${src}" = "${HARNESS_ERGO_TLS_DIR}" ] && [ -s "${HARNESS_ERGO_TLS_DIR}/ca.pem" ] && [ -s "${HARNESS_ERGO_TLS_DIR}/fullchain.pem" ]
 }
 
 # Refuses when another docker network (any name but this profile's own, which a recreate deletes first) overlaps the

@@ -28,7 +28,8 @@
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with the
 // `kubeclaw-channel-irc:e2e` image in minikube's docker daemon, ergo-ext
 // running (192.168.58.12:6697, TLS, cluster-up.sh's own cert generation
-// under e2e/.ergo-tls/), and the broker catalog's `irc-ergo` Tunnel entry
+// under HARNESS_ERGO_TLS_DIR, default ~/.local/state/kubeclaw-e2e/ergo-tls;
+// formerly e2e/.ergo-tls), and the broker catalog's `irc-ergo` Tunnel entry
 // plus its /32 egress rule applied (broker.yaml/networkpolicy.yaml).
 // e2e/manifests/channel-irc.yaml is NOT applied by cluster-up.sh -- this
 // test applies it itself, after its four Secrets exist. Must run with
@@ -98,8 +99,10 @@ const ANONYMOUS_PRINCIPAL: &str = "00000000-0000-0000-0000-000000000001";
 /// this crate.
 const IRC_ERROR_TEXT: &str = "Sorry, something went wrong processing that message.";
 
+/// The CA ergo-ext serves: `ca.pem` in harness-lib.sh's HARNESS_ERGO_TLS_DIR (`support::ergo_tls_dir`, outside every
+/// checkout), never this checkout's own e2e/.ergo-tls, which another worktree's cluster-up.sh never wrote.
 fn ca_file_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(".ergo-tls/ca.pem")
+    ergo_tls_dir().join("ca.pem")
 }
 
 fn manifest_path() -> PathBuf {
@@ -119,7 +122,7 @@ fn cmd(command: &str, params: &[&str]) -> IrcLine {
 // the adapter under test goes through that) ----------
 
 /// A host-side IRC client wrapping `reference/channel-irc`'s own
-/// `wrap_tls` (real rustls, the CA at `e2e/.ergo-tls/ca.pem`, certificate
+/// `wrap_tls` (real rustls, the CA at `ergo_tls_dir()/ca.pem`, certificate
 /// verification never skipped) around a plain `tokio::net::TcpStream`.
 /// Every read is bounded by `tokio::time::timeout` -- `read_line_raw`
 /// never calls an unbounded `AsyncBufReadExt::read_line` directly; a
@@ -709,8 +712,13 @@ impl Drop for TestFixtures {
 }
 
 fn create_secrets(channel_credential: &str, tunnel_token: &str) -> Result<()> {
-    let ca_pem = std::fs::read(ca_file_path())
-        .context("reading e2e/.ergo-tls/ca.pem -- did cluster-up.sh generate it?")?;
+    let ca_pem = std::fs::read(ca_file_path()).with_context(|| {
+        format!(
+            "reading {} -- did cluster-up.sh (or cluster-refresh.sh, which recreates a stale ergo-ext) generate it? \
+             Set KUBECLAW_E2E_ERGO_TLS_DIR if the fixture profile was brought up with a different one",
+            ca_file_path().display()
+        )
+    })?;
     create_binary_secret_multi(
         "channel-irc-credentials",
         &[("credential", channel_credential.as_bytes())],
@@ -832,7 +840,7 @@ async fn run_irc_e2e() -> Result<()> {
     let ca_path = ca_file_path();
     let ca_path_str = ca_path
         .to_str()
-        .context("e2e/.ergo-tls/ca.pem path is not valid UTF-8")?
+        .context("the ergo-tls ca.pem path is not valid UTF-8")?
         .to_string();
 
     ensure_ergo_account(&ca_path_str, BOT_NICK, BOT_PASSWORD)

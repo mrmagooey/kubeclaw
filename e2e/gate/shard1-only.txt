@@ -3,7 +3,7 @@
 # reaches a host fixture: the containers range-target-ext / tcp-echo-ext / ergo-ext / acme-https-ext, their 192.168.58.x
 # addresses, the acme.test names served by acme-https-ext, upstream.example.test (fake-public-dns -> range-target-ext),
 # the catalog entries pointing at them (range-probe, tunnel-echo, irc-ergo, external-echo, rebind-probe, public-probe,
-# public-open, tcp-literal, tcp-name) or the TLS material in e2e/.ergo-tls / e2e/.acme-tls.
+# public-open, tcp-literal, tcp-name) or the TLS material in the ergo-tls dir (HARNESS_ERGO_TLS_DIR) / e2e/.acme-tls.
 # harness_safety.rs re-derives this list from the sources with the same markers and fails on any difference.
 capability_user_credentials
 egress_profiles
