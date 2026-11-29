@@ -46,11 +46,12 @@ who would gain or confer more than they hold: `403` with code `escalation_refuse
 
 The admin listener checks a request in this order: authentication (`401`), then, on a grant-gated route, the route's grant (`403`), then the request itself (path, query and body validation and size and media-type limits: `400`, `413`, `415`, `422`; then `404`, `409` from the handler). Consequences:
 
-- On every route except `POST /authenticate` an unauthenticated request gets `401` even when its path parameter, query or body is malformed, too large or of an unsupported media type. This includes `/v1/approvals*`, `/v1/activity/*`, the API-key routes (`/admin/users/:username/api-keys*`), `POST /admin/logout` and `GET /admin/whoami`.
+- On every route except `POST /authenticate` an unauthenticated request gets `401` even when its path parameter, query or body is malformed, too large or of an unsupported media type. This includes `/v1/approvals*`, the API-key routes (`/admin/users/:username/api-keys*`), `POST /admin/logout` and `GET /admin/whoami`. The one exception is `/v1/activity/*`, which answers `404 activity_disabled` before authentication while the activity feature is off (last bullet).
 - On a grant-gated route an unauthorized caller gets `403` for the same malformed requests, and the refused request still writes its one `authz_audit` deny row.
 - For an authenticated caller the order on `/v1/approvals*`, the API-key routes, `/v1/activity/*`, `logout` and `whoami` is unchanged: the request's own validation, then the route's own rule.
 - An API key's `last_used_at` is updated when the key authenticates, so also for a request then refused with `403`.
 - `/v1/activity*` answers `404 activity_disabled` before any authentication while the feature is off.
+- Because authentication and the grant check run before the request body is read (before this change they ran after it), a request whose body arrives slowly can complete after its sender's session was revoked, the user was disabled or the grant was removed. The window is bounded by the admin listener's request timeout (120 s, not configurable).
 
 ### Errors
 

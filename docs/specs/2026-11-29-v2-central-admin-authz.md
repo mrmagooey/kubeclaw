@@ -65,3 +65,11 @@ pinned doc allow-list.
   Helper functions that carried the authenticate and grant pair for several routes (`user_routes::set_user_status_route`,
   `service_routes::transition`) now take the already authenticated principal. The audit log lists its own reads, so a test that walks
   pages of `/admin/audit/authz` after rejected requests sees the extra rows.
+- Revocation window: authentication and the grant check now run in the middleware before the request body is read; before this change
+  they ran after the body was read. A request whose body arrives slowly can therefore complete after its sender's session was revoked,
+  the user was disabled or the grant was removed, because the decision was taken when the headers arrived. Accepted and documented, no
+  code change. The window is bounded by the admin listener's whole-request timeout (`AdminState::request_timeout`, default
+  `DEFAULT_REQUEST_TIMEOUT` = 120 s, not configurable in production; the long-lived event stream routes have no body and sit outside it).
+- Method-not-allowed: axum 0.7's `route_layer` also wraps a `MethodRouter`'s method-not-allowed fallback, so an unlisted method on a listed
+  path reaches the middleware (checked: the integration test sees the middleware's own answer). The middleware answers 405 with `Allow`
+  before authentication (`Decision::Miss`, unit-tested through `decide`, integration-tested in `admin_access_table.rs`).
