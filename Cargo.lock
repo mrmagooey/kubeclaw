@@ -2143,6 +2143,7 @@ dependencies = [
  "kube",
  "kubeclaw-broker",
  "kubeclaw-coordinator",
+ "kubeclaw-metrics",
  "kubeclaw-policy",
  "kubeclaw-proto",
  "kubeclaw-store",

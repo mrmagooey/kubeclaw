@@ -29,6 +29,7 @@ pub mod quota;
 pub mod registration;
 pub mod schedule;
 pub mod secrets;
+pub mod supervise;
 pub mod task;
 pub mod turn;
 pub mod workspace_frame;

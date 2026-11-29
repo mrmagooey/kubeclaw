@@ -10,7 +10,7 @@ use axum::Router;
 const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
 /// The exposed families: the subagent run metrics (run, resume, compaction and approval counters), the output-truncation counter and
-/// `kubeclaw_reply_summary_total`, `kubeclaw_sandbox_exec_total`, the warm sandbox families the managed volume families and the activity hub counters.
+/// `kubeclaw_reply_summary_total`, `kubeclaw_sandbox_exec_total`, the warm sandbox families the managed volume families, the activity hub counters and the background loop families.
 pub fn render_all() -> String {
     let mut out = crate::turn::agent::run_metrics::render();
     out.push_str(&crate::turn::render_output_truncations());
@@ -19,6 +19,7 @@ pub fn render_all() -> String {
     out.push_str(&crate::turn::volume::render());
     out.push_str(&crate::activity::render());
     out.push_str(&crate::output_rules::metrics::render());
+    crate::supervise::render(&mut out);
     out
 }
 
@@ -75,10 +76,18 @@ mod tests {
             ("kubeclaw_tool_output_rule_hits_total", "counter"),
             ("kubeclaw_tool_output_scan_overruns_total", "counter"),
             ("kubeclaw_tool_output_rule_build_errors_total", "counter"),
+            ("kubeclaw_loop_passes_total", "counter"),
+            ("kubeclaw_loop_last_success_timestamp_seconds", "gauge"),
+            ("kubeclaw_loop_running", "gauge"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");
         }
         assert!(text.contains("\nkubeclaw_turn_output_truncated_total "), "{text}");
+        let mut typed: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("# TYPE ")).filter_map(|l| l.split(' ').next()).collect();
+        let n = typed.len();
+        typed.sort_unstable();
+        typed.dedup();
+        assert_eq!(typed.len(), n, "a family is rendered twice: {text}");
     }
 }

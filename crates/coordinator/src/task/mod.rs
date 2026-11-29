@@ -227,16 +227,26 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
 }
 
 /// The agent pass in its own `catch_unwind`: a panic or an error here never stops the rest of the tick (or the scheduler's wake path).
-pub async fn agent_pass(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
+pub async fn agent_pass(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::supervise::PassResult {
+    use crate::supervise::PassResult;
     use futures::FutureExt;
     match std::panic::AssertUnwindSafe(agent::start_pending(deps)).catch_unwind().await {
-        Ok(Ok(0)) => {}
-        Ok(Ok(started)) => tracing::info!(started, "background subagent runs started"),
-        Ok(Err(e)) => tracing::error!(error = ?e, "the agent pass failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the agent pass -- recovered; it resumes on the next tick"
-        ),
+        Ok(Ok(0)) => PassResult::Ok,
+        Ok(Ok(started)) => {
+            tracing::info!(started, "background subagent runs started");
+            PassResult::Ok
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = ?e, "the agent pass failed");
+            PassResult::Failed
+        }
+        Err(panic) => {
+            tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the agent pass -- recovered; it resumes on the next tick"
+            );
+            PassResult::Panicked
+        }
     }
 }
 

@@ -1,0 +1,306 @@
+//! Process-global registry of the coordinator's background loops (spec decision V5). Until a loop adopts it nothing says whether it
+//! is alive or when it last succeeded; with it `/metrics` carries, per loop:
+//!
+//! * `kubeclaw_loop_passes_total{loop,result}` (`result` is `ok`, `failed` or `panicked`),
+//! * `kubeclaw_loop_last_success_timestamp_seconds{loop}` (unix time of the last `ok` pass; 0 until the first),
+//! * `kubeclaw_loop_running{loop}` (1 from registration until the loop's future ends or is dropped, then 0).
+//!
+//! A loop registers by [`spawn_loop`] (a spawner that owns the `tokio::spawn`) or by [`guarded`] (a `run_*` function that the caller
+//! spawns itself: the registration happens when the function is CALLED, the guard lives in the returned future). Each pass then calls
+//! [`LoopHandle::pass`] once. A loop whose future ends (returns, panics or is dropped) while the process is not shutting down logs an
+//! error naming it; there is no automatic restart. The binary hands its `Shutdown` to [`watch_shutdown`] (so a loop that ends on the signal itself is never mistaken for a crash); [`mark_shutting_down`] is the manual flag.
+//!
+//! Loop names are static snake_case words. [`LOOP_NAMES`] are the loops every coordinator starts (an integration test asserts each is
+//! `running` on `/metrics`); [`CONDITIONAL_LOOP_NAMES`] register only when their feature or setting starts them. A source test pins
+//! both lists to the names actually registered in `src/`.
+
+use kubeclaw_metrics::{CounterVec, GaugeVec};
+use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// The loops started unconditionally by `kubeclaw-coordinator`.
+pub const LOOP_NAMES: &[&str] = &[
+    "channel_outbox",
+    "service_notice",
+    "hook_notice",
+    "output_rules_refresher",
+    "background_heartbeat",
+    "scheduler",
+    "capability_prober",
+    "inbound_pruner",
+    "link_code_pruner",
+    "approval_pruner",
+    "service_reaper",
+    "lifecycle_worker",
+    "task_event_worker",
+];
+
+/// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled).
+pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper"];
+
+/// The outcome of one pass of a loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassResult {
+    Ok,
+    Failed,
+    Panicked,
+}
+
+impl PassResult {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            PassResult::Ok => "ok",
+            PassResult::Failed => "failed",
+            PassResult::Panicked => "panicked",
+        }
+    }
+}
+
+static PASSES: CounterVec = CounterVec::new(
+    "kubeclaw_loop_passes_total",
+    "Passes of a background loop by result (ok, failed, panicked).",
+    &["loop", "result"],
+);
+static LAST_SUCCESS: GaugeVec = GaugeVec::new(
+    "kubeclaw_loop_last_success_timestamp_seconds",
+    "Unix time of the last successful pass of a background loop (0 before the first).",
+    &["loop"],
+);
+static RUNNING: GaugeVec = GaugeVec::new(
+    "kubeclaw_loop_running",
+    "1 while a background loop's task is alive, 0 once it has ended.",
+    &["loop"],
+);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN: std::sync::OnceLock<kubeclaw_broker::shutdown::Shutdown> =
+    std::sync::OnceLock::new();
+
+/// Called by the binary once graceful shutdown is requested: loops ending after this are expected to.
+pub fn mark_shutting_down() {
+    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+}
+
+/// Alternative to [`mark_shutting_down`] that cannot race a loop which itself ends ON the shutdown signal (the capability prober): the
+/// binary hands over the `Shutdown` it installed and [`is_shutting_down`] asks it directly.
+pub fn watch_shutdown(shutdown: kubeclaw_broker::shutdown::Shutdown) {
+    let _ = SHUTDOWN.set(shutdown);
+}
+
+pub fn is_shutting_down() -> bool {
+    SHUTTING_DOWN.load(Ordering::SeqCst) || SHUTDOWN.get().is_some_and(|s| s.is_triggered())
+}
+
+/// A loop's reporting handle (cheap to clone).
+#[derive(Debug, Clone, Copy)]
+pub struct LoopHandle {
+    name: &'static str,
+}
+
+impl LoopHandle {
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// Records one pass; an `Ok` also moves the last-success timestamp.
+    pub fn pass(&self, result: PassResult) {
+        PASSES.inc(&[self.name, result.as_str()]);
+        if result == PassResult::Ok {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64().floor());
+            LAST_SUCCESS.set(&[self.name], now);
+        }
+    }
+}
+
+/// Marks `name` running and makes its families visible before the first pass. Registering a name again (a test, a restart of the
+/// loop in one process) just sets it running again.
+pub fn register(name: &'static str) -> LoopHandle {
+    RUNNING.set(&[name], 1.0);
+    for r in [PassResult::Ok, PassResult::Failed, PassResult::Panicked] {
+        PASSES.add(&[name, r.as_str()], 0);
+    }
+    // Creates the series at 0 on the first registration; a re-registered loop keeps its last success.
+    LAST_SUCCESS.with(&[name]);
+    LoopHandle { name }
+}
+
+/// Sets running to 0 when dropped (the future ended, panicked or was dropped) and logs it unless the process is shutting down.
+struct EndGuard(&'static str);
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        RUNNING.set(&[self.0], 0.0);
+        if !is_shutting_down() {
+            tracing::error!(
+                name = self.0,
+                panicked = std::thread::panicking(),
+                "a background loop ended outside shutdown; it is not restarted"
+            );
+        }
+    }
+}
+
+/// Registers `name` NOW (so it is visible as soon as this is called) and returns the loop's future, which reports running 0 when it
+/// ends. For `run_*` functions whose caller owns the spawn.
+pub fn guarded<F, Fut>(name: &'static str, f: F) -> impl Future<Output = ()> + Send + 'static
+where
+    F: FnOnce(LoopHandle) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let handle = register(name);
+    let guard = EndGuard(name);
+    let fut = f(handle);
+    async move {
+        let _guard = guard;
+        fut.await;
+    }
+}
+
+/// [`guarded`] on a fresh task.
+pub fn spawn_loop<F, Fut>(name: &'static str, f: F) -> tokio::task::JoinHandle<()>
+where
+    F: FnOnce(LoopHandle) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(guarded(name, f))
+}
+
+/// The three families, for `metrics::render_all`.
+pub fn render(out: &mut String) {
+    PASSES.render(out);
+    LAST_SUCCESS.render(out);
+    RUNNING.render(out);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn passes(name: &str, result: &str) -> u64 {
+        PASSES.with(&[name, result]).get()
+    }
+
+    #[test]
+    fn passes_are_counted_per_result_and_only_ok_moves_last_success() {
+        let h = register("t_counting");
+        assert_eq!(LAST_SUCCESS.with(&["t_counting"]).get(), 0.0);
+        h.pass(PassResult::Failed);
+        h.pass(PassResult::Panicked);
+        h.pass(PassResult::Failed);
+        assert_eq!(
+            LAST_SUCCESS.with(&["t_counting"]).get(),
+            0.0,
+            "a failure is not a success"
+        );
+        h.pass(PassResult::Ok);
+        assert_eq!(
+            (
+                passes("t_counting", "ok"),
+                passes("t_counting", "failed"),
+                passes("t_counting", "panicked")
+            ),
+            (1, 2, 1)
+        );
+        assert!(LAST_SUCCESS.with(&["t_counting"]).get() > 1.6e9);
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_returns_ends_running() {
+        let j = spawn_loop("t_returns", |h| async move { h.pass(PassResult::Ok) });
+        j.await.unwrap();
+        assert_eq!(RUNNING.with(&["t_returns"]).get(), 0.0);
+        assert_eq!(passes("t_returns", "ok"), 1);
+    }
+
+    #[tokio::test]
+    async fn a_loop_is_running_while_alive_and_a_panicking_loop_ends_running() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let j = spawn_loop("t_alive", |_| async move {
+            let _ = rx.await;
+        });
+        assert_eq!(RUNNING.with(&["t_alive"]).get(), 1.0);
+        tx.send(()).unwrap();
+        j.await.unwrap();
+        assert_eq!(RUNNING.with(&["t_alive"]).get(), 0.0);
+
+        let j = spawn_loop("t_panics", |_| async move {
+            panic!("boom");
+        });
+        assert!(j.await.unwrap_err().is_panic());
+        assert_eq!(RUNNING.with(&["t_panics"]).get(), 0.0);
+    }
+
+    #[test]
+    fn render_contains_the_three_families() {
+        register("t_render").pass(PassResult::Ok);
+        let mut out = String::new();
+        render(&mut out);
+        for (name, kind) in [
+            ("kubeclaw_loop_passes_total", "counter"),
+            ("kubeclaw_loop_last_success_timestamp_seconds", "gauge"),
+            ("kubeclaw_loop_running", "gauge"),
+        ] {
+            assert!(
+                out.contains(&format!("# TYPE {name} {kind}\n")),
+                "{name}: {out}"
+            );
+        }
+        assert!(
+            out.contains("kubeclaw_loop_running{loop=\"t_render\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("kubeclaw_loop_passes_total{loop=\"t_render\",result=\"ok\"} 1\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("kubeclaw_loop_passes_total{loop=\"t_render\",result=\"panicked\"} 0\n"),
+            "{out}"
+        );
+    }
+
+    /// The name lists are exactly the names registered in `src/`: a loop added without a list entry (or the reverse) fails here.
+    #[test]
+    fn the_name_lists_match_the_registrations_in_the_source() {
+        fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    out.push(p);
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut files,
+        );
+        let mut found = std::collections::BTreeSet::new();
+        for f in files.iter().filter(|f| !f.ends_with("supervise.rs")) {
+            let src = std::fs::read_to_string(f).unwrap();
+            let src = src.split("\n#[cfg(test)]").next().unwrap();
+            for marker in [
+                "supervise::register(\"",
+                "supervise::guarded(\"",
+                "supervise::spawn_loop(\"",
+            ] {
+                for part in src.split(marker).skip(1) {
+                    found.insert(part.split('"').next().unwrap().to_string());
+                }
+            }
+        }
+        let mut listed: Vec<&str> = LOOP_NAMES
+            .iter()
+            .chain(CONDITIONAL_LOOP_NAMES)
+            .copied()
+            .collect();
+        let n = listed.len();
+        listed.sort_unstable();
+        listed.dedup();
+        assert_eq!(listed.len(), n, "a name is listed twice");
+        assert_eq!(found.iter().map(String::as_str).collect::<Vec<_>>(), listed);
+    }
+}

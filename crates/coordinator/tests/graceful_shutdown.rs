@@ -241,3 +241,41 @@ fn sigterm_during_startup_exits_zero_promptly() {
     let st = wait_exit(&mut k.0, Duration::from_secs(5));
     assert!(st.success(), "expected exit 0, got {st}");
 }
+
+/// One blocking `GET /metrics` against the coordinator's opt-in metrics listener.
+fn scrape(addr: &str) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+/// Spec V5: every always-on background loop is registered and running once the coordinator serves, and a clean shutdown is not
+/// reported as a dead loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_always_on_background_loop_is_running_on_metrics() {
+    use kubeclaw_coordinator::supervise::{CONDITIONAL_LOOP_NAMES, LOOP_NAMES};
+    let mut c = start().await;
+    let metrics = c.ports.last().unwrap().clone();
+    let body = scrape(&metrics);
+    for name in LOOP_NAMES {
+        assert!(body.contains(&format!("\nkubeclaw_loop_running{{loop=\"{name}\"}} 1\n")), "{name} not running: {body}");
+        assert!(body.contains(&format!("\nkubeclaw_loop_passes_total{{loop=\"{name}\",result=\"ok\"}} ")), "{name} passes: {body}");
+        assert!(body.contains(&format!("\nkubeclaw_loop_last_success_timestamp_seconds{{loop=\"{name}\"}} ")), "{name} last success: {body}");
+    }
+    // Nothing else is registered: a loop added without a list entry is caught here (the conditional ones may or may not be on).
+    let running: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("kubeclaw_loop_running{loop=\""))
+        .filter_map(|l| l.split('"').next())
+        .collect();
+    for name in &running {
+        assert!(LOOP_NAMES.contains(name) || CONDITIONAL_LOOP_NAMES.contains(name), "unlisted loop {name}");
+    }
+    sigterm(&c.child);
+    let st = wait_exit(&mut c.child, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+    let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
+    assert!(!log.contains("ended outside shutdown"), "a loop was reported dead on a clean shutdown:\n{log}");
+}

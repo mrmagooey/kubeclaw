@@ -18,6 +18,7 @@ kubeclaw-proto = { path = "../proto" }
 # edited a second time.
 kubeclaw-store = { path = "../store" }
 kubeclaw-broker = { path = "../broker" }
+kubeclaw-metrics = { path = "../metrics" }
 # Not used by this task's own code -- added here for Task 5's turn loop,
 # which authorizes every turn/tool-invocation via kubeclaw-policy alongside
 # this task's quota check. Declared now so this manifest is not edited a

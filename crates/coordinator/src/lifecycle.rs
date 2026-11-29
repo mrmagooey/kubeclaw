@@ -7,6 +7,7 @@ use futures::{FutureExt, StreamExt};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_store::lifecycle_outbox::{self, OutboxRow};
 use sqlx::PgPool;
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -346,22 +347,29 @@ pub async fn deliver_pass(deps: &LifecycleDeps) -> anyhow::Result<PassReport> {
 /// Same loop shape as `secrets::lifecycle::spawn_service_reaper_with_interval`: the first pass at once, a panic inside a pass is
 /// logged and the loop continues.
 pub fn spawn_lifecycle_worker(deps: LifecycleDeps, every: Duration) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("lifecycle_worker", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(deliver_pass(&deps)).catch_unwind().await {
                 Ok(Ok(report)) => {
+                    handle.pass(PassResult::Ok);
                     if report != PassReport::default() {
                         tracing::info!(?report, "lifecycle delivery pass");
                     }
                 }
-                Ok(Err(e)) => tracing::error!(error = %e, "lifecycle delivery pass failed"),
-                Err(panic) => tracing::error!(
-                    panic = %crate::panic_message(&*panic),
-                    "lifecycle delivery pass panicked; continuing"
-                ),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = %e, "lifecycle delivery pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "lifecycle delivery pass panicked; continuing"
+                    )
+                }
             }
         }
     })

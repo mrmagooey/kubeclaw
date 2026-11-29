@@ -2,6 +2,7 @@
 //! `deleting` (never minted) and the reaper retries. A user's rows may outlive the "user" row (migration 0035); the reaper finds
 //! them by anti-join and deletes the backend value before the row, so no backend secret is ever orphaned.
 
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,22 +271,29 @@ pub fn spawn_service_reaper_with_interval(
     deps: LifecycleDeps,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("service_reaper", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(reap_once(&deps)).catch_unwind().await {
                 Ok(Ok(report)) => {
+                    handle.pass(PassResult::Ok);
                     if report.touched() {
                         tracing::info!(?report, "service reaper pass");
                     }
                 }
-                Ok(Err(e)) => tracing::error!(error = %e, "service reaper pass failed"),
-                Err(panic) => tracing::error!(
-                    panic = %crate::panic_message(&*panic),
-                    "service reaper pass panicked; continuing"
-                ),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = %e, "service reaper pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "service reaper pass panicked; continuing"
+                    )
+                }
             }
         }
     })

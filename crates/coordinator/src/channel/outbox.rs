@@ -6,6 +6,7 @@
 //! dedupe covers the race with a live send of the same end.
 
 use std::collections::HashSet;
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,7 +271,7 @@ pub fn spawn_worker(
     registry: Arc<ConnectionRegistry>,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("channel_outbox", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -280,15 +281,22 @@ pub fn spawn_worker(
                 .await
             {
                 Ok(Ok(report)) => {
+                    handle.pass(PassResult::Ok);
                     if report.resent > 0 {
                         tracing::info!(resent = report.resent, "channel delivery resend pass");
                     }
                 }
-                Ok(Err(e)) => tracing::error!(error = %e, "channel delivery sweep failed"),
-                Err(panic) => tracing::error!(
-                    panic = %crate::panic_message(&*panic),
-                    "channel delivery sweep panicked; continuing"
-                ),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = %e, "channel delivery sweep failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "channel delivery sweep panicked; continuing"
+                    )
+                }
             }
         }
     })

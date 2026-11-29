@@ -2831,53 +2831,78 @@ const INBOUND_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// process and reports nothing actionable when it succeeds) and, matching
 /// `run_scheduler`'s own failure logging, any error or panic is logged at
 /// `error` and swallowed, never propagated.
-pub async fn run_inbound_pruner(pool: sqlx::PgPool) {
-    let mut interval = tokio::time::interval(INBOUND_PRUNE_INTERVAL);
-    loop {
-        interval.tick().await;
-        let tick = AssertUnwindSafe(kubeclaw_store::inbound::prune_inbound_seen(
-            &pool,
-            INBOUND_SEEN_RETENTION,
-        ))
-        .catch_unwind()
-        .await;
-        match tick {
-            Ok(Ok(pruned)) => {
-                tracing::debug!(pruned, "inbound_seen prune tick");
+///
+/// Reports to the `inbound_pruner` loop (registered when this is called, not when the future is first polled).
+pub fn run_inbound_pruner(pool: sqlx::PgPool) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("inbound_pruner", move |handle| async move {
+        let mut interval = tokio::time::interval(INBOUND_PRUNE_INTERVAL);
+        loop {
+            interval.tick().await;
+            let tick = AssertUnwindSafe(kubeclaw_store::inbound::prune_inbound_seen(
+                &pool,
+                INBOUND_SEEN_RETENTION,
+            ))
+            .catch_unwind()
+            .await;
+            match tick {
+                Ok(Ok(pruned)) => {
+                    handle.pass(crate::supervise::PassResult::Ok);
+                    tracing::debug!(pruned, "inbound_seen prune tick");
+                }
+                Ok(Err(e)) => {
+                    handle.pass(crate::supervise::PassResult::Failed);
+                    tracing::error!(error = %e, "prune_inbound_seen failed")
+                }
+                Err(panic) => {
+                    handle.pass(crate::supervise::PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "PANIC in inbound_seen prune tick -- recovered, pruner continuing to the next tick"
+                    )
+                }
             }
-            Ok(Err(e)) => tracing::error!(error = %e, "prune_inbound_seen failed"),
-            Err(panic) => tracing::error!(
-                panic = %crate::panic_message(&*panic),
-                "PANIC in inbound_seen prune tick -- recovered, pruner continuing to the next tick"
-            ),
         }
-    }
+    })
 }
 
 const LINK_CODE_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// Hourly `link_code::prune` for the life of the process; same never-die loop shape as `run_inbound_pruner`.
-pub async fn run_link_code_pruner(pool: sqlx::PgPool) {
-    let mut interval = tokio::time::interval(LINK_CODE_PRUNE_INTERVAL);
-    loop {
-        interval.tick().await;
-        let tick = AssertUnwindSafe(async {
-            if let Err(e) = crate::identity_link::sweep_lapsed(&pool).await {
-                tracing::error!(error = %e, "link_code lapse sweep failed");
+pub fn run_link_code_pruner(pool: sqlx::PgPool) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("link_code_pruner", move |handle| async move {
+        let mut interval = tokio::time::interval(LINK_CODE_PRUNE_INTERVAL);
+        loop {
+            interval.tick().await;
+            // A failed lapse sweep is logged and the prune still runs, as before; it makes the pass `failed`.
+            let mut sweep_failed = false;
+            let tick = AssertUnwindSafe(async {
+                if let Err(e) = crate::identity_link::sweep_lapsed(&pool).await {
+                    sweep_failed = true;
+                    tracing::error!(error = %e, "link_code lapse sweep failed");
+                }
+                kubeclaw_store::link_code::prune(&pool).await
+            })
+            .catch_unwind()
+            .await;
+            match tick {
+                Ok(Ok(pruned)) => {
+                    handle.pass(if sweep_failed { crate::supervise::PassResult::Failed } else { crate::supervise::PassResult::Ok });
+                    tracing::debug!(pruned, "link_code prune tick")
+                }
+                Ok(Err(e)) => {
+                    handle.pass(crate::supervise::PassResult::Failed);
+                    tracing::error!(error = %e, "link_code prune failed")
+                }
+                Err(panic) => {
+                    handle.pass(crate::supervise::PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "PANIC in link_code prune tick -- recovered, pruner continuing to the next tick"
+                    )
+                }
             }
-            kubeclaw_store::link_code::prune(&pool).await
-        })
-        .catch_unwind()
-        .await;
-        match tick {
-            Ok(Ok(pruned)) => tracing::debug!(pruned, "link_code prune tick"),
-            Ok(Err(e)) => tracing::error!(error = %e, "link_code prune failed"),
-            Err(panic) => tracing::error!(
-                panic = %crate::panic_message(&*panic),
-                "PANIC in link_code prune tick -- recovered, pruner continuing to the next tick"
-            ),
         }
-    }
+    })
 }
 
 #[cfg(test)]

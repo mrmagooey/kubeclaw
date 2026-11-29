@@ -394,6 +394,8 @@ async fn run_server() -> anyhow::Result<()> {
     // exits 0 promptly; once serving, `serving` is set and the graceful
     // drain in `run_server_inner` takes over instead.
     let shutdown = kubeclaw_broker::shutdown::install_signal_handler()?;
+    // The loop registry reads it to tell an expected loop end (shutdown) from a dead loop.
+    kubeclaw_coordinator::supervise::watch_shutdown(shutdown.clone());
     let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let during_startup = {
         let shutdown = shutdown.clone();

@@ -165,31 +165,39 @@ pub async fn probe_once(
 
 /// The long-running task `main` spawns. The first tick is a random 0-`first_tick_max` after start (SD11); ticks are
 /// scheduled from the tick START, so a tick that overruns starts the next immediately. Stops on `shutdown`.
-pub async fn run_capability_prober(
+///
+/// Reports to the `capability_prober` loop (registered when this is called): a pass is a tick, `failed` when the manifest list could
+/// not be read (a single capability's failed probe is the health tracker's business, not the loop's).
+pub fn run_capability_prober(
     pool: PgPool,
     health: CapabilityHealth,
     client: Arc<dyn CapabilityClient>,
     keyring: KeyRing,
     cfg: ProbeConfig,
     shutdown: Shutdown,
-) {
-    let mut wait = first_delay(&cfg, rand::random::<f64>());
-    loop {
-        tokio::select! {
-            _ = shutdown.clone().wait() => return,
-            _ = tokio::time::sleep(wait) => {}
-        }
-        let started = tokio::time::Instant::now();
-        tokio::select! {
-            _ = shutdown.clone().wait() => return,
-            res = probe_once(&pool, &health, client.as_ref(), &keyring, &cfg) => {
-                if let Err(e) = res {
-                    tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
+) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("capability_prober", move |handle| async move {
+        let mut wait = first_delay(&cfg, rand::random::<f64>());
+        loop {
+            tokio::select! {
+                _ = shutdown.clone().wait() => return,
+                _ = tokio::time::sleep(wait) => {}
+            }
+            let started = tokio::time::Instant::now();
+            tokio::select! {
+                _ = shutdown.clone().wait() => return,
+                res = probe_once(&pool, &health, client.as_ref(), &keyring, &cfg) => {
+                    if let Err(e) = res {
+                        handle.pass(crate::supervise::PassResult::Failed);
+                        tracing::warn!(error = ?e, "capability probe tick failed (could not read the manifest list)");
+                    } else {
+                        handle.pass(crate::supervise::PassResult::Ok);
+                    }
                 }
             }
+            wait = wait_after_tick(&cfg, rand::random::<f64>(), started.elapsed());
         }
-        wait = wait_after_tick(&cfg, rand::random::<f64>(), started.elapsed());
-    }
+    })
 }
 
 #[cfg(test)]
