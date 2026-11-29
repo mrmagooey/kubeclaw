@@ -107,29 +107,18 @@ pub async fn put_rule_route(
     let invalid = |e: validate::FieldError| AdminError::bad_request("invalid_rule", e.message).with_field(e.field);
     let rule = validate::validate(&name, &body).map_err(invalid)?.0;
 
-    // The candidate set: the stored rules with this one applied (it only needs to compile, so the timestamps are placeholders).
-    let stored = store::list(&state.pool).await.map_err(|_| AdminError::internal())?;
-    let now = chrono::Utc::now();
-    let mut candidate: Vec<ToolOutputRule> = stored.into_iter().filter(|r| r.name != rule.name).collect();
-    candidate.push(ToolOutputRule {
-        name: rule.name.clone(),
-        matcher: rule.matcher.clone(),
-        action: rule.action.clone(),
-        tools: rule.tools.clone(),
-        label: rule.label.clone(),
-        rich: rule.rich.clone(),
-        enabled: rule.enabled,
-        created_at: now,
-        updated_at: now,
-    });
-    validate::compile_check(&candidate).map_err(invalid)?;
-
-    let outcome = store::put(&state.pool, &rule).await.map_err(|_| AdminError::internal())?;
+    // The combined compile check runs inside the store's locked transaction, over the stored rules with this one applied, so two
+    // concurrent PUTs cannot together make the set uncompilable.
+    let outcome = store::put_checked(&state.pool, &rule, |candidate| validate::compile_check_put(candidate, &rule.name))
+        .await
+        .map_err(|_| AdminError::internal())?
+        .map_err(invalid)?;
     let (status, stored, reason) = match outcome {
         PutResult::Created(r) => (StatusCode::CREATED, r, "created".to_string()),
         PutResult::Updated { rule: r, changed } => {
-            let list = if changed.is_empty() { "-".to_string() } else { changed.join(",") };
-            (StatusCode::OK, r, format!("updated: {list}"))
+            // An idempotent PUT still writes its audit row, with the reason `unchanged`.
+            let reason = if changed.is_empty() { "unchanged".to_string() } else { format!("updated: {}", changed.join(",")) };
+            (StatusCode::OK, r, reason)
         }
         PutResult::TooMany => {
             return Err(AdminError::conflict(

@@ -211,18 +211,72 @@ fn new_rule(name: &str, pattern: &str) -> NewRule {
     }
 }
 
+/// `\w{16}` rules compile together up to 83; the 84th makes the set too large.
+fn wide(i: usize) -> String {
+    format!(r"\w{{16}}k{i}")
+}
+
+fn wide_body(i: usize) -> Value {
+    with(&format!("r{i:03}"), json!({"matcher": {"kind": "regex", "value": wide(i)}}))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_too_large_is_400_on_matcher_value() {
     let f = Fixture::new().await;
     let (admin, _) = f.admin().await;
-    let pattern = |i: usize| format!(r"\w{{20}}k{i}");
-    for i in 0..99 {
-        kubeclaw_store::tool_output_rule::put(&f.pool, &new_rule(&format!("r{i}"), &pattern(i))).await.unwrap();
+    for i in 0..82 {
+        kubeclaw_store::tool_output_rule::put(&f.pool, &new_rule(&format!("r{i:03}"), &wide(i))).await.unwrap();
     }
-    let body = with("r99", json!({"matcher": {"kind": "regex", "value": pattern(99)}}));
-    let (field, message) = field_error(f.put(&admin, "r99", &body).await).await;
-    assert_eq!((field.as_str(), message.as_str()), ("matcher.value", "the rule set is too large to compile"));
-    assert!(kubeclaw_store::tool_output_rule::get(&f.pool, "r99").await.unwrap().is_none());
+    assert_eq!(f.put(&admin, "r082", &wide_body(82)).await.status(), 201, "the 83rd fits");
+    let (field, message) = field_error(f.put(&admin, "r083", &wide_body(83)).await).await;
+    assert_eq!(field, "matcher.value");
+    assert!(message.starts_with("the 84 enabled regex rules are too large to compile together"), "{message}");
+    assert!(message.contains("[A-Za-z0-9_]") && message.contains("(?-u:\\w)") && message.contains("disabling or deleting"), "{message}");
+    assert!(kubeclaw_store::tool_output_rule::get(&f.pool, "r083").await.unwrap().is_none());
+    // A disabled rule is outside the set; an update of an existing rule keeps the count.
+    let mut off = wide_body(83);
+    off["enabled"] = json!(false);
+    assert_eq!(f.put(&admin, "r083", &off).await.status(), 201);
+    assert_eq!(f.put(&admin, "r000", &wide_body(0)).await.status(), 200);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_puts_cannot_together_exceed_the_set_limit() {
+    let f = Fixture::new().await;
+    let (admin, _) = f.admin().await;
+    for i in 0..82 {
+        kubeclaw_store::tool_output_rule::put(&f.pool, &new_rule(&format!("r{i:03}"), &wide(i))).await.unwrap();
+    }
+    // Each of these is fine alone (83 rules); together they are 84.
+    let (a, b) = (wide_body(82), wide_body(83));
+    let (ra, rb) = tokio::join!(f.put(&admin, "r082", &a), f.put(&admin, "r083", &b));
+    let mut statuses = [ra.status().as_u16(), rb.status().as_u16()];
+    statuses.sort();
+    assert_eq!(statuses, [201, 400]);
+    let stored = kubeclaw_store::tool_output_rule::list(&f.pool).await.unwrap();
+    assert_eq!(stored.len(), 83);
+    assert!(kubeclaw_coordinator::output_rules::validate::compile_check(&stored).is_ok(), "the stored set stays compilable");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_into_an_already_uncompilable_set_says_so() {
+    let f = Fixture::new().await;
+    let (admin, _) = f.admin().await;
+    for i in 0..84 {
+        kubeclaw_store::tool_output_rule::put(&f.pool, &new_rule(&format!("r{i:03}"), &wide(i))).await.unwrap();
+    }
+    let (_, message) = field_error(f.put(&admin, "x1", &with("x1", json!({"matcher": {"kind": "regex", "value": "abc[0-9]"}}))).await).await;
+    assert!(message.contains("already too large"), "{message}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_idempotent_put_audits_unchanged() {
+    let f = Fixture::new().await;
+    let (admin, _) = f.admin().await;
+    assert_eq!(f.put(&admin, "r1", &rule("r1")).await.status(), 201);
+    assert_eq!(f.put(&admin, "r1", &rule("r1")).await.status(), 200);
+    let reasons: Vec<String> = audit_rows(&f.pool).await.into_iter().map(|r| r.3).collect();
+    assert_eq!(reasons, ["created", "unchanged"]);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

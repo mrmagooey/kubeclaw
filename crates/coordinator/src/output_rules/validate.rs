@@ -167,9 +167,43 @@ fn validate_tools(v: Option<&Value>) -> Result<Vec<String>, FieldError> {
 }
 
 /// Whether the candidate rule set (the stored rules with the one being saved applied) can be built into one `RegexSet` and one
-/// automaton. Individual rules were validated one by one; this is the combined-size check.
+/// automaton. Individual rules were validated one by one; this is the combined-size check. The message is the one a PUT answers with.
 pub fn compile_check(rules: &[ToolOutputRule]) -> Result<(), FieldError> {
-    let too_large = || FieldError::new("matcher.value", "the rule set is too large to compile");
+    let (patterns, literals) = enabled_matchers(rules);
+    if !patterns.is_empty() && engine::build_set(&patterns).is_err() {
+        return Err(FieldError::new(
+            "matcher.value",
+            format!(
+                "the {} enabled regex rules are too large to compile together; Unicode classes with counted repeats such as \\w{{n}} or \\d{{n}} are \
+                 expensive, so prefer [A-Za-z0-9_] or (?-u:\\w); disabling or deleting a rule frees room",
+                patterns.len()
+            ),
+        ));
+    }
+    if !literals.is_empty() && engine::build_literals(&literals).is_err() {
+        return Err(FieldError::new(
+            "matcher.value",
+            format!("the {} enabled literal rules are too large to compile together; disabling or deleting a rule frees room", literals.len()),
+        ));
+    }
+    Ok(())
+}
+
+/// [`compile_check`] for a PUT of the rule `putting`: when the stored set was already uncompilable without it (a direct database edit),
+/// the message says so, so the operator knows this PUT is not to blame.
+pub fn compile_check_put(candidate: &[ToolOutputRule], putting: &str) -> Result<(), FieldError> {
+    let Err(e) = compile_check(candidate) else { return Ok(()) };
+    let others: Vec<ToolOutputRule> = candidate.iter().filter(|r| r.name != putting).cloned().collect();
+    if compile_check(&others).is_err() {
+        return Err(FieldError::new(
+            "matcher.value",
+            format!("the stored rule set is already too large to compile without this rule (edited in the database?); {}", e.message),
+        ));
+    }
+    Err(e)
+}
+
+fn enabled_matchers(rules: &[ToolOutputRule]) -> (Vec<String>, Vec<String>) {
     let mut patterns = Vec::new();
     let mut literals = Vec::new();
     for r in rules.iter().filter(|r| r.enabled) {
@@ -179,13 +213,7 @@ pub fn compile_check(rules: &[ToolOutputRule]) -> Result<(), FieldError> {
             _ => {}
         }
     }
-    if !patterns.is_empty() {
-        engine::build_set(&patterns).map_err(|_| too_large())?;
-    }
-    if !literals.is_empty() {
-        engine::build_literals(&literals).map_err(|_| too_large())?;
-    }
-    Ok(())
+    (patterns, literals)
 }
 
 #[cfg(test)]
@@ -350,7 +378,15 @@ mod tests {
         assert!(compile_check(&[stored("r0", "regex", &pattern(0))]).is_ok());
         let big: Vec<_> = (0..100).map(|i| stored(&format!("r{i}"), "regex", &pattern(i))).collect();
         let e = compile_check(&big).unwrap_err();
-        assert_eq!((e.field.as_str(), e.message.as_str()), ("matcher.value", "the rule set is too large to compile"));
+        assert_eq!(e.field, "matcher.value");
+        assert!(e.message.starts_with("the 100 enabled regex rules are too large to compile together"), "{}", e.message);
+        assert!(e.message.contains("(?-u:\\w)") && e.message.contains("disabling or deleting"), "{}", e.message);
+        // A PUT into an already-too-large stored set says the PUT is not to blame.
+        let again = compile_check_put(&big, "r0").unwrap_err();
+        assert!(again.message.contains("already too large"), "{}", again.message);
+        let mut fits = big.clone();
+        fits.truncate(1);
+        assert!(compile_check_put(&fits, "r0").is_ok());
         // Disabled rules are not part of the set.
         let mut off = big;
         off.iter_mut().for_each(|r| r.enabled = false);
