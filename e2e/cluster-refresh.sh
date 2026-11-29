@@ -29,11 +29,12 @@
 #            them BY DIGEST, which changes with the image; tests read the digest from the node at test time); the overlay
 #            and secret-namespaces apply (resets the catalog ConfigMap etc. to the manifests); the rollout of stale
 #            Deployments (same tag, new image ID; or a changed overlay ConfigMap/Secret); Vault's `post` configuration (dev mode is in-memory and idempotent);
-#            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed, and ergo-ext with fresh TLS material when it does not
-#            serve HARNESS_ERGO_TLS_DIR (host fixtures only).
+#            tcp-echo-ext when kubeclaw-tcp-echo:e2e changed; ergo-ext / acme-https-ext with fresh TLS material when they
+#            do not serve HARNESS_ERGO_TLS_DIR / HARNESS_ACME_TLS_DIR (acme also rewrites dynamic-ca and rolls the broker;
+#            host fixtures only).
 #   keeps    the profile, Cilium, the registry addon, every Secret (conduit-registration is random per cluster and Conduit
 #            only reads it at start, so regenerating it would break the matrix tests; broker-signing-key and the marker
-#            annotations are the tests' adoption state; dynamic-ca and .acme-tls match the running fixtures), the
+#            annotations are the tests' adoption state; dynamic-ca and the acme-tls dir match the running fixtures), the
 #            host fixture containers, and the DB unless --reset-db.
 #
 # Safety: the profile must exist and pass the same ownership check cluster-up.sh runs before it deletes one (harness-lib.sh);
@@ -203,6 +204,15 @@ if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && ! harness_ergo_current; then
   harness_ergo_up >/dev/null
 fi
 
+# Likewise acme-https-ext. Its old directory (and with it the CA key) is gone, so the CA is regenerated: secret-backends-up.sh
+# pre issues it, recreates the fixture and rewrites dynamic-ca; the broker reads that bundle at start, so it rolls below.
+ACME_HEALED=0
+if [ "${HARNESS_HOST_FIXTURES}" = 1 ] && ! harness_acme_current; then
+  echo "== acme-https-ext does not serve ${HARNESS_ACME_TLS_DIR}: regenerating the acme.test CA and recreating the host fixture =="
+  bash "${SCRIPT_DIR}/secret-backends-up.sh" pre >/dev/null
+  ACME_HEALED=1
+fi
+
 harness_apply_overlay
 # The ConfigMaps and Secrets the overlay owns (created, configured or unchanged): only their versions decide a config roll,
 # so a Secret a test rewrites (broker-signing-key, a stamped credential) never rolls anything.
@@ -265,6 +275,10 @@ while IFS='|' read -r name refs containers sel; do
   echo "== ${name}: ${why} changed =="
   to_roll+=("${name}")
 done < <(deployment_table)
+if [ "${ACME_HEALED}" = 1 ] && [[ " ${to_roll[*]} " != *" broker "* ]]; then
+  echo "== broker: dynamic-ca changed (acme.test CA regenerated) =="
+  to_roll+=(broker)
+fi
 
 if [ "${#to_roll[@]}" -eq 0 ]; then
   echo "== every Deployment runs the current images and config; nothing to roll =="

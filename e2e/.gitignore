@@ -6,5 +6,6 @@
 # never committed.
 /.ergo-tls
 
-# secret-backends e2e (secret-backends-up.sh): the throwaway CA + server cert for the acme.test HTTPS fixture, regenerated when absent.
+# secret-backends e2e: the acme.test fixture CA used to live here; since 2026-11-29 it is in harness-lib.sh's
+# HARNESS_ACME_TLS_DIR (default ~/.local/state/kubeclaw-e2e/acme-tls). Still ignored so an old copy is never committed.
 /.acme-tls

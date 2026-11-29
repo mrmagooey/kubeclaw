@@ -700,7 +700,7 @@ fn lib_bash(sb: &Sandbox, body: &str) -> Output {
 /// HARNESS_ERGO_TLS_DIR. The two must resolve identically for every combination of the override, XDG_STATE_HOME and HOME,
 /// and neither may live inside a checkout (the IRC suite broke whenever the worktree that ran cluster-up.sh was deleted).
 #[test]
-fn the_ergo_tls_dir_is_resolved_the_same_by_the_harness_and_the_irc_test() {
+fn the_fixture_tls_dirs_are_outside_the_checkout_and_resolved_the_same_by_the_harness_and_the_tests() {
     let sb = Sandbox::new();
     let cases: [(Option<&str>, Option<&str>, Option<&str>); 6] = [
         (None, None, Some("/home/u")),
@@ -729,9 +729,34 @@ fn the_ergo_tls_dir_is_resolved_the_same_by_the_harness_and_the_irc_test() {
         assert_eq!(std::path::Path::new(&bash), rust.as_path(), "{:?}", (over, xdg, home));
         assert!(!rust.starts_with(e2e_root()), "{} is inside the checkout", rust.display());
     }
+    // The acme.test CA dir follows the same rule (shards and every checkout read the fixture profile's ca.pem from it).
+    for (over, xdg, home) in cases {
+        let mut cmd = Command::new("bash");
+        cmd.args(["-c", "set -euo pipefail; source \"$1/harness-lib.sh\"; printf %s \"$HARNESS_ACME_TLS_DIR\"", "_"])
+            .arg(e2e_root())
+            .env_clear()
+            .env("PATH", sb.path())
+            .env("KUBECLAW_E2E_RUN_DIR", sb.run_dir());
+        for (k, v) in [("KUBECLAW_E2E_ACME_TLS_DIR", over), ("XDG_STATE_HOME", xdg), ("HOME", home)] {
+            if let Some(v) = v {
+                cmd.env(k, v);
+            }
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let got = std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap());
+        let want = support::ergo_tls_dir_from(over, xdg, home).with_file_name("acme-tls");
+        let want = if over.is_some_and(|o| !o.is_empty()) { std::path::PathBuf::from(over.unwrap()) } else { want };
+        assert_eq!(got, want, "{:?}", (over, xdg, home));
+        assert!(!got.starts_with(e2e_root()), "{} is inside the checkout", got.display());
+    }
     // A container started from another checkout (or a deleted worktree) is not current, so cluster-refresh.sh recreates it.
     let refresh = std::fs::read_to_string(e2e_root().join("cluster-refresh.sh")).unwrap();
     assert!(refresh.contains("! harness_ergo_current") && refresh.contains("harness_ergo_up"), "cluster-refresh.sh must heal a stale ergo-ext");
+    assert!(
+        refresh.contains("! harness_acme_current") && refresh.contains("to_roll+=(broker)"),
+        "cluster-refresh.sh must heal a stale acme-https-ext and roll the broker onto the new dynamic-ca"
+    );
     let up = std::fs::read_to_string(e2e_root().join("cluster-up.sh")).unwrap();
     assert!(up.contains("harness_ergo_up") && !up.contains(".ergo-tls\""), "cluster-up.sh must use HARNESS_ERGO_TLS_DIR");
 }

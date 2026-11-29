@@ -15,13 +15,15 @@
 #                               that overlaps any other docker network. On a subnet other than 192.168.58.0/24 the overlay is
 #                               applied with every 192.168.58.x rewritten to the profile's own a.b.c.x (harness_apply_overlay).
 #   KUBECLAW_E2E_HOST_FIXTURES  1 (default): this profile owns the four fixed-name host fixtures (HARNESS_CONTAINERS) at
-#                               192.168.58.10-.13 and the TLS material in HARNESS_ERGO_TLS_DIR and e2e/.acme-tls; only allowed on
+#                               192.168.58.10-.13 and the TLS material in HARNESS_ERGO_TLS_DIR and HARNESS_ACME_TLS_DIR; only allowed on
 #                               192.168.58.0/24, because the tests dial those addresses literally. 0: a fixture-less shard:
-#                               no host container is created or removed, nothing under HARNESS_ERGO_TLS_DIR or .acme-tls is written,
-#                               and the dynamic-ca Secret is made from the fixture profile's existing .acme-tls/ca.pem.
+#                               no host container is created or removed, nothing under HARNESS_ERGO_TLS_DIR or HARNESS_ACME_TLS_DIR is written,
+#                               and the dynamic-ca Secret is made from the fixture profile's existing HARNESS_ACME_TLS_DIR/ca.pem.
 #   KUBECLAW_E2E_ERGO_TLS_DIR   where the fixture profile's ergo-ext keeps its CA, cert, config and datastore (default
 #                               ${XDG_STATE_HOME:-~/.local/state}/kubeclaw-e2e/ergo-tls, outside every checkout); e2e/tests/irc.rs
 #                               resolves the same default (support::ergo_tls_dir).
+#   KUBECLAW_E2E_ACME_TLS_DIR   the acme.test fixture CA, leaf and key (default ${XDG_STATE_HOME:-~/.local/state}/kubeclaw-e2e/
+#                               acme-tls, outside every checkout); shards read the fixture profile's ca.pem from here.
 #   KUBECLAW_E2E_MEMORY / KUBECLAW_E2E_CPUS  minikube --memory (MiB, default 8192) / --cpus (default 4).
 #   Host containers are only ever removed by the profile whose docker network they are attached to (cluster-down.sh), so
 #   tearing down a shard can never take the fixture profile's containers with it.
@@ -37,9 +39,10 @@ HARNESS_FIXTURE_SUBNET="192.168.58.0/24"
 HARNESS_SUBNET="${KUBECLAW_E2E_SUBNET:-${HARNESS_FIXTURE_SUBNET}}"
 HARNESS_SUBNET_PREFIX="${HARNESS_SUBNET%.0/24}"
 HARNESS_HOST_FIXTURES="${KUBECLAW_E2E_HOST_FIXTURES:-1}"
-# The acme.test fixture CA (secret-backends-up.sh). A fixture-less shard reads ca.pem from here; point it at the fixture
-# profile's checkout when that profile was brought up from another worktree.
-HARNESS_ACME_TLS_DIR="${KUBECLAW_E2E_ACME_TLS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/.acme-tls}"
+# The acme.test fixture CA, leaf and key (secret-backends-up.sh), mounted by acme-https-ext. Like HARNESS_ERGO_TLS_DIR it
+# lives outside every checkout, so deleting the worktree that brought the fixture profile up cannot pull it out from under
+# the running container, and a fixture-less shard reads the fixture profile's ca.pem whichever checkout it runs from.
+HARNESS_ACME_TLS_DIR="${KUBECLAW_E2E_ACME_TLS_DIR:-${XDG_STATE_HOME:-${HOME:-}/.local/state}/kubeclaw-e2e/acme-tls}"
 # The e2e Ergo server's TLS material and datastore (harness_ergo_up), shared by every checkout: it lives outside any
 # worktree so deleting the checkout that ran cluster-up.sh cannot pull the directory out from under the running ergo-ext,
 # and e2e/tests/irc.rs (which resolves the same default) reads the CA the server really uses whichever checkout it is
@@ -121,7 +124,7 @@ harness_check_fixture_ca() {
   if [ ! -s "${HARNESS_ACME_TLS_DIR}/ca.pem" ] || [ ! -r "${HARNESS_ACME_TLS_DIR}/ca.pem" ]; then
     echo "REFUSING: a fixture-less profile makes its dynamic-ca Secret from the fixture profile's ${HARNESS_ACME_TLS_DIR}/ca.pem," >&2
     echo "  which is missing. Bring the fixture profile up first (e2e/cluster-up.sh on 192.168.58.0/24), or point" >&2
-    echo "  KUBECLAW_E2E_ACME_TLS_DIR at the e2e/.acme-tls of the checkout it was brought up from." >&2
+    echo "  KUBECLAW_E2E_ACME_TLS_DIR at the directory it was brought up with." >&2
     return 1
   fi
 }
@@ -147,10 +150,7 @@ echo "== generating a self-signed CA + server cert for the e2e Ergo server (SAN 
 # the channel-irc-ca Secret the adapter mounts (KUBECLAW_IRC_CA_FILE);
 # cluster-up.sh itself does NOT create that Secret (controller ruling).
 ERGO_TLS_DIR="${HARNESS_ERGO_TLS_DIR}"
-case "${ERGO_TLS_DIR}" in
-  /*/*) ;;
-  *) echo "REFUSING: HARNESS_ERGO_TLS_DIR '${ERGO_TLS_DIR}' must be an absolute path at least two levels deep" >&2; exit 1 ;;
-esac
+harness_check_tls_dir "${ERGO_TLS_DIR}" HARNESS_ERGO_TLS_DIR
 rm -rf "${ERGO_TLS_DIR}"
 mkdir -p "${ERGO_TLS_DIR}"
 openssl genrsa -out "${ERGO_TLS_DIR}/ca-key.pem" 2048 >/dev/null 2>&1
@@ -289,6 +289,24 @@ host_docker run -d --name ergo-ext --label kubeclaw.e2e=1 \
   --network "${PROFILE}" --ip 192.168.58.12 \
   -v "${ERGO_TLS_DIR}:/ircd" \
   "${ERGO_IMAGE}"
+}
+
+# Refuses to rm -rf a TLS directory that is not an absolute path at least two levels deep ($1: the directory, $2: its name).
+harness_check_tls_dir() {
+  case "$1" in
+    /*/*) ;;
+    *) echo "REFUSING: $2 '$1' must be an absolute path at least two levels deep" >&2; exit 1 ;;
+  esac
+}
+
+# 0 when acme-https-ext bind-mounts HARNESS_ACME_TLS_DIR at /tls and that directory still holds the CA, leaf and key it
+# serves. One started from a since-deleted worktree, or from a checkout's e2e/.acme-tls (the pre-2026-11-29 location), is
+# not current.
+harness_acme_current() {
+  local src
+  src="$(host_docker inspect -f '{{range .Mounts}}{{if eq .Destination "/tls"}}{{.Source}}{{end}}{{end}}' acme-https-ext 2>/dev/null || true)"
+  [ "${src}" = "${HARNESS_ACME_TLS_DIR}" ] && [ -s "${HARNESS_ACME_TLS_DIR}/ca.pem" ] && [ -s "${HARNESS_ACME_TLS_DIR}/server.pem" ] \
+    && [ -s "${HARNESS_ACME_TLS_DIR}/server-key.pem" ]
 }
 
 # 0 when ergo-ext bind-mounts HARNESS_ERGO_TLS_DIR at /ircd and that directory still holds the CA and server cert the
