@@ -295,7 +295,7 @@ fn gateway_started_runs_are_documented() {
             "an orchestrator capability that starts a profile run",
         ],
     );
-    assert_mentions(ADMIN, &read_norm(ADMIN), &["### POST /v1/agent-runs (workload gateway)", "`started_by`", "`started_via`", "`agents` is an array of at most 20"]);
+    assert_mentions(ADMIN, &read_norm(ADMIN), &["### POST /v1/agent-runs", "`started_by`", "`started_via`", "`agents` is an array of at most 20"]);
     assert_mentions(
         INSTALL,
         &read_norm(INSTALL),

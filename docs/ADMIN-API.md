@@ -3,7 +3,8 @@
 The coordinator serves its operator API on port 9002 (`KUBECLAW_ADMIN_BIND`). `kubeclaw-admin` is a thin client over
 it. This page lists every route: method, path, the grant and verb it needs, the request and response, and the errors.
 The blob listener (port 9001) is documented last because it takes channel credentials, not admin sessions.
-`crates/coordinator/tests/docs_admin_api.rs` fails if a route registered in the router is missing from this page.
+The routes are declared in one access table (`kubeclaw_coordinator::admin::route_table()`), and `crates/coordinator/tests/docs_admin_api.rs`
+reads it: every route in the table needs a heading of the exact form `### METHOD /path` on this page, every such heading must be a route in the table (or a listed route of another listener), and the section of each grant-gated route must name its `admin:<resource>` grant (or its group's intro must).
 
 Paths use the router's own `:param` spelling. Percent-encode every path segment; a subject such as the Matrix id
 `@alice:example.org`, or one containing `/`, must be encoded.
@@ -27,15 +28,28 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 
 ### Authorization: grants and verbs
 
-Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoami`, `GET /healthz` and the owner-only `/v1/approvals*` routes (see [User approvals](#user-approvals)) needs one `admin:<resource>` grant. `GET` routes need
+Each admin route has one of three access kinds (Public, Authenticated, Grant), declared in the access table and enforced before the handler runs:
+
+- **Public**: `POST /authenticate` only (and `GET /healthz`, which sits outside the admin checks). No credential.
+- **Authenticated**: any valid credential, no grant. `POST /admin/logout` and `GET /admin/whoami` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. The API-key routes under `/admin/users/:username/api-keys` allow the key's owner, or a caller holding `admin:users` (`read` for `GET`, `admin` otherwise); `/v1/approvals*` shows a user only their own approvals (see [User approvals](#user-approvals)); `/v1/activity*` shows a user only their own activity (see [Activity](#activity)).
+- **Grant**: every other route needs one `admin:<resource>` grant, stated in its section or in the intro of its group. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
-`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
+`admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:conversations`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
 who would gain or confer more than they hold: `403` with code `escalation_refused`.
+
+### Authorization order
+
+The admin listener checks a request in this order: authentication (`401`), then the route's grant (`403`), then the request itself (path, query and body validation: `400`, `422`; then `404`, `409` from the handler). Consequences:
+
+- On a grant-gated route an unauthenticated or unauthorized caller gets `401` or `403` even when the body or query is malformed, and the refused request still writes its one `authz_audit` deny row.
+- On `/v1/approvals*` an unauthenticated request with a malformed query or body is `401`, not `400`.
+- An API key's `last_used_at` is updated when the key authenticates, so also for a request then refused with `403`.
+- `/v1/activity*` answers `404 activity_disabled` before any authentication while the feature is off.
 
 ### Errors
 
@@ -1118,9 +1132,9 @@ mode, principal, conversation_id, channel_instance_id, conversation_ref, parent_
 status, model, iterations, tool_calls, model_calls, input_tokens, output_tokens, result_preview, started_by,
 started_via, created_at, started_at, ended_at}`. `started_by` is `model` (a `run_agent` or `start_agent` call) or `capability` (`POST /v1/agent-runs`); `started_via` is `capability:<name>` for the latter and `null` otherwise. For a capability-started run `parent_tool_use_id` is `""` and `result_preview` holds the report text as the capability received it (no parent guard ran over it). `result_preview` is at most 2000 characters: the text after the parent's redaction guards (no header), or a fixed core text when the run produced none; it is never the unguarded report. A stopped run keeps its recorded usage. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
-### POST /v1/agent-runs (workload gateway)
+### POST /v1/agent-runs
 
-Not an admin route: it is served on the workload gateway to a capability that holds a Turn-mode delegation (`x-kubeclaw-delegation`), and is listed here because its manifest key and its audit rows are an operator concern. Body `{profile, task, attachments?}` (strict, at most 64 KiB), response `{run_id, status, isError, content}` with `Cache-Control: no-store`; the call is synchronous and bounded by about 110 seconds. Refusals, in the order they are checked: `429 concurrency_cap` (pool of 8, at most 4 per capability; not audited), `401` (`no_token`, `invalid_token`, `turn_ended`), the usual session refusals (`depth_exceeded`; Turn mode does not check the user's status, so a disabled user is refused later by the `invoke` authorizations with the generic `agent profile not available`), `403 wrong_kind` (not a Turn-mode token, or `via` not `capability:`), `403` `subagent runs cannot start subagent runs` (a token minted inside a run), `400 invalid_request_error`/`413 request_too_large`/`408 request_timeout` (body, or a body not received in time), `403 not_declared` (the live manifest's `uses.agents`, or `uses.attachments` with attachments, does not allow it), `503 agent_runs_unavailable` (no launcher wired), `403` `the delegation expires too soon to start a subagent run` (less than 10 seconds of token life), `429 nested_budget_exceeded`, `403 agent profile not available` / `attachment not available` (the user lacks `invoke tool:kubeclaw/run_agent`, `invoke agent:<profile>` or `invoke tool:kubeclaw/read_attachment`, under the channel ceiling), `403 subagent limit reached for this turn`, `403 quota exceeded for agent_run; retry after <n>s` and, for an anonymous identity without access on the channel, `403 not permitted: this identity has no access on this channel`. Every refusal after the principal is known writes a deny row with `via` set to `capability:<name>`, except the 429 of the concurrency pool. Full description: [capability author guide 5q](capability-author-guide.md#5q-starting-subagent-runs-post-v1agent-runs).
+Not an admin route (the workload gateway): it is served on the workload gateway to a capability that holds a Turn-mode delegation (`x-kubeclaw-delegation`), and is listed here because its manifest key and its audit rows are an operator concern. Body `{profile, task, attachments?}` (strict, at most 64 KiB), response `{run_id, status, isError, content}` with `Cache-Control: no-store`; the call is synchronous and bounded by about 110 seconds. Refusals, in the order they are checked: `429 concurrency_cap` (pool of 8, at most 4 per capability; not audited), `401` (`no_token`, `invalid_token`, `turn_ended`), the usual session refusals (`depth_exceeded`; Turn mode does not check the user's status, so a disabled user is refused later by the `invoke` authorizations with the generic `agent profile not available`), `403 wrong_kind` (not a Turn-mode token, or `via` not `capability:`), `403` `subagent runs cannot start subagent runs` (a token minted inside a run), `400 invalid_request_error`/`413 request_too_large`/`408 request_timeout` (body, or a body not received in time), `403 not_declared` (the live manifest's `uses.agents`, or `uses.attachments` with attachments, does not allow it), `503 agent_runs_unavailable` (no launcher wired), `403` `the delegation expires too soon to start a subagent run` (less than 10 seconds of token life), `429 nested_budget_exceeded`, `403 agent profile not available` / `attachment not available` (the user lacks `invoke tool:kubeclaw/run_agent`, `invoke agent:<profile>` or `invoke tool:kubeclaw/read_attachment`, under the channel ceiling), `403 subagent limit reached for this turn`, `403 quota exceeded for agent_run; retry after <n>s` and, for an anonymous identity without access on the channel, `403 not permitted: this identity has no access on this channel`. Every refusal after the principal is known writes a deny row with `via` set to `capability:<name>`, except the 429 of the concurrency pool. Full description: [capability author guide 5q](capability-author-guide.md#5q-starting-subagent-runs-post-v1agent-runs).
 
 ### GET /admin/agent-runs/:id
 
