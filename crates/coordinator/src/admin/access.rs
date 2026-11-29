@@ -33,10 +33,23 @@ pub enum Access {
     Grant { resource: &'static str, verb: Verb },
 }
 
-/// Every route is registered with this in the migration commit: the handler still authenticates and authorizes itself.
-pub const MIGRATION: Access = Access::Authenticated {
-    handler_enforced: Some("migration: handler checks"),
-};
+impl Access {
+    /// `Grant` of `Verb::Read` on `resource`.
+    pub const fn read(resource: &'static str) -> Self {
+        Access::Grant {
+            resource,
+            verb: Verb::Read,
+        }
+    }
+
+    /// `Grant` of `Verb::Admin` on `resource`.
+    pub const fn admin(resource: &'static str) -> Self {
+        Access::Grant {
+            resource,
+            verb: Verb::Admin,
+        }
+    }
+}
 
 /// One registered route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,7 +176,6 @@ pub struct EnforceState {
 
 /// Who the middleware authenticated; inserted into request extensions.
 #[derive(Debug, Clone)]
-#[allow(dead_code)] // read by handlers once they migrate to the extractor
 pub(crate) struct Authed {
     pub principal: PrincipalId,
     pub credential: Credential,

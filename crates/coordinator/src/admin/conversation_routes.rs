@@ -4,19 +4,18 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
-use kubeclaw_policy::Verb;
 use kubeclaw_store::conversation::{self, OwnerFilter, SetOwner};
 use serde::Deserialize;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::control::{Canceller, SlotKey};
 
-pub const GRANT: &str = "admin:conversations";
 
 fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %format!("{e:#}"), "admin conversation route failed");
@@ -39,12 +38,10 @@ pub(crate) struct ListQuery {
 
 pub async fn list_conversations_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match q.owner.as_deref() {
@@ -84,11 +81,9 @@ pub async fn list_conversations_route(
 
 pub async fn get_conversation_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     let row = conversation::get_conversation_admin(&state.pool, id)
         .await
@@ -109,11 +104,9 @@ fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Valu
 
 pub async fn delete_conversation_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let not_found = || AdminError::not_found(format!("no conversation `{id}`")).with_field("id");
     let Some((instance, conv_ref)) = conversation::conversation_slot(&state.pool, id)
@@ -164,12 +157,10 @@ pub struct SetOwnerBody {
 
 pub async fn set_conversation_owner_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
     AdminJson(body): AdminJson<SetOwnerBody>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let target: Option<(uuid::Uuid, String, String)> =
         sqlx::query_as(r#"SELECT id, kind, status FROM "user" WHERE username = $1"#)

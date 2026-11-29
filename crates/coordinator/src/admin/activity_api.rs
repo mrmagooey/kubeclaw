@@ -19,7 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use super::access::{AdminRoutes, MIGRATION};
+use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::activity::access::{level_for, Level, Reader};
@@ -35,15 +35,20 @@ const MAX_LIMIT: u32 = 100;
 const DEFAULT_LIMIT: u32 = 50;
 
 /// The list and get routes (inside the listener's request timeout).
+/// A login session (never an API key); the handlers scope every answer to the caller's own activity.
+const ACTIVITY: Access = Access::Authenticated {
+    handler_enforced: Some("own activity only"),
+};
+
 pub fn routes() -> AdminRoutes {
     AdminRoutes::new()
-        .get("/v1/activity/turns", list_route, MIGRATION)
-        .get("/v1/activity/turns/:turn_id", get_route, MIGRATION)
+        .get("/v1/activity/turns", list_route, ACTIVITY)
+        .get("/v1/activity/turns/:turn_id", get_route, ACTIVITY)
 }
 
 /// The event stream route, merged outside the request timeout.
 pub fn stream_routes() -> AdminRoutes {
-    AdminRoutes::new().get("/v1/activity/events", events_route, MIGRATION)
+    AdminRoutes::new().get("/v1/activity/events", events_route, ACTIVITY)
 }
 
 /// Counts open event streams, in total and per principal.
@@ -127,6 +132,15 @@ fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
 /// the admin flag (Read on `admin:turns`, no audit) and the roster member set (an error there is an empty set, fail closed).
 async fn reader(state: &AdminState, headers: &HeaderMap) -> Result<(PrincipalId, Reader), AdminError> {
     let (principal, credential) = authenticated_principal_with_kind(state, headers).await?;
+    reader_for(state, principal, credential).await
+}
+
+/// [`reader`] for a caller the access middleware already authenticated.
+async fn reader_for(
+    state: &AdminState,
+    principal: PrincipalId,
+    credential: Credential,
+) -> Result<(PrincipalId, Reader), AdminError> {
     if matches!(credential, Credential::ApiKey { .. }) {
         return Err(AdminError::forbidden_because(
             "session_required",
@@ -214,11 +228,11 @@ struct ListQuery {
 /// `GET /v1/activity/turns`: the caller's visible entries, live first, then newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, AdminError> {
     ensure_enabled(&state)?;
-    let (_, reader) = reader(&state, &headers).await?;
+    let (_, reader) = reader_for(&state, principal, credential).await?;
     let q: ListQuery = parse_query(raw)?;
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
@@ -248,11 +262,11 @@ fn no_such_turn() -> AdminError {
 /// `GET /v1/activity/turns/:turn_id`: the entry's summary and its buffered events at the caller's level, oldest first.
 async fn get_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     Path(turn_id): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
     ensure_enabled(&state)?;
-    let (principal, reader) = reader(&state, &headers).await?;
+    let (principal, reader) = reader_for(&state, principal, credential).await?;
     let hub = state.turns.activity();
     let view = hub.turn_view(&reader, &turn_id).ok_or_else(no_such_turn)?;
     let level = view.summary.level;
@@ -346,13 +360,14 @@ async fn snapshot_frame(state: &AdminState, reader: &Reader, turn: Option<&str>)
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
     ensure_enabled(&state)?;
     // Subscribe before reading anything (the reader loads the member set), so nothing published in between is missed.
     let mut rx = state.turns.activity().subscribe();
     let mut roster_rx = state.turns.activity().subscribe_roster();
-    let (principal, mut reader) = reader(&state, &headers).await?;
+    let (principal, mut reader) = reader_for(&state, principal, credential).await?;
     let q: EventsQuery = parse_query(raw)?;
     let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
         AdminError::new(

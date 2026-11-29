@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::rbac::{
     self, GroupSuperuserRefused, InvalidPermission, InvalidRoleName, Permission, ProtectedRole,
@@ -18,10 +18,9 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:roles";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -67,13 +66,10 @@ fn log_role_put(
 /// `rbac::put_role` is ever called, so a refused PUT never touches the row.
 pub async fn put_role_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutRoleRequest>,
 ) -> Result<(StatusCode, Json<RoleResponse>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     if rbac::is_protected_role_name(&name) {
         return Err(AdminError::conflict(
             "protected_role",
@@ -200,11 +196,9 @@ impl From<Role> for RoleResponse {
 
 pub async fn get_role_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<RoleResponse>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     rbac::get_role(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -214,11 +208,9 @@ pub async fn get_role_route(
 
 pub async fn list_roles_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<RoleResponse>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let roles = rbac::list_roles(&state.pool)
         .await
@@ -253,12 +245,9 @@ pub async fn list_roles_route(
 /// uncovered grant via `first_uncovered` if not dominated, else delete).
 pub async fn delete_role_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     if rbac::is_bind_or_delete_protected_role_name(&name) {
         return Err(AdminError::conflict(
             "protected_role",

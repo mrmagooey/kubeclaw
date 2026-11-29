@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_policy::Verb;
@@ -18,7 +18,8 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::pagination::{ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{require_admin_grant, AdminJson, AdminState};
 
 pub const RESOURCE: &str = "admin:volumes";
 
@@ -380,12 +381,10 @@ async fn check_claim(state: &AdminState, claim: &str) -> Result<(), AdminError> 
 
 pub async fn put_volume_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     let class = validate_class(&body, state.volume_max_mib)?;
     if class.name != name {
         return Err(invalid(
@@ -431,11 +430,9 @@ pub async fn put_volume_route(
 
 pub async fn get_volume_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<VolumeClass>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     volume::get_class(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -445,11 +442,9 @@ pub async fn get_volume_route(
 
 pub async fn list_volumes_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<VolumeClass>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let page = page.resolve()?;
     let all = volume::list_classes(&state.pool)
         .await
@@ -459,11 +454,9 @@ pub async fn list_volumes_route(
 
 pub async fn delete_volume_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     match volume::delete_class(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete", "admin volume class delete");
@@ -529,12 +522,10 @@ async fn require_class(state: &AdminState, name: &str) -> Result<VolumeClass, Ad
 
 pub async fn list_instances_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<InstanceView>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let page = page.resolve()?;
     require_class(&state, &name).await?;
     let rows = volume::instances(&state.pool, &name)
@@ -549,11 +540,9 @@ pub async fn list_instances_route(
 /// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.
 pub async fn delete_instances_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
         .await
@@ -565,11 +554,9 @@ pub async fn delete_instances_route(
 /// `DELETE /admin/volumes/:name/instances/:id`: one instance -> `erasing` (`operator`); idempotent (an already erasing row is 204).
 pub async fn delete_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path((name, id)): Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     let id = Uuid::parse_str(&id).map_err(|_| {
         AdminError::bad_request("invalid_id", "the instance id must be a UUID").with_field("id")
     })?;

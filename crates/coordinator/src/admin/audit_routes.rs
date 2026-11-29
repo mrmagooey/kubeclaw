@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::audit;
 use serde::{Deserialize, Serialize};
@@ -26,10 +26,9 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminState};
 
-const GRANT: &str = "admin:audit";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -89,13 +88,10 @@ impl From<audit::AuditRow> for AuditRowResponse {
 /// (`ORDER BY id DESC`), keyset-paginated: the cursor holds the last id -- no offset.
 pub async fn list_authz_audit_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListAuditQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<AuditRowResponse>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-
     if let Some(msg) = validation::audit_verdict_error(q.verdict.as_deref()) {
         return Err((StatusCode::BAD_REQUEST, msg.to_string()).into());
     }

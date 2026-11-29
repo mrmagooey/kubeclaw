@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::access::{AdminRoutes, MIGRATION};
+use super::access::{Access, AdminRoutes, Authed};
 use super::{authenticated_principal_with_kind, AdminJson, AdminState, Credential};
 use crate::turn::approval::{
     ApprovalEvent, ApprovalState, ApprovalView, DecideError, Decision, IdCheck, Recorded, Resolution, Surface,
@@ -42,16 +42,21 @@ pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 const STALE_AFTER_EXPIRY: Duration = Duration::from_secs(30);
 
 /// The list, get and decision routes (inside the listener's request timeout).
+/// Session or approvals key; own approvals only (the handlers enforce both).
+const APPROVALS: Access = Access::Authenticated {
+    handler_enforced: Some("session or approvals key; own approvals only"),
+};
+
 pub fn routes() -> AdminRoutes {
     AdminRoutes::new()
-        .get("/v1/approvals", list_route, MIGRATION)
-        .get("/v1/approvals/:id", get_route, MIGRATION)
-        .post("/v1/approvals/:id/decision", decision_route, MIGRATION)
+        .get("/v1/approvals", list_route, APPROVALS)
+        .get("/v1/approvals/:id", get_route, APPROVALS)
+        .post("/v1/approvals/:id/decision", decision_route, APPROVALS)
 }
 
 /// The event stream route, merged outside the request timeout.
 pub fn stream_routes() -> AdminRoutes {
-    AdminRoutes::new().get("/v1/approvals/events", events_route, MIGRATION)
+    AdminRoutes::new().get("/v1/approvals/events", events_route, APPROVALS)
 }
 
 /// Counts open event streams, in total and per principal.
@@ -122,6 +127,11 @@ impl Drop for StreamPermit {
 /// the anonymous principal are never served, so that principal is refused outright.
 async fn approver(state: &AdminState, headers: &HeaderMap) -> Result<PrincipalId, AdminError> {
     let (principal, credential) = authenticated_principal_with_kind(state, headers).await?;
+    approver_for(principal, credential)
+}
+
+/// The key-kind and anonymous-principal rules of [`approver`], for a caller the access middleware already authenticated.
+fn approver_for(principal: PrincipalId, credential: Credential) -> Result<PrincipalId, AdminError> {
     if credential == (Credential::ApiKey { approvals: false }) {
         return Err(AdminError::forbidden_because(
             "approvals_key_required",
@@ -323,11 +333,11 @@ pub(crate) struct ListQuery {
 /// `GET /v1/approvals[?state=&limit=&cursor=]`: the caller's approvals, newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     AdminQuery(q): AdminQuery<ListQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let principal = approver(&state, &headers).await?;
+    let principal = approver_for(principal, credential)?;
     check_state(q.state.as_deref())?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
@@ -350,10 +360,10 @@ async fn list_route(
 /// `GET /v1/approvals/:id`: the object, with `arguments` while pending.
 async fn get_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
-    let principal = approver(&state, &headers).await?;
+    let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
     if let Some((view, canonical)) = state.turns.approvals().get(id) {
         if view.principal == principal {
@@ -392,11 +402,11 @@ pub(crate) fn not_pending(state: ApprovalState) -> AdminError {
 /// `POST /v1/approvals/:id/decision`: approve or deny a pending approval, bound to its arguments digest.
 async fn decision_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     Path(id): Path<String>,
     AdminJson(body): AdminJson<DecisionBody>,
 ) -> Result<Response, AdminError> {
-    let principal = approver(&state, &headers).await?;
+    let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
     let decision = match body.decision.as_str() {
         "approve" => Decision::Approve,
@@ -437,8 +447,12 @@ fn sse_event(name: &str, data: &Value) -> Event {
 /// `GET /v1/approvals/events`: a snapshot of the caller's pending approvals, then `approval.created` and
 /// `approval.resolved`, none carrying arguments. The credential is re-checked at every keepalive; the stream ends when it
 /// fails, and on broadcast lag after a `reset` event.
-async fn events_route(State(state): State<Arc<AdminState>>, headers: HeaderMap) -> Result<Response, AdminError> {
-    let principal = approver(&state, &headers).await?;
+async fn events_route(
+    State(state): State<Arc<AdminState>>,
+    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
+) -> Result<Response, AdminError> {
+    let principal = approver_for(principal, credential)?;
     let permit = state.approval_streams.acquire(principal).ok_or_else(|| {
         AdminError::new(
             StatusCode::TOO_MANY_REQUESTS,

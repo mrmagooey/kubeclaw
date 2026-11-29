@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_broker::CredentialId;
 use kubeclaw_store::registry;
@@ -27,8 +27,8 @@ use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
 /// ponytail: fixed ceiling, not configurable per install.
 const MAX_CHANNEL_TOKEN_ENTRIES: usize = 64;
@@ -163,18 +163,9 @@ pub(crate) async fn audit_mint(
 
 pub async fn mint_channel_token_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal: admin, .. }: Authed,
     AdminJson(body): AdminJson<MintChannelTokenRequest>,
 ) -> Result<Json<MintChannelTokenResponse>, AdminError> {
-    let admin = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        admin,
-        "admin:channel_tokens",
-        Verb::Admin,
-    )
-    .await?;
-
     // Bound the request shape before touching the database or the keyring
     // -- same reasoning as piece A's tunnel route: `ttl_secs`/`entries` are
     // both attacker-controlled and must never reach the keyring unbounded.

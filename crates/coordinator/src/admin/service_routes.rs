@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use kubeclaw_store::service::{self, NewService, ServiceRow, ServiceScope, ServiceStatus};
@@ -25,10 +25,9 @@ use crate::secrets::service_spec::{
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:services";
 const UNKNOWN_SECRET: &str = "unknown shared secret";
 
 fn no_body(status: StatusCode) -> AdminError {
@@ -150,11 +149,9 @@ pub(crate) struct CreateServiceRequest {
 /// policy's `host_patterns` (operator-trusted) but are https-only, DNS-name-only, and the broker still applies its deny-list.
 pub async fn create_service_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<CreateServiceRequest>,
 ) -> Result<(StatusCode, Json<ServiceView>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if body.secret.is_some() == body.per_user {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -251,12 +248,10 @@ pub(crate) struct ListServicesQuery {
 /// unknown username.
 pub async fn list_services_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListServicesQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<ServiceView>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     if q.operator && q.user.is_some() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -302,11 +297,9 @@ pub async fn list_services_route(
 /// `GET /admin/services/:id`: one service (same view as the list rows). 404 unknown.
 pub async fn get_service_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ServiceView>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let row = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
@@ -322,11 +315,9 @@ pub async fn get_service_route(
 /// `deleting` (the reaper keeps retrying; calling again also retries).
 pub async fn delete_service_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<Uuid>,
 ) -> Result<axum::response::Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let deps = LifecycleDeps {
         pool: state.pool.clone(),
         writer: state.secret_writer.clone(),
@@ -365,14 +356,12 @@ pub async fn delete_service_route(
 
 async fn transition(
     state: &Arc<AdminState>,
-    headers: &HeaderMap,
+    principal: PrincipalId,
     id: Uuid,
     from: &[ServiceStatus],
     to: ServiceStatus,
     action: &'static str,
 ) -> Result<Json<ServiceView>, AdminError> {
-    let principal = authenticated_principal(state, headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let Some(before) = service::get_service(&state.pool, id)
         .await
         .map_err(|_| internal())?
@@ -450,12 +439,12 @@ async fn transition(
 /// `pending | disabled -> active`.
 pub async fn approve_service_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
-        &headers,
+        principal,
         id,
         &[ServiceStatus::Pending, ServiceStatus::Disabled],
         ServiceStatus::Active,
@@ -467,12 +456,12 @@ pub async fn approve_service_route(
 /// `pending -> rejected`.
 pub async fn reject_service_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
-        &headers,
+        principal,
         id,
         &[ServiceStatus::Pending],
         ServiceStatus::Rejected,
@@ -484,12 +473,12 @@ pub async fn reject_service_route(
 /// `pending | active -> disabled`.
 pub async fn disable_service_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ServiceView>, AdminError> {
     transition(
         &state,
-        &headers,
+        principal,
         id,
         &[ServiceStatus::Pending, ServiceStatus::Active],
         ServiceStatus::Disabled,

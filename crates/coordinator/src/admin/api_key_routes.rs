@@ -19,7 +19,8 @@ use uuid::Uuid;
 use super::error::AdminError;
 use super::escalation;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{require_admin_grant, AdminJson, AdminState};
 
 const GRANT: &str = "admin:users";
 const MIN_EXPIRES_IN_SECS: u64 = 60;
@@ -33,16 +34,15 @@ struct Target {
     is_self: bool,
 }
 
-/// Authenticates the caller and authorizes them for `username`'s keys: the user themself, or an `admin:users`
+/// Authorizes the (already authenticated, by the access middleware) caller for `username`'s keys: the user themself, or an `admin:users`
 /// holder with `verb` (`Verb::Read` for the GET routes, `Verb::Admin` for create/revoke). The caller's right is
 /// decided BEFORE the target's existence is revealed (403 vs 404).
 async fn authorize(
     state: &AdminState,
-    headers: &HeaderMap,
+    caller: PrincipalId,
     username: &str,
     verb: Verb,
 ) -> Result<Target, AdminError> {
-    let caller = authenticated_principal(state, headers).await?;
     let target: Option<(Uuid, String)> =
         sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
             .bind(username)
@@ -143,10 +143,11 @@ pub(crate) struct CreateResponse {
 pub async fn create_api_key_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    Authed { principal: caller, .. }: Authed,
     Path(username): Path<String>,
     AdminJson(body): AdminJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<CreateResponse>), AdminError> {
-    let t = authorize(&state, &headers, &username, Verb::Admin).await?;
+    let t = authorize(&state, caller, &username, Verb::Admin).await?;
     // A leaked key must not be able to make itself persistent by minting successors.
     if super::bearer_token(&headers).is_some_and(|t| t.starts_with(api_key::KEY_PREFIX)) {
         return Err(AdminError::forbidden_because(
@@ -255,11 +256,11 @@ pub async fn create_api_key_route(
 /// `GET /admin/users/:username/api-keys[?limit=&cursor=]`: keyset-paginated on `(created_at, id)`.
 pub async fn list_api_keys_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal: caller, .. }: Authed,
     Path(username): Path<String>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<KeyView>>, AdminError> {
-    let t = authorize(&state, &headers, &username, Verb::Read).await?;
+    let t = authorize(&state, caller, &username, Verb::Read).await?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let rows = api_key::list_page(&state.pool, t.user_id, after, page.limit + 1)
@@ -280,10 +281,10 @@ fn key_not_found() -> AdminError {
 
 pub async fn get_api_key_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal: caller, .. }: Authed,
     Path((username, id)): Path<(String, Uuid)>,
 ) -> Result<Json<KeyView>, AdminError> {
-    let t = authorize(&state, &headers, &username, Verb::Read).await?;
+    let t = authorize(&state, caller, &username, Verb::Read).await?;
     match api_key::get(&state.pool, t.user_id, id).await {
         Ok(Some(row)) => Ok(Json(KeyView::from(row))),
         Ok(None) => Err(key_not_found()),
@@ -294,10 +295,10 @@ pub async fn get_api_key_route(
 /// DELETE = revoke (sets `revoked_at`; the row stays for audit). Idempotent.
 pub async fn revoke_api_key_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal: caller, .. }: Authed,
     Path((username, id)): Path<(String, Uuid)>,
 ) -> Result<StatusCode, AdminError> {
-    let t = authorize(&state, &headers, &username, Verb::Admin).await?;
+    let t = authorize(&state, caller, &username, Verb::Admin).await?;
     match api_key::revoke(&state.pool, t.user_id, id).await {
         Ok(true) => {
             audit(
