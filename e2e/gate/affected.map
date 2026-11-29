@@ -168,3 +168,6 @@ crates/coordinator/src/activity/* activity tool_output_rules
 crates/coordinator/src/admin/activity_api.rs activity
 crates/coordinator/src/admin/task_routes.rs activity
 crates/coordinator/src/turn/control.rs activity tool_output_rules
+crates/coordinator/src/retention.rs retention
+crates/store/src/retention.rs retention
+crates/store/migrations/0090_retention.sql retention
