@@ -61,7 +61,9 @@ struct Raw {
     matcher_kind: String,
     matcher_value: String,
     action: String,
-    tools: Vec<String>,
+    /// A direct INSERT can put a NULL element past the CHECK; it reads back as the empty string (an invalid tool name the
+    /// coordinator's snapshot build treats as an invalid stored rule) instead of failing the whole list.
+    tools: Vec<Option<String>>,
     label: Option<String>,
     rich: String,
     enabled: bool,
@@ -75,7 +77,7 @@ impl From<Raw> for ToolOutputRule {
             name: r.name,
             matcher: Matcher { kind: r.matcher_kind, value: r.matcher_value },
             action: r.action,
-            tools: r.tools,
+            tools: r.tools.into_iter().map(Option::unwrap_or_default).collect(),
             label: r.label,
             rich: r.rich,
             enabled: r.enabled,

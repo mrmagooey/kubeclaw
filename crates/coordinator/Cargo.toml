@@ -112,6 +112,10 @@ percent-encoding = "2"
 # `/admin/secrets/:name`'s request body deserialize straight into a `Zeroizing<String>`.
 zeroize = { version = "1", features = ["serde"] }
 unicode-normalization = "0.1"
+# Tool output rules (output_rules/): linear-time matching only (`RegexSet` for patterns, one automaton for literals). Versions
+# already in Cargo.lock.
+regex = "1"
+aho-corasick = "1"
 
 [dev-dependencies]
 # Enables `test-fakes` for tests/*.rs (they link the library without cfg(test)).
