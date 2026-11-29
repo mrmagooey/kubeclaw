@@ -48,7 +48,7 @@ large jobs gated on a variable, needle lists compared rather than counted, bound
 - `docs_support_selftest.rs` (13 tests, listed in `no-cluster.txt`; no baseline entry is needed, a file with none counts as the
   median) shows each function failing on the input it refuses, the closest-passage finder on a small and a 1 MB document, and
   that the helper source contains none of the cluster entry points or spawners `gate_selection.rs` forbids.
-- 56 files now use the helper. 36 import `assert_mentions` and `read_norm` (plus `read_raw` and `repo_root` where used); 20 keep
+- 56 files now use the helper (`assert_mentions`, `read_norm`, plus `read_raw` and `repo_root` where used); 20 of them also keep
   private helpers of other shapes (`section` in 14 variants, `slug`, `anchors_of`, `const_*`, ...), and 3 of those keep a
   private `assert_absent` that folds case and backticks (`docs_deferred_adapter_issues`, `docs_issues_51_90`,
   `docs_issues_91_117`). `docs_triage_batch_a` uses the shared plain `assert_absent`.
