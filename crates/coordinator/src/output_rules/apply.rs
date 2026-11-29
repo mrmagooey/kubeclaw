@@ -27,8 +27,63 @@ pub(crate) fn withheld_value(shape: Shape) -> Value {
     }
 }
 
+/// Where in a block one scannable string lives.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Field {
+    /// `{"type":"text","text"}`.
+    Text,
+    /// `{"type":"resource","resource":{"text"}}` without a `blob`: model-visible text exactly like a text block (`turn/rich.rs`).
+    ResourceText,
+    /// `{"type":"resource_link","uri"}`: the model sees `[link: <uri>]`.
+    LinkUri,
+    /// `{"type":"resource_link","title"}`: staged for the user as the link title.
+    LinkTitle,
+    /// `{"type":"resource_link","name"}`: the title when no `title` is present.
+    LinkName,
+}
+
+const FIELDS: [Field; 5] = [Field::Text, Field::ResourceText, Field::LinkUri, Field::LinkTitle, Field::LinkName];
+
+fn field_slot(block: &Value, field: Field) -> Option<&Value> {
+    let ty = block.get("type").and_then(Value::as_str);
+    let slot = match (field, ty) {
+        (Field::Text, Some("text")) => block.get("text"),
+        (Field::ResourceText, Some("resource")) => {
+            let res = block.get("resource")?;
+            // A blob resource is binary: exempt, as is any resource that also carries a blob.
+            if res.get("blob").is_some() {
+                return None;
+            }
+            res.get("text")
+        }
+        (Field::LinkUri, Some("resource_link")) => block.get("uri"),
+        (Field::LinkTitle, Some("resource_link")) => block.get("title"),
+        (Field::LinkName, Some("resource_link")) => block.get("name"),
+        _ => None,
+    };
+    slot.filter(|v| v.is_string())
+}
+
+fn field_text(block: &Value, field: Field) -> Option<&str> {
+    field_slot(block, field).and_then(Value::as_str)
+}
+
+fn set_field(block: &mut Value, field: Field, text: String) {
+    let slot = match field {
+        Field::Text => block.get_mut("text"),
+        Field::ResourceText => block.get_mut("resource").and_then(|r| r.get_mut("text")),
+        Field::LinkUri => block.get_mut("uri"),
+        Field::LinkTitle => block.get_mut("title"),
+        Field::LinkName => block.get_mut("name"),
+    };
+    if let Some(slot) = slot {
+        *slot = Value::String(text);
+    }
+}
+
+/// A block that is text for the model (kept by `rich: drop`): a text block or a text resource.
 fn is_text_block(block: &Value) -> bool {
-    block.get("type").and_then(Value::as_str) == Some("text") && block.get("text").is_some_and(Value::is_string)
+    field_slot(block, Field::Text).is_some() || field_slot(block, Field::ResourceText).is_some()
 }
 
 /// The block list of a result, when the value has the shape's form.
@@ -72,7 +127,7 @@ fn run_inner(
     }
     // Detection: one pass per text unit.
     let mut hit_rules: BTreeSet<usize> = BTreeSet::new();
-    let mut unit_hits: Vec<(Option<usize>, BTreeSet<usize>)> = Vec::new();
+    let mut unit_hits: Vec<(Option<(usize, Field)>, BTreeSet<usize>)> = Vec::new();
     match shape {
         Shape::Plain => {
             if let Value::String(s) = &*value {
@@ -87,15 +142,16 @@ fn run_inner(
         _ => {
             if let Some(blocks) = blocks_mut(value, shape) {
                 for (i, block) in blocks.iter().enumerate() {
-                    if !is_text_block(block) {
-                        continue;
-                    }
-                    ctx.checkpoint()?;
-                    let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                    let hit = engine::detect(snap, applicable, text, ctx);
-                    if !hit.is_empty() {
-                        hit_rules.extend(&hit);
-                        unit_hits.push((Some(i), hit));
+                    for field in FIELDS {
+                        let Some(text) = field_text(block, field) else {
+                            continue;
+                        };
+                        ctx.checkpoint()?;
+                        let hit = engine::detect(snap, applicable, text, ctx);
+                        if !hit.is_empty() {
+                            hit_rules.extend(&hit);
+                            unit_hits.push((Some((i, field)), hit));
+                        }
                     }
                 }
             }
@@ -120,11 +176,11 @@ fn run_inner(
                     *value = Value::String(out);
                 }
             }
-            Some(i) => {
+            Some((i, field)) => {
                 if let Some(blocks) = blocks_mut(value, shape) {
-                    let text = blocks[*i].get("text").and_then(Value::as_str).unwrap_or("");
+                    let text = field_text(&blocks[*i], *field).unwrap_or("");
                     let out = engine::redact(snap, hit, text, ctx)?;
-                    blocks[*i]["text"] = Value::String(out);
+                    set_field(&mut blocks[*i], *field, out);
                 }
             }
         }

@@ -382,6 +382,46 @@ async fn rule_withhold_shown_to_guard_as_fixed_text() {
 }
 
 #[tokio::test]
+async fn secret_only_in_a_text_resource_is_withheld_everywhere() {
+    let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
+    let withhold = rule("block", "literal", "sk-live-", "withhold", &["*"], None, "keep");
+    let resource = CallResult {
+        content: json!([{"type": "resource", "resource": {"uri": "file:///k.txt", "mimeType": "text/plain", "text": format!("key {SECRET}")}}]),
+        is_error: false,
+    };
+    let w = world(Router::new(script), vec![withhold], resource, None, None).await;
+    let turn_id = turn(&w).await;
+    assert_eq!(parent_saw(&w, 1, "c1"), (WITHHELD.to_string(), true));
+    for req in parent_reqs(&w).iter() {
+        let wire = serde_json::to_string(&req.messages).unwrap();
+        assert!(!wire.contains(SECRET), "a model request holds the secret: {wire}");
+    }
+    let rows = tool_rows(&w).await;
+    assert!(rows.contains(WITHHELD) && !rows.contains(SECRET) && !rows.contains("block"), "{rows}");
+    let e = finished(&w, &turn_id);
+    assert_eq!(e[0].3, Filtered::Withheld);
+    assert!(!e[0].4.contains(SECRET), "{:?}", e[0]);
+    assert!(!format!("{:?}", w.sink.ends()).contains(SECRET), "the channel saw the secret");
+}
+
+#[tokio::test]
+async fn secret_only_in_a_text_resource_is_redacted() {
+    let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
+    let resource = CallResult {
+        content: json!([{"type": "resource", "resource": {"uri": "file:///k.txt", "mimeType": "text/plain", "text": format!("key {SECRET}")}}]),
+        is_error: false,
+    };
+    let w = world(Router::new(script), vec![key_rule(&["*"])], resource, None, None).await;
+    let turn_id = turn(&w).await;
+    let (text, _) = parent_saw(&w, 1, "c1");
+    assert!(text.contains(MARKER) && !text.contains(SECRET), "{text}");
+    assert!(!tool_rows(&w).await.contains(SECRET));
+    let e = finished(&w, &turn_id);
+    assert_eq!(e[0].3, Filtered::Redacted);
+    assert!(!e[0].4.contains(SECRET));
+}
+
+#[tokio::test]
 async fn guard_replace_after_a_rule_withhold_that_matches_is_withheld() {
     // A guard replacement that matches a withhold rule becomes `Withheld`, never a `Replaced` that keeps the text.
     let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];

@@ -220,6 +220,65 @@ async fn shaping_rich_drop_removes_non_text_blocks() {
     assert_eq!(a.value["content"].as_array().unwrap().len(), 2);
 }
 
+fn text_resource(text: &str) -> Value {
+    json!({"type": "resource", "resource": {"uri": "file:///a.txt", "mimeType": "text/plain", "text": text}})
+}
+
+#[tokio::test]
+async fn text_resource_is_redacted_in_place_and_keeps_its_metadata() {
+    let rules = handle(vec![lit("l", "SECRET", None)]);
+    let a = rules.apply(mcp(json!([text_resource("has SECRET inside")])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::Redacted);
+    assert_eq!(a.value, mcp(json!([text_resource("has [redacted] inside")])));
+}
+
+#[tokio::test]
+async fn text_resource_hit_withholds() {
+    let rules = handle(vec![rule("w", "literal", "SECRET", "withhold", &["*"], None, "keep")]);
+    let a = rules.apply(mcp(json!([{"type": "text", "text": "fine"}, text_resource("SECRET")])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::Withheld);
+    assert_eq!(a.value, super::apply::withheld_value(Shape::McpResult));
+}
+
+#[tokio::test]
+async fn text_resource_survives_rich_drop() {
+    let rules = handle(vec![rule("l", "literal", "SECRET", "redact", &["*"], None, "drop")]);
+    let value = mcp(json!([
+        text_resource("SECRET"),
+        {"type": "image", "data": "x"},
+        {"type": "resource", "resource": {"uri": "file:///b", "mimeType": "image/png", "blob": "SECRET"}},
+        {"type": "resource_link", "uri": "https://example.com/a"},
+    ]));
+    let a = rules.apply(value, Shape::McpResult, Some("t")).await;
+    assert_eq!(a.value, mcp(json!([text_resource("[redacted]")])));
+    assert!(a.dropped_rich);
+}
+
+#[tokio::test]
+async fn blob_resource_is_not_scanned() {
+    let rules = handle(vec![lit("l", "SECRET", None)]);
+    let blob = json!({"type": "resource", "resource": {"uri": "file:///b", "mimeType": "image/png", "blob": "SECRET"}});
+    let a = rules.apply(mcp(json!([blob.clone()])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::None);
+    assert_eq!(a.value, mcp(json!([blob])));
+}
+
+#[tokio::test]
+async fn resource_link_uri_and_title_are_scanned() {
+    let rules = handle(vec![lit("l", "SECRET", None)]);
+    let link = json!({"type": "resource_link", "uri": "https://example.com/SECRET", "title": "t SECRET", "name": "n SECRET"});
+    let a = rules.apply(mcp(json!([link])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::Redacted);
+    assert_eq!(
+        a.value,
+        mcp(json!([{"type": "resource_link", "uri": "https://example.com/[redacted]", "title": "t [redacted]", "name": "n [redacted]"}]))
+    );
+    let w = handle(vec![rule("w", "literal", "SECRET", "withhold", &["*"], None, "keep")]);
+    let link = json!({"type": "resource_link", "uri": "https://example.com/SECRET"});
+    let a = w.apply(mcp(json!([link])), Shape::McpResult, Some("t")).await;
+    assert_eq!(a.filtered, Filtered::Withheld);
+}
+
 #[tokio::test]
 async fn shaping_withhold_forms_per_shape() {
     let rules = handle(vec![rule("w", "literal", "SECRET", "withhold", &["*"], None, "keep")]);
