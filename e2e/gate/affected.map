@@ -113,6 +113,9 @@ crates/coordinator/src/turn/warm.rs warm_sandboxes
 crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
 crates/store/src/warm_sandbox.rs warm_sandboxes
 deploy/components/managed-volumes/* managed_volumes install_render
+deploy/components/postgres-backup/* postgres_backup install_render
+deploy/reference/postgres-restore-job.yaml postgres_backup install_render
+deploy/base/postgres.yaml postgres_backup install_render
 crates/store/src/volume.rs managed_volumes
 crates/coordinator/src/admin/volume_routes.rs managed_volumes
 crates/coordinator/src/turn/volume*.rs managed_volumes
