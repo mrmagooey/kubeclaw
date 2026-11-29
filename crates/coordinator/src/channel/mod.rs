@@ -596,11 +596,14 @@ async fn record_acks(
         }
         match kubeclaw_store::channel_outbound::expire_instance(pool, instance_id).await {
             Ok(0) => {}
-            Ok(n) => tracing::warn!(
-                instance_id,
-                expired = n,
-                "adapter registered without acks: expired its stored undelivered ends"
-            ),
+            Ok(n) => {
+                crate::outbox_metrics::note_gave_up("channel_outbound", n);
+                tracing::warn!(
+                    instance_id,
+                    expired = n,
+                    "adapter registered without acks: expired its stored undelivered ends"
+                )
+            }
             Err(e) => {
                 tracing::warn!(error = %e, instance_id, "expiring stored ends after acks was dropped failed")
             }

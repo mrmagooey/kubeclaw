@@ -152,6 +152,7 @@ async fn finish(
 async fn give_up(deps: &TaskEventDeps, row: &OutboxRow, reason: &str, attempts: i32, last_error: Option<&str>) -> Outcome {
     match finish(deps, row, Some(reason), attempts, false, last_error).await {
         Ok(true) => {
+            crate::outbox_metrics::note_gave_up("task_event", 1);
             tracing::warn!(capability = %row.capability, task = %row.task_id, event_id = %row.event_id, reason, "task event given up");
             Outcome::GaveUp
         }

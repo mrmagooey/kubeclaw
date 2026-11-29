@@ -150,6 +150,7 @@ pub async fn handle_ack(
             }
             tx.commit().await?;
             if changed {
+                crate::outbox_metrics::note_gave_up("channel_outbound", 1);
                 tracing::warn!(instance_id, turn_id = %turn_id, code = %code, "adapter reported a terminal channel delivery failure");
             }
             changed
@@ -207,16 +208,10 @@ pub async fn resend_pass(
             Err(e) => {
                 // Fail it once rather than WARN on every tick.
                 tracing::warn!(error = %e, instance_id = instance, turn_id = %row.turn_id, "stored channel end does not decode; marking it failed");
-                if let Err(e) = kubeclaw_store::channel_outbound::fail(
-                    pool,
-                    instance,
-                    &row.turn_id,
-                    "undecodable",
-                    "",
-                )
-                .await
-                {
-                    tracing::warn!(error = %e, instance_id = instance, "recording an undecodable stored end failed");
+                match kubeclaw_store::channel_outbound::fail(pool, instance, &row.turn_id, "undecodable", "").await {
+                    Ok(true) => crate::outbox_metrics::note_gave_up("channel_outbound", 1),
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!(error = %e, instance_id = instance, "recording an undecodable stored end failed"),
                 }
                 registry.forget_stored_sends(instance, &row.turn_id);
                 continue;
@@ -249,6 +244,7 @@ pub async fn sweep(
     // carry on to the resend pass.
     match kubeclaw_store::channel_outbound::expire_older_than(pool, EXPIRE_AFTER).await {
         Ok(expired) => {
+            crate::outbox_metrics::note_gave_up("channel_outbound", expired.len() as u64);
             for (instance, turn) in expired {
                 tracing::warn!(instance_id = %instance, turn_id = %turn, "a stored channel end expired unacknowledged");
                 registry.forget_stored_sends(&instance, &turn);

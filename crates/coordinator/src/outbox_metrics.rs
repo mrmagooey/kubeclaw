@@ -6,11 +6,15 @@
 //! * `kubeclaw_outbox_gave_up{outbox}`: rows in the terminal give-up state. Only `lifecycle`, `task_event` and `channel_outbound`
 //!   have one; the `hook_notice`, `service_notice` and `approval_notice` series do not exist.
 //!
+//! * `kubeclaw_outbox_gave_up_total{outbox}`: a monotonic counter of rows that entered the give-up state (for `channel_outbound`: became
+//!   `failed` or `expired`). Unlike the gauge it never falls when retention prunes old dead letters, so
+//!   `increase(...[1h]) > 0` reliably alerts on a new dead letter. Incremented by the workers right after the row is marked.
+//!
 //! A failed query keeps that outbox's previous values and fails the pass.
 
 use crate::supervise::{self, FailureEpisode, PassResult, Transition};
 use std::collections::BTreeMap;
-use kubeclaw_metrics::GaugeVec;
+use kubeclaw_metrics::{CounterVec, GaugeVec};
 use kubeclaw_store::Backlog;
 use sqlx::PgPool;
 use std::time::Duration;
@@ -43,6 +47,33 @@ static GAVE_UP: GaugeVec = GaugeVec::new(
     "Outbox rows in the terminal give-up state (only outboxes that have one).",
     &["outbox"],
 );
+
+static GAVE_UP_TOTAL: CounterVec = CounterVec::new(
+    "kubeclaw_outbox_gave_up_total",
+    "Outbox rows that entered the terminal give-up state since start (channel_outbound: failed or expired). Monotonic, unlike kubeclaw_outbox_gave_up.",
+    &["outbox"],
+);
+
+/// The outboxes that have a give-up state.
+const GAVE_UP_OUTBOXES: &[&str] = &["channel_outbound", "lifecycle", "task_event"];
+
+/// Counts `n` rows that just entered the give-up state of `outbox` (one of [`GAVE_UP_OUTBOXES`]).
+pub fn note_gave_up(outbox: &'static str, n: u64) {
+    debug_assert!(GAVE_UP_OUTBOXES.contains(&outbox));
+    GAVE_UP_TOTAL.add(&[outbox], n);
+}
+
+/// The counter's current value (tests assert deltas: the static is process-global).
+pub fn gave_up_total(outbox: &str) -> u64 {
+    GAVE_UP_TOTAL.with(&[outbox]).get()
+}
+
+/// Creates the three series at 0 so the family is visible before the first give-up. Idempotent.
+pub fn init_metrics() {
+    for o in GAVE_UP_OUTBOXES {
+        GAVE_UP_TOTAL.with(&[o]);
+    }
+}
 
 fn record(outbox: &str, b: &Backlog) {
     BACKLOG.set(&[outbox], b.pending as f64);
@@ -121,6 +152,8 @@ pub fn render(out: &mut String) {
     BACKLOG.render(out);
     OLDEST.render(out);
     GAVE_UP.render(out);
+    init_metrics();
+    GAVE_UP_TOTAL.render(out);
 }
 
 #[cfg(test)]
@@ -151,6 +184,7 @@ mod tests {
             ("kubeclaw_outbox_backlog", "gauge"),
             ("kubeclaw_outbox_oldest_age_seconds", "gauge"),
             ("kubeclaw_outbox_gave_up", "gauge"),
+            ("kubeclaw_outbox_gave_up_total", "counter"),
         ] {
             assert!(out.contains(&format!("# HELP {n} ")), "{out}");
             assert!(out.contains(&format!("# TYPE {n} {k}\n")), "{out}");
@@ -179,6 +213,19 @@ mod tests {
             !out.contains("kubeclaw_outbox_gave_up{outbox=\"hook_notice\"}"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn gave_up_total_series_start_at_zero_and_count() {
+        let mut out = String::new();
+        render(&mut out);
+        for o in ["channel_outbound", "lifecycle", "task_event"] {
+            assert!(out.contains(&format!("kubeclaw_outbox_gave_up_total{{outbox=\"{o}\"}} ")), "{out}");
+        }
+        assert!(!out.contains("kubeclaw_outbox_gave_up_total{outbox=\"hook_notice\"}"), "{out}");
+        let before = gave_up_total("channel_outbound");
+        note_gave_up("channel_outbound", 2);
+        assert_eq!(gave_up_total("channel_outbound"), before + 2);
     }
 
     #[test]
