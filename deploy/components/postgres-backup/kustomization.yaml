@@ -5,7 +5,9 @@
 #   components:
 #     - ../../components/postgres-backup
 #
-# Adds, with no namespace of its own (the overlay's `namespace:` applies, so single-namespace mode needs no handling):
+# The overlay that lists it must set `namespace:` (as deploy/overlays/production does for its own resources): a component's
+# objects take the namespace of the kustomization that includes them, and without one they would be applied to whatever
+# namespace kubectl defaults to. Adds, with no namespace of its own (single-namespace mode needs no handling):
 #   - PVC `postgres-backup` (20Gi, ReadWriteOnce): where the dumps are kept;
 #   - ConfigMap `postgres-backup-scripts` (fixed name, no hash suffix: deploy/reference/postgres-restore-job.yaml mounts it by
 #     name): backup.sh and restore.sh, generated from the two files next to this one;

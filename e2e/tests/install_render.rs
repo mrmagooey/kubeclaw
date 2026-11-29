@@ -2114,3 +2114,265 @@ fn managed_volumes_component_adds_exactly_one_namespaced_role_and_binding_with_a
         }
     }
 }
+
+// ---- v2 Postgres safety net (docs/specs/2026-11-29-v2-postgres-safety-net.md; deploy/components/postgres-backup) ----
+
+/// Renders a throwaway overlay under e2e/target whose kustomization.yaml is exactly `text` (paths relative to that dir).
+fn render_custom_overlay(name: &str, text: &str) -> String {
+    render_custom_overlay_with(name, text, &[])
+}
+
+/// As `render_custom_overlay`, also writing `(file name, contents)` pairs beside the kustomization (kustomize refuses
+/// resource files outside its own directory).
+fn render_custom_overlay_with(name: &str, text: &str, extra: &[(&str, &str)]) -> String {
+    let id = format!("render-{name}-{}", std::process::id());
+    let dir = repo_root().join("e2e/target").join(&id);
+    let _cleanup = RemoveDir(dir.clone());
+    std::fs::create_dir_all(&dir).expect("fixture dir");
+    std::fs::write(dir.join("kustomization.yaml"), text).expect("write fixture");
+    for (file, contents) in extra {
+        std::fs::write(dir.join(file), contents).expect("write fixture file");
+    }
+    kustomize(&format!("e2e/target/{id}"))
+}
+
+fn production_plus(name: &str, components: &[&str]) -> String {
+    let mut k = String::from("namespace: pg-ns\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
+    for c in components {
+        k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
+    }
+    render_custom_overlay(name, &k)
+}
+
+/// The `image:` value of the first container in `doc`.
+fn image_of(doc: &str) -> String {
+    doc.lines()
+        .find_map(|l| l.trim().strip_prefix("image: ").map(|s| s.trim_start_matches("- ").to_string()))
+        .unwrap_or_else(|| panic!("no image in {doc}"))
+}
+
+#[test]
+fn the_postgres_deployment_is_replaced_by_recreate_in_every_overlay() {
+    // One replica on a ReadWriteOnce volume: a surge pod could never start against the same data directory.
+    for overlay in ["deploy/overlays/production", "e2e/manifests", "deploy/overlays/single-namespace"] {
+        let rendered = kustomize(overlay);
+        let doc = deployment_doc(&rendered, "postgres");
+        assert!(
+            doc.contains("\n  strategy:\n    type: Recreate\n"),
+            "{overlay}: the postgres Deployment must use strategy Recreate:\n{doc}"
+        );
+    }
+}
+
+const BACKUP_OBJECTS: [(&str, &str); 4] = [
+    ("CronJob", "postgres-backup"),
+    ("PersistentVolumeClaim", "postgres-backup"),
+    ("ConfigMap", "postgres-backup-scripts"),
+    ("NetworkPolicy", "postgres-maintenance-egress"),
+];
+
+#[test]
+fn postgres_backup_is_opt_in_base_and_production_render_none_of_it() {
+    for overlay in ["deploy/base", "deploy/overlays/production", "e2e/manifests"] {
+        let rendered = kustomize(overlay);
+        assert!(!rendered.contains("kind: CronJob"), "{overlay}");
+        for needle in ["postgres-backup", "postgres-maintenance-egress"] {
+            assert!(!rendered.contains(needle), "{overlay} must not render {needle}");
+        }
+    }
+}
+
+#[test]
+fn postgres_backup_component_adds_exactly_its_four_objects_with_the_specified_hardening() {
+    let plain = production_plus("pgb-base", &[]);
+    let rendered = production_plus("pgb", &["postgres-backup"]);
+    let docs = render_docs(&rendered);
+    assert_eq!(docs.len(), render_docs(&plain).len() + 4, "exactly four added objects");
+    for (kind, name) in BACKUP_OBJECTS {
+        let d = doc_of(&docs, kind, name).unwrap_or_else(|| panic!("{kind} {name} missing"));
+        assert!(d.contains("\n  namespace: pg-ns"), "{kind} {name} takes the overlay's namespace:\n{d}");
+    }
+
+    // The CronJob.
+    let cj = doc_of(&docs, "CronJob", "postgres-backup").unwrap();
+    for needle in [
+        "\n  schedule: 17 2 * * *\n",
+        "\n  concurrencyPolicy: Forbid\n",
+        "\n  successfulJobsHistoryLimit: 3\n",
+        "\n  failedJobsHistoryLimit: 3\n",
+        "\n      activeDeadlineSeconds: 3600\n",
+        "\n      backoffLimit: 1\n",
+        "\n          restartPolicy: Never\n",
+        "\n          automountServiceAccountToken: false\n",
+        "\n            app: postgres-backup\n",
+        "\n            kubeclaw.io/postgres-client: \"true\"\n",
+        "\n            kubeclaw.io/postgres-maintenance: \"true\"\n",
+        "\n            runAsNonRoot: true\n",
+        "\n            runAsUser: 70\n",
+        "\n            runAsGroup: 70\n",
+        "\n            fsGroup: 70\n",
+        "\n              type: RuntimeDefault\n",
+        "\n              allowPrivilegeEscalation: false\n",
+        "\n              readOnlyRootFilesystem: true\n",
+        "\n                drop:\n                - ALL\n",
+        "            - /bin/sh\n            - /scripts/backup.sh\n",
+        "\n            name: backup\n",
+        "\n            - mountPath: /backup\n              name: backup\n",
+        "\n            - mountPath: /scripts\n              name: scripts\n              readOnly: true\n",
+        "\n            - mountPath: /tmp\n              name: tmp\n",
+        "\n              claimName: postgres-backup\n",
+        "\n              name: postgres-backup-scripts\n",
+        "\n              defaultMode: 292\n",
+    ] {
+        assert!(format!("{cj}\n").contains(needle), "CronJob lacks {needle:?}:\n{cj}");
+    }
+    assert!(!cj.contains("dnsConfig") && !cj.contains("dnsPolicy"), "the pod must not override DNS:\n{cj}");
+    for var in ["PGPASSWORD", "PGUSER", "PGDATABASE", "PGPORT", "HOME", "BACKUP_DIR", "BACKUP_KEEP"] {
+        assert!(cj.contains(&format!("- name: {var}\n")), "env {var} missing:\n{cj}");
+    }
+    assert!(!cj.contains("PGHOST"), "PGHOST must stay unset so the script defaults it from POSTGRES_SERVICE_HOST");
+    assert!(cj.contains("key: password\n") && cj.contains("name: postgres-credentials\n"), "{cj}");
+    // Same image as the database, byte for byte (pg_dump must not be older than the server).
+    assert_eq!(image_of(cj), image_of(deployment_doc(&rendered, "postgres")), "backup image must equal the postgres image");
+
+    // The scripts ConfigMap: fixed name, both scripts.
+    let cm = doc_of(&docs, "ConfigMap", "postgres-backup-scripts").unwrap();
+    assert!(cm.contains("\n  backup.sh: |\n") && cm.contains("\n  restore.sh: |\n"), "{cm}");
+    assert!(top_level_name(cm) == "postgres-backup-scripts", "no hash suffix: {cm}");
+
+    // The claim.
+    let pvc = doc_of(&docs, "PersistentVolumeClaim", "postgres-backup").unwrap();
+    let pvc = format!("{pvc}\n");
+    assert!(pvc.contains("- ReadWriteOnce\n") && pvc.contains("storage: 20Gi\n"), "{pvc}");
+
+    // The policy: one egress rule, one peer, one port, Egress only.
+    let np = doc_of(&docs, "NetworkPolicy", "postgres-maintenance-egress").unwrap();
+    assert_eq!(rules(np, "egress").len(), 1, "{np}");
+    let rule = &rules(np, "egress")[0];
+    assert_eq!(rule.matches("podSelector:").count(), 1, "{rule}");
+    assert_eq!(rule.matches("namespaceSelector").count() + rule.matches("ipBlock").count(), 0, "{rule}");
+    assert!(rule.contains("app: postgres\n"), "{rule}");
+    assert_eq!(rule.matches("port:").count(), 1, "{rule}");
+    assert!(rule.contains("port: 5432\n") && rule.contains("protocol: TCP\n"), "{rule}");
+    let np = format!("{np}\n");
+    assert!(np.contains("\n  policyTypes:\n  - Egress\n") && !np.contains("- Ingress"), "{np}");
+    assert!(np.contains("kubeclaw.io/postgres-maintenance: \"true\"\n"), "{np}");
+}
+
+#[test]
+fn postgres_backup_component_composes_with_single_namespace_and_keeps_its_policy() {
+    let alone = production_plus("pgb-alone", &["postgres-backup"]);
+    let rendered = production_plus("pgb-single-ns", &["postgres-backup", "single-namespace"]);
+    let docs = render_docs(&rendered);
+    for (kind, name) in BACKUP_OBJECTS {
+        assert!(doc_of(&docs, kind, name).is_some(), "{kind} {name} missing under single-namespace");
+    }
+    assert!(!rendered.contains("\nkind: ClusterRole\n"), "single-namespace still applies");
+    assert_eq!(
+        doc_of(&docs, "NetworkPolicy", "postgres-maintenance-egress"),
+        doc_of(&render_docs(&alone), "NetworkPolicy", "postgres-maintenance-egress"),
+        "single-namespace must not change the maintenance policy"
+    );
+}
+
+#[test]
+fn the_restore_job_reference_matches_the_backup_component() {
+    let job = read_doc("deploy/reference/postgres-restore-job.yaml");
+    // Render it through a throwaway kustomization so the checks run on the parsed, normalised form.
+    let rendered = render_custom_overlay_with(
+        "pgb-restore",
+        "resources:\n  - postgres-restore-job.yaml\n",
+        &[("postgres-restore-job.yaml", &job)],
+    );
+    let comp = production_plus("pgb-for-restore", &["postgres-backup"]);
+    let cdocs = render_docs(&comp);
+    let cj = doc_of(&cdocs, "CronJob", "postgres-backup").unwrap();
+    let pg_image = image_of(deployment_doc(&kustomize("deploy/base"), "postgres"));
+    assert_eq!(image_of(&rendered), pg_image, "restore image must equal the postgres image");
+    assert!(job.contains("command: [\"/bin/sh\", \"/scripts/restore.sh\"]"));
+    assert!(rendered.contains("\nkind: Job\n") && rendered.contains("\n  name: postgres-restore\n"), "{rendered}");
+    assert!(!rendered.contains("namespace:") && !rendered.contains("ttlSecondsAfterFinished"), "{rendered}");
+    for needle in [
+        "\n  backoffLimit: 0\n",
+        "\n  activeDeadlineSeconds: 3600\n",
+        "\n      restartPolicy: Never\n",
+        "\n      automountServiceAccountToken: false\n",
+        "\n        kubeclaw.io/postgres-client: \"true\"\n",
+        "\n        kubeclaw.io/postgres-maintenance: \"true\"\n",
+        "\n          name: postgres-backup-scripts\n",
+        "\n          claimName: postgres-backup\n",
+        "\n          defaultMode: 292\n",
+        "\n        - name: BACKUP_FILE\n          value: CHANGEME\n",
+        "        - /bin/sh\n        - /scripts/restore.sh\n",
+    ] {
+        assert!(rendered.contains(needle), "restore Job lacks {needle:?}:\n{rendered}");
+    }
+    assert!(!rendered.contains("dnsConfig") && !rendered.contains("dnsPolicy"));
+    // Pod hardening is the CronJob's, line for line.
+    for field in [
+        "runAsNonRoot: true",
+        "runAsUser: 70",
+        "runAsGroup: 70",
+        "fsGroup: 70",
+        "type: RuntimeDefault",
+        "allowPrivilegeEscalation: false",
+        "readOnlyRootFilesystem: true",
+    ] {
+        assert!(cj.contains(field) && rendered.contains(field), "{field} must be on both");
+    }
+}
+
+/// The external-Postgres overlay shown in docs/INSTALL.md: production with every bundled Postgres object deleted.
+const EXTERNAL_POSTGRES_OVERLAY: &str = r#"resources:
+  - ../../../deploy/overlays/production
+patches:
+  - target: {kind: Deployment, name: postgres}
+    patch: |-
+      $patch: delete
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: postgres
+  - target: {kind: Service, name: postgres}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: postgres
+  - target: {kind: PersistentVolumeClaim, name: postgres-data}
+    patch: |-
+      $patch: delete
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: postgres-data
+  - target: {kind: NetworkPolicy, name: "postgres-ingress|postgres-egress"}
+    patch: |-
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: unused
+"#;
+
+#[test]
+fn an_external_postgres_overlay_deletes_every_bundled_postgres_object_and_keeps_the_tiers() {
+    let rendered = render_custom_overlay("external-pg", EXTERNAL_POSTGRES_OVERLAY);
+    let docs = render_docs(&rendered);
+    for (kind, name) in [
+        ("Deployment", "postgres"),
+        ("Service", "postgres"),
+        ("PersistentVolumeClaim", "postgres-data"),
+        ("NetworkPolicy", "postgres-ingress"),
+        ("NetworkPolicy", "postgres-egress"),
+    ] {
+        assert!(doc_of(&docs, kind, name).is_none(), "{kind} {name} must be deleted");
+    }
+    for name in ["coordinator", "broker"] {
+        assert!(doc_of(&docs, "Deployment", name).is_some(), "Deployment {name} must remain");
+    }
+    assert!(!rendered.contains("claimName: postgres-data"), "no dangling reference to the deleted claim");
+    // The coordinator still reads its database URL from the operator's Secret.
+    assert!(rendered.contains("name: postgres-credentials"), "{rendered}");
+}
