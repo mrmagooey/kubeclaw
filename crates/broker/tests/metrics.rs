@@ -12,6 +12,8 @@ use kubeclaw_broker::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn local_non_loopback_ipv4() -> std::net::Ipv4Addr {
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     socket.connect("8.8.8.8:80").expect("needs one outbound-routable interface");
@@ -72,6 +74,7 @@ fn client() -> reqwest::Client {
 
 #[tokio::test]
 async fn a_proxied_request_counts_once_for_its_entry_whatever_the_upstream_status() {
+    let _serial = SERIAL.lock().await;
     let port = spawn_upstream().await;
     let keyring = KeyRing::generate("k1");
     let broker = spawn(vec![host_entry("m-ok", local_non_loopback_ipv4().to_string(), port, false)], &keyring).await;
@@ -95,6 +98,7 @@ async fn a_proxied_request_counts_once_for_its_entry_whatever_the_upstream_statu
 
 #[tokio::test]
 async fn rejected_tokens_count_by_reason_and_the_request_by_outcome() {
+    let _serial = SERIAL.lock().await;
     let port = spawn_upstream().await;
     let keyring = KeyRing::generate("k1");
     let broker = spawn(vec![host_entry("m-cred", local_non_loopback_ipv4().to_string(), port, true)], &keyring).await;
@@ -143,6 +147,7 @@ fn sample_sum(prefix: &str) -> f64 {
 
 #[tokio::test]
 async fn a_name_resolving_only_to_a_denied_address_counts_one_dns_denial() {
+    let _serial = SERIAL.lock().await;
     let keyring = KeyRing::generate("k1");
     // `localhost` resolves to loopback, which the filtering resolver always refuses.
     let broker = spawn(vec![host_entry("m-dns", "localhost".to_string(), 9, false)], &keyring).await;
@@ -155,6 +160,7 @@ async fn a_name_resolving_only_to_a_denied_address_counts_one_dns_denial() {
 
 #[tokio::test]
 async fn a_connect_tunnel_raises_then_lowers_the_active_gauge() {
+    let _serial = SERIAL.lock().await;
     let echo = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
     let echo_port = echo.local_addr().unwrap().port();
     tokio::spawn(async move {
