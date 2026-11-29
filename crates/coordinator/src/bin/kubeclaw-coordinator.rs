@@ -567,6 +567,7 @@ async fn run_server_inner(
             )
             .with_scratch_max_mib(config.background.scratch_max_mib)
             .with_shm_max_mib(config.background.shm_max_mib)
+            .with_tool_output_max_bytes(config.tool_output_max_bytes)
             .with_broker_proxy(config.broker_proxy_url.as_ref().map(|p| p.to_string()))
             .with_egress_profiles(egress_profiles.clone());
             // W4: logs once whether the coordinator may exec into pods (the optional warm-sandboxes RBAC component).

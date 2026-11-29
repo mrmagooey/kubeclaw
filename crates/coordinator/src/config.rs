@@ -110,6 +110,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_ROSTER_MAX_AGE_SECS` (`300..=86400`, default 1800, docs/specs/2026-11-27-v2-activity.md section 10): how long a
     /// conversation roster report grants member access to activity entries.
     pub roster_max_age: std::time::Duration,
+    /// `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (`65536..=67108864`, default 8 MiB): the most log bytes the coordinator reads from a foreground
+    /// tool Job; a longer log becomes the `tool output too large` result.
+    pub tool_output_max_bytes: usize,
     /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
     /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
     pub parked_approval_notices: bool,
@@ -282,6 +285,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("activity", &self.activity)
             .field("activity_retention", &self.activity_retention)
             .field("roster_max_age", &self.roster_max_age)
+            .field("tool_output_max_bytes", &self.tool_output_max_bytes)
             .field("parked_approval_notices", &self.parked_approval_notices)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
@@ -537,6 +541,7 @@ impl CoordinatorConfig {
         let activity = parse_activity(std::env::var_os("KUBECLAW_ACTIVITY").as_deref())?;
         let activity_retention = parse_activity_retention(std::env::var_os("KUBECLAW_ACTIVITY_RETENTION_SECS").as_deref())?;
         let roster_max_age = parse_roster_max_age(std::env::var_os("KUBECLAW_ROSTER_MAX_AGE_SECS").as_deref())?;
+        let tool_output_max_bytes = parse_tool_output_max_bytes(std::env::var_os("KUBECLAW_TOOL_OUTPUT_MAX_BYTES").as_deref())?;
         let parked_approval_notices =
             parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
@@ -618,6 +623,7 @@ impl CoordinatorConfig {
             activity,
             activity_retention,
             roster_max_age,
+            tool_output_max_bytes,
             parked_approval_notices,
             approval_notice_arguments,
             sandbox_exec,
@@ -1144,6 +1150,18 @@ pub fn parse_roster_max_age(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std
     Ok(std::time::Duration::from_secs(secs))
 }
 
+/// The default `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`: 8 MiB, the same as the fixed background-Job log cap.
+pub const DEFAULT_TOOL_OUTPUT_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Parses `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`: unset = 8 MiB; otherwise whole bytes in `65536..=67108864`.
+pub fn parse_tool_output_max_bytes(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<usize> {
+    let Some(raw) = raw else { return Ok(DEFAULT_TOOL_OUTPUT_MAX_BYTES) };
+    raw.to_str()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|n| (65536..=67_108_864).contains(n))
+        .ok_or_else(|| anyhow::anyhow!("KUBECLAW_TOOL_OUTPUT_MAX_BYTES must be a whole number of bytes from 65536 to 67108864"))
+}
+
 /// Parses a boolean variable: unset = `default`; otherwise exactly `true` or `false` (lowercase, UTF-8). Anything else is a startup error
 /// naming the variable.
 pub fn parse_true_false(var: &str, raw: Option<&std::ffi::OsStr>, default: bool) -> anyhow::Result<bool> {
@@ -1549,6 +1567,7 @@ mod tests {
             activity: true,
             activity_retention: crate::activity::DEFAULT_RETENTION,
             roster_max_age: std::time::Duration::from_secs(1800),
+            tool_output_max_bytes: DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             parked_approval_notices: true,
             approval_notice_arguments: false,
             sandbox_exec: false,
@@ -2319,6 +2338,19 @@ mod tests {
         for bad in ["299", "86401", "", "abc", "-1", "1.5"] {
             let e = p(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_ROSTER_MAX_AGE_SECS"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_tool_output_max_bytes_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_tool_output_max_bytes(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), 8 * 1024 * 1024);
+        assert_eq!(p(Some("65536")).unwrap(), 65536);
+        assert_eq!(p(Some("67108864")).unwrap(), 67_108_864);
+        for bad in ["65535", "67108865", "abc", "", "-1"] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TOOL_OUTPUT_MAX_BYTES"), "{bad:?}: {e}");
         }
     }
 
