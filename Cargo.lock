@@ -2186,6 +2186,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-metrics"
+version = "0.1.0"
+
+[[package]]
 name = "kubeclaw-policy"
 version = "0.1.0"
 dependencies = [
