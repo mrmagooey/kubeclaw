@@ -44,10 +44,11 @@ who would gain or confer more than they hold: `403` with code `escalation_refuse
 
 ### Authorization order
 
-The admin listener checks a request in this order: authentication (`401`), then the route's grant (`403`), then the request itself (path, query and body validation: `400`, `422`; then `404`, `409` from the handler). Consequences:
+The admin listener checks a request in this order: authentication (`401`), then, on a grant-gated route, the route's grant (`403`), then the request itself (path, query and body validation and size and media-type limits: `400`, `413`, `415`, `422`; then `404`, `409` from the handler). Consequences:
 
-- On a grant-gated route an unauthenticated or unauthorized caller gets `401` or `403` even when the body or query is malformed, and the refused request still writes its one `authz_audit` deny row.
-- On `/v1/approvals*` an unauthenticated request with a malformed query or body is `401`, not `400`.
+- On every route except `POST /authenticate` an unauthenticated request gets `401` even when its path parameter, query or body is malformed, too large or of an unsupported media type. This includes `/v1/approvals*`, `/v1/activity/*`, the API-key routes (`/admin/users/:username/api-keys*`), `POST /admin/logout` and `GET /admin/whoami`.
+- On a grant-gated route an unauthorized caller gets `403` for the same malformed requests, and the refused request still writes its one `authz_audit` deny row.
+- For an authenticated caller the order on `/v1/approvals*`, the API-key routes, `/v1/activity/*`, `logout` and `whoami` is unchanged: the request's own validation, then the route's own rule.
 - An API key's `last_used_at` is updated when the key authenticates, so also for a request then refused with `403`.
 - `/v1/activity*` answers `404 activity_disabled` before any authentication while the feature is off.
 

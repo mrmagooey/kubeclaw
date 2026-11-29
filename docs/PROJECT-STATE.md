@@ -1009,7 +1009,7 @@ no escalation guard -- but it IS gated behind its own admin grant, same as
 every other `admin:*` route, since a read here exposes other principals'
 activity, unlike a config-only list route.
 
-Worth knowing, not a risk: `require_admin_grant`'s own grant check is
+Worth knowing, not a risk: the access middleware's grant check is
 itself an `authorize()` call, so every `GET /admin/audit/authz` request
 writes one `resource = "admin:audit"` row before it reads anything back --
 the audit surface observes itself. This is not new to this task (every
@@ -1044,12 +1044,12 @@ dominance. Local login and the admin OIDC authenticator both refuse a
 disabled account (same generic failure a wrong password/an unresolvable
 credential already gets -- no new enumeration oracle); an admin session
 already issued to a since-disabled principal dies on its next use
-(`authenticated_principal` checks status on every lookup, not a
+(`authenticated_principal_with_kind` checks status on every lookup, not a
 session-sweep on disable), and re-`enable`ing the same principal does NOT
 resurrect that pre-disable session (fix round 2, code-quality review):
 `"user".status_changed_at` (migration `0022_user_status_changed_at.sql`)
 is stamped in the same `UPDATE` as every status transition, disable or
-enable either way, and `authenticated_principal` refuses any session
+enable either way, and `authenticated_principal_with_kind` refuses any session
 whose own `issued_at` predates it -- DB-anchored rather than an in-memory
 `SessionStore` sweep, because a sweep would only ever reach whichever
 coordinator replica served the disable request, not every replica holding
