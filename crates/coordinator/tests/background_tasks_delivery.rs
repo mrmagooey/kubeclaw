@@ -917,7 +917,8 @@ async fn the_follow_up_turn_is_cancellable_by_an_operator_through_admin_turns() 
 async fn the_scheduler_tick_also_runs_the_task_tick() {
     let d = world(1).await;
     let row = completed(&d, "viasched", text("r"), false).await;
-    kubeclaw_coordinator::schedule::scheduler_tick(&d.deps).await; // returns: the follow-up is detached
+    let pass = kubeclaw_coordinator::schedule::scheduler_tick(&d.deps).await; // returns: the follow-up is detached
+    assert_eq!(pass, kubeclaw_coordinator::supervise::PassResult::Ok, "a clean tick is an ok pass");
     tokio::time::timeout(HANG, async {
         while d.sink.ends().is_empty() {
             tokio::task::yield_now().await;
@@ -926,6 +927,17 @@ async fn the_scheduler_tick_also_runs_the_task_tick() {
     .await
     .expect("the detached follow-up ended");
     assert_eq!(fresh(&d, row.id).await.delivery, DeliveryStatus::Delivered);
+}
+
+/// The scheduler's pass covers the task tick: a step failing as a whole (here every store call, on a closed pool) is a
+/// `Failed` pass, and a clean task tick is `Ok`.
+#[tokio::test]
+async fn a_failing_task_tick_step_is_a_failed_pass() {
+    use kubeclaw_coordinator::supervise::PassResult;
+    let d = world(0).await;
+    assert_eq!(kubeclaw_coordinator::task::task_tick(&d.deps).await, PassResult::Ok);
+    d.pool.close().await;
+    assert_eq!(kubeclaw_coordinator::task::task_tick(&d.deps).await, PassResult::Failed);
 }
 
 /// Final fix G (Task 5 a/e): the principal is re-checked BEFORE the give-up notice. A user who lost access gets

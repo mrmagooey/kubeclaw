@@ -233,8 +233,8 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) -> PassResult {
             PassResult::Panicked
         }
     };
-    crate::task::task_tick(deps).await;
-    result
+    // The whole tick's result: the schedule poll AND the task tick's steps (its detached warm/volume sweeps excepted).
+    result.worse(crate::task::task_tick(deps).await)
 }
 
 /// Polls for and fires due schedules on a fixed interval (M2a spec §6) for
@@ -256,8 +256,8 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) -> PassResult {
 /// directory can drive it directly -- a `src/bin/` binary's private
 /// functions are otherwise unreachable from an integration test.
 ///
-/// Reports to the `scheduler` loop: a pass is the schedule poll of a tick (the task tick that follows is not part of its result) or
-/// a wake-up agent pass. Registered when this is CALLED, not when the future is first polled.
+/// Reports to the `scheduler` loop: a pass is a whole tick (the schedule poll and the task tick's awaited steps; its detached warm/volume sweeps are not
+/// included) or a wake-up agent pass. Registered when this is CALLED, not when the future is first polled.
 pub fn run_scheduler(deps: Arc<TurnDeps>) -> impl std::future::Future<Output = ()> + Send + 'static {
     crate::supervise::guarded("scheduler", move |handle| async move {
         let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);

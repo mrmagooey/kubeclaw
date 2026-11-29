@@ -49,6 +49,15 @@ pub enum PassResult {
 }
 
 impl PassResult {
+    /// The worse of two results: `Panicked` over `Failed` over `Ok`.
+    pub const fn worse(self, other: PassResult) -> PassResult {
+        match (self, other) {
+            (PassResult::Panicked, _) | (_, PassResult::Panicked) => PassResult::Panicked,
+            (PassResult::Failed, _) | (_, PassResult::Failed) => PassResult::Failed,
+            _ => PassResult::Ok,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             PassResult::Ok => "ok",
@@ -181,6 +190,16 @@ mod tests {
 
     fn passes(name: &str, result: &str) -> u64 {
         PASSES.with(&[name, result]).get()
+    }
+
+    #[test]
+    fn worse_orders_panicked_over_failed_over_ok() {
+        use PassResult::*;
+        assert_eq!(Ok.worse(Ok), Ok);
+        assert_eq!(Ok.worse(Failed), Failed);
+        assert_eq!(Failed.worse(Ok), Failed);
+        assert_eq!(Failed.worse(Panicked), Panicked);
+        assert_eq!(Panicked.worse(Ok), Panicked);
     }
 
     #[test]
