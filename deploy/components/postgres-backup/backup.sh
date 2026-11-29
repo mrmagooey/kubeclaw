@@ -35,17 +35,26 @@ case "$BACKUP_KEEP" in
   *) die "BACKUP_KEEP must be a whole number from 1 to 365 without a leading zero, got '$BACKUP_KEEP'" ;;
 esac
 [ "$BACKUP_KEEP" -le 365 ] || die "BACKUP_KEEP must be a whole number from 1 to 365 without a leading zero, got '$BACKUP_KEEP'"
+# Minutes after which an unmodified partial file counts as abandoned (see remove_stale_partials). 1..10080, no leading zero.
+BACKUP_STALE_PARTIAL_MINUTES="${BACKUP_STALE_PARTIAL_MINUTES:-120}"
+case "$BACKUP_STALE_PARTIAL_MINUTES" in
+  [1-9] | [1-9][0-9] | [1-9][0-9][0-9] | [1-9][0-9][0-9][0-9] | [1-9][0-9][0-9][0-9][0-9]) ;;
+  *) die "BACKUP_STALE_PARTIAL_MINUTES must be a whole number from 1 to 10080 without a leading zero, got '$BACKUP_STALE_PARTIAL_MINUTES'" ;;
+esac
+[ "$BACKUP_STALE_PARTIAL_MINUTES" -le 10080 ] || die "BACKUP_STALE_PARTIAL_MINUTES must be a whole number from 1 to 10080 without a leading zero, got '$BACKUP_STALE_PARTIAL_MINUTES'"
 [ -d "$BACKUP_DIR" ] && [ -w "$BACKUP_DIR" ] || die "BACKUP_DIR '$BACKUP_DIR' is not a writable directory"
 
 # Stale partial files: a run that was KILLED (node loss, SIGKILL after the grace period) cannot clean up after itself. A partial
 # belongs to a live run only for as long as that run may last, and no run lasts past activeDeadlineSeconds (3600 s), so a partial
-# not modified for over 2 hours (120 min, comfortably more than the deadline) is dead and is removed, at the start of every run
-# (so the space is free before the new dump) and again at its end. A run whose deadline you raised above 2 hours needs this
-# threshold raised too. A partial younger than that could be a manual Job's: never start a manual run while another may be going.
+# not modified for over BACKUP_STALE_PARTIAL_MINUTES (default 120, comfortably more than the deadline) is dead and is removed, at
+# the start of every run (so the space is free before the new dump) and again at its end. The age is the time since the file was
+# last WRITTEN, so a dump that is still growing is never stale; set BACKUP_STALE_PARTIAL_MINUTES to at least twice the deadline in
+# minutes when you raise activeDeadlineSeconds. A younger partial could be a manual Job's: never start a manual run while another
+# may be going.
 # The removal is best effort: failing to remove one is a warning, never a failure.
 remove_stale_partials() {
-  if find "$BACKUP_DIR" -maxdepth 1 -type f -name 'kubeclaw-*.dump.partial' -mmin +120 -exec rm -f {} \; ; then
-    log "removed partial files older than 2 hours, if any"
+  if find "$BACKUP_DIR" -maxdepth 1 -type f -name 'kubeclaw-*.dump.partial' -mmin "+$BACKUP_STALE_PARTIAL_MINUTES" -exec rm -f {} \; ; then
+    log "removed partial files not written for over $BACKUP_STALE_PARTIAL_MINUTES minutes, if any"
   else
     log "WARNING: could not remove stale partial files"
   fi

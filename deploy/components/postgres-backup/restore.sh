@@ -55,7 +55,7 @@ trap cleanup EXIT
 on_signal() {
   trap '' INT TERM
   if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait 2>/dev/null || true; fi
-  echo "restore: ERROR: interrupted by a signal; the open transaction (if any) is rolled back by the server" >&2
+  echo "restore: ERROR: interrupted by a signal; an open transaction is rolled back by the server, but if COMMIT had already been sent the restore may have completed: check the database before retrying" >&2
   exit 143
 }
 trap on_signal INT TERM

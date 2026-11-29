@@ -281,7 +281,14 @@ root "echo x > /backup/kubeclaw-20200101T000000Z.dump.partial; echo x > /backup/
       touch -d '$(date -u -d '90 minutes ago' '+%Y-%m-%d %H:%M:%S')' /backup/kubeclaw-20200102T000000Z.dump.partial"
 job backup.sh -e PGPASSWORD=wrong -e BACKUP_TIMESTAMP=20300404T000000Z
 [ "$RC" != 0 ] && [ ! -e "$BK/kubeclaw-20200101T000000Z.dump.partial" ] && [ -e "$BK/kubeclaw-20200102T000000Z.dump.partial" ] && [ -e "$BK/kubeclaw-20200103T000000Z.dump.partial" ]; check "a run that fails to dump still removed the 3-hour-old partial at its start; the 90-minute-old and the fresh ones stay" "$?"
-has "removed partial files older than 2 hours"; check "the log line appears when the cleanup succeeded" "$?"
+has "removed partial files not written for over 120 minutes"; check "the log line appears when the cleanup succeeded" "$?"
+# The threshold is a setting: at 60 minutes the 90-minute-old partial goes too and the fresh one stays.
+job backup.sh -e PGPASSWORD=wrong -e BACKUP_TIMESTAMP=20300405T000000Z -e BACKUP_STALE_PARTIAL_MINUTES=60
+[ ! -e "$BK/kubeclaw-20200102T000000Z.dump.partial" ] && [ -e "$BK/kubeclaw-20200103T000000Z.dump.partial" ]; check "BACKUP_STALE_PARTIAL_MINUTES=60 removes the 90-minute-old partial and keeps the fresh one" "$?"
+for m in 0 -5 abc 060 " 60" 10081 100000; do
+  job backup.sh -e "BACKUP_STALE_PARTIAL_MINUTES=$m"
+  [ "$RC" != 0 ] && has "BACKUP_STALE_PARTIAL_MINUTES must be" && [ -e "$BK/kubeclaw-20200103T000000Z.dump.partial" ] && [ -z "$(ls "$BK" | grep -v partial || true)" ]; check "BACKUP_STALE_PARTIAL_MINUTES='$m' is refused before anything is dumped or removed" "$?"
+done
 job backup.sh -e BACKUP_DIR=/backup/nonexistent
 ! has "removed partial files"; check "no cleanup log line when the directory check failed first" "$?"
 
