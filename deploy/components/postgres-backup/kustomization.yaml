@@ -1,0 +1,31 @@
+# Opt-in: scheduled logical backups of the BUNDLED Postgres (docs/specs/2026-11-29-v2-postgres-safety-net.md, P2/P8).
+# NOT part of the base. It does nothing useful if you replaced the bundled Postgres with an external one (docs/INSTALL.md).
+# Enable from an overlay:
+#
+#   components:
+#     - ../../components/postgres-backup
+#
+# Adds, with no namespace of its own (the overlay's `namespace:` applies, so single-namespace mode needs no handling):
+#   - PVC `postgres-backup` (20Gi, ReadWriteOnce): where the dumps are kept;
+#   - ConfigMap `postgres-backup-scripts` (fixed name, no hash suffix: deploy/reference/postgres-restore-job.yaml mounts it by
+#     name): backup.sh and restore.sh, generated from the two files next to this one;
+#   - CronJob `postgres-backup` (daily 02:17 UTC): runs backup.sh in the Postgres image, keeps the newest BACKUP_KEEP dumps;
+#   - NetworkPolicy `postgres-maintenance-egress`: pods labelled `kubeclaw.io/postgres-maintenance: "true"` may reach
+#     app=postgres on TCP 5432 and nothing else (no DNS, so the scripts connect by the injected POSTGRES_SERVICE_HOST).
+# Restore is a hand-applied Job: deploy/reference/postgres-restore-job.yaml.
+#
+# A dump on the in-cluster claim is NOT an off-site copy: it shares the cluster, the storage class and usually the failure
+# domain of the database it protects. Copy the files elsewhere if you need that.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - pvc.yaml
+  - cronjob.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: postgres-backup-scripts
+    files:
+      - backup.sh
+      - restore.sh
+    options:
+      disableNameSuffixHash: true

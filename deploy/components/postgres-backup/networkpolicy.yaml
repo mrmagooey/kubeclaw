@@ -1,0 +1,20 @@
+# Egress for the backup CronJob and the restore Job and nothing else: no DNS (the scripts use POSTGRES_SERVICE_HOST), no
+# internet. The matching ingress is the base's postgres-ingress, which admits `kubeclaw.io/postgres-client: "true"`.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-maintenance-egress
+spec:
+  podSelector:
+    matchLabels:
+      kubeclaw.io/postgres-maintenance: "true"
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: postgres
+      ports:
+        - protocol: TCP
+          port: 5432
