@@ -1,8 +1,8 @@
 # deploy/base/postgres.yaml
 #
-# Ephemeral by design (emptyDir, no PersistentVolumeClaim) - cluster-up.sh
-# tears the whole profile down and rebuilds it from zero on every run (its
-# own header comment), so nothing here needs to survive a restart.
+# The base data volume is an emptyDir (no PersistentVolumeClaim): the e2e profile is torn down and
+# rebuilt from zero on every cluster-up.sh run, so nothing there needs to survive a restart. The
+# production overlay swaps it for the `postgres-data` claim (deploy/overlays/production).
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -11,6 +11,11 @@ metadata:
     app: postgres
 spec:
   replicas: 1
+  # Recreate, never the default RollingUpdate: one replica on a ReadWriteOnce volume, so a surge pod
+  # could never start against the same data directory and the rollout would stall. The cost is that a
+  # change to this pod template stops the database for the restart.
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: postgres
