@@ -17,6 +17,14 @@
 # only after pg_restore exited 0, and the script also requires psql to print a marker after the COMMIT, so a truncated or
 # failed stream can never be committed (no `pipefail` needed). The script is streamed, never written to disk.
 # Only schema `public` is supported: a target database or archive with another user schema is refused.
+# Only a KubeClaw dump is accepted: the archive must list TABLE public _sqlx_migrations (the pattern backup.sh verifies; keep the
+# two equal), checked BEFORE the transaction; and the transaction itself checks, before COMMIT, that public._sqlx_migrations
+# exists and has a row, so a dump that lacks it can never replace the live data even if the first check were bypassed.
+# Signals: busybox ash defers a trap until the foreground command returns, so psql runs in the BACKGROUND and the script waits
+# for it. On TERM/INT (activeDeadlineSeconds, pod deletion) the trap kills psql; the server rolls the open transaction back when
+# the connection drops, so the database is unchanged; the script then exits non-zero.
+# Test only (BACKUP_TEST_MODE=1 AND RESTORE_SKIP_PRECHECK=1; the manifests set neither): skip the pre-transaction archive check,
+# so tests can prove the in-transaction check on its own.
 set -eu
 
 log() { echo "restore: $*"; }
@@ -39,8 +47,29 @@ export PGHOST
 PGDATABASE="${PGDATABASE:-kubeclaw}"
 export PGDATABASE
 
+list="$(mktemp "${TMPDIR:-/tmp}/restore-list.XXXXXX")"
+out="$(mktemp "${TMPDIR:-/tmp}/restore-out.XXXXXX")"
+child=
+cleanup() { rc=$?; rm -f "$list" "$out"; exit "$rc"; }
+trap cleanup EXIT
+on_signal() {
+  trap '' INT TERM
+  if [ -n "$child" ]; then kill "$child" 2>/dev/null || true; wait 2>/dev/null || true; fi
+  echo "restore: ERROR: interrupted by a signal; the open transaction (if any) is rolled back by the server" >&2
+  exit 143
+}
+trap on_signal INT TERM
+
 log "verifying $file with pg_restore --list"
-pg_restore --list "$path" > /dev/null || die "pg_restore --list could not read $file"
+pg_restore --list "$path" > "$list" & child=$!
+rc=0; wait "$child" || rc=$?; child=
+[ "$rc" = 0 ] || die "pg_restore --list could not read $file"
+if [ "${BACKUP_TEST_MODE:-}" = 1 ] && [ "${RESTORE_SKIP_PRECHECK:-}" = 1 ]; then
+  log "WARNING: test mode: the archive check is skipped"
+else
+  grep -Eq '^[0-9]+; [0-9]+ [0-9]+ TABLE public _sqlx_migrations( |$)' "$list" ||
+    die "$file does not list the public._sqlx_migrations table; it is not a KubeClaw database dump, and nothing was changed"
+fi
 
 # Counts other client sessions on the target database (this connection is excluded by pid).
 others="$(psql --no-psqlrc --no-password --tuples-only --no-align -v ON_ERROR_STOP=1 -c \
@@ -62,7 +91,7 @@ other="$(psql --no-psqlrc --no-password --tuples-only --no-align -v ON_ERROR_STO
   "SELECT coalesce(string_agg(nspname, ', '), '') FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\_%'")" ||
   die "could not list the schemas of '$PGDATABASE'"
 [ -z "$other" ] || die "the target database has schema(s) other than public ($other); this restore only supports schema public"
-if pg_restore --list "$path" | grep -Eq '^[0-9]+; [0-9]+ [0-9]+ SCHEMA '; then
+if grep -Eq '^[0-9]+; [0-9]+ [0-9]+ SCHEMA ' "$list"; then
   die "$file contains a schema other than public; this restore only supports schema public"
 fi
 std="$(psql --no-psqlrc --no-password --tuples-only --no-align -v ON_ERROR_STOP=1 -c \
@@ -71,8 +100,6 @@ std="$(psql --no-psqlrc --no-password --tuples-only --no-align -v ON_ERROR_STOP=
 [ "$std" = t ] || log "WARNING: schema public of '$PGDATABASE' has a non-standard owner or privileges; it is recreated with the standard ones (owner pg_database_owner, USAGE for everyone)"
 
 log "restoring $file into '$PGDATABASE' on $PGHOST:${PGPORT:-5432} (exact restore: schema public is replaced, in one transaction)"
-out="$(mktemp "${TMPDIR:-/tmp}/restore-out.XXXXXX")"
-trap 'rm -f "$out"' EXIT
 rc=0
 {
   # The preamble reproduces what initdb gives a new database: public owned by pg_database_owner, USAGE for everyone, comment.
@@ -80,12 +107,20 @@ rc=0
     'ALTER SCHEMA public OWNER TO pg_database_owner;' 'GRANT USAGE ON SCHEMA public TO PUBLIC;' \
     "COMMENT ON SCHEMA public IS 'standard public schema';"
   if pg_restore --no-owner -f - "$path"; then
+    # Checked inside the transaction, before COMMIT: the restored database must be a KubeClaw one.
+    printf '%s\n' 'DO $$ BEGIN' \
+      "  IF to_regclass('public._sqlx_migrations') IS NULL THEN RAISE EXCEPTION 'the archive did not create public._sqlx_migrations; not a KubeClaw dump'; END IF;" \
+      "  IF NOT EXISTS (SELECT 1 FROM public._sqlx_migrations) THEN RAISE EXCEPTION 'public._sqlx_migrations is empty; not a KubeClaw dump'; END IF;" \
+      'END $$;'
     printf '%s\n' 'COMMIT;' '\echo restore_committed'
   else
     echo "restore: ERROR: pg_restore could not render $file; the transaction is rolled back" >&2
     printf '%s\n' "DO \$\$ BEGIN RAISE EXCEPTION 'pg_restore failed'; END \$\$;"
   fi
-} | psql --no-psqlrc --no-password --set ON_ERROR_STOP=1 --quiet --dbname "$PGDATABASE" > "$out" || rc=$?
+} | psql --no-psqlrc --no-password --set ON_ERROR_STOP=1 --quiet --dbname "$PGDATABASE" > "$out" &
+child=$!
+wait "$child" || rc=$?
+child=
 if [ "$rc" -ne 0 ] || ! grep -q '^restore_committed$' "$out"; then
   die "the restore did not commit (psql exit $rc); the database is unchanged"
 fi

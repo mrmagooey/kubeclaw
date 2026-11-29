@@ -133,6 +133,35 @@ listing() { ls -A "$BK" | sort; }
 dumps() { ls "$BK" | grep -E '^kubeclaw-.*\.dump$' | sort; }
 has() { printf '%s\n' "$OUT" | grep -Fq -- "$1"; }
 clear_dir() { root 'rm -rf /backup/* /backup/.[!.]*'; }
+# job_start NAME SCRIPT [docker-run options before the image, e.g. -v ... -e PATH=...] -> the same container as job(), detached and
+# kept (no --rm) so that a test can signal it and read its exit code: `docker kill -s TERM $RUN-NAME`, `docker wait`, `docker logs`.
+job_start() {
+  local name="$1" script="$2"; shift 2
+  docker run -d --name "$RUN-$name" --network "$NET" --user 70:70 --read-only --cap-drop ALL \
+    --security-opt no-new-privileges --tmpfs /tmp:rw,mode=1777 -v "$BK:/backup" -v "$SC:/scripts:ro" \
+    -e PGPASSWORD="$PW" -e PGUSER=kubeclaw -e PGDATABASE=kubeclaw -e PGPORT=5432 -e HOME=/tmp -e BACKUP_DIR=/backup \
+    -e BACKUP_KEEP=7 -e POSTGRES_SERVICE_HOST="$IP" "$@" \
+    "$IMAGE" /bin/sh "/scripts/$script" >/dev/null
+}
+# term_and_wait NAME -> SECS (whole seconds from the TERM to the exit) and CODE (the container's exit code); removes the container.
+term_and_wait() {
+  local t0 t1
+  t0=$(date +%s.%N); docker kill -s TERM "$RUN-$1" >/dev/null
+  CODE="$(timeout 60 docker wait "$RUN-$1")"
+  t1=$(date +%s.%N); SECS="$(echo "$t1 - $t0" | bc 2>/dev/null || awk "BEGIN{print $t1 - $t0}")"
+  OUT="$(docker logs "$RUN-$1" 2>&1)"
+  docker rm -f "$RUN-$1" >/dev/null 2>&1
+}
+quick() { awk "BEGIN{exit !($SECS < 5)}"; }
+wait_for() { # wait_for SECONDS CMD...: poll until CMD succeeds
+  local n=$(($1 * 2)); shift
+  while [ "$n" -gt 0 ]; do "$@" && return 0; n=$((n - 1)); sleep 0.5; done; return 1
+}
+have_partial() { ls "$BK" | grep -q '\.partial$'; }
+foreign_dump() { # foreign_dump DB FILE: a plain pg_dump (custom format) of DB, placed in the claim under FILE
+  docker run --rm --name "$RUN-fd" --network "$NET" --user 70:70 -v "$BK:/backup" -e PGPASSWORD="$PW" "$IMAGE" \
+    pg_dump -Fc -h "$IP" -U kubeclaw -f "/backup/$2" "$1"
+}
 
 echo "== backup: a normal run"
 job backup.sh
@@ -170,7 +199,8 @@ job backup.sh -e PGHOST=127.0.0.1 -e BACKUP_KEEP=1 -e BACKUP_TIMESTAMP=20300102T
 job backup.sh -e PGDATABASE=nomig -e BACKUP_KEEP=1 -e BACKUP_TIMESTAMP=20300102T000000Z
 [ "$RC" != 0 ] && has "_sqlx_migrations"; check "an archive without _sqlx_migrations fails verification" "$?"
 [ "$(listing)" = "$before" ]; check "...and is not renamed (no new dump, no partial), nothing pruned" "$?"
-for k in 0 -1 abc 1.5; do
+for k in 0 -1 abc 1.5 08 010 00 " 7" "7 " 366 1000 ""; do
+  [ -n "$k" ] || continue
   job backup.sh -e "BACKUP_KEEP=$k"
   [ "$RC" != 0 ] && has "BACKUP_KEEP" && ! has "dumping" && [ "$(listing)" = "$before" ]; check "BACKUP_KEEP=$k fails before dumping" "$?"
 done
@@ -215,6 +245,45 @@ echo "== backup: verification needs public._sqlx_migrations"
 clear_dir
 job backup.sh -e PGDATABASE=othersch
 [ "$RC" != 0 ] && has "_sqlx_migrations" && [ -z "$(listing)" ]; check "a _sqlx_migrations table in another schema does not pass verification (no file left)" "$?"
+
+echo "== backup: signals (the script is PID 1; TERM must stop it promptly and leave no partial file)"
+clear_dir
+job backup.sh -e BACKUP_TIMESTAMP=20300401T000000Z
+before="$(listing)"
+docker exec -d -e PGPASSWORD="$PW" "$SRV" psql -X -U kubeclaw -h 127.0.0.1 -d kubeclaw -c 'BEGIN; LOCK TABLE items IN ACCESS EXCLUSIVE MODE; SELECT pg_sleep(600);' >/dev/null
+holder_up() { [ "$(sql kubeclaw "select count(*) from pg_locks l join pg_class c on c.oid=l.relation where c.relname='items' and l.mode='AccessExclusiveLock' and l.granted")" = 1 ]; }
+wait_for 20 holder_up; check "fixture: a session holds an exclusive lock on items, so pg_dump will block" "$?"
+job_start sigbk backup.sh -e BACKUP_TIMESTAMP=20300402T000000Z -e BACKUP_TEST_MODE=1
+dump_blocked() { [ "$(sql postgres "select count(*) from pg_stat_activity where application_name='pg_dump' and wait_event_type='Lock'")" -ge 1 ]; }
+wait_for 20 dump_blocked && have_partial; check "pg_dump is running (blocked on the lock) and its .partial file exists" "$?"
+term_and_wait sigbk
+echo "     exit $CODE after $SECS s: $(echo "$OUT" | tail -2 | tr '\n' '|')"
+[ "$CODE" = 143 ] && quick; check "TERM to PID 1 ends the run promptly (< 5 s) with exit code 143, not the 137 of a later SIGKILL" "$?"
+[ "$(listing)" = "$before" ]; check "...the partial file is gone and the earlier dump is intact" "$?"
+gone() { [ "$(sql postgres "select count(*) from pg_stat_activity where application_name='pg_dump'")" = 0 ]; }
+wait_for 10 gone; check "...and the pg_dump connection is gone from the server" "$?"
+sql postgres "select pg_terminate_backend(pid) from pg_stat_activity where datname='kubeclaw' and query like 'BEGIN; LOCK TABLE%'" >/dev/null
+
+# The verification step has the same structure; slow pg_restore --list down with a shim ahead of the real one on PATH.
+mkdir -p "$T/shim"; chmod 755 "$T/shim"
+printf '#!/bin/sh\nexec sleep 600\n' > "$T/shim/pg_restore"; chmod 755 "$T/shim/pg_restore"
+job_start sigls backup.sh -v "$T/shim:/shim:ro" -e "PATH=/shim:/usr/local/bin:/usr/bin:/bin" -e BACKUP_TIMESTAMP=20300403T000000Z -e BACKUP_TEST_MODE=1
+shim_up() { docker logs "$RUN-sigls" 2>&1 | grep -q 'verifying the archive'; }
+wait_for 30 shim_up; check "the verification step is running (pg_restore --list replaced by a sleeping shim)" "$?"
+[ ! -e "$BK/kubeclaw-20300403T000000Z.dump" ] && [ -e "$BK/kubeclaw-20300403T000000Z.dump.partial" ]; check "...the finished dump is still a .partial file" "$?"
+term_and_wait sigls
+[ "$CODE" = 143 ] && quick && [ "$(listing)" = "$before" ]; check "TERM during verification: exit 143 in $SECS s, partial removed, earlier dump intact, nothing renamed" "$?"
+
+echo "== backup: stale partial files are removed at the START of a run, and only when older than 2 hours"
+clear_dir
+root "echo x > /backup/kubeclaw-20200101T000000Z.dump.partial; echo x > /backup/kubeclaw-20200102T000000Z.dump.partial; echo x > /backup/kubeclaw-20200103T000000Z.dump.partial
+      touch -d '$(date -u -d '3 hours ago' '+%Y-%m-%d %H:%M:%S')' /backup/kubeclaw-20200101T000000Z.dump.partial
+      touch -d '$(date -u -d '90 minutes ago' '+%Y-%m-%d %H:%M:%S')' /backup/kubeclaw-20200102T000000Z.dump.partial"
+job backup.sh -e PGPASSWORD=wrong -e BACKUP_TIMESTAMP=20300404T000000Z
+[ "$RC" != 0 ] && [ ! -e "$BK/kubeclaw-20200101T000000Z.dump.partial" ] && [ -e "$BK/kubeclaw-20200102T000000Z.dump.partial" ] && [ -e "$BK/kubeclaw-20200103T000000Z.dump.partial" ]; check "a run that fails to dump still removed the 3-hour-old partial at its start; the 90-minute-old and the fresh ones stay" "$?"
+has "removed partial files older than 2 hours"; check "the log line appears when the cleanup succeeded" "$?"
+job backup.sh -e BACKUP_DIR=/backup/nonexistent
+! has "removed partial files"; check "no cleanup log line when the directory check failed first" "$?"
 
 echo "== restore: fixture (the real schema plus 16 MB of random bytea)"
 clear_dir
@@ -341,6 +410,48 @@ job restore.sh -e "BACKUP_FILE=$ROLEDUMP"
 [ "$RC" != 0 ] && has "kc_pgtest_r" && has "did not commit"; check "a restore that fails midway (GRANT to a missing role) exits non-zero" "$?"
 [ "$(snap kubeclaw)" = "$S2" ] && extra_exists && [ "$(pubmeta kubeclaw)" = "$FRESH_PUB" ]; check "...and the database is byte-for-byte as it was, the original tables and public schema included" "$?"
 echo "$OUT" | tail -4 | sed 's/^/     | /'
+
+echo "== restore: only a KubeClaw dump is accepted"
+sql postgres "CREATE DATABASE emptydb" >/dev/null
+S3="$(snap kubeclaw)"
+foreign_dump nomig kubeclaw-20300410T000000Z.dump; foreign_dump emptydb kubeclaw-20300411T000000Z.dump
+for f in kubeclaw-20300410T000000Z.dump kubeclaw-20300411T000000Z.dump; do
+  job restore.sh -e "BACKUP_FILE=$f"
+  [ "$RC" != 0 ] && has "not a KubeClaw database dump" && ! has "restoring"; check "$f (a dump of a database without _sqlx_migrations) is refused before the transaction" "$?"
+  [ "$(snap kubeclaw)" = "$S3" ]; check "...and the target database is unchanged" "$?"
+  # White box: with the pre-check bypassed (test mode only) the transaction itself must refuse to commit.
+  job restore.sh -e "BACKUP_FILE=$f" -e BACKUP_TEST_MODE=1 -e RESTORE_SKIP_PRECHECK=1
+  [ "$RC" != 0 ] && has "restoring" && has "not a KubeClaw dump" && has "did not commit"; check "$f with the pre-check bypassed: the in-transaction check aborts the restore" "$?"
+  [ "$(snap kubeclaw)" = "$S3" ]; check "...and the DROP SCHEMA was rolled back (the target is byte for byte as it was)" "$?"
+done
+job restore.sh -e "BACKUP_FILE=kubeclaw-20300410T000000Z.dump" -e RESTORE_SKIP_PRECHECK=1
+[ "$RC" != 0 ] && has "not a KubeClaw database dump"; check "RESTORE_SKIP_PRECHECK alone (without BACKUP_TEST_MODE=1) does not skip the check" "$?"
+# An empty _sqlx_migrations table also must not commit.
+sql postgres "CREATE DATABASE emptymig" >/dev/null; mk_sqlx emptymig
+foreign_dump emptymig kubeclaw-20300412T000000Z.dump
+job restore.sh -e "BACKUP_FILE=kubeclaw-20300412T000000Z.dump"
+[ "$RC" != 0 ] && has "is empty; not a KubeClaw dump" && has "did not commit" && [ "$(snap kubeclaw)" = "$S3" ]; check "a dump whose _sqlx_migrations has no rows is rolled back too" "$?"
+
+echo "== restore: signals (TERM mid-COPY leaves the database unchanged)"
+# A dump whose COPY is slow to load: a stored generated column calls an IMMUTABLE-declared function that sleeps 10 ms per row.
+sql postgres "CREATE DATABASE slowdb" >/dev/null; mk_sqlx slowdb
+sql slowdb "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (1,'x',true,'\x00',1);
+  CREATE FUNCTION slow(i int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS \$\$ BEGIN PERFORM pg_sleep(0.01); RETURN i; END \$\$;
+  CREATE TABLE slow_t (id int PRIMARY KEY, g int GENERATED ALWAYS AS (slow(id)) STORED);
+  INSERT INTO slow_t (id) SELECT generate_series(1,1000);" >/dev/null
+job backup.sh -e PGDATABASE=slowdb -e BACKUP_TIMESTAMP=20300420T000000Z
+SLOWDUMP=kubeclaw-20300420T000000Z.dump
+[ "$RC" = 0 ]; check "fixture: a dump with a slow-to-load table" "$?"
+S4="$(snap kubeclaw)"
+job_start sigrs restore.sh -e "BACKUP_FILE=$SLOWDUMP"
+copying() { [ "$(sql postgres "select count(*) from pg_stat_activity where datname='kubeclaw' and state='active' and query like 'COPY public.slow_t%'")" -ge 1 ]; }
+wait_for 30 copying; check "the restore transaction is in the middle of COPY (the schema is already dropped inside it)" "$?"
+term_and_wait sigrs
+echo "     exit $CODE after $SECS s: $(echo "$OUT" | tail -2 | tr '\n' '|')"
+[ "$CODE" = 143 ] && quick; check "TERM to PID 1 ends the restore promptly (< 5 s) with exit code 143" "$?"
+nosess() { [ "$(sql postgres "select count(*) from pg_stat_activity where datname='kubeclaw' and pid<>pg_backend_pid() and backend_type='client backend'")" = 0 ]; }
+wait_for 10 nosess; check "...and the restore's connection is gone from the server" "$?"
+[ "$(snap kubeclaw)" = "$S4" ]; check "...and the database is byte for byte as it was (the open transaction was rolled back)" "$?"
 
 echo
 [ "$FAILS" = 0 ] && echo "ALL PASSED" || { echo "$FAILS FAILED"; exit 1; }
