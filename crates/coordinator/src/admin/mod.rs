@@ -581,12 +581,6 @@ impl AdminState {
     }
 }
 
-/// The main (request-timeout-bounded) routes: the admin REST surface plus the approvals and activity list/get routes
-/// (merged inside `router_routes`).
-fn main_routes() -> AdminRoutes {
-    router_routes()
-}
-
 /// The long-lived event stream routes, merged outside the request timeout.
 fn stream_routes() -> AdminRoutes {
     approval_api::stream_routes().merge(activity_api::stream_routes())
@@ -594,7 +588,7 @@ fn stream_routes() -> AdminRoutes {
 
 /// The specs of every route the admin listener serves (needs no state).
 pub fn route_table() -> Vec<access::RouteSpec> {
-    let mut specs = main_routes().finish().1;
+    let mut specs = router_routes().finish().1;
     specs.extend(stream_routes().finish().1);
     specs
 }
@@ -606,7 +600,7 @@ pub fn router(state: Arc<AdminState>) -> Router {
     let layer = || axum::middleware::from_fn_with_state(enforce_state.clone(), access::enforce);
     // The event stream is long-lived by design, so it is merged outside the whole-request timeout.
     let streams = stream_routes().finish().0.route_layer(layer()).with_state(state.clone());
-    main_routes()
+    router_routes()
         .finish()
         .0
         .route_layer(layer())
@@ -628,6 +622,7 @@ const SELF_OR_ADMIN_KEYS: Access = Access::Authenticated {
     handler_enforced: Some("self, or admin:users with the route's verb"),
 };
 
+/// The main (request-timeout-bounded) routes: the admin REST surface plus the approvals and activity list/get routes.
 fn router_routes() -> AdminRoutes {
     AdminRoutes::new()
         .post("/authenticate", authenticate, Access::Public)

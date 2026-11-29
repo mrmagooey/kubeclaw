@@ -60,14 +60,15 @@ pub struct RouteSpec {
 }
 
 /// Builder: registers handlers on an axum router and records a [`RouteSpec`] for each (method, path).
-pub struct AdminRoutes {
+pub(crate) struct AdminRoutes {
     router: Router<Arc<AdminState>>,
     specs: Vec<RouteSpec>,
 }
 
 macro_rules! method_fn {
     ($name:ident, $axum:ident, $method:expr) => {
-        pub fn $name<H, T>(mut self, path: &'static str, handler: H, access: Access) -> Self
+        #[allow(dead_code)] // not every verb has a route yet
+        pub(crate) fn $name<H, T>(mut self, path: &'static str, handler: H, access: Access) -> Self
         where
             H: Handler<T, Arc<AdminState>>,
             T: 'static,
@@ -90,7 +91,7 @@ impl Default for AdminRoutes {
 }
 
 impl AdminRoutes {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             router: Router::new(),
             specs: Vec::new(),
@@ -104,59 +105,77 @@ impl AdminRoutes {
     method_fn!(delete, delete, Method::DELETE);
 
     /// Combines two builders (routes and specs).
-    pub fn merge(mut self, other: AdminRoutes) -> Self {
+    pub(crate) fn merge(mut self, other: AdminRoutes) -> Self {
         self.router = self.router.merge(other.router);
         self.specs.extend(other.specs);
         self
     }
 
-    pub fn specs(&self) -> &[RouteSpec] {
+    #[cfg(test)]
+    pub(crate) fn specs(&self) -> &[RouteSpec] {
         &self.specs
     }
 
-    pub fn finish(self) -> (Router<Arc<AdminState>>, Vec<RouteSpec>) {
+    pub(crate) fn finish(self) -> (Router<Arc<AdminState>>, Vec<RouteSpec>) {
         (self.router, self.specs)
     }
 }
 
-/// The lookup the middleware consults: (method, path template) -> access, plus the methods each path allows.
+/// What the middleware does with a request, decided from the table alone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Public,
+    /// Authenticate, no grant check.
+    Authenticate,
+    /// Authenticate, then require `verb` on `resource`.
+    Grant { resource: &'static str, verb: Verb },
+    /// The matched path has no table entry for this method: answered 405 with `Allow`. (Reachable: axum 0.7's `route_layer` also wraps
+    /// the method-not-allowed fallback of a `MethodRouter`, so an unlisted method on a listed path reaches the middleware.)
+    Miss,
+}
+
+/// The lookup the middleware consults: path template -> (method, access) entries. Lookups borrow; nothing is allocated per request.
 #[derive(Clone)]
-pub struct AccessTable {
-    by_route: Arc<HashMap<(Method, &'static str), Access>>,
-    methods: Arc<HashMap<&'static str, Vec<Method>>>,
+pub(crate) struct AccessTable {
+    by_path: Arc<HashMap<&'static str, Vec<(Method, Access)>>>,
 }
 
 impl AccessTable {
-    pub fn new(specs: &[RouteSpec]) -> Self {
-        let mut by_route = HashMap::new();
-        let mut methods: HashMap<&'static str, Vec<Method>> = HashMap::new();
+    pub(crate) fn new(specs: &[RouteSpec]) -> Self {
+        let mut by_path: HashMap<&'static str, Vec<(Method, Access)>> = HashMap::new();
         for s in specs {
-            by_route.insert((s.method.clone(), s.path), s.access);
-            methods.entry(s.path).or_default().push(s.method.clone());
+            by_path
+                .entry(s.path)
+                .or_default()
+                .push((s.method.clone(), s.access));
         }
         Self {
-            by_route: Arc::new(by_route),
-            methods: Arc::new(methods),
+            by_path: Arc::new(by_path),
         }
     }
 
     /// The access for `method` on `path`; HEAD is looked up as GET.
-    pub fn lookup(&self, method: &Method, path: &str) -> Option<Access> {
+    pub(crate) fn lookup(&self, method: &Method, path: &str) -> Option<Access> {
         let method = if method == Method::HEAD {
             &Method::GET
         } else {
             method
         };
-        let (p, _) = self.methods.get_key_value(path)?;
-        self.by_route.get(&(method.clone(), *p)).copied()
+        self.by_path
+            .get(path)?
+            .iter()
+            .find(|(m, _)| m == method)
+            .map(|(_, a)| *a)
     }
+}
 
+impl AccessTable {
     /// The `Allow` header value for `path` (a listed GET also allows HEAD).
-    pub fn allow(&self, path: &str) -> String {
+    pub(crate) fn allow(&self, path: &str) -> String {
         let mut names: Vec<String> = self
-            .methods
+            .by_path
             .get(path)
-            .map(|m| m.iter().map(|m| m.as_str().to_string()).collect())
+            .map(|v| v.iter().map(|(m, _)| m.as_str().to_string()).collect())
             .unwrap_or_default();
         if names.iter().any(|n| n == "GET") {
             names.push("HEAD".into());
@@ -167,11 +186,21 @@ impl AccessTable {
     }
 }
 
+/// The decision for `method` on the matched route `template`. Pure, so a table miss can be unit-tested without a router.
+pub(crate) fn decide(table: &AccessTable, method: &Method, template: &str) -> Decision {
+    match table.lookup(method, template) {
+        None => Decision::Miss,
+        Some(Access::Public) => Decision::Public,
+        Some(Access::Authenticated { .. }) => Decision::Authenticate,
+        Some(Access::Grant { resource, verb }) => Decision::Grant { resource, verb },
+    }
+}
+
 /// State of the [`enforce`] layer.
 #[derive(Clone)]
-pub struct EnforceState {
-    pub state: Arc<AdminState>,
-    pub table: AccessTable,
+pub(crate) struct EnforceState {
+    pub(crate) state: Arc<AdminState>,
+    pub(crate) table: AccessTable,
 }
 
 /// Who the middleware authenticated; inserted into request extensions.
@@ -194,30 +223,28 @@ impl<S: Send + Sync> FromRequestParts<S> for Authed {
     }
 }
 
-/// Fail-closed access middleware; apply with `.route_layer` so unmatched paths stay 404.
-pub async fn enforce(State(st): State<EnforceState>, mut req: Request, next: Next) -> Response {
-    let Some(template) = req
-        .extensions()
-        .get::<MatchedPath>()
-        .map(|m| m.as_str().to_string())
-    else {
+/// Fail-closed access middleware; apply with `.route_layer` so unmatched paths stay 404. An unlisted method on a listed path is
+/// answered 405 with `Allow` here, before authentication.
+pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, next: Next) -> Response {
+    let Some(template) = req.extensions().get::<MatchedPath>().map(|m| m.as_str()) else {
         return AdminError::internal().into_response();
     };
-    let Some(access) = st.table.lookup(req.method(), &template) else {
+    let decision = decide(&st.table, req.method(), template);
+    if decision == Decision::Miss {
         let mut resp = StatusCode::METHOD_NOT_ALLOWED.into_response();
-        if let Ok(v) = HeaderValue::from_str(&st.table.allow(&template)) {
+        if let Ok(v) = HeaderValue::from_str(&st.table.allow(template)) {
             resp.headers_mut().insert(header::ALLOW, v);
         }
         return resp;
-    };
+    }
     // A disabled activity hub answers 404 to everyone before authentication; the activity handlers re-check it (defence in depth).
-    if let Some(e) = super::activity_api::pre_auth_gate(&st.state, &template) {
+    if let Some(e) = super::activity_api::pre_auth_gate(&st.state, template) {
         return e.into_response();
     }
-    let grant = match access {
-        Access::Public => return next.run(req).await,
-        Access::Authenticated { .. } => None,
-        Access::Grant { resource, verb } => Some((resource, verb)),
+    let grant = match decision {
+        Decision::Public => return next.run(req).await,
+        Decision::Authenticate | Decision::Miss => None,
+        Decision::Grant { resource, verb } => Some((resource, verb)),
     };
     let (principal, credential) =
         match authenticated_principal_with_kind(&st.state, req.headers()).await {
@@ -276,7 +303,7 @@ mod tests {
     }
 
     #[test]
-    fn lookup_treats_head_as_get_and_lists_allow() {
+    fn lookup_treats_head_as_get() {
         let specs = AdminRoutes::new()
             .get("/a", h, auth())
             .post("/a", h, Access::Public)
@@ -288,57 +315,161 @@ mod tests {
         assert_eq!(t.lookup(&Method::POST, "/a"), Some(Access::Public));
         assert_eq!(t.lookup(&Method::DELETE, "/a"), None);
         assert_eq!(t.lookup(&Method::GET, "/zzz"), None);
-        assert_eq!(t.allow("/a"), "GET, HEAD, POST");
     }
 
-    /// Spec A2: no admin source file may register routes except through the builder.
     #[test]
-    fn no_raw_route_registration_outside_the_builder() {
-        // (file, normalised snippet) pairs that are allowed: the router constructors' merges.
-        const ALLOWED: &[(&str, &str)] = &[
-            ("mod.rs", ".merge(approval_api::routes())"),
-            ("mod.rs", ".merge(activity_api::routes())"),
-            ("mod.rs", ".merge(approval_api::stream_routes())"),
-            ("mod.rs", ".merge(activity_api::stream_routes())"),
-            ("mod.rs", ".merge(streams)"),
-            ("mod.rs", ".merge(crate::net::healthz_router())"),
-        ];
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
-        let mut offences = Vec::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let name = path.file_name().unwrap().to_string_lossy().to_string();
-            if !name.ends_with(".rs") || name == "access.rs" {
-                continue;
+    fn decide_maps_each_access_kind_and_a_miss() {
+        let specs = AdminRoutes::new()
+            .get("/a", h, auth())
+            .post("/a", h, Access::Public)
+            .put("/a", h, Access::admin("admin:users"))
+            .finish()
+            .1;
+        let t = AccessTable::new(&specs);
+        assert_eq!(decide(&t, &Method::GET, "/a"), Decision::Authenticate);
+        assert_eq!(decide(&t, &Method::HEAD, "/a"), Decision::Authenticate);
+        assert_eq!(decide(&t, &Method::POST, "/a"), Decision::Public);
+        assert_eq!(
+            decide(&t, &Method::PUT, "/a"),
+            Decision::Grant {
+                resource: "admin:users",
+                verb: Verb::Admin
             }
-            let src = std::fs::read_to_string(&path).unwrap();
-            let src = src.split("#[cfg(test)]").next().unwrap();
-            let norm: String = src.split_whitespace().collect::<Vec<_>>().join(" ");
-            // Remove blanks around dots and parens so `. route (` and a line break cannot hide a call.
-            let norm = norm
-                .replace(" .", ".")
-                .replace(". ", ".")
-                .replace(" (", "(")
-                .replace("( ", "(");
-            for pat in [".route(", ".route_service(", ".nest(", ".merge("] {
-                let mut from = 0;
-                while let Some(i) = norm[from..].find(pat) {
-                    let at = from + i;
-                    let end = norm[at..]
-                        .find(')')
-                        .map(|e| at + e + 1)
-                        .unwrap_or(norm.len());
-                    let snippet = &norm[at..end];
-                    // Compare allow-list entries by prefix up to the first ')' (nested calls keep their own parens).
-                    let ok = ALLOWED
-                        .iter()
-                        .any(|(f, s)| *f == name && (snippet == *s || norm[at..].starts_with(s)));
-                    if !ok {
-                        offences.push(format!("{name}: {snippet}"));
-                    }
-                    from = at + pat.len();
+        );
+        assert_eq!(t.allow("/a"), "GET, HEAD, POST, PUT");
+        // A listed path with an unlisted method (405 with Allow), and an unlisted path.
+        assert_eq!(decide(&t, &Method::DELETE, "/a"), Decision::Miss);
+        assert_eq!(decide(&t, &Method::GET, "/zzz"), Decision::Miss);
+    }
+
+    /// `src` up to the test module: the first `#[cfg(test)]` that is followed (after whitespace and further attributes) by `mod`.
+    /// An item-level `#[cfg(test)]` (a method, a field) does not end the scanned code.
+    fn non_test_code(src: &str) -> &str {
+        const MARK: &str = "#[cfg(test)]";
+        let mut from = 0;
+        while let Some(i) = src[from..].find(MARK) {
+            let at = from + i;
+            let mut rest = src[at + MARK.len()..].trim_start();
+            while rest.starts_with("#[") {
+                match rest.find(']') {
+                    Some(e) => rest = rest[e + 1..].trim_start(),
+                    None => break,
                 }
             }
+            if rest.starts_with("mod ") || rest.starts_with("pub mod ") {
+                return &src[..at];
+            }
+            from = at + MARK.len();
+        }
+        src
+    }
+
+    /// Every `.rs` file under src/admin (recursively) except the top-level access.rs: (path relative to src/admin, source).
+    fn admin_sources() -> Vec<(String, String)> {
+        fn walk(dir: &std::path::Path, rel: &str, out: &mut Vec<(String, String)>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                let name = path.file_name().unwrap().to_string_lossy().to_string();
+                let rel_name = if rel.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{rel}/{name}")
+                };
+                if path.is_dir() {
+                    walk(&path, &rel_name, out);
+                } else if name.ends_with(".rs") && rel_name != "access.rs" {
+                    out.push((rel_name, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin"),
+            "",
+            &mut out,
+        );
+        out.sort();
+        out
+    }
+
+    /// Non-test code of `src` without comment lines, whitespace collapsed to single spaces.
+    fn collapsed_code(src: &str) -> String {
+        non_test_code(src)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// (file, snippet prefix, exact number of occurrences in that file).
+    type Allowed<'a> = &'a [(&'a str, &'a str, usize)];
+
+    /// Route-registering calls in `src` (file `name`) that the allow-list does not cover, and allow-list entries whose count is wrong.
+    fn route_registration_offences(name: &str, src: &str, allowed: Allowed) -> Vec<String> {
+        // Blanks around dots and parens removed so `. route (` and a line break cannot hide a call.
+        let norm = collapsed_code(src)
+            .replace(" .", ".")
+            .replace(". ", ".")
+            .replace(" (", "(")
+            .replace("( ", "(");
+        let mut counts = vec![0usize; allowed.len()];
+        let mut offences = Vec::new();
+        for pat in [
+            ".route(",
+            ".route_service(",
+            ".nest(",
+            ".nest_service(",
+            ".merge(",
+            ".fallback(",
+            ".fallback_service(",
+            ".route_layer(",
+            ".layer(",
+            "Router::route(",
+        ] {
+            let mut from = 0;
+            while let Some(i) = norm[from..].find(pat) {
+                let at = from + i;
+                from = at + pat.len();
+                let rest = &norm[at..];
+                match allowed
+                    .iter()
+                    .position(|(f, s, _)| *f == name && rest.starts_with(s))
+                {
+                    Some(k) => counts[k] += 1,
+                    None => {
+                        let end = rest.find(')').map(|e| e + 1).unwrap_or(rest.len());
+                        offences.push(format!("{name}: {}", &rest[..end]));
+                    }
+                }
+            }
+        }
+        for (k, (f, s, n)) in allowed.iter().enumerate() {
+            if *f == name && counts[k] != *n {
+                offences.push(format!("{name}: `{s}` appears {} times, allowed exactly {n}", counts[k]));
+            }
+        }
+        offences
+    }
+
+    /// Spec A2: no admin source file may register routes or layers except through the builder.
+    #[test]
+    fn no_raw_route_registration_outside_the_builder() {
+        // The router constructors in mod.rs: each snippet may appear exactly this many times.
+        const ALLOWED: Allowed = &[
+            ("mod.rs", ".merge(approval_api::routes())", 1),
+            ("mod.rs", ".merge(activity_api::routes())", 1),
+            ("mod.rs", ".merge(activity_api::stream_routes())", 1),
+            ("mod.rs", ".merge(streams)", 1),
+            ("mod.rs", ".merge(crate::net::healthz_router())", 1),
+            ("mod.rs", ".route_layer(layer())", 2),
+            ("mod.rs", ".layer(axum::middleware::from_fn_with_state(", 1),
+        ];
+        let mut offences = Vec::new();
+        for (name, src) in admin_sources() {
+            offences.extend(route_registration_offences(&name, &src, ALLOWED));
         }
         assert!(
             offences.is_empty(),
@@ -346,49 +477,108 @@ mod tests {
         );
     }
 
-    /// The (file, enclosing fn) pairs of every call of `needle` in the admin sources except access.rs: comment lines and test modules
-    /// are ignored, a `fn needle(` definition counts as a pair of its own.
-    fn call_sites(needle: &str) -> std::collections::BTreeSet<(String, String)> {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
+    #[test]
+    fn route_scanner_detects_violations() {
+        let none: Allowed = &[];
+        // After an item-level cfg(test) and inside a test module that must be ignored.
+        let src = "struct A; impl A { #[cfg(test)] fn t(&self) {} fn r() -> Router { Router::new().route(\"/x\", get(h)) } }\n\
+                   #[cfg(test)]\nmod tests { fn x() { Router::new().route(\"/ok\", get(h)); } }";
+        assert_eq!(route_registration_offences("f.rs", src, none).len(), 1);
+        // Broken across lines.
+        let src = "fn r() { Router::new()\n    .\n    route\n    (\"/x\", get(h)); }";
+        assert_eq!(route_registration_offences("f.rs", src, none).len(), 1);
+        for call in [
+            ".fallback(h)",
+            ".fallback_service(s)",
+            ".nest_service(\"/a\", s)",
+            ".route_layer(l)",
+            ".layer(l)",
+            ".merge(r)",
+            ".nest(\"/a\", r)",
+            ".route_service(\"/a\", s)",
+        ] {
+            let src = format!("fn r() {{ x{call}; }}");
+            assert_eq!(route_registration_offences("f.rs", &src, none).len(), 1, "{call}");
+        }
+        assert_eq!(
+            route_registration_offences("f.rs", "fn r() { Router::route(a, \"/x\", m); }", none).len(),
+            1
+        );
+        // Count-exact allow-list: one allowed, two present, is an offence; exactly one is not; zero is too.
+        let allowed: Allowed = &[("f.rs", ".merge(streams)", 1)];
+        assert!(route_registration_offences("f.rs", "fn r() { a.merge(streams); }", allowed).is_empty());
+        assert_eq!(
+            route_registration_offences("f.rs", "fn r() { a.merge(streams); b.merge(streams); }", allowed).len(),
+            1
+        );
+        assert_eq!(route_registration_offences("f.rs", "fn r() {}", allowed).len(), 1);
+        // A comment line is not code.
+        assert!(route_registration_offences("f.rs", "// x.route(\"/a\", h)\nfn r() {}", none).is_empty());
+    }
+
+    /// The (file, enclosing fn) pairs of every call of `needle` in `src` (file `file`): comment lines and the test module are
+    /// ignored, a `fn needle(` definition counts as a pair of its own.
+    fn call_sites_in(file: &str, src: &str, needle: &str) -> std::collections::BTreeSet<(String, String)> {
+        let norm = collapsed_code(src).replace(" (", "(");
         let mut out = std::collections::BTreeSet::new();
-        for entry in std::fs::read_dir(&dir).unwrap() {
-            let path = entry.unwrap().path();
-            let file = path.file_name().unwrap().to_string_lossy().to_string();
-            if !file.ends_with(".rs") || file == "access.rs" {
+        let mut from = 0;
+        while let Some(i) = norm[from..].find(needle) {
+            let at = from + i;
+            from = at + needle.len();
+            // Whole identifier only (`_with_kind` suffixes and longer names are different functions).
+            if norm[..at]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            {
                 continue;
             }
-            let src = std::fs::read_to_string(&path).unwrap();
-            let src = src.split("#[cfg(test)]").next().unwrap();
-            let code: String = src
-                .lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            let norm = code.split_whitespace().collect::<Vec<_>>().join(" ").replace(" (", "(");
-            let mut from = 0;
-            while let Some(i) = norm[from..].find(needle) {
-                let at = from + i;
-                from = at + needle.len();
-                // Whole identifier only (`_with_kind` suffixes and longer names are different functions).
-                if norm[..at].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_') {
-                    continue;
-                }
-                let head = &norm[..at];
-                let enclosing = if head.ends_with("fn ") {
-                    needle.trim_end_matches('(').to_string()
-                } else {
-                    let f = head.rfind("fn ").expect("a call outside any fn");
-                    let name = &head[f + 3..];
-                    name.split(['(', '<']).next().unwrap().to_string()
-                };
-                out.insert((file.clone(), enclosing));
-            }
+            let head = &norm[..at];
+            let enclosing = if head.ends_with("fn ") {
+                needle.trim_end_matches('(').to_string()
+            } else {
+                let f = head.rfind("fn ").expect("a call outside any fn");
+                let name = &head[f + 3..];
+                name.split(['(', '<']).next().unwrap().to_string()
+            };
+            out.insert((file.to_string(), enclosing));
         }
         out
     }
 
+    fn call_sites(needle: &str) -> std::collections::BTreeSet<(String, String)> {
+        admin_sources()
+            .iter()
+            .flat_map(|(file, src)| call_sites_in(file, src, needle))
+            .collect()
+    }
+
     fn set(pairs: &[(&str, &str)]) -> std::collections::BTreeSet<(String, String)> {
         pairs.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect()
+    }
+
+    #[test]
+    fn call_site_scanner_detects_violations() {
+        // After an item-level cfg(test), and broken across lines.
+        let src = "struct A { #[cfg(test)] x: u8 }\nfn later() {\n    require_admin_grant\n    (p, r, v);\n}\n\
+                   #[cfg(test)]\nmod tests { fn in_test() { require_admin_grant(p); } }";
+        assert_eq!(
+            call_sites_in("f.rs", src, "require_admin_grant("),
+            set(&[("f.rs", "later")])
+        );
+        // Longer identifiers are other functions; a definition is a site of its own; comments are not code.
+        let src = "fn require_admin_grant(a: u8) {}\nfn b() { require_admin_grant_with_kind(1); }\n// require_admin_grant(x)\n";
+        assert_eq!(
+            call_sites_in("f.rs", src, "require_admin_grant("),
+            set(&[("f.rs", "require_admin_grant")])
+        );
+    }
+
+    #[test]
+    fn non_test_code_cuts_only_at_the_test_module() {
+        assert_eq!(non_test_code("a #[cfg(test)] fn x() {} b"), "a #[cfg(test)] fn x() {} b");
+        assert_eq!(non_test_code("a #[cfg(test)]\n#[allow(dead_code)]\nmod t {}"), "a ");
+        assert_eq!(non_test_code("a #[cfg(test)] fn x() {} #[cfg(test)] mod t {}"), "a #[cfg(test)] fn x() {} ");
     }
 
     /// An in-handler authorization or authentication outside the middleware is a conscious exception. A new one must be added HERE and,
