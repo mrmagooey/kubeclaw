@@ -75,12 +75,14 @@ Non-goals (each is also a recorded residual, section 15):
 
 - N1. Prompt-injection detection or any semantic judgement of tool output.
 - N2. Scanning files, images, audio, documents, attachments, resource blocks or any other non-text block; scanning a task's
-  spilled output file (including the 16 000-character preview of it that delivery gives the model).
+  spilled output file itself or its attachment bytes. (The bounded text preview of a spilled file that delivery gives the
+  model IS filtered, section 8.5.)
 - N3. Detecting credentials the broker injected into a tool call and the tool echoed back (needs the broker; a later cycle).
 - N4. Displaying the new flag in kc-approval-ui (a later cycle, in that repository).
 - N5. Changing capability notices (`kubeclaw/notice`), service-mode `/mcp` calls, gateway downloads, model replies or the
   existing guard contract.
-- N6. Retroactive filtering of results already stored, and filtering at delivery time.
+- N6. Retroactive filtering of results already stored, and re-scanning stored task result text at delivery (delivery filters
+  only the two texts it creates itself, section 8.5).
 - N7. Raising or removing the other size caps listed in section 2.
 
 ## 4. Decision log
@@ -382,9 +384,25 @@ capability returns it to a model it is a capability tool result and passes `fini
 
 ### 8.5 Delivery
 
-Delivery (`task/delivery.rs`, `turn/mod.rs` ~4170) runs no rules. It reads what was stored, which the writers already
-filtered (D7). A guard `Replaced` text at delivery is not re-filtered (section 16, S9; risk 400). Rule changes do not touch
-stored rows (risk 399).
+Delivery (`task/delivery.rs`, `turn/mod.rs` ~4170) never re-scans the stored result text: it reads what the writers already
+filtered (D7; `task.result_filtered` records that). It runs rules on exactly two texts that it creates itself, both bounded
+text that reaches the model:
+
+1. **The spill preview.** The first 16 000 characters of a Job's spilled output file (`load_output_preview`, `inj.output`)
+   are passed through `apply` as a plain string when the delivery text is built, with the task's rule tool name (S11:
+   `TaskInjection` gains `rule_tool: Option<String>`, computed by the same function the wrapper uses; for a Job it is the
+   row's `capability`). The file itself and its attachment bytes are never scanned (N2): only the characters the model is
+   about to read are. A `withhold` outcome replaces the preview with `WITHHELD`; a `redact` outcome keeps the filtered text.
+   For a group member the filter runs where the member's preview is loaded (one member at a time), before the member cap
+   clips it.
+2. **A guard `Replaced` text.** After `run_tool_result_hooks` at delivery, a `Replaced(text)` verdict has `text` run through
+   `apply` (same `rule_tool`) before `finish_member` applies it, exactly as `finish_call` does (8.1 step 5); `Withheld` and
+   `core_text` results are not scanned.
+
+Each is a distinct filter pass: counted, audited (9.3) and, for the activity hub, there is no `tool.finished` at delivery, so
+no flag is published. A rule scoped to tool `X` filters `X`'s preview and guard replacement and not `Y`'s. Because the
+prefiltered agent-run preview at ~4194 derives from the delivered content, it is derived from the result of these passes too.
+Rule changes do not touch stored rows (risk 399).
 
 ## 9. Visibility (D10)
 
@@ -410,7 +428,7 @@ no flag. `docs/ADMIN-API.md` "Activity" documents the field; a client that does 
 
 - `kubeclaw_tool_output_rule_hits_total{rule,action}`: one increment per (rule, filter pass) in which the rule hit, however
   many matches it had, and only for a rule applicable to the tool. A pass is one `apply` call: `finish_call` step 2, step 5,
-  one task-writer call, one launcher preview. Prefiltered calls and delivery count nothing.
+  one task-writer call, one launcher preview. Prefiltered calls and the delivery of stored result text count nothing; the two delivery passes (8.5) count.
 - `kubeclaw_tool_output_scan_overruns_total`: one per overrun or growth-bound withhold.
 - `kubeclaw_tool_output_rule_build_errors_total` (7.1).
 - `/metrics` is the admin listener's route (admin-only); rule names appear only there, in audit rows and in the admin API.
@@ -534,7 +552,13 @@ Integration (cargo, in-process with the fake runner and fake LLM: `crates/coordi
   `["*"]` filters both; a capability task row with NULL `origin_tool` is filtered only by `*`;
 - `rich: keep` leaves an image block on redact; `rich: drop` removes it (and the staged media is discarded, `passed` false);
   withhold drops it whatever `rich` is;
-- double filtering: delivery of an already filtered task result runs no scan and increments no counter; a hit increments
+- delivery (8.5): a Job whose spilled output file contains a matching string gives the model a follow-up turn whose preview
+  holds the marker and never the string (the stored file bytes are unchanged and `read`-able by the operator); a withhold
+  rule over the preview gives `WITHHELD`; the same for a group member's preview; a delivery-time `on_tool_result` guard whose
+  `replace` text contains a matching string is filtered before the model sees it, and its pass is counted and audited; a rule
+  scoped to `X` filters `X`'s preview and guard replacement and not `Y`'s; a spilled-file preview with no hit costs one scan
+  and nothing else;
+- double filtering: delivery of an already filtered task result runs no scan of its stored text and increments no counter; a hit increments
   `kubeclaw_tool_output_rule_hits_total` once per pass (one result with five matches of one rule counts once; a result hit
   by a rule at `finish_call` and again in a replaced guard text counts two passes);
 - snapshot: a rule PUT through the admin route applies to the very next tool call in the same process; a rule inserted
@@ -592,9 +616,9 @@ Docs:
 
 Risks (`PROJECT-STATE.md` section 4, a new subsection "From tool output defences, `docs/specs/2026-11-29-v2-tool-output-rules.md`"):
 
-- 398. **Files and non-text content are not scanned.** Images, audio, documents, attachments, resource blocks and a task's spilled output file are never matched; `rich: drop` can remove a rule-matched result's non-text blocks but a result with only non-text blocks never matches. The first 16 000 characters of a spilled output file that delivery gives the model are not filtered. A capability task whose row has no `origin_tool` is filtered only by `*` rules.
+- 398. **Files and non-text content are not scanned.** Images, audio, documents, attachments, resource blocks and a task's spilled output file are never matched; `rich: drop` can remove a rule-matched result's non-text blocks but a result with only non-text blocks never matches. The spilled file itself and its attachment bytes are never scanned; only the up-to-16 000-character preview that delivery gives the model is filtered, so the model can still be given the rest of the file through a tool that reads it. A capability task whose row has no `origin_tool` is filtered only by `*` rules.
 - 399. **Rules are not retroactive.** A rule applies to results produced after the snapshot refresh (at most 5 s after a write on another replica); stored results, conversation history, delivered task results and activity buffers keep what they held.
-- 400. **Guards never see redacted spans, and matching is literal.** `on_tool_result` guards see the result after the rules; a guard `replace` text is filtered again at `finish_call` but not at delivery. A match never spans two text blocks, nothing is normalised or decoded, and a tool that encodes, splits or paraphrases a secret defeats a rule.
+- 400. **Guards never see redacted spans, and matching is literal.** `on_tool_result` guards see the result after the rules; a guard `replace` text is filtered again before it is applied, at `finish_call` and at delivery. A match never spans two text blocks, nothing is normalised or decoded, and a tool that encodes, splits or paraphrases a secret defeats a rule.
 - 401. **Capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged.** Rules apply to tool results that reach a model or a task row; they are not applied to capability-authored notices, to `/mcp` service-mode responses, to blobs downloaded through the gateway or to the model's own replies (use `on_turn_reply` guards).
 - 402. **The foreground cap is a coordinator-side ceiling under the kubelet's.** A cap above the kubelet `containerLogMaxSize` (default 10 MiB) cannot be enforced for logs the kubelet already rotated; the background path keeps its own fixed 8 MiB cap and does not follow `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`; tools whose output legitimately exceeded the cap now fail.
 - 403. **Matcher values are stored and shown in plaintext.** A literal rule may be a secret; any reader of `admin:tool_output_rules` (and `admin:*`) and the database sees it. Audit rows, metrics and logs carry rule names only.
@@ -612,7 +636,7 @@ Where the approved decisions left a detail open (each is the option closest to t
   mapping applies to exited pods.
 - S3. **A transient log-read error fails the tool call, not the turn** (`tool_job_failed`, as the wait-for-exit failure does).
 - S4. **Marker and rule persistence.** The D7 marker is a new `task.result_filtered` column in migration 0088, written in the
-  completion statement; it is shown in the admin task view and read by no delivery code (delivery runs no rules).
+  completion statement; it is shown in the admin task view; delivery does not re-scan stored result text, which it knows was filtered at store time.
 - S5. **Rules run before the rewrite note** is prepended, so coordinator text is never filtered; guards then see the note
   and the filtered result.
 - S6. **Merged spans.** Overlapping or touching matches become one marker; the first span's rule supplies the label; markers
@@ -621,9 +645,10 @@ Where the approved decisions left a detail open (each is the option closest to t
   result the row is stored with `is_error = true` (status `failed`) and any `OUTPUT_RESULT_TEXT` replacement is ignored.
 - S8. **`passed` and rich.** A rule `redact` with `rich: keep` leaves the result "passed" for delivery forwarding and staged
   media; withhold or an effective `rich: drop` clears it. The metric outcome `withheld` includes rule withholds.
-- S9. **Delivery runs nothing.** A guard `Replaced` text at delivery is not re-filtered, and the spilled-file preview at delivery
-  is not scanned (N2, N6). If the approver wants either closed, it is a follow-up cycle (a delivery-time pass keyed on the
-  row's `result_filtered` marker would be the place).
+- S9. **Delivery runs rules only on the two texts it creates.** The spill preview (<= 16 000 characters) and a delivery-time
+  guard `Replaced` text are filtered with the task's tool name (S11); stored task result text is never re-scanned, which the
+  double-filter marker (D7/S4, `task.result_filtered`) and the delivery code's reading of the already-filtered content
+  guarantee. The spilled file and its bytes stay unscanned (N2).
 - S10. **Scan runs outside the agent-finish transaction.** `complete_attempt` filters once before opening its transaction and
   hands the filtered content to `complete_in_tx`, so a scan never holds row locks and a retry never rescans.
 - S11. **Agent and launcher tool names.** A background agent task is selected as `kubeclaw/start_agent`; a capability-started
