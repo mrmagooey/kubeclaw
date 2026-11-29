@@ -56,6 +56,8 @@ async fn start_on(
         state = state.with_max_concurrent_completions(n);
     }
     let state = Arc::new(state);
+    // An unwired gateway withholds every completion (fail closed); these tests are about the completion protocol, not the rules.
+    state.set_output_rules(kubeclaw_coordinator::output_rules::OutputRules::empty());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = router(state.clone());
