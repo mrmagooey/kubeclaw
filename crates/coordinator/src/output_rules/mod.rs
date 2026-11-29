@@ -19,6 +19,7 @@ use std::time::Duration;
 use kubeclaw_store::tool_output_rule::ToolOutputRule;
 use serde_json::Value;
 
+pub(crate) use self::apply::withheld_value;
 use self::engine::{Ctx, Hooks};
 use self::snapshot::Snapshot;
 
@@ -117,7 +118,7 @@ impl OutputRules {
     }
 
     /// A handle that withholds every result of every tool: what a path that was never wired to the real handle must use, so a wiring
-    /// bug fails closed (spec 7.6) instead of letting results through unfiltered.
+    /// bug fails closed instead of letting results through unfiltered.
     pub fn withhold_all() -> Arc<Self> {
         Self::with_snapshot(crate::config::DEFAULT_TOOL_OUTPUT_SCAN_BUDGET, Snapshot::withhold_all())
     }
@@ -163,9 +164,14 @@ impl OutputRules {
     /// Builds a snapshot from `rows` and installs it. Never fails: a rule that cannot compile becomes a synthetic withhold.
     pub fn install_rows(&self, rows: Vec<ToolOutputRule>) {
         let names: Vec<String> = rows.iter().map(|r| r.name.clone()).collect();
-        let generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-        let snap = Arc::new(snapshot::build(rows, generation));
-        *self.snap.write().unwrap_or_else(|p| p.into_inner()) = snap;
+        // Built outside the lock (compiling can take a while); the generation is taken inside the write guard so that two concurrent
+        // installs cannot leave the lower generation installed after the higher one.
+        let mut snap = snapshot::build(rows, 0);
+        {
+            let mut installed = self.snap.write().unwrap_or_else(|p| p.into_inner());
+            snap.generation = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+            *installed = Arc::new(snap);
+        }
         self.rule_hits.lock().unwrap_or_else(|p| p.into_inner()).retain(|name, _| names.contains(name));
     }
 

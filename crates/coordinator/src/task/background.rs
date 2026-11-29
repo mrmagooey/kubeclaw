@@ -693,7 +693,7 @@ async fn finish_reporting(
         }
     };
     for attempt in 0..=backoffs.len() {
-        match super::store_result::complete(pool, &writer, prepared.clone(), replacement.as_ref()).await
+        match super::store_result::complete(pool, &writer, &prepared, replacement.as_ref()).await
         {
             Ok(CompleteOutcome::Completed(done)) => {
                 audit_task(

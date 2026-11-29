@@ -601,6 +601,8 @@ async fn launcher_preview_is_filtered() {
     let rows = audit_rows(&pool).await;
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert!(rows[0].3.is_some(), "the pass ran inside the run: {rows:?}");
+    let audited: Option<Uuid> = sqlx::query_scalar("SELECT principal FROM authz_audit WHERE via = 'tool_output_rules'").fetch_one(&pool).await.unwrap();
+    assert_eq!(audited, Some(principal.0), "the audit row names the run's principal");
 }
 
 // ------------------------------------------------------------------------------------------------ delivery
@@ -675,6 +677,26 @@ async fn delivery_spill_preview_is_filtered() {
     assert!(model_text(&d, &row).contains("plain text only"));
     assert_eq!(d.rules.scan_counts().0, 1, "one RegexSet pass over the preview");
     assert_eq!(hits(&d.rules, "key"), 0);
+}
+
+#[tokio::test]
+async fn core_text_row_spill_preview_is_filtered_at_delivery() {
+    // A timed-out row's result is a fixed core text (never guarded), but a finished output file the job left is still previewed to the
+    // model: that preview is filtered like any other.
+    let secret_file = format!("{SECRET} then plain text\n");
+    let d = d_world(1, vec![key_rule(&["slow"])]).await;
+    let row = job_with_output(&d, secret_file.as_bytes()).await;
+    sqlx::query("UPDATE task SET status = 'timed_out', ended_at = now(), delivery_status = 'pending', next_attempt_at = now() WHERE id = $1")
+        .bind(row.id.0)
+        .execute(&d.pool)
+        .await
+        .unwrap();
+    let stored = task::get_task(&d.pool, row.id).await.unwrap().unwrap();
+    assert_eq!(stored.status, kubeclaw_store::task::TaskStatus::TimedOut, "positive control: a core-text row");
+    assert_eq!(tick(&d).await, vec![(row.id, DeliveryOutcome::Started)]);
+    let text = model_text(&d, &row);
+    assert!(text.contains(MARKER) && !text.contains(SECRET), "{text}");
+    assert_eq!(hits(&d.rules, "key"), 1);
 }
 
 /// A guard `ga` on `on_tool_result` answering `answer`; the follow-up runs on the returned deps.

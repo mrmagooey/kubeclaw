@@ -376,6 +376,60 @@ async fn invalid_stored_tools_withhold_what_they_name() {
 }
 
 #[tokio::test]
+async fn a_row_with_only_invalid_tools_applies_to_no_tool() {
+    let mut bad = lit("bad", "AAA", None);
+    bad.tools = vec![String::new()];
+    let rules = handle(vec![bad]);
+    for tool in [Some("any__tool"), None] {
+        let a = rules.apply(Value::String("AAA".into()), Shape::Plain, tool).await;
+        assert_eq!((a.filtered, a.value), (Filtered::None, Value::String("AAA".into())), "{tool:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_disabled_rule_among_enabled_literal_and_regex_rules_keeps_the_indexes_straight() {
+    let mut off_lit = lit("a_off_lit", "AAA", Some("Off"));
+    off_lit.enabled = false;
+    let mut off_re = re("c_off_re", "c+d", Some("Off"));
+    off_re.enabled = false;
+    let rules = handle(vec![off_lit, lit("b_lit", "BBB", Some("B")), off_re, re("d_re", "ee+", Some("E")), lit("e_lit", "FFF", None)]);
+    let a = plain(&rules, "AAA BBB ccd eee FFF").await;
+    assert_eq!(text(&a), "AAA [redacted: B] ccd [redacted: E] [redacted]");
+    let hits: Vec<_> = a.hits.iter().map(|h| h.rule.as_str()).collect();
+    assert_eq!(hits, ["b_lit", "d_re", "e_lit"]);
+}
+
+#[tokio::test]
+async fn a_synthetic_rule_beside_indexed_rules() {
+    let mut broken = lit("broken", "x", None);
+    broken.tools = vec!["only__this".into(), String::new()];
+    let rules = handle(vec![broken, lit("lit", "AAA", None), re("rx", "B+", None)]);
+    // The synthetic withhold hits any text of its tool; the indexed rules keep working on the others.
+    let a = rules.apply(Value::String("clean".into()), Shape::Plain, Some("only__this")).await;
+    assert_eq!((a.filtered, a.hits.iter().map(|h| h.rule.as_str()).collect::<Vec<_>>()), (Filtered::Withheld, vec!["broken"]));
+    let a = rules.apply(Value::String("AAA and BB".into()), Shape::Plain, Some("other")).await;
+    assert_eq!(a.value, Value::String("[redacted] and [redacted]".into()));
+    assert_eq!(a.hits.iter().map(|h| h.rule.as_str()).collect::<Vec<_>>(), ["lit", "rx"]);
+    // Empty text is never a hit, synthetic or not.
+    let a = rules.apply(Value::String(String::new()), Shape::Plain, Some("only__this")).await;
+    assert_eq!(a.filtered, Filtered::None);
+}
+
+#[tokio::test]
+async fn more_spans_than_the_cap_is_a_growth_overrun() {
+    let rules = OutputRules::with_budget(Duration::from_secs(60));
+    rules.install_rows(vec![lit("l", "a", None)]);
+    // One span per byte: one over the cap.
+    let a = rules.apply(Value::String("a".repeat((1 << 20) + 1)), Shape::Plain, Some("t")).await;
+    assert!(a.overrun);
+    assert_eq!((a.filtered, a.value), (Filtered::Withheld, Value::String(WITHHELD.into())));
+    // At the cap the scan still completes (and is within the growth bound: one marker replaces the merged run).
+    let a = rules.apply(Value::String("a".repeat(1 << 20)), Shape::Plain, Some("t")).await;
+    assert!(!a.overrun);
+    assert_eq!(a.value, Value::String("[redacted]".into()));
+}
+
+#[tokio::test]
 async fn an_unusable_regex_set_withholds_the_regex_rules_only() {
     let rules = handle(vec![re("bad", "(unclosed", None), lit("fine", "AAA", None)]);
     let a = rules.apply(Value::String("hello".into()), Shape::Plain, Some("t")).await;

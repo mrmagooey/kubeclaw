@@ -97,7 +97,8 @@ impl Snapshot {
 
 /// Splits a stored `tools` list: `(tools, ok)`. A `*` anywhere means every tool; entries that are not valid tool names (a NULL or
 /// empty element a direct INSERT slipped past the CHECK, a bad character, `*` mixed with names) make the rule invalid but their
-/// valid siblings still apply, so the synthetic withhold covers what the row names.
+/// valid siblings still apply, so the synthetic withhold covers what the row names. A row whose entries are ALL invalid therefore
+/// names no tool and applies to none; a row mixing `*` with names is `Tools::All` (and invalid, so it withholds every tool).
 fn parse_tools(stored: &[String]) -> (Tools, bool) {
     let mut ok = !stored.is_empty();
     let mut names = HashSet::new();

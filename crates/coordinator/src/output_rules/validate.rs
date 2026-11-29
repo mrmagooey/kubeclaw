@@ -197,7 +197,10 @@ pub fn compile_check_put(candidate: &[ToolOutputRule], putting: &str) -> Result<
     if compile_check(&others).is_err() {
         return Err(FieldError::new(
             "matcher.value",
-            format!("the stored rule set is already too large to compile without this rule (edited in the database?); {}", e.message),
+            format!(
+                "the stored rule set is already too large to compile without this rule (edited in the database?): DELETE rules until it fits (a PUT that only disables one can also be rejected); {}",
+                e.message
+            ),
         ));
     }
     Err(e)
@@ -383,7 +386,7 @@ mod tests {
         assert!(e.message.contains("(?-u:\\w)") && e.message.contains("disabling or deleting"), "{}", e.message);
         // A PUT into an already-too-large stored set says the PUT is not to blame.
         let again = compile_check_put(&big, "r0").unwrap_err();
-        assert!(again.message.contains("already too large"), "{}", again.message);
+        assert!(again.message.contains("already too large") && again.message.contains("DELETE rules"), "{}", again.message);
         let mut fits = big.clone();
         fits.truncate(1);
         assert!(compile_check_put(&fits, "r0").is_ok());

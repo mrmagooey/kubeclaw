@@ -3073,7 +3073,12 @@ async fn finish_call(
     let withheld = matches!(verdict, hooks::ToolResultVerdict::Withheld(_)) || filtered == crate::output_rules::Filtered::Withheld;
     let outcome = metrics::outcome_label(metrics::ToolPath::Dispatched { original_is_error, withheld });
     let passed = matches!(verdict, hooks::ToolResultVerdict::Pass) && filtered != crate::output_rules::Filtered::Withheld && !dropped_rich;
-    let result = hooks::apply_verdict(result, verdict);
+    let mut result = hooks::apply_verdict(result, verdict);
+    // Whenever the combined outcome is a withhold, what the model and the stored row get is the fixed withheld form, even when a
+    // guard answered `Replaced` over a result a rule had already withheld.
+    if filtered == crate::output_rules::Filtered::Withheld {
+        result = crate::output_rules::withheld_value(crate::output_rules::Shape::McpResult);
+    }
     if let Some(run) = agent_run {
         // D4: what `admin:agent_runs` shows is what the parent model was allowed to see: the text AFTER the rules and the guard's verdict.
         // Derived from a result both already filtered: no second scan (and no second count).

@@ -435,6 +435,24 @@ async fn guard_replace_after_a_rule_withhold_that_matches_is_withheld() {
 }
 
 #[tokio::test]
+async fn guard_replace_over_a_rule_withheld_result_keeps_the_fixed_text() {
+    // The rule withholds the raw result; the guard (shown the fixed text) answers `Replaced` with words of its own.
+    let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];
+    let withhold = rule("block", "literal", "sk-live-", "withhold", &["*"], None, "keep");
+    let replace = Some(json!({"kubeclaw/verdict": "replace"}));
+    let own = CallResult { content: json!([{"type": "text", "text": "guard words"}]), is_error: false };
+    let w = world(Router::new(script), vec![withhold], text_result(&format!("mail has {SECRET}"), false), Some((own, replace)), None).await;
+    let turn_id = turn(&w).await;
+    assert_eq!(guard_hits(&w), 1, "positive control: the guard ran");
+    assert_eq!(parent_saw(&w, 1, "c1"), (WITHHELD.to_string(), true));
+    let rows = tool_rows(&w).await;
+    assert!(rows.contains(WITHHELD) && !rows.contains("guard words"), "{rows}");
+    let e = finished(&w, &turn_id);
+    assert_eq!(e[0].3, Filtered::Withheld);
+    assert_eq!(e[0].4, WITHHELD);
+}
+
+#[tokio::test]
 async fn rule_does_not_change_the_typed_failure() {
     let run = |rows: Vec<ToolOutputRule>| async move {
         let script = vec![calls(&[("c1", "mail__peek", json!({}))]), text_turn("end")];

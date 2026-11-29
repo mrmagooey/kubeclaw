@@ -185,8 +185,7 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
     let mut failures = 0usize;
     for row in recovered.iter().filter(|r| r.mode == "background") {
         let Some(task_id) = row.task_id else { continue };
-        let content = json!([{"type": "text", "text": RESTART_TEXT}]);
-        if complete_task_once(deps, &row.profile, row.id, &content, true).await.is_none() {
+        if complete_task_once(deps, &row.profile, row.id, RESTART_TEXT).await.is_none() {
             failures += 1;
             tracing::error!(run = %row.id, task = %task_id, "could not complete the task of a recovered subagent run; the sweep retries it");
             if failures >= RECOVERY_MAX_FAILURES {
@@ -197,8 +196,7 @@ async fn recover_dead_runs(deps: &Arc<TurnDeps>) -> anyhow::Result<()> {
     }
     for open in agent_run::ended_runs_with_running_task(&deps.pool, deps.background.agent_lease(), RECOVERY_LIMIT).await? {
         let text = if open.recovered { RESTART_TEXT } else { RESULT_LOST_TEXT };
-        let content = json!([{"type": "text", "text": text}]);
-        match complete_task_once(deps, &open.profile, open.run_id, &content, true).await {
+        match complete_task_once(deps, &open.profile, open.run_id, text).await {
             Some(CompleteOutcome::Completed(_)) => tracing::warn!(run = %open.run_id, task = %open.task_id, "the task left running under an ended subagent run was completed by the sweep"),
             Some(_) => {}
             None => {
@@ -901,12 +899,12 @@ async fn complete_run(deps: &TurnDeps, end: &RunEnd<'_>) -> Completion {
 
 /// `complete_task` alone, ONE attempt bounded by `AGENT_ATTEMPT_TIMEOUT` and no backoff: recovery and its sweep complete a task whose run
 /// row another statement already ended, up to `RECOVERY_LIMIT` rows each, and run BEFORE `claim_pending`, so a failing database must not
-/// stall the pass. The sweep of the next pass is the retry. `None`: the attempt errored or timed out.
-async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, content: &Value, is_error: bool) -> Option<CompleteOutcome> {
-    // A fixed core text (RESTART_TEXT, RESULT_LOST_TEXT): no tool output, so nothing is scanned or counted.
+/// stall the pass. The sweep of the next pass is the retry. `None`: the attempt errored or timed out. `text` is one of the fixed core
+/// failure texts (a `&'static str`, so no tool output can reach the unscanned `Prepared::prefiltered`): nothing is scanned or counted.
+async fn complete_task_once(deps: &TurnDeps, profile: &str, run_id: Uuid, text: &'static str) -> Option<CompleteOutcome> {
     let writer = start_agent_writer(profile, run_id);
-    let prepared = store_result::Prepared::prefiltered(content.clone(), is_error);
-    let attempt = store_result::complete(&deps.pool, &writer, prepared, None);
+    let prepared = store_result::Prepared::prefiltered(json!([{"type": "text", "text": text}]), true);
+    let attempt = store_result::complete(&deps.pool, &writer, &prepared, None);
     match tokio::time::timeout(AGENT_ATTEMPT_TIMEOUT, attempt).await {
         Ok(Ok(done)) => {
             if let CompleteOutcome::Completed(row) = &done {
@@ -937,7 +935,7 @@ async fn end_stopped(deps: &TurnDeps, run_id: Uuid, owner: Uuid, status: RunStat
 
 /// A run that could not run: its task completes failed with `text` and its row ends `failed` (or `stopped_status` when the task ended
 /// first), in one transaction like any other completion.
-async fn end_failed(deps: &TurnDeps, run_id: Uuid, owner: Uuid, task_id: TaskId, profile: &str, text: &str, guard: &mut RunRowGuard) {
+async fn end_failed(deps: &TurnDeps, run_id: Uuid, owner: Uuid, task_id: TaskId, profile: &str, text: &'static str, guard: &mut RunRowGuard) {
     let content = json!([{"type": "text", "text": text}]);
     let spent = guard.current_counts();
     let ending = Ending { status: RunStatus::Failed, counts: &spent, preview: text };

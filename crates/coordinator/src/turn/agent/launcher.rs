@@ -203,7 +203,7 @@ impl TurnAgentLauncher {
         // `agent_run::finish` takes fixed core texts or '' only, and the guarded text goes through `store_result::set_preview`, which scans it), so a reader can see
         // the row `completed` with an empty preview for a moment, and a failed write below (logged) leaves it empty.
         let preview = super::guarded_preview_text(&block);
-        if let Err(error) = crate::task::store_result::set_preview(deps.turn_control.output_rules(), &deps.pool, Some(super::RUN_AGENT_TOOL), adm.run_id, None, &preview).await {
+        if let Err(error) = crate::task::store_result::set_preview(deps.turn_control.output_rules(), &deps.pool, Some(super::RUN_AGENT_TOOL), ctx.principal.0, adm.run_id, None, &preview).await {
             tracing::warn!(?error, run = %adm.run_id, "could not store the preview of a capability-started subagent run");
         }
         let is_error = block.get("isError").and_then(Value::as_bool).unwrap_or(true);

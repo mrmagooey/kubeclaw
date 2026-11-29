@@ -266,7 +266,7 @@ async fn a_put_into_an_already_uncompilable_set_says_so() {
         kubeclaw_store::tool_output_rule::put(&f.pool, &new_rule(&format!("r{i:03}"), &wide(i))).await.unwrap();
     }
     let (_, message) = field_error(f.put(&admin, "x1", &with("x1", json!({"matcher": {"kind": "regex", "value": "abc[0-9]"}}))).await).await;
-    assert!(message.contains("already too large"), "{message}");
+    assert!(message.contains("already too large") && message.contains("DELETE rules"), "{message}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

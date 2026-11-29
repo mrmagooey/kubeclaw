@@ -334,7 +334,7 @@ async fn complete_run(
     let prepared = crate::task::store_result::prepare(&state.output_rules(), &writer, &completion.content, completion.is_error)
         .await
         .map_err(internal("gateway task completion failed"))?;
-    let outcome = crate::task::store_result::complete(&state.pool, &writer, prepared, None)
+    let outcome = crate::task::store_result::complete(&state.pool, &writer, &prepared, None)
         .await
         .map_err(internal("gateway task completion failed"))?;
     match outcome {

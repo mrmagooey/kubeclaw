@@ -93,7 +93,7 @@ pub async fn prepare(rules: &OutputRules, w: &Writer, content: &Value, is_error:
 
 /// Stores the result; a withheld one ignores `output_replacement` (which would reintroduce text). The hit audit rows follow a
 /// `Completed` outcome, outside any transaction.
-pub async fn complete(pool: &PgPool, w: &Writer, p: Prepared, output_replacement: Option<&Value>) -> anyhow::Result<CompleteOutcome> {
+pub async fn complete(pool: &PgPool, w: &Writer, p: &Prepared, output_replacement: Option<&Value>) -> anyhow::Result<CompleteOutcome> {
     let replacement = if p.filtered == ResultFiltered::Withheld { None } else { output_replacement };
     let outcome = kubeclaw_store::task::complete_task_preferring_output(
         pool,
@@ -113,7 +113,7 @@ pub async fn complete(pool: &PgPool, w: &Writer, p: Prepared, output_replacement
             tool: w.tool.clone(),
             agent_run: None,
         };
-        record_hits(pool, &p, &subject).await;
+        record_hits(pool, p, &subject).await;
     }
     Ok(outcome)
 }
@@ -184,11 +184,13 @@ async fn insert_row(pool: &PgPool, subject: &AuditSubject, resource: &str, verdi
     }
 }
 
-/// Scans `text` as a plain string, stores it as the run's preview and audits the pass. `tool` names the rules' tool.
+/// Scans `text` as a plain string, stores it as the run's preview and audits the pass. `tool` names the rules' tool; `principal` is
+/// the run's principal (from the caller's context, for the audit rows).
 pub async fn set_preview(
     rules: &OutputRules,
     pool: &PgPool,
     tool: Option<&str>,
+    principal: Uuid,
     run: Uuid,
     owner: Option<(Uuid, i32)>,
     text: &str,
@@ -200,12 +202,6 @@ pub async fn set_preview(
     };
     let moved = kubeclaw_store::agent_run::set_result_preview(pool, run, owner, filtered_text).await?;
     if !applied.hits.is_empty() || applied.overrun {
-        let principal: Option<Uuid> = sqlx::query_scalar("SELECT principal FROM agent_run WHERE id = $1")
-            .bind(run)
-            .fetch_optional(pool)
-            .await
-            .ok()
-            .flatten();
         let p = Prepared {
             content: Value::Null,
             is_error: false,
@@ -214,7 +210,7 @@ pub async fn set_preview(
             overrun: applied.overrun,
             tool: tool.map(str::to_string),
         };
-        let subject = AuditSubject { principal, subject: format!("run:{run}"), tool: tool.map(str::to_string), agent_run: Some(run) };
+        let subject = AuditSubject { principal: Some(principal), subject: format!("run:{run}"), tool: tool.map(str::to_string), agent_run: Some(run) };
         record_hits(pool, &p, &subject).await;
     }
     Ok(moved)

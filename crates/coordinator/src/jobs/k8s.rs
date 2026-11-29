@@ -1478,7 +1478,8 @@ pub(crate) fn log_read_to_result(
 }
 
 /// A foreground tool Job's outcome from how its pod ended and its (capped) log read. An ordinary exit maps through
-/// `log_read_to_result` (too large, not UTF-8, gone, or `interpret_completion`); an eviction is ALWAYS an error carrying the
+/// `log_read_to_result` (too large, not UTF-8, gone, or `interpret_completion`), except that a non-zero OOM kill with an unusable
+/// read (oversized, 404, errored, not UTF-8) takes the OOM diagnosis, not the read's mapping; an eviction is ALWAYS an error carrying the
 /// kubelet's message, whatever the read did: the log's tail is kept only when the read succeeded within `cap`.
 fn foreground_result(exit: PodExit, read: Result<String, kube::Error>, cap: usize) -> anyhow::Result<JobResult> {
     match exit {
@@ -10637,6 +10638,7 @@ mod foreground_cap_tests {
         let oom = || PodExit::Exited { exit_code: 137, reason: Some(OOM_KILLED_REASON.into()) };
         let reads = [
             Ok("x".repeat(1001)),
+            Err(api_err(404)),
             Err(api_err(500)),
             Err(utf8_err({
                 let mut v = vec![b'x'; 1000];
