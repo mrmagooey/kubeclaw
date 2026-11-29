@@ -1752,6 +1752,27 @@ mod tests {
     }
 
     #[test]
+    fn retention_settings_map_each_variable_to_its_own_setting() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        for (var, v) in [
+            ("KUBECLAW_RETENTION_AUDIT_DAYS", "11"),
+            ("KUBECLAW_RETENTION_OUTBOX_DAYS", "22"),
+            ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", "33"),
+            ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", "44"),
+        ] {
+            std::env::set_var(var, v);
+        }
+        let c = CoordinatorConfig::from_env().unwrap();
+        let s = crate::retention::RetentionSettings::from_config(&c);
+        // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44 });
+        clear_all();
+    }
+
+    #[test]
     fn from_env_reads_the_proxy_url_and_a_bad_one_is_a_startup_error() {
         let _g = ENV_LOCK.lock().unwrap();
         clear_all();

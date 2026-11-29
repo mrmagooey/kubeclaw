@@ -1,7 +1,7 @@
 //! The retention pass (docs/specs/2026-11-29-v2-retention.md T7, T12): `run_pass` over a real database. The counters are
 //! process-global, so every test holds `LOCK` and asserts deltas.
 
-use kubeclaw_coordinator::retention::{deleted_total, run_pass, run_pass_with, RetentionSettings, CLASSES};
+use kubeclaw_coordinator::retention::{deleted_total, run_pass, run_pass_until, run_pass_with, PassOptions, RetentionSettings, CLASSES};
 use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
 use kubeclaw_store::attachment::insert_blob;
 use kubeclaw_store::conversation::{append_user_message_with_attachments, load_or_create_conversation};
@@ -284,4 +284,69 @@ async fn the_batch_cap_limits_a_pass_and_the_next_pass_continues() {
     let r = run_pass_with(&w.pool, &ALL, 2, 2).await;
     assert_eq!((r.deleted("lifecycle_outbox"), r.deleted("audit"), r.deleted("agent_run")), (3, 3, 3));
     assert_eq!(count(&w.pool, "SELECT count(*) FROM agent_run").await, 0);
+}
+
+/// Every class gets rows aged 10, 20, 40 and 60 days and its OWN setting, chosen so each keeps a different subset: a swapped or
+/// misrouted setting changes a count. (Both outbox classes share `outbox_days`.)
+#[tokio::test]
+async fn each_class_uses_its_own_setting() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    let s = RetentionSettings { audit_days: 15, outbox_days: 30, task_result_days: 50, agent_run_days: 5 };
+    let t = task_row(&w, "evt").await;
+    for age in [10, 20, 40, 60] {
+        audit(&w, 1, age).await;
+        lifecycle(&w, 1, age).await;
+        events(&w, t, 1, age).await;
+        undeliverable(&w, &format!("r-{age}"), age).await;
+        run(&w, "completed", age).await;
+    }
+    let report = run_pass(&w.pool, &s).await;
+    assert!(!report.failed(), "{report:?}");
+    let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
+    // audit >15d: 20,40,60 = 3; outboxes >30d: 40,60 = 2 each; task results >50d: 60 = 1; agent runs >5d: all 4; no orphan blobs.
+    assert_eq!(got, vec![3, 2, 2, 1, 4, 0]);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM principal_lifecycle_outbox").await, 2);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM task_event_outbox").await, 2);
+}
+
+#[tokio::test]
+async fn an_empty_or_short_audit_table_is_one_batch_not_the_whole_cap() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    let r = run_pass_with(&w.pool, &ALL, 5, 20).await;
+    assert_eq!(r.batches("audit"), 1, "empty table: {r:?}");
+    assert_eq!(r.batches("lifecycle_outbox"), 1);
+    assert_eq!(r.batches("agent_run"), 1);
+
+    audit(&w, 3, 60).await;
+    let r = run_pass_with(&w.pool, &ALL, 5, 20).await;
+    assert_eq!((r.deleted("audit"), r.batches("audit")), (3, 1), "fewer than one batch of old rows");
+
+    // Exactly one full batch of old rows: the second batch finds the table empty and ends it.
+    audit(&w, 5, 60).await;
+    let r = run_pass_with(&w.pool, &ALL, 5, 20).await;
+    assert_eq!((r.deleted("audit"), r.batches("audit")), (5, 2));
+}
+
+#[tokio::test]
+async fn a_pass_stops_early_when_asked_and_reports_it() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    audit(&w, 7, 60).await;
+    lifecycle(&w, 3, 60).await;
+    let opts = PassOptions { batch: 2, max_batches: 20, pause: Duration::ZERO };
+    // The first ask (before the audit class) says go; every later ask says stop.
+    let asked = std::sync::atomic::AtomicU32::new(0);
+    let stop = || asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+    let r = run_pass_until(&w.pool, &ALL, opts, &stop).await;
+    assert!(r.stopped);
+    assert_eq!((r.deleted("audit"), r.batches("audit")), (2, 1), "one batch, then stopped before the next");
+    assert_eq!(r.batches("lifecycle_outbox"), 0, "the later classes did not run");
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM authz_audit").await, 5);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM principal_lifecycle_outbox").await, 3);
+
+    let r = run_pass_until(&w.pool, &ALL, opts, &|| false).await;
+    assert!(!r.stopped);
+    assert_eq!((r.deleted("audit"), r.deleted("lifecycle_outbox")), (5, 3));
 }
