@@ -2787,8 +2787,20 @@ mod tests {
             let at = main_src.find(later).unwrap_or_else(|| panic!("main lost: {later}"));
             assert!(load < at, "OutputRules::load( must come before {later}");
         }
-        for needle in [".with_output_rules(", "spawn_refresher("] {
-            assert!(main_src.contains(needle), "main lost: {needle}");
+        assert!(main_src.contains("spawn_refresher("), "main lost: spawn_refresher(");
+        // Each of the three sites that hand the handle on is pinned on its own and must precede the first listener or gateway start.
+        let first_serve = ["serve_gateway(", "supervise_gateway(", "TcpListener::bind("]
+            .iter()
+            .filter_map(|n| main_src.find(n))
+            .min()
+            .expect("main lost: the gateway listener");
+        for site in [
+            "TurnControl::from_config(&config).with_output_rules(",
+            "BackgroundJobs::new(config.background.clone()).with_output_rules(",
+            "gateway_state.set_output_rules(",
+        ] {
+            let at = main_src.find(site).unwrap_or_else(|| panic!("main lost: {site}"));
+            assert!(at < first_serve, "{site} must come before the first listener or gateway start");
         }
     }
 

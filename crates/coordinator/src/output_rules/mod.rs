@@ -116,9 +116,19 @@ impl OutputRules {
         Self::with_budget(crate::config::DEFAULT_TOOL_OUTPUT_SCAN_BUDGET)
     }
 
+    /// A handle that withholds every result of every tool: what a path that was never wired to the real handle must use, so a wiring
+    /// bug fails closed (spec 7.6) instead of letting results through unfiltered.
+    pub fn withhold_all() -> Arc<Self> {
+        Self::with_snapshot(crate::config::DEFAULT_TOOL_OUTPUT_SCAN_BUDGET, Snapshot::withhold_all())
+    }
+
     pub fn with_budget(budget: Duration) -> Arc<Self> {
+        Self::with_snapshot(budget, Snapshot::empty())
+    }
+
+    fn with_snapshot(budget: Duration, snap: Snapshot) -> Arc<Self> {
         Arc::new(OutputRules {
-            snap: RwLock::new(Arc::new(Snapshot::empty())),
+            snap: RwLock::new(Arc::new(snap)),
             budget,
             slots: Arc::new(tokio::sync::Semaphore::new(scan_slots())),
             reload_lock: tokio::sync::Mutex::new(()),

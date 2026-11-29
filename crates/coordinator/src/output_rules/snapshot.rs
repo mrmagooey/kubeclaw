@@ -78,6 +78,23 @@ impl Snapshot {
     }
 }
 
+impl Snapshot {
+    /// One synthetic withhold rule over every tool: what an unwired handle uses so that a missing wiring fails closed.
+    pub(crate) fn withhold_all() -> Snapshot {
+        let mut snap = Snapshot::empty();
+        snap.rules.push(CompiledRule {
+            name: String::new(),
+            withhold: true,
+            drop_rich: false,
+            marker: marker(&None),
+            tools: Tools::All,
+            source: Source::Any,
+        });
+        snap.any_rules.push(0);
+        snap
+    }
+}
+
 /// Splits a stored `tools` list: `(tools, ok)`. A `*` anywhere means every tool; entries that are not valid tool names (a NULL or
 /// empty element a direct INSERT slipped past the CHECK, a bad character, `*` mixed with names) make the rule invalid but their
 /// valid siblings still apply, so the synthetic withhold covers what the row names.

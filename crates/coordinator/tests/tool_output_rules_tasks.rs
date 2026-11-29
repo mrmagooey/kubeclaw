@@ -337,6 +337,33 @@ async fn capability_task_uses_origin_tool_name() {
     assert_eq!(stored(&gw.pool, none.id.0).await.4, "redacted");
 }
 
+/// A gateway that was never given the rules handle fails closed: the completion is stored as the fixed withheld text.
+#[tokio::test]
+async fn unwired_gateway_withholds_every_completion() {
+    let gw = gw_world(None).await;
+    let t = cap_task(&gw, "scan-1", Some("scan")).await;
+    assert_eq!(gw_complete(&gw, "scan-1", "harmless words").await, 202);
+    let s = stored(&gw.pool, t.id.0).await;
+    assert_eq!((s.2.as_str(), s.4.as_str()), (WITHHELD, "withheld"), "{s:?}");
+}
+
+#[tokio::test]
+#[should_panic(expected = "already set")]
+async fn a_second_set_output_rules_panics() {
+    let pool = PgPool::connect_lazy("postgres://u:p@127.0.0.1:1/x").unwrap();
+    let state = GatewayState::try_new(
+        pool.clone(),
+        Arc::new(SqlPolicyEngine::new(pool)),
+        Some(KeyRing::generate("k1")),
+        Arc::new(LiveTurns::default()),
+        GatewayConfig::from_lookup(|_| None).unwrap().with_default_model("m"),
+        "http://127.0.0.1:1",
+    )
+    .unwrap();
+    state.set_output_rules(OutputRules::empty());
+    state.set_output_rules(OutputRules::empty());
+}
+
 #[tokio::test]
 async fn withhold_ignores_output_replacement() {
     let d = d_world(1, vec![rule("block", "literal", "too large", "withhold", &["slow"], None)]).await;

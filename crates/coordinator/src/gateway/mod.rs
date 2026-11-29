@@ -437,14 +437,27 @@ impl GatewayState {
         self.activity.get()
     }
 
-    /// Sets the tool output rules once; a second call is ignored.
+    /// Sets the tool output rules once. A second call is a startup bug and panics: the first handle would silently stay in use.
     pub fn set_output_rules(&self, rules: Arc<crate::output_rules::OutputRules>) {
-        let _ = self.output_rules.set(rules);
+        assert!(self.output_rules.set(rules).is_ok(), "the gateway's tool output rules were already set");
     }
 
-    /// The rules handle; the empty one (no rules) when none was set.
+    /// The rules handle. Unset is a wiring bug: outside unit tests it is logged and every result is withheld (fail closed); the
+    /// empty handle (no rules) is only for unit tests of this crate.
     pub(crate) fn output_rules(&self) -> Arc<crate::output_rules::OutputRules> {
-        self.output_rules.get().cloned().unwrap_or_else(crate::output_rules::OutputRules::empty)
+        if let Some(rules) = self.output_rules.get() {
+            return rules.clone();
+        }
+        #[cfg(test)]
+        {
+            crate::output_rules::OutputRules::empty()
+        }
+        #[cfg(not(test))]
+        {
+            static FAIL_CLOSED: std::sync::OnceLock<Arc<crate::output_rules::OutputRules>> = std::sync::OnceLock::new();
+            tracing::error!("the gateway has no tool output rules handle (startup wiring bug); every task result is withheld");
+            FAIL_CLOSED.get_or_init(crate::output_rules::OutputRules::withhold_all).clone()
+        }
     }
 
     /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
