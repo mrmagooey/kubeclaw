@@ -146,8 +146,8 @@ pub async fn mark_gave_up(
 }
 
 /// Backlog gauges' read: pending = neither delivered nor given up (a leased row still counts), the oldest pending age from `occurred_at`,
-/// and the given-up count. One statement; the pending subset is served by the `principal_lifecycle_outbox_pending` partial index. NOTE no index serves
-/// `gave_up_at IS NOT NULL` (delivered and given-up rows are never pruned), so that count scans the table.
+/// and the given-up count. One statement; the pending subset is served by the `principal_lifecycle_outbox_pending` partial index. The given-up count is served by the
+/// `principal_lifecycle_outbox_gave_up` partial index (migration 0089; delivered and given-up rows are never pruned).
 pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
     let (pending, oldest, gave_up): (i64, Option<f64>, i64) = sqlx::query_as(
         "SELECT p.n, p.oldest, (SELECT count(*) FROM principal_lifecycle_outbox WHERE gave_up_at IS NOT NULL) \
