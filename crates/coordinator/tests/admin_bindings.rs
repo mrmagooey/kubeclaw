@@ -864,10 +864,9 @@ async fn deleting_a_binding_with_an_invalid_subject_kind_returns_400_through_the
 /// write routes) succeeds. DELETE runs last since it consumes the fixture
 /// row.
 ///
-/// Mutation-verified directly against the handlers: temporarily removing
-/// the `require_admin_grant` call from `create_binding_route` and,
-/// separately, from `delete_binding_route`, each made this test fail (see
-/// the implementation report).
+/// Mutation this guards against: changing the `Access::Grant` resource of the
+/// `POST` or `DELETE /admin/bindings` entry in the admin access table
+/// (`admin::route_table()`, router registration) to a different kind.
 #[tokio::test]
 async fn each_of_the_three_binding_routes_requires_admin_roles_not_a_different_kind() {
     let (pool, _c) = test_pool().await;
@@ -1247,7 +1246,7 @@ async fn a_refused_binding_create_with_a_newline_in_the_subject_cannot_forge_a_s
 /// had a warn-line regression test
 /// (`tests/admin_roles.rs::a_refused_put_emits_a_structured_escalation_guard_warn_line_naming_the_missing_grant`).
 /// Table-driven across all seven: for each, an "admin-kind-only" actor
-/// (holding only the route's own `require_admin_grant` resource --
+/// (holding only the route's own access-table grant resource --
 /// `admin:roles` or `admin:users` -- never the specific permission that
 /// makes it a ceiling) is refused (403) attempting to act on a target that
 /// DOES carry that permission, and emits EXACTLY ONE

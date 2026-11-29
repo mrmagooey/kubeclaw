@@ -85,7 +85,7 @@ pub(crate) fn not_dominated(actor: &PermissionSet, target: &PermissionSet) -> Op
 /// trace. Before this, the 403s from `not_dominated`/`NotDominated` in role
 /// PUT/DELETE, binding create/delete, set-password, and identity
 /// link/unlink emitted no log line at all -- `authz_audit` only records the
-/// coarse per-kind `require_admin_grant` allow (did the actor hold
+/// coarse per-route `admin:<resource>` grant allow (the access middleware's) (did the actor hold
 /// `admin:roles`/`admin:users`?), which says nothing about a refused
 /// escalation ATTEMPT. This is the one place that warning is written, so
 /// every one of those six call sites goes through it instead of each

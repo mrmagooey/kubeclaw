@@ -5,21 +5,19 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_policy::Verb;
 use kubeclaw_proto::{validate, SchemaKind};
 use kubeclaw_store::sandbox::{self, SandboxManifest, SandboxPutOutcome};
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::access::Authed;
+use super::{AdminState};
 use super::AdminJson;
 
-const RESOURCE: &str = "admin:sandboxes";
 
 /// Shells, interpreters and program runners: an allowlist holding one is effectively arbitrary code (S5). Matched on the entry's
 /// basename. Best-effort only: any program in the image can run others (find, sed, git and so on), so this list narrows the obvious
@@ -482,13 +480,10 @@ pub fn sandbox_warnings(
 
 pub async fn put_sandbox_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
-
     // Cheap body validation first; the services query is only needed to resolve credentials.
     precheck_sandbox(&body)?;
     let has_credentials = body.get("credentials").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty());
@@ -548,11 +543,9 @@ pub async fn put_sandbox_route(
 
 pub async fn get_sandbox_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<SandboxManifest>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     sandbox::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -562,11 +555,9 @@ pub async fn get_sandbox_route(
 
 pub async fn list_sandboxes_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<SandboxManifest>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let page = page.resolve()?;
     let all = sandbox::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     Ok(Json(Page::from_all(all, &page, |s| vec![s.name.clone()])))
@@ -574,11 +565,9 @@ pub async fn list_sandboxes_route(
 
 pub async fn delete_sandbox_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     let deleted = sandbox::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
     if deleted {
         tracing::info!(admin = %principal.0, kind = "sandbox", name = %name, action = "delete", "admin sandbox delete");

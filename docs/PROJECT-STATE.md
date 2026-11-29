@@ -122,11 +122,13 @@ Plus a follow-up that shaped the whole security design:
 | **Subagents** | Coordinator-run agent loops: `kubeclaw/run_agent` (foreground, parallel-eligible, the report is the tool result) and `kubeclaw/start_agent` (background, a task with source `agent`, delivered by the follow-up path and joinable with `kubeclaw/join_tasks`); operator profiles (`agent_profile`, at most 20, seeded `general`) with `admin:agent_profiles`, `admin:agent_runs` and `kubeclaw-admin agent-profile` / `agent-run`; the `agent:<name>` resource, `agent_run` quota kind and `agent_run` rows with lineage (`authz_audit.agent_run_id`, `_meta["kubeclaw/agent_run_id"]`, `turn_kind: "agent_run"` in the two tool-hook schemas); fixed texts `agent profile not available`, `subagent limit reached for this turn`, `too many subagents are running; try later`; `KUBECLAW_AGENT_MAX_PER_TURN` (8), `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (3600), `KUBECLAW_AGENT_MAX_BACKGROUND` (50); migrations `0072_agent.sql` and `0073_agent_hardening.sql` (chain depth, `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (3), per-model windows `KUBECLAW_MODEL_CONTEXT_WINDOWS`, guarded previews, run lineage on gateway calls, parallel inner calls; spec `docs/specs/2026-11-23-v2-subagent-hardening.md`); typed failures `agent_failed`, `agent_timed_out`; e2e `subagents`. Spec `docs/specs/2026-11-21-v2-subagents.md`, plan `docs/plans/2026-11-21-v2-subagents.md`. Merged to `main` 2026-11-22 (branch `feat/subagents`). Closes the core half of scenario #3. |
 | **Tool output defences** | Operator-managed tool output rules (redact or withhold literal or regex matches, `admin:tool_output_rules`, `/admin/tool-output-rules`, `kubeclaw-admin` CLI), applied at every tool-result path, a foreground output cap `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, audit rows and action-only metrics (`docs/specs/2026-11-29-v2-tool-output-rules.md`) | **Implemented on branch `feat/tool-output-rules`, NOT merged** (gate pending: `tool_output_rules` and the files mapped from the changed paths) |
 | **Runtime visibility** | Metrics for the turn loop and LLM calls, the Postgres pool, the background loops (alive, last success, pass results) and the six outbox backlogs; `KUBECLAW_DB_MAX_CONNECTIONS`; a database-aware `/readyz` readiness probe on 9001; opt-in broker metrics (`KUBECLAW_BROKER_METRICS_BIND`, `broker-metrics-ingress`) (`docs/specs/2026-11-29-v2-runtime-visibility.md`; INSTALL "Metrics"). Addresses the thin-metrics, shallow-readiness and fixed-pool gaps; no numbered risk covered them | **Implemented on branch `feat/runtime-visibility`, NOT merged** (gate pending: `runtime_visibility`, `install_render` and the files mapped from the changed paths) |
+| **Central admin authorization** | The admin listener's routes are declared in one access table (`kubeclaw_coordinator::admin::route_table()`, `admin/access.rs`: `Public`, `Authenticated` (optionally handler-enforced) or `Grant`) and one middleware authenticates and authorizes before any handler runs, so a route cannot exist without an access entry. Ordering change: on grant-gated routes 401/403 now precede body and query validation, and `/v1/approvals*` answers an unauthenticated malformed request 401; no change to who may do what. `docs_admin_api.rs` now checks ADMIN-API.md headings against the table in both directions (`docs/specs/2026-11-29-v2-central-admin-authz.md`) | **Implemented on branch `feat/central-admin-authz`, NOT merged** (programme/arch-review; gate pending: `admin_access_table`, `docs_admin_api` and the admin e2e files mapped from `crates/coordinator/src/admin/*`) |
 
 ### Current numbers
 
 - **Tool output defences (`docs/specs/2026-11-29-v2-tool-output-rules.md`, branch `feat/tool-output-rules`, not yet merged):** highest migration `0088` (`tool_output_rule`, `task.result_filtered`); highest accepted risk 404 (next is 405); highest admin resource list gains `admin:tool_output_rules`. Gate numbers are recorded by the merge, not here.
 - **Runtime visibility (`docs/specs/2026-11-29-v2-runtime-visibility.md`, branch `feat/runtime-visibility`, not yet merged):** highest migration `0089` (`outbox_gave_up` index; no table change); no proto change; no new numbered risk. Gate numbers are recorded by the merge, not here.
+- **Central admin authorization (`docs/specs/2026-11-29-v2-central-admin-authz.md`, branch `feat/central-admin-authz`, not yet merged):** no migration, no proto change, no new numbered risk. Gate numbers are recorded by the merge, not here.
 
 - **Latest merged gate (forgejo issues #1-#49, v2 @ `f6a5a52c`, 2026-10-14): 3692 workspace tests passed, 0 failed, 2 ignored; full e2e run green** after 4 test-only harness fixes (see the §2 row). The bullets below are historical.
 
@@ -1007,7 +1009,7 @@ no escalation guard -- but it IS gated behind its own admin grant, same as
 every other `admin:*` route, since a read here exposes other principals'
 activity, unlike a config-only list route.
 
-Worth knowing, not a risk: `require_admin_grant`'s own grant check is
+Worth knowing, not a risk: the access middleware's grant check is
 itself an `authorize()` call, so every `GET /admin/audit/authz` request
 writes one `resource = "admin:audit"` row before it reads anything back --
 the audit surface observes itself. This is not new to this task (every
@@ -1042,12 +1044,12 @@ dominance. Local login and the admin OIDC authenticator both refuse a
 disabled account (same generic failure a wrong password/an unresolvable
 credential already gets -- no new enumeration oracle); an admin session
 already issued to a since-disabled principal dies on its next use
-(`authenticated_principal` checks status on every lookup, not a
+(`authenticated_principal_with_kind` checks status on every lookup, not a
 session-sweep on disable), and re-`enable`ing the same principal does NOT
 resurrect that pre-disable session (fix round 2, code-quality review):
 `"user".status_changed_at` (migration `0022_user_status_changed_at.sql`)
 is stamped in the same `UPDATE` as every status transition, disable or
-enable either way, and `authenticated_principal` refuses any session
+enable either way, and `authenticated_principal_with_kind` refuses any session
 whose own `issued_at` predates it -- DB-anchored rather than an in-memory
 `SessionStore` sweep, because a sweep would only ever reach whichever
 coordinator replica served the disable request, not every replica holding

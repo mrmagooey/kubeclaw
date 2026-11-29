@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::audit::insert_identity_audit;
 use kubeclaw_store::identity::{self, RelinkEntry};
@@ -15,10 +15,9 @@ use serde_json::{json, Value};
 use super::error::AdminError;
 use super::escalation;
 use super::pagination::{exactly, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:users";
 
 #[derive(Deserialize)]
 pub(crate) struct ListIdentitiesQuery {
@@ -30,12 +29,10 @@ pub(crate) struct ListIdentitiesQuery {
 /// filters; bad input is a JSON 400.
 pub async fn list_identities_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListIdentitiesQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<RelinkEntry>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let after = exactly::<2>(&page.after)?.map(|[p, s]| (p.clone(), s.clone()));
     let provider = q.instance.map(|i| format!("channel:{i}"));
@@ -59,11 +56,9 @@ pub async fn list_identities_route(
 /// `GET /admin/identities/:provider/:subject`: one identity link (both segments percent-encoded). 404 when unlinked.
 pub async fn get_identity_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path((provider, subject)): Path<(String, String)>,
 ) -> Result<Json<RelinkEntry>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     identity::get_identity(&state.pool, &provider, &subject)
         .await
         .map_err(|_| AdminError::internal())?
@@ -80,11 +75,9 @@ pub(crate) struct ClearRelinkRequest {
 /// Clears `needs_relink` for one identity or a whole instance (fingerprints are kept) and writes ONE audit row.
 pub async fn clear_relink_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(req): AdminJson<ClearRelinkRequest>,
 ) -> Result<Json<Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let provider = format!("channel:{}", req.instance);
     // A10: re-trusting a device identity is at least as sensitive as unlinking it. The actor must dominate every
     // affected owner (unfiltered lookup: the rows are flagged). Bulk: one non-dominated owner refuses the whole call.

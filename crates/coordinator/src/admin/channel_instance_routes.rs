@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, SchemaKind};
@@ -22,11 +22,10 @@ use kubeclaw_store::{GroupPolicy, OutputSettings, PrincipalId, ToolLevel};
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 use crate::turn::system_prompt::system_prompt_problem;
-use kubeclaw_policy::Verb;
 
-const GRANT: &str = "admin:channel_instances";
 
 const MEMBERS_WARNING: &str = "group_policy is members: in group conversations each sender's tool output is visible to every member of the group";
 
@@ -414,13 +413,10 @@ async fn stored_with_credential(
 
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let (
         type_,
         config,
@@ -595,11 +591,9 @@ pub async fn put_channel_instance_route(
 
 pub async fn get_channel_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<ChannelInstance>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -609,11 +603,9 @@ pub async fn get_channel_instance_route(
 
 pub async fn list_channel_instances_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<ChannelInstance>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let instances = registry::list_channel_instances(&state.pool)
         .await
@@ -630,12 +622,9 @@ pub async fn list_channel_instances_route(
 /// `bool`/`ScheduleInUse`, never the type, and it's gone once the row is.
 pub async fn delete_channel_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -677,12 +666,9 @@ pub async fn delete_channel_instance_route(
 /// log line, never on the response.
 pub async fn rotate_channel_instance_credential_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?

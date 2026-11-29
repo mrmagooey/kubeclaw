@@ -1212,3 +1212,59 @@ async fn a_put_racing_a_class_delete_answers_with_the_volume_error_shape() {
         f.delete("/admin/volumes/scratch").await;
     }
 }
+
+/// The `authz_audit` rows (resource, verb, verdict) of `username`, oldest first.
+async fn audit_of(pool: &PgPool, username: &str) -> Vec<(String, String, String)> {
+    sqlx::query_as(
+        r#"SELECT a.resource, a.verb, a.verdict FROM authz_audit a JOIN "user" u ON u.id = a.principal WHERE u.username = $1 ORDER BY a.id"#,
+    )
+    .bind(username)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+/// The second check (`volume_routes::may_add_classes`) after the middleware's primary grant: it never refuses by itself, it decides
+/// whether new classes may be added, and the store then answers 403 `admin:volumes`. Each decision is one audit row after the
+/// primary allow row; a manifest without volumes makes no second check.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_volume_second_check_writes_its_own_audit_row_after_the_primary_allow() {
+    let f = Fixture::new().await;
+    f.seed_classes().await;
+    let row = |r: &str, v: &str| (r.to_string(), "admin".to_string(), v.to_string());
+    let one = serde_json::json!([{"class": "scratch", "path": "/data"}]);
+
+    async fn put(f: &Fixture, kind: &str, token: &str, name: &str, vols: serde_json::Value) -> (u16, serde_json::Value) {
+        if kind == "tool" {
+            f.put_tool(token, &tool_json(name, vols)).await
+        } else {
+            f.put_box(token, &box_json(name, vols)).await
+        }
+    }
+    for (kind, primary) in [("tool", "admin:tools"), ("box", "admin:sandboxes")] {
+        // No volumes: only the primary row.
+        let before = audit_of(&f.pool, "tools").await.len();
+        let (s, v) = put(&f, kind, &f.tools_token, "novol", serde_json::json!([])).await;
+        assert_eq!(s, 201, "{kind}: {v}");
+        let rows = audit_of(&f.pool, "tools").await;
+        assert_eq!(&rows[before..], [row(primary, "allow")], "{kind}: no second check without volume classes");
+
+        // New class, primary grant only: primary allow, then the admin:volumes deny; the store refuses with 403.
+        let before = audit_of(&f.pool, "tools").await.len();
+        let (s, v) = put(&f, kind, &f.tools_token, "withvol", one.clone()).await;
+        assert_eq!(
+            (s, v["required_permission"].as_str(), v["required_verb"].as_str()),
+            (403, Some("admin:volumes"), Some("admin")),
+            "{kind}: {v}"
+        );
+        let rows = audit_of(&f.pool, "tools").await;
+        assert_eq!(&rows[before..], [row(primary, "allow"), row("admin:volumes", "deny")], "{kind}");
+
+        // The same manifest from a holder of both grants: allow, allow, stored.
+        let before = audit_of(&f.pool, "admin").await.len();
+        let (s, v) = put(&f, kind, &f.token, "withvol", one.clone()).await;
+        assert_eq!(s, 201, "{kind}: {v}");
+        let rows = audit_of(&f.pool, "admin").await;
+        assert_eq!(&rows[before..], [row(primary, "allow"), row("admin:volumes", "allow")], "{kind}");
+    }
+}

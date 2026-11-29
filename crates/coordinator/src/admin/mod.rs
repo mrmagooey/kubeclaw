@@ -8,7 +8,6 @@
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -21,9 +20,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use self::access::{Access, AdminRoutes, Authed};
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
+pub mod access;
+pub use access::RouteSpec;
 mod agent_routes;
 mod api_key_routes;
 pub mod activity_api;
@@ -42,7 +44,7 @@ pub(crate) use channel_token_routes::{
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
-mod grants;
+pub mod grants;
 mod group_routes;
 mod identity_routes;
 mod login_limiter;
@@ -223,7 +225,7 @@ struct Session {
     /// Postgres `TIMESTAMPTZ`, so a second, wall-clock timestamp is needed
     /// to compare against `"user".status_changed_at`. This is the field
     /// that makes `enable` not silently resurrect a session issued before
-    /// the principal was disabled: `authenticated_principal` refuses any
+    /// the principal was disabled: `authenticated_principal_with_kind` refuses any
     /// session whose `issued_at` predates the principal's most recent
     /// status transition, disable or enable either way.
     ///
@@ -269,7 +271,7 @@ impl SessionStore {
     /// than the coordinator's wall clock -- see `Session::issued_at`'s doc
     /// comment for why. One extra query per login only: `/authenticate` is
     /// a rare, human-driven operation, never the hot per-request lookup
-    /// path (`authenticated_principal`, which does its own separate query
+    /// path (`authenticated_principal_with_kind`, which does its own separate query
     /// already and does not go through this function at all). Fails
     /// closed on a DB error -- `?` propagates before any session is
     /// created, so a DB outage refuses login rather than issuing a session
@@ -579,13 +581,29 @@ impl AdminState {
     }
 }
 
+/// The long-lived event stream routes, merged outside the request timeout.
+fn stream_routes() -> AdminRoutes {
+    approval_api::stream_routes().merge(activity_api::stream_routes())
+}
+
+/// The specs of every route the admin listener serves (needs no state).
+pub fn route_table() -> Vec<access::RouteSpec> {
+    let mut specs = router_routes().finish().1;
+    specs.extend(stream_routes().finish().1);
+    specs
+}
+
 pub fn router(state: Arc<AdminState>) -> Router {
     let request_timeout = state.request_timeout;
+    let table = access::AccessTable::new(&route_table());
+    let enforce_state = access::EnforceState { state: state.clone(), table };
+    let layer = || axum::middleware::from_fn_with_state(enforce_state.clone(), access::enforce);
     // The event stream is long-lived by design, so it is merged outside the whole-request timeout.
-    let streams = approval_api::stream_routes()
-        .merge(activity_api::stream_routes())
-        .with_state(state.clone());
+    let streams = stream_routes().finish().0.route_layer(layer()).with_state(state.clone());
     router_routes()
+        .finish()
+        .0
+        .route_layer(layer())
         .layer(axum::middleware::from_fn_with_state(
             request_timeout,
             crate::net::request_timeout_layer,
@@ -595,269 +613,132 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .merge(crate::net::healthz_router())
 }
 
-fn router_routes() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/authenticate", post(authenticate))
-        .route("/admin/logout", post(logout))
-        .route(
-            "/admin/users",
-            get(list_users).post(user_routes::create_user_route),
-        )
-        .route("/admin/users/:username", get(user_routes::get_user_route))
-        .route(
-            "/admin/users/:username/password",
-            post(user_routes::set_password_route),
-        )
-        .route(
-            "/admin/users/:username/disable",
-            post(user_routes::disable_user_route),
-        )
-        .route(
-            "/admin/users/:username/erase",
-            post(user_routes::erase_user_route),
-        )
-        .route(
-            "/admin/users/:username/enable",
-            post(user_routes::enable_user_route),
-        )
-        .route(
-            "/admin/users/:username/approve",
-            post(user_routes::approve_user_route),
-        )
-        .route(
-            "/admin/users/:username/api-keys",
-            get(api_key_routes::list_api_keys_route).post(api_key_routes::create_api_key_route),
-        )
-        .route(
-            "/admin/users/:username/api-keys/:id",
-            get(api_key_routes::get_api_key_route).delete(api_key_routes::revoke_api_key_route),
-        )
-        .route(
-            "/admin/registration",
-            get(registration_routes::get_registration_route)
-                .put(registration_routes::put_registration_route),
-        )
+/// Any valid credential and nothing else (`logout`, `whoami`).
+const AUTHED: Access = Access::Authenticated { handler_enforced: None };
+
+/// The self-service API-key routes: the caller is the key's owner, or holds `admin:users` with the route's verb (the handler checks
+/// this after loading the target user).
+const SELF_OR_ADMIN_KEYS: Access = Access::Authenticated {
+    handler_enforced: Some("self, or admin:users with the route's verb"),
+};
+
+/// The main (request-timeout-bounded) routes: the admin REST surface plus the approvals and activity list/get routes.
+fn router_routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .post("/authenticate", authenticate, Access::Public)
+        .post("/admin/logout", logout, AUTHED)
+        .get("/admin/users", list_users, Access::read("admin:users"))
+        .post("/admin/users", user_routes::create_user_route, Access::admin("admin:users"))
+        .get("/admin/users/:username", user_routes::get_user_route, Access::read("admin:users"))
+        .post("/admin/users/:username/password", user_routes::set_password_route, Access::admin("admin:users"))
+        .post("/admin/users/:username/disable", user_routes::disable_user_route, Access::admin("admin:users"))
+        .post("/admin/users/:username/erase", user_routes::erase_user_route, Access::admin("admin:users"))
+        .post("/admin/users/:username/enable", user_routes::enable_user_route, Access::admin("admin:users"))
+        .post("/admin/users/:username/approve", user_routes::approve_user_route, Access::admin("admin:users"))
+        .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, SELF_OR_ADMIN_KEYS)
+        .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, SELF_OR_ADMIN_KEYS)
+        .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, SELF_OR_ADMIN_KEYS)
+        .delete("/admin/users/:username/api-keys/:id", api_key_routes::revoke_api_key_route, SELF_OR_ADMIN_KEYS)
+        .get("/admin/registration", registration_routes::get_registration_route, Access::read("admin:registration"))
+        .put("/admin/registration", registration_routes::put_registration_route, Access::admin("admin:registration"))
         .merge(approval_api::routes())
         .merge(activity_api::routes())
-        .route("/admin/whoami", get(whoami))
-        .route(
-            "/admin/identities",
-            get(identity_routes::list_identities_route).post(link_identity_route),
-        )
-        .route(
-            "/admin/identities/:provider/:subject",
-            get(identity_routes::get_identity_route).delete(unlink_identity_route),
-        )
-        .route(
-            "/admin/identities/clear-relink",
-            post(identity_routes::clear_relink_route),
-        )
-        .route(
-            "/admin/registry/tools",
-            get(registry_routes::list_tools_route),
-        )
-        .route(
-            "/admin/registry/tools/:name",
-            put(registry_routes::put_tool_route)
-                .get(registry_routes::get_tool_route)
-                .delete(registry_routes::delete_tool_route),
-        )
-        .route("/admin/sandboxes", get(sandbox_routes::list_sandboxes_route))
-        .route(
-            "/admin/sandboxes/:name",
-            put(sandbox_routes::put_sandbox_route)
-                .get(sandbox_routes::get_sandbox_route)
-                .delete(sandbox_routes::delete_sandbox_route),
-        )
-        .route("/admin/tool-output-rules", get(tool_output_rule_routes::list_rules_route))
-        .route(
-            "/admin/tool-output-rules/:name",
-            put(tool_output_rule_routes::put_rule_route)
-                .get(tool_output_rule_routes::get_rule_route)
-                .delete(tool_output_rule_routes::delete_rule_route),
-        )
-        .route("/admin/volumes", get(volume_routes::list_volumes_route))
-        .route(
-            "/admin/volumes/:name",
-            put(volume_routes::put_volume_route)
-                .get(volume_routes::get_volume_route)
-                .delete(volume_routes::delete_volume_route),
-        )
-        .route(
-            "/admin/volumes/:name/instances",
-            get(volume_routes::list_instances_route).delete(volume_routes::delete_instances_route),
-        )
-        .route("/admin/volumes/:name/instances/:id", delete(volume_routes::delete_instance_route))
-        .route(
-            "/admin/registry/capabilities",
-            get(registry_routes::list_capabilities_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name",
-            put(registry_routes::put_capability_route)
-                .get(registry_routes::get_capability_route)
-                .delete(registry_routes::delete_capability_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name/tools",
-            get(tool_surface_routes::get_capability_tools_route),
-        )
-        .route(
-            "/admin/registry/channels",
-            get(registry_routes::list_channels_route),
-        )
-        .route(
-            "/admin/registry/channels/:name",
-            put(registry_routes::put_channel_route)
-                .get(registry_routes::get_channel_route)
-                .delete(registry_routes::delete_channel_route),
-        )
-        .route(
-            "/admin/channel-instances",
-            get(channel_instance_routes::list_channel_instances_route),
-        )
-        .route(
-            "/admin/channel-instances/:id",
-            put(channel_instance_routes::put_channel_instance_route)
-                .get(channel_instance_routes::get_channel_instance_route)
-                .delete(channel_instance_routes::delete_channel_instance_route),
-        )
-        .route(
-            "/admin/channel-instances/:id/credential",
-            post(channel_instance_routes::rotate_channel_instance_credential_route),
-        )
-        .route("/admin/roles", get(role_routes::list_roles_route))
-        .route(
-            "/admin/roles/:name",
-            put(role_routes::put_role_route)
-                .get(role_routes::get_role_route)
-                .delete(role_routes::delete_role_route),
-        )
-        .route(
-            "/admin/bindings",
-            post(binding_routes::create_binding_route).get(binding_routes::list_bindings_route),
-        )
-        .route(
-            "/admin/bindings/:role/:subject_kind/:subject",
-            get(binding_routes::get_binding_route).delete(binding_routes::delete_binding_route),
-        )
-        .route(
-            "/admin/channel-tokens",
-            post(channel_token_routes::mint_channel_token_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name/service-token",
-            post(service_token_routes::mint_service_token_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name/service-token/rotate",
-            post(service_token_routes::rotate_service_token_route),
-        )
-        .route(
-            "/admin/quota",
-            put(quota_routes::put_quota_route).get(quota_routes::list_quota_route),
-        )
-        .route(
-            "/admin/quota/:subject_kind/:subject/:kind",
-            get(quota_routes::get_quota_route).delete(quota_routes::delete_quota_route),
-        )
-        .route(
-            "/admin/secrets",
-            get(secret_routes::list_secrets_route).post(secret_routes::register_secret_route),
-        )
-        .route(
-            "/admin/secrets/:name",
-            get(secret_routes::get_secret_route)
-                .put(secret_routes::put_secret_route)
-                .delete(secret_routes::delete_secret_route),
-        )
-        .route(
-            "/admin/services",
-            get(service_routes::list_services_route).post(service_routes::create_service_route),
-        )
-        .route(
-            "/admin/services/:id",
-            get(service_routes::get_service_route).delete(service_routes::delete_service_route),
-        )
-        .route(
-            "/admin/services/:id/approve",
-            post(service_routes::approve_service_route),
-        )
-        .route(
-            "/admin/services/:id/reject",
-            post(service_routes::reject_service_route),
-        )
-        .route(
-            "/admin/services/:id/disable",
-            post(service_routes::disable_service_route),
-        )
-        .route(
-            "/admin/schedules",
-            get(schedule_routes::list_schedules_route),
-        )
-        .route(
-            "/admin/schedules/:id",
-            get(schedule_routes::get_schedule_route).delete(schedule_routes::cancel_schedule_route),
-        )
-        .route(
-            "/admin/conversations",
-            get(conversation_routes::list_conversations_route),
-        )
-        .route(
-            "/admin/conversations/:id",
-            get(conversation_routes::get_conversation_route)
-                .delete(conversation_routes::delete_conversation_route),
-        )
-        .route(
-            "/admin/conversations/:id/owner",
-            put(conversation_routes::set_conversation_owner_route),
-        )
-        .route(
-            "/admin/agent-profiles",
-            get(agent_routes::list_agent_profiles_route),
-        )
-        .route(
-            "/admin/agent-profiles/:name",
-            put(agent_routes::put_agent_profile_route)
-                .get(agent_routes::get_agent_profile_route)
-                .delete(agent_routes::delete_agent_profile_route),
-        )
-        .route("/admin/agent-runs", get(agent_routes::list_agent_runs_route))
-        .route("/admin/agent-runs/:id", get(agent_routes::get_agent_run_route))
-        .route("/admin/approvals", get(approval_routes::list_approvals_route))
-        .route("/admin/approvals/:id", get(approval_routes::get_approval_route))
-        .route("/admin/approvals/:id/deny", post(approval_routes::deny_approval_route))
-        .route("/admin/tasks", get(task_routes::list_tasks_route))
-        .route(
-            "/admin/tasks/:id",
-            get(task_routes::get_task_route).delete(task_routes::cancel_task_route),
-        )
-        .route("/admin/turns", get(turn_routes::list_turns_route))
-        .route(
-            "/admin/turns/:turn_id",
-            get(turn_routes::get_turn_route).delete(turn_routes::cancel_turn_route),
-        )
-        .route(
-            "/admin/groups",
-            get(group_routes::list_groups_route).post(group_routes::create_group_route),
-        )
-        .route(
-            "/admin/groups/:name",
-            get(group_routes::get_group_route).delete(group_routes::delete_group_route),
-        )
-        .route(
-            "/admin/groups/:name/members",
-            get(group_routes::list_group_members_route),
-        )
-        .route(
-            "/admin/groups/:name/members/:username",
-            put(group_routes::add_group_member_route)
-                .delete(group_routes::remove_group_member_route),
-        )
-        .route(
-            "/admin/audit/authz",
-            get(audit_routes::list_authz_audit_route),
-        )
+        .get("/admin/whoami", whoami, AUTHED)
+        .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
+        .post("/admin/identities", link_identity_route, Access::admin("admin:users"))
+        .get("/admin/identities/:provider/:subject", identity_routes::get_identity_route, Access::read("admin:users"))
+        .delete("/admin/identities/:provider/:subject", unlink_identity_route, Access::admin("admin:users"))
+        .post("/admin/identities/clear-relink", identity_routes::clear_relink_route, Access::admin("admin:users"))
+        .get("/admin/registry/tools", registry_routes::list_tools_route, Access::read("admin:tools"))
+        .put("/admin/registry/tools/:name", registry_routes::put_tool_route, Access::admin("admin:tools"))
+        .get("/admin/registry/tools/:name", registry_routes::get_tool_route, Access::read("admin:tools"))
+        .delete("/admin/registry/tools/:name", registry_routes::delete_tool_route, Access::admin("admin:tools"))
+        .get("/admin/sandboxes", sandbox_routes::list_sandboxes_route, Access::read("admin:sandboxes"))
+        .put("/admin/sandboxes/:name", sandbox_routes::put_sandbox_route, Access::admin("admin:sandboxes"))
+        .get("/admin/sandboxes/:name", sandbox_routes::get_sandbox_route, Access::read("admin:sandboxes"))
+        .delete("/admin/sandboxes/:name", sandbox_routes::delete_sandbox_route, Access::admin("admin:sandboxes"))
+        .get("/admin/tool-output-rules", tool_output_rule_routes::list_rules_route, Access::read("admin:tool_output_rules"))
+        .put("/admin/tool-output-rules/:name", tool_output_rule_routes::put_rule_route, Access::admin("admin:tool_output_rules"))
+        .get("/admin/tool-output-rules/:name", tool_output_rule_routes::get_rule_route, Access::read("admin:tool_output_rules"))
+        .delete("/admin/tool-output-rules/:name", tool_output_rule_routes::delete_rule_route, Access::admin("admin:tool_output_rules"))
+        .get("/admin/volumes", volume_routes::list_volumes_route, Access::read("admin:volumes"))
+        .put("/admin/volumes/:name", volume_routes::put_volume_route, Access::admin("admin:volumes"))
+        .get("/admin/volumes/:name", volume_routes::get_volume_route, Access::read("admin:volumes"))
+        .delete("/admin/volumes/:name", volume_routes::delete_volume_route, Access::admin("admin:volumes"))
+        .get("/admin/volumes/:name/instances", volume_routes::list_instances_route, Access::read("admin:volumes"))
+        .delete("/admin/volumes/:name/instances", volume_routes::delete_instances_route, Access::admin("admin:volumes"))
+        .delete("/admin/volumes/:name/instances/:id", volume_routes::delete_instance_route, Access::admin("admin:volumes"))
+        .get("/admin/registry/capabilities", registry_routes::list_capabilities_route, Access::read("admin:capabilities"))
+        .put("/admin/registry/capabilities/:name", registry_routes::put_capability_route, Access::admin("admin:capabilities"))
+        .get("/admin/registry/capabilities/:name", registry_routes::get_capability_route, Access::read("admin:capabilities"))
+        .delete("/admin/registry/capabilities/:name", registry_routes::delete_capability_route, Access::admin("admin:capabilities"))
+        .get("/admin/registry/capabilities/:name/tools", tool_surface_routes::get_capability_tools_route, Access::read("admin:capabilities"))
+        .get("/admin/registry/channels", registry_routes::list_channels_route, Access::read("admin:channels"))
+        .put("/admin/registry/channels/:name", registry_routes::put_channel_route, Access::admin("admin:channels"))
+        .get("/admin/registry/channels/:name", registry_routes::get_channel_route, Access::read("admin:channels"))
+        .delete("/admin/registry/channels/:name", registry_routes::delete_channel_route, Access::admin("admin:channels"))
+        .get("/admin/channel-instances", channel_instance_routes::list_channel_instances_route, Access::read("admin:channel_instances"))
+        .put("/admin/channel-instances/:id", channel_instance_routes::put_channel_instance_route, Access::admin("admin:channel_instances"))
+        .get("/admin/channel-instances/:id", channel_instance_routes::get_channel_instance_route, Access::read("admin:channel_instances"))
+        .delete("/admin/channel-instances/:id", channel_instance_routes::delete_channel_instance_route, Access::admin("admin:channel_instances"))
+        .post("/admin/channel-instances/:id/credential", channel_instance_routes::rotate_channel_instance_credential_route, Access::admin("admin:channel_instances"))
+        .get("/admin/roles", role_routes::list_roles_route, Access::read("admin:roles"))
+        .put("/admin/roles/:name", role_routes::put_role_route, Access::admin("admin:roles"))
+        .get("/admin/roles/:name", role_routes::get_role_route, Access::read("admin:roles"))
+        .delete("/admin/roles/:name", role_routes::delete_role_route, Access::admin("admin:roles"))
+        .post("/admin/bindings", binding_routes::create_binding_route, Access::admin("admin:roles"))
+        .get("/admin/bindings", binding_routes::list_bindings_route, Access::read("admin:roles"))
+        .get("/admin/bindings/:role/:subject_kind/:subject", binding_routes::get_binding_route, Access::read("admin:roles"))
+        .delete("/admin/bindings/:role/:subject_kind/:subject", binding_routes::delete_binding_route, Access::admin("admin:roles"))
+        .post("/admin/channel-tokens", channel_token_routes::mint_channel_token_route, Access::admin("admin:channel_tokens"))
+        .post("/admin/registry/capabilities/:name/service-token", service_token_routes::mint_service_token_route, Access::admin("admin:capabilities"))
+        .post("/admin/registry/capabilities/:name/service-token/rotate", service_token_routes::rotate_service_token_route, Access::admin("admin:capabilities"))
+        .put("/admin/quota", quota_routes::put_quota_route, Access::admin("admin:quota"))
+        .get("/admin/quota", quota_routes::list_quota_route, Access::read("admin:quota"))
+        .get("/admin/quota/:subject_kind/:subject/:kind", quota_routes::get_quota_route, Access::read("admin:quota"))
+        .delete("/admin/quota/:subject_kind/:subject/:kind", quota_routes::delete_quota_route, Access::admin("admin:quota"))
+        .get("/admin/secrets", secret_routes::list_secrets_route, Access::read("admin:secrets"))
+        .post("/admin/secrets", secret_routes::register_secret_route, Access::admin("admin:secrets"))
+        .get("/admin/secrets/:name", secret_routes::get_secret_route, Access::read("admin:secrets"))
+        .put("/admin/secrets/:name", secret_routes::put_secret_route, Access::admin("admin:secrets"))
+        .delete("/admin/secrets/:name", secret_routes::delete_secret_route, Access::admin("admin:secrets"))
+        .get("/admin/services", service_routes::list_services_route, Access::read("admin:services"))
+        .post("/admin/services", service_routes::create_service_route, Access::admin("admin:services"))
+        .get("/admin/services/:id", service_routes::get_service_route, Access::read("admin:services"))
+        .delete("/admin/services/:id", service_routes::delete_service_route, Access::admin("admin:services"))
+        .post("/admin/services/:id/approve", service_routes::approve_service_route, Access::admin("admin:services"))
+        .post("/admin/services/:id/reject", service_routes::reject_service_route, Access::admin("admin:services"))
+        .post("/admin/services/:id/disable", service_routes::disable_service_route, Access::admin("admin:services"))
+        .get("/admin/schedules", schedule_routes::list_schedules_route, Access::read("admin:schedules"))
+        .get("/admin/schedules/:id", schedule_routes::get_schedule_route, Access::read("admin:schedules"))
+        .delete("/admin/schedules/:id", schedule_routes::cancel_schedule_route, Access::admin("admin:schedules"))
+        .get("/admin/conversations", conversation_routes::list_conversations_route, Access::read("admin:conversations"))
+        .get("/admin/conversations/:id", conversation_routes::get_conversation_route, Access::read("admin:conversations"))
+        .delete("/admin/conversations/:id", conversation_routes::delete_conversation_route, Access::admin("admin:conversations"))
+        .put("/admin/conversations/:id/owner", conversation_routes::set_conversation_owner_route, Access::admin("admin:conversations"))
+        .get("/admin/agent-profiles", agent_routes::list_agent_profiles_route, Access::read("admin:agent_profiles"))
+        .put("/admin/agent-profiles/:name", agent_routes::put_agent_profile_route, Access::admin("admin:agent_profiles"))
+        .get("/admin/agent-profiles/:name", agent_routes::get_agent_profile_route, Access::read("admin:agent_profiles"))
+        .delete("/admin/agent-profiles/:name", agent_routes::delete_agent_profile_route, Access::admin("admin:agent_profiles"))
+        .get("/admin/agent-runs", agent_routes::list_agent_runs_route, Access::read("admin:agent_runs"))
+        .get("/admin/agent-runs/:id", agent_routes::get_agent_run_route, Access::read("admin:agent_runs"))
+        .get("/admin/approvals", approval_routes::list_approvals_route, Access::read("admin:approvals"))
+        .get("/admin/approvals/:id", approval_routes::get_approval_route, Access::read("admin:approvals"))
+        .post("/admin/approvals/:id/deny", approval_routes::deny_approval_route, Access::admin("admin:approvals"))
+        .get("/admin/tasks", task_routes::list_tasks_route, Access::read("admin:tasks"))
+        .get("/admin/tasks/:id", task_routes::get_task_route, Access::read("admin:tasks"))
+        .delete("/admin/tasks/:id", task_routes::cancel_task_route, Access::admin("admin:tasks"))
+        .get("/admin/turns", turn_routes::list_turns_route, Access::read("admin:turns"))
+        .get("/admin/turns/:turn_id", turn_routes::get_turn_route, Access::read("admin:turns"))
+        .delete("/admin/turns/:turn_id", turn_routes::cancel_turn_route, Access::admin("admin:turns"))
+        .get("/admin/groups", group_routes::list_groups_route, Access::read("admin:groups"))
+        .post("/admin/groups", group_routes::create_group_route, Access::admin("admin:groups"))
+        .get("/admin/groups/:name", group_routes::get_group_route, Access::read("admin:groups"))
+        .delete("/admin/groups/:name", group_routes::delete_group_route, Access::admin("admin:groups"))
+        .get("/admin/groups/:name/members", group_routes::list_group_members_route, Access::read("admin:groups"))
+        .put("/admin/groups/:name/members/:username", group_routes::add_group_member_route, Access::admin("admin:groups"))
+        .delete("/admin/groups/:name/members/:username", group_routes::remove_group_member_route, Access::admin("admin:groups"))
+        .get("/admin/audit/authz", audit_routes::list_authz_audit_route, Access::read("admin:audit"))
 }
 
 #[derive(Serialize)]
@@ -947,9 +828,9 @@ async fn audit_login_failure(state: &AdminState, class: &str, username: &str, ip
 /// unknown or already-revoked token is 401, like every authenticated route.
 async fn logout(
     State(state): State<Arc<AdminState>>,
+    _: Authed,
     headers: HeaderMap,
 ) -> Result<StatusCode, AdminError> {
-    authenticated_principal(&state, &headers).await?;
     let token = bearer_token(&headers).ok_or_else(AdminError::unauthorized)?;
     if token.starts_with(kubeclaw_store::api_key::KEY_PREFIX) {
         return Err(AdminError::bad_request(
@@ -977,16 +858,7 @@ pub(crate) enum Credential {
     ApiKey { approvals: bool },
 }
 
-async fn authenticated_principal(
-    state: &AdminState,
-    headers: &HeaderMap,
-) -> Result<PrincipalId, AdminError> {
-    authenticated_principal_with_kind(state, headers)
-        .await
-        .map(|(principal, _)| principal)
-}
-
-/// [`authenticated_principal`], also saying which kind of credential it was.
+/// Authenticates the request, saying which kind of credential it was.
 pub(crate) async fn authenticated_principal_with_kind(
     state: &AdminState,
     headers: &HeaderMap,
@@ -1087,11 +959,9 @@ struct ListUsersQuery {
 
 async fn list_users(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     pagination::AdminQuery(q): pagination::AdminQuery<ListUsersQuery>,
 ) -> Result<Json<pagination::Page<user_routes::UserSummary>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Read).await?;
     let page = pagination::PageQuery {
         limit: q.limit,
         cursor: q.cursor.clone(),
@@ -1161,10 +1031,8 @@ struct WhoamiResponse {
 /// permission beyond having authenticated at all.
 async fn whoami(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
 ) -> Result<Json<WhoamiResponse>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-
     let username: String = sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
         .bind(principal.0)
         .fetch_one(&state.pool)
@@ -1204,12 +1072,9 @@ fn is_bad_request(e: &anyhow::Error) -> bool {
 /// outcome-to-status mapping, and the audit log line.
 async fn link_identity_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(req): AdminJson<LinkIdentityRequest>,
 ) -> Result<(StatusCode, Json<kubeclaw_store::identity::RelinkEntry>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
-
     // A10: target-user escalation guard. Resolve the target user (if any --
     // an unknown username is left to identity::link_identity's own
     // UnknownUsername -> 404 mapping below, unchanged) BEFORE linking:
@@ -1320,12 +1185,10 @@ struct UnlinkIdentityRequest {
 /// id `@alice:example.org` or one containing `/` must be encoded).
 async fn unlink_identity_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     axum::extract::Path((provider, subject)): axum::extract::Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
     let req = UnlinkIdentityRequest { provider, subject };
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:users", Verb::Admin).await?;
 
     // A10, symmetric with link_identity_route: resolve who this (provider,
     // subject) currently links to (if anyone -- no link means nothing to

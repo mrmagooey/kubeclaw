@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::schedule::{self, CancelOutcome, ScheduleId, ScheduleSummary, Trigger};
 use kubeclaw_store::PrincipalId;
@@ -18,10 +18,9 @@ use serde::Deserialize;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminState};
 
-const GRANT: &str = "admin:schedules";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -61,13 +60,10 @@ fn schedule_json(row: &ScheduleSummary) -> serde_json::Value {
 /// the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_schedules_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListSchedulesQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
 
@@ -102,11 +98,9 @@ pub async fn list_schedules_route(
 /// `GET /admin/schedules/:id`: one schedule (same shape as a list row, cancelled included). 400 for a non-UUID, 404 unknown.
 pub async fn get_schedule_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = uuid::Uuid::parse_str(&id).map(ScheduleId).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -122,16 +116,13 @@ pub async fn get_schedule_route(
 
 /// Soft cancel, idempotent. The audit trail is one `info` line naming the
 /// operator (the existing admin-mutation mechanism), the `authz_audit` row
-/// `require_admin_grant` writes, and the durable `cancelled_by =
+/// the access middleware's grant check writes, and the durable `cancelled_by =
 /// 'admin:<operator>'` the store records.
 pub async fn cancel_schedule_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let id = uuid::Uuid::parse_str(&id).map(ScheduleId).map_err(|_| {
         (
             StatusCode::BAD_REQUEST,

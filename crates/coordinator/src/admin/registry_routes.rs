@@ -1,15 +1,16 @@
 //! `PUT|GET|DELETE /admin/registry/{tools,capabilities,channels}/:name` and
 //! `GET /admin/registry/{tools,capabilities,channels}` (spec R1/R9). Each
-//! handler: authenticate, per-kind grant check (R5), schema validation then
-//! semantic checks (R3), write via `kubeclaw_store::registry`, a structured
-//! log line (R8/R2). Sibling submodule of `admin::mod` -- reaches its
-//! private `authenticated_principal`/`require_admin_grant` directly, the
-//! same way `link_identity_route` does today from inside `mod.rs` itself.
+//! handler: schema validation then semantic checks (R3), write via
+//! `kubeclaw_store::registry`, a structured log line (R8/R2). Authentication
+//! and the per-kind grant check (R5) are the route's `Access::Grant` entry in
+//! the admin access table (`admin::access`), enforced by the middleware before
+//! the handler runs; the handler only makes the second checks that depend on the
+//! manifest (the mandatory-scope `admin:roles` check, the volume-class check).
 
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, validate_args_json_schema, SchemaKind};
@@ -25,7 +26,8 @@ use super::error::AdminError;
 use super::escalation;
 use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{require_admin_grant, AdminJson, AdminState};
 use kubeclaw_policy::Verb;
 
 /// Shared tail of every PUT handler once a `(kind, name)` conflict or an
@@ -36,7 +38,7 @@ fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
 }
 
-/// The grant that guards `POST|DELETE /admin/bindings` (`binding_routes::GRANT`): whoever may bind a guard to every principal is who may
+/// The grant that guards `POST|DELETE /admin/bindings` (`admin:roles`, as `binding_routes` guards it): whoever may bind a guard to every principal is who may
 /// make a guard apply to every principal (docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2). No new admin resource.
 const GRANT_ROLES: &str = "admin:roles";
 
@@ -403,13 +405,10 @@ fn log_tool_put(principal: &PrincipalId, m: &ToolManifest, outcome: &PutOutcome)
 
 pub async fn put_tool_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
-
     let service_names = operator_service_names(&state.pool).await?;
     let mut manifest = validate_tool_manifest(&body, &state.catalog, &service_names)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -480,11 +479,9 @@ pub async fn put_tool_route(
 
 pub async fn get_tool_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<ToolManifest>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
     registry::get_tool(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -494,11 +491,9 @@ pub async fn get_tool_route(
 
 pub async fn list_tools_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<ToolManifest>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Read).await?;
     let page = page.resolve()?;
     let tools = registry::list_tools(&state.pool)
         .await
@@ -508,11 +503,9 @@ pub async fn list_tools_route(
 
 pub async fn delete_tool_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:tools", Verb::Admin).await?;
     let deleted = registry::delete_tool(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -767,19 +760,10 @@ async fn guard_workload_change(
 
 pub async fn put_capability_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:capabilities",
-        Verb::Admin,
-    )
-    .await?;
-
     // #133, before the schema so the error carries `field: name`. New puts only: stored manifests are never re-validated.
     if let Some(n) = body.get("name").and_then(|n| n.as_str()) {
         let errs = validation::capability_name_errors(n);
@@ -958,17 +942,9 @@ fn view_of(manifest: CapabilityManifest, row: Option<&HealthRow>) -> CapabilityV
 
 pub async fn get_capability_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<CapabilityView>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:capabilities",
-        Verb::Read,
-    )
-    .await?;
     let manifest = registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -981,17 +957,9 @@ pub async fn get_capability_route(
 
 pub async fn list_capabilities_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<CapabilityView>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:capabilities",
-        Verb::Read,
-    )
-    .await?;
     let page = page.resolve()?;
     let manifests = registry::list_capabilities(&state.pool)
         .await
@@ -1015,17 +983,9 @@ pub async fn list_capabilities_route(
 
 pub async fn delete_capability_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:capabilities",
-        Verb::Admin,
-    )
-    .await?;
     // docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.2: deleting a capability with a mandatory guard needs admin:roles too. Checked
     // before the retirement, which is a side effect that must not happen on a refused delete.
     let stored_before = registry::get_capability(&state.pool, &name).await.map_err(|e| {
@@ -1213,19 +1173,10 @@ fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &Chann
 
 pub async fn put_channel_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:channels",
-        Verb::Admin,
-    )
-    .await?;
-
     let manifest = validate_channel_manifest(&body, &state.catalog)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.type_ != name {
@@ -1335,17 +1286,9 @@ async fn attested_flip_warnings(pool: &sqlx::PgPool, type_: &str) -> Vec<String>
 
 pub async fn get_channel_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<ChannelManifest>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:channels",
-        Verb::Read,
-    )
-    .await?;
     registry::get_channel(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -1355,17 +1298,9 @@ pub async fn get_channel_route(
 
 pub async fn list_channels_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<ChannelManifest>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:channels",
-        Verb::Read,
-    )
-    .await?;
     let page = page.resolve()?;
     let channels = registry::list_channels(&state.pool)
         .await
@@ -1381,17 +1316,9 @@ pub async fn list_channels_route(
 /// violation itself).
 pub async fn delete_channel_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(
-        state.policy.as_ref(),
-        principal,
-        "admin:channels",
-        Verb::Admin,
-    )
-    .await?;
     match registry::delete_channel(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");

@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::rbac::{self, CreateUserOutcome, InvalidUserInput};
 use kubeclaw_store::PrincipalId;
@@ -16,10 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
 use super::escalation;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
-
-const GRANT: &str = "admin:users";
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -72,11 +70,9 @@ async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, Ad
 /// `GET /admin/users/:username`: one user. 404 unknown.
 pub async fn get_user_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(load_user(&state, &username).await?))
 }
 
@@ -90,12 +86,9 @@ pub(crate) struct CreateUserRequest {
 /// grants, so there is nothing for `first_uncovered` to find uncovered.
 pub async fn create_user_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserSummary>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     match rbac::create_user(&state.pool, &body.username, body.password.as_deref()).await {
         Ok(CreateUserOutcome::Created(_)) => {
             tracing::info!(admin = %principal.0, kind = "user", name = %body.username, action = "create", "admin rbac create");
@@ -134,13 +127,10 @@ pub(crate) struct SetPasswordRequest {
 /// missing grant), only then `rbac::set_password`.
 pub async fn set_password_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(username): Path<String>,
     AdminJson(body): AdminJson<SetPasswordRequest>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let target_id: Option<uuid::Uuid> =
         sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
             .bind(&username)
@@ -237,13 +227,11 @@ impl StatusAction {
 /// (#99) Enabling an erased user is `409 user_erased`.
 async fn set_user_status_route(
     state: Arc<AdminState>,
-    headers: HeaderMap,
+    principal: PrincipalId,
     username: String,
     action: StatusAction,
 ) -> Result<Json<UserSummary>, AdminError> {
     let action_name = action.name();
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let target_id: Option<uuid::Uuid> =
         sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
@@ -365,26 +353,26 @@ async fn set_user_status_route(
 
 pub async fn disable_user_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, StatusAction::Disable).await
+    set_user_status_route(state, principal, username, StatusAction::Disable).await
 }
 
 pub async fn enable_user_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, StatusAction::Enable).await
+    set_user_status_route(state, principal, username, StatusAction::Enable).await
 }
 
 pub async fn approve_user_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(username): Path<String>,
 ) -> Result<Json<UserSummary>, AdminError> {
-    set_user_status_route(state, headers, username, StatusAction::Approve).await
+    set_user_status_route(state, principal, username, StatusAction::Approve).await
 }
 
 fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
@@ -403,14 +391,12 @@ fn erase_internal(e: impl std::fmt::Debug) -> AdminError {
 /// each accepted request leaves exactly one.
 pub async fn erase_user_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
     use crate::turn::control::{Canceller, SlotKey};
     use kubeclaw_store::principal_erase::{erase_principal_rows, PrincipalEraseError};
 
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let row: Option<(uuid::Uuid, String, String)> =
         sqlx::query_as(r#"SELECT id, status, kind FROM "user" WHERE username = $1"#)
             .bind(&username)

@@ -272,7 +272,7 @@ pub enum SetUserStatusOutcome {
 /// new one.
 ///
 /// (S3-T4 fix round 2) A real status flip also stamps `status_changed_at =
-/// now()`, in the same `UPDATE` -- this is what lets `authenticated_principal`
+/// now()`, in the same `UPDATE` -- this is what lets `authenticated_principal_with_kind`
 /// (`admin/mod.rs`) refuse a bearer token issued before the most recent
 /// disable/enable transition, so re-enabling a principal never silently
 /// resurrects a session that was live before they were disabled. An
@@ -392,7 +392,7 @@ pub async fn set_user_status_as(
     // statement that flips `status`, never a separate write -- the two
     // must never be able to observe different values of "did the status
     // just change" (a session-lookup race between them, however narrow,
-    // would defeat the point: `authenticated_principal` compares a
+    // would defeat the point: `authenticated_principal_with_kind` compares a
     // session's `issued_at` against this exact column to refuse a token
     // issued before the most recent disable/enable transition).
     // `clock_timestamp()`, not `now()`: this runs inside a transaction that

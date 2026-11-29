@@ -81,7 +81,10 @@ async fn walk(addr: std::net::SocketAddr, token: &str, path: &str, limit: u32) -
 async fn every_list_route_answers_the_envelope_and_enforces_the_limit_and_cursor_rules() {
     let (_pool, _g, addr, token) = setup().await;
     for route in LIST_ROUTES {
-        let (status, v) = get(addr, &token, route).await;
+        // The audit log lists its own reads, and since 401/403 precede validation (central admin authz, A7) the rejected
+        // `limit` calls of the earlier routes are audited too: ask for the largest page so this is still the last one.
+        let first = if *route == "/admin/audit/authz" { format!("{route}?limit=500") } else { route.to_string() };
+        let (status, v) = get(addr, &token, &first).await;
         assert_eq!(status, 200, "{route}: {v}");
         assert!(v["items"].is_array(), "{route}: {v}");
         assert!(

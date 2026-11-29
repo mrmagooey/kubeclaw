@@ -20,7 +20,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_policy::PermissionSet;
 use kubeclaw_store::identity::{self, AddMemberOutcome, CreateGroupOutcome};
@@ -30,10 +30,9 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:groups";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -67,12 +66,9 @@ pub(crate) struct CreateGroupRequest {
 /// own doc comment).
 pub async fn create_group_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<CreateGroupRequest>,
 ) -> Result<(StatusCode, Json<GroupResponse>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     match identity::create_group(&state.pool, &body.name).await {
         Ok(CreateGroupOutcome::Created(_)) => {
             // `body.name` just passed `validate_group_name` (the same
@@ -127,11 +123,9 @@ async fn load_group(state: &AdminState, name: &str) -> Result<GroupResponse, Adm
 /// `GET /admin/groups/:name`: one group with its member counts. 404 unknown.
 pub async fn get_group_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<GroupResponse>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     Ok(Json(load_group(&state, &name).await?))
 }
 
@@ -140,11 +134,9 @@ pub async fn get_group_route(
 /// as `list_roles_route`/`list_quota_route`.
 pub async fn list_groups_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<GroupResponse>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let groups = identity::list_groups(&state.pool)
         .await
@@ -161,12 +153,9 @@ pub async fn list_groups_route(
 /// still bound to it (naming every such role).
 pub async fn delete_group_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     match identity::delete_group(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "group", name = ?name, action = "delete", "admin group delete");
@@ -200,12 +189,10 @@ impl From<identity::GroupMemberRow> for GroupMemberResponse {
 /// group. No escalation guard -- a read.
 pub async fn list_group_members_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<GroupMemberResponse>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     identity::get_group_members(&state.pool, &name)
         .await
@@ -229,12 +216,9 @@ pub async fn list_group_members_route(
 /// `identity::add_member` with a `check` closure built from those grants.
 pub async fn add_group_member_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path((name, username)): Path<(String, String)>,
 ) -> Result<(StatusCode, Json<GroupMemberResponse>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let actor_grants = state
         .policy
         .effective_grants(principal)
@@ -306,12 +290,9 @@ pub async fn add_group_member_route(
 /// IdP-sourced, naming the issuer.
 pub async fn remove_group_member_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path((name, username)): Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let actor_grants = state
         .policy
         .effective_grants(principal)

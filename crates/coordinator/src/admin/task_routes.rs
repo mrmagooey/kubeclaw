@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::PrincipalId;
@@ -15,10 +15,9 @@ use serde::Deserialize;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminState};
 
-const GRANT: &str = "admin:tasks";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -76,13 +75,10 @@ fn parse_id(id: &str) -> Result<TaskId, AdminError> {
 /// unknown username), then the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_tasks_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListTasksQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
@@ -115,11 +111,9 @@ pub async fn list_tasks_route(
 
 pub async fn get_task_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     let row = task::get_task(&state.pool, id)
         .await
@@ -147,11 +141,9 @@ pub async fn get_task_route(
 /// `authz_audit` row under `task:<id>` and the durable `cancelled_by = 'admin:<operator>'`.
 pub async fn cancel_task_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await

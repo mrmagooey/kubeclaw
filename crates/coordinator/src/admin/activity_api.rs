@@ -10,8 +10,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::Json;
 use kubeclaw_policy::Verb;
 use kubeclaw_store::PrincipalId;
 use serde::de::DeserializeOwned;
@@ -20,6 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
+use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::activity::access::{level_for, Level, Reader};
@@ -34,16 +34,21 @@ pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 const MAX_LIMIT: u32 = 100;
 const DEFAULT_LIMIT: u32 = 50;
 
+/// A login session (never an API key); the handlers scope every answer to the caller's own activity.
+const ACTIVITY: Access = Access::Authenticated {
+    handler_enforced: Some("own activity only"),
+};
+
 /// The list and get routes (inside the listener's request timeout).
-pub fn routes() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/v1/activity/turns", get(list_route))
-        .route("/v1/activity/turns/:turn_id", get(get_route))
+pub(crate) fn routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .get("/v1/activity/turns", list_route, ACTIVITY)
+        .get("/v1/activity/turns/:turn_id", get_route, ACTIVITY)
 }
 
 /// The event stream route, merged outside the request timeout.
-pub fn stream_routes() -> Router<Arc<AdminState>> {
-    Router::new().route("/v1/activity/events", get(events_route))
+pub(crate) fn stream_routes() -> AdminRoutes {
+    AdminRoutes::new().get("/v1/activity/events", events_route, ACTIVITY)
 }
 
 /// Counts open event streams, in total and per principal.
@@ -115,18 +120,46 @@ fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
     if state.turns.activity().enabled() {
         Ok(())
     } else {
-        Err(AdminError::new(
-            StatusCode::NOT_FOUND,
-            "activity_disabled",
-            "the activity view is disabled",
-        ))
+        Err(disabled_error())
     }
+}
+
+/// 404 `activity_disabled` for an `/v1/activity` route while the hub is off. The access middleware calls this before it authenticates,
+/// so the order is the one the handlers always had: a disabled hub answers 404 to everyone, before any authentication.
+pub(crate) fn pre_auth_gate(state: &AdminState, template: &str) -> Option<AdminError> {
+    gate(state.turns.activity().enabled(), template)
+}
+
+/// [`pre_auth_gate`] without the state: only an `/v1/activity/` route template can be refused, and only while the hub is off.
+fn gate(enabled: bool, template: &str) -> Option<AdminError> {
+    if !enabled && template.starts_with("/v1/activity/") {
+        Some(disabled_error())
+    } else {
+        None
+    }
+}
+
+fn disabled_error() -> AdminError {
+    AdminError::new(
+        StatusCode::NOT_FOUND,
+        "activity_disabled",
+        "the activity view is disabled",
+    )
 }
 
 /// Authenticates the caller (a session; never an API key; never the anonymous principal) and loads what a level decision needs:
 /// the admin flag (Read on `admin:turns`, no audit) and the roster member set (an error there is an empty set, fail closed).
 async fn reader(state: &AdminState, headers: &HeaderMap) -> Result<(PrincipalId, Reader), AdminError> {
     let (principal, credential) = authenticated_principal_with_kind(state, headers).await?;
+    reader_for(state, principal, credential).await
+}
+
+/// [`reader`] for a caller the access middleware already authenticated.
+async fn reader_for(
+    state: &AdminState,
+    principal: PrincipalId,
+    credential: Credential,
+) -> Result<(PrincipalId, Reader), AdminError> {
     if matches!(credential, Credential::ApiKey { .. }) {
         return Err(AdminError::forbidden_because(
             "session_required",
@@ -214,11 +247,12 @@ struct ListQuery {
 /// `GET /v1/activity/turns`: the caller's visible entries, live first, then newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Json<Value>, AdminError> {
+    // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
-    let (_, reader) = reader(&state, &headers).await?;
+    let (_, reader) = reader_for(&state, principal, credential).await?;
     let q: ListQuery = parse_query(raw)?;
     let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
     if !(1..=MAX_LIMIT).contains(&limit) {
@@ -248,11 +282,12 @@ fn no_such_turn() -> AdminError {
 /// `GET /v1/activity/turns/:turn_id`: the entry's summary and its buffered events at the caller's level, oldest first.
 async fn get_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     Path(turn_id): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
+    // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
-    let (principal, reader) = reader(&state, &headers).await?;
+    let (principal, reader) = reader_for(&state, principal, credential).await?;
     let hub = state.turns.activity();
     let view = hub.turn_view(&reader, &turn_id).ok_or_else(no_such_turn)?;
     let level = view.summary.level;
@@ -346,13 +381,15 @@ async fn snapshot_frame(state: &AdminState, reader: &Reader, turn: Option<&str>)
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
+    Authed { principal, credential }: Authed,
     RawQuery(raw): RawQuery,
 ) -> Result<Response, AdminError> {
+    // Defence in depth: `access::enforce` already ran `pre_auth_gate` for this template before authenticating.
     ensure_enabled(&state)?;
     // Subscribe before reading anything (the reader loads the member set), so nothing published in between is missed.
     let mut rx = state.turns.activity().subscribe();
     let mut roster_rx = state.turns.activity().subscribe_roster();
-    let (principal, mut reader) = reader(&state, &headers).await?;
+    let (principal, mut reader) = reader_for(&state, principal, credential).await?;
     let q: EventsQuery = parse_query(raw)?;
     let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
         AdminError::new(
@@ -465,4 +502,30 @@ async fn events_route(
         }
     };
     Ok(Sse::new(stream).into_response())
+}
+
+#[cfg(test)]
+mod gate_tests {
+    use super::gate;
+
+    #[test]
+    fn the_pre_auth_gate_only_ever_refuses_activity_templates_while_the_hub_is_off() {
+        for template in ["/admin/users", "/v1/approvals", "/v1/approvals/events", "/v1/activityx", "/healthz"] {
+            assert!(gate(false, template).is_none(), "{template} must not consult the activity switch");
+        }
+        for template in ["/v1/activity/turns", "/v1/activity/turns/:turn_id", "/v1/activity/events"] {
+            assert!(gate(true, template).is_none(), "{template}: enabled hub");
+            let e = gate(false, template).expect("disabled hub refuses");
+            assert_eq!(e.status, axum::http::StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn every_activity_route_in_the_table_is_covered_by_the_gate_prefix() {
+        let activity: Vec<_> = crate::admin::route_table().into_iter().filter(|s| s.path.contains("activity")).collect();
+        assert_eq!(activity.len(), 3);
+        for s in activity {
+            assert!(s.path.starts_with("/v1/activity/"), "{}", s.path);
+        }
+    }
 }

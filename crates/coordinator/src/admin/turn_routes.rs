@@ -9,16 +9,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::access::Authed;
+use super::{AdminState};
 use crate::turn::control::{Canceller, TurnCancel, TurnInfo, TurnState};
-use kubeclaw_policy::Verb;
 
-const GRANT: &str = "admin:turns";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -49,12 +48,10 @@ pub(crate) struct ListTurnsQuery {
 /// Order, as every admin route: auth, grant, input validation, work.
 pub async fn list_turns_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListTurnsQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
 
     let mut turns = state.turns.snapshot();
@@ -103,11 +100,9 @@ pub async fn list_turns_route(
 /// `GET /admin/turns/:turn_id`: one live turn (same shape as a list row). 400 for a non-UUID, 404 unknown or already ended.
 pub async fn get_turn_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(turn_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     if uuid::Uuid::parse_str(&turn_id).is_err() {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -135,12 +130,9 @@ pub async fn get_turn_route(
 /// the same). 404 for an unknown or already-ending turn.
 pub async fn cancel_turn_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(turn_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     // The coordinator mints turn ids as UUIDs; anything else is a client error and is never
     // looked up.
     if uuid::Uuid::parse_str(&turn_id).is_err() {
