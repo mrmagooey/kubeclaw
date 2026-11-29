@@ -78,6 +78,16 @@ async fn audit_a_too_new_row_among_the_oldest_ids_is_kept_and_ends_the_pass() {
 }
 
 #[tokio::test]
+async fn audit_an_empty_table_takes_nothing_and_a_short_window_takes_less_than_the_limit() {
+    let w = world().await;
+    let o = prune_audit_batch(&w.pool, 30 * DAY, 5).await.unwrap();
+    assert_eq!(o, BatchOutcome { taken: 0, deleted: 0 });
+    audit_rows(&w, &[100, 100]).await;
+    let o = prune_audit_batch(&w.pool, 30 * DAY, 5).await.unwrap();
+    assert_eq!(o, BatchOutcome { taken: 2, deleted: 2 }, "taken < limit tells the caller the table is drained");
+}
+
+#[tokio::test]
 async fn audit_batches_by_limit() {
     let w = world().await;
     audit_rows(&w, &[100, 100, 100, 100, 100]).await;
@@ -364,8 +374,8 @@ async fn agent_runs_every_terminal_status_is_deleted_when_old() {
     for (i, s) in TERMINAL_STATUSES.iter().enumerate() {
         ids.push(run(&w, s, 100 - i as i32, 90, None).await);
     }
-    let (deleted, next) = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
-    assert_eq!((deleted, next), (6, None));
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
+    assert_eq!((r.deleted, r.next), (6, None));
     for id in ids {
         assert!(!exists(&w.pool, id).await);
     }
@@ -391,10 +401,10 @@ async fn agent_runs_live_and_recent_rows_are_kept_and_do_not_stall_the_scan() {
     // limit 3: batches examine 3 rows each; the cursor moves past the live rows.
     let (mut total, mut cursor, mut batches) = (0, None, 0);
     loop {
-        let (d, next) = prune_agent_runs_batch(&w.pool, 30 * DAY, 3, cursor).await.unwrap();
-        total += d;
+        let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 3, cursor).await.unwrap();
+        total += r.deleted;
         batches += 1;
-        match next {
+        match r.next {
             Some(c) => cursor = Some(c),
             None => break,
         }
@@ -408,6 +418,90 @@ async fn agent_runs_live_and_recent_rows_are_kept_and_do_not_stall_the_scan() {
     assert!(exists(&w.pool, recent).await);
     for id in &old {
         assert!(!exists(&w.pool, *id).await);
+    }
+}
+
+#[tokio::test]
+async fn agent_runs_rows_newer_than_the_cutoff_are_not_examined() {
+    let w = world().await;
+    // Two deletable old runs, an old live run, then retained rows created after the cutoff (terminal or not).
+    let old_live = run(&w, "running", 100, 0, None).await;
+    let old_a = run(&w, "completed", 99, 90, None).await;
+    let old_b = run(&w, "failed", 98, 90, None).await;
+    for i in 0..6 {
+        run(&w, if i % 2 == 0 { "completed" } else { "running" }, 10 - i, 1, None).await;
+    }
+    // Limit 3: the window is exactly the three old rows (the live one included); nothing newer than 30 days is read.
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 3, None).await.unwrap();
+    assert_eq!((r.examined, r.deleted), (3, 2));
+    let cursor = r.next.expect("a full window leaves a cursor");
+    // The next batch starts after the cursor and finds NO row older than the cutoff: it examines nothing and ends the scan.
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 3, Some(cursor)).await.unwrap();
+    assert_eq!((r.examined, r.deleted, r.next), (0, 0, None));
+    assert!(exists(&w.pool, old_live).await);
+    assert!(!exists(&w.pool, old_a).await && !exists(&w.pool, old_b).await);
+    // A single large batch reports only the old rows as examined, never the six retained ones.
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
+    assert_eq!((r.examined, r.deleted, r.next), (1, 0, None));
+}
+
+/// Another transaction holds a candidate's row lock: the batch skips it promptly (well under the 2 s lock timeout) and still
+/// handles the rest; the skipped row is taken once the lock is released.
+#[tokio::test]
+async fn task_result_batch_skips_a_row_another_transaction_holds() {
+    let w = world().await;
+    let locked = result_task(&w, "t-locked", "undeliverable", 40).await;
+    let a = result_task(&w, "t-a", "undeliverable", 41).await;
+    let b = result_task(&w, "t-b", "refused", 42).await;
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM task WHERE id = $1 FOR UPDATE").bind(locked).fetch_one(&mut *holder).await.unwrap();
+    let n = tokio::time::timeout(Duration::from_millis(1500), prune_task_results_batch(&w.pool, 30 * DAY, 100))
+        .await
+        .expect("the batch must not wait for the lock")
+        .unwrap();
+    assert_eq!(n, 2);
+    assert_eq!(pruned(&w.pool, a).await, (true, true));
+    assert_eq!(pruned(&w.pool, b).await, (true, true));
+    assert_eq!(pruned(&w.pool, locked).await, (false, false), "untouched while locked");
+    holder.rollback().await.unwrap();
+    assert_eq!(prune_task_results_batch(&w.pool, 30 * DAY, 100).await.unwrap(), 1);
+    assert_eq!(pruned(&w.pool, locked).await, (true, true));
+}
+
+#[tokio::test]
+async fn agent_run_and_outbox_batches_skip_rows_another_transaction_holds() {
+    let w = world().await;
+    let locked_run = run(&w, "completed", 100, 90, None).await;
+    let free_run = run(&w, "completed", 99, 90, None).await;
+    lifecycle_row(&w.pool, "locked", "delivered", 60).await;
+    lifecycle_row(&w.pool, "free", "delivered", 59).await;
+    let mut holder = w.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(locked_run).fetch_one(&mut *holder).await.unwrap();
+    sqlx::query("SELECT id FROM principal_lifecycle_outbox WHERE capability = 'locked' FOR UPDATE").fetch_one(&mut *holder).await.unwrap();
+    let r = tokio::time::timeout(Duration::from_millis(1500), prune_agent_runs_batch(&w.pool, 30 * DAY, 10, None)).await.expect("no lock wait").unwrap();
+    assert_eq!((r.examined, r.deleted), (2, 1), "the locked row is examined but skipped");
+    assert!(exists(&w.pool, locked_run).await && !exists(&w.pool, free_run).await);
+    let n = tokio::time::timeout(Duration::from_millis(1500), prune_lifecycle_outbox_batch(&w.pool, 30 * DAY, 10)).await.expect("no lock wait").unwrap();
+    assert_eq!(n, 1);
+    holder.rollback().await.unwrap();
+    assert_eq!(prune_agent_runs_batch(&w.pool, 30 * DAY, 10, None).await.unwrap().deleted, 1);
+    assert_eq!(prune_lifecycle_outbox_batch(&w.pool, 30 * DAY, 10).await.unwrap(), 1);
+}
+
+#[tokio::test]
+async fn agent_runs_a_live_run_is_never_deleted_even_when_old_and_ended_at_is_set() {
+    let w = world().await;
+    let mut live = vec![];
+    for (i, status) in ["pending", "running", "waiting"].iter().enumerate() {
+        let id = run(&w, status, 100 - i as i32, 0, None).await;
+        // A stray `ended_at` on a non-terminal row (never written by the product) must not make it deletable.
+        sqlx::query("UPDATE agent_run SET ended_at = now() - interval '90 days' WHERE id = $1").bind(id).execute(&w.pool).await.unwrap();
+        live.push(id);
+    }
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
+    assert_eq!((r.examined, r.deleted), (3, 0));
+    for id in live {
+        assert!(exists(&w.pool, id).await);
     }
 }
 
@@ -433,7 +527,7 @@ async fn agent_runs_references_are_nulled_not_blocking() {
     let mut conn = w.pool.acquire().await.unwrap();
     ar::insert_in(&mut conn, &approval, Some(parent), false).await.unwrap();
     drop(conn);
-    let (deleted, _) = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
+    let deleted = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap().deleted;
     assert_eq!(deleted, 1);
     assert!(!exists(&w.pool, parent).await);
     let p: Option<Uuid> = sqlx::query_scalar("SELECT parent_run_id FROM agent_run WHERE id = $1").bind(child).fetch_one(&w.pool).await.unwrap();
@@ -444,12 +538,38 @@ async fn agent_runs_references_are_nulled_not_blocking() {
 
 // ---- migration 0090 ----
 
+/// The plan of `sql` with sequential and bitmap scans disabled (so an unusable index shows as a sequential scan anyway).
+async fn plan(pool: &PgPool, sql: &str) -> String {
+    let mut conn = pool.acquire().await.unwrap();
+    sqlx::query("SET enable_seqscan = off").execute(&mut *conn).await.unwrap();
+    sqlx::query("SET enable_bitmapscan = off").execute(&mut *conn).await.unwrap();
+    let rows: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {sql}")).fetch_all(&mut *conn).await.unwrap();
+    rows.join("\n")
+}
+
 #[tokio::test]
-async fn the_outbox_batches_can_use_their_partial_indexes() {
+async fn the_batches_can_use_their_partial_indexes() {
     let w = world().await;
     for (table, index) in [("principal_lifecycle_outbox", "principal_lifecycle_outbox_finished"), ("task_event_outbox", "task_event_outbox_finished")] {
         let n = count(&w.pool, &format!("SELECT count(*) FROM pg_indexes WHERE indexname = '{index}' AND tablename = '{table}'")).await;
         assert_eq!(n, 1, "{index}");
+        let p = plan(
+            &w.pool,
+            &format!(
+                "SELECT id FROM {table} WHERE (delivered_at IS NOT NULL OR gave_up_at IS NOT NULL) \
+                 AND COALESCE(delivered_at, gave_up_at) < now() - interval '30 days' \
+                 ORDER BY COALESCE(delivered_at, gave_up_at), id LIMIT 5000 FOR UPDATE SKIP LOCKED"
+            ),
+        )
+        .await;
+        assert!(p.contains(index), "{index} unused:\n{p}");
     }
-    assert_eq!(count(&w.pool, "SELECT count(*) FROM pg_indexes WHERE indexname = 'task_result_retention_idx'").await, 1);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM pg_indexes WHERE indexname = 'task_result_retention_idx' AND tablename = 'task'").await, 1);
+    let p = plan(
+        &w.pool,
+        "SELECT id FROM task WHERE result_content IS NOT NULL AND delivery_status IN ('undeliverable', 'refused') \
+         AND ended_at < now() - interval '30 days' ORDER BY ended_at, id LIMIT 5000 FOR UPDATE SKIP LOCKED",
+    )
+    .await;
+    assert!(p.contains("task_result_retention_idx"), "task_result_retention_idx unused:\n{p}");
 }

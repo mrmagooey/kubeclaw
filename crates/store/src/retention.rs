@@ -2,9 +2,23 @@
 //! the coordinator's retention pass loops them. Cutoffs are computed in SQL from `now()`.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Longest a batch waits for a row lock before failing (the class then ends for this pass).
+const LOCK_TIMEOUT: &str = "2s";
+/// Longest one batch statement may run: generous for 5000 rows with cascades, far below a stuck lock held forever.
+const STATEMENT_TIMEOUT: &str = "60s";
+
+/// Starts the transaction one batch runs in, with `lock_timeout` and `statement_timeout` (same pattern as the agent-run completion).
+/// A timeout is an `Err` for that class in the pass; the pass's per-class isolation handles it.
+async fn begin_batch(pool: &PgPool) -> anyhow::Result<Transaction<'static, Postgres>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(&format!("SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")).execute(&mut *tx).await?;
+    sqlx::query(&format!("SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")).execute(&mut *tx).await?;
+    Ok(tx)
+}
 
 /// What one audit batch did: rows examined (the oldest by id) and rows deleted among them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,21 +29,26 @@ pub struct BatchOutcome {
 
 /// Takes the oldest `limit` `authz_audit` rows BY PRIMARY KEY and deletes those among them older than `older_than`.
 ///
-/// The caller stops when `deleted < taken`. Ids are assigned in insertion order, so `created_at` follows id closely, but a row can
-/// be out of order (a transaction that took its id early and committed late). The rule never deletes a too-new row: a row is
-/// deleted only when its OWN `created_at` is older than the cutoff. A too-new row among the oldest ids makes `deleted < taken`,
-/// which ends the pass; an old row behind newer ones is left for a later pass. No index is needed beyond the primary key.
+/// The caller stops when `deleted < taken` (a too-new row among them) or `taken < limit` (the end of the table: an empty or
+/// drained table is one statement, not the whole batch cap). Ids are assigned in insertion order, so `created_at` follows id
+/// closely, but a row can be out of order (a transaction that took its id early and committed late). The rule never deletes a
+/// too-new row: a row is deleted only when its OWN `created_at` is older than the cutoff (the DELETE repeats that predicate). A
+/// too-new row among the oldest ids makes `deleted < taken`, which ends the pass; an old row behind newer ones is left for a later
+/// pass. No index is needed beyond the primary key. No `FOR UPDATE SKIP LOCKED`: audit rows are immutable (never updated, only
+/// inserted and pruned), so nothing else holds a row lock on them to wait for; the lock timeout still bounds any wait.
 pub async fn prune_audit_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<BatchOutcome> {
+    let mut tx = begin_batch(pool).await?;
     let (taken, deleted): (i64, i64) = sqlx::query_as(
         "WITH oldest AS (SELECT id, created_at FROM authz_audit ORDER BY id LIMIT $1), \
               del AS (DELETE FROM authz_audit a USING oldest o \
-                      WHERE a.id = o.id AND o.created_at < now() - $2 RETURNING a.id) \
+                      WHERE a.id = o.id AND o.created_at < now() - $2 AND a.created_at < now() - $2 RETURNING a.id) \
          SELECT (SELECT count(*) FROM oldest), (SELECT count(*) FROM del)",
     )
     .bind(limit)
     .bind(older_than)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(BatchOutcome { taken: taken as u64, deleted: deleted as u64 })
 }
 
@@ -45,63 +64,95 @@ pub async fn prune_task_event_outbox_batch(pool: &PgPool, older_than: Duration, 
     prune_finished_outbox(pool, "task_event_outbox", older_than, limit).await
 }
 
+/// Candidates are locked with `FOR UPDATE SKIP LOCKED` (a row another transaction holds is left for the next pass) in index order
+/// (`COALESCE(delivered_at, gave_up_at), id`), and the outer DELETE repeats the "finished and old" predicate so a row that changed
+/// between the subquery and the delete is not removed.
 async fn prune_finished_outbox(pool: &PgPool, table: &'static str, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
     let r = sqlx::query(&format!(
         "DELETE FROM {table} WHERE id IN ( \
              SELECT id FROM {table} \
              WHERE (delivered_at IS NOT NULL OR gave_up_at IS NOT NULL) \
                AND COALESCE(delivered_at, gave_up_at) < now() - $1 \
-             ORDER BY COALESCE(delivered_at, gave_up_at) LIMIT $2)"
+             ORDER BY COALESCE(delivered_at, gave_up_at), id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+           AND (delivered_at IS NOT NULL OR gave_up_at IS NOT NULL) \
+           AND COALESCE(delivered_at, gave_up_at) < now() - $1"
     ))
     .bind(older_than)
     .bind(limit)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(r.rows_affected())
 }
 
 /// Clears `result_content` of up to `limit` tasks whose delivery ended `undeliverable` or `refused` more than `older_than` ago
 /// and sets `result_pruned_at`. Nothing else changes and the row stays. `result_preview` is kept on purpose: `task_result_shape`
 /// (migration 0029) requires it for completed and failed tasks, and it is small. Served by `task_result_retention_idx`.
+///
+/// Candidates are locked `FOR UPDATE SKIP LOCKED` and the outer UPDATE repeats `result_content IS NOT NULL AND delivery_status IN
+/// (...)`: a row a user or conversation erase nulled concurrently never gets `result_pruned_at` (that column means "pruned by
+/// retention"), and a row an erase holds is skipped.
 pub async fn prune_task_results_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
     let r = sqlx::query(
         "UPDATE task SET result_content = NULL, result_pruned_at = now() WHERE id IN ( \
              SELECT id FROM task \
              WHERE result_content IS NOT NULL AND delivery_status IN ('undeliverable', 'refused') \
                AND ended_at < now() - $1 \
-             ORDER BY ended_at LIMIT $2)",
+             ORDER BY ended_at, id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+           AND result_content IS NOT NULL AND delivery_status IN ('undeliverable', 'refused')",
     )
     .bind(older_than)
     .bind(limit)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(r.rows_affected())
 }
 
 /// A keyset position in `agent_run`: `(created_at, id)` of the last row examined.
 pub type RunCursor = (DateTime<Utc>, Uuid);
 
+/// What one agent-run batch did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunBatch {
+    /// Rows in the window (older than the cutoff by `created_at`, after the cursor).
+    pub examined: u64,
+    pub deleted: u64,
+    /// The cursor of the last row examined; `None` when fewer than `limit` rows were examined (the end of the scan).
+    pub next: Option<RunCursor>,
+}
+
 /// Examines the next `limit` `agent_run` rows after `cursor` (oldest `created_at` first, over `agent_run_created_idx`) and deletes
-/// those in a terminal status with `ended_at` older than `older_than`. Returns the number deleted and the cursor of the last
-/// row examined; `None` when fewer than `limit` rows were examined (the end of the table). Live rows are examined and skipped, so
-/// they never stall the scan. The cursor is meant to live for one pass only.
+/// those in a terminal status with `ended_at` older than `older_than`. The window is bounded by `created_at < now() - older_than`:
+/// a deletable run has `created_at <= ended_at < cutoff`, so rows newer than the cutoff are never read and the scan ends at the
+/// cutoff instead of re-reading every retained row each pass. Live rows older than the cutoff are examined and skipped, so they
+/// never stall the scan. The delete candidates are locked `FOR UPDATE OF r SKIP LOCKED` in a separate CTE (the window itself is
+/// not locked, so a skipped row does not shorten it and the cursor still advances) and the DELETE repeats the terminal-status and
+/// `ended_at` predicate. The cursor is meant to live for one pass only.
 pub async fn prune_agent_runs_batch(
     pool: &PgPool,
     older_than: Duration,
     limit: i64,
     cursor: Option<RunCursor>,
-) -> anyhow::Result<(u64, Option<RunCursor>)> {
+) -> anyhow::Result<RunBatch> {
     let (after_at, after_id) = match cursor {
         Some((t, id)) => (Some(t), Some(id)),
         None => (None, None),
     };
     let terminal: Vec<String> = crate::agent_run::TERMINAL_STATUSES.iter().map(|s| s.to_string()).collect();
+    let mut tx = begin_batch(pool).await?;
     let (taken, deleted, last_at, last_id): (i64, i64, Option<DateTime<Utc>>, Option<Uuid>) = sqlx::query_as(
-        "WITH win AS (SELECT id, created_at, status, ended_at FROM agent_run \
-                      WHERE $1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid) \
+        "WITH win AS (SELECT id, created_at FROM agent_run \
+                      WHERE created_at < now() - $5 \
+                        AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid)) \
                       ORDER BY created_at, id LIMIT $3), \
-              del AS (DELETE FROM agent_run r USING win w \
-                      WHERE r.id = w.id AND w.status = ANY($4) AND w.ended_at < now() - $5 RETURNING r.id), \
+              cand AS (SELECT r.id FROM agent_run r JOIN win w ON w.id = r.id \
+                       WHERE r.status = ANY($4) AND r.ended_at < now() - $5 \
+                       ORDER BY r.created_at, r.id FOR UPDATE OF r SKIP LOCKED), \
+              del AS (DELETE FROM agent_run r USING cand c \
+                      WHERE r.id = c.id AND r.status = ANY($4) AND r.ended_at < now() - $5 RETURNING r.id), \
               last AS (SELECT created_at, id FROM win ORDER BY created_at DESC, id DESC LIMIT 1) \
          SELECT (SELECT count(*) FROM win), (SELECT count(*) FROM del), \
                 (SELECT created_at FROM last), (SELECT id FROM last)",
@@ -111,8 +162,9 @@ pub async fn prune_agent_runs_batch(
     .bind(limit)
     .bind(&terminal)
     .bind(older_than)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await?;
+    tx.commit().await?;
     let next = if taken < limit { None } else { last_at.zip(last_id) };
-    Ok((deleted as u64, next))
+    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, next })
 }
