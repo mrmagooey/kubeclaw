@@ -350,6 +350,10 @@ Browsers (Chromium needs roughly 512 MiB to 1 GiB) and some scanners use `/dev/s
 - Writing past `shm_mib` fails inside the tool with ENOSPC; a pod over its memory limit is OOM-killed (`tool exited 137`).
 - The operator ceiling is `KUBECLAW_TOOL_SHM_MAX_MIB`; see the `shm_mib` subsection of section 2 for the registration warnings.
 
+### Output rules and the log cap
+
+An operator can define output rules (`docs/ADMIN-API.md` "Tool output rules") that redact or withhold text in a tool's result before the model, the channel or a task row sees it, so your output may be filtered: matches become `[redacted]` or `[redacted: <label>]`, or the whole result becomes the error `tool output withheld`. You are not told, and the model never sees a flag; a tool that encodes or splits a secret defeats a rule, so do not rely on them. A foreground Job's log also has a cap: more than `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB) of log makes the call fail with `tool output too large` (typed `tool_unavailable`), so print one result, not a stream, and spill large output through `background.reporting` when the tool is a background tool. A log that cannot be read fails the call; it no longer reads as empty output.
+
 ## 8. A worked example
 
 ### The tool
