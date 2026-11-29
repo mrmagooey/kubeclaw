@@ -225,6 +225,23 @@ fn alnum_words(s: &str) -> Vec<String> {
 /// Seeds (byte offset in the needle, text) from which candidate windows are anchored: the rarest two-word shingles, the
 /// rarest words and the longest prefix and suffix of the needle that the document does contain. Rarity is counted with a
 /// cap, so the cost is a few linear scans of the document whatever its size.
+/// Byte length of the longest prefix of `needle` that `doc` contains (binary search: a prefix of a present prefix is present).
+fn longest_prefix_found(doc: &str, needle: &str) -> usize {
+    let (mut lo, mut hi) = (0usize, needle.len());
+    while lo < hi {
+        let mid = floor(needle, (lo + hi + 1) / 2);
+        if mid <= lo {
+            break;
+        }
+        if doc.contains(&needle[..mid]) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
 fn seeds(doc: &str, needle: &str) -> Vec<(usize, String)> {
     let mut words: Vec<(usize, &str)> = Vec::new();
     for w in needle.split_whitespace() {
@@ -255,18 +272,7 @@ fn seeds(doc: &str, needle: &str) -> Vec<(usize, String)> {
         .map(|r| r.2)
         .collect();
     // Longest prefix / suffix of the needle present in the document (monotone, so a binary search over lengths).
-    let (mut lo, mut hi) = (0usize, needle.len());
-    while lo < hi {
-        let mid = floor(needle, (lo + hi + 1) / 2);
-        if mid <= lo {
-            break;
-        }
-        if doc.contains(&needle[..mid]) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
+    let lo = longest_prefix_found(doc, needle);
     if lo >= 8 {
         out.push((0, needle[..lo].to_string()));
     }
@@ -311,23 +317,26 @@ pub fn closest_passage(doc: &str, needle: &str) -> Option<Passage> {
             }
         }
     }
-    let (score, start, noff, hit) = best?;
+    let (score, start, _, _) = best?;
     if score == 0 {
         return None;
     }
     let from = floor(doc, start.saturating_sub(30));
     let to = ceil(doc, start + window);
     let text: String = doc[from..to].chars().take(PASSAGE_CAP).collect();
-    // Line the needle up with the document at the best seed and report where they part.
-    let divergence = (hit >= noff).then(|| {
-        let a: Vec<char> = needle.chars().collect();
-        let b: Vec<char> = doc[start..].chars().take(a.len() + 1).collect();
-        let n = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
-        if n >= a.len() {
-            "the passage contains the whole needle".to_string()
+    // Where the needle stops being the text: its longest prefix that the document contains, and what follows on each side.
+    let lp = longest_prefix_found(doc, needle);
+    let divergence = (lp >= 8).then(|| {
+        let at = doc.find(&needle[..lp]).expect("the prefix was found");
+        let tail = |s: &str| s.chars().take(40).collect::<String>();
+        let (n_tail, d_tail) = (tail(&needle[lp..]), tail(&doc[at + lp..]));
+        if n_tail.is_empty() {
+            "the whole needle is in the document".to_string()
         } else {
-            let tail = |v: &[char]| v[n.min(v.len())..].iter().take(40).collect::<String>();
-            format!("aligned there, the first {n} character(s) agree; then the needle has {:?} and the document has {:?}", tail(&a), tail(&b))
+            format!(
+                "the first {} character(s) of the needle are in the document (at byte {at}); then the needle has {n_tail:?} and the document has {d_tail:?}",
+                needle[..lp].chars().count()
+            )
         }
     });
     Some(Passage {

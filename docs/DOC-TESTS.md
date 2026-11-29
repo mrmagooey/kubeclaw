@@ -1,0 +1,67 @@
+# Doc tests: what they pin and how to change them
+
+The doc tests keep the shipped documents true. They need no cluster and no database. A failing doc test after you edit a
+document means the document and a pinned fact have parted: fix the document, or, when the change is deliberate, the pin.
+
+## Where they live
+
+- `e2e/tests/docs_*.rs`: prose and structure pins, one file per feature, each a no-cluster file listed in
+  `e2e/gate/no-cluster.txt`. They share `e2e/tests/support_docs/mod.rs` (`read_norm`, `assert_mentions`, `assert_absent`,
+  `assert_heading`, `assert_table_row`), which is itself tested by `e2e/tests/docs_support_selftest.rs`.
+- `crates/coordinator/tests/docs_*.rs`: derived checks (`docs_env_reference.rs`, `docs_admin_api.rs`, `docs_derived.rs`).
+
+## The three kinds
+
+1. **Derived**: the fact comes from code, so the test reads the code. Example: `docs_env_reference.rs` scans the source for
+   `KUBECLAW_*` variables and requires a row for each in INSTALL; `docs_derived.rs` walks `kubeclaw-admin --help` and requires
+   every subcommand path in INSTALL, and every property of each manifest schema in its author guide.
+2. **Structural**: a heading or table row exists. Example: `docs_thinking.rs` pins `## Operating thinking` and the row
+   ``| `KUBECLAW_THINKING_BUDGET_TOKENS` | unset (off) |``.
+3. **Prose pin**: an exact sentence. Example: `docs_thinking.rs` pins `**Thinking text is untrusted.**`.
+
+## Rules for a new one
+
+- Derive when the fact comes from code. A typed copy of a code fact is a second place to forget.
+- Pin a heading or table row for structure (the rest of the text may then be reworded freely).
+- Pin an exact sentence only for a statement a reader could be harmed by if it went missing (a safety or trust statement) or
+  that was once wrong; put a comment above the needle saying which. Keep needles short (a phrase, not a paragraph) and
+  normalised: `read_norm` collapses whitespace, so a re-wrap never breaks one.
+- Use `assert_absent` for wording that must not come back. Do not remove a needle to make a test pass; change it to the new
+  wording, and say in the commit why.
+
+## Reading a failure
+
+All failing needles of one call are listed, each with the closest passage of the document and where the needle first parts
+from it. The first line is stable (`<doc> does not mention <k> of <n> needle(s)`), so it can be searched for:
+
+```
+INSTALL.md does not mention 1 of 9 needle(s)
+  [1/1] missing needle: "The configured model needs to support thinking"
+      closest passage (at byte 217336 of 453860): "stops the coordinator at startup. The configured model must support thinking (an upstream rejection fails the turn l"
+      the first 21 character(s) of the needle are in the document (at byte 217370); then the needle has "needs to support thinking" and the document has "must support thinking (an upstream rejec"
+```
+
+To update a pin: edit the needle in the `docs_*.rs` file to the new wording (copy it from the closest passage), rerun that
+test. If you refactor test files themselves, `scripts/doc-test-needles.py` prints every needle with its polarity and
+document; the output before and after must be identical (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md` section 4).
+
+## Known gaps
+
+`docs_derived.rs` holds `KNOWN_UNDOCUMENTED_CLI` and `KNOWN_UNDOCUMENTED_MANIFEST_FIELDS`: what is undocumented today. They may
+only shrink. Documenting an entry makes the test fail until you delete the entry; a new subcommand or schema property that is
+not documented fails. Never add an entry to make a new gap pass.
+
+## Running them
+
+```
+# the e2e doc tests (every no-cluster file; no cluster needed)
+cd e2e && CARGO_BUILD_JOBS=6 cargo test --no-fail-fast $(grep -v '^#' gate/no-cluster.txt | awk 'NF{print "--test " $1}')
+# one file
+cd e2e && CARGO_BUILD_JOBS=6 cargo test --test docs_thinking
+# the derived checks
+CARGO_BUILD_JOBS=6 scripts/test.sh -p kubeclaw-coordinator --test docs_derived --test docs_env_reference --test docs_admin_api
+```
+
+<!-- ci.sh: replace this line and the commands above with `scripts/ci.sh docs` when that job exists (spec 2026-11-29-v2-ci-and-doc-tests.md C2). -->
+`install_render` is in the no-cluster list and holds one test that needs a cluster (`production_overlay_passes_a_server_side_dry_run`;
+the spec's D1 moves it); it fails with no cluster until then.

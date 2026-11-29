@@ -126,7 +126,7 @@ fn every_failing_needle_of_one_call_is_reported_with_its_closest_passage() {
         "the closest passage is printed: {msg}"
     );
     assert!(
-        msg.contains("the first 34 character(s) agree"),
+        msg.contains("the first 34 character(s) of the needle are in the document"),
         "the point of divergence is printed: {msg}"
     );
     assert!(
