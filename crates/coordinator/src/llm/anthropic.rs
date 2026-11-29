@@ -57,17 +57,52 @@ pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
 /// failed turn.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The broker's non-success HTTP status, kept typed in the error chain so the request metrics can classify it without parsing text.
+/// How a failed LLM request failed, as the request metrics classify it (`LlmOutcome::from_error`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HttpStatusError(pub u16);
+pub enum RequestFailure {
+    /// The broker answered with this non-success HTTP status.
+    Status(u16),
+    /// The HTTP client's own timeout fired.
+    Timeout,
+    /// Any other failure to reach the broker or read its stream.
+    Transport,
+}
 
-impl std::fmt::Display for HttpStatusError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "HTTP status {}", self.0)
+/// A failed LLM request: `Display` is the complete message and nothing is chained below it (so `{}`, `{:#}` and `{:?}` print the
+/// text once), while the typed [`RequestFailure`] lets the request metrics classify it without parsing text.
+#[derive(Debug)]
+pub struct LlmRequestError {
+    text: String,
+    pub failure: RequestFailure,
+}
+
+impl LlmRequestError {
+    fn new(text: String, failure: RequestFailure) -> anyhow::Error {
+        anyhow::Error::new(LlmRequestError { text, failure })
+    }
+
+    /// A failed send or read: `text` is the full message; the failure is `Timeout` when `e` is a client timeout.
+    pub(crate) fn from_reqwest(e: &reqwest::Error, text: String) -> anyhow::Error {
+        let failure = if e.is_timeout() { RequestFailure::Timeout } else { RequestFailure::Transport };
+        Self::new(text, failure)
     }
 }
 
-impl std::error::Error for HttpStatusError {}
+#[cfg(test)]
+impl LlmRequestError {
+    /// A value for tests in other modules (the constructors need a live `reqwest` error or response).
+    pub(crate) fn for_test(text: &str, failure: RequestFailure) -> Self {
+        LlmRequestError { text: text.to_string(), failure }
+    }
+}
+
+impl std::fmt::Display for LlmRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for LlmRequestError {}
 
 /// Bounded retry for the request/response-status phase only (architecture
 /// spec §7.2's failure-mode table: "LLM 429 / overload -> bounded retry
@@ -685,10 +720,7 @@ fn sse_to_events(
         let mut buf = String::new();
         let mut state = DecodeState::default();
         while let Some(chunk) = bytes.next().await {
-            let chunk = chunk.map_err(|e| {
-                let text = format!("reading broker response stream: {e}");
-                anyhow::Error::new(e).context(text)
-            })?;
+            let chunk = chunk.map_err(|e| LlmRequestError::from_reqwest(&e, format!("reading broker response stream: {e}")))?;
             buf.push_str(&String::from_utf8_lossy(&chunk));
             check_buffer_within_cap(&buf)?;
             while let Some(pos) = buf.find("\n\n") {
@@ -740,11 +772,7 @@ impl LlmProvider for AnthropicProvider {
                 .json(&body)
                 .send()
                 .await
-                .map_err(|e| {
-                    // Same text as before; the `reqwest` error stays in the chain for the request metrics' timeout/transport split.
-                    let text = format!("calling broker at {url}: {e}");
-                    anyhow::Error::new(e).context(text)
-                })?;
+                .map_err(|e| LlmRequestError::from_reqwest(&e, format!("calling broker at {url}: {e}")))?;
 
             let status = resp.status();
             if status.is_success() {
@@ -754,7 +782,10 @@ impl LlmProvider for AnthropicProvider {
                 let err = resp
                     .error_for_status()
                     .expect_err("a non-success status must produce an error here");
-                return Err(anyhow::Error::new(HttpStatusError(status.as_u16())).context(format!("broker rejected LLM request: {err}")));
+                return Err(LlmRequestError::new(
+                    format!("broker rejected LLM request: {err}"),
+                    RequestFailure::Status(status.as_u16()),
+                ));
             }
             // A retried attempt is its own request for the metrics; the final attempt is counted by the caller of `complete`.
             crate::turn::metrics::record_llm_request(

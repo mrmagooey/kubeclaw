@@ -384,11 +384,17 @@ impl LlmOutcome {
         }
     }
 
-    /// Classifies a failed request from its error chain: a typed HTTP status, else a `reqwest` timeout, else transport.
+    /// Classifies a failed request from its error chain: the typed failure of the provider's `LlmRequestError` (an HTTP status or
+    /// a client timeout), else a bare `reqwest` timeout, else transport.
     pub fn from_error(err: &anyhow::Error) -> LlmOutcome {
+        use crate::llm::anthropic::{LlmRequestError, RequestFailure};
         for cause in err.chain() {
-            if let Some(s) = cause.downcast_ref::<crate::llm::anthropic::HttpStatusError>() {
-                return LlmOutcome::from_status(s.0);
+            if let Some(e) = cause.downcast_ref::<LlmRequestError>() {
+                return match e.failure {
+                    RequestFailure::Status(s) => LlmOutcome::from_status(s),
+                    RequestFailure::Timeout => LlmOutcome::Timeout,
+                    RequestFailure::Transport => LlmOutcome::Transport,
+                };
             }
             if let Some(e) = cause.downcast_ref::<reqwest::Error>() {
                 return if e.is_timeout() { LlmOutcome::Timeout } else { LlmOutcome::Transport };
@@ -608,12 +614,21 @@ mod runtime_tests {
 
     #[test]
     fn errors_classify_through_context_layers() {
-        use crate::llm::anthropic::HttpStatusError;
-        let e = anyhow::Error::new(HttpStatusError(503)).context("broker rejected LLM request: secret text");
+        use crate::llm::anthropic::{LlmRequestError, RequestFailure};
+        let status = |s| anyhow::Error::new(LlmRequestError::for_test("broker rejected LLM request: secret text", RequestFailure::Status(s)));
+        let e = status(503);
         assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Http5xx);
-        let e = anyhow::Error::new(HttpStatusError(429)).context("x");
+        // Context layered on top by a caller does not hide it.
+        let e = status(429).context("x");
         assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Http429);
         assert_eq!(LlmOutcome::from_error(&anyhow::anyhow!("malformed SSE data line")), LlmOutcome::Transport);
+        let t = anyhow::Error::new(LlmRequestError::for_test("calling broker at u: timed out", RequestFailure::Timeout));
+        assert_eq!(LlmOutcome::from_error(&t), LlmOutcome::Timeout);
+        // The alternate and debug renderings print the message once.
+        let e = status(503);
+        assert_eq!(format!("{e:#}"), format!("{e}"));
+        assert_eq!(format!("{e:#}"), "broker rejected LLM request: secret text");
+        assert_eq!(format!("{e:?}"), format!("{e}"));
     }
 
     #[tokio::test]
@@ -631,6 +646,10 @@ mod runtime_tests {
         let err = client.get(format!("http://{addr}/")).send().await.unwrap_err();
         let e = anyhow::Error::new(err).context("calling broker");
         assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Timeout);
+        let err = client.get(format!("http://{addr}/")).send().await.unwrap_err();
+        let e = crate::llm::anthropic::LlmRequestError::from_reqwest(&err, format!("calling broker: {err}"));
+        assert_eq!(LlmOutcome::from_error(&e), LlmOutcome::Timeout);
+        assert_eq!(format!("{e:#}"), format!("{e}"));
         // Nothing listens on port 1.
         let err = reqwest::Client::new().get("http://127.0.0.1:1/").send().await.unwrap_err();
         assert_eq!(LlmOutcome::from_error(&anyhow::Error::new(err)), LlmOutcome::Transport);
