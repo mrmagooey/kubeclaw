@@ -246,3 +246,36 @@ fn the_outside_kubernetes_recipe_uses_the_variables_it_needs() {
         assert!(section.contains(needle), "recipe lacks {needle:?}");
     }
 }
+
+/// docs/INSTALL.md "Metrics": every family either process renders is named in the document. The names come from the rendered
+/// `# TYPE` lines, so a family added without a row fails here; the pool and queue gauges render only once the binary registers
+/// their sources, so they are listed explicitly.
+#[test]
+fn every_rendered_metric_family_is_documented() {
+    const CONDITIONAL: &[&str] = &[
+        "kubeclaw_db_pool_max_connections",
+        "kubeclaw_db_pool_connections",
+        "kubeclaw_db_pool_idle_connections",
+        "kubeclaw_db_pool_in_use_connections",
+        "kubeclaw_turn_queue_depth",
+        "kubeclaw_turns_in_flight",
+    ];
+    let rendered = [
+        kubeclaw_coordinator::metrics::render_all(),
+        kubeclaw_broker::metrics::render_all(),
+    ];
+    let mut names: BTreeSet<String> = rendered
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter_map(|l| l.strip_prefix("# TYPE "))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect();
+    names.extend(CONDITIONAL.iter().map(|s| s.to_string()));
+    assert!(names.len() > 30, "too few families parsed: {names:?}");
+    let missing: Vec<&String> = names
+        .iter()
+        .filter(|n| !INSTALL.contains(&format!("`{n}")))
+        .collect();
+    assert!(missing.is_empty(), "families missing from docs/INSTALL.md: {missing:?}");
+}

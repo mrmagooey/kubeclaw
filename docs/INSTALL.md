@@ -2990,29 +2990,120 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 
 **Switch.** `KUBECLAW_METRICS_BIND` (a socket address such as `0.0.0.0:9004`; unset or empty means no listener). An invalid value or a failed bind aborts startup. After startup the listener is unsupervised: if the metrics server later exits with an error it is only logged, so scraping stops but the coordinator keeps running. The listener serves only `GET /metrics`: `HEAD` and other methods get 405, any other path (including `/healthz`) gets 404. Responses carry `Content-Type: text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
 
-**Families.** Process-wide counters, per coordinator pod:
+**Families.** Process-wide families, per coordinator pod. Labels are fixed words, operator-chosen names (profiles, sandboxes, volume classes) or nothing; they never carry message content, users or principals. Families with a pointer are described in depth in that section.
 
-| Family | Meaning |
-|---|---|
-| `kubeclaw_agent_runs_total{profile,mode,status}` | subagent runs by profile, mode and final status |
-| `kubeclaw_agent_run_seconds` | seconds of the last execution of a finished run (`_sum` and `_count`); a resumed run counts only its final execution, while the token counters are cumulative |
-| `kubeclaw_agent_tokens_total{direction}` | tokens used, `direction` `input` or `output` |
-| `kubeclaw_turn_output_truncated_total` | replies cut off at the output limit |
-| `kubeclaw_reply_summary_total{outcome}` | reply summary calls (channel `summary` reply mode, see "Operating channel output"), `outcome` `ok`, `timeout`, `error` or `empty`; every outcome but `ok` fell back to the final text or the fixed unavailable note |
-| `kubeclaw_reply_summary_store_failures_total` | delivered summaries that could not be stored on the turn's final message (History then omits that turn in summary mode) |
+| Family | Type | Meaning |
+|---|---|---|
+| `kubeclaw_agent_runs_total{profile,mode,status}` | counter | subagent runs by profile, mode and final status |
+| `kubeclaw_agent_run_seconds` | summary | seconds of the last execution of a finished run (`_sum` and `_count`); a resumed run counts only its final execution, while the token counters are cumulative |
+| `kubeclaw_agent_tokens_total{direction}` | counter | tokens used, `direction` `input` or `output` |
+| `kubeclaw_agent_run_resumes_total{profile}` | counter | background subagent runs requeued after their owner stopped (see "Operating subagents") |
+| `kubeclaw_agent_run_compactions_total{profile,mode}` | counter | subagent run transcripts compacted |
+| `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` | counter | approval requests raised inside subagent runs, by how they ended (`approved`, `denied`, `expired`, `cancelled`, `refused`); a turn's own approvals are not counted |
+| `kubeclaw_turn_output_truncated_total` | counter | replies cut off at the output limit |
+| `kubeclaw_reply_summary_total{outcome}` | counter | reply summary calls (channel `summary` reply mode, see "Operating channel output"), `outcome` `ok`, `timeout`, `error` or `empty`; every outcome but `ok` fell back to the final text or the fixed unavailable note |
+| `kubeclaw_reply_summary_store_failures_total` | counter | delivered summaries that could not be stored on the turn's final message (History then omits that turn in summary mode) |
+| `kubeclaw_sandbox_exec_total{sandbox,outcome}` | counter | `kubeclaw/sandbox_exec` calls (see "Operating sandboxes") |
+| `kubeclaw_sandbox_warm_starts_total{sandbox}` | counter | warm sandbox pods started (see "Warm sandboxes") |
+| `kubeclaw_sandbox_warm_stops_total{sandbox,reason}` | counter | warm sandbox stops by reason (see "Warm sandboxes") |
+| `kubeclaw_sandbox_warm_active` | gauge | live warm sandbox rows at the last sweep of this process |
+| `kubeclaw_volume_created_total{class}` | counter | managed volumes created (see "Managed volumes") |
+| `kubeclaw_volume_deleted_total{class,reason}` | counter | managed volumes removed after their PVC was gone (see "Managed volumes") |
+| `kubeclaw_volume_busy_total{class}` | counter | calls that gave up waiting for a busy managed volume |
+| `kubeclaw_volume_delete_failures_total{class}` | counter | managed volume PVC deletes of the sweep that failed |
+| `kubeclaw_volume_active` | gauge | live (non-erasing) managed volume rows at the last sweep of this process |
+| `kubeclaw_activity_events_total{outcome}` | counter | activity events, `outcome` `stored` or `no_entry` (see "Operating activity") |
+| `kubeclaw_activity_entries_over_cap_total` | counter | activity entries opened above the entry cap because every entry was live |
+| `kubeclaw_roster_reports_total{outcome}` | counter | conversation roster reports by outcome (see "Operating activity") |
+| `kubeclaw_tool_output_rule_hits_total{action}` | counter | output rules that hit a tool result, `action` `redact` or `withhold` (see the tool output rules section) |
+| `kubeclaw_tool_output_scan_overruns_total` | counter | tool results withheld because the rule scan overran its budget or growth bound |
+| `kubeclaw_tool_output_rule_build_errors_total` | counter | stored output rules that could not be compiled and withhold their tools instead |
+| `kubeclaw_tool_output_rule_refresh_failures_total` | counter | failed refreshes of the stored output rules; the replica keeps its last good rules |
+| `kubeclaw_turns_total{kind,outcome}` | counter | turn executions; `kind` `inbound`, `scheduled`, `task_result` or `agent_run`; `outcome` `completed`, `refused`, `failed`, `cancelled`, `timed_out` or `aborted` |
+| `kubeclaw_turn_seconds` | histogram | execution time of a turn; queue wait is not included |
+| `kubeclaw_llm_requests_total{outcome}` | counter | LLM requests; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout` or `transport`; each retried provider attempt counts as its own request |
+| `kubeclaw_llm_request_seconds` | histogram | duration of an LLM request; a streamed request lasts until its stream ends or fails |
+| `kubeclaw_turn_queue_depth` | gauge | turns queued behind a running turn of their conversation, summed over all conversations (appears once the turn control is up) |
+| `kubeclaw_turns_in_flight` | gauge | turns currently holding a conversation slot (appears with `kubeclaw_turn_queue_depth`) |
+| `kubeclaw_db_pool_max_connections` | gauge | configured maximum of the main Postgres pool (`KUBECLAW_DB_MAX_CONNECTIONS`, default 10) |
+| `kubeclaw_db_pool_connections` | gauge | connections open in the main pool (idle plus in use) |
+| `kubeclaw_db_pool_idle_connections` | gauge | open pool connections that are idle |
+| `kubeclaw_db_pool_in_use_connections` | gauge | open pool connections that are checked out |
+| `kubeclaw_loop_passes_total{loop,result}` | counter | passes of a background loop; `result` `ok`, `failed` or `panicked` (see "Background loops") |
+| `kubeclaw_loop_last_success_timestamp_seconds{loop}` | gauge | Unix time of the last successful pass of a loop, 0 before the first |
+| `kubeclaw_loop_running{loop}` | gauge | 1 while a loop's task is alive, 0 once it has ended |
+| `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
+| `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
+| `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state, only for outboxes that have one |
+
+The `kubeclaw_db_pool_*` gauges are read from the pool when scraped (no query is made) and the two queue gauges from the turn control; neither group appears before the coordinator has registered its pool or turn control, the other families are always rendered. The broker has its own listener and families (see "Broker metrics").
 
 Label values are escaped. A family appears with its `HELP` and `TYPE` lines even before it has a sample.
 
-**Enabling it.** Add the component `deploy/components/metrics` to your overlay. It sets `KUBECLAW_METRICS_BIND=0.0.0.0:9004`, adds the `metrics` containerPort 9004 and the NetworkPolicy `coordinator-metrics-ingress`:
+**Enabling it.** Add the component `deploy/components/metrics` to your overlay. It sets `KUBECLAW_METRICS_BIND=0.0.0.0:9004` and adds the `metrics` containerPort 9004 and the NetworkPolicy `coordinator-metrics-ingress` on the coordinator, and sets `KUBECLAW_BROKER_METRICS_BIND=0.0.0.0:9005`, adds the `metrics` containerPort 9005 and the NetworkPolicy `broker-metrics-ingress` on the broker:
 
 ```yaml
 components:
   - ../../deploy/components/metrics
 ```
 
-Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003.
+Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003. The same holds for the broker: its base ingress policy admits only the broker listener, so 9005 is closed without `broker-metrics-ingress`.
 
-**Trust boundary.** The listener has no authentication. `coordinator-metrics-ingress` has ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The counters carry profile names and usage totals, no message content.
+**Trust boundary.** The listeners have no authentication. `coordinator-metrics-ingress` and `broker-metrics-ingress` each have ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The coordinator's counters carry profile names, sandbox names, volume classes and usage totals, no message content; the broker's carry catalog entry names and fixed words.
+
+### Broker metrics
+
+The broker serves its own families on a separate opt-in listener, with no database behind it: every value is process memory and resets when the broker pod restarts.
+
+**Switch.** `KUBECLAW_BROKER_METRICS_BIND` (a socket address such as `0.0.0.0:9005`; unset or empty means no listener). The component `deploy/components/metrics` sets it and opens 9005 (containerPort `metrics`, NetworkPolicy `broker-metrics-ingress`). The listener serves only `GET /metrics`. The broker's `/healthz` on 8443 stays static (it reports that the process is serving) and is unaffected.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `kubeclaw_broker_requests_total{entry,outcome}` | counter | proxied workload requests on 8443 (HTTP proxy request, WebSocket handshake or CONNECT; `/healthz`, `/keys` and `/verify` are not proxied requests) |
+| `kubeclaw_broker_tunnels_active` | gauge | CONNECT tunnels open now (public, tcp and tunnel entries alike) |
+| `kubeclaw_broker_token_rejections_total{reason}` | counter | presented tokens a verifier refused, on either listener |
+| `kubeclaw_broker_dns_denied_total` | counter | DNS answers the filtering resolver refused (every address denied, or non-IPv4) |
+
+`entry` is the catalog entry id the request resolved to, `dynamic` for a dynamic-service request (its identifier is request-supplied, so never a label) or `none` when no entry was resolved. `outcome` is `ok` (an upstream replied, any status relayed from it included, or the broker's own 1xx-3xx), `unauthenticated` (broker 401, or 407 for a CONNECT without credentials), `denied` (403: token not authorising the entry or destination, policy refusal, deny-list hit), `not_found` (404: no catalog entry), `upstream_error` (502 or 504: the dial or exchange with the upstream failed), `bad_request` (any other 4xx) or `error` (any other 5xx: secret store unavailable, concurrency cap, internal failure). `reason` is `expired`, `bad_signature`, `wrong_audience`, `unknown_key`, `wrong_type`, `malformed`, `not_authorized` (verified, but the token does not name the entry), `replayed` (single-use token seen again) or `other`. A request with no token at all is not a rejected token; it shows as `unauthenticated`.
+
+**Scrape trust boundary.** The same as the coordinator's: `broker-metrics-ingress` admits only a pod labelled `kubeclaw.io/metrics-scraper: "true"` in a namespace labelled the same, and the port is closed without the policy. The labels are catalog entry names and fixed words, never a user, principal, destination host, path or token content. Scrape broker pods individually (a PodMonitor with `selector: {matchLabels: {app: broker}}` and the `metrics` port).
+
+### Background loops
+
+The coordinator runs background loops (delivery workers, pruners, the scheduler and others) that are otherwise invisible: a loop that stopped, or that fails every pass, leaves no sign except missing work. Each loop reports `kubeclaw_loop_passes_total{loop,result}`, `kubeclaw_loop_last_success_timestamp_seconds{loop}` and `kubeclaw_loop_running{loop}`.
+
+- **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker` and `outbox_sampler`.
+- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`) and `activity_sweeper` (the activity hub enabled).
+- **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends is logged as an error and is not restarted automatically. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
+
+**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state.
+
+**Reading the numbers.** Counters reset when the pod restarts (use `rate()` and `increase()`). `kubeclaw_turn_seconds` measures the execution of a turn from its start to its end and excludes the time it queued behind another turn of its conversation, which is `kubeclaw_turn_queue_depth`'s concern. All labels are fixed words or operator-chosen names, never content. The thresholds below are examples to adapt, not defaults shipped with KubeClaw; the right staleness bound depends on each loop's interval.
+
+```promql
+# EXAMPLE: a loop's task has ended
+kubeclaw_loop_running == 0
+
+# EXAMPLE: a loop has not succeeded for 10 minutes (pick N per loop; 0 means never succeeded since start)
+time() - kubeclaw_loop_last_success_timestamp_seconds{loop="scheduler"} > 600
+
+# EXAMPLE: an outbox is not draining (oldest undelivered row older than 5 minutes)
+kubeclaw_outbox_oldest_age_seconds > 300
+
+# EXAMPLE: dead letters (rows the outbox gave up on)
+kubeclaw_outbox_gave_up > 0
+
+# EXAMPLE: the database pool is saturated
+kubeclaw_db_pool_in_use_connections / kubeclaw_db_pool_max_connections > 0.9
+
+# EXAMPLE: more than 10% of LLM requests fail
+sum(rate(kubeclaw_llm_requests_total{outcome!="ok"}[5m])) / sum(rate(kubeclaw_llm_requests_total[5m])) > 0.1
+
+# EXAMPLE: p95 turn latency above 2 minutes
+histogram_quantile(0.95, sum by (le) (rate(kubeclaw_turn_seconds_bucket[10m]))) > 120
+```
+
+If the pool is saturated, raise `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, range 2 to 100) and keep it below Postgres's own connection limit across replicas. Readiness (`/readyz`, see "Health endpoints") uses a separate one-connection pool, so a saturated main pool alone does not make the pod unready.
 
 **Scraping.** With the Prometheus Operator, a PodMonitor in the monitoring namespace (its pods must carry the label, for example through the Prometheus `podMetadata`):
 
