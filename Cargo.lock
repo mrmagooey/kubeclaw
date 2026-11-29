@@ -1914,6 +1914,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kubeclaw-broker",
+ "kubeclaw-metrics",
  "kubeclaw-proto",
  "kubeclaw-test-support",
  "libc",
@@ -2143,6 +2144,7 @@ dependencies = [
  "kube",
  "kubeclaw-broker",
  "kubeclaw-coordinator",
+ "kubeclaw-metrics",
  "kubeclaw-policy",
  "kubeclaw-proto",
  "kubeclaw-store",
@@ -2184,6 +2186,10 @@ dependencies = [
  "libc",
  "serde_json",
 ]
+
+[[package]]
+name = "kubeclaw-metrics"
+version = "0.1.0"
 
 [[package]]
 name = "kubeclaw-policy"

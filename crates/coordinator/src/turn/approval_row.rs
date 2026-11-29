@@ -305,23 +305,34 @@ pub async fn sweep_on_start(pool: &PgPool) {
 }
 
 /// Hourly prune of resolved rows for the life of the process; same never-die loop shape as `channel::run_inbound_pruner`.
-pub async fn run_approval_pruner(pool: PgPool) {
-    let mut interval = tokio::time::interval(APPROVAL_PRUNE_INTERVAL);
-    loop {
-        interval.tick().await;
-        let tick = AssertUnwindSafe(approval_request::prune_resolved_older_than(
-            &pool,
-            Duration::from_secs(APPROVAL_RETENTION_DAYS * 86400),
-        ))
-        .catch_unwind()
-        .await;
-        match tick {
-            Ok(Ok(pruned)) => tracing::debug!(pruned, "approval_request prune tick"),
-            Ok(Err(e)) => tracing::error!(error = %e, "prune_resolved_older_than failed"),
-            Err(panic) => tracing::error!(
-                panic = %crate::panic_message(&*panic),
-                "PANIC in approval_request prune tick -- recovered, pruner continuing to the next tick"
-            ),
+pub fn run_approval_pruner(pool: PgPool) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("approval_pruner", move |handle| async move {
+        let mut interval = tokio::time::interval(APPROVAL_PRUNE_INTERVAL);
+        loop {
+            interval.tick().await;
+            let tick = AssertUnwindSafe(approval_request::prune_resolved_older_than(
+                &pool,
+                Duration::from_secs(APPROVAL_RETENTION_DAYS * 86400),
+            ))
+            .catch_unwind()
+            .await;
+            match tick {
+                Ok(Ok(pruned)) => {
+                    handle.pass(crate::supervise::PassResult::Ok);
+                    tracing::debug!(pruned, "approval_request prune tick")
+                }
+                Ok(Err(e)) => {
+                    handle.pass(crate::supervise::PassResult::Failed);
+                    tracing::error!(error = %e, "prune_resolved_older_than failed")
+                }
+                Err(panic) => {
+                    handle.pass(crate::supervise::PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "PANIC in approval_request prune tick -- recovered, pruner continuing to the next tick"
+                    )
+                }
+            }
         }
-    }
+    })
 }

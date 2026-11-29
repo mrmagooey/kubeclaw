@@ -585,7 +585,7 @@ async fn summarise(
         thinking_budget: None,
     };
     let call = async {
-        let mut stream = deps.llm.complete(req).await?;
+        let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
         trail.metrics().begin_call();
         let mut usage = super::metrics::CallUsage::new(&trail.metrics);
         let mut text = String::new();

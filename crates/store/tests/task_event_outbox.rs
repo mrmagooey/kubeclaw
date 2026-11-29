@@ -394,3 +394,25 @@ async fn an_expired_lease_is_re_leased_and_the_first_workers_marks_are_refused()
     assert_eq!((lease, attempts, delivered), (Some(b.leased_until), 0, None), "still leased to B, untouched");
     assert!(mark_delivered(&w.pool, b.id, b.leased_until).await.unwrap(), "B's mark succeeds");
 }
+
+#[tokio::test]
+async fn backlog_counts_pending_leased_and_given_up_rows() {
+    let w = world().await;
+    let b = kubeclaw_store::task_event_outbox::backlog(&w.pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, Some(0)));
+    cap(&w.pool, "one", &["kubeclaw.on_task_complete"], json!({})).await;
+    cap(&w.pool, "two", &["kubeclaw.on_task_complete"], json!({})).await;
+    let t = ended_task(&w, "e1", "completed").await;
+    assert_eq!(enqueue(&w.pool, t, None).await, 2);
+    let b = kubeclaw_store::task_event_outbox::backlog(&w.pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (2, Some(0)));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    let rows = lease_due(&w.pool, 10, 60).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(kubeclaw_store::task_event_outbox::backlog(&w.pool).await.unwrap().pending, 2, "leased rows count");
+    assert!(mark_delivered(&w.pool, rows[0].id, rows[0].leased_until).await.unwrap());
+    assert_eq!(kubeclaw_store::task_event_outbox::backlog(&w.pool).await.unwrap().pending, 1);
+    assert!(mark_gave_up(&w.pool, rows[1].id, rows[1].leased_until, "boom").await.unwrap());
+    let b = kubeclaw_store::task_event_outbox::backlog(&w.pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, Some(1)));
+}

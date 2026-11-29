@@ -517,3 +517,33 @@ async fn ordering_is_per_capability_not_per_principal() {
         "b's enabled stays behind b's disabled"
     );
 }
+
+#[tokio::test]
+async fn backlog_counts_pending_leased_and_given_up_rows() {
+    let (pool, _g) = test_pool().await;
+    let u = insert_user(&pool, "u1", None, "active").await;
+    let b = kubeclaw_store::lifecycle_outbox::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, Some(0)));
+    for c in ["a", "b", "c"] {
+        insert_cap(&pool, c, &["kubeclaw/on_principal_disabled"]).await;
+    }
+    assert_eq!(enqueue(&pool, u, "disabled").await, 3);
+    let b = kubeclaw_store::lifecycle_outbox::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (3, Some(0)));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    // leased rows still count
+    let rows = lease_due(&pool, 10, 60).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        kubeclaw_store::lifecycle_outbox::backlog(&pool).await.unwrap().pending,
+        3
+    );
+    assert!(mark_delivered(&pool, rows[0].id, rows[0].leased_until).await.unwrap());
+    assert_eq!(
+        kubeclaw_store::lifecycle_outbox::backlog(&pool).await.unwrap().pending,
+        2
+    );
+    assert!(mark_gave_up(&pool, rows[1].id, rows[1].leased_until, "boom").await.unwrap());
+    let b = kubeclaw_store::lifecycle_outbox::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (1, Some(1)));
+}

@@ -183,16 +183,23 @@ impl OutputRules {
     /// consecutive failure; no rule data either way) and keeps the old snapshot. It holds a `Weak` and stops when the handle is dropped.
     pub fn spawn_refresher(self: &Arc<Self>, pool: sqlx::PgPool, every: Duration) {
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        crate::supervise::spawn_loop("output_rules_refresher", move |handle| async move {
             let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             let mut consecutive_failures = 0u32;
             loop {
                 tick.tick().await;
-                let Some(this) = weak.upgrade() else { break };
+                let Some(this) = weak.upgrade() else {
+                    handle.finish(); // the owner is gone: a normal end
+                    break;
+                };
                 match this.refresh_once(&pool).await {
-                    Ok(()) => consecutive_failures = 0,
+                    Ok(()) => {
+                        consecutive_failures = 0;
+                        handle.pass(crate::supervise::PassResult::Ok);
+                    }
                     Err(e) => {
+                        handle.pass(crate::supervise::PassResult::Failed);
                         consecutive_failures = consecutive_failures.saturating_add(1);
                         metrics::record_refresh_failure();
                         if consecutive_failures >= REFRESH_ERROR_AFTER {

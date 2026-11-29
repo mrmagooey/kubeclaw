@@ -17,6 +17,7 @@ pub mod connect;
 pub mod dns_filter;
 pub mod dynamic;
 pub mod internal;
+pub mod metrics;
 pub mod position;
 pub mod proxy;
 pub mod public;

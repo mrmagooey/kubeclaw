@@ -158,21 +158,32 @@ pub fn delivery_resources(row: &kubeclaw_store::task::TaskRow) -> Vec<String> {
 /// One task tick: the sweeper, delivery of the results that are due, then the bounded background-Job reconcile and reap
 /// (a result they complete is delivered by the NEXT tick, 5 s later). Called by `schedule::scheduler_tick` after the schedule
 /// pass, in its own `catch_unwind`, so a panic here never stops the scheduler (the sweeper runs first).
-pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
+///
+/// Returns the worst `PassResult` of its steps (agent pass, sweep, delivery, reconcile, reap): `Failed` when a step hit the error path
+/// it logs for the step as a whole, `Panicked` when a `catch_unwind` caught a panic. The warm-sandbox and volume sweeps are
+/// `tokio::spawn`ed detached and cannot be awaited, so they are NOT reflected in the result.
+pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::supervise::PassResult {
+    use crate::supervise::PassResult;
     use futures::FutureExt;
     // R1: the agent pass runs FIRST and only claims and spawns; it never awaits a run.
-    agent_pass(deps).await;
+    let mut result = agent_pass(deps).await;
     let swept = std::panic::AssertUnwindSafe(sweep::sweep(deps))
         .catch_unwind()
         .await;
     match swept {
         Ok(Ok(report)) if report == sweep::SweepReport::default() => {}
         Ok(Ok(report)) => tracing::info!(?report, "task sweep"),
-        Ok(Err(e)) => tracing::error!(error = %e, "task sweep failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the task sweeper -- recovered; the sweep resumes on the next tick"
-        ),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "task sweep failed");
+            result = result.worse(PassResult::Failed);
+        }
+        Err(panic) => {
+            tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the task sweeper -- recovered; the sweep resumes on the next tick"
+            );
+            result = result.worse(PassResult::Panicked);
+        }
     }
     let tick = std::panic::AssertUnwindSafe(delivery::deliver_pending(deps, chrono::Utc::now()))
         .catch_unwind()
@@ -186,12 +197,18 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
                 }
             }
         }
-        Ok(Err(e)) => tracing::error!(error = %e, "task delivery tick failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the task tick -- recovered; task deliveries resume on the next tick. \
-             This is an operational emergency: investigate the root cause."
-        ),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "task delivery tick failed");
+            result = result.worse(PassResult::Failed);
+        }
+        Err(panic) => {
+            tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the task tick -- recovered; task deliveries resume on the next tick. \
+                 This is an operational emergency: investigate the root cause."
+            );
+            result = result.worse(PassResult::Panicked);
+        }
     }
     // Kubernetes work LAST and bounded (spec P10): a degraded API can slow reconcile/reap but never delays a delivery
     // (capability tasks included) or the next schedule fire.
@@ -202,11 +219,17 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
     match reconciled {
         Ok(Ok(report)) if report == background::ReconcileReport::default() => {}
         Ok(Ok(report)) => tracing::info!(?report, "background Job reconcile"),
-        Ok(Err(e)) => tracing::error!(error = %e, "background Job reconcile failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the background Job reconciler -- recovered; it resumes on the next tick"
-        ),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "background Job reconcile failed");
+            result = result.worse(PassResult::Failed);
+        }
+        Err(panic) => {
+            tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the background Job reconciler -- recovered; it resumes on the next tick"
+            );
+            result = result.worse(PassResult::Panicked);
+        }
     }
     let reaped = std::panic::AssertUnwindSafe(background::reap_until(deps, deadline))
         .catch_unwind()
@@ -214,29 +237,46 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
     match reaped {
         Ok(Ok(report)) if report == background::ReapReport::default() => {}
         Ok(Ok(report)) => tracing::info!(?report, "background Job reaper"),
-        Ok(Err(e)) => tracing::error!(error = %e, "background Job reaper failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the background Job reaper -- recovered; it resumes on the next tick"
-        ),
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "background Job reaper failed");
+            result = result.worse(PassResult::Failed);
+        }
+        Err(panic) => {
+            tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the background Job reaper -- recovered; it resumes on the next tick"
+            );
+            result = result.worse(PassResult::Panicked);
+        }
     }
     // Warm sandbox sweep (W6): Kubernetes work too, so after the deliveries; every process runs it, at most every 30 s.
     warm_sweep::tick(deps).await;
     // Managed volume sweep (V11): the same shape, at most every 60 s per process.
     volume_sweep::tick(deps).await;
+    result
 }
 
 /// The agent pass in its own `catch_unwind`: a panic or an error here never stops the rest of the tick (or the scheduler's wake path).
-pub async fn agent_pass(deps: &std::sync::Arc<crate::turn::TurnDeps>) {
+pub async fn agent_pass(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::supervise::PassResult {
+    use crate::supervise::PassResult;
     use futures::FutureExt;
     match std::panic::AssertUnwindSafe(agent::start_pending(deps)).catch_unwind().await {
-        Ok(Ok(0)) => {}
-        Ok(Ok(started)) => tracing::info!(started, "background subagent runs started"),
-        Ok(Err(e)) => tracing::error!(error = ?e, "the agent pass failed"),
-        Err(panic) => tracing::error!(
-            panic = %crate::panic_message(&*panic),
-            "PANIC in the agent pass -- recovered; it resumes on the next tick"
-        ),
+        Ok(Ok(0)) => PassResult::Ok,
+        Ok(Ok(started)) => {
+            tracing::info!(started, "background subagent runs started");
+            PassResult::Ok
+        }
+        Ok(Err(e)) => {
+            tracing::error!(error = ?e, "the agent pass failed");
+            PassResult::Failed
+        }
+        Err(panic) => {
+            tracing::error!(
+                panic = %crate::panic_message(&*panic),
+                "PANIC in the agent pass -- recovered; it resumes on the next tick"
+            );
+            PassResult::Panicked
+        }
     }
 }
 

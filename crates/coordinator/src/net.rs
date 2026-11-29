@@ -25,6 +25,24 @@ pub fn healthz_router() -> Router {
     Router::new().route("/healthz", axum::routing::get(|| async { "ok" }))
 }
 
+/// `GET /readyz`: 200 "ok" while the readiness state says the database is reachable, else 503 "database unavailable". No auth and no
+/// database access in the handler (it reads only the state the checker maintains). Merged outside the layers like [`healthz_router`].
+pub fn readyz_router(readiness: crate::readiness::Readiness) -> Router {
+    Router::new().route(
+        "/readyz",
+        axum::routing::get(move || {
+            let ready = readiness.is_ready(std::time::Instant::now());
+            async move {
+                if ready {
+                    (StatusCode::OK, "ok")
+                } else {
+                    (StatusCode::SERVICE_UNAVAILABLE, "database unavailable")
+                }
+            }
+        }),
+    )
+}
+
 /// A whole-request timeout: any handler that hasn't produced a response
 /// within `timeout` has its future dropped (cancelling whatever read it
 /// was blocked on -- e.g. a stalled upload body) and a synthetic 408 is

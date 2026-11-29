@@ -21,6 +21,7 @@ pub mod identity;
 pub mod inbound;
 pub mod lifecycle_outbox;
 pub mod link_code;
+pub mod outbox_backlog;
 pub mod output;
 pub mod principal_erase;
 pub mod rbac;
@@ -40,6 +41,7 @@ pub mod tool_output_rule;
 pub mod volume;
 pub mod warm_sandbox;
 
+pub use outbox_backlog::Backlog;
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use output::{channel_instance_output, OutputSettings, ReplyLevel, ThinkingLevel, ToolLevel};
 pub use seed::{seed_admin, AdminAlreadyExists};

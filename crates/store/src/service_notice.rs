@@ -1,6 +1,7 @@
 //! Pending approve/reject notices for dynamic services (secret backends spec 5.6). The worker lives in the coordinator
 //! (`secrets::notice`); this module is the table.
 use chrono::{DateTime, Utc};
+use crate::Backlog;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -121,4 +122,16 @@ pub async fn claim(pool: &PgPool, service_id: Uuid) -> anyhow::Result<bool> {
         .execute(pool)
         .await?;
     Ok(r.rows_affected() == 1)
+}
+
+/// Backlog gauges' read. A delivered notice is DELETED by `claim`, so every row present is undelivered; oldest age from
+/// `created_at`. No give-up state (`gave_up` is `None`). The table holds at most one row per pending dynamic service, so the
+/// unindexed scan is tiny.
+pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
+    let (pending, oldest): (i64, Option<f64>) = sqlx::query_as(
+        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM service_notice",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: None })
 }

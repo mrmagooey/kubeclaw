@@ -19,6 +19,7 @@ use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
+use crate::supervise::PassResult;
 use crate::quota::{self, QuotaDecision, QuotaKind};
 use crate::turn::control::{Admission, Owner, SlotGuard, SlotKey};
 use crate::turn::{TurnContext, TurnDeps};
@@ -204,11 +205,11 @@ const SCHEDULE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// One scheduler tick: the former body of `run_scheduler`'s loop (its `catch_unwind` and its logging),
 /// callable on its own so a test runs exactly one tick without waiting for the 5 s interval.
 #[doc(hidden)]
-pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
+pub async fn scheduler_tick(deps: &Arc<TurnDeps>) -> PassResult {
     let tick = std::panic::AssertUnwindSafe(fire_due_schedules(deps, chrono::Utc::now()))
         .catch_unwind()
         .await;
-    match tick {
+    let result = match tick {
         Ok(Ok(outcomes)) => {
             for (id, outcome) in outcomes {
                 // A deferral logs once per episode inside `prepare_fire`; a line per tick would be noise.
@@ -216,16 +217,24 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
                     tracing::info!(schedule_id = %id.0, outcome = ?outcome, "schedule poll fired");
                 }
             }
+            PassResult::Ok
         }
-        Ok(Err(e)) => tracing::error!(error = %e, "fire_due_schedules failed"),
-        Err(panic) => tracing::error!(
+        Ok(Err(e)) => {
+            tracing::error!(error = %e, "fire_due_schedules failed");
+            PassResult::Failed
+        }
+        Err(panic) => {
+            tracing::error!(
             panic = %crate::panic_message(&*panic),
             "PANIC in scheduler tick -- recovered, scheduler continuing to the next tick. \
              This is an operational emergency: every schedule in this deployment was at \
              risk of silently going dead. Investigate the root cause."
-        ),
-    }
-    crate::task::task_tick(deps).await;
+            );
+            PassResult::Panicked
+        }
+    };
+    // The whole tick's result: the schedule poll AND the task tick's steps (its detached warm/volume sweeps excepted).
+    result.worse(crate::task::task_tick(deps).await)
 }
 
 /// Polls for and fires due schedules on a fixed interval (M2a spec §6) for
@@ -246,16 +255,22 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) {
 /// originally did) precisely so a test in this crate's own `tests/`
 /// directory can drive it directly -- a `src/bin/` binary's private
 /// functions are otherwise unreachable from an integration test.
-pub async fn run_scheduler(deps: Arc<TurnDeps>) {
-    let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
-    loop {
-        tokio::select! {
-            _ = interval.tick() => scheduler_tick(&deps).await,
-            // `kubeclaw/start_agent` wakes the agent pass so a background run starts at once, not a tick later (Q16). Only the agent
-            // pass: schedules, the sweeper and delivery keep their own cadence.
-            () = deps.background.wake_notified() => crate::task::agent_pass(&deps).await,
+///
+/// Reports to the `scheduler` loop: a pass is a whole tick (the schedule poll and the task tick's awaited steps; its detached warm/volume sweeps are not
+/// included). The wake-up agent pass is NOT reported as a scheduler pass: an `Ok` wake would otherwise move the scheduler's
+/// last-success timestamp while full ticks keep failing. Registered when this is CALLED, not when the future is first polled.
+pub fn run_scheduler(deps: Arc<TurnDeps>) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("scheduler", move |handle| async move {
+        let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => handle.pass(scheduler_tick(&deps).await),
+                // `kubeclaw/start_agent` wakes the agent pass so a background run starts at once, not a tick later (Q16). Only the agent
+                // pass: schedules, the sweeper and delivery keep their own cadence.
+                () = deps.background.wake_notified() => { crate::task::agent_pass(&deps).await; }
+            }
         }
-    }
+    })
 }
 
 /// What `prepare_fire` decided.

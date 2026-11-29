@@ -995,12 +995,17 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
             !coord.contains("tcpSocket"),
             "{path}: coordinator probes must not be tcpSocket"
         );
-        for kind in ["readinessProbe", "livenessProbe"] {
+        // kustomize sorts keys, so the readiness probe's explicit failureThreshold renders ahead of httpGet.
+        for (kind, lead, probe_path) in [
+            ("readinessProbe", "failureThreshold: 3\n          ", "/readyz"),
+            ("livenessProbe", "", "/healthz"),
+            ("startupProbe", "failureThreshold: 60\n          ", "/healthz"),
+        ] {
             assert!(
                 coord.contains(&format!(
-                    "{kind}:\n          httpGet:\n            path: /healthz\n            port: 9001\n"
+                    "{kind}:\n          {lead}httpGet:\n            path: {probe_path}\n            port: 9001\n"
                 )),
-                "{path}: coordinator {kind} is GET /healthz on 9001:\n{coord}"
+                "{path}: coordinator {kind} is GET {probe_path} on 9001:\n{coord}"
             );
         }
         assert!(!coord.contains("grpc:"), "{path}: no grpc probe (k8s minimum stays 1.22)");
@@ -1897,16 +1902,20 @@ fn doc_of<'a>(docs: &[&'a str], kind: &str, name: &str) -> Option<&'a str> {
 }
 
 fn assert_metrics_policy_single_peer(rendered: &str) {
+    assert_metrics_policy_for(rendered, "coordinator-metrics-ingress", "coordinator", 9004);
+}
+
+fn assert_metrics_policy_for(rendered: &str, policy: &str, app: &str, port: u16) {
     let docs = render_docs(rendered);
-    let np = doc_of(&docs, "NetworkPolicy", "coordinator-metrics-ingress")
-        .unwrap_or_else(|| panic!("coordinator-metrics-ingress missing: {rendered}"));
+    let np = doc_of(&docs, "NetworkPolicy", policy).unwrap_or_else(|| panic!("{policy} missing: {rendered}"));
     let v: policy_lines::Policy = policy_lines::parse(np);
     assert_eq!(np.matches("- from:").count(), 1, "exactly one `- from:` in the policy: {np}");
     assert_eq!(v.from_peers, 1, "exactly one from peer: {np}");
     assert!(v.peer_has_both, "the one peer carries both selectors: {np}");
-    assert!(np.contains("app: coordinator"), "{np}");
+    assert!(np.contains(&format!("app: {app}\n")), "{np}");
     assert!(np.contains("- Ingress") && !np.contains("- Egress"), "{np}");
-    assert_eq!(np.matches("port: 9004").count(), 1, "{np}");
+    assert_eq!(np.matches("port: ").count(), 1, "exactly one port: {np}");
+    assert_eq!(np.matches(&format!("port: {port}\n")).count(), 1, "{np}");
     assert!(np.contains("protocol: TCP"), "{np}");
     assert_eq!(
         np.matches("kubeclaw.io/metrics-scraper: \"true\"").count(),
@@ -1963,9 +1972,12 @@ mod policy_lines {
 fn base_alone_exposes_no_metrics_port() {
     let rendered = kustomize("deploy/overlays/production");
     assert!(!rendered.contains("9004"), "base must not mention 9004");
+    assert!(!rendered.contains("9005"), "base must not mention 9005");
+    assert!(!rendered.contains("KUBECLAW_BROKER_METRICS_BIND"), "{rendered}");
     assert!(!rendered.contains("KUBECLAW_METRICS_BIND"), "{rendered}");
     let docs = render_docs(&rendered);
     assert!(doc_of(&docs, "NetworkPolicy", "coordinator-metrics-ingress").is_none());
+    assert!(doc_of(&docs, "NetworkPolicy", "broker-metrics-ingress").is_none());
 }
 
 #[test]
@@ -1991,8 +2003,31 @@ fn metrics_component_adds_env_port_and_single_peer_policy() {
     // Only the policy above and the coordinator mention 9004.
     for d in docs.iter().filter(|d| d.contains("9004")) {
         assert!(
-            d.contains("name: coordinator-metrics-ingress\n") || d.contains("\nkind: Deployment\n"),
+            d.contains("name: coordinator-metrics-ingress\n") || d.contains("name: coordinator\n"),
             "unexpected 9004 mention: {d}"
+        );
+    }
+    assert_broker_metrics(&rendered);
+}
+
+/// The broker half of the component: env and `metrics` port on the broker Deployment, one additive single-peer policy on
+/// 9005 only, and nothing else (broker-ingress included) naming 9005.
+fn assert_broker_metrics(rendered: &str) {
+    assert_metrics_policy_for(rendered, "broker-metrics-ingress", "broker", 9005);
+    let docs = render_docs(rendered);
+    let dep = doc_of(&docs, "Deployment", "broker").expect("broker");
+    assert!(dep.contains("- name: KUBECLAW_BROKER_METRICS_BIND\n          value: 0.0.0.0:9005"), "{dep}");
+    assert!(dep.contains("- containerPort: 9005\n          name: metrics\n          protocol: TCP"), "{dep}");
+    for p in ["8443", "8444"] {
+        assert!(dep.contains(&format!("containerPort: {p}")), "{p}: {dep}");
+    }
+    assert!(!dep.contains("9004"), "the broker does not get the coordinator's port: {dep}");
+    let ingress = doc_of(&docs, "NetworkPolicy", "broker-ingress").expect("broker-ingress");
+    assert!(!ingress.contains("9005"), "broker-ingress is not patched: {ingress}");
+    for d in docs.iter().filter(|d| d.contains("9005")) {
+        assert!(
+            d.contains("name: broker-metrics-ingress\n") || d.contains("name: broker\n"),
+            "unexpected 9005 mention: {d}"
         );
     }
 }
@@ -2005,6 +2040,7 @@ fn metrics_component_composes_with_single_namespace_without_touching_its_policy(
     assert!(!rendered.contains("\nkind: ClusterRole\n"), "single-namespace still applies");
     let coord = doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("coordinator-egress");
     assert!(!coord.contains("kubeclaw.io/capability-namespace"), "{coord}");
+    assert_broker_metrics(&rendered);
 }
 
 // ---- v2 warm sandboxes: the opt-in RBAC component (deploy/components/warm-sandboxes) ----

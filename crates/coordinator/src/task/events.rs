@@ -22,6 +22,7 @@ use kubeclaw_store::hook_notice::{self as notice_store, NewNotice};
 use kubeclaw_store::task::{self, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task_event_outbox::{self, OutboxRow};
 use sqlx::PgPool;
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -360,19 +361,26 @@ pub async fn deliver_pass(deps: &TaskEventDeps) -> anyhow::Result<PassReport> {
 
 /// Same loop as `lifecycle::spawn_lifecycle_worker`: the first pass at once, a panic inside a pass is logged and the loop continues.
 pub fn spawn_task_event_worker(deps: TaskEventDeps, every: Duration) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("task_event_worker", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(deliver_pass(&deps)).catch_unwind().await {
                 Ok(Ok(report)) => {
+                    handle.pass(PassResult::Ok);
                     if report != PassReport::default() {
                         tracing::info!(?report, "task event delivery pass");
                     }
                 }
-                Ok(Err(e)) => tracing::error!(error = %e, "task event delivery pass failed"),
-                Err(panic) => tracing::error!(panic = %crate::panic_message(&*panic), "task event delivery pass panicked; continuing"),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = %e, "task event delivery pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(panic = %crate::panic_message(&*panic), "task event delivery pass panicked; continuing")
+                }
             }
         }
     })

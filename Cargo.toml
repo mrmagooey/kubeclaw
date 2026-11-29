@@ -4,6 +4,7 @@ members = [
     "crates/proto",
     "crates/store",
     "crates/policy",
+    "crates/metrics",
     "crates/broker",
     "crates/coordinator",
     "crates/exec",

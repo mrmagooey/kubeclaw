@@ -3,7 +3,8 @@
 //! is scoped to the instance of the session that sent it and is a no-op unless the row is still `pending`.
 
 use chrono::{DateTime, Utc};
-use sqlx::PgExecutor;
+use crate::Backlog;
+use sqlx::{PgExecutor, PgPool};
 
 /// Column caps for a recorded failure. The coordinator sanitises first; these are a defensive floor.
 pub const MAX_FAILURE_CODE_CHARS: usize = 64;
@@ -227,4 +228,18 @@ pub async fn due_resends_for(
     .bind(limit)
     .fetch_all(db)
     .await?)
+}
+
+/// Backlog gauges' read: pending = `state = 'pending'` (awaiting the adapter's ack; the ack deletes the row), oldest age from
+/// `enqueued_at`, and gave_up = the retained `failed`/`expired` rows (pruned by `prune_done_older_than`, so bounded). One
+/// statement; the pending subset is served by `channel_outbound_pending_idx`, the rest by `channel_outbound_done_idx`.
+pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
+    let (pending, oldest, gave_up): (i64, Option<f64>, i64) = sqlx::query_as(
+        "SELECT p.n, p.oldest, (SELECT count(*) FROM channel_outbound WHERE state <> 'pending') \
+         FROM (SELECT count(*) AS n, EXTRACT(EPOCH FROM now() - min(enqueued_at))::float8 AS oldest \
+               FROM channel_outbound WHERE state = 'pending') p",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: Some(gave_up) })
 }

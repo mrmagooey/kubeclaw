@@ -241,3 +241,84 @@ fn sigterm_during_startup_exits_zero_promptly() {
     let st = wait_exit(&mut k.0, Duration::from_secs(5));
     assert!(st.success(), "expected exit 0, got {st}");
 }
+
+/// One blocking `GET /metrics` against the coordinator's opt-in metrics listener.
+fn scrape(addr: &str) -> String {
+    let mut s = TcpStream::connect(addr).unwrap();
+    s.write_all(b"GET /metrics HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    resp
+}
+
+/// Spec V2/V3: `/readyz` on the blob listener is 200 once the coordinator serves, and `/metrics` carries the pool gauges with the
+/// default max of 10.
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_is_200_and_pool_gauges_are_exposed() {
+    let mut c = start().await;
+    let blob = c.ports[1].clone();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let url = format!("http://{blob}/readyz");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let r = client.get(&url).send().await.unwrap();
+        if r.status() == 200 {
+            assert_eq!(r.text().await.unwrap(), "ok");
+            break;
+        }
+        assert_eq!(r.status(), 503);
+        assert!(Instant::now() < deadline, "/readyz never became 200");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let body = scrape(c.ports.last().unwrap());
+    assert!(body.contains("\nkubeclaw_db_pool_max_connections 10\n"), "{body}");
+    // Runtime visibility V6: the turn families are present from the start and the idle queue gauges read zero.
+    assert!(body.contains("# TYPE kubeclaw_turn_seconds histogram\n"), "{body}");
+    assert!(body.contains("\nkubeclaw_turn_queue_depth 0\n"), "{body}");
+    assert!(body.contains("\nkubeclaw_turns_in_flight 0\n"), "{body}");
+    // Runtime visibility V7: the outbox sampler's first pass lands shortly after start; an idle database has an empty lifecycle outbox.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let body = loop {
+        let body = scrape(c.ports.last().unwrap());
+        if body.contains("\nkubeclaw_outbox_backlog{outbox=\"lifecycle\"} 0\n") {
+            break body;
+        }
+        assert!(Instant::now() < deadline, "no outbox gauge: {body}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(body.contains("# TYPE kubeclaw_outbox_backlog gauge\n"), "{body}");
+    assert!(body.contains("\nkubeclaw_outbox_gave_up{outbox=\"lifecycle\"} 0\n"), "{body}");
+    assert!(!body.contains("kubeclaw_outbox_gave_up{outbox=\"hook_notice\"}"), "{body}");
+    sigterm(&c.child);
+    let st = wait_exit(&mut c.child, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+}
+
+/// Spec V5: every always-on background loop is registered and running once the coordinator serves, and a clean shutdown is not
+/// reported as a dead loop.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_always_on_background_loop_is_running_on_metrics() {
+    use kubeclaw_coordinator::supervise::{CONDITIONAL_LOOP_NAMES, LOOP_NAMES};
+    let mut c = start().await;
+    let metrics = c.ports.last().unwrap().clone();
+    let body = scrape(&metrics);
+    for name in LOOP_NAMES {
+        assert!(body.contains(&format!("\nkubeclaw_loop_running{{loop=\"{name}\"}} 1\n")), "{name} not running: {body}");
+        assert!(body.contains(&format!("\nkubeclaw_loop_passes_total{{loop=\"{name}\",result=\"ok\"}} ")), "{name} passes: {body}");
+        assert!(body.contains(&format!("\nkubeclaw_loop_last_success_timestamp_seconds{{loop=\"{name}\"}} ")), "{name} last success: {body}");
+    }
+    // Nothing else is registered: a loop added without a list entry is caught here (the conditional ones may or may not be on).
+    let running: Vec<&str> = body
+        .lines()
+        .filter_map(|l| l.strip_prefix("kubeclaw_loop_running{loop=\""))
+        .filter_map(|l| l.split('"').next())
+        .collect();
+    for name in &running {
+        assert!(LOOP_NAMES.contains(name) || CONDITIONAL_LOOP_NAMES.contains(name), "unlisted loop {name}");
+    }
+    sigterm(&c.child);
+    let st = wait_exit(&mut c.child, Duration::from_secs(5));
+    assert!(st.success(), "expected exit 0, got {st}");
+    let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
+    assert!(!log.contains("ended outside shutdown"), "a loop was reported dead on a clean shutdown:\n{log}");
+}

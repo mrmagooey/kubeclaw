@@ -21,3 +21,28 @@ spec:
       ports:
         - protocol: TCP
           port: 9004
+---
+# The broker's own listener (docs/specs/2026-11-29-v2-runtime-visibility.md, V10). Additive to broker-ingress, which is not
+# patched: allow rules of several policies union, and this one opens 9005 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-metrics-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Ingress
+  ingress:
+    # ONE peer carrying both selectors, for the reason given on coordinator-metrics-ingress.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubeclaw.io/metrics-scraper: "true"
+          podSelector:
+            matchLabels:
+              kubeclaw.io/metrics-scraper: "true"
+      ports:
+        - protocol: TCP
+          port: 9005

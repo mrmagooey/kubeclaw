@@ -281,6 +281,7 @@ async fn write_handler(
     let claims = match st.verifier.verify_secret_admin_at(token, now) {
         Ok(c) => c,
         Err(e) => {
+            crate::metrics::token_rejected(&e);
             diag(format!("kubeclaw-broker: internal token refused: {e}"));
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -328,6 +329,10 @@ async fn write_handler(
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
         }
         Err(why) => {
+            crate::metrics::token_rejected_with(match why {
+                JtiRefusal::Replayed => "replayed",
+                _ => "malformed",
+            });
             diag(format!("kubeclaw-broker: internal token refused: {why:?}"));
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::UNAUTHORIZED, "unauthorized");

@@ -149,6 +149,9 @@ pub struct CoordinatorConfig {
     pub approval_ui_url: Option<String>,
     /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
     pub agent_max_per_turn: u32,
+    /// `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, `2..=100`): the main Postgres pool's size. The readiness checker holds one more
+    /// connection outside this limit.
+    pub db_max_connections: u32,
     /// `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (default 3600, `30..=86400`): the clamp of a background run's `deadline_seconds`.
     pub agent_max_deadline_seconds: u64,
     /// `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`): pending plus running background runs, all principals.
@@ -279,6 +282,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("approval_max_args_bytes", &self.approval_max_args_bytes)
             .field("turn_tool_concurrency", &self.turn_tool_concurrency)
             .field("agent_max_per_turn", &self.agent_max_per_turn)
+            .field("db_max_connections", &self.db_max_connections)
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
             .field("agent_max_chain_depth", &self.agent_max_chain_depth)
@@ -590,6 +594,7 @@ impl CoordinatorConfig {
         let volume_total =
             parse_bounded_seconds("KUBECLAW_VOLUME_TOTAL", std::env::var_os("KUBECLAW_VOLUME_TOTAL").as_deref(), 500, 1, 10_000)? as u32;
         let approval_ui_url = parse_approval_ui_url(std::env::var_os("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
+        let db_max_connections = parse_db_max_connections(std::env::var_os("KUBECLAW_DB_MAX_CONNECTIONS").as_deref())?;
         let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
             parse_agent_max_deadline_seconds(std::env::var_os("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
@@ -645,6 +650,7 @@ impl CoordinatorConfig {
             volume_total,
             approval_ui_url,
             agent_max_per_turn,
+            db_max_connections,
             agent_max_deadline_seconds,
             agent_max_background,
             agent_max_chain_depth,
@@ -1002,6 +1008,17 @@ pub fn parse_turn_tool_concurrency(raw: Option<&std::ffi::OsStr>) -> anyhow::Res
     Ok(usize::try_from(n)?)
 }
 
+/// Default for `KUBECLAW_DB_MAX_CONNECTIONS`.
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+
+/// Parses `KUBECLAW_DB_MAX_CONNECTIONS`: unset or empty = 10; otherwise ASCII digits only within `2..=100`; anything else is a
+/// startup error naming the variable.
+pub fn parse_db_max_connections(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let raw = raw.filter(|r| !r.is_empty());
+    let n = parse_bounded_seconds("KUBECLAW_DB_MAX_CONNECTIONS", raw, DEFAULT_DB_MAX_CONNECTIONS as u64, 2, 100)?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_AGENT_MAX_PER_TURN`: unset = 8; otherwise ASCII digits only within `1..=32`; anything else is a startup error.
 pub fn parse_agent_max_per_turn(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
     let n = parse_bounded_seconds(
@@ -1266,6 +1283,7 @@ mod tests {
         "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
         "KUBECLAW_VOLUME_TOTAL",
         "KUBECLAW_APPROVAL_UI_URL",
+        "KUBECLAW_DB_MAX_CONNECTIONS",
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
@@ -1603,6 +1621,7 @@ mod tests {
             volume_total: 500,
             approval_ui_url: None,
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
+            db_max_connections: DEFAULT_DB_MAX_CONNECTIONS,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
             agent_max_chain_depth: crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH,
@@ -2276,6 +2295,20 @@ mod tests {
             std::env::set_var(var, good);
         }
         clear_all();
+    }
+
+    #[test]
+    fn db_max_connections_parses_within_bounds_and_names_the_variable() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_db_max_connections(None).unwrap(), 10);
+        assert_eq!(parse_db_max_connections(os("")).unwrap(), 10);
+        assert_eq!(parse_db_max_connections(os("2")).unwrap(), 2);
+        assert_eq!(parse_db_max_connections(os("25")).unwrap(), 25);
+        assert_eq!(parse_db_max_connections(os("100")).unwrap(), 100);
+        for bad in ["1", "0", "101", "x", "-5", " 5", "5.0"] {
+            let e = parse_db_max_connections(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_DB_MAX_CONNECTIONS"), "{bad:?}: {e}");
+        }
     }
 
     #[test]

@@ -394,6 +394,11 @@ async fn run_server() -> anyhow::Result<()> {
     // exits 0 promptly; once serving, `serving` is set and the graceful
     // drain in `run_server_inner` takes over instead.
     let shutdown = kubeclaw_broker::shutdown::install_signal_handler()?;
+    // The loop registry reads it to tell an expected loop end (shutdown) from a dead loop.
+    kubeclaw_coordinator::supervise::watch_shutdown(shutdown.clone());
+    // Whatever way this function returns (graceful end or a startup error after loops were spawned), the loops that the runtime
+    // then drops are ending with the process, not crashing: without this each logs an error that buries the real one.
+    let _ending = kubeclaw_coordinator::supervise::MarkShuttingDownOnDrop;
     let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let during_startup = {
         let shutdown = shutdown.clone();
@@ -479,13 +484,20 @@ async fn run_server_inner(
     };
 
     let pool = PgPoolOptions::new()
-        .max_connections(10)
+        .max_connections(config.db_max_connections)
         .connect(&config.database_url)
         .await
         .context("connecting to Postgres")?;
     kubeclaw_store::run_migrations(&pool)
         .await
         .context("running database migrations")?;
+    kubeclaw_coordinator::db_metrics::set_pool(&pool);
+    kubeclaw_coordinator::outbox_metrics::spawn_sampler(pool.clone(), kubeclaw_coordinator::outbox_metrics::SAMPLE_INTERVAL);
+    // Spec V3: the dedicated readiness checker (own one-connection pool, outside the main pool's limit) starts before any listener
+    // serves; `/readyz` on the blob listener reads its state.
+    let readiness = kubeclaw_coordinator::readiness::Readiness::new(kubeclaw_coordinator::readiness::CHECK_INTERVAL);
+    kubeclaw_coordinator::readiness::spawn_checker(readiness.clone(), &config.database_url)
+        .context("starting the readiness checker")?;
     // No live approval registry survives a restart, so every `pending` approval row is stale. Before any listener serves.
     // Correct only because the coordinator is a single replica with strategy `Recreate` (deploy/base/coordinator.yaml), so no
     // peer can own a live pending approval (docs/specs/2026-11-20-v2-structured-approvals.md section 3).
@@ -807,6 +819,7 @@ async fn run_server_inner(
     let turn_control = Arc::new(
         kubeclaw_coordinator::turn::control::TurnControl::from_config(&config).with_output_rules(output_rules.clone()),
     );
+    kubeclaw_coordinator::turn::metrics::set_control(&turn_control);
     cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
@@ -1195,7 +1208,7 @@ async fn run_server_inner(
     let blob_shutdown = shutdown.clone();
     let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
     let blob_task = tokio::spawn(async move {
-        if let Err(e) = serve_blob(blob_bind, blob_state, blob_shutdown, blob_tls).await {
+        if let Err(e) = serve_blob(blob_bind, blob_state, readiness, blob_shutdown, blob_tls).await {
             tracing::error!(error = %e, "blob upload server exited");
         }
     });
@@ -1293,10 +1306,12 @@ async fn serve_admin(
 async fn serve_blob(
     bind: std::net::SocketAddr,
     state: Arc<BlobState>,
+    readiness: kubeclaw_coordinator::readiness::Readiness,
     shutdown: Shutdown,
     tls: Option<tokio_rustls::TlsAcceptor>,
 ) -> anyhow::Result<()> {
-    let app = kubeclaw_coordinator::blob_router(state);
+    // `/readyz` merges outside the router's timeout and concurrency layers, like the `/healthz` already merged by `blob_router`.
+    let app = kubeclaw_coordinator::blob_router(state).merge(kubeclaw_coordinator::net::readyz_router(readiness));
     let listener = tokio::net::TcpListener::bind(bind)
         .await
         .with_context(|| format!("binding blob upload listener on {bind}"))?;
@@ -2847,6 +2862,19 @@ mod tests {
         assert_eq!(main_src.matches("LiveTurns::default()").count(), 1, "one live-turn set is created");
         assert!(main_src[deps..launcher].contains("live_turns: live_turns.clone(),"), "deps get the shared set");
         assert!(main_src[launcher..set].contains("            live_turns.clone(),\n"), "the gateway state gets the same set");
+    }
+
+    /// A startup failure after loops were spawned must not make each of them log "ended outside shutdown".
+    #[test]
+    fn run_server_marks_the_process_ending_on_every_return() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let start = main_src.find("async fn run_server() ->").expect("run_server");
+        let end = main_src.find("async fn run_server_inner(").expect("run_server_inner");
+        let body = &main_src[start..end];
+        let guard = body.find("let _ending = kubeclaw_coordinator::supervise::MarkShuttingDownOnDrop;").expect("drop guard");
+        let inner = body.find("run_server_inner(shutdown.clone(), serving)").expect("the server future");
+        assert!(guard < inner, "the guard is held before the server future runs");
     }
 
     /// The opt-in metrics listener is bound inline (a failure aborts startup), only when configured, and served with the

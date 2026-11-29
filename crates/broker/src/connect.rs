@@ -588,6 +588,14 @@ where
 /// has touched `req`'s body or extensions -- `hyper::upgrade::on(req)`
 /// below still has an intact `OnUpgrade` to take.
 pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
+    // `entry` is the label of `kubeclaw_broker_requests_total`: set to the catalog entry once one is resolved.
+    let mut entry = crate::metrics::ENTRY_NONE.to_string();
+    let resp = handle_inner(state, req, &mut entry).await;
+    crate::metrics::record_response(&entry, &resp);
+    resp
+}
+
+async fn handle_inner(state: Arc<AppState>, req: Request, label: &mut String) -> Response {
     let Some(authority) = req.uri().authority().map(|a| a.as_str().to_string()) else {
         return plain_response(StatusCode::BAD_REQUEST);
     };
@@ -596,9 +604,10 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
     };
     let Some(entry) = find_tunnel_entry(&state.catalog, &host, port) else {
         // H5: no Tunnel entry matches, so this is a public CONNECT (the old 404 is gone; H6 explains the 407).
-        return public_connect(state, req, host, port).await;
+        return public_connect(state, req, host, port, label).await;
     };
     let entry_id = entry.id.clone();
+    label.clone_from(&entry_id);
 
     // T3/T13(ii)/T19: a tunnel requires a capability token naming the
     // entry, verified with `verify_tunnel` -- never `verify` -- so a
@@ -622,7 +631,8 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
     };
     let claims = match state.keyring.verify_tunnel(&token) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
+            crate::metrics::token_rejected(&e);
             audit_tunnel(
                 "connect",
                 "anonymous",
@@ -635,6 +645,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
         }
     };
     if !claims.creds.iter().any(|c| c == &entry_id) {
+        crate::metrics::token_rejected_with("not_authorized");
         audit_tunnel(
             "connect",
             &claims.sub,
@@ -729,6 +740,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
     );
     let principal = claims.sub.clone();
     let idle_timeout = state.tunnel_idle_timeout;
+    let open = crate::metrics::TunnelGauge::open();
 
     // T9: the 200 response IS the upgrade signal -- everything after this
     // point is a pure byte copy, never inspected; the broker never touches
@@ -740,6 +752,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
     // is re-checked once the pipe is open, so an open tunnel survives its
     // token's later expiry or revocation by design.
     tokio::spawn(async move {
+        let _open = open;
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,
@@ -785,7 +798,7 @@ pub async fn handle(state: Arc<AppState>, req: Request) -> Response {
 /// Responses are `plain_response(status)` as Tunnel's, plus the 407 header. Every denial writes exactly one
 /// `audit_public_connect` line; an allowed open writes one, and its close writes one `audit_public_close`. `kind=` per
 /// T10.
-async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: u16) -> Response {
+async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: u16, label: &mut String) -> Response {
     let hp = format!("{host}:{port}");
     // T3/T10: a strict IPv4 literal can only be admitted by a tcp entry; every denial of one is kind=tcp.
     let literal = parse_ipv4_literal(&host);
@@ -804,7 +817,8 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
     // (b) H2: `verify` (typ broker), never `verify_tunnel`.
     let claims = match state.keyring.verify(&token) {
         Ok(c) => c,
-        Err(_) => {
+        Err(e) => {
+            crate::metrics::token_rejected(&e);
             // Plan ruling S4 (item 2): a tunnel holder naming an authority that matches no Tunnel entry keeps its
             // old 404 and the old Tunnel-style denial line.
             if state.keyring.verify_tunnel(&token).is_ok() {
@@ -855,6 +869,7 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
         };
     let kind = ConnectKind::of(entry);
     let entry_id = entry.id.clone();
+    label.clone_from(&entry_id);
     let dest = dial_addr.to_string();
 
     // (f) H9/T9: RAII permit, held until the pipe closes; every early return below drops it. The same counter for both
@@ -880,7 +895,9 @@ async fn public_connect(state: Arc<AppState>, req: Request, host: String, port: 
     audit_public_connect(kind, sub, &entry_id, &hp, &dest, "allowed", "-");
     let principal = claims.sub.clone();
     let idle_timeout = state.tunnel_idle_timeout;
+    let open = crate::metrics::TunnelGauge::open();
     tokio::spawn(async move {
+        let _open = open;
         let started = Instant::now();
         let upgraded = match hyper::upgrade::on(req).await {
             Ok(u) => u,

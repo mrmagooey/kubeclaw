@@ -92,11 +92,18 @@ reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
 reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents
 conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks
-deploy/components/metrics/* metrics_endpoint install_render deploy_ops_render
+deploy/components/metrics/* metrics_endpoint runtime_visibility install_render deploy_ops_render
 crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
 crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
+crates/metrics/* runtime_visibility metrics_endpoint
+crates/coordinator/src/supervise.rs runtime_visibility
+crates/coordinator/src/readiness.rs runtime_visibility
+crates/coordinator/src/db_metrics.rs runtime_visibility
+crates/coordinator/src/outbox_metrics.rs runtime_visibility
+crates/coordinator/src/turn/metrics.rs runtime_visibility
+crates/broker/src/metrics.rs runtime_visibility install_render
 crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/mod.rs sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes managed_volumes

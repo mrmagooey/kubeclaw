@@ -226,22 +226,29 @@ impl RunHandle {
 /// L5: the heartbeat task. Every `lease / 3` it renews this process's rows and fences the runs it lost. It runs until
 /// `BackgroundJobs::shutdown_agents` (graceful shutdown) stops it, NOT at the shutdown signal: the process keeps its rows alive while
 /// it still drains, and hands them over only after the runs are stopped. A failed beat is logged and retried at the next tick.
-pub async fn run_heartbeat(background: Arc<BackgroundJobs>, pool: PgPool) {
-    let mut interval = tokio::time::interval(background.agent_lease() / 3);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                if let Err(error) = background.heartbeat_once(&pool).await {
-                    tracing::warn!(?error, "the agent run lease heartbeat failed; retrying at the next tick");
+///
+/// Reports to the `background_heartbeat` loop (registered when this is called). Its normal end after `shutdown_agents` is expected.
+pub fn run_heartbeat(background: Arc<BackgroundJobs>, pool: PgPool) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("background_heartbeat", move |handle| async move {
+        let mut interval = tokio::time::interval(background.agent_lease() / 3);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    if let Err(error) = background.heartbeat_once(&pool).await {
+                        handle.pass(crate::supervise::PassResult::Failed);
+                        tracing::warn!(?error, "the agent run lease heartbeat failed; retrying at the next tick");
+                    } else {
+                        handle.pass(crate::supervise::PassResult::Ok);
+                    }
                 }
+                () = background.stopped.notified() => return,
             }
-            () = background.stopped.notified() => return,
+            if background.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
         }
-        if background.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-    }
+    })
 }
 
 /// Removes the id on EVERY exit of the supervisor, including a panic (unwinding drops locals) and the early return of

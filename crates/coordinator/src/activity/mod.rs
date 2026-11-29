@@ -436,13 +436,18 @@ impl ActivityHub {
             return;
         }
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        crate::supervise::spawn_loop("activity_sweeper", move |handle| async move {
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let Some(hub) = weak.upgrade() else { break };
+                let Some(hub) = weak.upgrade() else {
+                    handle.finish(); // the owner is gone: a normal end
+                    break;
+                };
+                // A panic here ends the task (no catch_unwind: it is a lock and a retain), which `spawn_loop` reports.
                 hub.sweep();
+                handle.pass(crate::supervise::PassResult::Ok);
             }
         });
     }

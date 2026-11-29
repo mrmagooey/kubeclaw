@@ -278,3 +278,23 @@ async fn erasing_a_principal_removes_only_its_notices() {
     assert_eq!(again.hook_notices_removed, 0, "idempotent");
     assert!(!again.audited, "nothing removed, nothing audited");
 }
+
+#[tokio::test]
+async fn backlog_counts_unsent_rows_and_has_no_give_up_state() {
+    let (pool, _g, alice) = world().await;
+    let b = hn::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, None));
+    hn::enqueue(&pool, &[notice(alice, "cap", "k1"), notice(alice, "cap", "k2")])
+        .await
+        .unwrap();
+    let b = hn::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (2, None));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM hook_notice WHERE dedupe_key = 'k1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    hn::mark_sent(&mut conn, id).await.unwrap();
+    assert_eq!(hn::backlog(&pool).await.unwrap().pending, 1);
+}

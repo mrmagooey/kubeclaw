@@ -3,6 +3,7 @@
 //! queries (`coordinator::hook_notice`) and erasure. Rows are never deleted on send (`sent_at` is set so the rate limit keeps
 //! counting) and are pruned 24 hours after `created_at`.
 use anyhow::Context;
+use crate::Backlog;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -280,4 +281,15 @@ mod tests {
         let e = Uuid::parse_str("6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e").unwrap();
         assert_eq!(event_dedupe_key(e, "notifier"), "event:6f1d2c3b-4a5d-4e52-8a3e-0b9a1f9e1c5e:notifier");
     }
+}
+
+/// Backlog gauges' read: pending = `sent_at IS NULL` (what `due_live`/`claim` select), oldest age from `created_at`. There is no
+/// give-up state (an unsent row is retried until the 24 h prune deletes it), so `gave_up` is `None`. Served by `hook_notice_due_idx`.
+pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
+    let (pending, oldest): (i64, Option<f64>) = sqlx::query_as(
+        "SELECT count(*), EXTRACT(EPOCH FROM now() - min(created_at))::float8 FROM hook_notice WHERE sent_at IS NULL",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: None })
 }
