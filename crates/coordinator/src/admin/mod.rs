@@ -8,7 +8,6 @@
 use axum::extract::{ConnectInfo, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use kubeclaw_broker::{Catalog, KeyRing};
 use kubeclaw_policy::{AuthzRequest, Decision, PolicyEngine, ResourceRef, Verb};
@@ -21,9 +20,12 @@ use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+use self::access::{Access, AdminRoutes, MIGRATION};
 use crate::auth::{Authenticator, Credentials, Principal};
 use crate::channel::registry::ConnectionRegistry;
 
+pub mod access;
+pub use access::RouteSpec;
 mod agent_routes;
 mod api_key_routes;
 pub mod activity_api;
@@ -579,13 +581,35 @@ impl AdminState {
     }
 }
 
+/// The main (request-timeout-bounded) routes: the admin REST surface plus the approvals and activity list/get routes
+/// (merged inside `router_routes`).
+fn main_routes() -> AdminRoutes {
+    router_routes()
+}
+
+/// The long-lived event stream routes, merged outside the request timeout.
+fn stream_routes() -> AdminRoutes {
+    approval_api::stream_routes().merge(activity_api::stream_routes())
+}
+
+/// The specs of every route the admin listener serves (needs no state).
+pub fn route_table() -> Vec<access::RouteSpec> {
+    let mut specs = main_routes().finish().1;
+    specs.extend(stream_routes().finish().1);
+    specs
+}
+
 pub fn router(state: Arc<AdminState>) -> Router {
     let request_timeout = state.request_timeout;
+    let table = access::AccessTable::new(&route_table());
+    let enforce_state = access::EnforceState { state: state.clone(), table };
+    let layer = || axum::middleware::from_fn_with_state(enforce_state.clone(), access::enforce);
     // The event stream is long-lived by design, so it is merged outside the whole-request timeout.
-    let streams = approval_api::stream_routes()
-        .merge(activity_api::stream_routes())
-        .with_state(state.clone());
-    router_routes()
+    let streams = stream_routes().finish().0.route_layer(layer()).with_state(state.clone());
+    main_routes()
+        .finish()
+        .0
+        .route_layer(layer())
         .layer(axum::middleware::from_fn_with_state(
             request_timeout,
             crate::net::request_timeout_layer,
@@ -595,269 +619,122 @@ pub fn router(state: Arc<AdminState>) -> Router {
         .merge(crate::net::healthz_router())
 }
 
-fn router_routes() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/authenticate", post(authenticate))
-        .route("/admin/logout", post(logout))
-        .route(
-            "/admin/users",
-            get(list_users).post(user_routes::create_user_route),
-        )
-        .route("/admin/users/:username", get(user_routes::get_user_route))
-        .route(
-            "/admin/users/:username/password",
-            post(user_routes::set_password_route),
-        )
-        .route(
-            "/admin/users/:username/disable",
-            post(user_routes::disable_user_route),
-        )
-        .route(
-            "/admin/users/:username/erase",
-            post(user_routes::erase_user_route),
-        )
-        .route(
-            "/admin/users/:username/enable",
-            post(user_routes::enable_user_route),
-        )
-        .route(
-            "/admin/users/:username/approve",
-            post(user_routes::approve_user_route),
-        )
-        .route(
-            "/admin/users/:username/api-keys",
-            get(api_key_routes::list_api_keys_route).post(api_key_routes::create_api_key_route),
-        )
-        .route(
-            "/admin/users/:username/api-keys/:id",
-            get(api_key_routes::get_api_key_route).delete(api_key_routes::revoke_api_key_route),
-        )
-        .route(
-            "/admin/registration",
-            get(registration_routes::get_registration_route)
-                .put(registration_routes::put_registration_route),
-        )
+fn router_routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .post("/authenticate", authenticate, Access::Public)
+        .post("/admin/logout", logout, MIGRATION)
+        .get("/admin/users", list_users, MIGRATION)
+        .post("/admin/users", user_routes::create_user_route, MIGRATION)
+        .get("/admin/users/:username", user_routes::get_user_route, MIGRATION)
+        .post("/admin/users/:username/password", user_routes::set_password_route, MIGRATION)
+        .post("/admin/users/:username/disable", user_routes::disable_user_route, MIGRATION)
+        .post("/admin/users/:username/erase", user_routes::erase_user_route, MIGRATION)
+        .post("/admin/users/:username/enable", user_routes::enable_user_route, MIGRATION)
+        .post("/admin/users/:username/approve", user_routes::approve_user_route, MIGRATION)
+        .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, MIGRATION)
+        .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, MIGRATION)
+        .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, MIGRATION)
+        .delete("/admin/users/:username/api-keys/:id", api_key_routes::revoke_api_key_route, MIGRATION)
+        .get("/admin/registration", registration_routes::get_registration_route, MIGRATION)
+        .put("/admin/registration", registration_routes::put_registration_route, MIGRATION)
         .merge(approval_api::routes())
         .merge(activity_api::routes())
-        .route("/admin/whoami", get(whoami))
-        .route(
-            "/admin/identities",
-            get(identity_routes::list_identities_route).post(link_identity_route),
-        )
-        .route(
-            "/admin/identities/:provider/:subject",
-            get(identity_routes::get_identity_route).delete(unlink_identity_route),
-        )
-        .route(
-            "/admin/identities/clear-relink",
-            post(identity_routes::clear_relink_route),
-        )
-        .route(
-            "/admin/registry/tools",
-            get(registry_routes::list_tools_route),
-        )
-        .route(
-            "/admin/registry/tools/:name",
-            put(registry_routes::put_tool_route)
-                .get(registry_routes::get_tool_route)
-                .delete(registry_routes::delete_tool_route),
-        )
-        .route("/admin/sandboxes", get(sandbox_routes::list_sandboxes_route))
-        .route(
-            "/admin/sandboxes/:name",
-            put(sandbox_routes::put_sandbox_route)
-                .get(sandbox_routes::get_sandbox_route)
-                .delete(sandbox_routes::delete_sandbox_route),
-        )
-        .route("/admin/tool-output-rules", get(tool_output_rule_routes::list_rules_route))
-        .route(
-            "/admin/tool-output-rules/:name",
-            put(tool_output_rule_routes::put_rule_route)
-                .get(tool_output_rule_routes::get_rule_route)
-                .delete(tool_output_rule_routes::delete_rule_route),
-        )
-        .route("/admin/volumes", get(volume_routes::list_volumes_route))
-        .route(
-            "/admin/volumes/:name",
-            put(volume_routes::put_volume_route)
-                .get(volume_routes::get_volume_route)
-                .delete(volume_routes::delete_volume_route),
-        )
-        .route(
-            "/admin/volumes/:name/instances",
-            get(volume_routes::list_instances_route).delete(volume_routes::delete_instances_route),
-        )
-        .route("/admin/volumes/:name/instances/:id", delete(volume_routes::delete_instance_route))
-        .route(
-            "/admin/registry/capabilities",
-            get(registry_routes::list_capabilities_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name",
-            put(registry_routes::put_capability_route)
-                .get(registry_routes::get_capability_route)
-                .delete(registry_routes::delete_capability_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name/tools",
-            get(tool_surface_routes::get_capability_tools_route),
-        )
-        .route(
-            "/admin/registry/channels",
-            get(registry_routes::list_channels_route),
-        )
-        .route(
-            "/admin/registry/channels/:name",
-            put(registry_routes::put_channel_route)
-                .get(registry_routes::get_channel_route)
-                .delete(registry_routes::delete_channel_route),
-        )
-        .route(
-            "/admin/channel-instances",
-            get(channel_instance_routes::list_channel_instances_route),
-        )
-        .route(
-            "/admin/channel-instances/:id",
-            put(channel_instance_routes::put_channel_instance_route)
-                .get(channel_instance_routes::get_channel_instance_route)
-                .delete(channel_instance_routes::delete_channel_instance_route),
-        )
-        .route(
-            "/admin/channel-instances/:id/credential",
-            post(channel_instance_routes::rotate_channel_instance_credential_route),
-        )
-        .route("/admin/roles", get(role_routes::list_roles_route))
-        .route(
-            "/admin/roles/:name",
-            put(role_routes::put_role_route)
-                .get(role_routes::get_role_route)
-                .delete(role_routes::delete_role_route),
-        )
-        .route(
-            "/admin/bindings",
-            post(binding_routes::create_binding_route).get(binding_routes::list_bindings_route),
-        )
-        .route(
-            "/admin/bindings/:role/:subject_kind/:subject",
-            get(binding_routes::get_binding_route).delete(binding_routes::delete_binding_route),
-        )
-        .route(
-            "/admin/channel-tokens",
-            post(channel_token_routes::mint_channel_token_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name/service-token",
-            post(service_token_routes::mint_service_token_route),
-        )
-        .route(
-            "/admin/registry/capabilities/:name/service-token/rotate",
-            post(service_token_routes::rotate_service_token_route),
-        )
-        .route(
-            "/admin/quota",
-            put(quota_routes::put_quota_route).get(quota_routes::list_quota_route),
-        )
-        .route(
-            "/admin/quota/:subject_kind/:subject/:kind",
-            get(quota_routes::get_quota_route).delete(quota_routes::delete_quota_route),
-        )
-        .route(
-            "/admin/secrets",
-            get(secret_routes::list_secrets_route).post(secret_routes::register_secret_route),
-        )
-        .route(
-            "/admin/secrets/:name",
-            get(secret_routes::get_secret_route)
-                .put(secret_routes::put_secret_route)
-                .delete(secret_routes::delete_secret_route),
-        )
-        .route(
-            "/admin/services",
-            get(service_routes::list_services_route).post(service_routes::create_service_route),
-        )
-        .route(
-            "/admin/services/:id",
-            get(service_routes::get_service_route).delete(service_routes::delete_service_route),
-        )
-        .route(
-            "/admin/services/:id/approve",
-            post(service_routes::approve_service_route),
-        )
-        .route(
-            "/admin/services/:id/reject",
-            post(service_routes::reject_service_route),
-        )
-        .route(
-            "/admin/services/:id/disable",
-            post(service_routes::disable_service_route),
-        )
-        .route(
-            "/admin/schedules",
-            get(schedule_routes::list_schedules_route),
-        )
-        .route(
-            "/admin/schedules/:id",
-            get(schedule_routes::get_schedule_route).delete(schedule_routes::cancel_schedule_route),
-        )
-        .route(
-            "/admin/conversations",
-            get(conversation_routes::list_conversations_route),
-        )
-        .route(
-            "/admin/conversations/:id",
-            get(conversation_routes::get_conversation_route)
-                .delete(conversation_routes::delete_conversation_route),
-        )
-        .route(
-            "/admin/conversations/:id/owner",
-            put(conversation_routes::set_conversation_owner_route),
-        )
-        .route(
-            "/admin/agent-profiles",
-            get(agent_routes::list_agent_profiles_route),
-        )
-        .route(
-            "/admin/agent-profiles/:name",
-            put(agent_routes::put_agent_profile_route)
-                .get(agent_routes::get_agent_profile_route)
-                .delete(agent_routes::delete_agent_profile_route),
-        )
-        .route("/admin/agent-runs", get(agent_routes::list_agent_runs_route))
-        .route("/admin/agent-runs/:id", get(agent_routes::get_agent_run_route))
-        .route("/admin/approvals", get(approval_routes::list_approvals_route))
-        .route("/admin/approvals/:id", get(approval_routes::get_approval_route))
-        .route("/admin/approvals/:id/deny", post(approval_routes::deny_approval_route))
-        .route("/admin/tasks", get(task_routes::list_tasks_route))
-        .route(
-            "/admin/tasks/:id",
-            get(task_routes::get_task_route).delete(task_routes::cancel_task_route),
-        )
-        .route("/admin/turns", get(turn_routes::list_turns_route))
-        .route(
-            "/admin/turns/:turn_id",
-            get(turn_routes::get_turn_route).delete(turn_routes::cancel_turn_route),
-        )
-        .route(
-            "/admin/groups",
-            get(group_routes::list_groups_route).post(group_routes::create_group_route),
-        )
-        .route(
-            "/admin/groups/:name",
-            get(group_routes::get_group_route).delete(group_routes::delete_group_route),
-        )
-        .route(
-            "/admin/groups/:name/members",
-            get(group_routes::list_group_members_route),
-        )
-        .route(
-            "/admin/groups/:name/members/:username",
-            put(group_routes::add_group_member_route)
-                .delete(group_routes::remove_group_member_route),
-        )
-        .route(
-            "/admin/audit/authz",
-            get(audit_routes::list_authz_audit_route),
-        )
+        .get("/admin/whoami", whoami, MIGRATION)
+        .get("/admin/identities", identity_routes::list_identities_route, MIGRATION)
+        .post("/admin/identities", link_identity_route, MIGRATION)
+        .get("/admin/identities/:provider/:subject", identity_routes::get_identity_route, MIGRATION)
+        .delete("/admin/identities/:provider/:subject", unlink_identity_route, MIGRATION)
+        .post("/admin/identities/clear-relink", identity_routes::clear_relink_route, MIGRATION)
+        .get("/admin/registry/tools", registry_routes::list_tools_route, MIGRATION)
+        .put("/admin/registry/tools/:name", registry_routes::put_tool_route, MIGRATION)
+        .get("/admin/registry/tools/:name", registry_routes::get_tool_route, MIGRATION)
+        .delete("/admin/registry/tools/:name", registry_routes::delete_tool_route, MIGRATION)
+        .get("/admin/sandboxes", sandbox_routes::list_sandboxes_route, MIGRATION)
+        .put("/admin/sandboxes/:name", sandbox_routes::put_sandbox_route, MIGRATION)
+        .get("/admin/sandboxes/:name", sandbox_routes::get_sandbox_route, MIGRATION)
+        .delete("/admin/sandboxes/:name", sandbox_routes::delete_sandbox_route, MIGRATION)
+        .get("/admin/tool-output-rules", tool_output_rule_routes::list_rules_route, MIGRATION)
+        .put("/admin/tool-output-rules/:name", tool_output_rule_routes::put_rule_route, MIGRATION)
+        .get("/admin/tool-output-rules/:name", tool_output_rule_routes::get_rule_route, MIGRATION)
+        .delete("/admin/tool-output-rules/:name", tool_output_rule_routes::delete_rule_route, MIGRATION)
+        .get("/admin/volumes", volume_routes::list_volumes_route, MIGRATION)
+        .put("/admin/volumes/:name", volume_routes::put_volume_route, MIGRATION)
+        .get("/admin/volumes/:name", volume_routes::get_volume_route, MIGRATION)
+        .delete("/admin/volumes/:name", volume_routes::delete_volume_route, MIGRATION)
+        .get("/admin/volumes/:name/instances", volume_routes::list_instances_route, MIGRATION)
+        .delete("/admin/volumes/:name/instances", volume_routes::delete_instances_route, MIGRATION)
+        .delete("/admin/volumes/:name/instances/:id", volume_routes::delete_instance_route, MIGRATION)
+        .get("/admin/registry/capabilities", registry_routes::list_capabilities_route, MIGRATION)
+        .put("/admin/registry/capabilities/:name", registry_routes::put_capability_route, MIGRATION)
+        .get("/admin/registry/capabilities/:name", registry_routes::get_capability_route, MIGRATION)
+        .delete("/admin/registry/capabilities/:name", registry_routes::delete_capability_route, MIGRATION)
+        .get("/admin/registry/capabilities/:name/tools", tool_surface_routes::get_capability_tools_route, MIGRATION)
+        .get("/admin/registry/channels", registry_routes::list_channels_route, MIGRATION)
+        .put("/admin/registry/channels/:name", registry_routes::put_channel_route, MIGRATION)
+        .get("/admin/registry/channels/:name", registry_routes::get_channel_route, MIGRATION)
+        .delete("/admin/registry/channels/:name", registry_routes::delete_channel_route, MIGRATION)
+        .get("/admin/channel-instances", channel_instance_routes::list_channel_instances_route, MIGRATION)
+        .put("/admin/channel-instances/:id", channel_instance_routes::put_channel_instance_route, MIGRATION)
+        .get("/admin/channel-instances/:id", channel_instance_routes::get_channel_instance_route, MIGRATION)
+        .delete("/admin/channel-instances/:id", channel_instance_routes::delete_channel_instance_route, MIGRATION)
+        .post("/admin/channel-instances/:id/credential", channel_instance_routes::rotate_channel_instance_credential_route, MIGRATION)
+        .get("/admin/roles", role_routes::list_roles_route, MIGRATION)
+        .put("/admin/roles/:name", role_routes::put_role_route, MIGRATION)
+        .get("/admin/roles/:name", role_routes::get_role_route, MIGRATION)
+        .delete("/admin/roles/:name", role_routes::delete_role_route, MIGRATION)
+        .post("/admin/bindings", binding_routes::create_binding_route, MIGRATION)
+        .get("/admin/bindings", binding_routes::list_bindings_route, MIGRATION)
+        .get("/admin/bindings/:role/:subject_kind/:subject", binding_routes::get_binding_route, MIGRATION)
+        .delete("/admin/bindings/:role/:subject_kind/:subject", binding_routes::delete_binding_route, MIGRATION)
+        .post("/admin/channel-tokens", channel_token_routes::mint_channel_token_route, MIGRATION)
+        .post("/admin/registry/capabilities/:name/service-token", service_token_routes::mint_service_token_route, MIGRATION)
+        .post("/admin/registry/capabilities/:name/service-token/rotate", service_token_routes::rotate_service_token_route, MIGRATION)
+        .put("/admin/quota", quota_routes::put_quota_route, MIGRATION)
+        .get("/admin/quota", quota_routes::list_quota_route, MIGRATION)
+        .get("/admin/quota/:subject_kind/:subject/:kind", quota_routes::get_quota_route, MIGRATION)
+        .delete("/admin/quota/:subject_kind/:subject/:kind", quota_routes::delete_quota_route, MIGRATION)
+        .get("/admin/secrets", secret_routes::list_secrets_route, MIGRATION)
+        .post("/admin/secrets", secret_routes::register_secret_route, MIGRATION)
+        .get("/admin/secrets/:name", secret_routes::get_secret_route, MIGRATION)
+        .put("/admin/secrets/:name", secret_routes::put_secret_route, MIGRATION)
+        .delete("/admin/secrets/:name", secret_routes::delete_secret_route, MIGRATION)
+        .get("/admin/services", service_routes::list_services_route, MIGRATION)
+        .post("/admin/services", service_routes::create_service_route, MIGRATION)
+        .get("/admin/services/:id", service_routes::get_service_route, MIGRATION)
+        .delete("/admin/services/:id", service_routes::delete_service_route, MIGRATION)
+        .post("/admin/services/:id/approve", service_routes::approve_service_route, MIGRATION)
+        .post("/admin/services/:id/reject", service_routes::reject_service_route, MIGRATION)
+        .post("/admin/services/:id/disable", service_routes::disable_service_route, MIGRATION)
+        .get("/admin/schedules", schedule_routes::list_schedules_route, MIGRATION)
+        .get("/admin/schedules/:id", schedule_routes::get_schedule_route, MIGRATION)
+        .delete("/admin/schedules/:id", schedule_routes::cancel_schedule_route, MIGRATION)
+        .get("/admin/conversations", conversation_routes::list_conversations_route, MIGRATION)
+        .get("/admin/conversations/:id", conversation_routes::get_conversation_route, MIGRATION)
+        .delete("/admin/conversations/:id", conversation_routes::delete_conversation_route, MIGRATION)
+        .put("/admin/conversations/:id/owner", conversation_routes::set_conversation_owner_route, MIGRATION)
+        .get("/admin/agent-profiles", agent_routes::list_agent_profiles_route, MIGRATION)
+        .put("/admin/agent-profiles/:name", agent_routes::put_agent_profile_route, MIGRATION)
+        .get("/admin/agent-profiles/:name", agent_routes::get_agent_profile_route, MIGRATION)
+        .delete("/admin/agent-profiles/:name", agent_routes::delete_agent_profile_route, MIGRATION)
+        .get("/admin/agent-runs", agent_routes::list_agent_runs_route, MIGRATION)
+        .get("/admin/agent-runs/:id", agent_routes::get_agent_run_route, MIGRATION)
+        .get("/admin/approvals", approval_routes::list_approvals_route, MIGRATION)
+        .get("/admin/approvals/:id", approval_routes::get_approval_route, MIGRATION)
+        .post("/admin/approvals/:id/deny", approval_routes::deny_approval_route, MIGRATION)
+        .get("/admin/tasks", task_routes::list_tasks_route, MIGRATION)
+        .get("/admin/tasks/:id", task_routes::get_task_route, MIGRATION)
+        .delete("/admin/tasks/:id", task_routes::cancel_task_route, MIGRATION)
+        .get("/admin/turns", turn_routes::list_turns_route, MIGRATION)
+        .get("/admin/turns/:turn_id", turn_routes::get_turn_route, MIGRATION)
+        .delete("/admin/turns/:turn_id", turn_routes::cancel_turn_route, MIGRATION)
+        .get("/admin/groups", group_routes::list_groups_route, MIGRATION)
+        .post("/admin/groups", group_routes::create_group_route, MIGRATION)
+        .get("/admin/groups/:name", group_routes::get_group_route, MIGRATION)
+        .delete("/admin/groups/:name", group_routes::delete_group_route, MIGRATION)
+        .get("/admin/groups/:name/members", group_routes::list_group_members_route, MIGRATION)
+        .put("/admin/groups/:name/members/:username", group_routes::add_group_member_route, MIGRATION)
+        .delete("/admin/groups/:name/members/:username", group_routes::remove_group_member_route, MIGRATION)
+        .get("/admin/audit/authz", audit_routes::list_authz_audit_route, MIGRATION)
 }
 
 #[derive(Serialize)]

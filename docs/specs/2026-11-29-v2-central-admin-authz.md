@@ -35,3 +35,12 @@ Round 1 (not coherent): exception set under-specified; audit equivalence not ass
 `.layer` would turn 404 into 403 on axum 0.7; no router introspection. Round 2 (coherent): all resolved; notes applied:
 `whoami` listed, second-check constant with a two-row assertion, ordering test per kind, HEAD and CORS, wider source scan,
 pinned doc allow-list.
+
+## 4. Implementation notes
+
+- API-key `last_used_at`: `authenticate_key` does a throttled, idempotent, best-effort `UPDATE admin_api_key SET last_used_at`.
+  After this change the middleware is the authentication point, so the touch happens there, and it also fires for a request
+  the middleware then refuses with 403 (a valid key was presented and authenticated). Decided by the programme owner.
+  Session authentication is read-only (in-memory lookup plus a `SELECT` on `"user"`).
+- The two stream routes are one router layered once; the main router already contains the approvals and activity list/get
+  routes. Both get `.route_layer(enforce)` before the merges, and `/healthz` stays outside.

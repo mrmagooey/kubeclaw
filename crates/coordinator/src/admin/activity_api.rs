@@ -10,8 +10,7 @@ use axum::extract::{Path, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::Json;
 use kubeclaw_policy::Verb;
 use kubeclaw_store::PrincipalId;
 use serde::de::DeserializeOwned;
@@ -20,6 +19,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
+use super::access::{AdminRoutes, MIGRATION};
 use super::error::AdminError;
 use super::{authenticated_principal_with_kind, AdminState, Credential};
 use crate::activity::access::{level_for, Level, Reader};
@@ -35,15 +35,15 @@ const MAX_LIMIT: u32 = 100;
 const DEFAULT_LIMIT: u32 = 50;
 
 /// The list and get routes (inside the listener's request timeout).
-pub fn routes() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/v1/activity/turns", get(list_route))
-        .route("/v1/activity/turns/:turn_id", get(get_route))
+pub fn routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .get("/v1/activity/turns", list_route, MIGRATION)
+        .get("/v1/activity/turns/:turn_id", get_route, MIGRATION)
 }
 
 /// The event stream route, merged outside the request timeout.
-pub fn stream_routes() -> Router<Arc<AdminState>> {
-    Router::new().route("/v1/activity/events", get(events_route))
+pub fn stream_routes() -> AdminRoutes {
+    AdminRoutes::new().get("/v1/activity/events", events_route, MIGRATION)
 }
 
 /// Counts open event streams, in total and per principal.

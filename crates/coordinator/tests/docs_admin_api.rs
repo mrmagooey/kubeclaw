@@ -1,8 +1,7 @@
-//! `docs/ADMIN-API.md` must document every route the coordinator serves: the admin router (`admin/mod.rs`, port 9002),
-//! the blob listener's channel-token renewal (`blob.rs`, port 9001) and the user approvals API
-//! (`admin/approval_api.rs`, merged into the admin router). `admin/approval_routes.rs` is parsed too, but today it has no
-//! `.route(` calls: its `/admin/approvals*` routes are registered in `admin/mod.rs`. The route table is read from the
-//! source files' `.route("<path>", get(..).post(..))` calls, so a route added without a doc entry fails here.
+//! `docs/ADMIN-API.md` must document every route the coordinator serves: the admin listener (port 9002; its routes are
+//! read from `kubeclaw_coordinator::admin::route_table()`) and the blob listener's channel-token renewal (`blob.rs`,
+//! port 9001, parsed from its `.route(` calls). `admin/approval_routes.rs` is parsed too but has no `.route(` calls.
+//! A route added without a doc entry fails here.
 //! Each route must appear in the doc as `METHOD /path` (axum `:param` syntax, as the router spells it).
 
 use std::collections::BTreeSet;
@@ -85,9 +84,12 @@ fn the_route_extractor_reads_the_known_shapes() {
 #[test]
 fn every_registered_route_is_documented_in_admin_api_md() {
     let doc = read("../../docs/ADMIN-API.md");
-    let mut routes = routes_in(&read("src/admin/mod.rs"));
+    // The admin listener's routes (mod.rs, approval_api.rs, activity_api.rs) now come from the access table.
+    let mut routes: BTreeSet<(String, String)> = kubeclaw_coordinator::admin::route_table()
+        .into_iter()
+        .map(|s| (s.method.to_string(), s.path.to_string()))
+        .collect();
     routes.extend(routes_in(&read("src/blob.rs")));
-    routes.extend(routes_in(&read("src/admin/approval_api.rs")));
     routes.extend(routes_in(&read("src/admin/approval_routes.rs")));
     assert!(
         routes.len() >= 50,

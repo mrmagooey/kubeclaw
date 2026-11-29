@@ -12,8 +12,7 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::Json;
 use kubeclaw_store::approval_request::{self, ApprovalRow, DecideOutcome, Decider, ParkedApproval, ParkedDecision};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
@@ -23,6 +22,7 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::access::{AdminRoutes, MIGRATION};
 use super::{authenticated_principal_with_kind, AdminJson, AdminState, Credential};
 use crate::turn::approval::{
     ApprovalEvent, ApprovalState, ApprovalView, DecideError, Decision, IdCheck, Recorded, Resolution, Surface,
@@ -42,16 +42,16 @@ pub const MAX_STREAMS_PER_PRINCIPAL: usize = 4;
 const STALE_AFTER_EXPIRY: Duration = Duration::from_secs(30);
 
 /// The list, get and decision routes (inside the listener's request timeout).
-pub fn routes() -> Router<Arc<AdminState>> {
-    Router::new()
-        .route("/v1/approvals", get(list_route))
-        .route("/v1/approvals/:id", get(get_route))
-        .route("/v1/approvals/:id/decision", post(decision_route))
+pub fn routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .get("/v1/approvals", list_route, MIGRATION)
+        .get("/v1/approvals/:id", get_route, MIGRATION)
+        .post("/v1/approvals/:id/decision", decision_route, MIGRATION)
 }
 
 /// The event stream route, merged outside the request timeout.
-pub fn stream_routes() -> Router<Arc<AdminState>> {
-    Router::new().route("/v1/approvals/events", get(events_route))
+pub fn stream_routes() -> AdminRoutes {
+    AdminRoutes::new().get("/v1/approvals/events", events_route, MIGRATION)
 }
 
 /// Counts open event streams, in total and per principal.
