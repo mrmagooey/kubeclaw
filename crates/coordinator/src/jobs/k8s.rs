@@ -1482,9 +1482,14 @@ pub(crate) fn log_read_to_result(
 /// kubelet's message, whatever the read did: the log's tail is kept only when the read succeeded within `cap`.
 fn foreground_result(exit: PodExit, read: Result<String, kube::Error>, cap: usize) -> anyhow::Result<JobResult> {
     match exit {
-        // An OOM kill wins over whatever the read did (unlike the background path, which maps the read first): the model must
-        // see the resource-limit diagnosis, not "too large" or a read error. The log body is not used.
-        PodExit::Exited { exit_code, reason } if reason.as_deref() == Some(OOM_KILLED_REASON) => {
+        // A non-zero OOM kill whose log is unusable (oversized, errored, not UTF-8) wins over the read (unlike the background path,
+        // which maps the read first): the model must see the resource-limit diagnosis, not "too large" or a read error. A usable
+        // log falls through, so the diagnosis keeps its tail.
+        PodExit::Exited { exit_code, reason }
+            if exit_code != 0
+                && reason.as_deref() == Some(OOM_KILLED_REASON)
+                && !matches!(&read, Ok(log) if log.len() <= cap) =>
+        {
             Ok(interpret_completion(exit_code, reason.as_deref(), "", ""))
         }
         PodExit::Exited { exit_code, reason } => log_read_to_result(exit_code, reason.as_deref(), read, cap),
@@ -3457,6 +3462,7 @@ impl JobRunner for K8sJobRunner {
                 },
             )
             .await;
+        // Unlike the foreground path, an oversized or unreadable log wins over an OOM kill here (pinned behaviour).
         log_read_to_result(exit_code, reason.as_deref(), read, BACKGROUND_LOG_LIMIT_BYTES)
     }
 
@@ -10637,7 +10643,6 @@ mod foreground_cap_tests {
                 v.push(0xC3);
                 v
             })),
-            Ok("tail".into()),
         ];
         for read in reads {
             let res = foreground_result(oom(), read, 1000).unwrap();
@@ -10647,6 +10652,19 @@ mod foreground_cap_tests {
             assert!(!stderr_tail.contains(TOOL_OUTPUT_TOO_LARGE), "{stderr_tail}");
             assert_eq!(from_job_result(&res), Some(FailureCode::ToolResourceLimit));
         }
+    }
+
+    #[test]
+    fn foreground_result_oom_keeps_its_tail_and_exit_zero_is_not_an_oom() {
+        let oom = || PodExit::Exited { exit_code: 137, reason: Some(OOM_KILLED_REASON.into()) };
+        let JobResult::Error { stderr_tail, .. } = foreground_result(oom(), Ok("last words".into()), 1000).unwrap() else {
+            panic!("error")
+        };
+        assert!(stderr_tail.contains("killed: OOMKilled") && stderr_tail.ends_with("last words"), "{stderr_tail}");
+        // exit 0 carrying the reason keeps the normal path: a successful result, or the read's own mapping
+        let zero = || PodExit::Exited { exit_code: 0, reason: Some(OOM_KILLED_REASON.into()) };
+        assert!(matches!(foreground_result(zero(), Ok(r#"{"a":1}"#.into()), 1000).unwrap(), JobResult::Ok(_)));
+        assert_eq!(foreground_result(zero(), Ok("x".repeat(1001)), 1000).unwrap(), too_large(0));
     }
 
     #[test]
