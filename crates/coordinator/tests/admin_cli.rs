@@ -2920,3 +2920,50 @@ async fn volume_put_get_list_delete_and_instances_round_trip() {
         let _ = std::fs::remove_file(p);
     }
 }
+
+/// `tool-output-rule put/ls/get/delete` round-trip through the real binary (docs/specs/2026-11-29-v2-tool-output-rules.md 10): the file's
+/// own name is PUT to, warnings go to stderr, a refused rule shows the server's field and message, and a missing rule is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_output_rule_cli_round_trip() {
+    let (pool, _c) = test_pool().await;
+    let admin = seed_local_user(&pool, "admin", "admin password 123").await;
+    grant(&pool, &admin, "admin", "admin:tool_output_rules").await;
+    let addr = spawn_admin_server(pool.clone()).await;
+    let url = format!("http://{addr}");
+    let login = run_cli(&["--url", &url, "login", "--username", "admin", "--password", "admin password 123"], None);
+    assert!(login.status_ok, "{}", login.stderr);
+    let token = login.stdout;
+
+    let write = |v: serde_json::Value| {
+        let p = std::env::temp_dir().join(format!("kubeclaw-admin-cli-rule-{}.json", Uuid::new_v4()));
+        std::fs::write(&p, v.to_string()).unwrap();
+        p
+    };
+    let file = write(serde_json::json!({
+        "name": "pw", "matcher": {"kind": "literal", "value": "hunter2"}, "action": "redact", "tools": ["nope__x"], "label": "Password"
+    }));
+    let put = run_cli(&["--url", &url, "tool-output-rule", "put", "--file", file.to_str().unwrap(), "--token", &token], None);
+    assert!(put.status_ok, "put must exit 0: {}", put.stderr);
+    assert!(put.stderr.contains("warning:") && put.stderr.contains("nope__x"), "warnings on stderr: {}", put.stderr);
+    assert!(!put.stdout.contains("warning"), "{}", put.stdout);
+
+    let ls = run_cli(&["--url", &url, "tool-output-rule", "ls", "--token", &token], None);
+    assert!(ls.status_ok && ls.stdout.contains("\"pw\"") && ls.stdout.contains("\"hits\""), "{}", ls.stdout);
+    let get = run_cli(&["--url", &url, "tool-output-rule", "get", "pw", "--token", &token], None);
+    assert!(get.status_ok && get.stdout.contains("hunter2") && get.stdout.contains("Password"), "{}", get.stdout);
+
+    let bad = write(serde_json::json!({"name": "bad", "matcher": {"kind": "regex", "value": "a*"}, "action": "redact", "tools": ["*"]}));
+    let refused = run_cli(&["--url", &url, "tool-output-rule", "put", "--file", bad.to_str().unwrap(), "--token", &token], None);
+    assert!(!refused.status_ok);
+    assert!(refused.stderr.contains("matcher.value") && refused.stderr.contains("empty string"), "{}", refused.stderr);
+
+    let del = run_cli(&["--url", &url, "tool-output-rule", "delete", "pw", "--token", &token], None);
+    assert!(del.status_ok, "{}", del.stderr);
+    let gone = run_cli(&["--url", &url, "tool-output-rule", "get", "pw", "--token", &token], None);
+    assert!(!gone.status_ok && gone.stderr.contains("not found") && gone.stderr.contains("`pw`"), "{}", gone.stderr);
+    let gone = run_cli(&["--url", &url, "tool-output-rule", "delete", "pw", "--token", &token], None);
+    assert!(!gone.status_ok && gone.stderr.contains("`pw`"), "{}", gone.stderr);
+    for p in [file, bad] {
+        let _ = std::fs::remove_file(p);
+    }
+}

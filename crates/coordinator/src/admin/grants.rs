@@ -25,6 +25,7 @@ pub const ADMIN_RESOURCES: &[&str] = &[
     "secrets",
     "services",
     "tasks",
+    "tool_output_rules",
     "tools",
     "turns",
     "users",
@@ -58,6 +59,7 @@ mod tests {
         sorted.sort();
         assert_eq!(sorted, ADMIN_RESOURCES);
         assert!(check_admin_resource("admin:volumes").is_ok());
+        assert!(check_admin_resource("admin:tool_output_rules").is_ok());
     }
 
     #[test]

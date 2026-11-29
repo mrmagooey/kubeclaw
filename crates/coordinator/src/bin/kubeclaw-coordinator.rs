@@ -800,8 +800,13 @@ async fn run_server_inner(
     ));
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
-    let turn_control =
-        Arc::new(kubeclaw_coordinator::turn::control::TurnControl::from_config(&config));
+    // Tool output rules: the first snapshot is built BEFORE any listener opens (an unreadable table fails startup).
+    let output_rules = kubeclaw_coordinator::output_rules::OutputRules::load(&pool, config.tool_output_scan_budget)
+        .await
+        .context("loading tool output rules")?;
+    let turn_control = Arc::new(
+        kubeclaw_coordinator::turn::control::TurnControl::from_config(&config).with_output_rules(output_rules.clone()),
+    );
     cancel_task_tool.set_activity(turn_control.activity().clone());
     // G6c: the capability health handle. Loaded BEFORE any listener serves (SD11): an `unreachable` capability stays hidden
     // from the first turn after a restart. ONE handle is shared by the turn loop, the workload gateway, the admin surface
@@ -1055,6 +1060,8 @@ async fn run_server_inner(
     );
     // The activity hub's retention sweep (docs/specs/2026-11-27-v2-activity.md section 4.2); stops with the hub.
     turn_control.activity().spawn_sweeper();
+    // Picks up rule edits made through another replica or directly in the database.
+    output_rules.spawn_refresher(pool.clone(), kubeclaw_coordinator::output_rules::REFRESH_EVERY);
     tokio::spawn(kubeclaw_coordinator::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
     tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(deps));
@@ -2765,6 +2772,21 @@ mod tests {
             ".with_member_source(Arc::new(kubeclaw_coordinator::activity::roster::RosterMembers::new(",
             "config.roster_max_age",
         ] {
+            assert!(main_src.contains(needle), "main lost: {needle}");
+        }
+    }
+
+    /// The tool output rules are loaded before the first listener binds, handed to the turn registry, and refreshed in the background.
+    #[test]
+    fn main_wires_output_rules() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let load = main_src.find("OutputRules::load(").expect("main lost: OutputRules::load(");
+        for later in ["TcpListener::bind(", "serve_admin("] {
+            let at = main_src.find(later).unwrap_or_else(|| panic!("main lost: {later}"));
+            assert!(load < at, "OutputRules::load( must come before {later}");
+        }
+        for needle in [".with_output_rules(", "spawn_refresher("] {
             assert!(main_src.contains(needle), "main lost: {needle}");
         }
     }

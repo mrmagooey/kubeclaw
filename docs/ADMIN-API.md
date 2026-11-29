@@ -31,7 +31,7 @@ Every route except `POST /authenticate`, `POST /admin/logout`, `GET /admin/whoam
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
-`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
+`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
@@ -491,6 +491,26 @@ Grant `admin:sandboxes`, admin. `204`, or `404`. A turn that listed the sandbox 
 
 An approval for a sandbox call has the approval source `sandbox` (`source.kind`) on `/v1/approvals` and `/admin/approvals`; its `arguments` is the canonical call `{sandbox, argv, stdin, cwd, timeout_seconds, settings}` (the argv already resolved to the absolute path) and its `reasons[].kind` includes `sandbox_approval` (plus `egress_profile` when a bound profile requires approval).
 
+
+## Tool output rules
+
+Operator-managed rules that redact, or withhold, text matching a literal or a regex in the output of the tools they name (spec `docs/specs/2026-11-29-v2-tool-output-rules.md`). Grant `admin:tool_output_rules`: read for `GET`, admin for `PUT` and `DELETE`; no other grant implies it. A rule is `{name, matcher: {kind, value}, action, tools, label, rich, enabled, created_at, updated_at}`. The matcher value is returned as stored to a reader of the grant. A write takes effect on the next tool result of the replica that answered (other replicas converge within seconds).
+
+### GET /admin/tool-output-rules
+
+Grant `admin:tool_output_rules`, read. A page of rules (the usual `limit` and `cursor`), by name. Each rule also carries `hits`: the matches since the answering replica started (a counter per rule that is never a metric label).
+
+### GET /admin/tool-output-rules/:name
+
+Grant `admin:tool_output_rules`, read. The rule with `hits`, or `404` `not_found`.
+
+### PUT /admin/tool-output-rules/:name
+
+Grant `admin:tool_output_rules`, admin. Body `{name, matcher: {kind, value}, action, tools, label?, rich?, enabled?}`; `name` must equal `:name`. `201` when created, `200` when updated, with the stored rule plus `warnings` (always present, possibly empty): a `tools` entry that names an unregistered capability or registry tool, and a `withhold` rule with `rich: drop`. A refused rule is a `400` `{"code": "invalid_rule", "field": "<path>", "message": "..."}` (`field` is `name`, `matcher.kind`, `matcher.value`, `action`, `tools`, `tools[<i>]`, `label`, `rich`, `enabled` or an unknown field's own name); a 101st rule is `409` `too_many_rules`. Each write records one `authz_audit` row (verb `admin`, resource `tool_output_rule:<name>`, reason `created`, `updated: <changed field names>` or `deleted`; never a value).
+
+### DELETE /admin/tool-output-rules/:name
+
+Grant `admin:tool_output_rules`, admin. `204`, or `404` `not_found`.
 
 ## Volumes
 

@@ -3778,6 +3778,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:secrets` | managed secrets and external secret references (metadata; values are never returned) |
 | `admin:services` | dynamic services: add, list, approve, reject, delete |
 | `admin:tasks` | background tasks: list, show, cancel |
+| `admin:tool_output_rules` | tool output rules (`tool-output-rule ls`, `get`, `put`, `delete`); a rule's matcher value may itself be a secret, and a reader of the grant sees it |
 | `admin:tools` | tool registry entries |
 | `admin:turns` | listing and cancelling running/queued turns |
 | `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |

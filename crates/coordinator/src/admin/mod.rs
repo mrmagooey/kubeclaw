@@ -55,6 +55,7 @@ mod registry_routes;
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 pub(crate) mod sandbox_routes;
+pub(crate) mod tool_output_rule_routes;
 pub(crate) mod volume_routes;
 mod schedule_routes;
 mod secret_routes;
@@ -667,6 +668,13 @@ fn router_routes() -> Router<Arc<AdminState>> {
             put(sandbox_routes::put_sandbox_route)
                 .get(sandbox_routes::get_sandbox_route)
                 .delete(sandbox_routes::delete_sandbox_route),
+        )
+        .route("/admin/tool-output-rules", get(tool_output_rule_routes::list_rules_route))
+        .route(
+            "/admin/tool-output-rules/:name",
+            put(tool_output_rule_routes::put_rule_route)
+                .get(tool_output_rule_routes::get_rule_route)
+                .delete(tool_output_rule_routes::delete_rule_route),
         )
         .route("/admin/volumes", get(volume_routes::list_volumes_route))
         .route(
