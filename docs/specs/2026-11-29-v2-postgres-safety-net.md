@@ -34,3 +34,57 @@ components; least-privilege NetworkPolicies; non-root pods with read-only root f
 Round 1 (not coherent): no base policy reaches cluster DNS; the component was silently useless with an external Postgres;
 keyring claims unverified. Round 2 (coherent): no DNS, bundled-only stated, verification required; notes applied: own-session
 exclusion, fixed ConfigMap name, RWO collisions, limits of `--list`, full-overlay render of the example.
+
+## 4. Implementation notes
+
+### 4.1 P5 verification (read from the code on 2026-11-29; only VERIFIED statements may appear in INSTALL)
+
+1. **Keyring and the database.** VERIFIED: nothing in the database is encrypted with, or bound to, the keyring. There is no key-id, ciphertext or
+   nonce column in any migration (grep of `crates/store/migrations` for kid, ciphertext, nonce, encrypt, signature, jwt finds only the
+   `oidc_jwt` verification names). Tokens are Ed25519-signed JWTs whose header carries the signer's `kid`; verification looks the `kid` up
+   in the loaded ring and fails closed on an unknown `kid` or a bad signature (`crates/broker/src/token.rs` `KeyRing::decoding_key`, ~1211-1229;
+   `verify_*`). `kubeclaw-broker init-keyring` writes a fresh ring with active kid `k1` (`crates/broker/src/bin/kubeclaw-broker.rs:410-424`), so a new
+   ring reuses the kid `k1` with a different key: old tokens fail on signature, not on kid. The tokens are not stored in the database; the
+   coordinator mints per-turn, per-Job and per-call tokens when it needs them (`jobs/k8s.rs:2234`, `turn/*`, `gateway/exchange.rs`), whereas the
+   long-lived ones are minted by an operator call and handed out: the capability service token (`admin/service_token_routes.rs`, default 30 days,
+   max 90) and the channel token (`admin/channel_token_routes.rs`). So after a restore with a DIFFERENT keyring: every outstanding token
+   stops verifying; the per-turn kind is re-minted by the next turn, the service and channel tokens need an operator action (mint again; the
+   service-token route has a rotate variant). This is the consequence of the code paths, not an observed e2e result. Reverse (keyring kept,
+   database older): signatures still verify. What the database contributes to acceptance is checked per call: `user.token_epoch` against the
+   token's `epoch` claim (`gateway/mod.rs:866-880, 930`), see item 5 for the consequence.
+   NOT VERIFIED: that a coordinator/broker pair running with different rings behaves identically to one with a missing ring; INSTALL does not claim it.
+2. **Secret backends vs `secret_meta`.** The VALUE never touches Postgres (`crates/store/src/secret_meta.rs` header): the table records owner, key, mode
+   (`managed`/`external`), the external pointer, a version and who wrote it. Managed values live in Kubernetes Secrets named `kcs-<hex16 of sha256(owner,key)>` in a fixed
+   namespace (`broker/src/secrets/mod.rs:216`, `kubernetes.rs:40`), or in Vault. VERIFIED consequence A (backend value with no restored row): the service reaper
+   (`coordinator/src/secrets/lifecycle.rs:~190-250`) starts from `secret_meta` rows and `service` rows, so it never looks for a backend value that has no row;
+   nothing in that code deletes it and nothing there reads it. VERIFIED B (value restored in the backend, row missing from the restored database): a per-user service with no `secret_meta` row resolves as `NotKeyed` and a shared
+   service with no row is left out (`secrets/resolve.rs:160-165, 230-234`), so the user or operator must store the secret again; storing writes the row and overwrites the stale value.
+   NOT VERIFIED: what a user sees when a row is restored but its backend value was deleted since the dump (the read happens in the broker at use; no code path
+   was traced), and an external pointer to a deleted Vault path; INSTALL does not describe either.
+3. **`broker-credentials` and `broker-catalog`.** VERIFIED: `broker-catalog` (`deploy/base/broker.yaml:5-14`) is the catalog JSON; `broker-credentials` is the file-backend
+   Secret that catalog entries point at (INSTALL "broker-credentials"). The database names catalog entries in two places: `channel_manifest.allowed_entries`
+   (migration 0020) and `capability_manifest.upstream.credential` (migration 0066). VERIFIED: a channel-token mint is refused with "entries unknown to the
+   current catalog" when an allowed entry is missing (`admin/channel_token_routes.rs:~92-103`). NOT VERIFIED: what a capability call does when its
+   `upstream.credential` entry is missing; INSTALL says to keep the catalog in step with the database and does not describe the failure.
+4. **Managed volumes.** VERIFIED (`coordinator/src/task/volume_sweep.rs:~207-270`, spec V11): the sweep deletes a PVC named `kc-vol-<12 hex>` that carries the volume-id label,
+   has no owner reference, is no class's `claim`, has NO `managed_volume` row with that id and is older than 10 minutes. So after a restore to a dump older than a
+   volume, that volume's PVC (created since the dump) is deleted by the sweep as an orphan, DATA INCLUDED. The sweep runs even with the feature off when RBAC
+   allows. Rows whose PVC no longer exists: the sweep steps are lapsed leases, idle rows, `erasing` rows and orphan PVCs (`volume_sweep.rs:113-290`); none compares `ready`
+   rows with the cluster, so nothing reconciles them. NOT VERIFIED: what a Job does that mounts the missing claim (the code creates a PVC only for a row born in
+   the same call, `turn/volume.rs:640-690`); INSTALL does not describe it.
+5. **In-flight and stale state.** VERIFIED: pending, non-parked approvals are set to `cancelled` / `coordinator_restart` at startup (`store/src/approval_request.rs:215-231`;
+   parked rows stay). Schedules: `due_schedules` selects `next_fire_at <= now` and `advance_next_fire_at` moves a fired cron past `now` or sets a one-shot to
+   `infinity` (`store/src/schedule.rs:236-247, 373-415`); a restored table has the `next_fire_at` of the dump, so a schedule that fired since the dump is due at the first
+   scheduler tick: a cron schedule fires once (not once per missed slot, because the advance is past `now`), a one-shot that already ran fires again.
+   `inbound_seen` (migration 0015, `store/src/inbound.rs`) is a primary-key gate: dedupe keys recorded since the dump are lost, so an at-least-once channel that
+   redelivers an event older than the dump's `inbound_seen` could start a second turn (the channel's redelivery behaviour was NOT VERIFIED here). Revocation state
+   lives in the database and is rolled back with it: `user.token_epoch` (a service token with `epoch` below the row's is refused; a restore to a lower epoch makes tokens
+   revoked since the dump acceptable again until they expire) and `admin_api_key.revoked_at` (migration 0042). Overdue running tasks are timed out by the task sweeper (`task/sweep.rs`
+   header). NOT VERIFIED: what becomes of Jobs and pods of tasks the restored database no longer knows about.
+
+### 4.2 Findings that change the text in the plan
+
+- Migration 0001 runs `CREATE EXTENSION IF NOT EXISTS pgcrypto`, so an external Postgres is NOT extension-free: it needs `pgcrypto` (a contrib extension, trusted in
+  PostgreSQL 13+, so a role that owns the database can create it; `gen_random_uuid()` itself is built in from 13). INSTALL states this.
+- `pg_restore --clean --if-exists` drops only objects present in the archive. Objects that exist in the target but not in the dump (a table of a newer migration)
+  survive with their rows, so a rollback to an older schema needs an emptied target first.
