@@ -11,10 +11,18 @@
 #   - PVC `postgres-backup` (20Gi, ReadWriteOnce): where the dumps are kept;
 #   - ConfigMap `postgres-backup-scripts` (fixed name, no hash suffix: deploy/reference/postgres-restore-job.yaml mounts it by
 #     name): backup.sh and restore.sh, generated from the two files next to this one;
-#   - CronJob `postgres-backup` (daily 02:17 UTC): runs backup.sh in the Postgres image, keeps the newest BACKUP_KEEP dumps;
+#   - CronJob `postgres-backup` (daily 02:17 in the kube-controller-manager's time zone, UTC on most clusters; there is no
+#     `timeZone` field because docs/INSTALL.md states Kubernetes 1.22 as the minimum and the field is stable only from 1.27: add
+#     `timeZone: "Etc/UTC"` in a patch on 1.27+): runs backup.sh in the Postgres image, keeps the newest BACKUP_KEEP dumps;
 #   - NetworkPolicy `postgres-maintenance-egress`: pods labelled `kubeclaw.io/postgres-maintenance: "true"` may reach
 #     app=postgres on TCP 5432 and nothing else (no DNS, so the scripts connect by the injected POSTGRES_SERVICE_HOST).
 # Restore is a hand-applied Job: deploy/reference/postgres-restore-job.yaml.
+#
+# REMOVING THE COMPONENT DELETES THE CLAIM: dropping it from the overlay and applying with `kubectl apply --prune` (or running
+# `kubectl delete -k`) deletes PVC `postgres-backup`, and with a storage class whose reclaim policy is Delete, every dump on it.
+# Copy the dumps off the cluster first (docs/INSTALL.md, "Backup and restore"). The pods declare no resource requests or limits,
+# like every other pod in deploy/. Never run a manual Job at the scheduled time (one ReadWriteOnce claim, and the stale-partial
+# rule in backup.sh assumes runs do not overlap).
 #
 # A dump on the in-cluster claim is NOT an off-site copy: it shares the cluster, the storage class and usually the failure
 # domain of the database it protects. Copy the files elsewhere if you need that.
