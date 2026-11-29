@@ -17,8 +17,8 @@
 # Port-forwards are stopped from the PID file the e2e support code writes (KUBECLAW_E2E_RUN_DIR, default
 # ${TMPDIR:-/tmp}/kubeclaw-e2e-<profile>), never by command-line pattern. No `kubectl config use-context` is run.
 # Sharding (harness-lib.sh header): KUBECLAW_E2E_SUBNET (default 192.168.58.0/24, refused when it overlaps another docker
-# network), KUBECLAW_E2E_HOST_FIXTURES=0 (a fixture-less shard: no host containers, no ergo-tls/.acme-tls writes, dynamic-ca
-# from the fixture profile's e2e/.acme-tls/ca.pem), KUBECLAW_E2E_SKIP_BUILD=1 (images already built by the caller, e.g.
+# network), KUBECLAW_E2E_HOST_FIXTURES=0 (a fixture-less shard: no host containers, no ergo-tls/acme-tls writes, dynamic-ca
+# from the fixture profile's HARNESS_ACME_TLS_DIR/ca.pem), KUBECLAW_E2E_SKIP_BUILD=1 (images already built by the caller, e.g.
 # e2e/shards-up.sh), KUBECLAW_E2E_MEMORY / KUBECLAW_E2E_CPUS.
 # RESERVED for the fixture profile (KUBECLAW_E2E_HOST_FIXTURES=1, only on 192.168.58.0/24): the fixed container addresses
 # .10-.13 baked into the manifests, tests and tunnel hosts, and the four container names above. Only one fixture profile

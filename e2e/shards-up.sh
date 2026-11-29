@@ -3,8 +3,8 @@
 #
 # Brings up (or refreshes, or tears down) the fixture-less secondary shards 2..N that e2e/gate-shards.sh runs beside the
 # fixture profile (shard 1, KUBECLAW_E2E_PROFILE, brought up by e2e/cluster-up.sh on 192.168.58.0/24). Shard 1 itself is
-# never touched here, and must be up first: each shard's dynamic-ca Secret is made from its e2e/.acme-tls/ca.pem
-# (KUBECLAW_E2E_ACME_TLS_DIR when shard 1 was brought up from another checkout).
+# never touched here, and must be up first: each shard's dynamic-ca Secret is made from its HARNESS_ACME_TLS_DIR/ca.pem
+# (harness-lib.sh; outside every checkout, so any checkout finds it).
 #
 #   shard i   profile <shard-1 profile>-i (or the i-th word of GATE_SHARD_PROFILES, the same names gate-shards.sh uses),
 #             subnet 192.168.(58+i).0/24 (2 -> .60, 3 -> .61; .59 is left alone), KUBECLAW_E2E_HOST_FIXTURES=0.

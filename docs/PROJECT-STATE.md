@@ -3223,13 +3223,15 @@ altogether.
   the profile delete — an unchanged tree needs <1 min of image work, a
   first build ~25 min). To pick up code changes without a bring-up:
   `e2e/build-images.sh && e2e/build-images.sh --load-only kubeclaw-v2`, then
-  restart the affected Deployments. `cluster-up.sh` writes the acme.test CA
-  checkout-locally (`e2e/.acme-tls/`; point `KUBECLAW_E2E_ACME_TLS_DIR` at it
-  from another checkout). The Ergo IRC fixture's TLS material lives outside
-  every checkout (`HARNESS_ERGO_TLS_DIR`, default
+  restart the affected Deployments. The host fixtures' TLS material lives
+  outside every checkout, so any checkout can run the e2e tests and refresh
+  the shards: the Ergo IRC fixture's in `HARNESS_ERGO_TLS_DIR` (default
   `~/.local/state/kubeclaw-e2e/ergo-tls`, override
-  `KUBECLAW_E2E_ERGO_TLS_DIR`), and `cluster-refresh.sh` recreates an
-  `ergo-ext` that does not serve it. Don't run cluster-up
+  `KUBECLAW_E2E_ERGO_TLS_DIR`) and the acme.test CA in `HARNESS_ACME_TLS_DIR`
+  (default `~/.local/state/kubeclaw-e2e/acme-tls`, override
+  `KUBECLAW_E2E_ACME_TLS_DIR`). `cluster-refresh.sh` recreates an `ergo-ext`
+  or `acme-https-ext` that does not serve its directory (for acme it also
+  rewrites `dynamic-ca` and rolls the broker). Don't run cluster-up
   to fix a transient failure. Use `--test-threads=1` for e2e. **The test
   phase can be re-run on its own** against an already-up cluster
   (`cd e2e && cargo test -- --test-threads=1`); the tests are re-runnable by

@@ -5,8 +5,8 @@
 #         `acme-https-ext` at 192.168.58.13:8443 on the profile's docker bridge, the `dynamic-ca` Secret, the Vault image in
 #         minikube's docker daemon, and tool-http-request pushed to the registry addon (the e2e registers the tool by digest).
 #         With KUBECLAW_E2E_HOST_FIXTURES=0 (a fixture-less shard, harness-lib.sh) `pre` neither generates nor touches
-#         anything under e2e/.acme-tls and starts no host container: dynamic-ca is made, read-only, from the fixture
-#         profile's existing e2e/.acme-tls/ca.pem (the broker needs the Secret to start; no test on a shard dials the
+#         anything under HARNESS_ACME_TLS_DIR and starts no host container: dynamic-ca is made, read-only, from the fixture
+#         profile's existing HARNESS_ACME_TLS_DIR/ca.pem (the broker needs the Secret to start; no test on a shard dials the
 #         fixture), and a missing ca.pem is an error naming the fix.
 #   post  (after the apply): waits for the dev Vault, configures Kubernetes auth + the broker policy/role, seeds one external value.
 #         Vault dev mode is in-memory: re-run `post` whenever the vault pod restarts.
@@ -58,6 +58,7 @@ leaf_covers_public_names() {
 }
 
 gen_certs() {
+  harness_check_tls_dir "${TLS_DIR}" HARNESS_ACME_TLS_DIR
   rm -rf "${TLS_DIR}"
   mkdir -p "${TLS_DIR}"
   openssl genrsa -out "${TLS_DIR}/ca-key.pem" 2048 >/dev/null 2>&1
