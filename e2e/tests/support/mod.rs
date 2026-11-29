@@ -2001,15 +2001,7 @@ pub fn mint_channel_token_via_cli(
     let admin_addr = format!("http://127.0.0.1:{}", coordinator_pf.local_port);
     let admin_binary = admin_cli_binary()?;
 
-    let (ok, admin_token, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &["login", "--username", admin_username, "--password-stdin"],
-        Some(&format!("{admin_password}\n")),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
+    let admin_token = admin_login_waiting_out_throttle(&admin_binary, &admin_addr, admin_username, admin_password)?;
 
     let out_path = std::env::temp_dir().join(format!(
         "kubeclaw-e2e-channel-token-{workload}-{}",
@@ -3124,6 +3116,34 @@ pub struct AdminSession {
     _pg_pf: PortForward,
 }
 
+/// `kubeclaw-admin login` with the right password, waiting out the login limiter. The limiter's per-address backoff is shared by
+/// every test file on a cluster (all logins arrive through a port-forward), so a file that runs right after one that fails logins
+/// on purpose (`identity`) can be refused with "login throttled" although its own credentials are right. That refusal is retried
+/// for up to 90 s; any other failure is returned at once.
+pub fn admin_login_waiting_out_throttle(
+    binary: &std::path::Path,
+    addr: &str,
+    username: &str,
+    password: &str,
+) -> Result<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let (ok, token, stderr) = run_admin_cli(
+            binary,
+            addr,
+            &["login", "--username", username, "--password-stdin"],
+            Some(&format!("{password}\n")),
+        )?;
+        if ok {
+            return Ok(token);
+        }
+        if !stderr.contains("login throttled") || std::time::Instant::now() >= deadline {
+            bail!("kubeclaw-admin login failed: {stderr}");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
     ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
@@ -3134,15 +3154,7 @@ pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
     let admin_pf = PortForward::start("coordinator", 9002)?;
     let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
     let binary = admin_cli_binary()?;
-    let (ok, token, stderr) = run_admin_cli(
-        &binary,
-        &addr,
-        &["login", "--username", username, "--password-stdin"],
-        Some(&format!("{password}\n")),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
+    let token = admin_login_waiting_out_throttle(&binary, &addr, username, password)?;
     Ok(AdminSession {
         addr,
         binary,
