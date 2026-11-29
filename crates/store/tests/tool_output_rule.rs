@@ -113,10 +113,20 @@ async fn checks_reject_bad_rows() {
 async fn hundred_rule_limit_under_concurrent_puts() {
     let (pool, _g) =
         kubeclaw_test_support::fresh_db_with(sqlx::postgres::PgPoolOptions::new().max_connections(16)).await;
-    let new: Vec<NewRule> = (0..100).map(|i| rule(&format!("r{i:03}"))).collect();
-    for r in futures::future::join_all(new.iter().map(|r| rules::put(&pool, r))).await {
-        assert!(matches!(r.unwrap(), PutResult::Created(_)));
+    for i in 0..95 {
+        assert!(matches!(rules::put(&pool, &rule(&format!("r{i:03}"))).await.unwrap(), PutResult::Created(_)));
     }
+    // Ten writers contend for the last five slots: without the advisory lock each would see a count below 100.
+    let race: Vec<NewRule> = (0..10).map(|i| rule(&format!("c{i}"))).collect();
+    let results: Vec<PutResult> = futures::future::join_all(race.iter().map(|r| rules::put(&pool, r)))
+        .await
+        .into_iter()
+        .map(|r| r.unwrap())
+        .collect();
+    let created = results.iter().filter(|r| matches!(r, PutResult::Created(_))).count();
+    let too_many = results.iter().filter(|r| matches!(r, PutResult::TooMany)).count();
+    assert_eq!((created, too_many), (5, 5));
+    assert_eq!(rules::list(&pool).await.unwrap().len(), 100);
     let mut disabled = rule("r000");
     disabled.enabled = false;
     assert!(matches!(rules::put(&pool, &disabled).await.unwrap(), PutResult::Updated { .. }));

@@ -173,7 +173,9 @@ pub async fn delete(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
 }
 
 /// An md5 over every row's text in name order (`''` for no rows). Any change to any column, a direct edit included, changes it;
-/// the snapshot refresh compares it to decide whether to rebuild.
+/// the snapshot refresh compares it to decide whether to rebuild. It includes `created_at` / `updated_at`, so an idempotent PUT
+/// changes it (a harmless extra rebuild), and the text of a `timestamptz` depends on the session `TimeZone` (every connection of
+/// the pool shares one configuration, so replicas of one deployment agree).
 pub async fn fingerprint(pool: &PgPool) -> anyhow::Result<String> {
     let fp: Option<String> =
         sqlx::query_scalar("SELECT md5(string_agg(t::text, E'\\n' ORDER BY t.name)) FROM tool_output_rule t")
