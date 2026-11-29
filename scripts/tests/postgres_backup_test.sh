@@ -4,7 +4,10 @@
 #
 # The server and the script runs use the very image string in deploy/base/postgres.yaml. The scripts run in a second container
 # that mirrors the pod: uid 70, read-only root filesystem, --cap-drop ALL, tmpfs /tmp, /backup a bind mount owned by uid 70,
-# /scripts read-only, the env the manifests set. Needs docker; when docker is unavailable the script says so and exits 0.
+# /scripts read-only, the env the manifests set. Needs docker; when docker is unavailable the script prints a loud
+# "SKIPPED: docker not available" line and exits 0, unless REQUIRE_DOCKER=1 is set, which makes the absence a failure (for CI).
+# The test database is built from the repository's REAL migrations (crates/store/migrations/*.sql) so dumps hold every object
+# type the schema uses.
 # Standalone (no cluster, not part of cargo test): `scripts/tests/postgres_backup_test.sh`.
 # Everything it creates is named kc-pgtest-$$* and removed on exit.
 set -uo pipefail
@@ -17,7 +20,8 @@ bad()  { echo "FAIL - $1"; FAILS=$((FAILS+1)); }
 check() { if [ "$2" = 0 ]; then ok "$1"; else bad "$1"; fi; }  # check DESC EXIT-CODE
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-  echo "SKIP - docker is not available; postgres_backup_test.sh needs it for a throwaway Postgres"
+  echo "SKIPPED: docker not available (postgres_backup_test.sh needs it for a throwaway Postgres)"
+  if [ "${REQUIRE_DOCKER:-}" = 1 ]; then echo "FAIL - REQUIRE_DOCKER=1 and docker is not available"; exit 1; fi
   exit 0
 fi
 
@@ -47,7 +51,7 @@ trap 'exit 130' INT TERM
 
 echo "image: $IMAGE"
 docker network create "$NET" >/dev/null || { echo "FAIL - cannot create network"; exit 1; }
-docker run -d --name "$SRV" --network "$NET" -e POSTGRES_USER=kubeclaw -e POSTGRES_DB=kubeclaw -e POSTGRES_PASSWORD="$PW" \
+docker run -d --name "$SRV" --network "$NET" -v "$REPO/crates/store/migrations:/mig:ro" -e POSTGRES_USER=kubeclaw -e POSTGRES_DB=kubeclaw -e POSTGRES_PASSWORD="$PW" \
   "$IMAGE" >/dev/null || { echo "FAIL - cannot start postgres"; exit 1; }
 root 'chown 70:70 /backup' || { echo "FAIL - cannot chown the backup dir"; exit 1; }
 
@@ -62,18 +66,51 @@ done
 IP="$(docker inspect -f "{{(index .NetworkSettings.Networks \"$NET\").IPAddress}}" "$SRV")"
 
 sql postgres "CREATE DATABASE nomig" >/dev/null; sql postgres "CREATE DATABASE scratch" >/dev/null
-sql kubeclaw "
-  CREATE TABLE _sqlx_migrations (version bigint PRIMARY KEY, description text NOT NULL);
-  INSERT INTO _sqlx_migrations VALUES (1,'init'),(2,'more'),(3,'latest');
-  CREATE TABLE items AS SELECT g AS id, md5(g::text) AS name FROM generate_series(1,20000) g;
-  CREATE TABLE tags (tag text PRIMARY KEY);
-  INSERT INTO tags VALUES ('a'),('b');" >/dev/null
-sql nomig "CREATE TABLE only_data (x int); INSERT INTO only_data VALUES (1);" >/dev/null
+sql postgres "CREATE DATABASE schdb" >/dev/null; sql postgres "CREATE DATABASE othersch" >/dev/null
+sql postgres "CREATE DATABASE dba" >/dev/null; sql postgres "CREATE DATABASE dbrole" >/dev/null
 
-fingerprint() { # fingerprint DB -> the dumped tables' content, one line
-  sql "$1" "SELECT (SELECT count(*)||':'||coalesce(sum(id),0)||':'||coalesce(md5(string_agg(name, ',' ORDER BY id)),'') FROM items),
-                   (SELECT coalesce(string_agg(tag, ',' ORDER BY tag),'') FROM tags),
-                   (SELECT coalesce(string_agg(version::text, ',' ORDER BY version),'') FROM _sqlx_migrations)" 2>&1
+mk_sqlx() { # the table sqlx creates (version, description, installed_on, success, checksum, execution_time)
+  sql "$1" "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, description TEXT NOT NULL, installed_on TIMESTAMPTZ NOT NULL DEFAULT now(),
+    success BOOLEAN NOT NULL, checksum BYTEA NOT NULL, execution_time BIGINT NOT NULL)" >/dev/null
+}
+migrate() { # migrate DB FROM TO: apply the real migration files FROM..TO (numeric) in order, one transaction each, recording rows
+  docker exec -e PGPASSWORD="$PW" -e PGOPTIONS='-c client_min_messages=warning' "$SRV" sh -c '
+    db=$1; from=$2; to=$3; cd /mig
+    for f in $(ls *.sql | sort); do
+      n=$(echo "${f%%_*}" | sed "s/^0*//")
+      [ "$n" -ge "$from" ] && [ "$n" -le "$to" ] || continue
+      psql -X -q -o /dev/null -U kubeclaw -h 127.0.0.1 -d "$db" -v ON_ERROR_STOP=1 --single-transaction -f "$f" || { echo "migration $f failed" >&2; exit 1; }
+      d="${f#*_}"; d="${d%.sql}"
+      psql -X -q -o /dev/null -U kubeclaw -h 127.0.0.1 -d "$db" -v ON_ERROR_STOP=1 -c \
+        "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES ($n, \$\$$d\$\$, true, \$\$\\x00\$\$, 1)" || exit 1
+    done' sh "$@"
+}
+user_tables() { # a few user tables of the test's own (they are part of every dump)
+  sql "$1" "CREATE TABLE items AS SELECT g AS id, md5(g::text) AS name FROM generate_series(1,20000) g;
+            CREATE TABLE tags (tag text PRIMARY KEY); INSERT INTO tags VALUES ('a'),('b');" >/dev/null
+}
+mk_sqlx kubeclaw
+migrate kubeclaw 1 9999 || { echo "FAIL - cannot apply the real migrations"; exit 1; }
+LATEST="$(sql kubeclaw 'SELECT max(version) FROM _sqlx_migrations')"
+NMIG="$(sql kubeclaw 'SELECT count(*) FROM _sqlx_migrations')"
+user_tables kubeclaw
+echo "real migrations applied: $NMIG, latest $LATEST"
+sql nomig "CREATE TABLE only_data (x int); INSERT INTO only_data VALUES (1);" >/dev/null
+sql othersch "CREATE SCHEMA s; CREATE TABLE s._sqlx_migrations (x int);" >/dev/null
+sql schdb "CREATE TABLE _sqlx_migrations (version bigint); CREATE SCHEMA s; CREATE TABLE s.t (x int);" >/dev/null
+mk_sqlx dbrole; sql dbrole "CREATE TABLE items (id int); CREATE ROLE kc_pgtest_r; GRANT SELECT ON items TO kc_pgtest_r;" >/dev/null
+
+snap() { # snap [pg_dump options] DB -> md5 of the dump text (without the random \restrict tokens)
+  docker exec -e PGPASSWORD="$PW" "$SRV" sh -c 'pg_dump -U kubeclaw -h 127.0.0.1 --no-owner "$@" | grep -Ev "^.(un)?restrict " | md5sum' sh "$@"
+}
+snaptxt() { docker exec -e PGPASSWORD="$PW" "$SRV" sh -c 'pg_dump -U kubeclaw -h 127.0.0.1 --no-owner "$@" | grep -Ev "^.(un)?restrict "' sh "$@"; }
+pubmeta() { sql "$1" "SELECT nspowner::regrole || ' ' || coalesce(nspacl::text,'') || ' ' || coalesce(obj_description(oid,'pg_namespace'),'') FROM pg_namespace WHERE nspname='public'"; }
+migs() { sql "$1" "SELECT string_agg(version||':'||description, ',' ORDER BY version) FROM _sqlx_migrations"; }
+fingerprint() { snap "$1"; }
+fresh_from() { # fresh_from DUMPFILE DB: a brand new database loaded from the dump with plain pg_restore (the reference result)
+  sql postgres "DROP DATABASE IF EXISTS $2" >/dev/null 2>&1; sql postgres "CREATE DATABASE $2" >/dev/null
+  docker run --rm --name "$RUN-fresh" --network "$NET" --user 70:70 -v "$BK:/backup:ro" -e PGPASSWORD="$PW" "$IMAGE" \
+    pg_restore --no-owner -h "$IP" -U kubeclaw -d "$2" "/backup/$1" 2>&1
 }
 extra_exists() { [ "$(sql kubeclaw "SELECT to_regclass('public.extra') IS NOT NULL")" = t ]; }
 
@@ -81,10 +118,14 @@ extra_exists() { [ "$(sql kubeclaw "SELECT to_regclass('public.extra') IS NOT NU
 # from POSTGRES_SERVICE_HOST, exactly as in the pod. Later -e flags win.
 job() {
   local script="$1"; shift
+  # BACKUP_TIMESTAMP is a test-only override that backup.sh honours only with BACKUP_TEST_MODE=1: set it for the tests that
+  # use the override, unless the test passes BACKUP_TEST_MODE itself.
+  local tm=()
+  case " $* " in *BACKUP_TEST_MODE*) ;; *BACKUP_TIMESTAMP*) tm=(-e BACKUP_TEST_MODE=1) ;; esac
   OUT="$(docker run --rm --name "$RUN-job" --network "$NET" --user 70:70 --read-only --cap-drop ALL \
     --security-opt no-new-privileges --tmpfs /tmp:rw,mode=1777 -v "$BK:/backup" -v "$SC:/scripts:ro" \
     -e PGPASSWORD="$PW" -e PGUSER=kubeclaw -e PGDATABASE=kubeclaw -e PGPORT=5432 -e HOME=/tmp -e BACKUP_DIR=/backup \
-    -e BACKUP_KEEP=7 -e POSTGRES_SERVICE_HOST="$IP" "$@" \
+    -e BACKUP_KEEP=7 -e POSTGRES_SERVICE_HOST="$IP" "${tm[@]}" "$@" \
     "$IMAGE" /bin/sh "/scripts/$script" 2>&1)"
   RC=$?
 }
@@ -142,69 +183,164 @@ job backup.sh -e POSTGRES_SERVICE_HOST= -e "PGHOST=$IP" -e BACKUP_TIMESTAMP=2030
 job backup.sh -e BACKUP_TIMESTAMP=20300106T000000Z
 [ "$RC" = 0 ]; check "PGHOST defaults from POSTGRES_SERVICE_HOST" "$?"
 
-echo "== restore: refusals before the database is touched"
+echo "== backup: hand-placed files are never pruned and never counted"
 clear_dir
+root 'echo x > /backup/kubeclaw-before-upgrade.dump; echo x > /backup/kubeclaw-foo.dump; echo x > /backup/kubeclaw-20991231T235959Z.dump.partial'
+for n in 1 2 3; do job backup.sh -e BACKUP_KEEP=2 -e "BACKUP_TIMESTAMP=2030010${n}T000000Z"; done
+[ -f "$BK/kubeclaw-before-upgrade.dump" ] && [ -f "$BK/kubeclaw-foo.dump" ]; check "kubeclaw-before-upgrade.dump and kubeclaw-foo.dump survive every prune" "$?"
+[ "$(ls "$BK" | grep -Ec '^kubeclaw-[0-9]{8}T[0-9]{6}Z\.dump$')" = 2 ] && [ -f "$BK/kubeclaw-20300102T000000Z.dump" ] && [ -f "$BK/kubeclaw-20300103T000000Z.dump" ]; check "they do not count toward keep-N: the newest two generated dumps remain" "$?"
+job backup.sh -e BACKUP_KEEP=1 -e BACKUP_TIMESTAMP=20300104T000000Z
+[ "$RC" = 0 ] && [ -f "$BK/kubeclaw-20300104T000000Z.dump" ] && [ "$(ls "$BK" | grep -Ec '^kubeclaw-[0-9]{8}T[0-9]{6}Z\.dump$')" = 1 ] && [ -f "$BK/kubeclaw-before-upgrade.dump" ] && [ -f "$BK/kubeclaw-foo.dump" ]; check "BACKUP_KEEP=1 keeps the new dump and the hand-placed files" "$?"
+job backup.sh -e BACKUP_KEEP=1 -e BACKUP_TIMESTAMP=20200101T000000Z
+[ "$RC" = 0 ] && [ -f "$BK/kubeclaw-20200101T000000Z.dump" ] && [ ! -e "$BK/kubeclaw-20300104T000000Z.dump" ] && [ -f "$BK/kubeclaw-foo.dump" ]; check "BACKUP_KEEP=1 with an OLD BACKUP_TIMESTAMP (test mode): the new file survives, the newer generated dump is pruned" "$?"
+job backup.sh -e BACKUP_KEEP=2 -e BACKUP_TIMESTAMP=20190101T000000Z
+job backup.sh -e BACKUP_KEEP=2 -e BACKUP_TIMESTAMP=20180101T000000Z
+[ -f "$BK/kubeclaw-20180101T000000Z.dump" ] && [ -f "$BK/kubeclaw-20200101T000000Z.dump" ] && [ ! -e "$BK/kubeclaw-20190101T000000Z.dump" ]; check "BACKUP_KEEP=2, oldest-named new file: it survives and the oldest OTHER dump is pruned" "$?"
+
+echo "== backup: BACKUP_TIMESTAMP is test only"
+clear_dir
+job backup.sh -e BACKUP_TIMESTAMP=20200101T000000Z -e BACKUP_TEST_MODE=
+[ "$RC" = 0 ] && [ ! -e "$BK/kubeclaw-20200101T000000Z.dump" ] && [ "$(dumps | wc -l)" = 1 ]; check "BACKUP_TIMESTAMP without BACKUP_TEST_MODE is ignored" "$?"
+dumps | grep -Eq "^kubeclaw-($(date -u +%Y%m%d)|$(date -u -d yesterday +%Y%m%d))T[0-9]{6}Z\.dump$"; check "...the real clock was used" "$?"
+clear_dir
+job backup.sh -e BACKUP_TIMESTAMP=20200101T000000Z -e BACKUP_TEST_MODE=0
+[ "$RC" = 0 ] && [ ! -e "$BK/kubeclaw-20200101T000000Z.dump" ]; check "BACKUP_TEST_MODE=0 does not enable it either" "$?"
+before="$(listing)"
+for bad in garbage 2030-01-01 20300101T00000Z 20300101T000000 ../x; do
+  job backup.sh -e "BACKUP_TIMESTAMP=$bad" -e BACKUP_TEST_MODE=1
+  [ "$RC" != 0 ] && has "bad timestamp" && [ "$(listing)" = "$before" ]; check "a malformed override '$bad' is rejected and nothing changes" "$?"
+done
+
+echo "== backup: verification needs public._sqlx_migrations"
+clear_dir
+job backup.sh -e PGDATABASE=othersch
+[ "$RC" != 0 ] && has "_sqlx_migrations" && [ -z "$(listing)" ]; check "a _sqlx_migrations table in another schema does not pass verification (no file left)" "$?"
+
+echo "== restore: fixture (the real schema plus 16 MB of random bytea)"
+clear_dir
+sql kubeclaw "CREATE TABLE blobs (id int PRIMARY KEY, data bytea NOT NULL);
+  INSERT INTO blobs SELECT g, (SELECT decode(string_agg(md5(g::text||k::text||random()::text),''),'hex') FROM generate_series(1,65536) k) FROM generate_series(1,16) g;" >/dev/null
 job backup.sh -e BACKUP_TIMESTAMP=20300101T000000Z
 GOOD=kubeclaw-20300101T000000Z.dump
-S0="$(fingerprint kubeclaw)"
-echo "     state at the dump: $S0"
-# Diverge from the dump: rows added and removed, a dumped table dropped, an extra table created, a newer migration.
-sql kubeclaw "
+[ "$RC" = 0 ]; check "dump of the real schema written ($(sql kubeclaw "select pg_size_pretty(pg_database_size('kubeclaw'))") database)" "$?"
+# The reference is a brand new database loaded from the dump with plain pg_restore: Postgres re-deparses some CHECK expressions
+# when a dump is loaded, so the migrated original is not byte-identical to its own round trip.
+fresh_from "$GOOD" ref_good
+S0="$(snap ref_good)"; RS0="$(snap --schema-only ref_good)"
+[ -n "$S0" ] && [ "$(snap --schema-only kubeclaw)" != "" ]; check "reference database loaded from the dump" "$?"
+echo "     state of the dump: $S0"
+FRESH_PUB="$(pubmeta kubeclaw)"
+echo "     public schema of a fresh database: $FRESH_PUB"
+# Diverge from the dump: rows added and removed, a dumped table dropped, extra objects that are NOT in the dump (a table with an
+# FK to a dumped table, a column and an index on a dumped table, a newer migration row).
+diverge() { sql kubeclaw "
   INSERT INTO items VALUES (20001,'new'); DELETE FROM items WHERE id <= 100; DROP TABLE tags;
-  CREATE TABLE extra (x int); INSERT INTO extra VALUES (7); INSERT INTO _sqlx_migrations VALUES (4,'newer');" >/dev/null
-S1="$(fingerprint kubeclaw 2>&1)"
+  CREATE TABLE extra (x int REFERENCES blobs(id)); INSERT INTO extra VALUES (7);
+  ALTER TABLE items ADD COLUMN junk int; CREATE INDEX items_junk_idx ON items (junk);
+  INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (91,'newer',true,'\x00',1);" >/dev/null; }
+diverge
+S1="$(snap kubeclaw)"
 [ "$S1" != "$S0" ]; check "fixture: the live database now differs from the dump" "$?"
 for bf in "" CHANGEME "../$GOOD" "sub/$GOOD" "/backup/$GOOD" kubeclaw-nonexistent.dump "$GOOD.partial" other.txt; do
   job restore.sh -e "BACKUP_FILE=$bf"
   [ "$RC" != 0 ] && ! has "restoring"; check "BACKUP_FILE='$bf' is rejected before any restore" "$?"
 done
-[ "$(sql kubeclaw 'SELECT count(*) FROM _sqlx_migrations')" = 4 ] && extra_exists; check "...and the database is unchanged" "$?"
+[ "$(snap kubeclaw)" = "$S1" ]; check "...and the database is unchanged" "$?"
 job restore.sh -e "BACKUP_FILE=$GOOD" -e POSTGRES_SERVICE_HOST=
 [ "$RC" != 0 ] && has "PGHOST is empty"; check "restore with no host fails clearly" "$?"
 job restore.sh -e "BACKUP_FILE=$GOOD" -e PGDATABASE=nosuchdb
 [ "$RC" != 0 ] && has "could not query the target database"; check "restore into a database that does not exist fails clearly" "$?"
+job restore.sh -e "BACKUP_FILE=$GOOD" -e PGDATABASE=othersch
+[ "$RC" != 0 ] && has "other than public"; check "a target database with a second schema is refused, not half-restored" "$?"
+job backup.sh -e PGDATABASE=schdb -e BACKUP_TIMESTAMP=20300109T000000Z
+SCHDUMP=kubeclaw-20300109T000000Z.dump
+job restore.sh -e "BACKUP_FILE=$SCHDUMP" -e PGDATABASE=scratch
+[ "$RC" != 0 ] && has "contains a schema other than public" && [ "$(sql scratch "select count(*) from pg_tables where schemaname='public'")" = 0 ]; check "an archive that contains a second schema is refused" "$?"
 
 echo "== restore: guard on other sessions"
-docker exec -d -e PGPASSWORD="$PW" "$SRV" psql -X -U kubeclaw -h 127.0.0.1 -d kubeclaw -c 'select pg_sleep(120)' >/dev/null
+docker exec -d -e PGPASSWORD="$PW" "$SRV" psql -X -U kubeclaw -h 127.0.0.1 -d nomig -c 'select pg_sleep(300)' >/dev/null
+for _ in $(seq 1 20); do
+  [ "$(sql nomig "select count(*) from pg_stat_activity where datname='nomig' and pid<>pg_backend_pid() and backend_type='client backend'")" -ge 1 ] && break
+  sleep 0.5
+done
+job restore.sh -e "BACKUP_FILE=$GOOD" -e PGDATABASE=scratch
+[ "$RC" = 0 ]; check "(g) a session open on a DIFFERENT database (nomig) does not block a restore into scratch" "$?"
+sql postgres "select pg_terminate_backend(pid) from pg_stat_activity where datname='nomig' and pid<>pg_backend_pid()" >/dev/null
+docker exec -d -e PGPASSWORD="$PW" "$SRV" psql -X -U kubeclaw -h 127.0.0.1 -d kubeclaw -c 'select pg_sleep(300)' >/dev/null
 for _ in $(seq 1 20); do
   [ "$(sql kubeclaw "select count(*) from pg_stat_activity where datname='kubeclaw' and pid<>pg_backend_pid() and backend_type='client backend'")" -ge 1 ] && break
   sleep 0.5
 done
 job restore.sh -e "BACKUP_FILE=$GOOD"
-[ "$RC" != 0 ] && has "1 other session"; check "restore refuses while another client session is connected, naming the count" "$?"
-[ "$(fingerprint kubeclaw)" = "$S1" ] && [ "$(sql kubeclaw 'SELECT count(*) FROM _sqlx_migrations')" = 4 ]; check "...and the database is unchanged" "$?"
+[ "$RC" != 0 ] && has "1 other session"; check "restore refuses while another client session is connected to the target, naming the count" "$?"
+[ "$(snap kubeclaw)" = "$S1" ]; check "...and the database is unchanged" "$?"
 job restore.sh -e "BACKUP_FILE=$GOOD" -e FORCE=1
-[ "$RC" = 0 ]; check "FORCE=1 proceeds" "$?"
-echo "$OUT" | sed 's/^/     | /'
+[ "$RC" = 0 ] && has "WARNING: 1 other session"; check "FORCE=1 proceeds with a warning" "$?"
 sql postgres "select pg_terminate_backend(pid) from pg_stat_activity where datname='kubeclaw' and pid<>pg_backend_pid()" >/dev/null
-[ "$(fingerprint kubeclaw)" = "$S0" ]; check "FORCE=1 restore returns exactly the dump's content for every dumped table" "$?"
-has "3 migrations applied, latest version 3"; check "the applied-migration count and latest version are printed" "$?"
-
-echo "== restore: over a modified database (no other sessions)"
-sql kubeclaw "INSERT INTO items VALUES (20002,'again'); DROP TABLE tags; INSERT INTO _sqlx_migrations VALUES (5,'x');" >/dev/null
+[ "$(snap kubeclaw)" = "$S0" ]; check "...and the restore is exact" "$?"
 sleep 1
+diverge
+
+echo "== restore: (a)+(b) exact restore over a database with extra objects"
 job restore.sh -e "BACKUP_FILE=$GOOD"
 [ "$RC" = 0 ]; check "a normal restore exits 0" "$?"
-[ "$(fingerprint kubeclaw)" = "$S0" ]; check "added rows removed, dropped table back, extra migration gone: the dump's content exactly" "$?"
-# Observed, and what the docs state: --clean --if-exists drops only objects that are in the archive, so a table that exists in
-# the target but not in the dump survives, with its rows.
-[ "$(sql kubeclaw 'SELECT x FROM extra' 2>&1)" = 7 ]; check "a table present in the target but absent from the dump survives the restore, rows intact" "$?"
+echo "$OUT" | sed 's/^/     | /'
+[ "$(snap kubeclaw)" = "$S0" ]; check "(a) the database equals the dump exactly (schema and data, byte for byte of pg_dump)" "$?"
+has "$NMIG migrations applied, latest version $LATEST"; check "the applied-migration count and latest version are printed" "$?"
+[ "$(sql kubeclaw "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relname in ('extra','items_junk_idx')")" = 0 ] &&
+  [ "$(sql kubeclaw "select count(*) from information_schema.columns where table_name='items' and column_name='junk'")" = 0 ] &&
+  [ "$(sql kubeclaw "select count(*) from _sqlx_migrations where version=91")" = 0 ]; check "(b) the extra table (with an FK to a dumped table), column, index and migration row are gone" "$?"
+[ "$(snap --schema-only kubeclaw)" = "$RS0" ] && [ -n "$(snaptxt --schema-only ref_good)" ]; check "(b) schema-only dump of the restored database equals that of a fresh database loaded from the same dump" "$?"
+[ "$(pubmeta kubeclaw)" = "$FRESH_PUB" ] && [ "$(pubmeta kubeclaw)" = "$(pubmeta ref_good)" ]; check "(iii) schema public has the owner, ACL and comment of a freshly initialised database: $(pubmeta kubeclaw)" "$?"
+[ "$(sql kubeclaw "select length(encode(digest('x','sha256'),'hex')) || ' ' || length(gen_random_uuid()::text)")" = "64 36" ] &&
+  [ "$(sql kubeclaw "select extname from pg_extension where extname='pgcrypto'")" = pgcrypto ]; check "(e) the pgcrypto extension is back and digest() / gen_random_uuid() work" "$?"
+[ "$(sql kubeclaw "select count(*) from blobs where length(data) = 1048576")" = 16 ]; check "(v) the 16 bytea values of 1 MiB each came back intact through psql" "$?"
 
-echo "== restore: scratch database via PGDATABASE"
+echo "== restore: (f) scratch database via PGDATABASE"
+sql postgres "DROP DATABASE scratch" >/dev/null; sql postgres "CREATE DATABASE scratch" >/dev/null
 job restore.sh -e "BACKUP_FILE=$GOOD" -e PGDATABASE=scratch
-[ "$RC" = 0 ]; check "restore into the pre-created scratch database exits 0" "$?"
-[ "$(fingerprint scratch)" = "$S0" ]; check "the scratch database holds the dump's content" "$?"
-[ "$(fingerprint kubeclaw)" = "$S0" ]; check "the real database is untouched by the scratch restore" "$?"
+[ "$RC" = 0 ]; check "(f) restore into a pre-created empty scratch database exits 0" "$?"
+[ "$(snap scratch)" = "$S0" ]; check "the scratch database holds the dump's content" "$?"
+[ "$(snap kubeclaw)" = "$S0" ]; check "the real database is untouched by the scratch restore" "$?"
 
-echo "== restore: all-or-nothing"
+echo "== restore: (c) rollback to an OLDER schema for real"
+mk_sqlx dba; migrate dba 1 85; user_tables dba
+sql dba "INSERT INTO items VALUES (-1, 'a-only')" >/dev/null
+job backup.sh -e PGDATABASE=dba -e BACKUP_TIMESTAMP=20300201T000000Z
+OLD=kubeclaw-20300201T000000Z.dump
+[ "$RC" = 0 ]; check "dump of the schema at migration 85 written" "$?"
+fresh_from "$OLD" ref_old
+A_SCHEMA="$(snap --schema-only ref_old)"; A_MIGS="$(migs ref_old)"; A_ALL="$(snap ref_old)"
+migrate dba 86 9999; sql dba "INSERT INTO items VALUES (-2, 'later'); DELETE FROM tags;" >/dev/null
+[ "$(sql dba 'select max(version) from _sqlx_migrations')" = "$LATEST" ] && [ "$(snap --schema-only dba)" != "$A_SCHEMA" ]; check "fixture: dba was migrated forward to $LATEST and now differs" "$?"
+job restore.sh -e "BACKUP_FILE=$OLD" -e PGDATABASE=dba
+[ "$RC" = 0 ]; check "restoring the older dump over the newer database exits 0" "$?"
+has "85 migrations applied, latest version 85"; check "...and reports 85 migrations, latest 85" "$?"
+[ "$(snap --schema-only dba)" = "$A_SCHEMA" ]; check "the schema-only dump equals the schema at 85 (tables, columns, indexes and constraints of 86..latest are gone)" "$?"
+[ "$(migs dba)" = "$A_MIGS" ] && [ "$(snap dba)" = "$A_ALL" ]; check "migration rows and all data equal the 85 dump" "$?"
+migrate dba 86 9999; check "re-applying migrations 86..latest by hand succeeds (a newer coordinator could migrate forward again)" "$?"
+migrate ref_old 86 9999
+[ "$(snap --schema-only dba)" = "$(snap --schema-only ref_old)" ] && [ "$(sql dba 'select max(version) from _sqlx_migrations')" = "$LATEST" ]; check "...and the result equals a fresh database loaded from the 85 dump and migrated forward the same way" "$?"
+
+echo "== restore: (d) failure atomicity"
 size="$(wc -c < "$BK/$GOOD")"
 root "head -c $((size - 300)) /backup/$GOOD > /backup/kubeclaw-20300102T000000Z.dump"
-sql kubeclaw "INSERT INTO items VALUES (30000,'marker'); DROP TABLE tags;" >/dev/null
-S2="$(fingerprint kubeclaw 2>&1)"
+sql kubeclaw "INSERT INTO items VALUES (30000,'marker'); DROP TABLE tags; CREATE TABLE extra (x int);" >/dev/null
+S2="$(snap kubeclaw)"
 job restore.sh -e BACKUP_FILE=kubeclaw-20300102T000000Z.dump
-[ "$RC" != 0 ] && has "restoring"; check "a truncated archive that lists fine fails during the restore" "$?"
-[ "$(fingerprint kubeclaw 2>&1)" = "$S2" ] && extra_exists; check "...and the database is exactly as it was (single transaction rolled back)" "$?"
+[ "$RC" != 0 ] && has "restoring" && has "did not commit"; check "a truncated archive that lists fine fails during the restore" "$?"
+[ "$(snap kubeclaw)" = "$S2" ] && extra_exists; check "...and the database is byte-for-byte as it was (the DROP SCHEMA was rolled back)" "$?"
 echo "$OUT" | tail -3 | sed 's/^/     | /'
+# A failure that happens late and for real: the dump grants on a role that does not exist here, so the GRANT fails after the
+# schema was dropped and every table was loaded.
+job backup.sh -e PGDATABASE=dbrole -e BACKUP_TIMESTAMP=20300301T000000Z
+ROLEDUMP=kubeclaw-20300301T000000Z.dump
+sql dbrole "DROP OWNED BY kc_pgtest_r" >/dev/null; sql postgres "DROP ROLE kc_pgtest_r" >/dev/null
+[ "$(sql postgres "select count(*) from pg_roles where rolname='kc_pgtest_r'")" = 0 ]; check "fixture: the role the dump grants to is gone" "$?"
+job restore.sh -e "BACKUP_FILE=$ROLEDUMP"
+[ "$RC" != 0 ] && has "kc_pgtest_r" && has "did not commit"; check "a restore that fails midway (GRANT to a missing role) exits non-zero" "$?"
+[ "$(snap kubeclaw)" = "$S2" ] && extra_exists && [ "$(pubmeta kubeclaw)" = "$FRESH_PUB" ]; check "...and the database is byte-for-byte as it was, the original tables and public schema included" "$?"
+echo "$OUT" | tail -4 | sed 's/^/     | /'
 
 echo
 [ "$FAILS" = 0 ] && echo "ALL PASSED" || { echo "$FAILS FAILED"; exit 1; }

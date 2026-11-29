@@ -2230,6 +2230,29 @@ fn postgres_backup_component_adds_exactly_its_four_objects_with_the_specified_ha
     for var in ["PGPASSWORD", "PGUSER", "PGDATABASE", "PGPORT", "HOME", "BACKUP_DIR", "BACKUP_KEEP"] {
         assert!(cj.contains(&format!("- name: {var}\n")), "env {var} missing:\n{cj}");
     }
+    for (var, value) in [("HOME", "/tmp"), ("PGUSER", "kubeclaw"), ("PGDATABASE", "kubeclaw"), ("BACKUP_DIR", "/backup")] {
+        assert!(
+            cj.contains(&format!("- name: {var}\n              value: {value}\n")),
+            "env {var} must be {value}:\n{cj}"
+        );
+    }
+    assert!(
+        cj.contains("\n          - emptyDir: {}\n            name: tmp\n") || cj.contains("\n          - name: tmp\n            emptyDir: {}\n"),
+        "the /tmp volume must be an emptyDir:\n{cj}"
+    );
+    // The test-only knobs of backup.sh are never set by a manifest (a stale BACKUP_TIMESTAMP would misorder the dumps).
+    // (The scripts ConfigMap legitimately mentions them in its comments.)
+    for d in docs.iter().filter(|d| !d.contains("\nkind: ConfigMap\n")) {
+        assert!(
+            !d.contains("BACKUP_TIMESTAMP") && !d.contains("BACKUP_TEST_MODE"),
+            "no manifest may set the test-only backup variables:\n{d}"
+        );
+    }
+    let restore = read_doc("deploy/reference/postgres-restore-job.yaml");
+    assert!(
+        !restore.contains("BACKUP_TIMESTAMP") && !restore.contains("BACKUP_TEST_MODE"),
+        "the restore Job must not set the test-only variables"
+    );
     assert!(!cj.contains("PGHOST"), "PGHOST must stay unset so the script defaults it from POSTGRES_SERVICE_HOST");
     assert!(cj.contains("key: password\n") && cj.contains("name: postgres-credentials\n"), "{cj}");
     // Same image as the database, byte for byte (pg_dump must not be older than the server).
@@ -2302,6 +2325,7 @@ fn the_restore_job_reference_matches_the_backup_component() {
         "\n          name: postgres-backup-scripts\n",
         "\n          claimName: postgres-backup\n",
         "\n          defaultMode: 292\n",
+        "\n        - mountPath: /backup\n          name: backup\n          readOnly: true\n",
         "\n        - name: BACKUP_FILE\n          value: CHANGEME\n",
         "        - /bin/sh\n        - /scripts/restore.sh\n",
     ] {

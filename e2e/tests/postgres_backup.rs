@@ -321,6 +321,15 @@ fn a_scheduled_backup_can_be_run_and_restored_into_a_scratch_database() -> Resul
         "t",
         "the task table must exist in the restored copy"
     );
+    // The exact restore replaces schema public, which drops and recreates the pgcrypto extension the first migration made.
+    assert_eq!(
+        psql_in(
+            SCRATCH_DB,
+            "SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'"
+        )?,
+        "1",
+        "pgcrypto must exist in the restored copy"
+    );
 
     // `_guard` drops the scratch database, the Jobs and the component's objects.
     Ok(())

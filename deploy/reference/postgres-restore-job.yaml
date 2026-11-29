@@ -2,12 +2,14 @@
 # kustomization; applied by hand. Full procedure: docs/INSTALL.md, "Backup and restore". In brief:
 #   NS=kubeclaw; F=deploy/reference/postgres-restore-job.yaml
 #   1. kubectl -n $NS scale deploy/coordinator --replicas=0          # nothing else may write while you restore
+#      (read docs/INSTALL.md "Restore" first: a restore of an OLDER dump makes the managed-volume sweep delete newer volumes)
 #   2. list the dumps and pick one (the claim is mounted by the Job; a throwaway pod works as well), then edit BACKUP_FILE below
 #   3. kubectl -n $NS delete job/postgres-restore --ignore-not-found; kubectl -n $NS apply -f $F
 #   4. kubectl -n $NS wait --for=condition=complete job/postgres-restore --timeout=1h; kubectl -n $NS logs job/postgres-restore
 #   5. kubectl -n $NS scale deploy/coordinator --replicas=1          # same version as, or newer than, the one that wrote the dump
-# The Job is not removed automatically (no ttlSecondsAfterFinished): read its log, then delete it. It restores over the target
-# database in ONE transaction, so a failure leaves the database as it was. It refuses to run while other sessions are connected
+# The Job is not removed automatically (no ttlSecondsAfterFinished): read its log, then delete it. The restore is EXACT and
+# all-or-nothing: in ONE transaction it empties schema `public` of the target database and loads the dump, so afterwards the
+# database equals the dump (objects a newer migration added are gone) and a failure leaves it exactly as it was. It refuses to run while other sessions are connected
 # to the target database unless FORCE=1. The pod needs the `postgres-backup` component (claim, scripts and egress policy).
 # The namespace comes from `kubectl -n`; none is hardcoded.
 apiVersion: batch/v1
@@ -74,6 +76,7 @@ spec:
           volumeMounts:
             - name: backup
               mountPath: /backup
+              readOnly: true      # the restore only reads the dump; it writes nothing to the claim
             - name: scripts
               mountPath: /scripts
               readOnly: true
