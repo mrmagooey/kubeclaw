@@ -305,6 +305,28 @@ patches:
                 env:
                   - name: KUBECLAW_METRICS_BIND
                     value: "0.0.0.0:9004"
+  # Broker metrics listener (docs/specs/2026-11-29-v2-runtime-visibility.md): env and containerPort added ONCE here, mirroring the coordinator's.
+  # The NetworkPolicy `broker-metrics-ingress` is NOT in the overlay: tests/runtime_visibility.rs applies it.
+  - target:
+      kind: Deployment
+      name: broker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: broker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: broker
+                ports:
+                  - name: metrics
+                    containerPort: 9005
+                    protocol: TCP
+                env:
+                  - name: KUBECLAW_BROKER_METRICS_BIND
+                    value: "0.0.0.0:9005"
 replacements:
   - source:
       kind: Namespace
