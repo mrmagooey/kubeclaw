@@ -7,7 +7,9 @@
 // They now stop accepting, drain, and exit 0 on SIGTERM; this asserts the old
 // pod's TERMINATION phase (deletionTimestamp set -> pod gone) is short: < 8 s
 // for the broker, < 12 s for the coordinator (5 s intentional gRPC session
-// grace + margin).
+// grace + margin). The broker is restarted with channel-matrix scaled to 0:
+// its /sync long-poll would otherwise hold the drain to its 20 s deadline
+// (see `MatrixPaused`).
 //
 // COMPILE ONLY from the implementer's session -- the controller runs it after
 // rebuilding the images. Verify with
@@ -144,9 +146,64 @@ fn restart_and_time_old_pod_termination(name: &str, selector: &str) -> Result<Du
     }
 }
 
+/// The broker drains in-flight HTTP exchanges for up to its 20 s `DRAIN_DEADLINE`, by design. channel-matrix keeps a 30 s
+/// `/sync` long-poll to conduit open THROUGH the broker almost all the time, so with it running the old broker pod takes
+/// 10-22 s to go (measured 2026-11-06/08; 2.1-2.4 s without it) and this test measured the long-poll, not SIGTERM handling.
+/// While the guard lives channel-matrix is scaled to 0 (its pod gone, so no poll is in flight); dropping it restores the
+/// replica count and, when the adapter was Ready before, waits for it again. Cluster files run one at a time (gate.sh), so
+/// no other test sees the adapter missing.
+struct MatrixPaused {
+    replicas: Option<String>,
+    was_ready: bool,
+}
+
+impl MatrixPaused {
+    fn pause() -> Result<MatrixPaused> {
+        let spec = kubectl(&[
+            "-n",
+            NAMESPACE,
+            "get",
+            "deployment",
+            "channel-matrix",
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.spec.replicas} {.status.readyReplicas}",
+        ])?;
+        let mut it = spec.split_whitespace();
+        let replicas = it.next().filter(|r| *r != "0").map(str::to_string);
+        let was_ready = it.next().is_some_and(|r| r != "0");
+        if replicas.is_some() {
+            kubectl(&["-n", NAMESPACE, "scale", "deployment/channel-matrix", "--replicas=0"])?;
+            match kubectl(&["-n", NAMESPACE, "wait", "--for=delete", "pod", "-l", "app=channel-matrix", "--timeout=60s"]) {
+                Ok(_) => {}
+                // Already gone before the wait started.
+                Err(e) if format!("{e:#}").contains("no matching resources") => {}
+                Err(e) => return Err(e.context("waiting for the channel-matrix pod to go before restarting the broker")),
+            }
+        }
+        Ok(MatrixPaused { replicas, was_ready })
+    }
+}
+
+impl Drop for MatrixPaused {
+    fn drop(&mut self) {
+        let Some(replicas) = &self.replicas else { return };
+        if let Err(e) = kubectl(&["-n", NAMESPACE, "scale", "deployment/channel-matrix", &format!("--replicas={replicas}")]) {
+            eprintln!("WARNING: could not restore channel-matrix to {replicas} replicas: {e:#}");
+            return;
+        }
+        if self.was_ready {
+            if let Err(e) = kubectl(&["-n", NAMESPACE, "rollout", "status", "deployment/channel-matrix", "--timeout=180s"]) {
+                eprintln!("WARNING: channel-matrix did not become Ready again after the broker restart: {e:#}");
+            }
+        }
+    }
+}
+
 #[test]
 fn restarting_the_broker_terminates_the_old_pod_promptly() -> Result<()> {
     let _ring = broker_and_coordinator();
+    let _matrix = MatrixPaused::pause()?;
     let took = restart_and_time_old_pod_termination("broker", "app=broker")?;
     assert!(
         took <= BROKER_TERMINATION_BUDGET,
