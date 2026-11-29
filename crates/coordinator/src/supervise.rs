@@ -283,6 +283,8 @@ mod tests {
         for f in files.iter().filter(|f| !f.ends_with("supervise.rs")) {
             let src = std::fs::read_to_string(f).unwrap();
             let src = src.split("\n#[cfg(test)]").next().unwrap();
+            // Whitespace is dropped so a call that rustfmt broke after the opening parenthesis is still found.
+            let src: String = src.split_whitespace().collect();
             for marker in [
                 "supervise::register(\"",
                 "supervise::guarded(\"",
