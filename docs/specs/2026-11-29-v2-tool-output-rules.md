@@ -74,7 +74,8 @@ Goals:
 Non-goals (each is also a recorded residual, section 15):
 
 - N1. Prompt-injection detection or any semantic judgement of tool output.
-- N2. Scanning files, images, audio, documents, attachments, resource blocks or any other non-text block; scanning a task's
+- N2. Scanning files, images, audio, documents, attachments, blob (binary) resources or any other non-text block (text `resource`
+  blocks and a `resource_link`'s `uri`, `title` and `name` ARE scanned, section 7.3); scanning a task's
   spilled output file itself or its attachment bytes. (The bounded text preview of a spilled file that delivery gives the
   model IS filtered, section 8.5.)
 - N3. Detecting credentials the broker injected into a tool call and the tool echoed back (needs the broker; a later cycle).
@@ -288,7 +289,8 @@ The output is `Applied { value, filtered: Filtered, hit_rules: Vec<(name, action
 - A process-wide `Semaphore` of `max(2, available_parallelism / 2)` scan slots limits concurrent scans so a burst cannot
   occupy the blocking pool; a slot is acquired inside the budget.
 - Refresh: `OutputRules::spawn_refresher` (started with the other background tasks) reloads all rows every 5 s and installs a
-  new snapshot only when the rows' fingerprint changed; a failed read keeps the current snapshot and logs a warning. Every
+  new snapshot only when the rows' fingerprint changed; a failed read keeps the current snapshot, increments the label-free
+  `kubeclaw_tool_output_rule_refresh_failures_total` and logs a warning (an error from the third consecutive failure). Every
   admin PUT/DELETE, after commit, reloads from the database and installs at once (not from the request body). At startup the
   first snapshot is built before the listeners open; a failed read fails startup. Another coordinator replica is at most 5 s
   behind (risk 404).
@@ -431,6 +433,7 @@ no flag. `docs/ADMIN-API.md` "Activity" documents the field; a client that does 
   one task-writer call, one launcher preview. Prefiltered calls and the delivery of stored result text count nothing; the two delivery passes (8.5) count.
 - `kubeclaw_tool_output_scan_overruns_total`: one per overrun or growth-bound withhold.
 - `kubeclaw_tool_output_rule_build_errors_total` (7.1).
+- `kubeclaw_tool_output_rule_refresh_failures_total` (7.5): one per failed refresh, no labels.
 - Amended 2026-11-29 (ruling P1): `/metrics` is the opt-in, unauthenticated metrics listener, so no metric carries a rule name; the hit counter is labelled by `action` only. Rule names appear only in audit rows and the authenticated admin API, where each rule's `hits` counts matches per replica since process start.
 - Audit: one `authz_audit` row per (filter pass, hit rule): principal = the turn's or task's principal, verb `invoke`,
   resource `tool_output_rule:<name>`, verdict `allow` for `redact` and `deny` for `withhold`, `via` `tool_output_rules`,
@@ -616,7 +619,7 @@ Docs:
 
 Risks (`PROJECT-STATE.md` section 4, a new subsection "From tool output defences, `docs/specs/2026-11-29-v2-tool-output-rules.md`"):
 
-- 398. **Files and non-text content are not scanned.** Images, audio, documents, attachments, resource blocks and a task's spilled output file are never matched; `rich: drop` can remove a rule-matched result's non-text blocks but a result with only non-text blocks never matches. The spilled file itself and its attachment bytes are never scanned; only the up-to-16 000-character preview that delivery gives the model is filtered, so the model can still be given the rest of the file through a tool that reads it. A capability task whose row has no `origin_tool` is filtered only by `*` rules.
+- 398. **Files and binary content are not scanned.** Text resource blocks (a `resource` with `text`) are scanned like text blocks, and so are a `resource_link`'s `uri`, `title` and `name`; images, audio, documents, blob (binary) resources, attachments and a task's spilled output file are never matched; `rich: drop` can remove a rule-matched result's non-text blocks but a result with only non-text blocks never matches. The spilled file itself and its attachment bytes are never scanned; only the up-to-16 000-character preview that delivery gives the model is filtered, so the model can still be given the rest of the file through a tool that reads it. A capability task whose row has no `origin_tool` is filtered only by `*` rules. A secret split across two text blocks is not matched.
 - 399. **Rules are not retroactive.** A rule applies to results produced after the snapshot refresh (at most 5 s after a write on another replica); stored results, conversation history, delivered task results and activity buffers keep what they held.
 - 400. **Guards never see redacted spans, and matching is literal.** `on_tool_result` guards see the result after the rules; a guard `replace` text is filtered again before it is applied, at `finish_call` and at delivery. A match never spans two text blocks, nothing is normalised or decoded, and a tool that encodes, splits or paraphrases a secret defeats a rule.
 - 401. **Capability notices, service-mode `/mcp` calls, gateway downloads and model replies are unchanged.** Rules apply to tool results that reach a model or a task row; they are not applied to capability-authored notices (including a capability's `progress_note` text, which is not filtered), to `/mcp` service-mode responses, to blobs downloaded through the gateway or to the model's own replies (use `on_turn_reply` guards).
