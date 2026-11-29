@@ -17,6 +17,7 @@
 use kubeclaw_metrics::{CounterVec, GaugeVec};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 /// The loops started unconditionally by `kubeclaw-coordinator`.
 pub const LOOP_NAMES: &[&str] = &[
@@ -82,6 +83,8 @@ static RUNNING: GaugeVec = GaugeVec::new(
     "1 while a background loop's task is alive, 0 once it has ended.",
     &["loop"],
 );
+/// Loops that called [`LoopHandle::finish`] and whose guard has not yet dropped: their end is normal and is not logged.
+static FINISHED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN: std::sync::OnceLock<kubeclaw_broker::shutdown::Shutdown> =
     std::sync::OnceLock::new();
@@ -95,6 +98,17 @@ pub fn mark_shutting_down() {
 /// binary hands over the `Shutdown` it installed and [`is_shutting_down`] asks it directly.
 pub fn watch_shutdown(shutdown: kubeclaw_broker::shutdown::Shutdown) {
     let _ = SHUTDOWN.set(shutdown);
+}
+
+/// Calls [`mark_shutting_down`] when dropped. The binary holds one for the whole of its server function, so a server function that
+/// returns early (a startup failure after some loops were spawned) marks the process as ending before the runtime drops the loops'
+/// tasks; otherwise every one of them would log "ended outside shutdown" and bury the real error.
+pub struct MarkShuttingDownOnDrop;
+
+impl Drop for MarkShuttingDownOnDrop {
+    fn drop(&mut self) {
+        mark_shutting_down();
+    }
 }
 
 pub fn is_shutting_down() -> bool {
@@ -112,6 +126,16 @@ impl LoopHandle {
         self.name
     }
 
+    /// Declares that this loop is about to end NORMALLY (for example a loop holding a `Weak` whose owner is gone): when its future
+    /// ends, `kubeclaw_loop_running` goes to 0 as usual but no "ended outside shutdown" error is logged. Call it on the path that
+    /// returns; a loop that ends without calling it is reported as a crash.
+    pub fn finish(&self) {
+        let mut f = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
+        if !f.contains(&self.name) {
+            f.push(self.name);
+        }
+    }
+
     /// Records one pass; an `Ok` also moves the last-success timestamp.
     pub fn pass(&self, result: PassResult) {
         PASSES.inc(&[self.name, result.as_str()]);
@@ -125,8 +149,11 @@ impl LoopHandle {
 }
 
 /// Marks `name` running and makes its families visible before the first pass. Registering a name again (a test, a restart of the
-/// loop in one process) just sets it running again.
+/// loop in one process) just sets it running again, and two loops registered under the same name share ONE `kubeclaw_loop_running`
+/// gauge (and one set of pass counters): the gauge is 0 as soon as either of them ends. Names are meant to be unique per process; this
+/// is not enforced, so tests may re-register.
 pub fn register(name: &'static str) -> LoopHandle {
+    FINISHED.lock().unwrap_or_else(|p| p.into_inner()).retain(|n| *n != name);
     RUNNING.set(&[name], 1.0);
     for r in [PassResult::Ok, PassResult::Failed, PassResult::Panicked] {
         PASSES.add(&[name, r.as_str()], 0);
@@ -142,7 +169,7 @@ struct EndGuard(&'static str);
 impl Drop for EndGuard {
     fn drop(&mut self) {
         RUNNING.set(&[self.0], 0.0);
-        if !is_shutting_down() {
+        if end_is_unexpected(self.0, is_shutting_down()) {
             tracing::error!(
                 name = self.0,
                 panicked = std::thread::panicking(),
@@ -150,6 +177,14 @@ impl Drop for EndGuard {
             );
         }
     }
+}
+
+/// Whether the end of loop `name` deserves the error log: not during shutdown, and not when the loop called [`LoopHandle::finish`]
+/// (consumed here, so a later loop under the same name starts clean).
+fn end_is_unexpected(name: &'static str, shutting_down: bool) -> bool {
+    let mut f = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
+    let finished = f.iter().position(|n| *n == name).map(|i| f.swap_remove(i)).is_some();
+    !shutting_down && !finished
 }
 
 /// Registers `name` NOW (so it is visible as soon as this is called) and returns the loop's future, which reports running 0 when it
@@ -224,6 +259,21 @@ mod tests {
             (1, 2, 1)
         );
         assert!(LAST_SUCCESS.with(&["t_counting"]).get() > 1.6e9);
+    }
+
+    #[tokio::test]
+    async fn a_loop_that_finishes_is_not_an_unexpected_end() {
+        // A loop that ends without `finish` is reported (outside shutdown); one that calls it first is not, and only once.
+        assert!(end_is_unexpected("t_unfinished", false));
+        assert!(!end_is_unexpected("t_unfinished", true), "shutdown is never unexpected");
+        register("t_finished").finish();
+        assert!(!end_is_unexpected("t_finished", false));
+        assert!(end_is_unexpected("t_finished", false), "the finish is consumed by the end it announced");
+        // Through the real guard: running goes to 0 either way.
+        let j = spawn_loop("t_finishes", |h| async move { h.finish() });
+        j.await.unwrap();
+        assert_eq!(RUNNING.with(&["t_finishes"]).get(), 0.0);
+        assert!(end_is_unexpected("t_finishes", false), "the guard consumed the finish");
     }
 
     #[tokio::test]

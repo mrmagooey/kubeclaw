@@ -396,6 +396,9 @@ async fn run_server() -> anyhow::Result<()> {
     let shutdown = kubeclaw_broker::shutdown::install_signal_handler()?;
     // The loop registry reads it to tell an expected loop end (shutdown) from a dead loop.
     kubeclaw_coordinator::supervise::watch_shutdown(shutdown.clone());
+    // Whatever way this function returns (graceful end or a startup error after loops were spawned), the loops that the runtime
+    // then drops are ending with the process, not crashing: without this each logs an error that buries the real one.
+    let _ending = kubeclaw_coordinator::supervise::MarkShuttingDownOnDrop;
     let serving = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let during_startup = {
         let shutdown = shutdown.clone();
@@ -2859,6 +2862,19 @@ mod tests {
         assert_eq!(main_src.matches("LiveTurns::default()").count(), 1, "one live-turn set is created");
         assert!(main_src[deps..launcher].contains("live_turns: live_turns.clone(),"), "deps get the shared set");
         assert!(main_src[launcher..set].contains("            live_turns.clone(),\n"), "the gateway state gets the same set");
+    }
+
+    /// A startup failure after loops were spawned must not make each of them log "ended outside shutdown".
+    #[test]
+    fn run_server_marks_the_process_ending_on_every_return() {
+        let src = include_str!("kubeclaw-coordinator.rs");
+        let main_src = &src[..src.find("#[cfg(test)]").expect("test module")];
+        let start = main_src.find("async fn run_server() ->").expect("run_server");
+        let end = main_src.find("async fn run_server_inner(").expect("run_server_inner");
+        let body = &main_src[start..end];
+        let guard = body.find("let _ending = kubeclaw_coordinator::supervise::MarkShuttingDownOnDrop;").expect("drop guard");
+        let inner = body.find("run_server_inner(shutdown.clone(), serving)").expect("the server future");
+        assert!(guard < inner, "the guard is held before the server future runs");
     }
 
     /// The opt-in metrics listener is bound inline (a failure aborts startup), only when configured, and served with the

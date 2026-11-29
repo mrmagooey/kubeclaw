@@ -189,7 +189,10 @@ impl OutputRules {
             let mut consecutive_failures = 0u32;
             loop {
                 tick.tick().await;
-                let Some(this) = weak.upgrade() else { break };
+                let Some(this) = weak.upgrade() else {
+                    handle.finish(); // the owner is gone: a normal end
+                    break;
+                };
                 match this.refresh_once(&pool).await {
                     Ok(()) => {
                         consecutive_failures = 0;
