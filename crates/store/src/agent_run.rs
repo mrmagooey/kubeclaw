@@ -13,6 +13,10 @@ pub const RESULT_PREVIEW_CHARS: usize = 2000;
 /// The fixed `result_preview` of a run ended by recovery (its owner process stopped). The original startup-reconcile text.
 pub const RECOVERED_PREVIEW: &str = "the coordinator restarted while this run was in progress";
 
+/// The six terminal statuses as stored (the complement of `Pending`, `Running`, `Waiting`); a unit test ties it to
+/// [`RunStatus::is_terminal`]. The retention pass deletes only rows in one of these.
+pub const TERMINAL_STATUSES: [&str; 6] = ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Pending,
@@ -961,4 +965,19 @@ pub async fn pending_approval_id(pool: &PgPool, run: Uuid) -> anyhow::Result<Opt
 /// The run's stored `parked_call` (P16), if any: what a resume of an approved or refused parked call acts on.
 pub async fn parked_call_of(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<Value>> {
     Ok(sqlx::query_scalar("SELECT parked_call FROM agent_run WHERE id = $1").bind(run).fetch_optional(pool).await?.flatten())
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_statuses_are_exactly_the_terminal_run_statuses() {
+        let all = ["pending", "running", "waiting", "completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
+        for s in all {
+            let terminal = RunStatus::parse(s).unwrap().is_terminal();
+            assert_eq!(TERMINAL_STATUSES.contains(&s), terminal, "{s}");
+        }
+        assert_eq!(TERMINAL_STATUSES.len(), all.iter().filter(|s| RunStatus::parse(s).unwrap().is_terminal()).count());
+    }
 }
