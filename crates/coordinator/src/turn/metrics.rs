@@ -306,7 +306,7 @@ static LLM_REQUESTS: CounterVec = CounterVec::new(
 );
 static LLM_SECONDS: Histogram = Histogram::new(
     "kubeclaw_llm_request_seconds",
-    "Duration of an LLM request in seconds; a streamed request lasts until its stream ends or fails.",
+    "Duration of an LLM request in seconds, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff.",
     LLM_BUCKETS,
 );
 
@@ -591,6 +591,10 @@ mod runtime_tests {
         assert_eq!(value(&after, series) - before, 1.0, "{after}");
         assert!(value(&after, "kubeclaw_llm_request_seconds_count") - count0 >= 1.0);
         assert!(after.contains("# TYPE kubeclaw_llm_request_seconds histogram\n"));
+        assert!(
+            after.contains("a retried request's final observation includes earlier attempts and backoff"),
+            "the HELP text states what the duration covers"
+        );
     }
 
     #[test]

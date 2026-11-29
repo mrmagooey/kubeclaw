@@ -3022,7 +3022,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_turns_total{kind,outcome}` | counter | turn executions; `kind` `inbound`, `scheduled`, `task_result` or `agent_run`; `outcome` `completed`, `refused`, `failed`, `cancelled`, `timed_out` or `aborted` |
 | `kubeclaw_turn_seconds` | histogram | execution time of a turn; queue wait is not included |
 | `kubeclaw_llm_requests_total{outcome}` | counter | LLM requests; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout` or `transport`; each retried provider attempt counts as its own request |
-| `kubeclaw_llm_request_seconds` | histogram | duration of an LLM request; a streamed request lasts until its stream ends or fails |
+| `kubeclaw_llm_request_seconds` | histogram | duration of an LLM request, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff |
 | `kubeclaw_turn_queue_depth` | gauge | turns queued behind a running turn of their conversation, summed over all conversations (appears once the turn control is up) |
 | `kubeclaw_turns_in_flight` | gauge | turns currently holding a conversation slot (appears with `kubeclaw_turn_queue_depth`) |
 | `kubeclaw_db_pool_max_connections` | gauge | configured maximum of the main Postgres pool (`KUBECLAW_DB_MAX_CONNECTIONS`, default 10) |
