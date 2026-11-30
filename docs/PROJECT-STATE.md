@@ -127,6 +127,7 @@ Plus a follow-up that shaped the whole security design:
 | **Postgres safety net** | Bundled Postgres `strategy: Recreate`; opt-in `deploy/components/postgres-backup` (PVC, scripts ConfigMap, nightly CronJob with verified, pruned dumps, egress NetworkPolicy; bundled Postgres only); hand-applied `deploy/reference/postgres-restore-job.yaml`; INSTALL "Backup and restore" (limits, sizing, restore, rollback to an older schema, disaster recovery, other state, external PostgreSQL) and "Upgrading"; Postgres minimum stated as 15. Partly addresses the single-pod-Postgres and no-backup gaps (no numbered risk covered them; risk 81 notes blobs growing backups). The restore is exact (one transaction replaces schema `public`; rollback to an older schema verified in docker with the real migrations). **Still open:** replication, high availability and point-in-time recovery (external PostgreSQL is the documented route), off-site copies (the claim is in-cluster), a restore of a long-running cluster is a rollback of revocations, schedules and managed-volume rows (INSTALL "After a restore"), and **a post-restore sweep hold** (after restoring an older dump the volume sweep deletes PVCs created since, data included; the only switch today is starting the coordinator without the managed-volumes RBAC, which defers the deletion) (`docs/specs/2026-11-29-v2-postgres-safety-net.md`) | **Implemented on branch `feat/postgres-safety-net` (programme/arch-review), NOT merged** (gate pending: `postgres_backup`, `install_render`) |
 | **CI and doc tests** | `scripts/ci.sh` (jobs `lint`, `test-core`, `test-coordinator-lib`, `test-coordinator-it k/n`, `docs`, `backup-scripts`) called one line per job by `.github/workflows/ci.yml`; formatting and clippy ratchets (`scripts/fmt-baseline.txt`, `scripts/clippy-baseline.txt`) that fail only on regressions; a manual, unverified `e2e.yml`; the 56 e2e doc tests share `e2e/tests/support_docs` (failures show the closest passage); derived checks `crates/coordinator/tests/docs_derived.rs` (CLI subcommands, manifest fields) with shrinking `KNOWN_UNDOCUMENTED` lists; `docs/DOC-TESTS.md`. | Branch `feat/ci-and-doc-tests` on `programme/arch-review`; not merged to main. Not run on a hosted runner (risk 16). |
 | **Store boundary** | All production SQL of the coordinator and the policy crate moved verbatim into `kubeclaw-store` (113 sites in 43 files; new modules `quota`, `authz_grants`, `fixture`, `db`; 9 store functions shared by sites with identical SQL); mixed transactions stay coordinator-owned over `&mut PgConnection`; guard `production_sql_lives_in_the_store` asserts zero sites; rule in `crates/store/src/lib.rs` (`docs/specs/2026-11-30-v2-store-boundary.md`) | Merged to `programme/arch-review`; not merged to main. Full gate 170/170 files, 937 passed. |
+| **God-module split** | `jobs/k8s/` directory module (pure move), `turn/body.rs` (`run_turn_body` 798 to 419 lines, five extracted phases), library startup stages in `server/` (`build_wiring` / `serve`; binary `run_server_inner` 28 lines); every `include_str!` wiring self-test replaced by behavioural tests (`server_wiring`, `server_serve`, `startup_modes`, `secret_chat`). Follow-ups not done: `build_wiring` is itself ~474 lines; `approval_gate`, `admit_tool_call_steps`, `dispatch_external_tool_call` and `run_turn_inner` in `turn/mod.rs` still exceed 200 lines (`docs/specs/2026-11-30-v2-god-module-split.md`) | Merged to `programme/arch-review`; not merged to main. Full gate 170/170 files, 936 passed. |
 
 ### Current numbers
 
@@ -138,6 +139,7 @@ Plus a follow-up that shaped the whole security design:
 
 - **CI and doc tests (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md`, branch `feat/ci-and-doc-tests`, not yet merged):** no migration, no proto change. Doc-test assertion lists are identical before and after the helper switch (5,116 needles, empty diff, 278 tests). Measured CI jobs with the trimmed profile (`CARGO_BUILD_JOBS=6`): largest target 6.7 GB (`test-core`), largest single process 3.9 GB (`test-coordinator-lib`); a coordinator integration shard is 4.3 GB against 23 GB with the default profile. No hosted run yet.
 - **Store boundary (`docs/specs/2026-11-30-v2-store-boundary.md`, branch `feat/store-boundary`, not yet merged):** no migration, no proto change, no new numbered risk; zero raw SQL sites left in coordinator production code. Gate numbers are recorded by the merge, not here.
+- **God-module split (`docs/specs/2026-11-30-v2-god-module-split.md`, branch `feat/god-module-split`, not yet merged):** no migration, no proto change, no new numbered risk. Gate numbers are recorded by the merge, not here.
 - **Latest merged gate (forgejo issues #1-#49, v2 @ `f6a5a52c`, 2026-10-14): 3692 workspace tests passed, 0 failed, 2 ignored; full e2e run green** after 4 test-only harness fixes (see the §2 row). The bullets below are historical.
 
 - **Last merged gate (signed_webhook, `feat/signed-webhook` @ `ba67c1a9`):
@@ -341,7 +343,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Mechanism | Location |
 |---|---|
 | Turn loop | `crates/coordinator/src/turn/mod.rs` |
-| Command-template tools: the `exec` template (registration validation and call-time rendering) `crates/coordinator/src/jobs/exec_template.rs`, the install init container and spec feed `jobs/k8s.rs`, the static executor `crates/exec`, the e2e fixture `reference/echo-args`; spec `docs/specs/2026-11-26-v2-exec-templates.md`, migration `0081` | `crates/coordinator/src/jobs/exec_template.rs`, `crates/exec` |
+| Command-template tools: the `exec` template (registration validation and call-time rendering) `crates/coordinator/src/jobs/exec_template.rs`, the install init container and spec feed `jobs/k8s/`, the static executor `crates/exec`, the e2e fixture `reference/echo-args`; spec `docs/specs/2026-11-26-v2-exec-templates.md`, migration `0081` | `crates/coordinator/src/jobs/exec_template.rs`, `crates/exec` |
 | Subagents: run loop, admission, offering, result framing, metrics (`turn/agent/{mod,run,run_metrics}.rs`); background runs: the agent pass in the task tick, lease recovery, watcher (`task/agent.rs`); profiles and runs (`agent_profile`, `agent_run`, `create_task` `agent` arm) | `crates/coordinator/src/turn/agent/`, `crates/coordinator/src/task/agent.rs`, `crates/coordinator/src/admin/agent_routes.rs`, `crates/store/src/agent_run.rs`, `crates/store/src/task.rs`, `crates/store/migrations/0072_agent.sql` |
 | Attachment handles (`att_` + 12 hex, `read_attachment`/`list_attachments`, gateway `GET /v1/attachments/:handle`) | `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/attachment_tools.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Retained attachment text (`message_attachment.retained`, `hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment` text reads) | `crates/store/src/attachment.rs`, `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/turn/attachment_tools.rs` |
@@ -355,7 +357,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Large attachments (upload tier, `by_handle`, pending registry, consume flag) | `crates/coordinator/src/blob.rs`, `crates/coordinator/src/turn/live.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
 | Quota (token bucket) | `crates/coordinator/src/quota.rs` |
-| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
+| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s/` |
 | MCP capability client | `crates/coordinator/src/capability/` |
 | Local + OIDC auth | `crates/coordinator/src/auth/` |
 | Admin REST | `crates/coordinator/src/admin/` |
@@ -367,7 +369,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Attachment ownership check + prompt resolution (image block / historical placeholder / render cap) | `crates/coordinator/src/turn/mod.rs` (`AttachmentNotOwned`/`AttachmentGone`), `crates/coordinator/src/turn/context.rs` |
 | Tool output rules: engine (snapshot, validation, scan, metrics), hit audit | `crates/coordinator/src/output_rules/`, `crates/store/src/tool_output_rule.rs` |
 | Tool output rules at every result path: foreground `finish_call` and the one task-result wrapper (`store_result`: capability, Job and agent completions, previews); admin API and CLI | `crates/coordinator/src/turn/mod.rs`, `crates/coordinator/src/task/store_result.rs`, `crates/coordinator/src/admin/tool_output_rule_routes.rs`, `crates/coordinator/src/bin/kubeclaw-admin.rs` |
-| Foreground tool Job log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, `tool output too large`, a failed log read fails the call) | `crates/coordinator/src/jobs/k8s.rs`, `crates/coordinator/src/config.rs` |
+| Foreground tool Job log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, `tool output too large`, a failed log read fails the call) | `crates/coordinator/src/jobs/k8s/`, `crates/coordinator/src/config.rs` |
 
 ---
 
@@ -1469,7 +1471,7 @@ test and unit tests on `tool_job_failed`'s pure mapping, but left the
 `K8sJobRunner` call sites themselves mutation-untested (confirmed
 empirically: reverting any one of the four to a bare `?` passed every
 test that existed at the time). Round 1 closed that specific gap instead
-of just documenting it: `jobs/k8s.rs`'s own `#[cfg(test)]` module now
+of just documenting it: `jobs/k8s/`'s own test modules now
 builds a real `K8sJobRunner` over a fake, non-cluster `kube::Client`
 (`kube::Client::new(service, ns)`, kube 0.95, accepts any
 `tower::Service` — `tower`/`http`/`http-body-util` added as coordinator
@@ -1573,7 +1575,7 @@ against a real Conduit homeserver:
     module (R102).** Fix round 1 (R-G1-2) added real-`K8sJobRunner`-
     over-fake-apiserver tests for `resolve_base_url_envs`,
     `secrets.create`, `jobs.create`, and `wait_for_pod`'s failure points
-    (`crates/coordinator/src/jobs/k8s.rs`), but `attach_and_feed_stdin`'s
+    (`crates/coordinator/src/jobs/k8s/`), but `attach_and_feed_stdin`'s
     success path is a real WebSocket upgrade (`Api::attach`), not
     cheaply mockable over a plain `tower::Service`; it and
     `wait_for_exit_code` remain covered only by e2e, not by a
@@ -3114,7 +3116,7 @@ previously only `Range` entries got one, the same as `websocket::handle`
 and the tunnel path already did. See §4's new risk 101 for the one case
 (`Tunnel` + `credential_ref`) this still doesn't audit.
 
-**Coordinator half.** `crates/coordinator/src/jobs/k8s.rs`'s
+**Coordinator half.** `crates/coordinator/src/jobs/k8s/`'s
 main-container path now matches the workspace-prep path's error
 posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
 (fix round 1)" note above in §5j for the full account, including the new
@@ -3124,7 +3126,7 @@ posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
 attachment's bytes before framing them. This changes no behaviour.
 
 Files touched: `crates/broker/src/{proxy.rs,websocket.rs}`,
-`crates/broker/tests/proxy.rs`, `crates/coordinator/src/{jobs/k8s.rs,
+`crates/broker/tests/proxy.rs`, `crates/coordinator/src/{jobs/k8s/,
 workspace_frame.rs,bin/kubeclaw-coordinator.rs}`,
 `crates/coordinator/tests/{attachments_turn.rs,unpack_workspace_cli.rs}`,
 `crates/coordinator/Cargo.toml` and `Cargo.lock` (the dev-deps `tower`,

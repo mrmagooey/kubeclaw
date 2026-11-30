@@ -17,7 +17,7 @@
 #     what this pod's own ingress policy permits.
 #   - `kubeclaw.io/tier: "t2"` is not currently read by any NetworkPolicy
 #     selector (only T1's carve-out checks `tier`) -- carried for the same
-#     documentation reason `build_job_spec` (crates/coordinator/src/jobs/k8s.rs)
+#     documentation reason `build_job_spec` (crates/coordinator/src/jobs/k8s/)
 #     stamps `tier: t3` on tool Job pods.
 apiVersion: apps/v1
 kind: Deployment

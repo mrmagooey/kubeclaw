@@ -56,7 +56,7 @@ docker build -t REGISTRY/kubeclaw-coordinator:VERSION -f crates/coordinator/Dock
 docker push REGISTRY/kubeclaw-coordinator:VERSION
 ```
 
-Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s.rs`
+Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s/`
 — spawns as a Job) must be **digest-pinned registry references**. The
 store's schema enforces this: `tool_manifest.image` and `capability_
 manifest.image` carry a `CHECK` constraint

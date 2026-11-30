@@ -7,6 +7,11 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 ## [Unreleased]
 
 ### Added
+- God-module split (`docs/specs/2026-11-30-v2-god-module-split.md`; no migration, no proto change, no behaviour change)
+  - `jobs/k8s.rs` (10,941 lines) is the directory module `jobs/k8s/` (`mod`, `egress`, `env`, `exit`, `spec`, `probe`, `foreground`, `background`, `warm`, `volumes`), moved verbatim; every outside path is re-exported unchanged.
+  - `run_turn_body` moved to `turn/body.rs` with its self-contained phases extracted (`admit_input`, `inject_task_followups`, `run_attachment_hooks`, `consume_model_stream`, `persist_assistant_row`); it shrank from 798 to 419 lines.
+  - Coordinator startup moved from the binary into the library module `server/` as ordered stages (`StartupParams::from_env`, `open_database`, `load_catalog_and_keyring`, `build_wiring`, `serve`); the binary's `run_server_inner` is 28 lines and still builds the Kubernetes job runner, token reviewer and LLM client (`Externals`). `Wiring` owns the agent launcher (the gateway keeps a `Weak`).
+  - The 16 tests that asserted the text of production source (the binary's wiring needles and the channel `prepare(` count) are replaced by behavioural tests: `tests/server_wiring.rs`, `tests/server_serve.rs`, startup tests that run the binary (`tests/startup_modes.rs`) and `tests/secret_chat.rs`.
 - Store boundary (`docs/specs/2026-11-30-v2-store-boundary.md`; no migration, no proto change, no behaviour change)
   - Every production SQL statement of `kubeclaw-coordinator` and `kubeclaw-policy` now lives in `kubeclaw-store` (113 sites in 43 files moved verbatim: same SQL text, bind order and error mapping). New store modules `quota`, `authz_grants`, `fixture` and `db`; user lookups in `rbac`, channel and manifest reads in `registry`. Two mixed transactions (the parked-notice claim and the background agent-run finish) stay owned by the coordinator and call store functions on its connection.
   - The guard `production_sql_lives_in_the_store` (`crates/coordinator/src/sql_boundary_tests.rs`) fails on any SQL literal or `sqlx::query*` call in non-test coordinator code; the rule is written down in `crates/store/src/lib.rs`.

@@ -1141,13 +1141,13 @@ async fn a_needs_workspace_tool_called_in_a_later_turn_with_no_attachments_recei
 
 /// R-TA4 (task-3-spec-review.md finding 4 / controller ruling): a
 /// JobRunner-reported workspace-prep failure (what `K8sJobRunner` now
-/// returns, via `jobs::k8s::workspace_failed`, for an init-container
+/// returns, via `jobs::k8s::exit::workspace_failed`, for an init-container
 /// wait/feed-timeout/attach error -- see the fix-round-1 addendum in
 /// `task-3-report.md`) must surface as an ordinary isError tool result,
 /// never a turn-ending error. `FakeJobRunner` is the seam here -- it
 /// can't exercise `K8sJobRunner`'s real async attach/timeout machinery
 /// without a live cluster (that's covered by the new pure
-/// `workspace_failed_tests` in `jobs/k8s.rs`, plus Task 5's e2e) -- but
+/// `workspace_failed_tests` in `jobs/k8s/exit.rs`, plus Task 5's e2e) -- but
 /// it exercises the exact contract this fix depends on: the turn loop's
 /// handling of a `JobResult::Error` carrying this opaque text must never
 /// end the turn.

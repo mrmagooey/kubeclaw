@@ -11,7 +11,7 @@
 //   control that makes the negative mean something.
 // - T1 can reach coordinator:9001 (positive control); a T3-labelled probe
 //   pod (the same kubeclaw.io/tier the coordinator stamps on every tool
-//   Job, crates/coordinator/src/jobs/k8s.rs) cannot.
+//   Job, crates/coordinator/src/jobs/k8s/) cannot.
 // - Tool workspace attachments (docs/specs/2026-09-30-v2-tool-attachments.md):
 //   a needs_workspace tool receives the current message's image under
 //   /workspace with the exact sha256; no attachment -> empty manifest; a
@@ -435,7 +435,7 @@ const BLOB_PROBE_SCRIPT: &str = "set -x; curl -s -o /dev/null -w 'BLOB_EXIT=%{ex
 /// `tier` is the exact `kubeclaw.io/tier` value the coordinator's own
 /// T1/T3 NetworkPolicy clauses gate on -- `"t1"` (allowed to reach :9001,
 /// e2e/manifests/networkpolicy.yaml's `kubeclaw-workload-t1-egress`) or
-/// `"t3"` (the tag `build_job_spec`, crates/coordinator/src/jobs/k8s.rs,
+/// `"t3"` (the tag `build_job_spec`, crates/coordinator/src/jobs/k8s/,
 /// stamps on every tool Job pod, which that policy does not select).
 /// Labelling a synthetic probe pod this way tests exactly what a real pod
 /// of that tier gets, since the policy selects by label alone.
@@ -752,7 +752,7 @@ const REAL_WORKSPACE_INIT_IMAGE: &str = "kubeclaw-coordinator:e2e";
 /// (`probe_job_manifest`'s `BLOB_PROBE_SCRIPT` container, test 4 above) --
 /// reused here, rather than building a brand-new throwaway image, as the
 /// R-TA5 stand-in for a broken `kubeclaw-workspace-init` container.
-/// `build_job_spec` (crates/coordinator/src/jobs/k8s.rs) gives this
+/// `build_job_spec` (crates/coordinator/src/jobs/k8s/) gives this
 /// container only `args: ["unpack-workspace", "<path>"]`, no `command`
 /// override -- so with THIS image swapped in, the pod actually execs
 /// `curl unpack-workspace <path>`, which curl rejects immediately (neither
@@ -837,7 +837,7 @@ fn set_workspace_init_image(image: &str) -> Result<()> {
 /// asserting the common `"tool exited "` wrapper (and that the SUCCESS
 /// text never appears) is what's actually deterministic to check here.
 /// The narrower fixed-sentence branch is already covered without a
-/// cluster by crates/coordinator/src/jobs/k8s.rs's own unit tests (added
+/// cluster by crates/coordinator/src/jobs/k8s/'s own unit tests (added
 /// in tasks 1-4, e.g. the tests around `workspace_failed`'s literal text).
 #[test]
 fn a_broken_workspace_init_container_fails_only_that_tool_call_and_the_turn_completes() -> Result<()>

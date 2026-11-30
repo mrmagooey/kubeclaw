@@ -1314,6 +1314,10 @@ pub fn parse_turn_max(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time
         .map(std::time::Duration::from_secs)
 }
 
+// The environment lock and cleaner of the tests below, shared with `server::params`'s tests (process environment is global).
+#[cfg(test)]
+pub(crate) use tests::{clear_all, ENV_LOCK};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1400,7 +1404,7 @@ mod tests {
         "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
 
-    fn clear_all() {
+    pub(crate) fn clear_all() {
         for v in ALL_VARS {
             std::env::remove_var(v);
         }
@@ -1412,7 +1416,7 @@ mod tests {
     /// nondeterministically depending on interleaving, not on any real
     /// defect in `from_env`. Every test below takes this lock for its
     /// entire body before touching an env var.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn from_env_parses_the_metrics_bind() {

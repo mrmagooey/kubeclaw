@@ -69,6 +69,7 @@ crates/coordinator/src/capability/probe.rs
 crates/coordinator/src/capability/tool_policy.rs
 crates/coordinator/src/channel/delete.rs
 crates/coordinator/src/channel/history.rs
+crates/coordinator/src/channel/inbound_prep.rs
 crates/coordinator/src/channel/mod.rs
 crates/coordinator/src/channel/outbox.rs
 crates/coordinator/src/channel/registry.rs
@@ -88,7 +89,16 @@ crates/coordinator/src/identity_link.rs
 crates/coordinator/src/jobs/disabled.rs
 crates/coordinator/src/jobs/exec_template.rs
 crates/coordinator/src/jobs/fake.rs
-crates/coordinator/src/jobs/k8s.rs
+crates/coordinator/src/jobs/k8s/background.rs
+crates/coordinator/src/jobs/k8s/egress.rs
+crates/coordinator/src/jobs/k8s/env.rs
+crates/coordinator/src/jobs/k8s/exit.rs
+crates/coordinator/src/jobs/k8s/foreground.rs
+crates/coordinator/src/jobs/k8s/mod.rs
+crates/coordinator/src/jobs/k8s/probe.rs
+crates/coordinator/src/jobs/k8s/spec.rs
+crates/coordinator/src/jobs/k8s/volumes.rs
+crates/coordinator/src/jobs/k8s/warm.rs
 crates/coordinator/src/jobs/mod.rs
 crates/coordinator/src/lib.rs
 crates/coordinator/src/lifecycle.rs
@@ -114,6 +124,10 @@ crates/coordinator/src/secrets/chat.rs
 crates/coordinator/src/secrets/resolve.rs
 crates/coordinator/src/secrets/service_spec.rs
 crates/coordinator/src/secrets/user_services.rs
+crates/coordinator/src/server/loops.rs
+crates/coordinator/src/server/params.rs
+crates/coordinator/src/server/serve.rs
+crates/coordinator/src/server/wiring.rs
 crates/coordinator/src/supervise.rs
 crates/coordinator/src/task/agent.rs
 crates/coordinator/src/task/background.rs
@@ -132,6 +146,7 @@ crates/coordinator/src/turn/agent/run_metrics.rs
 crates/coordinator/src/turn/approval.rs
 crates/coordinator/src/turn/approval_row.rs
 crates/coordinator/src/turn/attachment_tools.rs
+crates/coordinator/src/turn/body.rs
 crates/coordinator/src/turn/channel_output.rs
 crates/coordinator/src/turn/context.rs
 crates/coordinator/src/turn/control.rs

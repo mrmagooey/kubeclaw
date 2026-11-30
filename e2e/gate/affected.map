@@ -55,6 +55,7 @@ crates/coordinator/src/admin/approval_* structured_approvals tool_approval admin
 crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec warm_sandboxes activity
 crates/coordinator/src/turn/rationale.rs structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs
 crates/coordinator/src/turn/mod.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes activity tool_output_rules
+crates/coordinator/src/turn/body.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes activity tool_output_rules
 crates/coordinator/src/turn/tools.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/audit_routes.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
 crates/store/src/audit.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
@@ -91,7 +92,7 @@ reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel at
 reference/echo-args/* exec_templates
 crates/exec/* exec_templates sandbox_exec warm_sandboxes
 crates/coordinator/src/jobs/exec_template.rs exec_templates sandbox_exec warm_sandboxes
-crates/coordinator/src/jobs/k8s.rs exec_templates sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/jobs/k8s/* exec_templates sandbox_exec warm_sandboxes managed_volumes
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
@@ -103,6 +104,7 @@ crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
 crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
+crates/coordinator/src/server/* metrics_endpoint
 crates/metrics/* runtime_visibility metrics_endpoint
 crates/coordinator/src/supervise.rs runtime_visibility
 crates/coordinator/src/readiness.rs runtime_visibility
@@ -142,6 +144,7 @@ crates/coordinator/src/channel/output.rs channel_output
 crates/coordinator/src/channel/history.rs channel_output
 crates/coordinator/src/turn/channel_output.rs channel_output
 crates/coordinator/src/turn/mod.rs channel_output
+crates/coordinator/src/turn/body.rs channel_output
 crates/store/src/output.rs channel_output
 reference/channel-http/* channel_output
 reference/fake-llm/* channel_output
@@ -155,6 +158,7 @@ crates/coordinator/src/turn/context.rs thinking
 crates/coordinator/src/turn/held.rs thinking
 crates/coordinator/src/turn/channel_output.rs thinking
 crates/coordinator/src/turn/mod.rs thinking
+crates/coordinator/src/turn/body.rs thinking
 crates/coordinator/src/channel/output.rs thinking
 crates/coordinator/src/channel/* thinking
 crates/store/src/output.rs thinking activity
@@ -169,6 +173,7 @@ reference/fake-llm/* thinking
 conformance/* thinking
 crates/coordinator/src/llm/* thinking
 crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
+crates/coordinator/src/server/* thinking
 crates/coordinator/src/admin/* thinking
 crates/coordinator/src/turn/agent/* thinking activity tool_output_rules
 crates/store/src/agent_profile.rs thinking

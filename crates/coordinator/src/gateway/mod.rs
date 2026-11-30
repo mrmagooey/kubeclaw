@@ -460,6 +460,12 @@ impl GatewayState {
         }
     }
 
+    /// Test accessor: the handle a capability's task completion is filtered by (the fail-closed handle when none was set).
+    #[cfg(any(test, feature = "test-fakes"))]
+    pub fn output_rules_handle(&self) -> Arc<crate::output_rules::OutputRules> {
+        self.output_rules()
+    }
+
     /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
     pub fn set_agents(&self, launcher: std::sync::Weak<dyn crate::turn::agent::launcher::AgentLauncher>) -> anyhow::Result<()> {
         self.agents.set(launcher).map_err(|_| anyhow::anyhow!("the gateway's agent launcher was already set"))

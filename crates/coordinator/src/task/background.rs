@@ -312,6 +312,12 @@ impl BackgroundJobs {
         &self.rules
     }
 
+    /// Test accessor: the rules handle a finished Job's result is filtered by (the startup wiring tests compare it to the process's one handle).
+    #[cfg(any(test, feature = "test-fakes"))]
+    pub fn output_rules_handle(&self) -> Arc<crate::output_rules::OutputRules> {
+        self.rules.clone()
+    }
+
     /// `None` when a run of this task is already in flight in this process.
     pub fn register_agent(&self, id: TaskId) -> Option<InflightGuard> {
         if self.agent_inflight.set.lock().unwrap().insert(id) {

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use super::approvals_world::{seed_password, Sink, HANG, W, CHAN, PASSWORD};
+use super::approvals_world::{seed_password, Sink, CHAN, HANG, PASSWORD, W};
 use super::{grant_both, insert_channel, insert_user, rich_deps};
 use async_trait::async_trait;
 use kubeclaw_coordinator::activity::access::MemberSource;
@@ -168,7 +168,13 @@ pub async fn world_with_source(
 }
 
 /// The entry info of a main-loop turn of `owner` in `conversation`.
-pub fn info(turn_id: &str, owner: PrincipalId, conversation: Uuid, detail: bool, members: bool) -> EntryInfo {
+pub fn info(
+    turn_id: &str,
+    owner: PrincipalId,
+    conversation: Uuid,
+    detail: bool,
+    members: bool,
+) -> EntryInfo {
     EntryInfo {
         turn_id: turn_id.to_string(),
         kind: EntryKind::Inbound,
@@ -188,15 +194,31 @@ pub fn info(turn_id: &str, owner: PrincipalId, conversation: Uuid, detail: bool,
 }
 
 /// Opens an entry on the hub (a test holds the handle to keep it live, or `end`s it).
-pub fn open_entry(aw: &AW, turn_id: &str, owner: PrincipalId, conversation: Uuid, detail: bool, members: bool) -> ActivityTurn {
-    aw.hub.open(info(turn_id, owner, conversation, detail, members))
+pub fn open_entry(
+    aw: &AW,
+    turn_id: &str,
+    owner: PrincipalId,
+    conversation: Uuid,
+    detail: bool,
+    members: bool,
+) -> ActivityTurn {
+    aw.hub
+        .open(info(turn_id, owner, conversation, detail, members))
 }
 
 /// A tool call that started and finished on `turn`'s tap.
 pub fn tool_pair(turn: &ActivityTurn, id: &str, args: Value) {
     let tap = turn.tap();
     tap.tool_started(id, Some(0), "echo__a", Some("because"), &args);
-    tap.tool_finished(id, Some(0), "echo__a", None, None, "result-text", kubeclaw_coordinator::output_rules::Filtered::None);
+    tap.tool_finished(
+        id,
+        Some(0),
+        "echo__a",
+        None,
+        None,
+        "result-text",
+        kubeclaw_coordinator::output_rules::Filtered::None,
+    );
 }
 
 pub fn url(aw: &AW, path: &str) -> String {
@@ -204,14 +226,13 @@ pub fn url(aw: &AW, path: &str) -> String {
 }
 
 pub async fn get_as(aw: &AW, bearer: &str, path: &str) -> (u16, Value) {
-    let r = aw
-        .w
-        .http
-        .get(url(aw, path))
-        .bearer_auth(bearer)
-        .send()
-        .await
-        .unwrap();
+    let r =
+        aw.w.http
+            .get(url(aw, path))
+            .bearer_auth(bearer)
+            .send()
+            .await
+            .unwrap();
     (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
 }
 
@@ -254,12 +275,16 @@ pub struct Sse {
 }
 
 impl Sse {
-    pub async fn open(aw: &AW, bearer: &str, query: &str, last_event_id: Option<&str>) -> Result<Sse, (u16, Value)> {
-        let mut req = aw
-            .w
-            .http
-            .get(url(aw, &format!("/v1/activity/events?{query}")))
-            .bearer_auth(bearer);
+    pub async fn open(
+        aw: &AW,
+        bearer: &str,
+        query: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<Sse, (u16, Value)> {
+        let mut req =
+            aw.w.http
+                .get(url(aw, &format!("/v1/activity/events?{query}")))
+                .bearer_auth(bearer);
         if let Some(id) = last_event_id {
             req = req.header("Last-Event-ID", id);
         }
@@ -298,7 +323,12 @@ impl Sse {
             if frame.starts_with(':') {
                 continue;
             }
-            let field = |name: &str| frame.lines().find_map(|l| l.strip_prefix(name)).map(|s| s.trim().to_string());
+            let field = |name: &str| {
+                frame
+                    .lines()
+                    .find_map(|l| l.strip_prefix(name))
+                    .map(|s| s.trim().to_string())
+            };
             let data = field("data:").unwrap_or_default();
             return Some(Frame {
                 id: field("id:"),

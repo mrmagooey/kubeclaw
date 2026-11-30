@@ -190,7 +190,7 @@ impl Drop for Cleanup {
 /// control below, turns a `None` into its own hard failure).
 ///
 /// Exists because the coordinator's own `JobCleanupGuard`
-/// (crates/coordinator/src/jobs/k8s.rs) reaps a finished Job -- and its
+/// (crates/coordinator/src/jobs/k8s/) reaps a finished Job -- and its
 /// capability-token Secret -- via a detached background task the INSTANT
 /// `JobRunner::run` returns, well before this HTTP call ever gets a
 /// response (there is still a second LLM round trip afterward to
@@ -429,7 +429,7 @@ fn the_milestone_definition_of_done_runs_with_no_fixture_at_all() -> Result<()> 
     // It changes no runtime behaviour: `admit_tool_call` (crates/
     // coordinator/src/turn/mod.rs) only calls `authorize_tool`
     // (`tool:<name>`) before dispatch, and `JobRunner::run` (crates/
-    // coordinator/src/jobs/k8s.rs) mints the capability token from the
+    // coordinator/src/jobs/k8s/) mints the capability token from the
     // tool manifest's own declared `credentials` unconditionally -- no
     // `credential:*` RBAC check exists anywhere on this path. Restoring it
     // proves the admin API now accepts a hyphenated resource string.

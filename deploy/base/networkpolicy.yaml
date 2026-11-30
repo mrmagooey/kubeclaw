@@ -35,7 +35,7 @@ spec:
     # to live here (selected by `kubeclaw.io/workload: "true"` alone) is now
     # its own policy below (`kubeclaw-workload-t1-egress`), gated on
     # `kubeclaw.io/tier: "t1"`. `build_job_spec`
-    # (crates/coordinator/src/jobs/k8s.rs) puts `kubeclaw.io/workload: "true"`
+    # (crates/coordinator/src/jobs/k8s/) puts `kubeclaw.io/workload: "true"`
     # on EVERY tool Job pod, T3 included -- so as long as that clause lived
     # on this selector, T3 (trust-tier table: egress broker-only) had a
     # network path to the coordinator, the exact tier the architecture spec

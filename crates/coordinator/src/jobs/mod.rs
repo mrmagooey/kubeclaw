@@ -97,7 +97,7 @@ pub struct ToolManifestRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec: Option<serde_json::Value>,
     /// docs/specs/2026-11-26-v2-sandbox-exec.md S11: `Some` = the in-memory synthetic row of a sandbox call (never stored). A
-    /// sandbox Job is an exec Job (`exec` is also set) plus the sandbox behaviour in `jobs/k8s.rs`.
+    /// sandbox Job is an exec Job (`exec` is also set) plus the sandbox behaviour in `jobs/k8s/`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sandbox: Option<SandboxJob>,
     /// `tool_manifest.volumes` (docs/specs/2026-11-26-v2-managed-volumes.md V4): the managed volumes this tool mounts. Read by the turn

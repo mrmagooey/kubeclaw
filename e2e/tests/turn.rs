@@ -326,7 +326,7 @@ fn originated_turn_fires_with_the_pinned_principal_not_an_injected_one() -> Resu
 // ---------- test 3: a timed-out tool Job is fully reaped ----------
 //
 // Carried forward from Task 4's review: `JobCleanupGuard` (crates/
-// coordinator/src/jobs/k8s.rs) reaps the Job and its capability-token
+// coordinator/src/jobs/k8s/) reaps the Job and its capability-token
 // Secret via a detached `tokio::spawn` on `Drop`, which architecture §7.2
 // requires ("Job reaped") on a timeout. Before this test, that guarantee
 // was compile-verified only (`k8s.rs`'s own spec_tests build a `Job` spec
@@ -776,7 +776,7 @@ fn delete_conversation_erases_the_transcript_and_the_attachment_and_a_new_messag
 // container memory limit, this reliably OOMKills the Job with no new tool
 // image and no product change -- `tool.resources` is spliced verbatim into
 // the Job's container `resources` (`build_job_spec`, crates/coordinator/
-// src/jobs/k8s.rs), an unvalidated JSONB passthrough, so a fixture tool
+// src/jobs/k8s/), an unvalidated JSONB passthrough, so a fixture tool
 // registered with `{"limits":{"memory":"8Mi"}}` gets a real k8s memory
 // limit today.
 //
