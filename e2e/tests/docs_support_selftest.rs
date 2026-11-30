@@ -309,3 +309,19 @@ fn a_long_forbidden_needle_is_shortened_so_its_context_after_it_is_still_shown()
         msg.len()
     );
 }
+
+#[test]
+#[should_panic(expected = "doc still contains 1 of 2 forbidden needle(s)")]
+fn an_empty_forbidden_needle_fails_and_is_not_skipped() {
+    assert_absent("doc", DOC, &["not in the document", ""]);
+}
+
+#[test]
+fn an_empty_forbidden_needle_fails_on_an_empty_document_and_says_why() {
+    let msg = panic_text(|| assert_absent("empty", "", &[""]));
+    assert!(
+        msg.starts_with("empty still contains 1 of 1 forbidden needle(s)")
+            && msg.contains("the empty needle is contained in every document"),
+        "{msg}"
+    );
+}

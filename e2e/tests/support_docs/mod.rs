@@ -86,12 +86,11 @@ pub fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
     panic!("{msg}");
 }
 
-/// No needle may occur in `doc` (stale or forbidden wording). Panics once, naming where each present needle is.
+/// No needle may occur in `doc` (stale or forbidden wording). Panics once, naming where each present needle is. An empty
+/// needle is a substring of every document, so it fails (as the private copies this replaces did): it is a mistake in the
+/// test, never a pass.
 pub fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
-    let present: Vec<&&str> = needles
-        .iter()
-        .filter(|n| !n.is_empty() && doc.contains(**n))
-        .collect();
+    let present: Vec<&&str> = needles.iter().filter(|n| doc.contains(**n)).collect();
     if present.is_empty() {
         return;
     }
@@ -107,6 +106,12 @@ pub fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
             present.len(),
             n
         ));
+        if n.is_empty() {
+            msg.push_str(
+                "\n      the empty needle is contained in every document; remove it from the test",
+            );
+            continue;
+        }
         for (k, at) in doc.match_indices(**n).map(|(at, _)| at).take(3).enumerate() {
             msg.push_str(&format!(
                 "\n      occurrence {} at byte {at}: {:?}",
