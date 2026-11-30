@@ -1,3 +1,13 @@
+//! KubeClaw v2 persistence: the schema (`migrations/`) and every SQL statement production code runs against it.
+//!
+//! **Production SQL lives in kubeclaw-store.** The coordinator (`crates/coordinator/src`) and the policy engine
+//! (`crates/policy/src`) never run SQL themselves: they call a function of this crate, one module per table family
+//! (`quota`, `authz_grants`, `rbac` for the user table, `registry`, `task`, ...). A transaction owned by one caller
+//! moves here whole behind one function; a transaction that mixes coordinator logic with SQL keeps its owner and calls
+//! store functions taking `&mut PgConnection`. Tests (integration test files and `#[cfg(test)]` modules) may still use
+//! SQL directly for setup and assertions. The guard is the coordinator test
+//! `sql_boundary_tests::production_sql_lives_in_the_store` (spec `docs/specs/2026-11-30-v2-store-boundary.md` S5).
+
 mod ids;
 mod seed;
 mod text;
