@@ -79,4 +79,44 @@ Binding notes from the round-2 review:
 - The content tag hashes HEAD, the tracked diff and untracked non-ignored files.
 - The unit test's argv check covers the `kubectl run --overrides` JSON (a secretKeyRef is fine; the password must never appear).
 
-(Filled during implementation: measured build time and footprint, deviations.)
+### T1 results (operator image, bootstrap script, overlay)
+
+- **Images** (`e2e` cargo profile, the build cache `e2e/build-images.sh` shares; the release profile is larger): `operator` 33.2 MB
+  (alpine 3.20, `kubeclaw-admin` 8.1 MB + `kubeclaw-store` 7.0 MB static musl, the script), `coordinator` 75.2 MB, `broker` 30.9 MB.
+  The `operator` stage adds `-p kubeclaw-store` to the musl builder's cargo invocation (`kubeclaw-admin` is a bin of
+  `kubeclaw-coordinator`, already built). `e2e/build-images.sh` is NOT changed: its image list feeds `--load`, `--list-images` and
+  the gate's image checks, so adding the operator would change e2e behaviour; up.sh builds it with `docker build --target operator`.
+- **qs-chat grants: none (an empty permission set).** A plain chat turn needs a registered channel type, an instance and a linked
+  identity, and no role or binding (docs/INSTALL.md "Running outside Kubernetes", the paragraph after the `curl` example; the one
+  refusal, `not permitted: this identity has no access on this channel`, concerns UNLINKED senders and quota buckets). `llm:messages`
+  is the workload gateway's resource and `llm:chat`, `invoke tool:*` and `admin:*` are separate grants, so none belongs here. The
+  role exists so a later `role put qs-chat` (a tool grant) needs no new binding; the script never overwrites an existing role. The
+  bootstrap integration test asserts the role holds no `verb`.
+- **Catalogs.** The demo `anthropic` entry has NO `credential_ref` (deviation from the prior-art overlay, which pointed at an
+  `anthropic-fake-key` Secret key): a passthrough Host entry needs no token or key (`CatalogEntry::auth_required`), so demo mode
+  needs no broker-credentials Secret at all. Real mode is INSTALL section 8's entry verbatim.
+- **OIDC values** are removed from the coordinator by a strategic-merge `$patch: delete` on the four env entries
+  (`KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE`, `KUBECLAW_BROKER_OIDC_JWKS_URL`, `KUBECLAW_ADMIN_OIDC_AUDIENCE`) in
+  `deploy/overlays/quickstart/coordinator-no-oidc-patch.yaml`.
+- **What up.sh's generated kustomization (T2) must contain**, proven by the render tests (`quickstart_*` in
+  `e2e/tests/install_render.rs`): `resources: [overlay]`, `components: [one mode component]`, `images:` for ALL FOUR names
+  `REGISTRY/{kubeclaw-broker,kubeclaw-coordinator,fake-llm,channel-http}`, and the production overlay's coordinator-image ->
+  `KUBECLAW_WORKSPACE_INIT_IMAGE` replacement REPEATED (kustomize runs replacements after `images:` within one kustomization, but the
+  production overlay's already ran on the placeholder), plus in real mode a `KUBECLAW_MODEL` patch. Overlay and components are fixed to
+  the namespace `kubeclaw` (the catalogs restate hosts for it). kustomize rejects an absolute directory in `resources:`: use a
+  relative path from the generated directory.
+- **Credential Secret ordering.** `quickstart-channel-credential` (key `credential`) is NOT optional: the channel-http pod waits in
+  ContainerCreating until up.sh creates the Secret (kubelet retries the mount; `kubectl delete pod -l app=channel-http` skips its
+  back-off). `optional: true` would start the container at once, find no file and crash-loop with a back-off of up to five minutes.
+- **Fake-llm** is a Deployment with its own deny-all egress policy and an additive `quickstart-broker-egress-fake-llm` clause for the
+  broker (a separate NetworkPolicy, not a JSON patch of `broker-egress`). The channel adapter's unused channel-type `image` is a
+  `registry.invalid/...@sha256:000...` placeholder (shape-checked only; the coordinator starts no adapter pods).
+- **Integration test** `scripts/tests/quickstart_bootstrap_test.sh` (docker; ~35 s with a warm build cache, the three images are
+  built by it) is not a `ci.sh` job: `backup-scripts` runs only the Postgres backup test, and this one compiles the musl workspace. Its
+  password checks: `docker inspect`, a `/proc/*/cmdline` sampler with a positive control, and the script text. The sampler is
+  statistical (a very short process can be missed); the structural guarantee is that the script has no argv password flag at all.
+
+- **INSTALL step 3** gained three rows (the channel pod's DNS literal and the two `except` CIDRs of `quickstart-real`) and says
+  "thirteen places": `docs_install_b2` pins every CIDR literal under `deploy/components` to a row (the test's needle changed with it).
+
+(Still to fill: measured first-build time and idle footprint (T2/T3), further deviations.)
