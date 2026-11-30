@@ -7,10 +7,8 @@
 //!   `parent.child`, items and branches transparent, a map's free key is `*`), is mentioned in backticks in the author
 //!   document of that manifest.
 //!
-//! The CLI gaps that exist today are listed in `KNOWN_UNDOCUMENTED_CLI`. That list may only shrink: an entry that is now
-//! documented, or that names something that no longer exists, fails, so the list is deleted from as the documentation is
-//! written. Manifest fields have no list: every field must be documented, so a new field (or a new subcommand) fails until it is
-//! documented. No database, no docker, no network.
+//! Nothing is exempt: every subcommand path and every manifest field must be documented, so a new subcommand (or a new field)
+//! fails until it is. No database, no docker, no network.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -22,55 +20,6 @@ const CHANNEL_ADAPTER: &str = include_str!("../../../docs/channel-adapter-guide.
 const TOOL_AUTHOR: &str = include_str!("../../../docs/tool-author-guide.md");
 
 // ---------- the operator CLI ----------
-
-/// Subcommand paths of `kubeclaw-admin` that docs/INSTALL.md does not write today. May only shrink.
-const KNOWN_UNDOCUMENTED_CLI: &[&str] = &[
-    "agent-profile delete",
-    "agent-profile get",
-    "agent-profile list",
-    "approval get",
-    "approval list",
-    "binding delete",
-    "binding get",
-    "binding list",
-    "channel-instance delete",
-    "channel-instance get",
-    "channel-instance list",
-    "conversation get",
-    "group",
-    "group add-member",
-    "group create",
-    "group delete",
-    "group get",
-    "group list",
-    "group members",
-    "group remove-member",
-    "identity get",
-    "login-oidc",
-    "quota delete",
-    "quota get",
-    "quota list",
-    "registry delete",
-    "role delete",
-    "role list",
-    "sandbox delete",
-    "sandbox get",
-    "sandbox list",
-    "sandbox put",
-    "service disable",
-    "service reject",
-    "tool-output-rule delete",
-    "tool-output-rule get",
-    "tool-output-rule ls",
-    "turn get",
-    "unlink-identity",
-    "user get",
-    "user set-password",
-    "volume delete",
-    "volume get",
-    "volume list",
-    "whoami",
-];
 
 /// Fewer than this many subcommand paths means the help walk stopped finding them (129 on 2026-11-29).
 const CLI_PATH_FLOOR: usize = 120;
@@ -256,33 +205,14 @@ fn the_documented_form_rule_accepts_and_refuses_what_it_should() {
 #[test]
 fn every_kubeclaw_admin_subcommand_path_is_documented_in_install() {
     let (paths, flags) = cli_paths();
-    let all: BTreeSet<String> = paths.iter().map(|p| p.join(" ")).collect();
     let undocumented: BTreeSet<String> = paths
         .iter()
         .filter(|p| !documented(INSTALL, p, &flags))
         .map(|p| p.join(" "))
         .collect();
-    let known: BTreeSet<String> = KNOWN_UNDOCUMENTED_CLI
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-    let new_gaps: Vec<&String> = undocumented.difference(&known).collect();
     assert!(
-        new_gaps.is_empty(),
-        "docs/INSTALL.md does not write these `kubeclaw-admin` commands (as `kubeclaw-admin <path>`): {new_gaps:?}. Document them; do not add them to KNOWN_UNDOCUMENTED_CLI"
-    );
-    let now_documented: Vec<&String> = known
-        .difference(&undocumented)
-        .filter(|k| all.contains(*k))
-        .collect();
-    assert!(
-        now_documented.is_empty(),
-        "now documented: remove from KNOWN_UNDOCUMENTED_CLI: {now_documented:?}"
-    );
-    let gone: Vec<&String> = known.iter().filter(|k| !all.contains(*k)).collect();
-    assert!(
-        gone.is_empty(),
-        "KNOWN_UNDOCUMENTED_CLI names commands that no longer exist: {gone:?}"
+        undocumented.is_empty(),
+        "docs/INSTALL.md does not write these `kubeclaw-admin` commands (as `kubeclaw-admin <path>`): {undocumented:?}. Document each one in the section of its resource"
     );
 }
 

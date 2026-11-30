@@ -725,7 +725,8 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
 - **Find and disable a user.** `kubeclaw-admin users` prints a JSON array of `{user_id, username, status}`; filter it, for
   example `kubeclaw-admin users | jq -r '.[] | select(.username | startswith("oidc:")) | .username'`. Disable one with
   `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
-  bindings are kept for `user enable`.
+  bindings are kept for `user enable`. `kubeclaw-admin user get <username>` (`GET /admin/users/:username`, `read` on `admin:users`) prints
+  one user's row.
 
 This is the `open` mode; see Controlling registration to close it, gate it or hold new users for approval.
 
@@ -972,6 +973,12 @@ start, so a re-run is a no-op instead of a failure:
 kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
 ```
 
+Local accounts other than `admin` are made with `kubeclaw-admin user create --username <name> [--password-stdin]` (needs `admin:users`; without
+`--password-stdin` the user is channel-only and can never log in with a password). To set or reset a local account's password use
+`kubeclaw-admin user set-password --username <name>`: the new password is read from **stdin** (never argv), `POST /admin/users/:username/password`,
+needs `admin` on `admin:users`, and is escalation-guarded like `link-identity`, because a password reset is an impersonation path: the
+caller must already hold every grant the target holds. The password is never echoed back.
+
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 
 Every channel type whose manifest declares `"verification": "none"`
@@ -1096,6 +1103,10 @@ independent: widening one never widens the other.
 - **Pinning a key at link time:** `kubeclaw-admin link-identity --provider channel:<instance> --subject <id>
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
   (trust on first use, risk 234).
+- **Looking at and removing a link:** `kubeclaw-admin identity get --provider channel:<instance> --subject <id>` prints one link
+  (`GET /admin/identities/:provider/:subject`, `read` on `admin:users`), and `kubeclaw-admin unlink-identity --provider channel:<instance>
+  --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success). The provider must be of the
+  form `channel:<instance-id>` for both, as for `link-identity`; to re-link a pair that is already linked, unlink it first.
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
@@ -1144,6 +1155,12 @@ Session lifetime, logout and brute-force protection:
 * `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
   (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
   `KUBECLAW_ADMIN_TOKEN`.
+* `kubeclaw-admin login-oidc` is `login` for an OIDC account (see "Admin OIDC login and per-channel OIDC"): it has no flags, reads the
+  ID token from **stdin** (an ID token is a bearer credential and never goes in argv, so `kubeclaw-admin login-oidc <<<"$ID_TOKEN"`),
+  sends `{"type":"oidc","id_token":...}` to `POST /authenticate` and prints the session token on stdout. It is refused unless the
+  coordinator has `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and the token carries that `aud`.
+* `kubeclaw-admin whoami` (`GET /admin/whoami`, any valid session token or API key, no grant) prints the caller as JSON,
+  `{"user_id": ..., "username": ...}`; use it to check which account a token belongs to.
 * `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
   `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
   limit is the effective one). After **5 consecutive failures** the key is refused with `429`
@@ -1224,7 +1241,7 @@ Two defences sit between a tool and everything that reads its result (spec `docs
 
 **The log cap.** The coordinator reads at most `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB, `65536..=67108864`) of a foreground tool Job's log (wrapper, command-template and sandbox Jobs alike). A longer log becomes the error result `tool output too large` (the typed failure is `tool_unavailable`; a non-zero exit keeps its code in the text but loses the diagnostic tail, and an OOM kill keeps its OOM diagnosis). A log read that fails now fails that call (`the tool could not be run`) instead of reading as empty output. The cap is a ceiling on what the coordinator reads, not a guarantee: the kubelet rotates a container log at its `containerLogMaxSize` (default 10 MiB), so a cap above that cannot be enforced for logs the kubelet already cut. Raise the cap and `containerLogMaxSize` together. Foreground Job logs have their own cap; the background path keeps its own fixed 8 MiB and does not follow the variable.
 
-**Output rules.** An operator with `admin:tool_output_rules` stores up to 100 rules (`kubeclaw-admin tool-output-rule put --file rule.json`, `ls`, `get`, `delete`; the API is in `ADMIN-API.md` "Tool output rules"). A rule has a literal or regex matcher, an action (`redact` replaces each match with `[redacted]` or `[redacted: <label>]`, `withhold` replaces the whole result with `tool output withheld`), the tools it applies to (names as the model sees them, capability tools as `<capability>__<tool>`, or `*`) and an optional `rich: drop`. A write takes effect on the next result of the replica that answered and on other replicas within 5 seconds. Core applies the rules to the text blocks (and text `resource` blocks, their `uri` included) of every tool result that reaches a model or a task row: foreground calls (including a subagent run's inner calls), capability and background task results, and agent-run previews. Delivery filters the two texts it builds itself: the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text. Stored results are not rescanned, and rules are not retroactive.
+**Output rules.** An operator with `admin:tool_output_rules` stores up to 100 rules (`kubeclaw-admin tool-output-rule put --file rule.json`, `kubeclaw-admin tool-output-rule ls` (each rule with its `hits` since the answering replica started), `kubeclaw-admin tool-output-rule get <name>` and `kubeclaw-admin tool-output-rule delete <name>`; `read` on `admin:tool_output_rules` for `ls` and `get`, `admin` for `put` and `delete`; the API is in `ADMIN-API.md` "Tool output rules"). A rule has a literal or regex matcher, an action (`redact` replaces each match with `[redacted]` or `[redacted: <label>]`, `withhold` replaces the whole result with `tool output withheld`), the tools it applies to (names as the model sees them, capability tools as `<capability>__<tool>`, or `*`) and an optional `rich: drop`. A write takes effect on the next result of the replica that answered and on other replicas within 5 seconds. Core applies the rules to the text blocks (and text `resource` blocks, their `uri` included) of every tool result that reaches a model or a task row: foreground calls (including a subagent run's inner calls), capability and background task results, and agent-run previews. Delivery filters the two texts it builds itself: the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text. Stored results are not rescanned, and rules are not retroactive.
 
 **Rollout and stored results.** Define rules only after every replica runs the new image: an older replica never reads the rule table, so during a rolling upgrade it applies none and stores results unfiltered. Results already stored but not yet delivered are not rescanned when a rule is added or changed; cancel or delete the task to stop one. Every hit writes its `authz_audit` row inline with the result path, so a `*` rule that matches often adds one insert per hit to that path; scope a rule that matches often to the tools that need it.
 
@@ -1267,6 +1284,11 @@ returns no credential. Lose it and you mint a replacement with `kubeclaw-admin c
 Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
 `x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
 listener (9001).
+
+The other instance verbs need `admin:channel_instances` (`read` for the first two, `admin` for `delete`): `kubeclaw-admin channel-instance list`
+prints every instance as a JSON array, `kubeclaw-admin channel-instance get <id>` prints one (neither ever shows a credential), and
+`kubeclaw-admin channel-instance delete <id>` removes it (`DELETE /admin/channel-instances/:id`, no output on success). A delete is refused
+with 409 `in_use` while the instance still has active or failed schedules (cancel them first, see "Operating schedules").
 
 **Rotate on a schedule, and use TLS.** The session credential never expires and it can also mint broker tokens through renewal, so rotate it at
 least every 90 days and after any suspected leak (`channel-instance rotate-credential`, which refuses the old value at once and ends the live session).
@@ -1313,6 +1335,30 @@ kubeclaw-admin binding create --role irc-tools --subject-kind channel_instance -
 # the user side: the same role (or any role holding the grant) bound to the user the sender is linked to
 kubeclaw-admin binding create --role irc-tools --subject-kind user --subject dev-user
 ```
+
+Roles, bindings and groups also need inspecting and removing. All of these use `admin:roles` (bindings and roles) or `admin:groups`, `read` for
+the listing verbs and `admin` for the changing ones, and a list prints a JSON array (`--limit N` caps the rows, otherwise every page is fetched):
+
+```bash
+kubeclaw-admin role list                                   # every role with its permissions
+kubeclaw-admin role delete <name>                          # DELETE /admin/roles/:name
+kubeclaw-admin binding list [--role <name>] [--subject <name>]
+kubeclaw-admin binding get --role <name> --subject-kind <kind> --subject <name>
+kubeclaw-admin binding delete --role <name> --subject-kind <kind> --subject <name>
+kubeclaw-admin group create <name>                         # a local group (POST /admin/groups); bind roles to it with --subject-kind group
+kubeclaw-admin group list                                  # each group with its local and IdP member counts
+kubeclaw-admin group get <name>
+kubeclaw-admin group members <name>                        # username and source ("local" or "oidc:<issuer>")
+kubeclaw-admin group add-member --group <name> --username <user>
+kubeclaw-admin group remove-member --group <name> --username <user>
+kubeclaw-admin group delete <name>
+```
+
+`role put` and `role delete` are escalation-guarded: the caller must already hold every permission the role would hold (for `put`, the set after
+the write; for `delete`, the current set), and the same guard covers `binding create` and `binding delete` against the role's permissions.
+`group add-member` and `group remove-member` are guarded the same way against the union of the roles bound to the group; `add-member` is
+idempotent and records source `local`, and `remove-member` removes only a local membership (an IdP-managed one is refused with 409; remove it at the
+identity provider). `group delete` is refused with 409 while any role is still bound to the group: `binding delete` those first.
 
 If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
 parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
@@ -1362,7 +1408,9 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
-`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list). `kubeclaw-admin registry delete tool|capability|channel --name <name>`
+removes one (`DELETE /admin/registry/<kind>/<name>`, `admin` on the matching resource; for a channel the `--name` is its `type`). A channel manifest that a
+channel instance still references is refused with 409, so delete the instances first. Deleting a capability also retires `svc:<cap>` (see "Operator reference").
 
 A capability manifest's `image` is a provenance field: KubeClaw stores and logs it and never checks it against the pod that
 actually serves the endpoint (PROJECT-STATE risk 211). Pin by digest for your own records, and verify the deployment yourself.
@@ -1947,7 +1995,7 @@ conversation as its owner and refuses any other user with `conversation_not_owne
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
 `kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`, and `conversation get <id>` shows one. All need the grant
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>` (not together with `--unowned`), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
 `admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
@@ -2871,6 +2919,21 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_ADMIN_API_KEY` | unset (or `--api-key`) | Admin API key (`kcak_...`, from `kubeclaw-admin api-key create`) used instead of a session token; same grants as its owner. Preferred over the flag, which leaks through `ps`. | all |
 | `KUBECLAW_ADMIN_CA_FILE` | unset (or `--ca-file`) | PEM file of an extra CA to trust for an `https://` admin URL (coordinator listener TLS with a private CA). Without it the built-in web roots apply. | all |
 
+Every `kubeclaw-admin` subcommand path is written out in this runbook (a test walks `kubeclaw-admin --help` and fails on one that is not). Where each group is
+described, with the grant it needs (`kubeclaw-admin <group> --help` lists the verbs and flags):
+
+| Commands | Grant | Where |
+|---|---|---|
+| `login`, `login-oidc`, `logout`, `whoami`, `api-key` | none (`admin:users` for another user's keys) | step 12, "Admin API keys" |
+| `users`, `user`, `registration`, `link-identity`, `unlink-identity`, `identity` | `admin:users`, `admin:registration` | "First sign-in", "Controlling registration", step 10, step 11a |
+| `role`, `binding`, `group` | `admin:roles`, `admin:groups` | step 11, "Give a channel's users tool access" |
+| `registry`, `capability`, `channel-token`, `channel-instance` | `admin:tools`, `admin:capabilities`, `admin:channels`, `admin:channel_tokens`, `admin:channel_instances` | step 12 |
+| `quota` | `admin:quota` | "Operating quota buckets" |
+| `schedule`, `turn`, `task`, `approval`, `conversation`, `audit` | `admin:schedules`, `admin:turns`, `admin:tasks`, `admin:approvals`, `admin:conversations`, `admin:audit` | "Operating schedules", "Operating turn control", "Operating approvals", "Operating background tasks", "Retention" |
+| `agent-profile`, `agent-run` | `admin:agent_profiles`, `admin:agent_runs` | "Operating subagents" |
+| `sandbox`, `volume`, `tool-output-rule` | `admin:sandboxes`, `admin:volumes`, `admin:tool_output_rules` | "Operating sandboxes", "Managed volumes", "Tool output defences" |
+| `secret`, `service` | `admin:secrets`, `admin:services` | "Operating secret backends and dynamic services" |
+
 ### Job runner modes
 
 `kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
@@ -2913,6 +2976,7 @@ Spec `docs/specs/2026-11-26-v2-exec-templates.md`; tool author guide section 13.
 
 Spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; tool author guide section 14; routes in `docs/ADMIN-API.md`, "Sandboxes". Migration `0082` adds the table `sandbox_manifest` (a new table: nothing existing changes, and the image CHECK is the tool table's exact-digest pattern). Apply it before using `kubeclaw-admin sandbox`.
 
+- **Registering and removing sandboxes.** All four verbs need `admin:sandboxes` (`read` for `get` and `list`): `kubeclaw-admin sandbox put --file <sandbox.json>` upserts a sandbox (the file's own `name` is the one that is `PUT`; warnings are printed to stderr), `kubeclaw-admin sandbox get <name>` prints one, `kubeclaw-admin sandbox list` prints every sandbox as a JSON array, and `kubeclaw-admin sandbox delete <name>` removes one. The manifest fields are in the tool author guide, section 14.
 - **Turn it on.** Set `KUBECLAW_SANDBOX_EXEC=true` on the coordinator and grant `invoke sandbox:<name>` to the users and channel instances that may use each sandbox (a separate permission: `tool:*` never covers it). The executor is delivered as for command-template tools (the `kubeclaw-exec-install` init container), so the same coordinator-image requirements apply.
 - **The deny policy.** `deploy/base/networkpolicy.yaml` ships `kubeclaw-sandbox-deny`, which selects `kubeclaw.io/sandbox: "none"` pods and has no rules (no egress, no ingress). The coordinator checks that it exists before every `network: none` dispatch and refuses the call when it does not (cached 30 s when present and 5 s when missing, so a deletion takes up to 30 s to show and a restore up to 5 s). The Role `coordinator-jobs` (`deploy/base/coordinator-rbac.yaml`) therefore holds `get` on `networkpolicies` with `resourceNames: [kubeclaw-sandbox-deny]` and nothing else about NetworkPolicies; an install with its own Role (including the single-namespace one, which inherits the base Role) must add that rule, or every `none` sandbox is refused as if the policy were missing. The least-privilege deployer already manages NetworkPolicies and needs no change.
 - **Check that your CNI enforces it.** "No network" holds only while the policy exists AND the CNI enforces NetworkPolicy; a CNI that does not (flannel without a policy engine, for example) leaves the pod with open egress. Test once on your cluster: register a `network: none` sandbox whose allowlist has `wget` or `nc`, approve a call that fetches `http://broker.<namespace>.svc.cluster.local:8443/`, and expect a connection or name-resolution failure; the same call from a `network: broker` sandbox must get an HTTP answer (the e2e suite `e2e/tests/sandbox_exec.rs` does exactly this on Cilium).
@@ -2946,6 +3010,7 @@ Spec `docs/specs/2026-11-26-v2-managed-volumes.md`; tool author guide section 14
 - **Startup check.** The coordinator asks the API server (a `SelfSubjectAccessReview`, no extra RBAC) whether it may `create persistentvolumeclaims` and logs the answer at startup. A definitive answer is cached; after adding the component restart the coordinator.
 - **Storage class requirements.** Coordinator-created claims are `ReadWriteOnce` and use the class's `storage_class` or the cluster default. The storage class must have `reclaimPolicy: Delete`, otherwise a deleted PVC leaves its PV (and the user's data) behind (risk 370); the coordinator has no cluster-scoped rights to check this. A `WaitForFirstConsumer` class works (the claim binds when the first Job is scheduled). Deployment classes mount an operator claim that must offer `ReadOnlyMany` or `ReadWriteMany`.
 - **Erasure timing.** Erasing a conversation or user marks the volumes at once; a sweep every 60 s deletes the PVCs and drops the rows (`volumes_pending` in the erase response counts them). The same sweep deletes idle volumes (class `idle_days`), returns volumes whose lease lapsed to `ready` once no labelled pod remains, and deletes orphan `kc-vol-*` PVCs older than 10 minutes that no row, no class claim and no owner reference accounts for. With `KUBECLAW_VOLUMES` off the sweep still deletes erasing volumes and orphans when RBAC allows. A coordinator restart in the middle of a call delays reuse of its volume by the lease plus up to 60 s (risk 372).
+- **Classes.** `kubeclaw-admin volume put --file <class.json>` upserts a class (the file's own `name` is the one that is `PUT`), `kubeclaw-admin volume get <name>` prints one, `kubeclaw-admin volume list` prints every class as a JSON array and `kubeclaw-admin volume delete <name>` removes one; all need `admin:volumes` (`read` for `get` and `list`).
 - **Operating.** `kubeclaw-admin volume instances <class>` lists a class's volumes; `--erase <id>` or `--erase-all` marks them for deletion. A class cannot be deleted while a manifest names it or instances exist.
 - **Metrics.** `kubeclaw_volume_created_total{class}`, `kubeclaw_volume_deleted_total{class,reason}` (`idle`, `erased`, `operator`, `orphan`, and `other` for rows that never got a PVC: `unprovisioned`, `create_failed`; an orphan PVC has no known class and counts under `class="unknown"`), `kubeclaw_volume_busy_total{class}` (calls that gave up waiting), `kubeclaw_volume_delete_failures_total{class}` and the gauge `kubeclaw_volume_active`. The gauge is per process (whichever sweep ran last): with several replicas use the maximum across them. A lapsed volume whose pods persist for 10 sweeps in a row is logged once at warn level (`has had pods for many sweeps in a row`); there is no separate metric. A persistently growing `kubeclaw_volume_delete_failures_total` means a PVC the coordinator cannot delete; it stays counted against the quotas.
 - See PROJECT-STATE risks 369-374.
@@ -3181,6 +3246,25 @@ Running Jobs keep the posture they were spawned with, and in-flight Jobs run to 
 - An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
 - Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). A tool that declares `background.reporting` can post progress notes and spill a large report; without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that); foreground Job logs have their own cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, default 8 MiB, see "Tool output defences"), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
 
+## Operating quota buckets
+
+A quota bucket is a token bucket per subject and kind (see the per-feature sections for the kinds that matter to them). `kubeclaw-admin quota set` upserts
+one, and `list`, `get` and `delete` inspect and remove it. All need `admin:quota` (`read` for `list` and `get`, `admin` for `set` and `delete`); there is no
+escalation guard, because a bucket bounds consumption and grants nothing. The subject is exactly one of `--user <username>` or `--channel-instance <id>`:
+
+```bash
+kubeclaw-admin quota set --user <username> --kind llm_turn --capacity 20 --refill-per-second 0.05
+kubeclaw-admin quota list                                  # every bucket, as a JSON array
+kubeclaw-admin quota get --user <username> --kind llm_turn  # GET /admin/quota/user/<username>/llm_turn
+kubeclaw-admin quota get --channel-instance <id> --kind llm_turn
+kubeclaw-admin quota delete --user <username> --kind llm_turn
+```
+
+`--kind` is one of `llm_turn`, `tool_invocation`, `schedule_create`, `schedule_fire`, `llm_call`, `embedding_call`, `task_create`, `attachment_fetch` or
+`agent_run`. A new bucket starts full; an update that lowers `--capacity` clamps the current tokens down to it. **Deleting a bucket is not symmetric:** for a named
+user the kind becomes **unrestricted** again (a missing bucket is opt-in), but for `--user anonymous` it becomes **denied** again, because a bucket for the
+anonymous principal is the only way to enable anonymous access on that kind.
+
 ## Operating schedules (migration 0027)
 
 A schedule is a deferred or recurring turn in one conversation, created by the
@@ -3227,8 +3311,8 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 - Cancelling refunds no quota. `schedule_create` and `schedule_fire` are
   per-principal (and per-channel) rate-limit quota buckets (token buckets);
   `schedule_create` is not an active-schedule count, so there is no slot to
-  return. Manage the buckets with `kubeclaw-admin quota set|list|delete` (see
-  PROJECT-STATE, "quota administration").
+  return. Manage the buckets with `kubeclaw-admin quota set`, `quota list` and `quota delete` (see
+  "Operating quota buckets").
 - The model's tools are `kubeclaw/list_schedules` and `kubeclaw/cancel_schedule`.
   What the model sees: at most 50 schedules of its own conversation (live
   first, then cancelled; `truncated: true` if more), payloads clipped to 500
@@ -3278,6 +3362,7 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 
 ```bash
 kubeclaw-admin turn list                  # running and queued turns, oldest first
+kubeclaw-admin turn get <turn-id>         # one turn (GET /admin/turns/:turn_id)
 kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 ```
 
@@ -3352,6 +3437,22 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
     safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
     are per process, and recovery assumes that a lapsed row belongs to a dead process (risk 169).
 - Existing installs need no change: adapters that never send `control` behave as before.
+
+## Operating approvals (operator view)
+
+A tool call that needs approval (`requires_approval`, `approval_tools`, a guard `ask`, a sandbox call) is decided by the **user** whose turn raised it, through
+`/approve` in the channel or the `/v1/approvals` API (`docs/ADMIN-API.md`, "User approvals"). An operator with `admin:approvals` sees every user's approvals
+and may refuse a pending one, but can never approve one:
+
+```bash
+kubeclaw-admin approval list [--user <username>] [--state <state>]   # newest first; state is pending|approved|denied|expired|cancelled
+kubeclaw-admin approval get <approval-id>                           # one approval (GET /admin/approvals/:id)
+kubeclaw-admin approval deny <approval-id>                          # POST /admin/approvals/:id/deny
+```
+
+`list` and `get` need `read` on `admin:approvals` and print JSON (a list is an array); the call's arguments are never shown. An unknown `--user` is `not found`.
+`deny` needs `admin`: the model is told that an operator declined the call. It answers 409 `not_pending` when the approval was already decided, expired or cancelled,
+and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 
 ## Operating background tasks (G5b)
 
@@ -3910,6 +4011,11 @@ Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a m
 # a profile; put needs admin on admin:agent_profiles (at most 20 profiles exist)
 kubeclaw-admin agent-profile put scout --file /tmp/scout.json
 # {"description": "Fetches and summarises pages", "system_prompt": "...", "tools": ["http_get"], "max_iterations": 10, "timeout_seconds": 300}
+
+# read and remove them (admin:agent_profiles, read for the first two)
+kubeclaw-admin agent-profile list             # every profile, as a JSON array
+kubeclaw-admin agent-profile get scout
+kubeclaw-admin agent-profile delete scout     # a run already started keeps its snapshot of the profile
 
 # the grants, in a role bound to the user and to the channel instance
 echo '{"permissions": [
@@ -4514,7 +4620,9 @@ kubeclaw-admin service add github --url https://api.github.com --auth bearer --s
 kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
 kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
 kubeclaw-admin service get <id>
-kubeclaw-admin service approve <id>                                          # also reject | disable
+kubeclaw-admin service approve <id>                                          # pending|disabled -> active; prints "<name> <status>"
+kubeclaw-admin service reject <id>                                           # pending -> rejected
+kubeclaw-admin service disable <id>                                          # pending|active -> disabled
 kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
 ```
 
