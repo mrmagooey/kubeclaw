@@ -1,6 +1,8 @@
 # KubeClaw v2 — production install runbook
 
-Ordered operator steps for `kubectl apply -k deploy/overlays/production`.
+Ordered operator steps for `kubectl apply -k <your overlay>`, where your overlay is `deploy/overlays/production` (image refs edited in place) or, better, your
+own kustomization that lists it under `resources:` and layers your patches on top (Service CIDR, model, catalog, OIDC, components). The two are the only
+flows: **never apply `deploy/base` itself**.
 Every command below is a real CLI invocation this repository ships today —
 nothing here is automated. That is deliberate: spec §8 forbids a default
 admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
@@ -12,8 +14,11 @@ operator CLI step, not a Job or a hook.
 declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
 overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
 `KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
-The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
-(see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
+The rewrite only swaps the namespace segment: the OIDC variables still hold the **e2e fixture's values** (the issuer names an in-cluster Dex service,
+`http://dex.<namespace>.svc.cluster.local:5556`, which a production install does not have; the audiences are `KUBECLAW_OIDC_AUDIENCE=kubeclaw-web` and
+`KUBECLAW_ADMIN_OIDC_AUDIENCE=kubeclaw-admin`), and the production overlay does not replace them: they come from `deploy/base/coordinator.yaml`. If you use OIDC, replace
+all of them in your own overlay (see "OIDC sign-in through the broker", step 3); if you do not, leave channels and admin login on the other verification types and note that
+the admin audience still enables admin OIDC login against that issuer (which no IdP serves), so unset or replace it. The broker catalog's JSON is not rewritten; see section 8.
 
 **Upgrading any install? Take a backup first and follow [Upgrading](#upgrading); the bundled Postgres has no replication, and migrations only go forward (see [Backup and restore](#backup-and-restore)).**
 
@@ -24,6 +29,27 @@ The rewrite only swaps the namespace segment: the OIDC variables still name an i
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
+
+## Contents
+
+- [Quick start](#quick-start)
+- Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
+- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
+- Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
+
+## Quick start
+
+The shortest path to a working install, each line pointing at the section that has the commands and the reasons. Do not skip a
+step because it looks optional here.
+
+1. Have a cluster, `kubectl` with a kustomize that supports `replacements:`, and a registry ([0](#0-tooling)). Postgres: the bundled image (16), or your own 15 or newer.
+2. Build and push the two images, then set `images:` in your overlay ([1](#1-build-and-push-images-to-a-real-registry), [2](#2-set-the-image-refs)).
+3. If the Service CIDR is not `10.96.0.0/12`, patch every pinned address in [3](#3-if-your-clusters-service-cidr-differs-from-10960012). Create the namespace ([4](#4-namespace)).
+4. Create the three Secrets: `postgres-credentials`, `broker-credentials` (with the model API key) and `broker-signing-key` ([5](#5-secrets-the-manifests-reference-but-do-not-create), [6](#6-the-brokers-signing-key)).
+5. In **your own overlay on top of `deploy/overlays/production`**, set the model (`KUBECLAW_MODEL`), your OIDC values if you use OIDC, and the catalog with the `anthropic` entry and its `broker-egress` clause ([the model](#choose-the-model-kubeclaw_model), [the `anthropic` entry](#the-anthropic-catalog-entry), [8](#8-populate-the-catalog)).
+6. `kubectl apply -k <your overlay>`, then wait for the five Deployments ([7](#7-apply)).
+7. Seed the admin account ([10](#10-seed-the-admin-account-mandatory-no-default--spec-8)), register your channel and mint its credential ([12](#12-register-manifests-and-mint-credentials)), and run the checks ([13](#13-verify)).
+8. Before you rely on it: [Sizing](#sizing), [High availability and restarts](#high-availability-and-restarts), a [backup](#backup-and-restore), and [network exposure](#network-exposure-and-listener-tls).
 
 ## 0. Tooling
 
@@ -93,37 +119,79 @@ images:
     newTag: CHANGEME
 ```
 
-Edit this file in place (or layer your own overlay on top — see step 3) and
+Edit this file in place (or, as every later step assumes, layer your own overlay
+on top of it: a kustomization whose `resources:` lists `../production`, with its own `images:` block) and
 replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
 
 ## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
 
-Three pinned values must fall inside your cluster's real Service CIDR:
+`deploy/base` pins addresses of minikube's default Service CIDR in **ten places** (verified against `deploy/base` and `deploy/components`).
+Every one must fall inside your cluster's real Service CIDR, or be the right address in it, and all must be patched **together**:
 
-- `restricted-dns`'s Service `clusterIP` (`10.96.0.53`,
-  `deploy/base/restricted-dns.yaml`) — every T1/T2/T3 workload pod's
-  `dnsConfig.nameservers` points at it by literal IP, and the coordinator
-  also passes it to every tool Job as `KUBECLAW_RESTRICTED_DNS_IP`.
-- `broker-dns`'s Service `clusterIP` (`10.96.0.54`,
-  `deploy/base/broker-dns.yaml`) — `deploy/base/broker.yaml`'s
-  `dnsConfig.nameservers` points at it the same way.
-- `KUBECLAW_INTERNAL_RANGES` (`deploy/base/broker.yaml`'s env var on the
-  `broker` container, currently `10.244.0.0/16,10.96.0.0/12` — minikube's
-  default pod and Service CIDRs). The broker refuses to start if this is
-  missing or malformed and any catalog entry is a `Range`
-  (`Catalog::validate_ranges`).
+| What | Default | Where |
+|---|---|---|
+| `restricted-dns` Service `clusterIP` | `10.96.0.53` | `deploy/base/restricted-dns.yaml` (`spec.clusterIP`, line 98) |
+| `broker-dns` Service `clusterIP` | `10.96.0.54` | `deploy/base/broker-dns.yaml` (`spec.clusterIP`, line 127) |
+| the broker pod's DNS server (must equal `broker-dns`'s) | `10.96.0.54` | `deploy/base/broker.yaml` (`dnsConfig.nameservers`, line 54) |
+| the coordinator pod's DNS server (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (`dnsConfig.nameservers`, line 71) |
+| `KUBECLAW_RESTRICTED_DNS_IP`, which the coordinator passes to every tool Job (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (env, line 133) |
+| `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 105) |
+| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 323) |
+| the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
+| the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
+| the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
 
-All three must be patched **together**, in your own overlay layered on top
-of `deploy/overlays/production` (a `kustomization.yaml` with `resources: [
-../../deploy/overlays/production]` plus JSON6902 patches for the two
-Service `clusterIP` fields and the `KUBECLAW_INTERNAL_RANGES` env var). A
-mismatch fails closed — the broker refuses to start, or a request is
-refused — but is easy to misdiagnose, so check your cluster's real range
-first:
+(`deploy/reference/netpol-probe.yaml` also names `10.96.0.53`, in the probe pod's `dnsConfig`; set it to your `restricted-dns` address before you run the
+probes of step 13.) The line numbers drift: search for the literals, `grep -rn '10\.96\.\|10\.244\.' deploy`, and treat any hit not in this table as one more value to patch.
+A mismatch fails closed (the broker refuses to start, a lookup fails, or the API server is unreachable) but is easy to misdiagnose.
+Find your cluster's values first:
 
 ```bash
 kubectl cluster-info dump | grep -i service-cluster-ip-range
+kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}'      # the address for the three 10.96.0.1/32 rules
 ```
+
+Pick two free addresses in your Service CIDR for `restricted-dns` and `broker-dns` (the defaults are the `.53` and `.54` of the first /24). Patch them in **your own
+overlay layered on top of `deploy/overlays/production`** (a `kustomization.yaml` whose `resources:` lists the production overlay). Example for a Service CIDR of `10.0.0.0/16` and a pod CIDR of `10.1.0.0/16`:
+
+```yaml
+patches:
+  - target: {kind: Service, name: restricted-dns}
+    patch: |-
+      - {op: replace, path: /spec/clusterIP, value: 10.0.0.53}
+  - target: {kind: Service, name: broker-dns}
+    patch: |-
+      - {op: replace, path: /spec/clusterIP, value: 10.0.0.54}
+  - target: {kind: Deployment, name: broker}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/dnsConfig/nameservers/0, value: 10.0.0.54}
+  - target: {kind: Deployment, name: coordinator}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/dnsConfig/nameservers/0, value: 10.0.0.53}
+  - target: {kind: NetworkPolicy, name: coordinator-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/1/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  - target: {kind: NetworkPolicy, name: broker-dns-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/1/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  - target: {kind: NetworkPolicy, name: restricted-dns-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  # the two env values, by name (a strategic-merge patch; env entries merge on `name`)
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: broker}
+      spec: {template: {spec: {containers: [{name: broker, env: [{name: KUBECLAW_INTERNAL_RANGES, value: "10.1.0.0/16,10.0.0.0/16"}]}]}}}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [{name: KUBECLAW_RESTRICTED_DNS_IP, value: 10.0.0.53}]}]}}}
+```
+
+The `egress/N` indexes are those of the rendered base at the time of writing; check them with `kubectl kustomize <your overlay>` (the rule is the one whose `ipBlock` is
+`10.96.0.1/32`) before you apply. A Service's `clusterIP` cannot be changed on a live Service: on an existing install delete `restricted-dns` and `broker-dns` first.
 
 ## 4. Namespace
 
@@ -189,7 +257,7 @@ Both the broker and the coordinator mount the same Secret.
 ## 7. Apply
 
 ```bash
-kubectl apply -k deploy/overlays/production
+kubectl apply -k <your overlay>      # deploy/overlays/production itself if you changed nothing but the image refs
 ```
 
 This renders (in order) `deploy/base/`'s eight manifests — `namespace.yaml`,
@@ -228,14 +296,13 @@ apply itself and should converge quickly. If `broker` or `coordinator`
 does not converge within its timeout, check, in order: (1) steps 5-6's
 three Secrets exist with the exact key names each manifest expects
 (`kubectl get secret -n kubeclaw`, `kubectl describe pod -n kubeclaw
-deploy/broker` for the specific mount error); (2) the pinned ClusterIPs
-(step 3) actually fall inside your cluster's real Service CIDR — a
+deploy/broker` for the specific mount error); (2) the pinned addresses
+(step 3's table) actually fall inside your cluster's real Service CIDR — a
 mismatch here is the classic fails-closed-but-hard-to-diagnose failure:
 the broker either refuses to start (bad `KUBECLAW_INTERNAL_RANGES`) or
 starts but can never resolve anything (a `dnsConfig.nameservers` IP that
 isn't actually `restricted-dns`/`broker-dns`'s real address on this
-cluster); (3) step 3's three values (`restricted-dns`'s IP, `broker-dns`'s
-IP, `KUBECLAW_INTERNAL_RANGES`) are self-consistent with each other and
+cluster); (3) step 3's values (the two DNS Service IPs and every place that repeats them, `KUBECLAW_INTERNAL_RANGES`, the API server rules) are self-consistent with each other and
 with the real cluster — `kubectl logs -n kubeclaw deploy/broker` names the
 first startup failure directly if there is one.
 
@@ -279,6 +346,66 @@ For each real upstream:
    ConfigMap refresh is not fast enough to rely on).
 
 **Remote MCP hosts (capability `upstream`).** A third-party MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)). The broker is the only component that holds the key.
+
+### The `anthropic` catalog entry
+
+The coordinator's own model calls go through the broker like every other upstream. `AnthropicProvider` posts to
+`<broker>/anthropic/v1/messages` (`crates/coordinator/src/llm/anthropic.rs`), carrying a per-call token that names the credential
+`anthropic` (`ANTHROPIC_CREDENTIAL`, same file) and an `anthropic-version` header, and **no API key**: the broker stamps the key.
+So a working install needs a catalog entry whose `id` is exactly `anthropic`, and `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` (set by
+`deploy/base`, with the namespace rewritten by the production overlay) must be the broker URL ending in `/anthropic`. Without the
+entry every turn fails at the broker (the e2e cluster points the same entry at its fake LLM, `e2e/manifests/broker-catalog-patch.yaml`).
+
+For the Anthropic API add this entry to the `entries` array of the `broker-catalog` ConfigMap (this block is parsed by
+`Catalog::from_json` in the doc test `crates/coordinator/tests/docs_install_b2.rs`):
+
+```json
+{ "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https",
+  "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+```
+
+- **`position` is `x-api-key`, not the default.** The bare string `"header"` stamps `Authorization: Bearer <secret>`; the Anthropic
+  API authenticates a key with the `x-api-key` header, so use the named-header object above (it stamps the raw secret).
+- **The key** is the `anthropic-api-key` key of `broker-credentials` (section 5): `kubectl patch secret broker-credentials -n kubeclaw --type merge -p '{"stringData": {"anthropic-api-key": "<your key>"}}'`.
+  `credential_ref.name` must be `broker-credentials` with the default `file` backend.
+- **The network clause.** Add a `to:` clause to `broker-egress` for the addresses `api.anthropic.com` resolves to, port 443 (section 8 step 2: the
+  catalog and the policy compose by intersection; without the clause the call fails as `502 upstream request failed`).
+  `broker-dns` resolves the name for the broker (section 9).
+- **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap, then
+  restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same.
+
+### Choose the model (`KUBECLAW_MODEL`)
+
+`KUBECLAW_MODEL` is the model name the coordinator sends on every turn. It is read once at startup
+(`crates/coordinator/src/server/wiring.rs`); if it is unset the coordinator uses the placeholder `claude-3-5-sonnet-fake`
+(`DEFAULT_MODEL`, same file), which the real Anthropic API rejects, and `deploy/base/coordinator.yaml` does not set it. **A production
+install must set it.** The coordinator does not check the name: a wrong one starts fine and fails per turn at the upstream.
+
+Set it in your own overlay (on top of `deploy/overlays/production`) with a strategic-merge patch:
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_MODEL
+                    value: "<a model id your Anthropic account can call>"
+```
+
+What else follows from it:
+
+- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others. An agent profile's `model` must be this model or one on that list.
+- **Context windows.** `KUBECLAW_CONTEXT_WINDOW_TOKENS` (default 200000) is the window assumed for turns. `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens,...`, empty by default) gives a profile's subagent runs a per-model window; an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`, or malformed, stops startup (`crates/coordinator/src/config.rs`). Both are in the variable reference.
+- **Changing it** takes a coordinator restart. Do not change it while a tool loop is in progress ("Operating thinking" explains the provider-side rejection).
 
 ### Several hosts for one `local` channel (#149)
 
@@ -2443,6 +2570,126 @@ none` channels is denied by default.
    `docs/capability-author-guide.md`.
 
 Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
+
+## Sizing
+
+What the repository fixes, and what it leaves to you.
+
+**The manifests declare no CPU or memory requests or limits.** Not on `broker`, `coordinator`, `postgres`, `restricted-dns` or `broker-dns` in
+`deploy/base`, and not on the backup pods (`deploy/components/postgres-backup/kustomization.yaml` says so). With no requests the pods are
+`BestEffort` and are the first evicted under node pressure, so set them in your overlay (a strategic-merge patch naming the container,
+as in "Choose the model"). This repository has not measured a production load, so it gives no CPU or memory figures: start from what you
+observe (`kubectl top pod`, the Prometheus metrics in "Metrics") and raise from there.
+
+What ships, and what moves with load:
+
+| Component | Shipped | What drives its size |
+|---|---|---|
+| `coordinator` | 1 replica, `Recreate` (`deploy/base/coordinator.yaml`) | concurrent turns and tool calls (`KUBECLAW_TURN_TOOL_CONCURRENCY` default 4 per turn), background work (`KUBECLAW_BACKGROUND_JOBS_MAX` default 32 Jobs, `KUBECLAW_AGENT_MAX_BACKGROUND` default 50 runs), in-memory activity buffers (`KUBECLAW_ACTIVITY_RETENTION_SECS`), the tool log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, 8 MiB per foreground Job) |
+| `broker` | 1 replica | concurrent upstream calls and tunnels |
+| `postgres` | 1 replica, `Recreate`, `postgres-data` 10Gi (`deploy/overlays/production/postgres-pvc.yaml`) | the database (below) |
+| `restricted-dns`, `broker-dns` | 1 replica each | name lookups |
+| backup component (opt-in) | `postgres-backup` claim 20Gi | at least the largest dump times (`BACKUP_KEEP` + 1) ("Backup and restore", "Sizing") |
+
+**Database.** Everything is in one PostgreSQL database. The coordinator's pool is `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, `2..=100`), plus one
+readiness connection; keep Postgres's own connection limit above that. Raise the pool only when `kubeclaw_db_pool_in_use_connections` stays near
+`kubeclaw_db_pool_max_connections` ("Background loops" in "Metrics"). The size of `postgres-data` grows with:
+
+- conversations, summaries and attachment blobs, which are **never pruned by age** (see "Retention", "What is never pruned"): plan for steady growth proportional to your users and attachments;
+- the audit log, finished agent runs and task results, which are kept forever by default (`KUBECLAW_RETENTION_AUDIT_DAYS`, `KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS` default to `0`);
+- the outboxes and durable turn rows, which are pruned after 30 days by default.
+
+A restore needs headroom of roughly the size of the data on top of it ("Backup and restore", "Sizing"). Resize the claim before it fills; a
+volume that cannot grow means a dump and restore.
+
+**Rule of thumb, from those facts only:** a small install is the shipped single replicas with requests set from observation, the 10Gi claim
+and the retention variables above set to values you can afford; a larger one changes the database first (an external PostgreSQL, below), then
+the pool, and keeps the coordinator at one replica regardless ("High availability and restarts").
+
+## High availability and restarts
+
+Be clear about what this install is: **a single-instance deployment that recovers quickly, not a highly available one.**
+
+- **The coordinator runs exactly one replica, by design.** The slots and ordering of turns (`TurnControl`), live-turn state, approvals,
+  admin sessions and the activity buffers are in process memory; two replicas would each hold their own queue and could run two turns of one
+  conversation at once, and a cancel reaches only the replica holding the turn (`deploy/base/coordinator.yaml`, `replicas: 1` with the
+  comment; PROJECT-STATE risk 169). Its Deployment is `Recreate`, so an upgrade or restart is a short outage, not a rolling one. Do not scale it; the
+  durable-turn rows make the queue survive a restart but do not make a second replica safe (see "Durable turns" and
+  "Still ONE coordinator replica" under the turn-control section).
+- **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
+  the single-use tokens it has accepted in process memory (`InternalState::seen`, `crates/broker/src/internal.rs`), and its per-entry tunnel counters are per
+  process (`crates/broker/src/connect.rs`), so a second replica would split both: replay protection of those tokens and the concurrency caps
+  would apply per replica. This repository neither tests nor documents a multi-replica broker; treat one replica as the supported shape.
+- **Postgres** is either the bundled single pod on one ReadWriteOnce volume (`Recreate`, no replication, no point-in-time recovery: "Backup and restore")
+  or **an external managed PostgreSQL 15 or newer**, which is where you get replication, failover and PITR ("External PostgreSQL"). The coordinator
+  needs the database to be up: while it is down `/readyz` answers `503 database unavailable` ("Readiness") and the coordinator comes back by itself.
+- **The DNS pods** (`restricted-dns`, `broker-dns`) are single replicas too; while one is down the workloads that use it cannot resolve names.
+
+**What survives a restart.** Everything in the database: users, grants, manifests, conversations, tasks, schedules, approvals, and the durable
+`turn` rows. A queued message is run again after a crash, a running turn is ended `coordinator_restarted` and reported rather than re-run, background
+runs are requeued by lease, and results wait for the adapter to reconnect. The details and the 60 s lease are in "After a restart" under "Operating
+turn control (G5a)" and in "After a restart; leases; run ONE coordinator replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
+**What does not:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
+when a second restart comes before an adapter attaches, and everything in a bundled Postgres whose volume is lost.
+
+## Keyring rotation
+
+The keyring (`broker-signing-key`, file `keyring.json`) holds one active Ed25519 signing key and the public keys of every key still trusted, each under a
+`kid` (`KeyRingFile`, `crates/broker/src/token.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
+`kid`; the active key signs new tokens. The coordinator and the broker each **load the file once at startup** (`KeyRing::load`); there is no reload, so a changed
+Secret takes effect only when both are restarted.
+
+**Support is partial, and say so precisely.** The code supports a ring with several verification keys (`KeyRing::rotate` adds a key, makes it the active signer and keeps the old
+public key verifying, and `to_json`/`from_json` keep the retired keys across restarts). The `kubeclaw-broker` binary has no `rotate` subcommand: its only keyring command is
+`init-keyring`, which always writes a new single-key ring with the `kid` `k1`. So a rotation is an edit of the JSON file, done offline:
+
+```bash
+# old.json is the current keyring (kubectl get secret broker-signing-key -n kubeclaw -o jsonpath='{.data.keyring\.json}' | base64 -d > old.json)
+kubeclaw-broker init-keyring new.json                  # a fresh key, kid "k1" inside new.json
+jq -n --slurpfile o old.json --slurpfile n new.json --arg kid k2 \
+  '{active_kid: $kid, signing_key_seed: $n[0].signing_key_seed,
+    verifying_keys: ($o[0].verifying_keys + {($kid): $n[0].verifying_keys.k1})}' > rotated.json
+chmod 0400 rotated.json
+kubectl create secret generic broker-signing-key -n kubeclaw --from-file=keyring.json=rotated.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+shred -u old.json new.json rotated.json
+kubectl -n kubeclaw rollout restart deployment/broker deployment/coordinator
+```
+
+The `kid` you choose (`k2` above) must not already be in `verifying_keys`; use a new one each time. The file holds a private key in the clear: handle it as step 6 does.
+The coordinator signs its model-call and Job tokens with the new key from its first use after the restart (a model-call token lasts 5 minutes).
+
+**Retiring the old key.** Tokens signed by the old key verify as long as its public key stays in `verifying_keys`. Remove it (delete the entry, apply the Secret,
+restart both Deployments) only when nothing signed by it should still work, because removing it makes **every** token that key signed fail with `401 invalid token`, until the holder gets a new one:
+
+- broker tokens issued at a capability's exchange last up to 15 minutes (see "Revocation" under "Operating externally-deployed capabilities"): wait that long after the last signing;
+- channel tokens last up to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h by default) unless renewed, and capability service tokens 30 days by default (90 at most): mint them again after removal (section 12, "Admin API keys" and the capability steps).
+
+That is also the revocation path for a leaked token: retire the key that signed it ("Lifetime and renewal" in section 12). Nothing in the database is encrypted with this key
+("Backup and restore", "What else to back up"); losing the keyring, as opposed to rotating it, invalidates every outstanding token.
+
+## Uninstall
+
+Back up first if you may want the data ("Backup and restore"): everything below is irreversible. Read what each command removes before running it.
+
+1. **Stop the traffic.** Disconnect or delete the channel adapters and anything that calls the admin API.
+2. **Delete the namespaced objects.** `kubectl delete -k <your overlay>` removes everything that overlay renders: the five Deployments, Services, ConfigMaps, ServiceAccounts, Roles and
+   RoleBindings, NetworkPolicies and, **with the production overlay, the PersistentVolumeClaim `postgres-data`, which deletes the database** (the volume's data goes with it if its reclaim
+   policy is `Delete`; with `Retain` the PersistentVolume stays and holds the data until you delete it). Components you added (`postgres-backup`, `metrics`, `managed-volumes`, ...) are removed
+   the same way, and the backup claim `postgres-backup` with its dumps with them: copy the dumps off first.
+3. **Delete what the coordinator created at run time** (none of it is in the overlay; it survives step 2 until the namespace goes): tool and capability Jobs and their pods
+   (the coordinator labels them, for example `kubeclaw.io/workload` and `kubeclaw.io/tool`), the Job token Secrets, warm sandboxes (`kubeclaw.io/warm`), and **managed-volume PersistentVolumeClaims**
+   named `kc-vol-<12 hex>` and labelled `kubeclaw.io/volume=true`. Their data is deleted with the claim. Find them with
+   `kubectl get pvc -n kubeclaw -l kubeclaw.io/volume=true`. Deleting the namespace (step 5) removes all of them.
+4. **Delete the Secrets you created by hand:** `postgres-credentials`, `broker-credentials`, `broker-signing-key` (and any capability service-token Secret you stored). They are not in the overlay. Revoke the model API key
+   and the OIDC client secret at their providers; deleting a Secret does not.
+5. **Delete the namespace:** `kubectl delete namespace kubeclaw` (this also takes everything left in it, including run-time objects and any PVC).
+6. **Delete the cluster-scoped objects, which a namespace delete does not touch:** the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns` and the ClusterRoleBindings
+   `kubeclaw-restricted-dns`, `kubeclaw-broker-dns` and `kubeclaw-coordinator-auth-delegator` (`deploy/base`; `kubectl delete -k` removes them as it renders them, but a hand-deleted namespace does not). With
+   the single-namespace overlay there are none ("Single-namespace mode"). KubeClaw installs no CustomResourceDefinitions and no webhooks (the `CiliumNetworkPolicy` objects are namespaced and need Cilium's own CRD). If you used the least-privilege flow, the cluster admin also created the ClusterRole and ClusterRoleBinding `kubeclaw-deployer` (`deploy/reference/deployer-rbac.yaml`) and the Namespace's Pod Security labels (`deploy/reference/admin-bootstrap.sh`). Check with `kubectl get clusterrole,clusterrolebinding | grep kubeclaw`.
+7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (`deploy/secret-namespaces`, the `kubernetes` secret backend; deleting them deletes the managed secrets),
+   and any capability namespaces you labelled `kubeclaw.io/capability-namespace` with what you deployed in them.
+8. **Leftovers outside the cluster:** images in your registry, any external PostgreSQL database, Vault secrets under your prefix, the IdP clients, and your copies of the keyring and dumps.
 
 ## Environment variable reference
 
