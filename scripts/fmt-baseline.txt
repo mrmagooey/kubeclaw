@@ -69,6 +69,7 @@ crates/coordinator/src/capability/probe.rs
 crates/coordinator/src/capability/tool_policy.rs
 crates/coordinator/src/channel/delete.rs
 crates/coordinator/src/channel/history.rs
+crates/coordinator/src/channel/inbound_prep.rs
 crates/coordinator/src/channel/mod.rs
 crates/coordinator/src/channel/outbox.rs
 crates/coordinator/src/channel/registry.rs
