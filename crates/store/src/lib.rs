@@ -55,6 +55,7 @@ pub mod task_group;
 pub mod task_output;
 pub mod task_event_outbox;
 pub mod tool_output_rule;
+pub mod turn;
 pub mod volume;
 pub mod warm_sandbox;
 

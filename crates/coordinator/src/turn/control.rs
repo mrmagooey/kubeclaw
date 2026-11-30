@@ -76,6 +76,19 @@ impl Owner {
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
+
+    /// The owner's two fields, for the durable turn payload (`turn::durable`).
+    pub(crate) fn parts(&self) -> (PrincipalId, Option<&str>) {
+        (self.principal, self.anon_subject.as_deref())
+    }
+
+    /// The inverse of [`Self::parts`].
+    pub(crate) fn from_parts(principal: PrincipalId, anon_subject: Option<String>) -> Self {
+        Owner {
+            principal,
+            anon_subject,
+        }
+    }
 }
 
 /// Who cancelled a turn: recorded with the cancel, used for the audit row.
@@ -758,18 +771,30 @@ impl TurnControl {
     /// Admits a message: runs now (idle key), queues FIFO (busy key, room), or is a
     /// duplicate / busy refusal. One lock, so the duplicate check and the insert are atomic.
     pub fn enter(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
-        self.admit(key, adm, true)
+        self.admit(key, adm, true, true)
+    }
+
+    /// `enter` for a queued inbound turn found by restart recovery (docs/specs/2026-11-30-v2-durable-turns.md T6): it was admitted once
+    /// already, so the per-owner queue cap does not apply; the per-key FIFO and its cap of `MAX_QUEUED_PER_KEY` do (`Busy(QueueFull)`).
+    /// An idle key returns `Running`: the caller handles both outcomes.
+    pub fn enter_recovered(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
+        self.admit(key, adm, true, false)
+    }
+
+    /// Whether a turn holds `key`'s slot right now.
+    pub fn key_busy(&self, key: &SlotKey) -> bool {
+        self.lock().slots.get(key).is_some_and(|s| s.running.is_some())
     }
 
     /// The scheduler's admission: never waits, never queues. `None` = the key is busy.
     pub fn try_start(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Option<SlotGuard> {
-        match self.admit(key, adm, false) {
+        match self.admit(key, adm, false, true) {
             Entered::Running(guard) => Some(guard),
             _ => None,
         }
     }
 
-    fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool) -> Entered {
+    fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool, owner_cap: bool) -> Entered {
         let now = Utc::now();
         let mut inner = self.lock();
         if inner.shut_down {
@@ -823,7 +848,7 @@ impl TurnControl {
         if queued_len >= MAX_QUEUED_PER_KEY {
             return Entered::Busy(BusyReason::QueueFull);
         }
-        if owner_queued >= MAX_QUEUED_PER_OWNER {
+        if owner_cap && owner_queued >= MAX_QUEUED_PER_OWNER {
             return Entered::Busy(BusyReason::OwnerCap);
         }
         let (grant, rx) = oneshot::channel();
@@ -1378,6 +1403,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_recovered_entry_ignores_the_owner_cap_but_not_the_key_cap() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("run", 1, None)));
+        let mut held = Vec::new();
+        for i in 0..MAX_QUEUED_PER_OWNER + 2 {
+            held.push(queued(c.enter_recovered(key(), adm(&format!("r{i}"), 1, None))));
+        }
+        assert!(matches!(
+            c.enter(key(), adm("live", 1, None)),
+            Entered::Busy(BusyReason::OwnerCap)
+        ));
+        while held.len() < MAX_QUEUED_PER_KEY {
+            held.push(queued(c.enter_recovered(key(), adm(&format!("f{}", held.len()), 2, None))));
+        }
+        assert!(matches!(
+            c.enter_recovered(key(), adm("over", 3, None)),
+            Entered::Busy(BusyReason::QueueFull)
+        ));
+        let idle = SlotKey::new("chan", "idle");
+        assert!(matches!(c.enter_recovered(idle.clone(), adm("i", 1, None)), Entered::Running(_)));
+        assert!(!c.key_busy(&idle), "the dropped guard freed the key");
+    }
+
+    #[tokio::test]
     async fn shutdown_ends_every_queued_waiter_and_leaves_running_turns_alone() {
         let c = Arc::new(TurnControl::default());
         let g = running(c.enter(key(), adm("run", 1, None)));
@@ -1853,7 +1902,7 @@ mod tests {
     async fn busy_carries_the_reason() {
         let c = Arc::new(TurnControl::default());
         let _g = running(c.enter(key(), adm("run", 1, None)));
-        match c.admit(key(), adm("sched", 1, None), false) {
+        match c.admit(key(), adm("sched", 1, None), false, true) {
             Entered::Busy(BusyReason::Busy) => {}
             other => panic!("expected Busy(Busy), got {other:?}"),
         }

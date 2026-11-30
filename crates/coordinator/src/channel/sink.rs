@@ -122,6 +122,31 @@ impl RegistryOutboundSink {
         }
     }
 
+    /// Whether the instance's adapter declared `acks` (its Ends are stored in `channel_outbound`).
+    pub fn instance_acks(&self, instance_id: &str) -> bool {
+        self.registry.instance_acks(instance_id)
+    }
+
+    /// docs/specs/2026-11-30-v2-durable-turns.md T7: the End of a turn another process started and recovery ended. Binds the turn to
+    /// `instance_id`, records `conversation_ref` (from the turn row; no Start of this process ever recorded it) and calls the ordinary
+    /// terminal step [`Self::finish`]: an `acks` instance stores the End in `channel_outbound` (resent on attach), any other buffers
+    /// it, and a turn whose conversation has no row takes the existing no-conversation best-effort path.
+    pub async fn end_recovered(
+        &self,
+        instance_id: &str,
+        turn_id: &str,
+        conversation_ref: &str,
+        error: WireError,
+    ) -> RouteOutcome {
+        self.registry.ensure_instance(instance_id);
+        self.bind_turn(turn_id, instance_id);
+        self.turn_conversations
+            .lock()
+            .unwrap()
+            .insert(turn_id.to_string(), conversation_ref.to_string());
+        self.finish(turn_id, "", Some(error), OutboundRich::default()).await
+    }
+
     /// Drops a turn's recorded Start fields; for turns that ended without a terminal message through the sink.
     pub fn forget_turn(&self, turn_id: &str) {
         self.start_meta.lock().unwrap().remove(turn_id);

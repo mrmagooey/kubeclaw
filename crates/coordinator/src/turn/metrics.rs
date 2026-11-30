@@ -294,6 +294,35 @@ static TURNS: CounterVec = CounterVec::new(
     "Turn executions by kind (inbound, scheduled, task_result, agent_run) and outcome (completed, refused, failed, cancelled, timed_out, aborted).",
     &["kind", "outcome"],
 );
+static TURNS_RECOVERED: CounterVec = CounterVec::new(
+    "kubeclaw_turns_recovered_total",
+    "Durable turn rows settled by restart recovery, by outcome (resumed: a queued inbound turn was run again; interrupted: a running turn was ended; expired: a queued turn was too old or over the queue cap; released: a resumed turn failed a dequeue gate).",
+    &["outcome"],
+);
+static TURN_ROWS_UNFINISHED: Gauge = Gauge::new(
+    "kubeclaw_turn_rows_unfinished",
+    "Durable turn rows that are queued or running (sampled every 15 s).",
+);
+
+/// The closed `outcome` labels of `kubeclaw_turns_recovered_total`.
+pub const RECOVERED_OUTCOMES: &[&str] = &["resumed", "interrupted", "expired", "released"];
+
+/// Counts `n` recovered rows under `outcome` (one of [`RECOVERED_OUTCOMES`]).
+pub fn note_recovered(outcome: &'static str, n: u64) {
+    debug_assert!(RECOVERED_OUTCOMES.contains(&outcome));
+    TURNS_RECOVERED.add(&[outcome], n);
+}
+
+/// The counter's current value (tests assert deltas: the static is process-global).
+pub fn recovered_total(outcome: &str) -> u64 {
+    TURNS_RECOVERED.with(&[outcome]).get()
+}
+
+/// Sets `kubeclaw_turn_rows_unfinished` (the 15 s sampler).
+pub fn set_rows_unfinished(n: i64) {
+    TURN_ROWS_UNFINISHED.set(n as f64);
+}
+
 static TURN_SECONDS: Histogram = Histogram::new(
     "kubeclaw_turn_seconds",
     "Execution time of a turn in seconds, from the start of its execution to its end; time spent queued for its conversation is not included.",
@@ -462,6 +491,11 @@ pub fn set_control(control: &Arc<super::control::TurnControl>) {
 /// Appends the turn, LLM and (when a control is registered and alive) queue families.
 pub fn render(out: &mut String) {
     TURNS.render(out);
+    for o in RECOVERED_OUTCOMES {
+        TURNS_RECOVERED.with(&[o]);
+    }
+    TURNS_RECOVERED.render(out);
+    TURN_ROWS_UNFINISHED.render(out);
     TURN_SECONDS.render(out);
     LLM_REQUESTS.render(out);
     LLM_SECONDS.render(out);

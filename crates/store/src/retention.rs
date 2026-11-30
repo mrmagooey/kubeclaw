@@ -168,3 +168,22 @@ pub async fn prune_agent_runs_batch(
     let next = if taken < limit { None } else { last_at.zip(last_id) };
     Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, next })
 }
+
+/// Deletes up to `limit` `turn` rows that ended more than `older_than` ago (docs/specs/2026-11-30-v2-durable-turns.md T12), oldest
+/// first, served by `turn_ended_retention`. An unfinished row is never deleted. Candidates are locked `FOR UPDATE SKIP LOCKED` and
+/// the DELETE repeats the predicate. The picked set is a MATERIALIZED CTE so the planner cannot re-run the `LIMIT` per row.
+pub async fn prune_turns_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
+    let r = sqlx::query(
+        "WITH picked AS MATERIALIZED ( \
+             SELECT id FROM turn WHERE state = 'ended' AND ended_at < now() - $1 \
+             ORDER BY ended_at, id LIMIT $2 FOR UPDATE SKIP LOCKED) \
+         DELETE FROM turn t USING picked p WHERE t.id = p.id AND t.state = 'ended' AND t.ended_at < now() - $1",
+    )
+    .bind(older_than)
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(r.rows_affected())
+}

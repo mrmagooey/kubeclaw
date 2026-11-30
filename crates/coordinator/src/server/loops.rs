@@ -10,8 +10,12 @@ use crate::task::background::BackgroundJobs;
 
 /// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,
 /// the pruners and the service, lifecycle and task-event workers. Returns the background-job registry that
-/// `serve` shuts down last.
-pub fn spawn_background_loops(wiring: &Wiring, shutdown: &Shutdown) -> Arc<BackgroundJobs> {
+/// `serve` shuts down last, and the `turn_lease` loop's handle (it ends on the shutdown signal; a caller that must release this
+/// process's turn leases awaits it first, so no renewal can re-extend a released lease: docs/specs/2026-11-30-v2-durable-turns.md T9).
+pub fn spawn_background_loops(
+    wiring: &Wiring,
+    shutdown: &Shutdown,
+) -> (Arc<BackgroundJobs>, tokio::task::JoinHandle<()>) {
     let config = &wiring.config;
     let pool = &wiring.pool;
     let deps = &wiring.deps;
@@ -27,6 +31,8 @@ pub fn spawn_background_loops(wiring: &Wiring, shutdown: &Shutdown) -> Arc<Backg
         agent_run_lease = ?deps.background.agent_lease(),
         "agent run instance id"
     );
+    // T5: keeps this process's unfinished `turn` rows leased (every 20 s, 60 s lease); stops on the shutdown signal.
+    let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone());
     // The activity hub's retention sweep (docs/specs/2026-11-27-v2-activity.md section 4.2); stops with the hub.
     turn_control.activity().spawn_sweeper();
     // Picks up rule edits made through another replica or directly in the database.
@@ -87,5 +93,5 @@ pub fn spawn_background_loops(wiring: &Wiring, shutdown: &Shutdown) -> Arc<Backg
         },
         std::time::Duration::from_secs(config.task_event_tick_secs),
     );
-    background_for_shutdown
+    (background_for_shutdown, turn_lease)
 }

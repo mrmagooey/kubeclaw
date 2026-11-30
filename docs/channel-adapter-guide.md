@@ -919,6 +919,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
   | `duplicate_delivery` | this message is a replay of one already handled (a replay the coordinator dropped, or a queued message that turned out to be one) | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
+  | `coordinator_restarted` | the coordinator restarted while this turn was running (it may have partly completed: tools may have run) or while the message was queued for longer than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, so it was not run; the message is user-safe ("send it again if needed"). Not retried by the coordinator | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
   | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
@@ -1063,10 +1064,12 @@ used to be recorded when it started running), so a replay of a queued message is
 shutdown, a revoked credential or a re-link, the key is released; a message the user cancelled while queued keeps its key. Before a turn is admitted, a message lives only in coordinator memory and its
 `idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
 messages with the same keys: a message that had not been admitted runs (at-least-once before start); one
-whose key was recorded is dropped (at-most-once after that; a crash mid-turn loses that turn). Two crash windows are
-accepted and not fixed: (1) a queued message whose key is recorded is released only if the process lives, so a coordinator crash while it waits answers its replay as a duplicate;
-(2) the key is recorded before the user message row is written, so a crash between the two loses the message and its replay is answered as a duplicate. A recovered handler panic after a key is
-recorded also leaves the key recorded. On a graceful stop (you half-close the stream) the coordinator waits up to 10 s for your in-flight inbound messages to be
+whose key was recorded is answered `duplicate_delivery` (at-most-once per key). Since durable turns (migration `0091`) a recorded key
+has a durable turn behind it, written in the same transaction: a QUEUED message survives a coordinator crash and runs after the restart
+(within `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, default 900 s; an older one ends with `coordinator_restarted` and its key stays recorded, so
+the user sends it again), and a turn that was RUNNING when the coordinator died ends with `coordinator_restarted` instead of never ending.
+The End is for the original turn id (see the next list). A recovered handler panic after a key is
+recorded still leaves the key recorded. On a graceful stop (you half-close the stream) the coordinator waits up to 10 s for your in-flight inbound messages to be
 admitted (their Start or refusal End sent) before it detaches the session; the session stays live meanwhile. How a
 replay looks on the wire depends on where the message was, but it is never silent:
 - a replay the coordinator drops on arrival (its key is already recorded, or already running or
@@ -1078,6 +1081,15 @@ replay looks on the wire depends on where the message was, but it is never silen
 - one that was QUEUED (you had already seen its Start) and then turns out to be a replay of a recorded
   key ends with the same `duplicate_delivery` End after its original Start (do not render it), and the
   next queued message starts.
+- **After a coordinator restart, ids you never bound can arrive.** The coordinator settles its durable turn rows before it serves: an End
+  (or a Start and End) can arrive for a `turn_id` that is not bound in the current session, because your session died with the old
+  process: `coordinator_restarted` for a turn that was running, a normal reply for a queued message that was run again, or an End for a
+  schedule or task follow-up that was cut. Treat it like any unsolicited End of its `conversation_ref` (accept an End without its Start,
+  section 7; with `acks`, render it as an unsolicited end, as the strict-binding rule says); never fail on it. A queued message that was
+  run again keeps its ORIGINAL `turn_id`, so a SECOND Start for a `turn_id` is possible (a Start you saw before the crash and the
+  recovered turn's Start): bind it to the same message, do not treat it as a new one. Its Start carries the original `native_message_id` but
+  an EMPTY `idempotency_key` (the coordinator keeps only a hash of the key), so correlate by `turn_id` and `native_message_id`. Without
+  `acks`, an End for the interrupted turn is buffered in coordinator memory until a session attaches; a second restart before that loses it.
 
 A message the user explicitly cancelled while queued is recorded and will not run again. A message
 refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued

@@ -37,6 +37,8 @@ pub const LOOP_NAMES: &[&str] = &[
     "readiness_checker",
     "outbox_sampler",
     "retention",
+    "turn_lease",
+    "turn_recovery",
 ];
 
 /// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled).

@@ -604,6 +604,13 @@ pub struct NewUserRow<'a> {
 /// runs the tombstone routine on the new row: the message is stored already retracted, the caller still gets its id and the
 /// in-flight turn continues. Otherwise it is a plain insert that never takes a conversation lock stronger than the FK's KEY SHARE.
 pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Result<i64> {
+    append_user_row_for_turn(pool, row, None).await
+}
+
+/// [`append_user_row`] for a turn that has a durable `turn` row (docs/specs/2026-11-30-v2-durable-turns.md T12): the row's inbound
+/// payload is nulled in the SAME transaction as the insert, so the text is never kept twice. A `turn_id` with no row (or an already
+/// nulled payload) changes nothing.
+pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn_id: Option<uuid::Uuid>) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(row.content) {
         let mut owned = row.content.clone();
@@ -656,6 +663,9 @@ pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Resu
     if matched {
         tombstone_row(&mut tx, row.instance, conv, id).await?;
         audit_retraction(&mut tx, row.instance, format!("conversation:{conv}"), "message_retracted").await?;
+    }
+    if let Some(turn) = turn_id {
+        crate::turn::null_payload(&mut *tx, turn).await.context("append_user_row: null the turn payload")?;
     }
     tx.commit().await.context("append_user_row: commit")?;
     Ok(id)
@@ -1403,6 +1413,13 @@ async fn erase_core(
     .await
     .context("erase: scrub tasks")?
     .rows_affected();
+
+    // Turn rows (docs/specs/2026-11-30-v2-durable-turns.md T12): lock order conversation, then tasks (above), then turn rows. A row
+    // can hold the inbound text of a still-queued message, so it goes with the conversation; by ref too, for a row whose
+    // conversation_id was never set (the conversation delete below would cascade only the others).
+    crate::turn::delete_for_conversation(&mut tx, instance, conversation_ref, conv)
+        .await
+        .context("erase: delete turn rows")?;
 
     // Schedules: soft cancel (both columns together: schedule_cancel_pair), prompt text cleared, ref overwritten.
     // One statement: lock the rows, then count exactly those this erase moved from live to cancelled.
