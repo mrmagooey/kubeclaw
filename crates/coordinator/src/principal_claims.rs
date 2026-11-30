@@ -195,16 +195,14 @@ async fn conversation_kind_claim(
     if conversation_ref.is_empty() {
         return Ok(CONVERSATION_KIND_GROUP);
     }
-    let kind: Option<Option<i16>> = sqlx::query_scalar(
-        "SELECT kind FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
-    )
-    .bind(instance)
-    .bind(conversation_ref)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        ClaimsMintError::Internal(anyhow::Error::new(e).context("conversation kind lookup failed"))
-    })?;
+    let kind: Option<Option<i16>> =
+        kubeclaw_store::conversation::conversation_kind_by_ref(pool, instance, conversation_ref)
+            .await
+            .map_err(|e| {
+                ClaimsMintError::Internal(
+                    anyhow::Error::new(e).context("conversation kind lookup failed"),
+                )
+            })?;
     Ok(if kind.flatten() == Some(1) {
         CONVERSATION_KIND_DIRECT
     } else {

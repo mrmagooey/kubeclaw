@@ -200,3 +200,77 @@ pub async fn lock_shared_secret_refs(
     tx.commit().await?;
     Ok(refs)
 }
+
+/// For each of `keys`, how many per-user metadata rows it has (`SELECT key, count(*) FROM secret_meta WHERE owner_user_id IS
+/// NOT NULL AND key = ANY($1) GROUP BY key`); keys with none are absent.
+pub async fn per_user_key_counts(
+    db: impl sqlx::PgExecutor<'_>,
+    keys: &[String],
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT key, count(*) FROM secret_meta WHERE owner_user_id IS NOT NULL AND key = ANY($1) GROUP BY key",
+    )
+    .bind(keys)
+    .fetch_all(db)
+    .await
+}
+
+/// The keys of a user's metadata rows (`SELECT key FROM secret_meta WHERE owner_user_id = $1`).
+pub async fn keys_owned_by(
+    db: impl sqlx::PgExecutor<'_>,
+    owner: Uuid,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT key FROM secret_meta WHERE owner_user_id = $1")
+        .bind(owner)
+        .fetch_all(db)
+        .await
+}
+
+/// The owners holding a per-user metadata row for `key`.
+pub async fn owners_of_key(
+    db: impl sqlx::PgExecutor<'_>,
+    key: &str,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT owner_user_id FROM secret_meta WHERE key = $1 AND owner_user_id IS NOT NULL",
+    )
+    .bind(key)
+    .fetch_all(db)
+    .await
+}
+
+/// The reaper's phase (c): up to `limit` per-user keys untouched for `grace_secs` whose owner user or service row is gone,
+/// least recently attempted first.
+pub async fn stray_user_keys(
+    db: impl sqlx::PgExecutor<'_>,
+    limit: i64,
+    grace_secs: f64,
+) -> Result<Vec<(Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT m.owner_user_id, m.key FROM secret_meta m
+           WHERE m.owner_user_id IS NOT NULL
+             AND m.updated_at < now() - make_interval(secs => $2)
+             AND (NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id = m.owner_user_id)
+                  OR NOT EXISTS (SELECT 1 FROM service s WHERE s.id::text = m.key))
+           ORDER BY m.updated_at, m.owner_user_id, m.key
+           LIMIT $1"#,
+    )
+    .bind(limit)
+    .bind(grace_secs)
+    .fetch_all(db)
+    .await
+}
+
+/// Moves a key to the back of the stray sweep (`UPDATE secret_meta SET updated_at = now() WHERE owner_user_id = $1 AND key
+/// = $2`).
+pub async fn touch_user_key(
+    db: impl sqlx::PgExecutor<'_>,
+    owner: Uuid,
+    key: &str,
+) -> Result<sqlx::postgres::PgQueryResult, sqlx::Error> {
+    sqlx::query("UPDATE secret_meta SET updated_at = now() WHERE owner_user_id = $1 AND key = $2")
+        .bind(owner)
+        .bind(key)
+        .execute(db)
+        .await
+}

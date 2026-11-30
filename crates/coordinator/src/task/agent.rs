@@ -810,12 +810,8 @@ async fn complete_attempt(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<O
 async fn attempt_in_tx(deps: &TurnDeps, end: &RunEnd<'_>) -> anyhow::Result<Option<(RunStatus, Option<kubeclaw_store::task::TaskRow>)>> {
     let RunEnd { task_id, profile, run_id, owner, execution, ending, prepared } = *end;
     let mut tx = deps.pool.begin().await?;
-    sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *tx).await?;
-    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *tx).await?;
-    let locked: Option<(String, bool)> = sqlx::query_as("SELECT status, deadline_at > now() FROM task WHERE id = $1 FOR UPDATE")
-        .bind(task_id.0)
-        .fetch_optional(&mut *tx)
-        .await?;
+    kubeclaw_store::task::set_local_attempt_timeouts(&mut tx).await?;
+    let locked: Option<(String, bool)> = kubeclaw_store::task::lock_status_within_deadline(&mut tx, task_id).await?;
     let running = matches!(&locked, Some((task_status, true)) if task_status == "running");
     let (status, preview) = match locked {
         Some(_) if running => (ending.status, ending.preview),

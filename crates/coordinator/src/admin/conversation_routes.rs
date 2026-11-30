@@ -46,13 +46,9 @@ pub async fn list_conversations_route(
     let owner = match q.owner.as_deref() {
         None => OwnerFilter::Any,
         Some("none") => OwnerFilter::None,
-        Some(name) => match sqlx::query_scalar::<_, uuid::Uuid>(
-            r#"SELECT id FROM "user" WHERE username = $1"#,
-        )
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal)?
+        Some(name) => match kubeclaw_store::rbac::user_id_by_username(&state.pool, name)
+            .await
+            .map_err(internal)?
         {
             Some(u) => OwnerFilter::User(u),
             // An unknown owner matches nothing: an empty page, not an error.
@@ -162,9 +158,7 @@ pub async fn set_conversation_owner_route(
 ) -> Result<StatusCode, AdminError> {
     let id = parse_id(&id)?;
     let target: Option<(uuid::Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, kind, status FROM "user" WHERE username = $1"#)
-            .bind(&body.username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_kind_status_by_username(&state.pool, &body.username)
             .await
             .map_err(internal)?;
     let Some((owner, kind, status)) = target else {

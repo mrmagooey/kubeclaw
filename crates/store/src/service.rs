@@ -352,3 +352,54 @@ pub async fn user_service_name_exists(pool: &PgPool, name: &str) -> anyhow::Resu
     .fetch_one(pool)
     .await?)
 }
+
+/// The names of the operator services (`SELECT name FROM service WHERE owner_user_id IS NULL`).
+pub async fn operator_service_names(
+    db: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
+        .fetch_all(db)
+        .await
+}
+
+/// The ids of the services a user owns (`SELECT id FROM service WHERE owner_user_id = $1`).
+pub async fn service_ids_owned_by(
+    db: impl sqlx::PgExecutor<'_>,
+    owner: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM service WHERE owner_user_id = $1")
+        .bind(owner)
+        .fetch_all(db)
+        .await
+}
+
+/// The reaper's phase (a): up to `limit` `deleting` services, least recently attempted first.
+pub async fn deleting_service_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM service WHERE status = 'deleting' ORDER BY updated_at, id LIMIT $1",
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}
+
+/// The reaper's phase (b): up to `limit` per-user services (not `deleting`) whose owner user no longer exists, least
+/// recently attempted first.
+pub async fn orphaned_service_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    limit: i64,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"SELECT s.id FROM service s
+           WHERE s.owner_user_id IS NOT NULL AND s.status <> 'deleting'
+             AND NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id = s.owner_user_id)
+           ORDER BY s.updated_at, s.id
+           LIMIT $1"#,
+    )
+    .bind(limit)
+    .fetch_all(db)
+    .await
+}

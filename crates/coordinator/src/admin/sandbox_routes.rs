@@ -488,8 +488,7 @@ pub async fn put_sandbox_route(
     precheck_sandbox(&body)?;
     let has_credentials = body.get("credentials").and_then(|c| c.as_array()).is_some_and(|c| !c.is_empty());
     let service_names: std::collections::HashSet<String> = if has_credentials {
-        sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
-            .fetch_all(&state.pool)
+        kubeclaw_store::service::operator_service_names(&state.pool)
             .await
             .map_err(|_| AdminError::internal())?
             .into_iter()

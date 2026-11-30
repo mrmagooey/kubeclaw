@@ -464,6 +464,74 @@ pub async fn insert_notice_audit(
     Ok(())
 }
 
+/// A scheduler deny row: `(principal, 'invoke', resource, 'deny', reason, now())`, no via.
+pub async fn insert_schedule_deny_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: Uuid,
+    resource: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
+        VALUES ($1, 'invoke', $2, 'deny', $3, now())
+        "#,
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(reason)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A tool-output-rule row: `(principal, 'invoke', resource, verdict, reason, via 'tool_output_rules', agent_run_id,
+/// now())`.
+pub async fn insert_tool_output_rule_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: Option<Uuid>,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    agent_run: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, agent_run_id, created_at) \
+         VALUES ($1, 'invoke', $2, $3, $4, 'tool_output_rules', $5, now())",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(verdict)
+    .bind(reason)
+    .bind(agent_run)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A turn-cancel row: `(principal, resource, verb, 'allow', reason, turn_id)`; `created_at` takes the column default.
+pub async fn insert_turn_cancel_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: Option<Uuid>,
+    resource: &str,
+    verb: &str,
+    reason: &str,
+    turn_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \
+         VALUES ($1, $2, $3, 'allow', $4, $5)",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(verb)
+    .bind(reason)
+    .bind(turn_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod scrub_tests {
     use super::scrub_audit_text;

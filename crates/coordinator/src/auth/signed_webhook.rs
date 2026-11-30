@@ -408,16 +408,13 @@ async fn load_signed_webhook_config(
     pool: &sqlx::PgPool,
     instance_id: &str,
 ) -> Result<(VerificationConfig, String, String), SignedWebhookReject> {
-    let row: (Option<serde_json::Value>, Option<String>, Option<String>) = sqlx::query_as(
-        "SELECT m.verification_config, i.verification_credential, i.verification_namespace \
-         FROM channel_instance i JOIN channel_manifest m ON m.type = i.type \
-         WHERE i.id = $1",
-    )
-    .bind(instance_id)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| SignedWebhookReject::ConfigInvalid(e.to_string()))?
-    .ok_or_else(|| SignedWebhookReject::ConfigInvalid("no channel_manifest row".to_string()))?;
+    let row: (Option<serde_json::Value>, Option<String>, Option<String>) =
+        kubeclaw_store::registry::signed_webhook_config(pool, instance_id)
+            .await
+            .map_err(|e| SignedWebhookReject::ConfigInvalid(e.to_string()))?
+            .ok_or_else(|| {
+                SignedWebhookReject::ConfigInvalid("no channel_manifest row".to_string())
+            })?;
 
     let (config_json, credential, namespace) = row;
     // R-SW7: a channel type can be flipped to `signed_webhook` while an

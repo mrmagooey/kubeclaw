@@ -33,12 +33,7 @@ pub fn notice_text(outcome: NoticeOutcome, name: &str, host: &str) -> String {
 }
 
 async fn channel_exists(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(kubeclaw_store::registry::channel_instance_exists(pool, id).await?)
 }
 
 fn origin(svc: &ServiceRow) -> Option<(&str, &str)> {

@@ -34,13 +34,7 @@ pub(crate) struct UserSummary {
     pub(crate) status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-pub(crate) type UserRow = (
-    uuid::Uuid,
-    String,
-    String,
-    Option<chrono::DateTime<chrono::Utc>>,
-    chrono::DateTime<chrono::Utc>,
-);
+pub(crate) type UserRow = kubeclaw_store::rbac::UserRow;
 
 impl UserSummary {
     pub(crate) fn from_row((id, username, status, created_at, changed): UserRow) -> Self {
@@ -55,11 +49,7 @@ impl UserSummary {
 }
 
 async fn load_user(state: &AdminState, username: &str) -> Result<UserSummary, AdminError> {
-    let row: Option<UserRow> = sqlx::query_as(
-        r#"SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1"#,
-    )
-    .bind(username)
-    .fetch_optional(&state.pool)
+    let row: Option<UserRow> = kubeclaw_store::rbac::user_row_by_username(&state.pool, username)
     .await
     .map_err(|_| AdminError::internal())?;
     row.map(UserSummary::from_row).ok_or_else(|| {
@@ -132,9 +122,7 @@ pub async fn set_password_route(
     AdminJson(body): AdminJson<SetPasswordRequest>,
 ) -> Result<Json<UserSummary>, AdminError> {
     let target_id: Option<uuid::Uuid> =
-        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-            .bind(&username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_by_username(&state.pool, &username)
             .await
             .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let Some(target_id) = target_id else {
@@ -234,9 +222,7 @@ async fn set_user_status_route(
     let action_name = action.name();
 
     let target_id: Option<uuid::Uuid> =
-        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-            .bind(&username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_by_username(&state.pool, &username)
             .await
             .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let Some(target_id) = target_id else {
@@ -398,9 +384,7 @@ pub async fn erase_user_route(
     use kubeclaw_store::principal_erase::{erase_principal_rows, PrincipalEraseError};
 
     let row: Option<(uuid::Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, status, kind FROM "user" WHERE username = $1"#)
-            .bind(&username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_status_kind_by_username(&state.pool, &username)
             .await
             .map_err(erase_internal)?;
     let Some((target, status, kind)) = row else {
@@ -456,9 +440,7 @@ pub async fn erase_user_route(
     let by = Canceller::Admin(principal);
     state.turns.cancel_principal(target_id, by.clone());
     let running: Vec<uuid::Uuid> =
-        sqlx::query_scalar("SELECT id FROM task WHERE principal = $1 AND status = 'running'")
-            .bind(target)
-            .fetch_all(&state.pool)
+        kubeclaw_store::task::running_task_ids_of_principal(&state.pool, target)
             .await
             .map_err(erase_internal)?;
     for id in running {
@@ -527,9 +509,7 @@ pub async fn erase_user_route(
         writer: state.secret_writer.clone(),
     };
     let services: Vec<uuid::Uuid> =
-        sqlx::query_scalar("SELECT id FROM service WHERE owner_user_id = $1")
-            .bind(target)
-            .fetch_all(&state.pool)
+        kubeclaw_store::service::service_ids_owned_by(&state.pool, target)
             .await
             .map_err(erase_internal)?;
     let mut services_removed = 0u64;
@@ -543,9 +523,7 @@ pub async fn erase_user_route(
     // Any remaining per-user key (a template's per-user value, an orphan): backend value first, metadata after, so a
     // backend failure keeps the metadata row and a re-run finds the key again.
     let strays: Vec<String> =
-        sqlx::query_scalar("SELECT key FROM secret_meta WHERE owner_user_id = $1")
-            .bind(target)
-            .fetch_all(&state.pool)
+        kubeclaw_store::secret_meta::keys_owned_by(&state.pool, target)
             .await
             .map_err(erase_internal)?;
     let mut secrets_removed = 0u64;

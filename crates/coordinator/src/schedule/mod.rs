@@ -520,10 +520,7 @@ async fn prepare_fire(
     // grants, never `user.status` -- this task checks status explicitly
     // because nothing else in the call graph does.
     let active: Option<bool> =
-        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
-            .bind(row.principal.0)
-            .fetch_optional(&deps.pool)
-            .await?;
+        kubeclaw_store::rbac::user_is_active(&deps.pool, row.principal.0).await?;
     match active {
         Some(true) => {}
         Some(false) => {
@@ -544,10 +541,7 @@ async fn prepare_fire(
     // so a deleted channel instance's stale ceiling grants would otherwise
     // let `authorize()` say `Allow`.
     let channel_exists: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
-            .bind(&row.channel_instance)
-            .fetch_one(&deps.pool)
-            .await?;
+        kubeclaw_store::registry::channel_instance_exists(&deps.pool, &row.channel_instance).await?;
     if !channel_exists {
         return deny(deps, row, "channel instance was deleted")
             .await
@@ -684,16 +678,12 @@ async fn deny(deps: &TurnDeps, row: &ScheduleRow, reason: &str) -> anyhow::Resul
     {
         return Ok(FireOutcome::SkippedCancelled);
     }
-    sqlx::query(
-        r#"
-        INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
-        VALUES ($1, 'invoke', $2, 'deny', $3, now())
-        "#,
+    kubeclaw_store::audit::insert_schedule_deny_audit(
+        &deps.pool,
+        row.principal.0,
+        &format!("schedule:{}", row.id.0),
+        reason,
     )
-    .bind(row.principal.0)
-    .bind(format!("schedule:{}", row.id.0))
-    .bind(reason)
-    .execute(&deps.pool)
     .await?;
 
     Ok(FireOutcome::Denied(reason.to_string()))

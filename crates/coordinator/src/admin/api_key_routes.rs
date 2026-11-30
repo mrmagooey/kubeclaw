@@ -44,9 +44,7 @@ async fn authorize(
     verb: Verb,
 ) -> Result<Target, AdminError> {
     let target: Option<(Uuid, String)> =
-        sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
-            .bind(username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_kind_by_username(&state.pool, username)
             .await
             .map_err(|_| AdminError::internal())?;
     let is_self = target.as_ref().is_some_and(|(id, _)| *id == caller.0);
@@ -162,9 +160,7 @@ pub async fn create_api_key_route(
             "an approvals key can only be created by its own user",
         ));
     }
-    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1"#)
-        .bind(t.user_id)
-        .fetch_optional(&state.pool)
+    let status: Option<String> = kubeclaw_store::rbac::user_status_by_id(&state.pool, t.user_id)
         .await
         .map_err(|_| AdminError::internal())?;
     if status.as_deref() == Some("pending") {

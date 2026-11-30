@@ -249,9 +249,7 @@ async fn refuse_unregistered_uses(
         return Ok(());
     }
     let found: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM capability_manifest WHERE name = ANY($1)")
-            .bind(&uses.capabilities)
-            .fetch_all(pool)
+        kubeclaw_store::registry::existing_capability_names(pool, &uses.capabilities)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "uses.capabilities existence check failed");
@@ -279,8 +277,7 @@ async fn operator_service_names(
     pool: &sqlx::PgPool,
 ) -> Result<std::collections::HashSet<String>, AdminError> {
     let names: Vec<String> =
-        sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
-            .fetch_all(pool)
+        kubeclaw_store::service::operator_service_names(pool)
             .await
             .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(names.into_iter().collect())
@@ -1252,14 +1249,8 @@ pub async fn put_channel_route(
 /// Best-effort (a failed read only traces): every role bound to an instance of `type_` that the (now attested) ceiling
 /// cuts, as `"<instance>: <verb> <resource>"`.
 async fn attested_flip_warnings(pool: &sqlx::PgPool, type_: &str) -> Vec<String> {
-    let rows: Result<Vec<(String, String)>, _> = sqlx::query_as(
-        "SELECT ci.id, r.name FROM channel_instance ci \
-         JOIN role_binding rb ON rb.subject_kind = 'channel_instance' AND rb.subject_id = ci.id \
-         JOIN role r ON r.id = rb.role_id WHERE ci.type = $1 ORDER BY ci.id, r.name",
-    )
-    .bind(type_)
-    .fetch_all(pool)
-    .await;
+    let rows: Result<Vec<(String, String)>, _> =
+        kubeclaw_store::registry::channel_instance_roles_of_type(pool, type_).await;
     let rows = match rows {
         Ok(r) => r,
         Err(e) => {

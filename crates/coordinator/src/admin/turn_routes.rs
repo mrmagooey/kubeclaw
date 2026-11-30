@@ -57,9 +57,7 @@ pub async fn list_turns_route(
     let mut turns = state.turns.snapshot();
     if let Some(username) = &q.user {
         let id: Option<uuid::Uuid> =
-            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(&state.pool)
+            kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
         let id = id.ok_or_else(|| {
@@ -68,15 +66,11 @@ pub async fn list_turns_route(
         turns.retain(|t| t.principal.0 == id);
     }
     let ids: Vec<uuid::Uuid> = turns.iter().map(|t| t.principal.0).collect();
-    let names: HashMap<uuid::Uuid, String> = sqlx::query_as::<_, (uuid::Uuid, String)>(
-        r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#,
-    )
-    .bind(&ids)
-    .fetch_all(&state.pool)
-    .await
-    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
-    .into_iter()
-    .collect();
+    let names: HashMap<uuid::Uuid, String> = kubeclaw_store::rbac::usernames_by_ids(&state.pool, &ids)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?
+        .into_iter()
+        .collect();
     let rows: Vec<(Vec<String>, serde_json::Value)> = turns
         .iter()
         .map(|t| {
@@ -117,9 +111,7 @@ pub async fn get_turn_route(
         .find(|t| t.turn_id == turn_id)
         .ok_or_else(|| AdminError::not_found(format!("no turn with id `{turn_id}`")))?;
     let username: Option<String> =
-        sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
-            .bind(turn.principal.0)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::username_by_id(&state.pool, turn.principal.0)
             .await
             .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     Ok(Json(turn_json(&turn, username.as_ref())))

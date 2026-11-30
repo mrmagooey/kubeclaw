@@ -135,3 +135,9 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod source_scan;
+
+#[cfg(test)]
+mod sql_boundary_tests;

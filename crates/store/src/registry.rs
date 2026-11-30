@@ -1805,3 +1805,137 @@ pub async fn load_acks_flags(db: impl sqlx::PgExecutor<'_>) -> anyhow::Result<Ve
         .fetch_all(db)
         .await?)
 }
+
+// Reads moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md S2/S6): SQL verbatim, the raw
+// `sqlx::Error` returned so each call site keeps its own error mapping.
+
+/// `SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)`.
+pub async fn channel_instance_exists(
+    db: impl sqlx::PgExecutor<'_>,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
+/// The instance's `credential_ref` (the stored SHA-256 hex digest): outer `None` when the instance does not exist, inner
+/// `None` when it has no credential.
+pub async fn channel_instance_credential_ref(
+    db: impl sqlx::PgExecutor<'_>,
+    id: &str,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// The signed-webhook inputs of an instance: `(manifest verification_config, instance verification_credential, instance
+/// verification_namespace)`, joined through `channel_instance.type`; `None` when there is no such instance or manifest.
+pub async fn signed_webhook_config(
+    db: impl sqlx::PgExecutor<'_>,
+    instance_id: &str,
+) -> Result<Option<(Option<serde_json::Value>, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.verification_config, i.verification_credential, i.verification_namespace \
+         FROM channel_instance i JOIN channel_manifest m ON m.type = i.type \
+         WHERE i.id = $1",
+    )
+    .bind(instance_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// `(manifest verification, instance ceiling_role)` of an instance, joined through `channel_instance.type`.
+pub async fn channel_verification_and_ceiling_role(
+    db: impl sqlx::PgExecutor<'_>,
+    instance_id: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cm.verification, ci.ceiling_role FROM channel_instance ci \
+         JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
+    )
+    .bind(instance_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// `(instance id, role name)` for every role bound to an instance of channel type `type_`, ordered by instance then role.
+pub async fn channel_instance_roles_of_type(
+    db: impl sqlx::PgExecutor<'_>,
+    type_: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ci.id, r.name FROM channel_instance ci \
+         JOIN role_binding rb ON rb.subject_kind = 'channel_instance' AND rb.subject_id = ci.id \
+         JOIN role r ON r.id = rb.role_id WHERE ci.type = $1 ORDER BY ci.id, r.name",
+    )
+    .bind(type_)
+    .fetch_all(db)
+    .await
+}
+
+/// Which of `names` are registered capabilities (`SELECT name FROM capability_manifest WHERE name = ANY($1)`).
+pub async fn existing_capability_names(
+    db: impl sqlx::PgExecutor<'_>,
+    names: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM capability_manifest WHERE name = ANY($1)")
+        .bind(names)
+        .fetch_all(db)
+        .await
+}
+
+/// One `tool_manifest` row as the coordinator's `load_all_tool_manifests` selects it (JSONB columns cast to text). A
+/// struct, not a tuple: the columns are past sqlx's 16-tuple limit.
+#[derive(sqlx::FromRow)]
+pub struct ToolManifestSqlRow {
+    pub name: String,
+    pub image: String,
+    pub description: String,
+    pub schema_text: String,
+    pub credentials: Vec<String>,
+    pub resources_text: String,
+    pub timeout_seconds: i32,
+    pub needs_workspace: bool,
+    pub uses_text: String,
+    pub identity_claims_text: Option<String>,
+    pub background_text: Option<String>,
+    pub user_services: bool,
+    pub gates_text: String,
+    pub scratch_mib: Option<i32>,
+    pub run_as_text: Option<String>,
+    pub shm_mib: Option<i32>,
+    pub exec_text: Option<String>,
+    pub volumes_text: Option<String>,
+}
+
+/// Every `tool_manifest` row, JSONB columns fetched cast to `::text` (the coordinator parses them with `serde_json`).
+pub async fn load_tool_manifest_sql_rows(
+    db: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<ToolManifestSqlRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT name, image, description, args_json_schema::text AS schema_text, credentials,
+                  resources::text AS resources_text, timeout_seconds, needs_workspace, uses::text AS uses_text,
+                  identity_claims::text AS identity_claims_text,
+                  -- the background pair is folded for the same reason as run_as below.
+                  (CASE WHEN background_deadline_seconds IS NULL THEN NULL
+                        ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds,
+                                                'reporting', background_reporting) END)::text AS background_text,
+                  user_services,
+                  -- requires_approval and parallel_safe are folded into one value for the same reason (the tuple would pass 16).
+                  jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe)::text AS gates_text,
+                  scratch_mib,
+                  -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
+                  (CASE WHEN run_as_uid IS NULL THEN NULL
+                        ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text AS run_as_text,
+                  shm_mib,
+                  exec::text AS exec_text,
+                  volumes::text AS volumes_text
+           FROM tool_manifest"#,
+    )
+    .fetch_all(db)
+    .await
+}

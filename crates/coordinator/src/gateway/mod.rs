@@ -901,9 +901,7 @@ pub(crate) async fn admit_session(
         }
         DelegationMode::Service => {
             let row: Option<(String, String, i32)> =
-                sqlx::query_as(r#"SELECT kind, status, token_epoch FROM "user" WHERE id = $1"#)
-                    .bind(principal.0)
-                    .fetch_optional(&state.pool)
+                kubeclaw_store::rbac::user_kind_status_token_epoch(&state.pool, principal.0)
                     .await
                     .map_err(|e| internal("gateway mode check failed")(e.into()))?;
             let Some((kind, status, token_epoch)) = row else {

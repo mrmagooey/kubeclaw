@@ -92,9 +92,7 @@ pub async fn list_tasks_route(
     let filter = match &q.user {
         Some(username) => {
             let id: Option<uuid::Uuid> =
-                sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                    .bind(username)
-                    .fetch_optional(&state.pool)
+                kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                     .await
                     .map_err(internal)?;
             Some(PrincipalId(id.ok_or_else(|| {
@@ -121,9 +119,7 @@ pub async fn get_task_route(
         .map_err(internal)?
         .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
     let username: Option<String> =
-        sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
-            .bind(row.principal.0)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::username_by_id(&state.pool, row.principal.0)
             .await
             .map_err(internal)?;
     let mut v = task_json(&TaskRow {

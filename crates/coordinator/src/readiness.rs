@@ -98,8 +98,7 @@ pub fn spawn_checker(
             loop {
                 tick.tick().await;
                 let ping =
-                    tokio::time::timeout(CHECK_TIMEOUT, sqlx::query("SELECT 1").execute(&pool))
-                        .await;
+                    tokio::time::timeout(CHECK_TIMEOUT, kubeclaw_store::db::ping(&pool)).await;
                 let error = match &ping {
                     Ok(Ok(_)) => None,
                     Ok(Err(e)) => Some(e.to_string()),

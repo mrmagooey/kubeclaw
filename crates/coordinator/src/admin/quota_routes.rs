@@ -68,9 +68,7 @@ async fn resolve_subject(
 ) -> Result<BucketSubject, AdminError> {
     if let Some(username) = &wire.user {
         let id: Option<uuid::Uuid> =
-            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(pool)
+            kubeclaw_store::rbac::user_id_by_username(pool, username)
                 .await
                 .map_err(|_| AdminError::internal())?;
         let id = id.ok_or_else(|| {

@@ -100,10 +100,7 @@ pub async fn admit_with(
         ProvisionOutcome::Resolved(p, how) => (p, how),
     };
     // Exact-match on the three known values; anything else (unknown status, vanished row) is a refusal, never an admission.
-    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1"#)
-        .bind(principal.0)
-        .fetch_optional(pool)
-        .await?;
+    let status: Option<String> = kubeclaw_store::rbac::user_status_by_id(pool, principal.0).await?;
     match status.as_deref() {
         Some("active") => Ok(Admission::Admitted(principal)),
         Some("pending") => {

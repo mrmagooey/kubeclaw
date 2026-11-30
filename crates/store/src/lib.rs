@@ -1,3 +1,14 @@
+//! KubeClaw v2 persistence: the schema (`migrations/`) and every SQL statement production code runs against it.
+//!
+//! **Production SQL lives in kubeclaw-store.** The coordinator (`crates/coordinator/src`) and the policy engine
+//! (`crates/policy/src`) never run SQL themselves: they call a function of this crate, one module per table family
+//! (`quota`, `authz_grants`, `rbac` for the user table, `registry`, `task`, ...). A transaction owned by one caller
+//! moves here whole behind one function; a transaction that mixes coordinator logic with SQL keeps its owner and calls
+//! store functions taking `&mut PgConnection`. Tests (integration test files and `#[cfg(test)]` modules) may still use
+//! SQL directly for setup and assertions. Functions moved here return the raw `sqlx::Error` (not `anyhow`) where the
+//! caller maps specific errors, so call-site error mapping stays unchanged. The guard is the coordinator test
+//! `sql_boundary_tests::production_sql_lives_in_the_store` (spec `docs/specs/2026-11-30-v2-store-boundary.md` S5).
+
 mod ids;
 mod seed;
 mod text;
@@ -10,10 +21,14 @@ pub mod approval_request;
 pub mod attachment;
 pub mod attachment_handle;
 pub mod audit;
+pub mod authz_grants;
 pub mod capability;
 pub mod capability_health;
 pub mod channel_outbound;
 pub mod conversation;
+pub mod db;
+#[doc(hidden)]
+pub mod fixture;
 pub mod hook_config;
 pub mod hook_names;
 pub mod hook_notice;
@@ -24,6 +39,7 @@ pub mod link_code;
 pub mod outbox_backlog;
 pub mod output;
 pub mod principal_erase;
+pub mod quota;
 pub mod rbac;
 pub mod roster;
 pub mod sandbox;

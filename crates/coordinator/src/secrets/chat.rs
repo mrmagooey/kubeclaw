@@ -431,12 +431,7 @@ pub(crate) async fn user_is_enabled_human(pool: &PgPool, id: Uuid) -> anyhow::Re
     if id == kubeclaw_store::ANONYMOUS_PRINCIPAL {
         return Ok(false);
     }
-    Ok(sqlx::query_scalar(
-        r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND status = 'active' AND kind = 'human')"#,
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await?)
+    Ok(kubeclaw_store::rbac::user_is_active_human(pool, id).await?)
 }
 
 struct Ctx<'a> {

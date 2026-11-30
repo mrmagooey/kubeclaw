@@ -1,0 +1,103 @@
+//! The policy engine's loaders (`kubeclaw_policy::SqlPolicyEngine`, `crates/policy/src/sql.rs`): the grant rows
+//! `authorize()` and `effective_grants()` compose. Each function is one statement and returns the raw row shape; the
+//! policy crate maps `(verb, resource)` rows into its `PermissionSet` and owns every decision.
+
+use sqlx::PgPool;
+
+/// `(verb, resource)` rows of `role_permission`.
+pub type GrantRow = (String, String);
+
+/// grants(user) ∪ grants(user's groups): every permission of a role bound to the user (`subject_kind = 'user'`) or to
+/// any group the user is a member of. `principal_id` is the user id as text (bound as text and cast to uuid for the
+/// membership lookup). The user's status is not consulted.
+pub async fn user_and_group_grants(
+    pool: &PgPool,
+    principal_id: &str,
+) -> anyhow::Result<Vec<GrantRow>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+            WITH user_groups AS (
+                SELECT group_id::text AS gid
+                FROM group_member
+                WHERE user_id = $1::uuid
+            )
+            SELECT rp.verb, rp.resource
+            FROM role_permission rp
+            JOIN role_binding rb ON rb.role_id = rp.role_id
+            WHERE (rb.subject_kind = 'user' AND rb.subject_id = $1)
+               OR (rb.subject_kind = 'group' AND rb.subject_id IN (SELECT gid FROM user_groups))
+            "#,
+    )
+    .bind(principal_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// The `channel_manifest.verification` of the instance's type: `None` when no manifest row joins to the instance (an
+/// unknown instance id).
+pub async fn channel_verification(
+    pool: &PgPool,
+    channel_id: &str,
+) -> anyhow::Result<Option<String>> {
+    sqlx::query_scalar(
+        r#"
+            SELECT cm.verification
+            FROM channel_instance ci
+            JOIN channel_manifest cm ON cm.type = ci.type
+            WHERE ci.id = $1
+            "#,
+    )
+    .bind(channel_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(Into::into)
+}
+
+/// The instance's own `ceiling_role` column: outer `None` for an unknown instance, inner `None` when unset.
+pub async fn channel_ceiling_role_override(
+    pool: &PgPool,
+    channel_id: &str,
+) -> anyhow::Result<Option<Option<String>>> {
+    let role: Option<Option<String>> =
+        sqlx::query_scalar("SELECT ceiling_role FROM channel_instance WHERE id = $1")
+            .bind(channel_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(role)
+}
+
+/// The permissions of the role named `role`, read by name (never via `role_binding`). Empty for an unknown role.
+pub async fn named_role_permissions(pool: &PgPool, role: &str) -> anyhow::Result<Vec<GrantRow>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+            SELECT rp.verb, rp.resource
+            FROM role_permission rp
+            JOIN role r ON r.id = rp.role_id
+            WHERE r.name = $1
+            "#,
+    )
+    .bind(role)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// ceiling(channel_instance): every permission of a role bound to the instance (`subject_kind = 'channel_instance'`).
+pub async fn channel_ceiling_grants(
+    pool: &PgPool,
+    channel_id: &str,
+) -> anyhow::Result<Vec<GrantRow>> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        r#"
+            SELECT rp.verb, rp.resource
+            FROM role_permission rp
+            JOIN role_binding rb ON rb.role_id = rp.role_id
+            WHERE rb.subject_kind = 'channel_instance' AND rb.subject_id = $1
+            "#,
+    )
+    .bind(channel_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 const ALLOWED: [&str; 3] = [
     "crates/store/src/registry.rs",
-    "crates/coordinator/src/bin/kubeclaw-coordinator.rs",
+    "crates/store/src/fixture.rs",
     "crates/coordinator/src/gateway/mod.rs",
 ];
 

@@ -111,13 +111,8 @@ pub(crate) async fn ceiling_cap_warnings(
     if subject_kind != "channel_instance" {
         return Ok((Vec::new(), None));
     }
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT cm.verification, ci.ceiling_role FROM channel_instance ci \
-         JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
-    )
-    .bind(subject)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(String, Option<String>)> =
+        kubeclaw_store::registry::channel_verification_and_ceiling_role(pool, subject).await?;
     let (verification, override_role) = match row {
         Some((v, o)) => (Some(v), o),
         None => (None, None),
@@ -159,9 +154,7 @@ async fn user_id_of(pool: &sqlx::PgPool, subject_kind: &str, subject: &str) -> O
     if subject_kind != "user" {
         return None;
     }
-    sqlx::query_scalar::<_, uuid::Uuid>(r#"SELECT id FROM "user" WHERE username = $1"#)
-        .bind(subject)
-        .fetch_optional(pool)
+    kubeclaw_store::rbac::user_id_by_username(pool, subject)
         .await
         .ok()
         .flatten()
@@ -382,11 +375,7 @@ async fn render_bindings(
         .filter_map(|b| b.subject_id.parse().ok())
         .collect();
     let names: std::collections::HashMap<uuid::Uuid, String> =
-        sqlx::query_as::<_, (uuid::Uuid, String)>(
-            r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#,
-        )
-        .bind(&ids)
-        .fetch_all(pool)
+        kubeclaw_store::rbac::usernames_by_ids(pool, &ids)
         .await
         .map_err(|_| AdminError::internal())?
         .into_iter()

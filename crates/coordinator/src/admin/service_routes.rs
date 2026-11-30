@@ -73,25 +73,17 @@ fn render_url(host: &str, port: i32, path_prefix: &str) -> String {
 async fn views_of(pool: &PgPool, rows: Vec<ServiceRow>) -> Result<Vec<ServiceView>, AdminError> {
     let fail = |_| StatusCode::INTERNAL_SERVER_ERROR;
     let owners: Vec<Uuid> = rows.iter().filter_map(|r| r.owner_user_id).collect();
-    let names: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
-        r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#,
-    )
-    .bind(&owners)
-    .fetch_all(pool)
-    .await
-    .map_err(fail)?
-    .into_iter()
-    .collect();
+    let names: HashMap<Uuid, String> = kubeclaw_store::rbac::usernames_by_ids(pool, &owners)
+        .await
+        .map_err(fail)?
+        .into_iter()
+        .collect();
     let service_ids: Vec<String> = rows.iter().map(|r| r.id.to_string()).collect();
-    let keys: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
-        "SELECT key, count(*) FROM secret_meta WHERE owner_user_id IS NOT NULL AND key = ANY($1) GROUP BY key",
-    )
-    .bind(&service_ids)
-    .fetch_all(pool)
-    .await
-    .map_err(fail)?
-    .into_iter()
-    .collect();
+    let keys: HashMap<String, i64> = kubeclaw_store::secret_meta::per_user_key_counts(pool, &service_ids)
+        .await
+        .map_err(fail)?
+        .into_iter()
+        .collect();
     Ok(rows
         .into_iter()
         .map(|r| ServiceView {
@@ -271,9 +263,7 @@ pub async fn list_services_route(
     let owner_filter: Option<Option<Uuid>> = if q.operator {
         Some(None)
     } else if let Some(username) = &q.user {
-        let id: Option<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-            .bind(username)
-            .fetch_optional(&state.pool)
+        let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
             .await
             .map_err(|_| internal())?;
         Some(Some(id.ok_or_else(|| {
