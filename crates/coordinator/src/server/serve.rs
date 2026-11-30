@@ -47,6 +47,9 @@ const GRPC_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// RST/FIN ever delivered).
 const GRPC_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long the end of `serve` waits for the `turn_lease` loop to stop before releasing the leases anyway.
+const TURN_LEASE_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The address each listener bound, published by [`serve`] right after the bind when a caller passes a sender.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -152,7 +155,23 @@ pub async fn serve(
     ));
 
     // `_turn_lease_loop` resolves once the `turn_lease` loop has stopped on shutdown; recovery's `release_leases` (T9) awaits it.
-    let (background_for_shutdown, _turn_lease_loop) = spawn_background_loops(&wiring, &shutdown);
+    let (background_for_shutdown, turn_lease_loop) = spawn_background_loops(&wiring, &shutdown);
+    // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
+    // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
+    // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
+    // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
+    let recovery = crate::turn::recovery::Recovery {
+        deps: deps.clone(),
+        sink: wiring.sink.clone(),
+        max_age: std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
+    };
+    match crate::turn::recovery::recover_pass(&recovery).await {
+        Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
+        Ok(_) => {}
+        // Not fatal: the 30 s loop retries, and the lazy heal still covers an orphan `tool_use`.
+        Err(e) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
+    }
+    let _turn_recovery_loop = crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in
     // `build_wiring`) has its own `SqlPolicyEngine` handle (a thin wrapper over a cloned `PgPool`, cheap to build a second of)
     // rather than sharing `deps.policy`'s: that field's declared type (`Arc<dyn PolicyEngine + Send + Sync>`, see
@@ -260,6 +279,17 @@ pub async fn serve(
     // L11: the background subagent runs are stopped without a write, then this process's leases are released, so the next process
     // recovers their rows on its first pass instead of one lease later.
     background_for_shutdown.shutdown_agents(pool).await;
+    // T9: hand this process's unfinished turn rows over at once, so the next process's startup recovery ends them `interrupted` and sends
+    // their Ends immediately instead of one lease later. The `turn_lease` loop stops on the shutdown signal; awaiting its handle (briefly)
+    // guarantees no later renewal re-extends a released lease. This runs only when `serve` reaches its end: an early return above (a gRPC
+    // server error) skips it, and the rows then lapse after one lease (60 s) and are recovered the same way.
+    if tokio::time::timeout(TURN_LEASE_STOP_WAIT, turn_lease_loop).await.is_err() {
+        tracing::warn!("the turn_lease loop did not stop in time; releasing the turn leases anyway");
+    }
+    match kubeclaw_store::turn::release_leases(pool, deps.background.instance_id()).await {
+        Ok(n) => tracing::info!(rows = n, "released this process's turn leases"),
+        Err(e) => tracing::warn!(error = %e, "releasing the turn leases failed; they lapse after one lease"),
+    }
     Ok(())
 }
 

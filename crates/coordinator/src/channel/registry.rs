@@ -584,6 +584,17 @@ impl ConnectionRegistry {
             .0
     }
 
+    /// Creates the (empty, never attached) entry for `instance_id` when there is none, so a frame routed to it BEFORE its adapter's first
+    /// attach in this process is buffered for that attach instead of being refused as `UnknownInstance`. Restart recovery needs it: the
+    /// Ends of the previous process's turns are routed at startup, before any adapter has reconnected. An existing entry is untouched.
+    pub fn ensure_instance(&self, instance_id: &str) {
+        self.instances
+            .lock()
+            .unwrap()
+            .entry(instance_id.to_string())
+            .or_insert_with(|| InstanceState::new(Features::default()));
+    }
+
     /// `attach`, also returning the new session's id so replies can be pinned to it.
     pub fn attach_session(
         &self,

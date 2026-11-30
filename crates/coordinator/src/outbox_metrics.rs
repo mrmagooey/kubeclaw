@@ -102,6 +102,11 @@ pub async fn sample_once(pool: &PgPool) -> Vec<(&'static str, String)> {
             Err(e) => failed.push((name, e.to_string())),
         }
     }
+    // T13: the unfinished durable turn rows ride this sampler (a bounded count over the partial index).
+    match s::turn::count_unfinished(pool).await {
+        Ok(n) => crate::turn::metrics::set_rows_unfinished(n),
+        Err(e) => failed.push(("turn_rows", e.to_string())),
+    }
     failed
 }
 

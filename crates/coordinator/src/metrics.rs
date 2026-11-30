@@ -89,6 +89,8 @@ mod tests {
             ("kubeclaw_outbox_gave_up_total", "counter"),
             ("kubeclaw_retention_deleted_total", "counter"),
             ("kubeclaw_turns_total", "counter"),
+            ("kubeclaw_turns_recovered_total", "counter"),
+            ("kubeclaw_turn_rows_unfinished", "gauge"),
             ("kubeclaw_turn_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),
             ("kubeclaw_llm_request_seconds", "histogram"),

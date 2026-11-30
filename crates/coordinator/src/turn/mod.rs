@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod notice;
 pub mod presence;
 pub mod rationale;
+pub mod recovery;
 pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
@@ -4528,6 +4529,18 @@ fn assistant_rows_with_unanswered_tool_use(messages: &[StoredMessage]) -> Vec<i6
         })
         .map(|(_, m)| m.id)
         .collect()
+}
+
+/// Restart recovery's eager heal (docs/specs/2026-11-30-v2-durable-turns.md T7): closes every unanswered `tool_use` of the conversation
+/// with a synthetic `tool_result`, the same repair `close_orphan_tool_uses` does lazily at the next turn. Only correct while no turn
+/// runs on the conversation (the caller checks the slot). Idempotent; returns how many rows it wrote.
+pub(crate) async fn heal_orphan_tool_uses(pool: &sqlx::PgPool, conversation: ConversationId) -> anyhow::Result<usize> {
+    let loaded = load_context(pool, conversation).await?;
+    let rows = assistant_rows_with_unanswered_tool_use(&loaded.messages);
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    reconcile_unanswered_tool_uses(pool, conversation, &rows).await
 }
 
 /// Defence in depth for the dropped-INSERT window (spec risk 172): an assistant row whose INSERT
