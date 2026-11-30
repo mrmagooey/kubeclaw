@@ -17,7 +17,7 @@ The invocation on stdin:
 {"tool": "scan_site", "arguments": {"url": "https://example.com"}, "turn_id": "turn-00000001", "workspace": "/workspace/turn-00000001"}
 ```
 
-The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is always present in the document (the string `/workspace/<turn_id>`, whose shape the `ToolInvocation` schema requires); it names the directory where the user's attachments were unpacked, and that directory exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
+The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is always present in the document (the coordinator sets it to `/workspace/<turn_id>`; the `ToolInvocation` schema only requires a non-empty string); it names the directory where the user's attachments were unpacked, and that directory exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
 
 Files and environment the Job gets, when the manifest asks for them:
 
@@ -55,7 +55,7 @@ Every tool call runs in a fresh Job built by `build_job_json` (`crates/coordinat
 | persistent storage | none | `volumes` (section 14, "Managed volumes") |
 | labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound | nothing |
 
-A sandbox (section 14) is the same pod with `/work` instead of a workspace, `enableServiceLinks: false`, an optional `runtime_class` and, for `network: none`, no token, no DNS and the label `kubeclaw.io/sandbox: "none"` instead of the workload label.
+A sandbox (section 14) is the same pod with `/work` instead of a workspace, `enableServiceLinks: false`, an optional `runtime_class` and, for `network: none`, no service-account token (no token volume or env) and the label `kubeclaw.io/sandbox: "none"` instead of the workload label; that label is selected by the `kubeclaw-sandbox-deny` NetworkPolicy, so the pod has no egress at all, DNS included (its `dnsConfig` is still set, but unreachable).
 
 ### Fetching an earlier attachment
 
@@ -773,7 +773,7 @@ Write a JSON file and register it with `kubeclaw-admin sandbox put --file box.js
 | `credentials` | `[]` | Broker credential ids the pod's token may use. Only with `network` `broker` or `profile`, and only with `approval: always`. A `tunnel` or verify-only catalog entry is refused. |
 | `runtime_class` | none | A Kubernetes RuntimeClass name (gVisor, Kata) for the pod. The operator provides the RuntimeClass. |
 | `limits` | see below | `timeout_seconds` (default 60, 1 to 3600), `cpu` (default `"1"`, at most 64), `memory` (default `"512Mi"`, at most 256Gi), `output_max_bytes` (default 262144, at most 1048576), `work_mib` (default 256). Quantities are Kubernetes quantities. |
-| `approval` | `always` | `always`, `never` or `first_use` (below; `first_use` needs `warm`). |
+| `approval` | `always` | `always`, `never` or `first_use` (below; `first_use` needs `warm`, `commands.mode: allowlist` and no shell or interpreter in `commands.allow`). |
 | `run_as` | uid and gid 65532 | `run_as.uid` and `run_as.gid`, as for tools (section 2). Uid 0 and gid 0 are refused. |
 
 GET always returns the explicit defaults. A bad field is a `400` with `{code: "invalid_sandbox", field, message}`; `kubeclaw-admin` prints `sandbox rejected: <field>: <message>`.
@@ -943,7 +943,7 @@ kubeclaw-admin binding create --role word-count --subject-kind user --subject de
 # and, on an unverified channel, the same role bound to the channel instance and the trust cap widened (INSTALL step 11)
 ```
 
-**6. Invoke.** Ask the model, in a conversation, to count the words of some text. It calls `word_count {"text": "..."}`; the coordinator validates `arguments` against `args_json_schema`, runs the Job, and the model sees the text block `3`. `kubeclaw-admin audit authz --resource tool:word_count` shows why a call was allowed or refused. A tool that exits non-zero, prints anything but one JSON value, or exceeds `timeout_seconds` fails the call with the texts of section 3 (`tool exited <code>: ...`).
+**6. Invoke.** Ask the model, in a conversation, to count the words of some text. It calls `word_count {"text": "..."}`; the coordinator validates `arguments` against `args_json_schema`, runs the Job, and the model sees the text block `3`. `kubeclaw-admin audit authz --resource tool:word_count` shows why a call was allowed or refused. A tool that exits non-zero, prints anything but one JSON value, or exceeds `timeout_seconds` fails the call with the foreground failure texts of section 12 (e.g. `tool exited <code>: ...`).
 
 The model also sees an optional `kubeclaw_rationale` property on this tool (section 17); your tool never receives it.
 
@@ -955,7 +955,7 @@ The model also sees an optional `kubeclaw_rationale` property on this tool (sect
 cargo run -p kubeclaw-conformance-tool --bin conformance-tool -- <image> <invocation.json>
 ```
 
-`<invocation.json>` is the document of section 1 (the harness does not validate it, it pipes the file to the container's stdin). The exit status is 0 and the line is `CONFORMANT: <value>` when the tool conforms; otherwise the status is 1 and the line is `NOT CONFORMANT: <outcome>`. The outcomes (`ToolOutcome`, `conformance/tool/src/lib.rs`):
+`<invocation.json>` is the document of section 1 (the harness parses it as JSON, so a malformed file fails before Docker runs, but does not check it against the schema; it pipes the file to the container's stdin). The exit status is 0 and the line is `CONFORMANT: <value>` when the tool conforms; otherwise the status is 1 and the line, on stderr, is `NOT CONFORMANT: <outcome>` (the `CONFORMANT:` line goes to stdout). The outcomes (`ToolOutcome`, `conformance/tool/src/lib.rs`):
 
 | Outcome | Meaning |
 |---|---|
