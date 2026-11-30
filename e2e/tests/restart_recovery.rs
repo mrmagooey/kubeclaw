@@ -101,11 +101,13 @@ fn coordinator_state() -> Result<CoordinatorState> {
         .trim()
         .to_string())
     };
-    let raw_id = field("{.status.containerStatuses[0].containerID}")?;
+    let raw_id = field("{.status.containerStatuses[?(@.name==\"coordinator\")].containerID}")?;
     let container_id = raw_id.rsplit("://").next().unwrap_or_default().to_string();
-    let restarts = field("{.status.containerStatuses[0].restartCount}")?
+    let restarts_raw =
+        field("{.status.containerStatuses[?(@.name==\"coordinator\")].restartCount}")?;
+    let restarts = restarts_raw
         .parse()
-        .unwrap_or(0);
+        .map_err(|e| anyhow!("coordinator restartCount {restarts_raw:?} is not a number: {e}"))?;
     let ready = field("{.status.conditions[?(@.type==\"Ready\")].status}")? == "True";
     Ok(CoordinatorState {
         pod,

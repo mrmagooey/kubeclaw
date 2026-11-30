@@ -165,13 +165,20 @@ pub async fn serve(
         wiring.sink.clone(),
         std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
     );
-    // Bounded: a stuck claim (a lock, a slow database) must not hold up the listener; the loop retries.
-    match tokio::time::timeout(std::time::Duration::from_secs(30), crate::turn::recovery::recover_pass(&recovery)).await {
-        Ok(Ok(c)) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
-        Ok(Ok(_)) => {}
+    // Bounded WAIT, never a cancellation: the pass runs as its own task and the listener waits for it at most 30 s. Cancelling it
+    // after its claim transaction committed would leave rows ended with no End routed and resumed rows taken over but never admitted
+    // (nothing re-scans them), so on timeout the pass keeps running in the background and finishes its sends and admissions.
+    let mut startup_pass = {
+        let recovery = recovery.clone();
+        tokio::spawn(async move { crate::turn::recovery::recover_pass(&recovery).await })
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(30), &mut startup_pass).await {
+        Ok(Ok(Ok(c))) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
+        Ok(Ok(Ok(_))) => {}
         // Not fatal: the 30 s loop retries, and the lazy heal still covers an orphan `tool_use`.
-        Ok(Err(e)) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
-        Err(_) => tracing::warn!("startup turn recovery timed out after 30 s; continuing, the turn_recovery loop will retry"),
+        Ok(Ok(Err(e))) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
+        Ok(Err(e)) => tracing::error!(error = %e, "startup turn recovery task ended abnormally; the turn_recovery loop will retry"),
+        Err(_) => tracing::warn!("startup turn recovery still running after 30 s; serving now, it finishes in the background"),
     }
     let _turn_recovery_loop = crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in

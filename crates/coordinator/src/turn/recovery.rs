@@ -189,6 +189,8 @@ pub async fn recover_pass(rec: &Recovery) -> anyhow::Result<RecoveryCounts> {
     // Eager heal of the interrupted turns' histories, AFTER the claim transaction (so the row locks are not held across it), HOLDING
     // the conversation's slot: a live turn that started meanwhile cannot then be handed a synthetic `tool_result` for its own in-flight
     // `tool_use`. A busy slot skips the heal (the next turn's lazy heal covers it). Idempotent; a failure only leaves the lazy heal.
+    // The slot is held under a fresh synthetic turn id that never runs: while held it counts in `TurnControl::counts()` (the in-flight
+    // gauge) and `snapshot()` (the admin turn list), and the scheduler and delivery `try_start` see the key as busy, for the heal only.
     for s in settled
         .iter()
         .filter(|s| s.reason == EndReason::Interrupted)
