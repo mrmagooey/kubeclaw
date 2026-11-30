@@ -414,6 +414,32 @@ fn the_coordinator_test_jobs_build_with_two_jobs_and_the_others_with_the_ci_sh_d
 }
 
 #[test]
+fn the_rust_cache_is_on_lint_and_docs_only_and_saved_from_main_only() {
+    // Four ~4.3 GB shard caches plus the rest would exceed a 10 GB repository cache cap and evict each other.
+    let doc = parse(".github/workflows/ci.yml");
+    let mut cached = vec![];
+    for (name, job) in jobs(&doc) {
+        for s in steps(job) {
+            if get(s, "uses")
+                .and_then(Value::as_str)
+                .is_some_and(|u| u.starts_with("Swatinem/rust-cache@"))
+            {
+                cached.push(name.clone());
+                assert_eq!(
+                    get(s, "with")
+                        .and_then(|w| get(w, "save-if"))
+                        .and_then(Value::as_str),
+                    Some("${{ github.ref == 'refs/heads/main' }}"),
+                    "job {name}: the cache is saved from main only"
+                );
+            }
+        }
+    }
+    cached.sort();
+    assert_eq!(cached, ["docs", "lint"], "rust-cache belongs on lint and docs only");
+}
+
+#[test]
 fn the_installed_toolchain_is_the_one_rust_toolchain_toml_pins() {
     let pinned = read("rust-toolchain.toml");
     let channel = pinned

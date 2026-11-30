@@ -20,8 +20,12 @@
 # binary's link, measured 2.8-3.9 GB; two concurrent links stay under a 7 GB runner); every other job keeps scripts/ci.sh's default 4.
 # All of them fit a standard runner (about 14 GB free disk, 7 GB memory) on those numbers, so none needs a large runner. A job that
 # did not fit would be written with `if: vars.CI_LARGE_RUNNER != ''` and `runs-on: ${{ vars.CI_LARGE_RUNNER }}`: it is then skipped
-# (not red) until the repository variable CI_LARGE_RUNNER names a larger runner. Swatinem/rust-cache is used only where the measured
-# target directory is under 5 GB (not on test-core, 6.7 GB).
+# (not red) until the repository variable CI_LARGE_RUNNER names a larger runner.
+#
+# Cache: Swatinem/rust-cache is used on lint and docs only, the jobs with the smallest targets (1.0 and 2.2 GB) and the most frequent
+# reruns. Four shards at about 4.3 GB each plus the other jobs would exceed a typical 10 GB repository cache cap, so the caches would
+# evict each other; test-core, test-coordinator-lib and the shards build cold. The cache is saved only from main
+# (`save-if: github.ref == 'refs/heads/main'`); pull requests restore it but do not write their own entries.
 #
 # THIS WORKFLOW HAS NOT YET RUN ON A HOSTED RUNNER. It has only been checked by e2e/tests/ci_workflows.rs (valid YAML, every job one
 # listed scripts/ci.sh line, shard counts agree, pinned action versions) and by running each scripts/ci.sh job locally. It is not
@@ -49,6 +53,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             e2e
@@ -74,7 +79,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@v2
       - run: scripts/ci.sh test-coordinator-lib
 
   test-coordinator-it:
@@ -91,9 +95,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: shard-${{ matrix.shard }}
       - run: scripts/ci.sh test-coordinator-it ${{ matrix.shard }}/4
 
   docs:
@@ -108,6 +109,7 @@ jobs:
       - uses: azure/setup-kubectl@v4
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             .
             e2e
