@@ -1,7 +1,7 @@
 //! The `retention` loop (docs/specs/2026-11-29-v2-retention.md T2-T8, T12): one pass deletes aged operational rows class by class in
 //! bounded batches, so lock time and WAL per statement stay small. The pass is [`run_pass`], callable from tests.
 //!
-//! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `blob`. A class whose day setting
+//! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `blob`. A class whose day setting
 //! is 0 is skipped (`blob` has no setting: the orphan sweep always runs). Each class has its own error scope: an error ends that class
 //! for this pass, is recorded in the report and the next class still runs.
 
@@ -16,7 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 /// The `class` label values, in pass order.
-pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "blob"];
+pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "turn", "blob"];
 
 /// Rows per statement.
 pub const BATCH: i64 = 5000;
@@ -58,6 +58,7 @@ pub struct RetentionSettings {
     pub outbox_days: u32,
     pub task_result_days: u32,
     pub agent_run_days: u32,
+    pub turn_days: u32,
 }
 
 impl RetentionSettings {
@@ -67,6 +68,7 @@ impl RetentionSettings {
             outbox_days: c.retention_outbox_days,
             task_result_days: c.retention_task_result_days,
             agent_run_days: c.retention_agent_run_days,
+            turn_days: c.retention_turn_days,
         }
     }
 }
@@ -174,6 +176,7 @@ pub async fn run_pass_until(pool: &PgPool, settings: &RetentionSettings, opts: P
             "lifecycle_outbox" | "task_event_outbox" => settings.outbox_days > 0,
             "task_result" => settings.task_result_days > 0,
             "agent_run" => settings.agent_run_days > 0,
+            "turn" => settings.turn_days > 0,
             _ => true,
         };
         let error = if enabled {
@@ -270,6 +273,18 @@ async fn run_class(
                     break;
                 }
                 cursor = r.next;
+            }
+        }
+        "turn" => {
+            while !cap_reached(p.batches, opts.max_batches) {
+                if p.batches > 0 && before_next_batch(opts, stop).await {
+                    return Ok(true);
+                }
+                let n = store::prune_turns_batch(pool, days(s.turn_days), batch).await?;
+                p.record(class, n);
+                if counted_done(n, batch) {
+                    break;
+                }
             }
         }
         _ => {

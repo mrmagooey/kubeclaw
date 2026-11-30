@@ -187,6 +187,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (default 0 = keep forever; else `1..=3650`): terminal agent runs ended longer ago than this
     /// are deleted (T5).
     pub retention_agent_run_days: u32,
+    /// `KUBECLAW_RETENTION_TURN_DAYS` (default 30; 0 = keep forever; else `1..=3650`): ended `turn` rows older than this are deleted
+    /// (docs/specs/2026-11-30-v2-durable-turns.md T12).
+    pub retention_turn_days: u32,
     /// `KUBECLAW_RETENTION_TICK_SECS` (test-only; `1..=3600`): both the initial delay and the period of the retention loop. `None`:
     /// 300 s initial delay, 3600 s period (T7).
     pub retention_tick_secs: Option<u64>,
@@ -329,6 +332,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_outbox_days", &self.retention_outbox_days)
             .field("retention_task_result_days", &self.retention_task_result_days)
             .field("retention_agent_run_days", &self.retention_agent_run_days)
+            .field("retention_turn_days", &self.retention_turn_days)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
@@ -543,6 +547,7 @@ impl CoordinatorConfig {
         let retention_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", std::env::var_os("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
         let retention_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", std::env::var_os("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
         let retention_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", std::env::var_os("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
+        let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", std::env::var_os("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
         let retention_tick_secs = parse_retention_tick(std::env::var_os("KUBECLAW_RETENTION_TICK_SECS").as_deref())?;
         let task_event_tick_secs =
             parse_task_event_tick(std::env::var_os("KUBECLAW_TASK_EVENT_TICK_SECS").as_deref())?;
@@ -688,6 +693,7 @@ impl CoordinatorConfig {
             retention_outbox_days,
             retention_task_result_days,
             retention_agent_run_days,
+            retention_turn_days,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1696,6 +1702,7 @@ mod tests {
             retention_outbox_days: 30,
             retention_task_result_days: 0,
             retention_agent_run_days: 0,
+            retention_turn_days: 30,
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
@@ -1766,13 +1773,14 @@ mod tests {
             ("KUBECLAW_RETENTION_OUTBOX_DAYS", "22"),
             ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", "33"),
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", "44"),
+            ("KUBECLAW_RETENTION_TURN_DAYS", "55"),
         ] {
             std::env::set_var(var, v);
         }
         let c = CoordinatorConfig::from_env().unwrap();
         let s = crate::retention::RetentionSettings::from_config(&c);
         // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
-        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44 });
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55 });
         clear_all();
     }
 
@@ -2467,6 +2475,7 @@ mod tests {
             ("KUBECLAW_RETENTION_OUTBOX_DAYS", 30, 1, 3650),
             ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
+            ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
         ] {
             assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
             assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");

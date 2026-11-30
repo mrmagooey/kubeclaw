@@ -78,3 +78,35 @@ Carried from the round-3 review (binding):
 - The drop-guard `failed` write is best-effort; recovery covers its loss.
 
 (Filled during implementation: deviations, measured numbers.)
+
+Implementation notes, plan task T2 (lifecycle):
+- Payload: `turn::durable::InboundTurnPayload` (serde, plain fields; `Owner` is stored as `owner_principal` + `owner_anon_subject`, an
+  `AttachmentRef` as `AttachmentPayload` because the proto type is not serde). `Accepted::to_payload(verified_hash)` and
+  `Accepted::from_payload` live in `channel/mod.rs` (next to the private struct); a unit test round-trips every field.
+- Admission: `admit_turn` (channel/mod.rs) wraps `admit_inbound_turn` in a transaction at the two turn-carrying sites. A turn id that is
+  not a uuid (impossible in production; the id is `Uuid::new_v4()`) falls back to plain `record_seen`. An inbound with no key whose row
+  insert fails still runs (it only loses durability; before the table it wrote nothing at all); with a key a failure fails closed as before.
+- `queued -> running` is written just before `run_accepted` on the queued path, after the dequeue gates, not where the guard is
+  granted: a gate that ends the message then ends a still-`queued` row `released` (T6 wording), and a crash during the gates leaves a row
+  recovery can still run.
+- `run_accepted`'s two pre-turn failure exits DO release the key on both paths (the spec text says the immediate path releases none).
+  They use `release_inbound_turn` (row `released` + key freed in one transaction) when the message has a key, and end the row `failed`
+  when it has none. A queued message cancelled while waiting ends its row `cancelled` (key stays recorded: R5). A panic in
+  `handle_inbound_body` ends the row `failed` (this process would otherwise renew the lease of a row nobody runs).
+- `run_turn_inner`: `TurnRowGuard` is created after the live-turn registration (a refused duplicate turn id must not end the live
+  turn's row). The reason is written AFTER the End was sent (a crash in between is settled by recovery as `interrupted` rather than
+  leaving a lost End behind a `completed` row): completed (normal), failed (error, refusal), cancelled (cancel and deadline). The guard's
+  `Drop` spawns a best-effort `failed` write (panic, dropped future). The detached runners of scheduled turns and follow-ups end the row
+  `failed` when they fail before the turn started it (no-op once ended).
+- T12: `persist_user_row` already runs one transaction (`append_user_row`), so `append_user_row_for_turn` nulls the payload inside it
+  (new store fn; `append_user_row` is unchanged). `conversation_id` is set right after `claim_or_load` (inbound) and at insertion
+  (scheduled, follow-ups).
+- T10: store gained `advance_next_fire_at_tx`, `set_last_turn_id_tx`, `set_pending_delivery_tx` (the pool versions delegate or stay);
+  `prepare_fire` runs them plus `insert_running` in one transaction, `bind_turn` after the commit.
+- T11: the follow-up row is inserted best-effort (a failure is logged, the follow-up still runs) right after `lease_delivery` /
+  `lease_group`.
+- `turn_lease`: `turn::durable::spawn_lease_loop` ends on the shutdown signal between renewals; `spawn_background_loops` now also
+  returns its `JoinHandle`, which `serve` keeps (`_turn_lease_loop`) so T3 can await it before `release_leases`. First pass runs at once.
+- Retention: class `turn` (after `agent_run`, before `blob`), `KUBECLAW_RETENTION_TURN_DAYS` default 30.
+- Erase wiring was already done in T1 (`conversation.rs` calls `turn::delete_for_conversation` inside the erase transaction).
+- Not done here (T3): recovery, `end_recovered`, `enter_recovered`, `release_leases` at shutdown, metrics.

@@ -14,8 +14,8 @@ use uuid::Uuid;
 
 static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-const ALL: RetentionSettings = RetentionSettings { audit_days: 30, outbox_days: 30, task_result_days: 30, agent_run_days: 30 };
-const NONE: RetentionSettings = RetentionSettings { audit_days: 0, outbox_days: 0, task_result_days: 0, agent_run_days: 0 };
+const ALL: RetentionSettings = RetentionSettings { audit_days: 30, outbox_days: 30, task_result_days: 30, agent_run_days: 30, turn_days: 30 };
+const NONE: RetentionSettings = RetentionSettings { audit_days: 0, outbox_days: 0, task_result_days: 0, agent_run_days: 0, turn_days: 0 };
 const SHA_OLD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHA_REF: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const SHA_NEW: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -202,7 +202,7 @@ async fn a_pass_with_every_class_enabled_deletes_the_expected_rows_and_counts_th
     let report = run_pass(&w.pool, &ALL).await;
     assert!(!report.failed(), "{report:?}");
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
-    assert_eq!(got, vec![3, 4, 2, 1, 2, 1], "audit, lifecycle, task_event, task_result, agent_run, blob");
+    assert_eq!(got, vec![3, 4, 2, 1, 2, 0, 1], "audit, lifecycle, task_event, task_result, agent_run, turn, blob");
     let after = snapshot();
     let delta: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
     assert_eq!(delta, got, "counters moved by the reported counts");
@@ -231,7 +231,7 @@ async fn with_every_day_setting_zero_only_the_blob_sweep_runs() {
     let report = run_pass(&w.pool, &NONE).await;
     assert!(!report.failed());
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
-    assert_eq!(got, vec![0, 0, 0, 0, 0, 1]);
+    assert_eq!(got, vec![0, 0, 0, 0, 0, 0, 1]);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM authz_audit").await, 2);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM principal_lifecycle_outbox").await, 2);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task WHERE result_content IS NOT NULL").await, 1);
@@ -260,7 +260,7 @@ async fn a_failing_class_does_not_stop_the_others() {
     assert_eq!(failing, vec!["task_event_outbox"]);
     assert!(report.class("task_event_outbox").error.as_deref().unwrap().contains("task_event_outbox"));
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
-    assert_eq!(got, vec![2, 2, 0, 1, 1, 0], "the classes after the failing one still ran");
+    assert_eq!(got, vec![2, 2, 0, 1, 1, 0, 0], "the classes after the failing one still ran");
     let delta: Vec<u64> = snapshot().iter().zip(&before).map(|(a, b)| a - b).collect();
     assert_eq!(delta, got);
 
@@ -292,7 +292,7 @@ async fn the_batch_cap_limits_a_pass_and_the_next_pass_continues() {
 async fn each_class_uses_its_own_setting() {
     let _l = LOCK.lock().await;
     let w = world().await;
-    let s = RetentionSettings { audit_days: 15, outbox_days: 30, task_result_days: 50, agent_run_days: 5 };
+    let s = RetentionSettings { audit_days: 15, outbox_days: 30, task_result_days: 50, agent_run_days: 5, turn_days: 7 };
     let t = task_row(&w, "evt").await;
     for age in [10, 20, 40, 60] {
         audit(&w, 1, age).await;
@@ -305,7 +305,7 @@ async fn each_class_uses_its_own_setting() {
     assert!(!report.failed(), "{report:?}");
     let got: Vec<u64> = CLASSES.iter().map(|c| report.deleted(c)).collect();
     // audit >15d: 20,40,60 = 3; outboxes >30d: 40,60 = 2 each; task results >50d: 60 = 1; agent runs >5d: all 4; no orphan blobs.
-    assert_eq!(got, vec![3, 2, 2, 1, 4, 0]);
+    assert_eq!(got, vec![3, 2, 2, 1, 4, 0, 0]);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM principal_lifecycle_outbox").await, 2);
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task_event_outbox").await, 2);
 }

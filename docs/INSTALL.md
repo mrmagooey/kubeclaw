@@ -1724,6 +1724,7 @@ queues) are a different matter: a retention loop and a handful of fixed pruners 
 | Finished rows of `principal_lifecycle_outbox` and `task_event_outbox` (delivered or given up) | N days after `delivered_at` or `gave_up_at`; pending rows are never touched | `KUBECLAW_RETENTION_OUTBOX_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
 | `result_content` of tasks whose delivery ended `undeliverable` or `refused` (the row and `result_preview` stay) | N days after the task ended | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (`1..=3650`) | `0`: kept forever |
 | Finished `agent_run` rows (every terminal status) | N days after the run ended | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (`1..=3650`) | `0`: kept forever |
+| Ended `turn` rows (the durable record of each turn; `queued` and `running` rows are never deleted) | N days after the turn ended | `KUBECLAW_RETENTION_TURN_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
 | Blobs no message references | older than 1 hour; in every retention pass and on each blob upload | fixed | 1 hour |
 | Decided `approval_request` rows | 30 days after the decision (hourly) | fixed | 30 days |
 | `channel_outbound` rows that are `failed` or `expired` | 7 days after they ended; a pending row expires after 7 days | fixed | 7 days |
@@ -1754,8 +1755,8 @@ after they finish; set `KUBECLAW_RETENTION_OUTBOX_DAYS=0` to keep them.
 
 ### How the retention loop works
 
-The `retention` loop starts with the coordinator: its first pass runs 5 minutes after start and it repeats hourly. A pass handles six
-classes in turn (`audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `blob`) and each class is independent:
+The `retention` loop starts with the coordinator: its first pass runs 5 minutes after start and it repeats hourly. A pass handles seven
+classes in turn (`audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `blob`) and each class is independent:
 a failure in one is logged and makes the pass `failed`, and the others still run. A class whose setting keeps data does nothing.
 Each class deletes in batches of 5000 rows and at most 20 batches per pass, so a pass removes at most about **100,000 rows per class per hour**.
 A large backlog, for example when you first enable audit retention on an old install, drains over many hours rather than in one pass.
@@ -2477,6 +2478,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_RETENTION_OUTBOX_DAYS` | `30` | Days to keep finished (delivered or given-up) rows of the lifecycle and task-event outboxes; pending rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. This is the one retention default that deletes rows on upgrade: finished rows older than 30 days go on the first passes, and the gauge `kubeclaw_outbox_gave_up` falls as dead letters age out (alert on `kubeclaw_outbox_gave_up_total`). | all |
 | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` | `0` | Days after which the retained `result_content` of an undeliverable or refused task is cleared (the task row and its preview stay, and `result_pruned_at` is set). `0` or unset keeps results forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` | `0` | Days after which a finished agent run (any terminal status) is deleted. `0` or unset keeps them forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_TURN_DAYS` | `30` | Days to keep ended `turn` rows (the durable per-turn record; a turn's inbound text is never kept there past its user message row). Unfinished rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_TICK_SECS` | unset | **Test only.** Sets both the initial delay and the period of the retention loop, in seconds (`1..=3600`, digits only; anything else aborts startup). Unset: the first pass runs 300 s after start and then hourly. Leave it unset in production. | all |
 | `KUBECLAW_TASK_EVENT_TICK_SECS` | `5` | **Test only.** Seconds between the coordinator's `kubeclaw.on_task_complete` delivery passes over the task-event outbox (the retry backoff after a failed delivery is unchanged). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2. | all |
 | `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` | `30` | **Test only.** Base interval, in seconds, of the background capability prober (`initialize` + `tools/list` per capability; the +-20% jitter and the 5 s probe timeout still apply). A shorter value moves health (`degraded` / `unreachable` / `healthy`) and the recorded tool surface faster and dials every capability more often. `1..=300`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 10. | all |
@@ -3448,7 +3450,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
 | `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
 | `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `lifecycle` and `task_event`; never falls |
-| `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `blob` |
+| `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `blob` |
 
 The `kubeclaw_db_pool_*` gauges are read from the pool when scraped (no query is made) and the two queue gauges from the turn control; neither group appears before the coordinator has registered its pool or turn control, the other families are always rendered. The broker has its own listener and families (see "Broker metrics").
 
