@@ -9,14 +9,11 @@
 //! - string literals (normal, `\`-continued, multi-line, raw) that start with SELECT/INSERT/UPDATE/DELETE/WITH and
 //!   contain FROM/INTO/SET/WHERE/VALUES/RETURNING as a word. A literal that is the first argument of a found call is
 //!   part of that call's site, not a site of its own.
+//!
+//! There are no exceptions: the counted allow-list the migration started from is gone, and any site fails the guard.
 
 use crate::source_scan::{non_test_code, production_sources};
 use std::collections::{BTreeMap, BTreeSet};
-
-/// Production SQL sites that have not moved into `kubeclaw-store` yet: (file relative to `crates/`, exact count).
-/// It may only shrink. It must be EMPTY when the store-boundary cycle ends (T2 deletes it and asserts zero sites).
-const REMAINING: &[(&str, usize)] = &[
-];
 
 const CALLS: &[&str] = &["query", "query_as", "query_scalar", "raw_sql"];
 const VERBS: &[&str] = &["select", "insert", "update", "delete", "with"];
@@ -336,41 +333,23 @@ fn all_sites() -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// Offences of `sites` against the counted allow-list `remaining`.
-fn offences(sites: &BTreeMap<String, Vec<String>>, remaining: &[(&str, usize)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for (file, found) in sites {
-        match remaining.iter().find(|(f, _)| f == file) {
-            None => out.push(format!(
-                "{file}: {} new SQL site(s): {found:#?}",
-                found.len()
-            )),
-            Some((_, n)) if found.len() > *n => out.push(format!(
-                "{file}: {} SQL sites, only {n} allowed (new SQL): {found:#?}",
-                found.len()
-            )),
-            _ => {}
-        }
-    }
-    for (file, n) in remaining {
-        let have = sites.get(*file).map_or(0, Vec::len);
-        if have < *n {
-            out.push(format!(
-                "{file}: {have} SQL sites, but REMAINING lists {n}: shrink the list to {have}"
-            ));
-        }
-    }
-    out
+/// Offences of `sites`: every SQL site is one (zero exceptions, spec S5), one line per file.
+fn offences(sites: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    sites
+        .iter()
+        .map(|(file, found)| format!("{file}: {} SQL site(s): {found:#?}", found.len()))
+        .collect()
 }
 
-/// Spec S5: no SQL in the production code of coordinator and policy beyond the shrinking REMAINING list.
+/// Spec S5: no SQL in the production code of coordinator and policy, with zero exceptions.
 #[test]
 fn production_sql_lives_in_the_store() {
-    let found = offences(&all_sites(), REMAINING);
+    let found = offences(&all_sites());
     assert!(
         found.is_empty(),
-        "Production SQL lives in kubeclaw-store (see the crate docs in crates/store/src/lib.rs): move these \
-         statements into a store function and call it.\n{found:#?}"
+        "Production SQL lives in kubeclaw-store (the rule \"Production SQL lives in kubeclaw-store\" in the crate docs, \
+         crates/store/src/lib.rs): move these statements into a store function of the module for their table and call \
+         it.\n{found:#?}"
     );
 }
 
@@ -454,25 +433,18 @@ mod meta {
     }
 
     #[test]
-    fn counted_allow_list() {
+    fn every_site_is_an_offence() {
         let sites: BTreeMap<String, Vec<String>> = [(
             "a.rs".to_string(),
             vec!["a.rs:1: x".to_string(), "a.rs:2: x".to_string()],
         )]
         .into();
-        assert!(offences(&sites, &[("a.rs", 2)]).is_empty());
-        assert_eq!(
-            offences(&sites, &[("a.rs", 1)]).len(),
-            1,
-            "more than listed"
-        );
-        let shrink = offences(&sites, &[("a.rs", 3)]);
-        assert!(shrink[0].contains("shrink the list"), "{shrink:?}");
-        assert_eq!(offences(&sites, &[]).len(), 1, "unlisted file");
-        assert_eq!(
-            offences(&BTreeMap::new(), &[("b.rs", 1)]).len(),
-            1,
-            "listed file now clean"
+        let found = offences(&sites);
+        assert_eq!(found.len(), 1, "one line per file: {found:?}");
+        assert!(found[0].starts_with("a.rs: 2 SQL site(s)"), "{found:?}");
+        assert!(
+            offences(&BTreeMap::new()).is_empty(),
+            "no sites, no offence"
         );
     }
 }
