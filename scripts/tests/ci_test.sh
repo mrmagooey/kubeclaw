@@ -99,5 +99,27 @@ grep -q 'unclosed delimiter' "$T/clout"; check "fmt_classify shows the error mes
 ! classify 1 "$T/empty" "$T/empty"; check "fmt_classify: exit 1 with no path and no message fails" $?
 ! classify 101 "$T/empty" "$T/empty"; check "fmt_classify: another exit status fails" $?
 
+# lint --update must refuse, leaving both baselines and no temp file behind, when cargo fails (a stub cargo on PATH:
+# nothing is built). The stub fails fmt with a parse error and clippy with exit 101.
+mkdir -p "$T/bin"
+cat > "$T/bin/cargo" <<'STUB'
+#!/usr/bin/env bash
+echo "error: this file contains an unclosed delimiter" >&2
+exit 1
+STUB
+chmod +x "$T/bin/cargo"
+cp "$ROOT/scripts/fmt-baseline.txt" "$T/fmt-before"; cp "$ROOT/scripts/clippy-baseline.txt" "$T/clippy-before"
+PATH="$T/bin:$PATH" "$CI" lint --update > "$T/upd" 2>&1; rc=$?
+[ "$rc" != 0 ]; check "lint --update fails when cargo fails (exit $rc)" $?
+grep -q 'REFUSED' "$T/upd"; check "lint --update says it refused" $?
+cmp -s "$T/fmt-before" "$ROOT/scripts/fmt-baseline.txt" && cmp -s "$T/clippy-before" "$ROOT/scripts/clippy-baseline.txt"
+check "a refused lint --update leaves both baselines unchanged" $?
+! ls -A "$ROOT/scripts" | grep -q '^\.\(fmt\|clippy\)-baseline\.'; check "a refused lint --update leaves no temp baseline behind" $?
+PATH="$T/bin:$PATH" "$CI" lint > "$T/chk" 2>&1; rc=$?
+[ "$rc" != 0 ] && grep -q 'unclosed delimiter' "$T/chk"; check "lint fails and shows the error when cargo fmt errors" $?
+
+# LC_ALL=C is scoped to sort/comm, not exported to every cargo child
+! grep -qE '^[[:space:]]*export LC_ALL' "$CI"; check "ci.sh does not export LC_ALL globally" $?
+
 echo
 if [ "$FAILS" = 0 ]; then echo "ci_test: all ok"; else echo "ci_test: $FAILS FAILED"; exit 1; fi

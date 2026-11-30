@@ -27,7 +27,19 @@ export CARGO_PROFILE_TEST_DEBUG=0
 export CARGO_INCREMENTAL=0
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
-export LC_ALL=C
+# No global LC_ALL: cargo and its children keep the caller's locale. Only the commands whose output order matters (sort,
+# comm) run with LC_ALL=C, so the baselines and the shard plan are bytewise sorted on every host.
+
+# Temp files of this script (ci_mktemp registers them); removed on exit, also after Ctrl-C or TERM.
+CI_TMPFILES=()
+ci_mktemp() { # ci_mktemp [mktemp args]: sets REPLY to a new temp file (no subshell, so the registration sticks)
+  REPLY="$(mktemp "$@")"
+  CI_TMPFILES+=("$REPLY")
+}
+ci_cleanup() { [ "${#CI_TMPFILES[@]}" = 0 ] || rm -f "${CI_TMPFILES[@]}"; }
+trap ci_cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 JOBS=(lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts)
 FMT_BASELINE="scripts/fmt-baseline.txt"
@@ -135,7 +147,7 @@ fmt_classify() {
 # cargo fmt run errored, so a parse error never counts as clean.
 fmt_unclean() {
   local d out err all rc=0 frc
-  out="$(mktemp)"; err="$(mktemp)"; all="$(mktemp)"
+  ci_mktemp; out="$REPLY"; ci_mktemp; err="$REPLY"; ci_mktemp; all="$REPLY"
   for d in . e2e; do
     frc=0
     (cd "$d" && cargo fmt --all -- --check -l) > "$out" 2> "$err" || frc=$?
@@ -151,25 +163,15 @@ fmt_unclean() {
 
 baseline_lines() { grep -v '^[[:space:]]*#' "$1" | grep -v '^[[:space:]]*$' || true; }
 
-lint_fmt() { # lint_fmt <update 0|1>
+lint_fmt() { # the formatting ratchet (check only; lint_update writes the baseline)
   echo "+ cargo fmt --all -- --check -l   (root and e2e/ workspaces)" >&2
-  local cur; cur="$(mktemp)"
+  local cur base new gone rc=0
+  ci_mktemp; cur="$REPLY"
   if ! fmt_unclean > "$cur"; then
     echo "fmt: ERROR: the list of unformatted files could not be computed (see above); the ratchet was not checked"
-    rm -f "$cur"; return 1
+    return 1
   fi
-  if [ "$1" = 1 ]; then
-    {
-      echo "# Files that are not rustfmt-clean (cargo fmt --all -- --check -l, root and e2e/ workspaces), one repo-relative path per line."
-      echo "# The formatting ratchet (scripts/ci.sh lint) fails for an unclean file NOT listed here and warns when a listed file is clean."
-      echo "# This list should only ever shrink: format a file, then run scripts/ci.sh lint --update. Never add to it by hand."
-      cat "$cur"
-    } > "$FMT_BASELINE"
-    echo "fmt: baseline rewritten, $(wc -l < "$cur") unformatted files"
-    rm -f "$cur"; return 0
-  fi
-  local base new gone rc=0
-  base="$(mktemp)"; baseline_lines "$FMT_BASELINE" | LC_ALL=C sort -u > "$base"
+  ci_mktemp; base="$REPLY"; baseline_lines "$FMT_BASELINE" | LC_ALL=C sort -u > "$base"
   new="$(LC_ALL=C comm -13 "$base" "$cur")"
   gone="$(LC_ALL=C comm -23 "$base" "$cur")"
   if [ -n "$gone" ]; then
@@ -186,7 +188,6 @@ lint_fmt() { # lint_fmt <update 0|1>
   else
     echo "fmt: ok ($(wc -l < "$cur") unformatted files, all in the baseline)"
   fi
-  rm -f "$cur" "$base"
   return $rc
 }
 
@@ -225,13 +226,18 @@ for spec in files:
         seen.add(key); counts[code] += 1; where[code].append(loc)
 cur = sorted(counts.items())
 if mode == "update":
+    if errors:
+        for e in errors[:20]:
+            print("clippy: ERROR (compile/deny-level): " + e)
+        print("clippy: REFUSED: compile errors; the baseline is not rewritten")
+        sys.exit(1)
     with open(baseline, "w") as f:
         f.write("# Clippy warning counts per lint: `<lint name> <count>`, sorted. Root workspace (--workspace --all-targets) plus e2e/ (--tests),\n")
         f.write("# de-duplicated per (lint, file, line, column, message). The clippy ratchet (scripts/ci.sh lint) fails for a higher count or a\n")
         f.write("# lint not listed here and warns for a lower count. This file should only ever shrink: fix warnings, then scripts/ci.sh lint --update.\n")
         for k, v in cur: f.write("%s %d\n" % (k, v))
-    print("clippy: baseline rewritten, %d lints, %d warnings in total" % (len(cur), sum(counts.values())))
-    sys.exit(1 if errors else 0)
+    print("clippy: new baseline computed, %d lints, %d warnings in total" % (len(cur), sum(counts.values())))
+    sys.exit(0)
 base = {}
 for line in open(baseline):
     line = line.strip()
@@ -254,35 +260,70 @@ if rc == 0:
 sys.exit(rc)
 '
 
-lint_clippy() { # lint_clippy <update 0|1>
-  local out_root out_e2e rc_root=0 rc_e2e=0 mode=check
-  [ "$1" = 1 ] && mode=update
-  out_root="$(mktemp)"; out_e2e="$(mktemp)"
+# clippy_collect <root json> <e2e json>: runs clippy in both workspaces; exit 1 (after saying so) when either cargo failed.
+clippy_collect() {
+  local rc_root=0 rc_e2e=0
   echo "+ cargo clippy --workspace --all-targets --message-format=json" >&2
-  cargo clippy --workspace --all-targets --message-format=json > "$out_root" || rc_root=$?
+  cargo clippy --workspace --all-targets --message-format=json > "$1" || rc_root=$?
   echo "+ (cd e2e && cargo clippy --tests --message-format=json)   # compile only, no cluster" >&2
-  (cd e2e && cargo clippy --tests --message-format=json) > "$out_e2e" || rc_e2e=$?
-  local rc=0
+  (cd e2e && cargo clippy --tests --message-format=json) > "$2" || rc_e2e=$?
   if [ "$rc_root" != 0 ] || [ "$rc_e2e" != 0 ]; then
     echo "clippy: ERROR: cargo clippy failed (root exit $rc_root, e2e exit $rc_e2e)"
-    rc=1
+    return 1
   fi
-  python3 -I -c "$CLIPPY_PY" "$mode" "$CLIPPY_BASELINE" "$ROOT" ".=$out_root" "e2e=$out_e2e" || rc=1
-  rm -f "$out_root" "$out_e2e"
+}
+
+lint_clippy() { # the clippy ratchet (check only)
+  local out_root out_e2e rc=0
+  ci_mktemp; out_root="$REPLY"; ci_mktemp; out_e2e="$REPLY"
+  clippy_collect "$out_root" "$out_e2e" || rc=1
+  python3 -I -c "$CLIPPY_PY" check "$CLIPPY_BASELINE" "$ROOT" ".=$out_root" "e2e=$out_e2e" || rc=1
   return $rc
 }
 
+# lint --update: rewrites both baselines, or neither. Refused when cargo fmt or cargo clippy failed in either workspace
+# (a failed run would write an empty or partial list). Each baseline is written to a temp file next to it and moved into
+# place only when both are complete.
+lint_update() {
+  local cur out_root out_e2e new_fmt new_clippy ok=1
+  echo "+ cargo fmt --all -- --check -l   (root and e2e/ workspaces)" >&2
+  ci_mktemp; cur="$REPLY"
+  fmt_unclean > "$cur" || ok=0
+  ci_mktemp; out_root="$REPLY"; ci_mktemp; out_e2e="$REPLY"
+  clippy_collect "$out_root" "$out_e2e" || ok=0
+  if [ "$ok" != 1 ]; then
+    echo "lint --update: REFUSED: cargo fmt or cargo clippy failed (see above); $FMT_BASELINE and $CLIPPY_BASELINE are unchanged"
+    return 1
+  fi
+  ci_mktemp "$(dirname "$FMT_BASELINE")/.fmt-baseline.XXXXXX"; new_fmt="$REPLY"
+  ci_mktemp "$(dirname "$CLIPPY_BASELINE")/.clippy-baseline.XXXXXX"; new_clippy="$REPLY"
+  {
+    echo "# Files that are not rustfmt-clean (cargo fmt --all -- --check -l, root and e2e/ workspaces), one repo-relative path per line."
+    echo "# The formatting ratchet (scripts/ci.sh lint) fails for an unclean file NOT listed here and warns when a listed file is clean."
+    echo "# This list should only ever shrink: format a file, then run scripts/ci.sh lint --update. Never add to it by hand."
+    cat "$cur"
+  } > "$new_fmt"
+  if ! python3 -I -c "$CLIPPY_PY" update "$new_clippy" "$ROOT" ".=$out_root" "e2e=$out_e2e"; then
+    echo "lint --update: REFUSED; $FMT_BASELINE and $CLIPPY_BASELINE are unchanged"
+    return 1
+  fi
+  chmod 0644 "$new_fmt" "$new_clippy"
+  mv -f "$new_fmt" "$FMT_BASELINE"
+  mv -f "$new_clippy" "$CLIPPY_BASELINE"
+  echo "fmt: baseline rewritten, $(wc -l < "$cur") unformatted files"
+  echo "clippy: baseline rewritten ($CLIPPY_BASELINE)"
+}
+
 job_lint() {
-  local update=0
   case "${1:-}" in
-    "") ;;
-    --update) update=1 ;;
+    "")
+      local rc=0
+      lint_fmt || rc=1
+      lint_clippy || rc=1
+      return $rc ;;
+    --update) lint_update ;;
     *) echo "ci.sh: lint takes only --update" >&2; exit 2 ;;
   esac
-  local rc=0
-  lint_fmt "$update" || rc=1
-  lint_clippy "$update" || rc=1
-  return $rc
 }
 
 # ---------------------------------------------------------------- tests
@@ -309,10 +350,9 @@ job_docs() {
   # way (gate.sh runs one file at a time with --test-threads=1 because its CLUSTER files share one namespace; these do not).
   flags=()
   while IFS= read -r s; do flags+=(--test "$s"); done < <(grep -v '^[[:space:]]*#' e2e/gate/no-cluster.txt | grep -v '^[[:space:]]*$')
-  local kc; kc="$(mktemp)"
+  local kc; ci_mktemp; kc="$REPLY"
   echo "+ (cd e2e && KUBECONFIG=<empty> KUBECLAW_E2E_PROFILE=no-cluster cargo test --no-fail-fast <${#flags[@]} words: --test <stem> for every stem of e2e/gate/no-cluster.txt>)" >&2
-  (cd e2e && KUBECONFIG="$kc" KUBECLAW_E2E_PROFILE=no-cluster cargo test --no-fail-fast "${flags[@]}") || { rm -f "$kc"; return 1; }
-  rm -f "$kc"
+  (cd e2e && KUBECONFIG="$kc" KUBECLAW_E2E_PROFILE=no-cluster cargo test --no-fail-fast "${flags[@]}") || return 1
 
   run scripts/tests/release_test.sh
   run scripts/tests/ci_test.sh
