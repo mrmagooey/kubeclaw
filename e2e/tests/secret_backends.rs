@@ -1,8 +1,8 @@
 // e2e/tests/secret_backends.rs
 //
 // External secret backends, dynamic services and per-user credentials (docs/specs/2026-10-10-v2-secret-backends.md §9.3).
-// Requires the cluster from `bash e2e/build-images.sh --load kubeclaw-v2`, `bash e2e/secret-backends-up.sh pre`,
-// `kubectl --context kubeclaw-v2 apply -k e2e/manifests` and `bash e2e/secret-backends-up.sh post` (cluster-up.sh does all four);
+// Requires the cluster from `bash e2e/build-images.sh --load kubeclaw-e2e`, `bash e2e/secret-backends-up.sh pre`,
+// `kubectl --context kubeclaw-e2e apply -k e2e/manifests` and `bash e2e/secret-backends-up.sh post` (cluster-up.sh does all four);
 // `configured()` names the missing piece. Serial: `-- --test-threads=1` (the tests share the cluster, the backend and the policy).
 // ORDER: the `zz_restore_default_cluster` test relies on libtest running tests in name order, i.e. `-- --test-threads=1` (the gate does this).
 mod support;
@@ -183,7 +183,7 @@ fn ssb() -> &'static Ssb {
 
 /// Fails fast, naming the command, when the cluster predates this change.
 fn configured() -> Result<()> {
-    let hint = "run `bash e2e/build-images.sh --load kubeclaw-v2 && bash e2e/secret-backends-up.sh pre && kubectl --context kubeclaw-v2 \
+    let hint = "run `bash e2e/build-images.sh --load kubeclaw-e2e && bash e2e/secret-backends-up.sh pre && kubectl --context kubeclaw-e2e \
                 apply -k e2e/manifests && bash e2e/secret-backends-up.sh post` (cluster-up.sh does all four)";
     kubectl(&["-n", NAMESPACE, "get", "deployment/vault", "-o", "name"])
         .map_err(|e| anyhow::anyhow!("PRECONDITION: deployment/vault is missing ({e:#}): {hint}"))?;

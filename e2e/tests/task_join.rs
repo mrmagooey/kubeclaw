@@ -8,7 +8,7 @@
 // does, with the same drop guard created BEFORE the mutation.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with the coordinator, broker and tool-slow images rebuilt from this branch
-// (`bash e2e/build-images.sh --load kubeclaw-v2`), and must run with `--test-threads=1`.
+// (`bash e2e/build-images.sh --load kubeclaw-e2e`), and must run with `--test-threads=1`.
 mod support;
 
 use std::sync::Mutex;

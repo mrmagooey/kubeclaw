@@ -3242,12 +3242,12 @@ altogether.
   Workspace run: ~26-33 min (was 86).
   **Never `docker rm -f $(docker ps -aq)`** — that kills the minikube node
   (done once; the cluster had to be restarted).
-- **E2E cluster**: minikube profile `kubeclaw-v2`, namespace `kubeclaw-e2e`.
+- **E2E cluster**: minikube profile `kubeclaw-e2e` (the harness default since 2026-11-30; earlier records name the deleted `kubeclaw-v2`), namespace `kubeclaw-e2e`.
   `e2e/cluster-up.sh` recreates the profile (~16 min; images come from
   `e2e/build-images.sh` on the host daemon, whose BuildKit cache survives
   the profile delete — an unchanged tree needs <1 min of image work, a
   first build ~25 min). To pick up code changes without a bring-up:
-  `e2e/build-images.sh && e2e/build-images.sh --load-only kubeclaw-v2`, then
+  `e2e/build-images.sh && e2e/build-images.sh --load-only kubeclaw-e2e`, then
   restart the affected Deployments. The host fixtures' TLS material lives
   outside every checkout, so any checkout can run the e2e tests and refresh
   the shards: the Ergo IRC fixture's in `HARNESS_ERGO_TLS_DIR` (default

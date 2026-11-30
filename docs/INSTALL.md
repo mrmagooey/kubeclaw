@@ -2688,7 +2688,7 @@ Docker daemon (Postgres and Vault run as throwaway containers); the `docs` job n
 but no cluster. After editing anything under `docs/` run `scripts/ci.sh docs`; `docs/DOC-TESTS.md` explains what the doc tests
 check and how to update one. `.github/workflows/ci.yml` runs the same jobs on pushes to main and on pull requests, and
 `.github/workflows/e2e.yml` (manual) runs the smoke tier on one minikube cluster; neither has run on a hosted runner yet. The
-full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`).
+full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`). The harness's default minikube profile and kubectl context is `kubeclaw-e2e` (override with `KUBECLAW_E2E_PROFILE`); shards 2..4 are `kubeclaw-e2e-2..4`.
 
 ## Running outside Kubernetes
 

@@ -402,7 +402,7 @@ if [ -n "$KUBECLAW_E2E_RUN_DIR" ]; then
     if [ -n "$(tr -d '\0' < /proc/$p/cmdline 2>/dev/null)" ]; then echo "pf-alive-at-cargo $p" >> "$SHIM_LOG"; else echo "pf-dead-at-cargo $p" >> "$SHIM_LOG"; fi
   done
   if [ -e "$SHIM_DIR/plant" ]; then
-    bash -c 'exec -a "@K@ --context kubeclaw-v2 port-forward" sleep 60' >/dev/null 2>&1 &
+    bash -c 'exec -a "@K@ --context kubeclaw-e2e port-forward" sleep 60' >/dev/null 2>&1 &
     echo $! >> "$KUBECLAW_E2E_RUN_DIR/port-forward.pids"; echo "$!" >> "$SHIM_DIR/planted"; echo "$!" > "$SHIM_DIR/planted.$stem"
   fi
 fi
@@ -613,7 +613,7 @@ fn resume_skips_ok_files_and_every_cluster_client_call_is_pinned_to_the_harness_
     let calls: Vec<_> = log.lines().filter(|l| l.starts_with(&format!("{K} "))).collect();
     assert!(!calls.is_empty());
     for l in calls {
-        assert!(l.starts_with(&format!("{K} --context kubeclaw-v2 ")), "unpinned call: {l}");
+        assert!(l.starts_with(&format!("{K} --context kubeclaw-e2e ")), "unpinned call: {l}");
         assert!(!l.contains("use-context"));
     }
     assert!(!log.contains("UNEXPECTED"));
@@ -717,7 +717,7 @@ fn the_first_not_ready_file_ends_the_cluster_section_at_once() {
 
 fn spawn_orphan_forward() -> std::process::Child {
     // argv[0] carries the whole client-looking command line, which is what harness_stop_port_forwards matches before it kills.
-    Command::new("bash").args(["-c", &format!("exec -a '{K} --context kubeclaw-v2 port-forward' sleep 60")]).spawn().unwrap()
+    Command::new("bash").args(["-c", &format!("exec -a '{K} --context kubeclaw-e2e port-forward' sleep 60")]).spawn().unwrap()
 }
 
 fn alive(pid: u32) -> bool {

@@ -138,7 +138,7 @@ impl Sandbox {
             .env("SHIM_LOG", self.dir.join("shim.log"))
             .env("KUBECLAW_E2E_RUN_DIR", self.run_dir())
             .env("SHIM_API_DOWN", self.dir.join("api-down"))
-            .env("SHIM_PROFILE", "kubeclaw-v2")
+            .env("SHIM_PROFILE", "kubeclaw-e2e")
             .env("SHIM_NAMESPACES", HARNESS_NS)
             .env("SHIM_CONTAINERS", "")
             .env("SHIM_NETWORKS", "bridge=172.17.0.0/16 kubeclaw-local=192.168.59.0/24,fd00::/64")
@@ -170,7 +170,7 @@ fn default_flow_with_only_harness_namespaces_proceeds_and_deletes_the_default_pr
     let out = sb.run("cluster-down.sh", &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     let log = sb.log();
-    assert!(log.contains("minikube delete -p kubeclaw-v2"), "{log}");
+    assert!(log.contains("minikube delete -p kubeclaw-e2e"), "{log}");
     // Positive control for the fixture: the namespace listing was really consulted.
     assert!(log.contains("get namespaces"), "{log}");
 }
@@ -288,7 +288,7 @@ fn force_recreate_overrides_the_foreign_namespace_refusal() {
     );
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(
-        sb.log().contains("minikube delete -p kubeclaw-v2"),
+        sb.log().contains("minikube delete -p kubeclaw-e2e"),
         "{}",
         sb.log()
     );
@@ -380,7 +380,9 @@ fn a_custom_profile_is_used_everywhere_and_the_default_never_appears() {
         );
         assert!(out.status.success(), "{script}: {}", stderr(&out));
         let log = sb.log();
-        assert!(!log.contains("kubeclaw-v2"), "{script}: {log}");
+        for forbidden in ["-p kubeclaw-e2e", "--context kubeclaw-e2e", "--network kubeclaw-e2e"] {
+            assert!(!log.contains(forbidden), "{script}: {forbidden}: {log}");
+        }
         for line in log.lines().filter(|l| l.starts_with("kubectl")) {
             assert!(
                 line.starts_with("kubectl --context kc-other "),
@@ -412,7 +414,7 @@ fn dry_run_prints_the_destructive_actions_and_changes_nothing() {
     assert!(out.status.success(), "{}", stderr(&out));
     let so = stdout(&out);
     assert!(
-        so.contains("DRY-RUN would: minikube delete -p kubeclaw-v2"),
+        so.contains("DRY-RUN would: minikube delete -p kubeclaw-e2e"),
         "{so}"
     );
     assert!(so.contains("DRY-RUN would: docker rm -f ergo-ext"), "{so}");
@@ -442,7 +444,7 @@ fn the_scripts_never_call_pkill_and_stop_only_the_recorded_port_forwards() {
             .unwrap()
     };
     let mut recorded =
-        spawn("kubectl --context kubeclaw-v2 port-forward -n kubeclaw-e2e svc/coordinator 1:9001");
+        spawn("kubectl --context kubeclaw-e2e port-forward -n kubeclaw-e2e svc/coordinator 1:9001");
     let mut foreign =
         spawn("kubectl --context other port-forward -n kubeclaw-e2e svc/coordinator 2:9001");
     let mut reused_pid = spawn("some-unrelated-daemon");
@@ -528,7 +530,7 @@ fn a_failing_profile_probe_refuses_instead_of_reading_as_absent() {
         &[("SHIM_PROFILE_LIST_FAIL", "1"), ("KUBECLAW_E2E_FORCE_RECREATE", "1")],
     );
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(sb.log().contains("minikube delete -p kubeclaw-v2"));
+    assert!(sb.log().contains("minikube delete -p kubeclaw-e2e"));
 }
 
 #[test]
@@ -550,8 +552,8 @@ fn a_stopped_profile_is_started_non_destructively_then_checked() {
     let out = sb.run("cluster-down.sh", &[]);
     assert!(out.status.success(), "{}", stderr(&out));
     let log = sb.log();
-    let start = log.find("minikube start -p kubeclaw-v2").expect(&log);
-    let delete = log.find("minikube delete -p kubeclaw-v2").expect(&log);
+    let start = log.find("minikube start -p kubeclaw-e2e").expect(&log);
+    let delete = log.find("minikube delete -p kubeclaw-e2e").expect(&log);
     assert!(start < delete, "{log}");
     assert!(log.contains("--subnet=192.168.58.0/24"), "{log}");
     // Starting a profile must never switch the user's current kubectl context.
@@ -933,7 +935,7 @@ fn refresh_dry_run_checks_then_prints_the_plan_and_never_deletes() {
             assert!(!log.contains(forbidden), "{forbidden}: {log}");
         }
         assert!(log.contains("get --raw=/readyz"), "{log}");
-        let profile = all.iter().find(|(k, _)| *k == "KUBECLAW_E2E_PROFILE").map_or("kubeclaw-v2", |(_, v)| v);
+        let profile = all.iter().find(|(k, _)| *k == "KUBECLAW_E2E_PROFILE").map_or("kubeclaw-e2e", |(_, v)| v);
         for line in log.lines().filter(|l| l.starts_with("kubectl")) {
             assert!(line.starts_with(&format!("kubectl --context {profile} ")), "unpinned: {line}");
         }
@@ -1368,7 +1370,7 @@ fn a_taken_or_overlapping_subnet_and_fixtures_off_the_fixture_subnet_are_refused
     }
     // The profile's own network (deleted by the recreate) does not count as taken.
     let sb = Sandbox::new();
-    let out = sb.run("cluster-up.sh", &[("KUBECLAW_E2E_DRY_RUN", "1"), ("SHIM_NETWORKS", "kubeclaw-v2=192.168.58.0/24")]);
+    let out = sb.run("cluster-up.sh", &[("KUBECLAW_E2E_DRY_RUN", "1"), ("SHIM_NETWORKS", "kubeclaw-e2e=192.168.58.0/24")]);
     assert!(out.status.success(), "{}", stderr(&out));
 }
 
@@ -1412,7 +1414,7 @@ fn a_shard_s_overlay_names_its_own_subnet_and_the_fixture_profile_s_is_unchanged
     let log = sb.log();
     assert!(!log.contains("apply -k"), "{log}");
     for l in log.lines().filter(|l| l.starts_with("kubectl")) {
-        assert!(l.starts_with("kubectl --context kubeclaw-v2 "), "unpinned: {l}");
+        assert!(l.starts_with("kubectl --context kubeclaw-e2e "), "unpinned: {l}");
     }
     // The fixture profile applies the kustomization unchanged.
     let sb = Sandbox::new();

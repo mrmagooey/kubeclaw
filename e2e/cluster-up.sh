@@ -4,7 +4,7 @@
 #
 # Harness safety (forgejo #56). This script DELETES and recreates the minikube profile and four fixed-name host docker
 # containers, so it checks what it is about to remove before it removes anything (e2e/harness-lib.sh):
-#   KUBECLAW_E2E_PROFILE         minikube profile / kubectl context (default kubeclaw-v2)
+#   KUBECLAW_E2E_PROFILE         minikube profile / kubectl context (default kubeclaw-e2e)
 #   KUBECLAW_E2E_NAMESPACE       harness namespace (default kubeclaw-e2e; the manifests under e2e/manifests are fixed to
 #                                kubeclaw-e2e, so another value also needs them retargeted)
 #   KUBECLAW_E2E_FORCE_RECREATE=1  delete the profile even though it holds namespaces outside the harness set

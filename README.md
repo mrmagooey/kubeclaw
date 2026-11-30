@@ -89,5 +89,5 @@ produce are in `docs/channel-adapter-guide.md` section 17.
 - Documentation is tested: `scripts/ci.sh docs` (see `docs/DOC-TESTS.md`).
 - End-to-end: `e2e/gate.sh --tier smoke|affected <base-ref>|full` runs against a minikube cluster, and `e2e/gate-shards.sh` spreads
   one selection over several clusters. `e2e/cluster-up.sh` creates the cluster; its profile is `KUBECLAW_E2E_PROFILE` (the script
-  default is `kubeclaw-v2`; the maintainer's current profile is `kubeclaw-e2e`). Pin `kubectl --context` to it.
+  default is `kubeclaw-e2e`; shards 2..4 are `kubeclaw-e2e-2..4`). Pin `kubectl --context` to it.
 - CI: `.github/workflows/ci.yml` and `e2e.yml` exist but have not run on a hosted runner yet.

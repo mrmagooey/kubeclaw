@@ -50,9 +50,9 @@ use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
 
-/// The default minikube profile / kubectl context (`e2e/harness-lib.sh`: `PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-v2}"`);
+/// The default minikube profile / kubectl context (`e2e/harness-lib.sh`: `PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-e2e}"`);
 /// a test in `kube_context_pin.rs` keeps the two defaults equal.
-pub const DEFAULT_KUBE_CONTEXT: &str = "kubeclaw-v2";
+pub const DEFAULT_KUBE_CONTEXT: &str = "kubeclaw-e2e";
 
 /// The kubectl context every command is pinned to: `KUBECLAW_E2E_PROFILE` or [`DEFAULT_KUBE_CONTEXT`]. minikube names the
 /// context after the profile, so this is also the `-p` argument of every minikube call.
