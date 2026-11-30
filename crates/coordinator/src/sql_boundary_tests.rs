@@ -57,7 +57,6 @@ const REMAINING: &[(&str, usize)] = &[
     ("coordinator/src/turn/channel_output.rs", 1),
     ("coordinator/src/turn/mod.rs", 3),
     ("coordinator/src/turn/tools.rs", 1),
-    ("policy/src/sql.rs", 6),
 ];
 
 const CALLS: &[&str] = &["query", "query_as", "query_scalar", "raw_sql"];

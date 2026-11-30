@@ -10,6 +10,7 @@ pub mod approval_request;
 pub mod attachment;
 pub mod attachment_handle;
 pub mod audit;
+pub mod authz_grants;
 pub mod capability;
 pub mod capability_health;
 pub mod channel_outbound;

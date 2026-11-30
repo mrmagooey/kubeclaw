@@ -242,6 +242,17 @@ pub enum SetUserStatusOutcome {
     Pending,
 }
 
+/// Whether the user with id `user_id` (text, cast to uuid) is `active`: `None` when no such user exists. The policy
+/// engine's first check in `authorize()` (`crates/policy/src/sql.rs`).
+pub async fn user_active_status(pool: &PgPool, user_id: &str) -> anyhow::Result<Option<bool>> {
+    let active: Option<bool> =
+        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1::uuid"#)
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(active)
+}
+
 /// Sets `username`'s `"user".status` to `'active'` (`to_active: true`) or
 /// `'disabled'` (S3-T4, A16/A22). Returns `Ok(None)` for an unknown
 /// username, matching every other `set_*`/`delete_*` "missing row" shape in

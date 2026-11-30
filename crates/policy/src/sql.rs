@@ -189,23 +189,8 @@ impl SqlPolicyEngine {
         &self,
         principal_id: &str,
     ) -> anyhow::Result<PermissionSet> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"
-            WITH user_groups AS (
-                SELECT group_id::text AS gid
-                FROM group_member
-                WHERE user_id = $1::uuid
-            )
-            SELECT rp.verb, rp.resource
-            FROM role_permission rp
-            JOIN role_binding rb ON rb.role_id = rp.role_id
-            WHERE (rb.subject_kind = 'user' AND rb.subject_id = $1)
-               OR (rb.subject_kind = 'group' AND rb.subject_id IN (SELECT gid FROM user_groups))
-            "#,
-        )
-        .bind(principal_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows =
+            kubeclaw_store::authz_grants::user_and_group_grants(&self.pool, principal_id).await?;
         rows_to_permission_set(rows)
     }
 
@@ -216,18 +201,7 @@ impl SqlPolicyEngine {
     /// as "no restriction," the same rule U4 applies to a missing
     /// `unverified-ceiling` role row.
     async fn load_channel_verification(&self, channel_id: &str) -> anyhow::Result<Option<String>> {
-        sqlx::query_scalar(
-            r#"
-            SELECT cm.verification
-            FROM channel_instance ci
-            JOIN channel_manifest cm ON cm.type = ci.type
-            WHERE ci.id = $1
-            "#,
-        )
-        .bind(channel_id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(Into::into)
+        kubeclaw_store::authz_grants::channel_verification(&self.pool, channel_id).await
     }
 
     /// Forgejo #5: the instance's own `ceiling_role` override (migration
@@ -236,10 +210,8 @@ impl SqlPolicyEngine {
         &self,
         channel_id: &str,
     ) -> anyhow::Result<Option<String>> {
-        let role: Option<Option<String>> =
-            sqlx::query_scalar("SELECT ceiling_role FROM channel_instance WHERE id = $1")
-                .bind(channel_id)
-                .fetch_optional(&self.pool)
+        let role =
+            kubeclaw_store::authz_grants::channel_ceiling_role_override(&self.pool, channel_id)
                 .await?;
         Ok(role.flatten())
     }
@@ -250,17 +222,7 @@ impl SqlPolicyEngine {
     /// protection, is somehow missing entirely -- yields an empty
     /// `PermissionSet` either way: fail closed, not "no restriction."
     async fn load_ceiling_role(&self, role: &str) -> anyhow::Result<PermissionSet> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"
-            SELECT rp.verb, rp.resource
-            FROM role_permission rp
-            JOIN role r ON r.id = rp.role_id
-            WHERE r.name = $1
-            "#,
-        )
-        .bind(role)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows = kubeclaw_store::authz_grants::named_role_permissions(&self.pool, role).await?;
         rows_to_permission_set(rows)
     }
 
@@ -270,17 +232,8 @@ impl SqlPolicyEngine {
     /// principal down to nothing, which is the correct behavior for a
     /// channel nobody has configured any grants for.
     async fn load_channel_ceiling(&self, channel_id: &str) -> anyhow::Result<PermissionSet> {
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            r#"
-            SELECT rp.verb, rp.resource
-            FROM role_permission rp
-            JOIN role_binding rb ON rb.role_id = rp.role_id
-            WHERE rb.subject_kind = 'channel_instance' AND rb.subject_id = $1
-            "#,
-        )
-        .bind(channel_id)
-        .fetch_all(&self.pool)
-        .await?;
+        let rows =
+            kubeclaw_store::authz_grants::channel_ceiling_grants(&self.pool, channel_id).await?;
         rows_to_permission_set(rows)
     }
 
@@ -342,10 +295,7 @@ impl PolicyEngine for SqlPolicyEngine {
         // backwards for `/admin/users/:username/enable`: a narrow admin
         // re-enabling a disabled superadmin must still fail dominance.
         let active: Option<bool> =
-            sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1::uuid"#)
-                .bind(&principal_id)
-                .fetch_optional(&self.pool)
-                .await?;
+            kubeclaw_store::rbac::user_active_status(&self.pool, &principal_id).await?;
         if active != Some(true) {
             let reason = "principal is disabled or does not exist".to_string();
             self.write_audit(
