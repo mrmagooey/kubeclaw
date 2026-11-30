@@ -1,6 +1,6 @@
 # v2 single-user self-host first run
 
-Status: draft r2 (auto-develop; r1 not coherent, concerns 1-12 applied). Phase 3, scenario 1 of the 2026-11-29 architectural-review programme (integration branch
+Status: approved r2 (auto-develop; coherent at round 2; r1 concerns applied). Phase 3, scenario 1 of the 2026-11-29 architectural-review programme (integration branch
 `programme/arch-review`).
 
 ## 1. Request
@@ -60,3 +60,23 @@ renders `deploy/overlays/quickstart` with the demo or real-model component, appl
 of the operator image (seed, then registration), stores the channel credential as a Secret from the host, and prints how to
 chat. `chat.sh` talks to the in-cluster channel-http adapter through a port-forward as the
 single user `me`. Nothing is published, nothing uses host-built binaries, and INSTALL's production path is unchanged.
+
+## 5. Implementation notes
+
+Binding notes from the round-2 review:
+- The bootstrap script reads the admin password from stdin ONCE into a variable and feeds it to `kubeclaw-store seed
+  --admin-password-stdin` and `kubeclaw-admin login --password-stdin` separately; it exports `KUBECLAW_ADMIN_TOKEN` (never
+  `--token`, which would put it in argv) and `KUBECLAW_ADMIN_URL=http://coordinator:9002`.
+- Every command's stdout except the final `CHANNEL_CREDENTIAL=<hex>` line goes to stderr; `up.sh` parses that line by its
+  prefix (kubectl attach may interleave its own messages). `channel-instance put` prints the credential only on create (201).
+- channel-http also needs `KUBECLAW_CHANNEL_TYPE=http` and a non-loopback `KUBECLAW_HTTP_BIND`; the credential Secret mount
+  must be readable by the nonroot user (defaultMode 0440 with fsGroup 65532, as the base does for the keyring).
+- The real-mode egress policy reuses the base's cluster CIDR literals (`10.244.0.0/16`, `10.96.0.0/12`) as exceptions; the
+  `broker-catalog` ConfigMap is a single JSON string, so each mode component REPLACES `catalog.json` in full (restating the
+  `kubeclaw-gateway` entry), as INSTALL documents.
+- The operator image pins a minimal package set and runs as a non-root user; `kubectl run --overrides` replaces the pod
+  spec, so the override JSON sets `securityContext` and `resources` explicitly.
+- The content tag hashes HEAD, the tracked diff and untracked non-ignored files.
+- The unit test's argv check covers the `kubectl run --overrides` JSON (a secretKeyRef is fine; the password must never appear).
+
+(Filled during implementation: measured build time and footprint, deviations.)
