@@ -290,6 +290,7 @@ fn every_kubeclaw_admin_subcommand_path_is_documented_in_install() {
 /// `(schema, field)` pairs (field a dotted path, notation in `walk`) that the author document does not mention in backticks
 /// today. May only shrink.
 const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
+    ("manifest-capability.schema.json", "upstream.credential"),
     (
         "manifest-channel-instance.schema.json",
         "verification_credential",
@@ -364,7 +365,9 @@ const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
         "manifest-channel.schema.json",
         "verification_config.timestamp_header",
     ),
+    ("manifest-sandbox.schema.json", "commands.allow"),
     ("manifest-sandbox.schema.json", "run_as.gid"),
+    ("manifest-sandbox.schema.json", "run_as.uid"),
     (
         "manifest-tool.schema.json",
         "identity_claims.conversation_kind",
@@ -381,6 +384,7 @@ const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
     ),
     ("manifest-tool.schema.json", "identity_claims.username"),
     ("manifest-tool.schema.json", "run_as.gid"),
+    ("manifest-tool.schema.json", "run_as.uid"),
 ];
 
 /// Manifest schema file -> the documents that must mention its fields (any one of them). A file in the schema directory whose
@@ -555,27 +559,89 @@ fn the_schema_walk_follows_items_branches_maps_and_refs() {
     assert_eq!(got, want);
 }
 
-/// Whether `doc` mentions `field` in backticks. A name is mentioned as `` `name` `` or when a longer backticked expression
-/// starts with it (`` `tools.allow` ``, `` `uses: {..}` ``, `` `upstream.credential` ``): the character after the name must not
-/// continue an identifier. A nested `parent.child` is mentioned as that dotted name, or as `child` in backticks when the
-/// document also mentions `parent` in backticks (the guides often list nested keys in a table under their parent).
-fn mentioned(doc: &str, field: &str) -> bool {
-    let plain = |name: &str| {
-        let pat = format!("`{name}");
-        doc.match_indices(&pat).any(|(i, _)| {
-            !doc[i + pat.len()..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-')
-        })
-    };
-    match field.split_once('.') {
-        None => plain(field),
-        Some((parent, _)) => {
-            let child = field.rsplit('.').next().unwrap();
-            plain(field) || (plain(parent) && plain(child))
+fn continues_identifier(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '-'
+}
+
+/// Whether `text` has a backticked expression that starts with the dotted path `segs` (a `*` segment matches any one
+/// segment: `` `hook_config.<hook>.budget_secs` `` for `hook_config.*.budget_secs`). The character after the path must not
+/// continue an identifier, so `` `tools.allow` `` and `` `uses: {..}` `` start with `tools` and `uses`, but
+/// `` `thinking_maximum` `` does not start with `thinking_max`.
+fn backticked(text: &str, segs: &[&str]) -> bool {
+    text.match_indices('`').any(|(i, _)| {
+        let mut r = &text[i + 1..];
+        for (k, seg) in segs.iter().enumerate() {
+            if k > 0 {
+                match r.strip_prefix('.') {
+                    Some(x) => r = x,
+                    None => return false,
+                }
+            }
+            if *seg == "*" {
+                let n = r
+                    .find(|c: char| c == '.' || c == '`' || c.is_whitespace())
+                    .unwrap_or(r.len());
+                if n == 0 {
+                    return false;
+                }
+                r = &r[n..];
+            } else {
+                match r.strip_prefix(seg) {
+                    Some(x) => r = x,
+                    None => return false,
+                }
+            }
         }
+        !r.chars().next().is_some_and(continues_identifier)
+    })
+}
+
+/// The Markdown sections of `doc`: the text between two heading lines (`#` to `######` and a space, at the start of a
+/// line, of any level), a heading belonging to the section it opens. Lines inside ``` or ~~~ fences are not headings.
+fn sections(doc: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut pos, mut fence) = (0, 0, false);
+    for line in doc.split_inclusive('\n') {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fence = !fence;
+        } else if !fence {
+            let hashes = line.len() - line.trim_start_matches('#').len();
+            let after = line[hashes..].chars().next();
+            if (1..=6).contains(&hashes) && after.is_none_or(char::is_whitespace) && pos > start {
+                out.push(&doc[start..pos]);
+                start = pos;
+            }
+        }
+        pos += line.len();
     }
+    out.push(&doc[start..]);
+    out
+}
+
+/// Whether `doc` mentions `field` (a dotted path, notation in `walk`) in backticks. A top-level name: anywhere, as the start
+/// of a backticked expression (`backticked`). A nested path `parent.child`: either the whole dotted path in backticks
+/// anywhere, or `child` in backticks in the same section (`sections`) as a backticked mention of the parent (its whole dotted
+/// path, or its last named segment: the guides list nested keys in a table or list under their parent's heading). A child
+/// mentioned in one section and its parent in another does not count, so a common child name (`name`, `id`, `path`) is not
+/// documented by appearing anywhere in a long guide.
+fn mentioned(doc: &str, field: &str) -> bool {
+    let segs: Vec<&str> = field.split('.').collect();
+    if backticked(doc, &segs) {
+        return true;
+    }
+    if segs.len() == 1 {
+        return false;
+    }
+    let (child, parent) = segs.split_last().unwrap();
+    let parent_name = parent
+        .iter()
+        .rev()
+        .find(|s| **s != "*")
+        .expect("a path has a named segment before its child");
+    sections(doc).into_iter().any(|s| {
+        backticked(s, &[child]) && (backticked(s, parent) || backticked(s, &[parent_name]))
+    })
 }
 
 #[test]
@@ -592,6 +658,48 @@ fn the_mentioned_rule_accepts_and_refuses_what_it_should() {
     );
     assert!(!mentioned(doc, "output.thinking_min"));
     assert!(!mentioned("thinking_max without backticks", "thinking_max"));
+}
+
+#[test]
+fn a_nested_field_needs_its_dotted_path_or_its_parent_in_the_same_section() {
+    let doc = "# Guide\n\nIntro with `volumes` and `name`.\n\n## Volumes\n\n| `volumes` | list |\n| `class` | storage class |\n\n\
+               ## Hooks\n\nThe `path` of a file. `run_as.gid` is the group.\n\n```sh\n# not a heading: `budget_secs`\n```\n\n\
+               `hook_config` keys: `budget_secs`.\n\n### Other\n\nSee `hook_config.<hook>.on_error` and `groups`.\n\n#### Deep\n\n`prefixes` here.\n";
+    assert!(
+        mentioned(doc, "volumes.class"),
+        "child and parent in one section"
+    );
+    assert!(
+        mentioned(doc, "volumes.name"),
+        "the intro section has both `volumes` and `name`"
+    );
+    assert!(
+        !mentioned(doc, "volumes.path"),
+        "`path` is in the Hooks section, `volumes` is not: a common child name elsewhere does not count"
+    );
+    assert!(mentioned(doc, "run_as.gid"), "the dotted path anywhere");
+    assert!(
+        mentioned(doc, "hook_config.*.budget_secs"),
+        "a fence's `#` line does not end the section, so `budget_secs` shares it with `hook_config`"
+    );
+    assert!(
+        mentioned(doc, "hook_config.*.on_error"),
+        "a `*` segment matches any one segment of the dotted form"
+    );
+    assert!(!mentioned(doc, "hook_config.*.mime"));
+    assert!(
+        !mentioned(doc, "identity_claims.groups.prefixes"),
+        "`prefixes` is under a deeper heading than `groups`: another section"
+    );
+    assert!(!backticked(
+        "`hook_config.on_error`",
+        &["hook_config", "*", "on_error"]
+    ));
+    assert!(backticked("`a.b.c`", &["a", "b", "c"]) && !backticked("`a.b.cd`", &["a", "b", "c"]));
+    assert_eq!(
+        sections("x\n# A\ny\n#nope\n## B\n```\n# c\n```\n"),
+        ["x\n", "# A\ny\n#nope\n", "## B\n```\n# c\n```\n"]
+    );
 }
 
 #[test]
