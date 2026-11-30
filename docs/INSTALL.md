@@ -177,6 +177,10 @@ patches:
   - target: {kind: NetworkPolicy, name: restricted-dns-egress}
     patch: |-
       - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  # only with the `kubernetes` secret backend component (its policy does not exist otherwise, and a patch with no target match is silently ignored)
+  - target: {kind: NetworkPolicy, name: broker-egress-kube-api}
+    patch: |-
+      - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
   # the two env values, by name (a strategic-merge patch; env entries merge on `name`)
   - patch: |-
       apiVersion: apps/v1
@@ -356,7 +360,7 @@ So a working install needs a catalog entry whose `id` is exactly `anthropic`, an
 `deploy/base`, with the namespace rewritten by the production overlay) must be the broker URL ending in `/anthropic`. Without the
 entry every turn fails at the broker (the e2e cluster points the same entry at its fake LLM, `e2e/manifests/broker-catalog-patch.yaml`).
 
-For the Anthropic API add this entry to the `entries` array of the `broker-catalog` ConfigMap (this block is parsed by
+For the Anthropic API add this entry to the `entries` array of the `broker-catalog` ConfigMap's `catalog.json` (this block is parsed by
 `Catalog::from_json` in the doc test `crates/coordinator/tests/docs_install_b2.rs`):
 
 ```json
@@ -365,6 +369,26 @@ For the Anthropic API add this entry to the `entries` array of the `broker-catal
   "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
 ```
 
+- **The ConfigMap holds one string, so a patch restates the whole catalog.** `catalog.json` is a single string value (`data["catalog.json"]`); a kustomize patch replaces the string, it does not merge into `entries`.
+  Your overlay's patch must therefore carry the base's `kubeclaw-gateway` entry (with its `host` and `ANTHROPIC_BASE_URL` edited to your namespace) **and** `anthropic`; omit the first and the workload gateway disappears. Shape, for the namespace `kubeclaw`:
+
+  ```yaml
+  patches:
+    - patch: |-
+        apiVersion: v1
+        kind: ConfigMap
+        metadata: {name: broker-catalog}
+        data:
+          catalog.json: |
+            {
+              "entries": [
+                { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+                { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+              ]
+            }
+  ```
+
+  Every further entry (section 8 step 1) goes in the same string. With `kubectl edit` you edit that one string directly instead.
 - **`position` is `x-api-key`, not the default.** The bare string `"header"` stamps `Authorization: Bearer <secret>`; the Anthropic
   API authenticates a key with the `x-api-key` header, so use the named-header object above (it stamps the raw secret).
 - **The key** is the `anthropic-api-key` key of `broker-credentials` (section 5): `kubectl patch secret broker-credentials -n kubeclaw --type merge -p '{"stringData": {"anthropic-api-key": "<your key>"}}'`.
@@ -372,7 +396,7 @@ For the Anthropic API add this entry to the `entries` array of the `broker-catal
 - **The network clause.** Add a `to:` clause to `broker-egress` for the addresses `api.anthropic.com` resolves to, port 443 (section 8 step 2: the
   catalog and the policy compose by intersection; without the clause the call fails as `502 upstream request failed`).
   `broker-dns` resolves the name for the broker (section 9).
-- **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap, then
+- **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap (above), then
   restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same.
 
 ### Choose the model (`KUBECLAW_MODEL`)
@@ -2663,7 +2687,7 @@ The coordinator signs its model-call and Job tokens with the new key from its fi
 restart both Deployments) only when nothing signed by it should still work, because removing it makes **every** token that key signed fail with `401 invalid token`, until the holder gets a new one:
 
 - broker tokens issued at a capability's exchange last up to 15 minutes (see "Revocation" under "Operating externally-deployed capabilities"): wait that long after the last signing;
-- channel tokens last up to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h by default) unless renewed, and capability service tokens 30 days by default (90 at most): mint them again after removal (section 12, "Admin API keys" and the capability steps).
+- channel tokens last up to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h by default) unless renewed, and capability service tokens 30 days by default (90 at most): mint them again after removal (section 12, "Lifetime and renewal" for channel tokens, and the capability steps). Admin API keys are not affected: they are random `kcak_` values stored as SHA-256 hashes, not keyring-signed.
 
 That is also the revocation path for a leaked token: retire the key that signed it ("Lifetime and renewal" in section 12). Nothing in the database is encrypted with this key
 ("Backup and restore", "What else to back up"); losing the keyring, as opposed to rotating it, invalidates every outstanding token.
@@ -2673,21 +2697,25 @@ That is also the revocation path for a leaked token: retire the key that signed 
 Back up first if you may want the data ("Backup and restore"): everything below is irreversible. Read what each command removes before running it.
 
 1. **Stop the traffic.** Disconnect or delete the channel adapters and anything that calls the admin API.
-2. **Delete the namespaced objects.** `kubectl delete -k <your overlay>` removes everything that overlay renders: the five Deployments, Services, ConfigMaps, ServiceAccounts, Roles and
+2. **Delete the namespaced objects.** `kubectl delete -k <your overlay>` removes everything that overlay renders, **including the Namespace itself**
+   (`deploy/base/namespace.yaml`, named `kubeclaw` unless your overlay's `namespace:` renames it; the single-namespace overlay renders it too). Deleting a Namespace cascades to **every namespaced object in it, whether or not the overlay
+   rendered it**: the hand-made Secrets, the run-time Jobs, pods and managed-volume claims of step 3, and the data of every PersistentVolumeClaim. This is irreversible, so take the backup first ("Backup and restore"). The overlay renders the five Deployments, Services, ConfigMaps, ServiceAccounts, Roles and
    RoleBindings, NetworkPolicies and, **with the production overlay, the PersistentVolumeClaim `postgres-data`, which deletes the database** (the volume's data goes with it if its reclaim
    policy is `Delete`; with `Retain` the PersistentVolume stays and holds the data until you delete it). Components you added (`postgres-backup`, `metrics`, `managed-volumes`, ...) are removed
    the same way, and the backup claim `postgres-backup` with its dumps with them: copy the dumps off first.
-3. **Delete what the coordinator created at run time** (none of it is in the overlay; it survives step 2 until the namespace goes): tool and capability Jobs and their pods
+   **To keep the namespace or some of its data**, do not run `delete -k` on the whole overlay. Either build the overlay without the Namespace (render it with `kubectl kustomize <your overlay>`, remove the `kind: Namespace` document, and pipe the rest to `kubectl delete -f -`), or delete selectively
+   (`kubectl delete deployment,service,configmap,networkpolicy,serviceaccount,role,rolebinding -n kubeclaw -l ...` or by name) and leave `postgres-data`, `postgres-backup` and the Secrets in place.
+3. **What the coordinator created at run time** (none of it is in the overlay; step 2 removes it only because it removes the Namespace. If you kept the namespace, delete it yourself): tool and capability Jobs and their pods
    (the coordinator labels them, for example `kubeclaw.io/workload` and `kubeclaw.io/tool`), the Job token Secrets, warm sandboxes (`kubeclaw.io/warm`), and **managed-volume PersistentVolumeClaims**
    named `kc-vol-<12 hex>` and labelled `kubeclaw.io/volume=true`. Their data is deleted with the claim. Find them with
-   `kubectl get pvc -n kubeclaw -l kubeclaw.io/volume=true`. Deleting the namespace (step 5) removes all of them.
-4. **Delete the Secrets you created by hand:** `postgres-credentials`, `broker-credentials`, `broker-signing-key` (and any capability service-token Secret you stored). They are not in the overlay. Revoke the model API key
+   `kubectl get pvc -n kubeclaw -l kubeclaw.io/volume=true`. Deleting the namespace (step 2) removes all of them.
+4. **Secrets you created by hand:** `postgres-credentials`, `broker-credentials`, `broker-signing-key` (and any capability service-token Secret you stored). They are not in the overlay, so only the Namespace delete of step 2 removes them; if you kept the namespace, `kubectl delete secret` them. Revoke the model API key
    and the OIDC client secret at their providers; deleting a Secret does not.
-5. **Delete the namespace:** `kubectl delete namespace kubeclaw` (this also takes everything left in it, including run-time objects and any PVC).
+5. **Check what is left:** `kubectl get all,pvc,secret,configmap -n kubeclaw` (if the namespace still exists, or `kubectl get namespace kubeclaw` returns `NotFound` when step 2 removed it). If you rendered the overlay without the Namespace and now want it gone, `kubectl delete namespace kubeclaw`.
 6. **Delete the cluster-scoped objects, which a namespace delete does not touch:** the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns` and the ClusterRoleBindings
-   `kubeclaw-restricted-dns`, `kubeclaw-broker-dns` and `kubeclaw-coordinator-auth-delegator` (`deploy/base`; `kubectl delete -k` removes them as it renders them, but a hand-deleted namespace does not). With
+   `kubeclaw-restricted-dns`, `kubeclaw-broker-dns` and `kubeclaw-coordinator-auth-delegator` (`deploy/base`; `kubectl delete -k` removes them as it renders them, but deleting only the namespace does not). With
    the single-namespace overlay there are none ("Single-namespace mode"). KubeClaw installs no CustomResourceDefinitions and no webhooks (the `CiliumNetworkPolicy` objects are namespaced and need Cilium's own CRD). If you used the least-privilege flow, the cluster admin also created the ClusterRole and ClusterRoleBinding `kubeclaw-deployer` (`deploy/reference/deployer-rbac.yaml`) and the Namespace's Pod Security labels (`deploy/reference/admin-bootstrap.sh`). Check with `kubectl get clusterrole,clusterrolebinding | grep kubeclaw`.
-7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (`deploy/secret-namespaces`, the `kubernetes` secret backend; deleting them deletes the managed secrets),
+7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (`deploy/secret-namespaces`, the `kubernetes` secret backend; they are a separate standalone kustomization, **not** part of any overlay's resources, so step 2 never touches them: `kubectl delete -k deploy/secret-namespaces`; deleting them deletes the managed secrets),
    and any capability namespaces you labelled `kubeclaw.io/capability-namespace` with what you deployed in them.
 8. **Leftovers outside the cluster:** images in your registry, any external PostgreSQL database, Vault secrets under your prefix, the IdP clients, and your copies of the keyring and dumps.
 
