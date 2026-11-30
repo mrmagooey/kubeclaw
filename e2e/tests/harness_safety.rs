@@ -380,7 +380,7 @@ fn a_custom_profile_is_used_everywhere_and_the_default_never_appears() {
         );
         assert!(out.status.success(), "{script}: {}", stderr(&out));
         let log = sb.log();
-        for forbidden in ["-p kubeclaw-e2e", "--context kubeclaw-e2e", "--network kubeclaw-e2e"] {
+        for forbidden in ["-p kubeclaw-e2e", "-p=kubeclaw-e2e", "--profile kubeclaw-e2e", "--profile=kubeclaw-e2e", "--context kubeclaw-e2e", "--network kubeclaw-e2e", "--load kubeclaw-e2e"] {
             assert!(!log.contains(forbidden), "{script}: {forbidden}: {log}");
         }
         for line in log.lines().filter(|l| l.starts_with("kubectl")) {
