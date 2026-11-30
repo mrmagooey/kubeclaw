@@ -43,6 +43,13 @@ pub struct Base {
 }
 
 /// The startup seam of the coordinator library: everything `serve` needs, built with no listener bound.
+///
+/// Construct only via [`build_wiring`] (the fields are public for `serve` and tests to read, not for assembly by hand).
+/// `config` is moved in: `serve` and the loops read it from here, so nothing else holds the configuration afterwards.
+///
+/// Ownership contract: the `Wiring` owns the only strong `Arc<TurnAgentLauncher>` (`agent_launcher`); the gateway holds a
+/// `Weak`. Dropping the `Wiring` therefore makes gateway agent runs answer `agent_runs_unavailable`, and `serve` holds it
+/// until it returns.
 pub struct Wiring {
     pub config: CoordinatorConfig,
     pub listener_tls: Option<crate::net::ListenerTls>,

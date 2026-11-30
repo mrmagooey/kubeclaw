@@ -1,3 +1,5 @@
+//! Pod exit handling: waiting for and interpreting a tool pod's exit, eviction/install failures, and `tool_job_failed`.
+
 use super::*;
 
 /// Whether this Pod's tool container has genuinely started running (or ran

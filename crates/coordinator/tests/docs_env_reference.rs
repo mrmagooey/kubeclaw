@@ -55,6 +55,11 @@ fn brace_delta(line: &str) -> i32 {
     d
 }
 
+/// `mod x`, `pub mod x` or any `pub(...) mod x` (the line is already trimmed).
+fn is_mod_line(l: &str) -> bool {
+    l.starts_with("mod ") || l.starts_with("pub mod ") || (l.starts_with("pub(") && l.contains(" mod "))
+}
+
 /// Every `KUBECLAW_[A-Z0-9_]*` token in `src` outside `#[cfg(test)] mod ... { }` blocks and comment lines. A
 /// `#[cfg(test)]` on anything else (a helper fn, an import) hides nothing. A token ending in `_` is a prefix of a
 /// formatted name (`KUBECLAW_SERVICE_{}_URL`), not a variable.
@@ -78,13 +83,13 @@ fn vars_in(src: &str) -> BTreeSet<String> {
                 .iter()
                 .map(|l| l.trim_start())
                 .find(|l| !l.starts_with("#[") && !l.starts_with("//"));
-            if next.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ") || l.starts_with("pub(super) mod ")) {
+            if next.is_some_and(is_mod_line) {
                 // the `mod x {` line itself opens the block: fold it into the depth below
                 let mod_line = lines[i..]
                     .iter()
                     .position(|l| {
                         let l = l.trim_start();
-                        l.starts_with("mod ") || l.starts_with("pub mod ") || l.starts_with("pub(super) mod ")
+                        is_mod_line(l)
                     })
                     .unwrap();
                 i += mod_line;

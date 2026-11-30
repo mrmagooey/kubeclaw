@@ -331,6 +331,16 @@ impl H {
         sqlx::query_scalar("SELECT COUNT(*) FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1")
             .bind(&self.instance).fetch_one(&self.pool).await.unwrap()
     }
+    /// The `content` of every stored message of this harness's channel instance, as text.
+    async fn stored_contents(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT m.content::text FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1",
+        )
+        .bind(&self.instance)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
     async fn meta_version(&self, service: Uuid) -> Option<i64> {
         sqlx::query_scalar("SELECT version FROM secret_meta WHERE owner_user_id = $1 AND key = $2")
             .bind(self.alice)
@@ -1192,13 +1202,7 @@ async fn a_secret_inbound_leaves_no_trace_in_messages_prompts_or_outbound_frames
         "control: the secret was intercepted and stored"
     );
 
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT m.content::text FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1",
-    )
-    .bind(&h.instance)
-    .fetch_all(&h.pool)
-    .await
-    .unwrap();
+    let stored = h.stored_contents().await;
     assert!(
         stored.iter().all(|c| !c.contains(SECRET)),
         "(a) a stored message holds the secret: {stored:?}"
@@ -1216,13 +1220,7 @@ async fn a_secret_inbound_leaves_no_trace_in_messages_prompts_or_outbound_frames
     h.send(H::inb(NATIVE, "c1", "k3", "ordinary-marker-7")).await;
     let ordinary = frames_until_end(&mut h).await;
     assert!(!ordinary.contains(SECRET));
-    let stored: Vec<String> = sqlx::query_scalar(
-        "SELECT m.content::text FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1",
-    )
-    .bind(&h.instance)
-    .fetch_all(&h.pool)
-    .await
-    .unwrap();
+    let stored = h.stored_contents().await;
     assert!(
         stored.iter().any(|c| c.contains("ordinary-marker-7")),
         "control: an ordinary message is stored: {stored:?}"

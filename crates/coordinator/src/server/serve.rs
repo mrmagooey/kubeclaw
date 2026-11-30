@@ -23,7 +23,7 @@ use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
 const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long open gRPC `Session` streams get to wind down after SIGTERM before
-/// they are severed (see `run_server`).
+/// they are severed (see `serve`).
 const GRPC_SESSION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// F1 follow-up: gRPC (:9000) HTTP2 keepalive ping interval. The gRPC
@@ -49,6 +49,7 @@ const GRPC_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(6
 
 /// The address each listener bound, published by [`serve`] right after the bind when a caller passes a sender.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct BoundAddrs {
     pub gateway: Option<SocketAddr>,
     pub metrics: Option<SocketAddr>,
@@ -97,9 +98,9 @@ pub async fn serve(
     if let Some(l) = &metrics_listener {
         publish(&bound, |b| b.metrics = l.local_addr().ok());
     }
-    // Graceful shutdown (handler installed in `run_server`): stop accepting on
+    // Graceful shutdown (the signal handler is installed by the binary's `run_server`): stop accepting on
     // every listener and let in-flight HTTP exchanges finish, bounded by
-    // `DRAIN_DEADLINE` (see the end of this function). gRPC sessions and
+    // `drain_deadline()` (see the end of `serve`). gRPC sessions and
     // streams still open at the deadline are severed at exit, by design.
     serving.store(true, std::sync::atomic::Ordering::SeqCst);
     {
@@ -151,6 +152,10 @@ pub async fn serve(
     ));
 
     let background_for_shutdown = spawn_background_loops(&wiring, &shutdown);
+    // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in
+    // `build_wiring`) has its own `SqlPolicyEngine` handle (a thin wrapper over a cloned `PgPool`, cheap to build a second of)
+    // rather than sharing `deps.policy`'s: that field's declared type (`Arc<dyn PolicyEngine + Send + Sync>`, see
+    // `turn::TurnDeps`'s doc comment) doesn't unify with `AdminState::policy`'s bare `Arc<dyn PolicyEngine>`.
     let admin_state = wiring.admin_state.clone();
     let admin_bound = bound.clone();
     let admin_bind = config.admin_bind;
@@ -161,7 +166,6 @@ pub async fn serve(
             tracing::error!(error = %e, "admin REST server exited");
         }
     });
-
 
     let blob_state = wiring.blob_state.clone();
     let readiness = wiring.readiness.clone();
@@ -174,7 +178,6 @@ pub async fn serve(
             tracing::error!(error = %e, "blob upload server exited");
         }
     });
-
 
     tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
     // The gRPC surface is one long-lived bidi `Session` stream per channel
@@ -202,19 +205,24 @@ pub async fn serve(
         .add_service(crate::channel::channel_server(service));
     let grpc_signal = shutdown.clone().wait();
     // Production (`bound` None) binds inside tonic exactly as before. When a test asks for the bound addresses, the same
-    // bind is made here with tonic's own `TcpIncoming` (the nodelay default and the keepalive above), so its address can be published.
+    // bind is made here (std bind, then tonic's `TcpIncoming::from_listener` with the nodelay default and the keepalive above),
+    // so the listener's real local address can be published (tonic's `TcpIncoming` has no accessor of its own). Only the
+    // bind-error context differs from production.
     let grpc: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), tonic::transport::Error>> + Send>,
     > = match &bound {
         None => Box::pin(grpc_router.serve_with_shutdown(config.grpc_bind, grpc_signal)),
         Some(_) => {
-            let incoming = tonic::transport::server::TcpIncoming::new(
-                config.grpc_bind,
+            let listener = tokio::net::TcpListener::bind(config.grpc_bind)
+                .await
+                .with_context(|| format!("binding the gRPC listener on {}", config.grpc_bind))?;
+            publish(&bound, |b| b.grpc = listener.local_addr().ok());
+            let incoming = tonic::transport::server::TcpIncoming::from_listener(
+                listener,
                 true,
                 Some(GRPC_TCP_KEEPALIVE),
             )
             .map_err(|e| anyhow::anyhow!("binding the gRPC listener on {}: {e}", config.grpc_bind))?;
-            publish(&bound, |b| b.grpc = Some(config.grpc_bind));
             Box::pin(grpc_router.serve_with_incoming_shutdown(incoming, grpc_signal))
         }
     };
@@ -395,7 +403,7 @@ mod tests {
         assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
-    /// F1 follow-up: this only asserts the exact chain `run_server` uses
+    /// F1 follow-up: this only asserts the exact chain `serve` uses
     /// compiles and the configured durations are sane -- tonic's `Server`
     /// builder has no getters, so there is no way to assert the values
     /// took effect without actually driving traffic through a live

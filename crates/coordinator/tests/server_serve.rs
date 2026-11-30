@@ -3,8 +3,10 @@
 //! for the gateway, metrics, admin and blob listeners, starts `serve`, reads the bound addresses from the `BoundAddrs` watch, runs
 //! every S check of docs/specs/2026-11-30-v2-god-module-split.md section 5 in sequence, and shuts down LAST.
 //!
-//! Limitation (spec section 6, T3a): the published gRPC address is the configured one (tonic's `TcpIncoming` has no accessor), so this
-//! test picks a free non-zero port by binding and dropping a listener. A process that grabs the port in between would fail the test.
+//! Keep this binary to ONE test: loop metrics and the shutting-down flag are process-global. A gateway death calls
+//! `std::process::exit(1)` (see `supervise_gateway`), which would kill this whole test binary.
+//!
+//! The gRPC listener is bound on port 0 like the others: `serve` binds it itself in this mode and publishes the real address.
 //!
 //! Loop facts are read from `kubeclaw_coordinator::supervise::render` (`kubeclaw_loop_passes_total{loop,result}`,
 //! `kubeclaw_loop_running{loop}`). `supervise::watch_shutdown` is deliberately NOT called: `serve` must not depend on it.
@@ -70,11 +72,6 @@ async fn status(url: String) -> u16 {
     reqwest::get(url).await.unwrap().status().as_u16()
 }
 
-fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
@@ -83,8 +80,7 @@ async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
     cfg.metrics_bind = Some("127.0.0.1:0".parse().unwrap());
     cfg.admin_bind = "127.0.0.1:0".parse().unwrap();
     cfg.blob_bind = "127.0.0.1:0".parse().unwrap();
-    let grpc_port = free_port();
-    cfg.grpc_bind = format!("127.0.0.1:{grpc_port}").parse().unwrap();
+    cfg.grpc_bind = "127.0.0.1:0".parse().unwrap();
     // Row 5: every tick knob at its minimum (1 s). The defaults are 10 s (hook notices), 5 s (task events) and 30 s (the prober).
     cfg.hook_notice_tick_secs = 1;
     cfg.task_event_tick_secs = 1;
@@ -186,10 +182,10 @@ async fn serve_binds_runs_the_loops_serves_every_listener_and_drains() {
         bound.blob.unwrap(),
     );
     assert_ne!(gateway.port(), 0);
-    assert_eq!(
-        bound.grpc.unwrap().port(),
-        grpc_port,
-        "the gRPC address is the configured one (documented limitation)"
+    let grpc_port = bound.grpc.unwrap().port();
+    assert_ne!(
+        grpc_port, 0,
+        "the gRPC address is the bound one, not the configured port 0"
     );
 
     // Also tested: `serving` is set once the gateway is bound.

@@ -414,7 +414,8 @@ fn expect_refusal(c: &mut Coordinator) -> (bool, String) {
 async fn a_too_small_model_window_stops_startup_before_the_gateway_ever_listens() {
     let (db_url, _guard) = kubeclaw_test_support::fresh_db_url().await;
     let llm = serve_fake_llm().await;
-    // A 200000-token window allows a 50000-token reply; a 64000-token model leaves 16000 below its compaction threshold (48000) for none.
+    // The check refuses a model when `KUBECLAW_MAX_OUTPUT_TOKENS >= threshold(window)`, the threshold being 75% of the window:
+    // `m=64000` gives 48000 <= 50000 (refused); the control `m=80000` gives 60000 > 50000 (accepted).
     let env = |windows: &'static str| {
         [
             ("KUBECLAW_CONTEXT_WINDOW_TOKENS", "200000"),

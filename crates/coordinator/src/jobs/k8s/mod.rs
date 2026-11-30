@@ -1,11 +1,17 @@
 //! The real `JobRunner`: mints a capability token, submits a Kubernetes
 //! `Job`, attaches to feed the tool its stdin JSON (the same contract
-//! `conformance/tool/src/lib.rs` exercises over a Docker pipe — this is
-//! that same contract over a real cluster), waits for the pod to finish,
-//! reads its output back via `pods/log`, and reaps the Job. No warm pod
-//! pool: architecture spec §7.1 accepts the 2-10s+ Job-start latency this
-//! implies and explicitly defers a pool "until a real workload demands it
-//! measured, not guessed".
+//! `conformance/tool/src/lib.rs` exercises over a Docker pipe), waits for
+//! the pod to finish, reads its output back via `pods/log`, and reaps the
+//! Job. No warm pod pool for ordinary tools: architecture spec §7.1 accepts
+//! the 2-10s+ Job-start latency (warm sandboxes are the separate `warm` path).
+//!
+//! This directory module holds the runner struct and its trait impl; the
+//! rest is split by concern (each file has its own header):
+//! `spec` (Job/pod builders), `env` (env names and resolution), `egress`
+//! (egress profiles), `foreground` (attach/feed/wait/read), `background`
+//! (background Jobs), `exit` (pod exit interpretation), `probe` (access
+//! probes), `volumes` (managed volumes) and `warm` (warm sandboxes).
+#![deny(ambiguous_glob_imports, ambiguous_glob_reexports)]
 
 use super::{
     credential_ids_skipping, tail, BackgroundStart, BgObservation, DeleteOutcome, JobResult,

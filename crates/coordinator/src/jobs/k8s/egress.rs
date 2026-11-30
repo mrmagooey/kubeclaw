@@ -1,3 +1,5 @@
+//! Egress profiles: the pod- and container-level changes a bound profile makes, and the egress gate.
+
 use super::*;
 
 /// P6: the pod- and container-level changes of a bound profile. The init container, the user, seccomp, the read-only

@@ -270,7 +270,7 @@ pub(super) async fn run_turn_body(
             thinking_budget: call_thinking,
         };
         let StreamedReply { mut turn_text, mut tool_calls, measured, stop_reason, thinking_blocks } =
-            consume_model_stream(deps, ctx, trail, tap, req, batch_no, &visible, &thinking_frames, call_thinking, covered, narrated).await?;
+            consume_model_stream(deps, ctx, trail, tap, req, batch_no, &visible, thinking_frames.as_ref(), call_thinking, covered, narrated).await?;
         let mut cut_off = false;
         if is_output_truncation(stop_reason.as_deref()) {
             // B4: EVERY tool call of this response is dropped, complete or not (a cut block whose JSON happens to parse is
@@ -522,7 +522,7 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
     }
 
     // A9: every owned attachment's bytes, base64-encoded, fetched once and
-    // reused for both the on_attachment hook payload (below) and A8's
+    // reused for both the on_attachment hook payload (built in `run_attachment_hooks`) and A8's
     // current-turn image resolution (in build_prompt) -- never read from
     // the blob store twice for the same turn.
     let mut resolved: HashMap<String, String> = HashMap::new();
@@ -547,8 +547,8 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
     }
 
     // C17: the gateway can serve this message's attachments by handle DURING the hooks, before the user row exists. Registered only when
-    // there are attachments (a text-only or task-result turn registers nothing); the guard lives to the end of this function, so it spans
-    // both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
+    // there are attachments (a text-only or task-result turn registers nothing); the guard is returned in `AdmittedInput` and lives to the end of
+    // `run_turn_body`, so it spans both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
     // above already proved the channel instance owns each blob.
     let pending = if owned_blobs.is_empty() {
         None
@@ -586,7 +586,7 @@ async fn inject_task_followups(
     // quota check and the orphan heal, in ONE transaction that also flips the task `pending -> delivered`
     // (spec §9.3, R8). `AlreadyHandled` = another worker or a restart delivered it first: this turn fails
     // with the fixed generic error and adds nothing.
-    // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
+    // The guard-authorization memo for this turn: the task result guard and every later tool-result guard share it (it is returned in `FollowupSeed`).
     let guard_authz = hooks::GuardAuthz::default();
     let mut seeded_rich = None;
     if !injections.is_empty() {
@@ -690,7 +690,7 @@ async fn run_attachment_hooks(
         let descriptors = attachment_descriptors(owned_blobs, resolved, names)?;
         let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
         let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
-        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined below.
+        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined later in the prompt.
         consumed_shas = hooks::consumed_by(&records)
             .into_iter()
             .filter_map(|i| owned_blobs.get(i))
@@ -758,7 +758,9 @@ struct StreamedReply {
 }
 
 /// The stream-consume block of one loop iteration: opens the model call, folds its usage into the turn totals, relays text chunks and
-/// thinking frames, and collects the tool calls, thinking blocks, measured prompt size and stop reason.
+/// thinking frames, and collects the tool calls, thinking blocks, measured prompt size and stop reason. `covered` and `narrated`
+/// are the two adjacent bools: `covered` = the turn is covered by a reply guard, `narrated` = the effective reply level is `Narrated`
+/// (interim text streams to an uncovered turn).
 #[allow(clippy::too_many_arguments)]
 async fn consume_model_stream(
     deps: &TurnDeps,
@@ -768,7 +770,7 @@ async fn consume_model_stream(
     req: CompletionRequest,
     batch_no: u32,
     visible: &[tools::VisibleTool],
-    thinking_frames: &Option<channel_output::ThinkingFrames>,
+    thinking_frames: Option<&channel_output::ThinkingFrames>,
     call_thinking: Option<u32>,
     covered: bool,
     narrated: bool,
@@ -854,7 +856,7 @@ async fn consume_model_stream(
 /// block per call.
 fn assistant_content(thinking_blocks: Vec<serde_json::Value>, turn_text: &str, tool_calls: &[ModelCall]) -> serde_json::Value {
     // Anthropic's real content-block array for an assistant turn (Task
-    // 10 fix, same reasoning as the user message above): a `text`
+    // 10 fix, same reasoning as the user message in `run_turn_body`): a `text`
     // block (only if the model actually said something) followed by
     // one `tool_use` block per call, never the ad-hoc
     // `{"text":..., "tool_calls":[...]}` object this used to build --
@@ -870,7 +872,7 @@ fn assistant_content(thinking_blocks: Vec<serde_json::Value>, turn_text: &str, t
         assistant_blocks.push(
             serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
         );
-}
+    }
     serde_json::json!(assistant_blocks)
 }
 

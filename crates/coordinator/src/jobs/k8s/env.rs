@@ -1,3 +1,5 @@
+//! Env names, background Job constants and name helpers, and env resolution for tool Jobs.
+
 use super::*;
 
 /// Env names the scratch volume owns; a catalog entry with either name is dropped from the Job's env.

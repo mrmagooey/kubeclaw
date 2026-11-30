@@ -1,3 +1,5 @@
+//! Cached `SelfSubjectAccessReview` probes (pods/exec, persistentvolumeclaims) with background re-probing.
+
 use super::*;
 
 /// W4/V13: the cached `create <resource>` access answer (pods/exec for warm sandboxes, persistentvolumeclaims for volumes). Only a definitive answer from the review's status is kept

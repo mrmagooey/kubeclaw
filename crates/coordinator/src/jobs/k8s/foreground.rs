@@ -1,3 +1,5 @@
+//! Foreground tool Jobs: the stdin document, the attach+feed step and per-attempt run/wait/read/reap.
+
 use super::*;
 
 /// A11: bounds the attach+feed step for the workspace init container

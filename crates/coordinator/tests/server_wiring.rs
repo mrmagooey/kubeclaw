@@ -316,10 +316,10 @@ async fn row4_a_stored_rule_is_loaded_before_wiring_and_shared_by_all_three_cons
     );
     assert_redacts(w.turn_control.output_rules(), "turn control").await;
     assert!(
-        Arc::ptr_eq(w.deps.background.output_rules_handle(), &w.output_rules),
+        Arc::ptr_eq(&w.deps.background.output_rules_handle(), &w.output_rules),
         "background jobs"
     );
-    assert_redacts(w.deps.background.output_rules_handle(), "background jobs").await;
+    assert_redacts(&w.deps.background.output_rules_handle(), "background jobs").await;
     let gateway = w.gateway_state.output_rules_handle();
     assert!(Arc::ptr_eq(&gateway, &w.output_rules), "gateway");
     assert_redacts(&gateway, "gateway").await;

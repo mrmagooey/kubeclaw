@@ -1,3 +1,5 @@
+//! Job and warm-pod spec builders (`build_job_spec`, `build_warm_pod`) and the sandbox spec tests.
+
 use super::*;
 #[cfg(test)]
 use super::background::background_tests;
@@ -2939,6 +2941,7 @@ mod spec_tests {
 
 /// S6-S8/S18: the Job JSON of a sandbox row, and the readiness cache. The runner-level behaviour (no Secret for `none`, profile
 /// resolution by `egress_name`) is in `background_tests`, which owns the mock apiserver.
+/// `sandbox_row` and the sandbox spec helpers are borrowed by the sibling test modules in `volumes.rs` and `warm.rs`.
 #[cfg(test)]
 pub(super) mod sandbox_tests {
     use super::*;

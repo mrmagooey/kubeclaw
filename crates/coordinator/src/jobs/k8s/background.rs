@@ -1,3 +1,5 @@
+//! Background tool Jobs: start, observe, feed and delete (`run_inner` and the background lifecycle).
+
 use super::*;
 
 impl K8sJobRunner {
@@ -238,6 +240,8 @@ impl K8sJobRunner {
     }
 }
 
+/// Mock-apiserver helpers (`runner`, `route_client`, `path_of`, `status_json`, ...) borrowed by the sibling test modules
+/// in `spec.rs`, `volumes.rs` and `warm.rs`.
 #[cfg(test)]
 pub(super) mod background_tests {
     use super::*;

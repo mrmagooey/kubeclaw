@@ -1,3 +1,5 @@
+//! Warm sandbox pods: create timeout, forbidden detection, the exec line wire form and the warm runner paths.
+
 use super::*;
 #[cfg(test)]
 use super::background::background_tests;

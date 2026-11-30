@@ -60,14 +60,6 @@ pub fn spawn_background_loops(wiring: &Wiring, shutdown: &Shutdown) -> Arc<Backg
     tokio::spawn(run_link_code_pruner(pool.clone()));
     tokio::spawn(crate::turn::approval_row::run_approval_pruner(pool.clone()));
 
-    // The admin REST API (architecture §8) -- a second listener alongside
-    // the gRPC ChannelService below, its own `SqlPolicyEngine` handle (a
-    // thin wrapper over a cloned `PgPool`, cheap to build a second of)
-    // rather than sharing `deps.policy`'s: that field's declared type
-    // (`Arc<dyn PolicyEngine + Send + Sync>`, see `turn::TurnDeps`'s doc
-    // comment) doesn't unify with `AdminState::policy`'s bare
-    // `Arc<dyn PolicyEngine>`, and there is no reason to fight that when a
-    // second `Arc::new(..)` is one line.
     // Retries `deleting` services, and deletes the services / keys of users that no longer exist, backend first (spec 5.6).
     let _service_reaper = crate::secrets::lifecycle::spawn_service_reaper(
         crate::secrets::lifecycle::LifecycleDeps {

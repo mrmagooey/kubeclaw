@@ -1,3 +1,5 @@
+//! Managed-volume helpers (pod/PVC label readers) and the managed-volume mount/PVC tests.
+
 use super::*;
 #[cfg(test)]
 use super::background::background_tests;
