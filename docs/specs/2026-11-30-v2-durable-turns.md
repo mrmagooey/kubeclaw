@@ -133,3 +133,27 @@ Implementation notes, plan task T3 (recovery):
 - T9: `serve` ends with `shutdown_agents`, then awaits the `turn_lease` handle (3 s cap), then `release_leases`. An early return (a gRPC error)
   skips it and the rows lapse after one lease.
 - Tests: `tests/turn_recovery.rs` (a-h, j) and `tests/turn_recovery_serve.rs` (i, T15: a dead owner's row is ended before the listener serves).
+
+Review-fix notes (after the first code and spec reviews):
+- e2e coverage: `e2e/tests/restart_recovery.rs` covers the acks path only (channel-http is the only driven adapter and always declares
+  acks); there is no non-acks fixture, so the non-acks buffer-and-send path is covered by the integration tests (`turn_recovery.rs`).
+  The e2e simulates a real crash: the coordinator CONTAINER is SIGKILLed in place (`docker kill` on the node, via `minikube ssh`); a
+  `kubectl delete pod --force` is not a crash (kubelet SIGTERMs the container and the coordinator drains).
+- NUL scrubbing: every string of the payload is scrubbed (jsonb cannot hold U+0000), and so are the `conversation_ref` and `source_ref`
+  columns of a row (`durable::scrub_str`), consistently with the payload.
+- Recovery batching: each claimed row is settled in its own savepoint of the claim transaction; a row whose writes fail is rolled back
+  alone, logged by id (content-free) and retried by the next pass, so one poison row never rolls back or blocks the batch. The startup
+  pass is bounded by a 30 s timeout (a timeout logs a warning; the loop retries).
+- Heal after commit: the eager `tool_use` heal runs AFTER the claim transaction commits (no row locks held across it) and HOLDS the
+  conversation's slot (`TurnControl::try_start`, a synthetic turn id): a live turn that started meanwhile makes the heal skip (the next
+  turn's lazy heal covers it), so it can never be handed a synthetic result for its own in-flight `tool_use`. Supersedes deviation (4)
+  of the T3 notes (`key_busy` check inside the transaction).
+- Admission: a failing turn-row INSERT (with or without a key) runs in a savepoint of the admission transaction (`AdmitOutcome::KeyOnly`):
+  the key stays recorded, the turn runs without a durable record and the log says "turn row insert failed; running without a durable
+  record". A failure of the dedupe step itself still fails closed.
+- Scheduled firing fails closed on a row-insert error: the advance, `last_turn_id`, `pending_delivery` and the row are one transaction,
+  so nothing advances and the next tick retries it (no LLM cost, because the turn never started).
+- Recovered detached runs are neither tracked nor drained at shutdown: in-flight turns (recovered or not) are cut at exit (T9) and
+  their rows are settled by the next process.
+- `turn_unfinished_slot` was dropped from migration `0091` (no query used it); `turn_ended_retention` is on `(ended_at, id)`.
+- A duplicate-turn-id refusal in `run_turn_inner` deliberately does NOT end the row: the row of that id belongs to the live turn.

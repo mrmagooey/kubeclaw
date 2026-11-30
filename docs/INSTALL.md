@@ -3043,8 +3043,10 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 - **After a restart.** On graceful shutdown (a restart or upgrade) new messages are refused with `turn_error` and queued
   ones end `turn_error` (their dedupe key is released, so the adapter's replay runs them); a RUNNING turn, including a
   detached scheduled one, is cut when the process exits. During the short gRPC grace period (5 s) an incoming message is
-  already refused with `turn_error`. The next process settles every unfinished `turn` row BEFORE its gRPC listener serves,
-  and the 30 s `turn_recovery` loop settles rows whose owner stopped later:
+  already refused with `turn_error`. The next process settles the unfinished `turn` rows whose lease has lapsed and whose owner is
+  another instance BEFORE its gRPC listener serves (after a crash that is after the 60 s lease), and the 30 s `turn_recovery`
+  loop settles such rows later. A row that cannot be settled (a database error on that row alone) is logged by id and retried
+  each pass without holding up the others:
   - **A queued message survives a crash.** A `queued` inbound row younger than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default
     900 s) is run again under its ORIGINAL turn id, through the same credential, re-link and group checks as a message
     leaving the queue (a rotated credential still ends it `session_revoked`). An older row ends `expired` with a
@@ -3069,7 +3071,7 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
     in this session (channel adapter guide, section 10).
   - **Ordering.** Recovery at startup precedes new messages of the same conversation. A row recovered later by the loop (its
     owner was a different, dead process) has no ordering guarantee against live messages.
-  - **Watch.** `kubeclaw_turns_recovered_total{outcome}` and `kubeclaw_turn_rows_unfinished` (monitoring section); the loops
+  - **Watch.** `kubeclaw_turns_recovered_total{outcome}` (the outcome counts are not exclusive: a `released` row was `resumed` first, so it counts under both) and `kubeclaw_turn_rows_unfinished` (monitoring section); the loops
     `turn_lease` and `turn_recovery`. Ended rows are deleted after `KUBECLAW_RETENTION_TURN_DAYS`.
   - **Still ONE coordinator replica.** Durable turns make the queue survive a restart; they do not make a second replica
     safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
