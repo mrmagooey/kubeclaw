@@ -11,7 +11,11 @@
 //!   mentions the route's resource string.
 //!
 //! Matching is exact after normalisation: the doc and axum both spell path parameters `:name`, so no rewriting is
-//! needed; a heading's text is trimmed and compared whole, never by substring. Field-level accuracy is out of scope.
+//! needed; a heading's text is trimmed and compared whole, never by substring.
+//!
+//! The second half of the file checks field and error-code sets (the approval, agent-run, schedule and audit objects, the
+//! channel-instance body, the run statuses and the `409` codes) against sets derived from the code. Value-level accuracy
+//! (types, meanings, the `via` values) is not checked.
 
 use std::collections::BTreeSet;
 
@@ -364,6 +368,22 @@ fn first_cell_tokens(text: &str) -> Set<String> {
     out
 }
 
+/// The backticked tokens in the first column of the markdown table whose header row is exactly `header` (and no other table).
+fn table_first_column(text: &str, header: &str) -> Set<String> {
+    let mut lines = text.lines().skip_while(|l| *l != header);
+    assert!(lines.next().is_some(), "table {header:?} not found");
+    let mut out = Set::new();
+    for line in lines.skip(1).take_while(|l| l.starts_with("| ")) {
+        let cell = line[2..].split(" | ").next().unwrap_or("");
+        let mut parts = cell.split('`');
+        parts.next();
+        while let (Some(tok), Some(_)) = (parts.next(), parts.next()) {
+            out.insert(tok.to_string());
+        }
+    }
+    out
+}
+
 /// The source of the free function `name` in `src`, up to its closing `\n}` at column 0.
 fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
     let start = src
@@ -405,6 +425,11 @@ fn the_field_extractors_read_the_known_shapes() {
     assert_eq!(
         first_cell_tokens(doc),
         ["a", "b", "c"].map(String::from).into_iter().collect()
+    );
+    let tbl = "| `x` | t |\n| `a`, `b` | t |\n\n| `status` | M |\n| --- | --- |\n| `p` | `q` |\n| `r`, `s` | t |\n\n| `z` | t |\n";
+    assert_eq!(
+        table_first_column(tbl, "| `status` | M |"),
+        ["p", "r", "s"].map(String::from).into_iter().collect()
     );
     let src = "fn f() -> Value {\n    json!({\n        \"id\": r.id,\n        \"x\": 1,\n    })\n}\n";
     assert_eq!(json_literal_keys(fn_body(src, "f")).len(), 2);
@@ -495,10 +520,8 @@ fn the_run_schedule_and_audit_objects_document_every_field() {
         })
         .collect();
     assert!(statuses.len() >= 9 && statuses.contains("waiting"), "{statuses:?}");
-    let doc_statuses = first_cell_tokens(&list);
-    for s in &statuses {
-        assert!(doc_statuses.contains(s), "run status {s} is not in the status table");
-    }
+    let doc_statuses = table_first_column(&list, "| `status` | Meaning |");
+    assert_eq!(doc_statuses, statuses, "run status table vs RunStatus::as_str");
 
     // Schedules.
     let sched = read("src/admin/schedule_routes.rs");
@@ -552,8 +575,11 @@ fn the_channel_instance_body_documents_every_schema_property() {
     for k in props.keys() {
         assert!(table.contains(k), "channel instance body field {k} is not in the body table");
     }
+    // The `output` keys are described in the paragraph that introduces the `output` object, each as "`key` (".
+    let para_at = put.find("An optional `output` object").expect("the `output` paragraph");
+    let para = put[para_at..].split("\n\n").next().unwrap();
     for k in output.keys() {
-        assert!(put.contains(&format!("`{k}`")), "channel instance output key {k} is not documented");
+        assert!(para.contains(&format!("`{k}` (")), "channel instance output key {k} is not described in the output paragraph");
     }
     for k in &table {
         assert!(
@@ -564,8 +590,9 @@ fn the_channel_instance_body_documents_every_schema_property() {
 }
 
 /// The `409` codes of the admin handlers: every `AdminError::conflict("code", ..)` (or a `const` code), plus the generic
-/// `conflict` for a `StatusCode::CONFLICT` conversion. The format-built `cannot_<action>_self` family is listed by name and
-/// pinned to its source line.
+/// `conflict` for a `StatusCode::CONFLICT` conversion. The format-built `cannot_{action_name}_self` family is derived from the
+/// `StatusAction` variants the handler names (and the format string itself is asserted to exist); `cannot_erase_self` is a
+/// plain literal and is found like the others.
 #[test]
 fn every_409_code_is_in_the_conflict_table_and_back() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
@@ -574,8 +601,15 @@ fn every_409_code_is_in_the_conflict_table_and_back() {
         let p = e.unwrap().path();
         if p.extension().is_some_and(|x| x == "rs") {
             let src = std::fs::read_to_string(&p).unwrap();
-            // Production code only: tests may build conflicts of their own.
-            let prod = src.split("#[cfg(test)]").next().unwrap().to_string();
+            // Production code only: tests may build conflicts of their own. Cut at the `#[cfg(test)] mod` block (a
+            // `#[cfg(test)]` on a single item earlier in the file must not hide the production code after it).
+            let prod = match src.find("\n#[cfg(test)]\nmod ") {
+                Some(at) => {
+                    assert!(at > 0, "{}: no production code before its test module", p.display());
+                    src[..at].to_string()
+                }
+                None => src,
+            };
             files.push((p, prod));
         }
     }
@@ -608,9 +642,8 @@ fn every_409_code_is_in_the_conflict_table_and_back() {
         assert!(all.contains(&format!("StatusAction::{}", a[..1].to_uppercase() + &a[1..])), "action {a}");
         codes.insert(format!("cannot_{a}_self"));
     }
-    codes.insert("cannot_erase_self".to_string());
     assert!(
-        codes.len() >= 30 && ["not_pending", "in_use", "conflict", "secret_referenced", "backend_read_only"].iter().all(|c| codes.contains(*c)),
+        codes.len() >= 30 && ["not_pending", "in_use", "conflict", "secret_referenced", "backend_read_only", "cannot_erase_self"].iter().all(|c| codes.contains(*c)),
         "extraction looks broken: {codes:?}"
     );
 
