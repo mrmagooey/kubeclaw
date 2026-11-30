@@ -110,3 +110,26 @@ Implementation notes, plan task T2 (lifecycle):
 - Retention: class `turn` (after `agent_run`, before `blob`), `KUBECLAW_RETENTION_TURN_DAYS` default 30.
 - Erase wiring was already done in T1 (`conversation.rs` calls `turn::delete_for_conversation` inside the erase transaction).
 - Not done here (T3): recovery, `end_recovered`, `enter_recovered`, `release_leases` at shutdown, metrics.
+
+Implementation notes, plan task T3 (recovery):
+- Where: `server::serve` calls `turn::recovery::recover_pass` ONCE right after `spawn_background_loops` (so the loop registry exists; `build_wiring`
+  already ran `wire`, `load_acks_flags` and `set_control`) and BEFORE the gRPC listener is built and bound, then starts the `turn_recovery` loop
+  (`spawn_recovery_loop`, every 30 s, first pass one period after start). A failed startup pass is logged, not fatal (the loop retries).
+- Shared function: `channel::run_dequeued(deps, sink, instance, turn_id, conversation_ref, Accepted, verified_hash, Grant) -> Dequeued`
+  (the three gates, the failure Ends with `release_inbound_turn`, `mark_running`, `run_accepted`, and the cancelled/shutdown arms of the waiter
+  path). The waiter path is `run_dequeued(.., waiter.wait().await)`; recovery goes through `channel::run_recovered_inbound`, which binds the turn,
+  sets the Start meta and calls it. Recovery's `Running` admission passes `Ok(guard)`, a queued one waits on its `Waiter` first.
+- Deviations: (1) `end_recovered` takes the proto `Error` (`WireError`) and returns `RouteOutcome`. (2) A never-attached non-acks instance had
+  no registry entry, so `route` answered `UnknownInstance` and the End was lost at startup: `ConnectionRegistry::ensure_instance` (called by
+  `end_recovered`) creates the empty entry so the End is buffered for the first attach. (3) The restored Start meta carries the payload's
+  `native_message_id` but an EMPTY idempotency key (only the scoped hash is stored, never the raw key). (4) The eager heal and the per-turn
+  approval cancel run in the claim transaction's window but the heal uses pool connections (`heal_orphan_tool_uses`, idempotent) and is skipped
+  when a live turn of this process holds the conversation's slot (`TurnControl::key_busy`), because that turn's own `tool_use` may be unanswered;
+  the next turn's lazy heal covers it. New store fn `approval_request::cancel_pending_for_turn`. (5) `RecoveryCounts` has `resumed`,
+  `interrupted`, `expired`; `released` (a gate refused a resumed row) is decided later by the detached task and only reaches the metric.
+  `Busy`/`Duplicate` from `enter_recovered` end the row `expired`; `Shutdown` leaves it. (6) `end_routed_at` stays null only when the End found
+  no instance (`UnknownInstance`, which `ensure_instance` makes unreachable); a no-conversation `Dropped` End still counts as routed.
+  (7) The sampler `sample_once` also counts unfinished turn rows (failure name `turn_rows`).
+- T9: `serve` ends with `shutdown_agents`, then awaits the `turn_lease` handle (3 s cap), then `release_leases`. An early return (a gRPC error)
+  skips it and the rows lapse after one lease.
+- Tests: `tests/turn_recovery.rs` (a-h, j) and `tests/turn_recovery_serve.rs` (i, T15: a dead owner's row is ended before the listener serves).
