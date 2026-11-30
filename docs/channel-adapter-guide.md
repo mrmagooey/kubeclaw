@@ -1468,15 +1468,25 @@ Rules to know:
 
 The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.proto` (package `kubeclaw.channel.v1`, no imports),
 and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
-published to crates.io. The first release tag is **v0.1.0**; pin a tag. The tag, the harness binary and the image below exist once the
-maintainer has published the release (`scripts/release.sh 0.1.0 --publish`); until then pin a commit with `rev = "<sha>"` instead of `tag`. Two ways to consume it:
+published to crates.io.
+
+**State today: no release has been tagged.** The repository has no `v0.1.0` tag (the tags it has, `credential-istio-complete`,
+`credential-migration-complete` and `split-baseline`, are internal milestone markers, not releases), no release has been published on
+the forge, and the harness binaries and the container images named below do not exist yet. The proto crate declares version `0.1.0`
+(`version.workspace` in `crates/proto/Cargo.toml`, from the workspace `Cargo.toml`); `CHANGELOG.md` records the changes under
+"Unreleased" and the planned first release under `[0.1.0]`. **Pin a commit with `rev = "<sha>"` today.** The tag scheme this policy
+describes takes effect at the first release: the maintainer runs `scripts/release.sh 0.1.0 --publish`, which creates the annotated tag
+`v0.1.0` (`v` plus the `X.Y.Z` given to the script), publishes the static harness binaries and pushes the container images
+`kubeclaw-conformance-channel:0.1.0` and `kubeclaw-conformance-capability:0.1.0`. From then on pin a tag. Two ways to consume it:
 
 **A. Git dependency on `crates/proto`** (Rust adapters; the repository is public at `https://github.com/mrmagooey/kubeclaw.git`, and a fork or mirror substitutes its own URL):
 
 ```toml
 [dependencies]
-kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", tag = "v0.1.0", default-features = false }
+kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", rev = "<sha>", default-features = false }
 ```
+
+Once `v0.1.0` is published, replace `rev = "<sha>"` with `tag = "v0.1.0"`.
 
 `default-features = false` drops the `schemas` feature (the `jsonschema`, `serde_json` and `once_cell` dependencies and the
 manifest validators), which an adapter does not need. Cargo finds the crate inside the workspace by its package name. The crate
@@ -1496,11 +1506,11 @@ repository is public and the fetch was verified anonymously only from the mainta
 fails with a `401` from yours, set that option and report it.
 
 **B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
-`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known tag (or commit) and generate a client with your own
+`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit (or tag, once one exists) and generate a client with your own
 toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
 it when you move to a newer tag, and read the diff and `CHANGELOG.md`.
 
-**Compatibility.** The tag `vX.Y.Z` is the version of both the proto and the harness. While the version is `0.x`, additive wire changes (new
+**Compatibility (the policy for tagged releases).** The tag `vX.Y.Z` is the version of both the proto and the harness. While the version is `0.x`, additive wire changes (new
 fields, messages, rpcs, enum values) ship as a patch release (`0.1.y`). Anything that breaks an existing adapter bumps the minor and is listed
 under "Changed" in `CHANGELOG.md`: a removed or renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the
 previous release's checks. A coordinator built from tag `vX.Y.Z` accepts adapters built against any `v0.Y.*` with the same minor. Optional behaviour is
