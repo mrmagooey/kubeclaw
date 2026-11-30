@@ -2678,6 +2678,15 @@ Two limits of the broker are decisions, not gaps. The broker dials IPv4 only: a 
 
 Workaround for a tool that truly needs either: an egress profile (see "Operating egress profiles") bound to that tool image, on a cluster whose NetworkPolicy allows the destination (on dual-stack, the operator's policy governs IPv6). This is a weaker posture: the traffic bypasses the broker, so there is no per-connection audit.
 
+## Development and CI
+
+Every check CI runs is one command: `scripts/ci.sh <job>` (`scripts/ci.sh --list` names the jobs). The tests need a local
+Docker daemon (Postgres and Vault run as throwaway containers); the `docs` job needs `kubectl` on `PATH` for `kubectl kustomize`
+but no cluster. After editing anything under `docs/` run `scripts/ci.sh docs`; `docs/DOC-TESTS.md` explains what the doc tests
+check and how to update one. `.github/workflows/ci.yml` runs the same jobs on pushes to main and on pull requests, and
+`.github/workflows/e2e.yml` (manual) runs the smoke tier on one minikube cluster; neither has run on a hosted runner yet. The
+full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`).
+
 ## Running outside Kubernetes
 
 A development or test stack on one machine: no cluster, no broker, no tools. It exercises the real coordinator, the real

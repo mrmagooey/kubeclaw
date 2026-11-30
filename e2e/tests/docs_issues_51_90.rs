@@ -1,26 +1,7 @@
 //! Docs gate for forgejo issues #51-#90. No cluster: string presence in the shipped docs, whitespace-normalised so
 //! a re-wrap does not break it. A failure means a documented behaviour (or an accepted risk) was dropped or reworded.
-
-use std::path::PathBuf;
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("e2e crate has a parent")
-        .to_path_buf()
-}
-
-/// Reads a doc and collapses every whitespace run to one space.
-fn read_norm(rel: &str) -> String {
-    let raw = std::fs::read_to_string(repo_root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"));
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, repo_root};
 
 fn fold(s: &str) -> String {
     s.replace('`', "").to_lowercase()

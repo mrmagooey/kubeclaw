@@ -1,19 +1,8 @@
 //! Docs gate for tool pod small items (docs/specs/2026-10-27-v2-tool-pod-small.md). No cluster: string presence in the shipped
 //! docs, whitespace-normalised and section-scoped, plus the stale "item 5" pointers that must be gone.
-use std::path::PathBuf;
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
-fn read_norm(rel: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf();
-    std::fs::read_to_string(root.join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
 /// The text from `heading` up to the next heading of the same or a higher level (`## ` or `# `), or the end.
 fn section<'a>(name: &str, doc: &'a str, heading: &str) -> &'a str {
     let start = doc.find(heading).unwrap_or_else(|| panic!("{name}: the section {heading:?} is gone"));

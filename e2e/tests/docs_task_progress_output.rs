@@ -1,21 +1,8 @@
 //! Docs gate for task progress notes and output spill (docs/specs/2026-10-30-v2-task-progress-and-output.md section 6). No cluster:
 //! string presence in the shipped docs, whitespace-normalised.
 use std::path::PathBuf;
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
 #[test]
 fn the_tool_author_guide_documents_reporting_progress_and_output() {

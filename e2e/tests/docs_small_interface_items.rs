@@ -1,21 +1,8 @@
 //! Docs gate for the small interface items (docs/specs/2026-10-29-v2-small-interface-items.md section 9). No cluster: string presence in
 //! the shipped docs, whitespace-normalised.
-use std::path::PathBuf;
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, repo_root};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
 const GUIDE: &str = "docs/capability-author-guide.md";
 
 #[test]

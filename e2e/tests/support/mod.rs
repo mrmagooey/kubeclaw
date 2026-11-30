@@ -142,6 +142,23 @@ pub fn kubectl_cmd() -> Command {
 // the single source of truth). `KeyRing::generate(kid)` below fixes it.
 pub const SIGNING_KID: &str = "e2e-kid-1";
 
+/// Renders a kustomization directory (repo-relative) with `kubectl kustomize`; needs no cluster. Shared by the
+/// cluster-free `install_render.rs` and the cluster test `install_e2e.rs::production_overlay_passes_a_server_side_dry_run`.
+pub fn kustomize(rel_path: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().expect("repo root");
+    let out = kubectl_cmd()
+        .args(["kustomize", rel_path])
+        .current_dir(root)
+        .output()
+        .expect("failed to spawn kubectl kustomize -- is kubectl on PATH?");
+    assert!(
+        out.status.success(),
+        "kubectl kustomize {rel_path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("kustomize output is valid UTF-8")
+}
+
 /// Shared body for `kubectl`/`kubectl_run_rm` below -- the two differ in
 /// exactly one thing (the child's stdin), so this is the one place that
 /// spawns the process and checks its exit status (quality-review round 2,

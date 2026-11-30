@@ -1,21 +1,7 @@
 //! Docs gate for parked approval notices (docs/specs/2026-11-25-v2-parked-approval-notices.md section 4). No cluster: string presence in the
 //! shipped docs, whitespace-normalised.
-use std::path::PathBuf;
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, repo_root};
 
 const SPEC: &str = "docs/specs/2026-11-25-v2-parked-approval-notices.md";
 
@@ -46,7 +32,7 @@ fn install_documents_the_notices_the_three_env_vars_and_the_commands() {
 
 #[test]
 fn project_state_records_the_notice_risks_338_to_343() {
-    let raw = std::fs::read_to_string(root().join("docs/PROJECT-STATE.md")).expect("PROJECT-STATE.md");
+    let raw = std::fs::read_to_string(repo_root().join("docs/PROJECT-STATE.md")).expect("PROJECT-STATE.md");
     for n in 338..=343 {
         assert!(raw.lines().any(|l| l.starts_with(&format!("{n}. **"))), "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}");
     }

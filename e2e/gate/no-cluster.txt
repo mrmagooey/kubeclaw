@@ -1,5 +1,6 @@
 # Files that never contact the cluster (spec 4.1). One stem per line. `kubectl` may appear only in the six files that
 # gate_selection.rs allows, and only as `kubectl kustomize` or a PATH shim. gate_selection.rs pins this list against the sources.
+ci_workflows
 docs_attachment_handles
 docs_attachment_hook_contract
 docs_capability_auth_proxy
@@ -66,3 +67,4 @@ docs_subagent_thinking
 docs_activity
 docs_activity_roster
 docs_tool_output_rules
+docs_support_selftest

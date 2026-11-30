@@ -1,21 +1,7 @@
 //! Docs gate for subagent thinking (docs/specs/2026-11-27-v2-subagent-thinking.md). No cluster: string presence in the shipped docs,
 //! whitespace-normalised.
-use std::path::PathBuf;
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, repo_root};
 
 #[test]
 fn install_documents_subagent_thinking() {
@@ -60,7 +46,7 @@ fn project_state_records_the_subagent_thinking_risks() {
             "subagent run loops think per their profile, risks 386-389",
         ],
     );
-    let raw = std::fs::read_to_string(root().join("docs/PROJECT-STATE.md")).unwrap();
+    let raw = std::fs::read_to_string(repo_root().join("docs/PROJECT-STATE.md")).unwrap();
     for n in 386..=389 {
         assert!(raw.lines().any(|l| l.starts_with(&format!("{n}. **"))), "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}");
     }

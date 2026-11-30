@@ -1,21 +1,8 @@
 //! Docs gate for triage batch A (#119 #120 #121 #126 #127 #128 #129 #133 #134 #135 #136 #137 #139 #141 #142 #143 #144 #148
 //! #149 #151 #152 #153 #154 #156 #157 #158 #159 #160 #161 #162 #163 #164 #165 #166 #167 #168 #169 #170). No cluster: string
 //! presence in the shipped docs, whitespace-normalised so a re-wrap does not break it. One test per doc file.
-use std::path::PathBuf;
-
-fn read_norm(rel: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf();
-    let raw = std::fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"));
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
-fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
-    let present: Vec<&&str> = needles.iter().filter(|n| doc.contains(**n)).collect();
-    assert!(present.is_empty(), "{name} still contains stale text: {present:?}");
-}
+mod support_docs;
+use support_docs::{assert_absent, assert_mentions, read_norm};
 
 #[test]
 fn install_guide() {
