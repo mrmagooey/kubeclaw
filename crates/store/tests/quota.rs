@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 /// Consume one token from every bucket that has one; refuse (roll back) when any is empty. Refill-free buckets only.
 fn take_one(p: Option<BucketRow>, c: Option<BucketRow>) -> (bool, Option<BucketWrites>) {
-    let ok = |b: Option<BucketRow>| b.map_or(true, |(t, ..)| t >= 1.0);
+    let ok = |b: Option<BucketRow>| b.is_none_or(|(t, ..)| t >= 1.0);
     if !ok(p) || !ok(c) {
         return (false, None);
     }
