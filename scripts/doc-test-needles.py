@@ -21,13 +21,17 @@ the plain `assert_absent`) are skipped only when their whole body is one of the 
 without whitespace); a modified copy is kept and its literals are counted. Limitations (needle arguments that are not literals,
 constants or `let` bindings, e.g. function calls) are listed on stderr as `UNRESOLVED file:line`.
 
-Usage: doc-test-needles.py [--dir DIR] [--counts] [--files-from-stdin]
+Usage: python3 -B scripts/doc-test-needles.py [--dir DIR] [--counts] [--files-from-stdin]
+(-B: write no bytecode; the script also sets sys.dont_write_bytecode for the modules it imports.)
 """
 import glob
 import json
 import os
 import re
 import sys
+
+# Never leave bytecode in the repository (also when this file is imported, e.g. from a scratch script).
+sys.dont_write_bytecode = True
 
 KNOWN_HELPERS = {
     "fnassert_mentions(name:&str,doc:&str,needles:&[&str]){letmissing:Vec<&&str>=needles.iter().filter(|n|!doc.contains(**n)).collect();assert!(missing.is_empty(),\"{name}doesnotmention:{missing:?}\");}",
