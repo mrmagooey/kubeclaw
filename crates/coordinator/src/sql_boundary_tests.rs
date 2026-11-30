@@ -16,14 +16,6 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Production SQL sites that have not moved into `kubeclaw-store` yet: (file relative to `crates/`, exact count).
 /// It may only shrink. It must be EMPTY when the store-boundary cycle ends (T2 deletes it and asserts zero sites).
 const REMAINING: &[(&str, usize)] = &[
-    ("coordinator/src/activity/mod.rs", 2),
-    ("coordinator/src/channel/device.rs", 1),
-    ("coordinator/src/parked_notice.rs", 1),
-    ("coordinator/src/principal_claims.rs", 1),
-    ("coordinator/src/schedule/mod.rs", 3),
-    ("coordinator/src/task/store_result.rs", 1),
-    ("coordinator/src/turn/channel_output.rs", 1),
-    ("coordinator/src/turn/mod.rs", 3),
 ];
 
 const CALLS: &[&str] = &["query", "query_as", "query_scalar", "raw_sql"];

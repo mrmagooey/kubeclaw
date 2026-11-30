@@ -135,13 +135,7 @@ pub(super) async fn resolve(
             Verification::None
         }
     };
-    let direct = match sqlx::query_scalar::<_, Option<i16>>(
-        "SELECT kind FROM conversation WHERE id = $1",
-    )
-    .bind(ctx.conversation.0)
-    .fetch_optional(&deps.pool)
-    .await
-    {
+    let direct = match kubeclaw_store::conversation::conversation_kind(&deps.pool, ctx.conversation.0).await {
         Ok(kind) => kind.flatten() == Some(1),
         Err(error) => {
             tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the conversation kind failed; tool activity detail and thinking are lowered");

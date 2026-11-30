@@ -4072,10 +4072,7 @@ async fn run_turn_body(
     // every caller of `run_turn` regardless of how future callers resolve
     // `ctx.principal`).
     let active: Option<bool> =
-        sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
-            .bind(ctx.principal.0)
-            .fetch_optional(&deps.pool)
-            .await?;
+        kubeclaw_store::rbac::user_is_active(&deps.pool, ctx.principal.0).await?;
     if active != Some(true) {
         return Err(PrincipalDisabled.into());
     }
@@ -5380,20 +5377,16 @@ pub async fn reconcile_unanswered_tool_uses(
         for id in wanted.iter().filter(|id| !answered.contains(*id)) {
             let content =
                 serde_json::json!([tool_result_block(id, TOOL_CALL_INTERRUPTED_MESSAGE, true)]);
-            let res = sqlx::query(
-                "INSERT INTO message (conversation_id, role, content) \
-                 SELECT $1, 'tool', $2 WHERE NOT EXISTS ( \
-                   SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'tool' \
-                     AND content->0->>'tool_use_id' = $3 AND id > $4)",
+            let res = kubeclaw_store::conversation::insert_tool_result_unless_answered(
+                pool,
+                conversation,
+                &content,
+                id,
+                *row,
             )
-            .bind(conversation.0)
-            .bind(&content)
-            .bind(id)
-            .bind(row)
-            .execute(pool)
             .await;
             match res {
-                Ok(r) => written += r.rows_affected() as usize,
+                Ok(n) => written += n as usize,
                 Err(e) => tracing::error!(
                     error = ?e, tool_use_id = %id,
                     "persisting a synthetic interrupted tool_result failed"
@@ -5878,16 +5871,14 @@ pub async fn audit_turn_cancel(pool: &sqlx::PgPool, turn_id: &str, by: &control:
             format!("turn cancelled by {} {}", by.kind(), p.0)
         }
     };
-    if let Err(e) = sqlx::query(
-        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \
-         VALUES ($1, $2, $3, 'allow', $4, $5)",
+    if let Err(e) = kubeclaw_store::audit::insert_turn_cancel_audit(
+        pool,
+        by.principal().map(|p| p.0),
+        &format!("turn:{turn_id}"),
+        verb,
+        &reason,
+        turn_id,
     )
-    .bind(by.principal().map(|p| p.0))
-    .bind(format!("turn:{turn_id}"))
-    .bind(verb)
-    .bind(reason)
-    .bind(turn_id)
-    .execute(pool)
     .await
     {
         tracing::error!(error = %e, turn_id = %turn_id, "writing the turn-cancel audit row failed");

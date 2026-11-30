@@ -61,14 +61,9 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
         return Ok(Step::Stop);
     };
     // Access was lost or the conversation is gone (A9): the channel learns nothing.
-    let (channel, conversation): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1), \
-                EXISTS(SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2)",
-    )
-    .bind(&n.channel_instance)
-    .bind(&n.conversation_ref)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (channel, conversation): (bool, bool) =
+        kubeclaw_store::conversation::channel_instance_and_conversation_exist(&mut tx, &n.channel_instance, &n.conversation_ref)
+            .await?;
     if !channel || !conversation {
         store::delete(&mut tx, n.id).await?;
         tx.commit().await?;

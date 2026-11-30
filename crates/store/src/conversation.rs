@@ -1555,3 +1555,74 @@ async fn erase_core(
     tx.commit().await.context("erase: commit")?;
     Ok(Some(counts))
 }
+
+// Reads and writes moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md S2/S6): SQL verbatim,
+// the raw `sqlx::Error` returned so each call site keeps its own error mapping.
+
+/// The conversation's recorded kind (`SELECT kind FROM conversation WHERE id = $1`): outer `None` for no such
+/// conversation, inner `None` when no kind was recorded.
+pub async fn conversation_kind(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<Option<i16>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT kind FROM conversation WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// [`conversation_kind`] by `(channel_instance_id, conversation_ref)`.
+pub async fn conversation_kind_by_ref(
+    db: impl sqlx::PgExecutor<'_>,
+    channel_instance: &str,
+    conversation_ref: &str,
+) -> Result<Option<Option<i16>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT kind FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
+    )
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_optional(db)
+    .await
+}
+
+/// `(the channel instance exists, the conversation exists)` in one statement, on the caller's transaction (the parked
+/// approval notice worker's access re-check, between its claim and its delete).
+pub async fn channel_instance_and_conversation_exist(
+    conn: &mut sqlx::PgConnection,
+    channel_instance: &str,
+    conversation_ref: &str,
+) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1), \
+                EXISTS(SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2)",
+    )
+    .bind(channel_instance)
+    .bind(conversation_ref)
+    .fetch_one(conn)
+    .await
+}
+
+/// A synthetic `tool` row answering `tool_use_id` with `content`, unless a `tool` row answering it already exists after
+/// message `after_id` (one `INSERT .. SELECT .. WHERE NOT EXISTS`). Returns the rows written (0 or 1).
+pub async fn insert_tool_result_unless_answered(
+    db: impl sqlx::PgExecutor<'_>,
+    conversation: ConversationId,
+    content: &serde_json::Value,
+    tool_use_id: &str,
+    after_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        "INSERT INTO message (conversation_id, role, content) \
+         SELECT $1, 'tool', $2 WHERE NOT EXISTS ( \
+           SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'tool' \
+             AND content->0->>'tool_use_id' = $3 AND id > $4)",
+    )
+    .bind(conversation.0)
+    .bind(content)
+    .bind(tool_use_id)
+    .bind(after_id)
+    .execute(db)
+    .await?;
+    Ok(res.rows_affected())
+}

@@ -154,12 +154,11 @@ pub(super) async fn owner_needs_relink(
     let Some(native) = weak_sender else {
         return false;
     };
-    let r: Result<Option<bool>, _> = sqlx::query_scalar(
-        "SELECT needs_relink FROM identity WHERE provider = $1 AND subject = $2",
+    let r: Result<Option<bool>, _> = kubeclaw_store::identity::needs_relink_flag(
+        pool,
+        &format!("channel:{instance_id}"),
+        native,
     )
-    .bind(format!("channel:{instance_id}"))
-    .bind(native)
-    .fetch_optional(pool)
     .await;
     match r {
         Ok(row) => row == Some(true),

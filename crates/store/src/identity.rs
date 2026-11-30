@@ -1363,6 +1363,20 @@ where
     Ok(true)
 }
 
+/// The identity's `needs_relink` flag (`SELECT needs_relink FROM identity WHERE provider = $1 AND subject = $2`); `None`
+/// when no such identity exists. The raw `sqlx::Error` is returned (the dequeue re-check fails closed on it).
+pub async fn needs_relink_flag(
+    db: impl sqlx::PgExecutor<'_>,
+    provider: &str,
+    subject: &str,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar("SELECT needs_relink FROM identity WHERE provider = $1 AND subject = $2")
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(db)
+        .await
+}
+
 #[cfg(test)]
 mod group_admin_tests {
     use super::*;
