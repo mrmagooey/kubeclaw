@@ -1105,8 +1105,9 @@ independent: widening one never widens the other.
   (trust on first use, risk 234).
 - **Looking at and removing a link:** `kubeclaw-admin identity get --provider channel:<instance> --subject <id>` prints one link
   (`GET /admin/identities/:provider/:subject`, `read` on `admin:users`), and `kubeclaw-admin unlink-identity --provider channel:<instance>
-  --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success). The provider must be of the
-  form `channel:<instance-id>` for both, as for `link-identity`; to re-link a pair that is already linked, unlink it first.
+  --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success; like `link-identity` it is escalation-guarded: `403 escalation_refused` unless the caller dominates the linked user's
+  grants). `unlink-identity` requires the `channel:<instance-id>` provider form, as `link-identity` does; `identity get` reads whatever provider it is given
+  (for example an `oidc:` link). To re-link a pair that is already linked, unlink it first.
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
@@ -3262,8 +3263,8 @@ kubeclaw-admin quota delete --user <username> --kind llm_turn
 
 `--kind` is one of `llm_turn`, `tool_invocation`, `schedule_create`, `schedule_fire`, `llm_call`, `embedding_call`, `task_create`, `attachment_fetch` or
 `agent_run`. A new bucket starts full; an update that lowers `--capacity` clamps the current tokens down to it. **Deleting a bucket is not symmetric:** for a named
-user the kind becomes **unrestricted** again (a missing bucket is opt-in), but for `--user anonymous` it becomes **denied** again, because a bucket for the
-anonymous principal is the only way to enable anonymous access on that kind.
+user the kind becomes **unrestricted** again (a missing bucket is opt-in), but for `--user anonymous` it becomes **denied** again unless a `--channel-instance` bucket for that kind also exists: the anonymous principal is
+denied only when neither its own bucket nor the channel-instance bucket exists (a channel-instance bucket alone also admits anonymous senders).
 
 ## Operating schedules (migration 0027)
 
@@ -3451,7 +3452,9 @@ kubeclaw-admin approval deny <approval-id>                          # POST /admi
 ```
 
 `list` and `get` need `read` on `admin:approvals` and print JSON (a list is an array); the call's arguments are never shown. An unknown `--user` is `not found`.
-`deny` needs `admin`: the model is told that an operator declined the call. It answers 409 `not_pending` when the approval was already decided, expired or cancelled,
+`deny` needs `admin`: the model is told that an operator declined the call; it prints the recorded approval object as JSON. It answers 404 for an unknown id,
+202 with the approval still shown as pending when the waiting turn has not acknowledged the decision within the acknowledgement wait (read it again with `get`), and 409 `not_pending` when the
+approval was already decided, expired or cancelled,
 and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 
 ## Operating background tasks (G5b)

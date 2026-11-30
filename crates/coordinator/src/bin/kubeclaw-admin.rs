@@ -827,11 +827,11 @@ struct QuotaArgs {
 #[group(required = true, multiple = false)]
 struct QuotaSubjectArg {
     /// A username, including the built-in anonymous principal's own
-    /// username, "anonymous". Setting a bucket for "anonymous" is the ONLY
-    /// way to enable anonymous access on this kind at all -- with no
-    /// bucket, every anonymous call is denied (unlike a named user, whose
-    /// missing bucket means unrestricted). Deleting it again returns
-    /// anonymous access on this kind to denied, not to unrestricted.
+    /// username, "anonymous". Anonymous calls on a kind are denied unless
+    /// a bucket exists for "anonymous" or for the channel instance (unlike a
+    /// named user, whose missing bucket means unrestricted). Deleting the
+    /// "anonymous" bucket returns anonymous access on this kind to denied
+    /// unless a channel-instance bucket for it exists.
     #[arg(long)]
     user: Option<String>,
     /// A channel instance id. A channel-keyed bucket bounds every principal
