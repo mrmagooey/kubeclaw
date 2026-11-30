@@ -70,9 +70,7 @@ pub async fn list_schedules_route(
     let filter = match &q.user {
         Some(username) => {
             let id: Option<uuid::Uuid> =
-                sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                    .bind(username)
-                    .fetch_optional(&state.pool)
+                kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                     .await
                     .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
             Some(PrincipalId(id.ok_or_else(|| {

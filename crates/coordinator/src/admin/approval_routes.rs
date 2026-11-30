@@ -39,9 +39,7 @@ fn admin_json(view: &ApprovalView, username: Option<&str>) -> Value {
 /// Usernames for the owners of registry entries, in one query.
 async fn usernames(state: &AdminState, views: &[ApprovalView]) -> Result<HashMap<Uuid, String>, AdminError> {
     let ids: Vec<Uuid> = views.iter().map(|v| v.principal.0).collect();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
-        .bind(&ids)
-        .fetch_all(&state.pool)
+    let rows: Vec<(Uuid, String)> = kubeclaw_store::rbac::usernames_by_ids(&state.pool, &ids)
         .await
         .map_err(internal)?;
     Ok(rows.into_iter().collect())
@@ -60,9 +58,7 @@ pub async fn list_approvals_route(
     let after = parse_ts_id(&page.after)?;
     let owner = match &q.user {
         Some(username) => {
-            let id: Option<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(&state.pool)
+            let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(internal)?;
             Some(PrincipalId(id.ok_or_else(|| {

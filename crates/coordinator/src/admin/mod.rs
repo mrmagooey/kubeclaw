@@ -903,9 +903,7 @@ pub(crate) async fn authenticated_principal_with_kind(
     // `None` (the row is gone) all refuse identically -- no distinguishing
     // detail on the wire.
     let row: Option<(bool, chrono::DateTime<chrono::Utc>)> =
-        sqlx::query_as(r#"SELECT status = 'active', status_changed_at FROM "user" WHERE id = $1"#)
-            .bind(principal.0)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_session_state(&state.pool, principal.0)
             .await
             .map_err(|_| AdminError::internal())?;
     match row {
@@ -995,19 +993,9 @@ async fn list_users(
     };
 
     // `created_at > $4` is NULL for pre-upgrade rows (created_at NULL), which excludes them.
-    let rows: Vec<user_routes::UserRow> = sqlx::query_as(
-        r#"SELECT id, username, status, created_at, status_changed_at FROM "user"
-           WHERE ($1::text IS NULL OR username > $1)
-             AND ($3::text IS NULL OR status = $3)
-             AND ($4::timestamptz IS NULL OR created_at > $4)
-           ORDER BY username LIMIT $2"#,
-    )
-    .bind(after)
-    .bind(page.limit + 1)
-    .bind(status)
-    .bind(created_after)
-    .fetch_all(&state.pool)
-    .await
+    let rows: Vec<user_routes::UserRow> =
+        kubeclaw_store::rbac::list_users_page(&state.pool, after, page.limit + 1, status, created_after)
+            .await
     .map_err(|_| AdminError::internal())?;
 
     let rows = rows
@@ -1032,10 +1020,9 @@ async fn whoami(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
 ) -> Result<Json<WhoamiResponse>, AdminError> {
-    let username: String = sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
-        .bind(principal.0)
-        .fetch_one(&state.pool)
+    let username: String = kubeclaw_store::rbac::username_by_id(&state.pool, principal.0)
         .await
+        .and_then(|name| name.ok_or(sqlx::Error::RowNotFound))
         .map_err(|_| AdminError::internal())?;
 
     Ok(Json(WhoamiResponse {
@@ -1080,9 +1067,7 @@ async fn link_identity_route(
     // linking your own channel identity to a user you do not dominate is
     // exactly the impersonation path A10 exists to close.
     let target_id: Option<Uuid> =
-        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-            .bind(&req.username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_by_username(&state.pool, &req.username)
             .await
             .map_err(|_| AdminError::internal())?;
     if let Some(target_id) = target_id {

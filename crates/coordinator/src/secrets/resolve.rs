@@ -134,16 +134,12 @@ async fn require_enabled_user(
     principal: Uuid,
     name: &str,
 ) -> Result<(), ResolveError> {
-    let active: Option<bool> = sqlx::query_scalar(
-        r#"SELECT status = 'active' FROM "user" WHERE id = $1"#,
-    )
-    .bind(principal)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        tracing::error!(error = %e, "resolving a service: reading the user's status failed");
-        unavailable(name)
-    })?;
+    let active: Option<bool> = kubeclaw_store::rbac::user_is_active(pool, principal)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, "resolving a service: reading the user's status failed");
+            unavailable(name)
+        })?;
     if active == Some(true) {
         Ok(())
     } else {

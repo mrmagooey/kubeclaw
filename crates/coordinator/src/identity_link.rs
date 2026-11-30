@@ -129,12 +129,7 @@ impl BuiltinTool for LinkDeviceBuiltin {
             user_bail!("this tool is not available on this channel");
         }
         // Only a human requester may link a device (a service principal is refused like a missing grant).
-        let human: bool = sqlx::query_scalar(
-            r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND kind = 'human')"#,
-        )
-        .bind(requester)
-        .fetch_one(&self.pool)
-        .await?;
+        let human: bool = kubeclaw_store::rbac::user_is_human(&self.pool, requester).await?;
         if !human {
             audit(
                 &self.pool,
@@ -300,12 +295,7 @@ fn refused() -> LinkReply {
 /// `user.status = 'active' AND kind = 'human'` and `identity:link` allowed with NO channel (the attested channel's own ceiling is empty
 /// by default and would always deny; the calling channel's ceiling was applied at request time). Fails closed.
 async fn requester_eligible(deps: &TurnDeps, requester: Uuid) -> bool {
-    let active: Result<bool, _> = sqlx::query_scalar(
-        r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND status = 'active' AND kind = 'human')"#,
-    )
-    .bind(requester)
-    .fetch_one(&deps.pool)
-    .await;
+    let active: Result<bool, _> = kubeclaw_store::rbac::user_is_active_human(&deps.pool, requester).await;
     if !matches!(active, Ok(true)) {
         return false;
     }
@@ -450,10 +440,9 @@ async fn run_attempt(
                     )
                     .await;
                     let username: String =
-                        sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
-                            .bind(req)
-                            .fetch_one(pool)
-                            .await?;
+                        kubeclaw_store::rbac::username_by_id(pool, req)
+                            .await?
+                            .ok_or(sqlx::Error::RowNotFound)?;
                     LinkReply::Ack(consent_prompt(&username))
                 }
             })

@@ -240,9 +240,7 @@ pub async fn list_agent_runs_route(
     let owner = match &q.principal {
         None => None,
         Some(username) => {
-            let id: Option<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(&state.pool)
+            let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(|_| AdminError::internal())?;
             Some(id.ok_or_else(|| {

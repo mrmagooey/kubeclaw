@@ -253,6 +253,198 @@ pub async fn user_active_status(pool: &PgPool, user_id: &str) -> anyhow::Result<
     Ok(active)
 }
 
+// User-table lookups moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md S2/S4/S6): one function
+// per distinct SQL text, the text moved verbatim, the raw `sqlx::Error` and the `fetch_optional` shape returned so each
+// call site keeps its own error mapping. A former `fetch_one` site maps `None` to `sqlx::Error::RowNotFound` itself.
+
+/// `(id, username, status, created_at, status_changed_at)`: one row of the admin user API.
+pub type UserRow = (
+    uuid::Uuid,
+    String,
+    String,
+    Option<chrono::DateTime<chrono::Utc>>,
+    chrono::DateTime<chrono::Utc>,
+);
+
+/// `SELECT id FROM "user" WHERE username = $1`.
+pub async fn user_id_by_username(
+    db: impl sqlx::PgExecutor<'_>,
+    username: &str,
+) -> Result<Option<uuid::Uuid>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT username FROM "user" WHERE id = $1`.
+pub async fn username_by_id(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT id, username FROM "user" WHERE id = ANY($1)`: the usernames of the given ids (unknown ids are absent).
+pub async fn usernames_by_ids(
+    db: impl sqlx::PgExecutor<'_>,
+    ids: &[uuid::Uuid],
+) -> Result<Vec<(uuid::Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
+        .bind(ids)
+        .fetch_all(db)
+        .await
+}
+
+/// `SELECT id, kind FROM "user" WHERE username = $1`.
+pub async fn user_id_kind_by_username(
+    db: impl sqlx::PgExecutor<'_>,
+    username: &str,
+) -> Result<Option<(uuid::Uuid, String)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, kind FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT id, kind, status FROM "user" WHERE username = $1`.
+pub async fn user_id_kind_status_by_username(
+    db: impl sqlx::PgExecutor<'_>,
+    username: &str,
+) -> Result<Option<(uuid::Uuid, String, String)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, kind, status FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT id, status, kind FROM "user" WHERE username = $1` (the erase route's column order).
+pub async fn user_id_status_kind_by_username(
+    db: impl sqlx::PgExecutor<'_>,
+    username: &str,
+) -> Result<Option<(uuid::Uuid, String, String)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, status, kind FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT status FROM "user" WHERE id = $1`.
+pub async fn user_status_by_id(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1"#)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT status = 'active' FROM "user" WHERE id = $1` (uuid bind; `user_active_status` is the text-bind form).
+pub async fn user_is_active(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT status = 'active' FROM "user" WHERE id = $1"#)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT status = 'active', status_changed_at FROM "user" WHERE id = $1`: the admin session check.
+pub async fn user_session_state(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<(bool, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT status = 'active', status_changed_at FROM "user" WHERE id = $1"#)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT kind, status, token_epoch FROM "user" WHERE id = $1`: the gateway's service-mode check.
+pub async fn user_kind_status_token_epoch(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<(String, String, i32)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT kind, status, token_epoch FROM "user" WHERE id = $1"#)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT id, password_hash, status, kind FROM "user" WHERE username = $1`: the local authenticator's row.
+pub async fn user_login_row_by_username(
+    db: impl sqlx::PgExecutor<'_>,
+    username: &str,
+) -> Result<Option<(uuid::Uuid, Option<String>, String, String)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT id, password_hash, status, kind FROM "user" WHERE username = $1"#)
+        .bind(username)
+        .fetch_optional(db)
+        .await
+}
+
+/// `SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND kind = 'human')`.
+pub async fn user_is_human(db: impl sqlx::PgExecutor<'_>, id: uuid::Uuid) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND kind = 'human')"#)
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
+/// `SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND status = 'active' AND kind = 'human')`.
+pub async fn user_is_active_human(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        r#"SELECT EXISTS(SELECT 1 FROM "user" WHERE id = $1 AND status = 'active' AND kind = 'human')"#,
+    )
+    .bind(id)
+    .fetch_one(db)
+    .await
+}
+
+/// `SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1`.
+pub async fn user_row_by_username(
+    db: impl sqlx::PgExecutor<'_>,
+    username: &str,
+) -> Result<Option<UserRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1"#,
+    )
+    .bind(username)
+    .fetch_optional(db)
+    .await
+}
+
+/// The admin user list: keyset on `username` (`after`, exclusive), optional exact `status`, optional `created_at >
+/// created_after` (`created_at > $4` is NULL for pre-upgrade rows, which excludes them), at most `limit` rows.
+pub async fn list_users_page(
+    db: impl sqlx::PgExecutor<'_>,
+    after: Option<String>,
+    limit: i64,
+    status: Option<String>,
+    created_after: Option<chrono::DateTime<chrono::Utc>>,
+) -> Result<Vec<UserRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT id, username, status, created_at, status_changed_at FROM "user"
+           WHERE ($1::text IS NULL OR username > $1)
+             AND ($3::text IS NULL OR status = $3)
+             AND ($4::timestamptz IS NULL OR created_at > $4)
+           ORDER BY username LIMIT $2"#,
+    )
+    .bind(after)
+    .bind(limit)
+    .bind(status)
+    .bind(created_after)
+    .fetch_all(db)
+    .await
+}
+
 /// Sets `username`'s `"user".status` to `'active'` (`to_active: true`) or
 /// `'disabled'` (S3-T4, A16/A22). Returns `Ok(None)` for an unknown
 /// username, matching every other `set_*`/`delete_*` "missing row" shape in

@@ -436,9 +436,7 @@ pub async fn list_secrets_route(
     }
     let owners: Vec<Uuid> = counts.keys().copied().collect();
     let names: Vec<(Uuid, String)> =
-        sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
-            .bind(&owners)
-            .fetch_all(&state.pool)
+        kubeclaw_store::rbac::usernames_by_ids(&state.pool, &owners)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "admin secret list: reading user names failed");
