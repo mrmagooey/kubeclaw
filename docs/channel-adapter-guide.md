@@ -159,16 +159,101 @@ ignore any it receives anyway.
 
 An old adapter that never heard of field 6 simply does not declare it.
 
-`Register` is authoritative. The channel manifest's own `features` object
-(set by the operator at `registry put channel`) is optional and informational;
-if present it accepts the same flags (including `consulted_links`,
-`redaction` and `presence`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
-The manifest's `image` is optional too. A channel instance's `config` is
-optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
-`Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
-the secret backends, for anything sensitive). An instance may carry an optional
-`ceiling_role` naming the role that caps it instead of the install-wide
-`unverified-ceiling` / `attested-ceiling` (see `docs/INSTALL.md`).
+`Register` is authoritative. The channel manifest's own `features` object is stored and returned by the admin API and is
+informational only: the coordinator never reads it at runtime (`crates/store/src/registry.rs:502-506`; the only readers of
+`channel_manifest.features` are the registry GET and list routes). What the coordinator uses is `Register.features`, clamped as
+described in "Effective features" below. Declaring a feature in the manifest does not enable it, and omitting it does not
+disable it.
+
+### Effective features
+
+The coordinator computes `Registered.effective_features` once at `Register` (`crates/coordinator/src/channel/mod.rs:507-509`,
+`effective_features` at `:527`, `output::echo_features` in `crates/coordinator/src/channel/output.rs:118`), stores the clamped
+value on the session, and echoes it back. The rules, exactly:
+
+| Field | Rule |
+|---|---|
+| `approvals` | clamped OFF unless the instance's verification scheme covers `Inbound.control`: kept as declared on `none`, `adapter_attested` and `oidc_jwt`; always false on `matrix_event` and `signed_webhook` (`approval_control_covered` = `cancel_covered`, `channel/mod.rs:1359-1378`). This is the only field the stored session value clamps. |
+| `reply_mode` | echoed as the effective value for a DIRECT, uncovered conversation: the declared mode lowered to the instance's `output.reply_max`, or `output.reply_default` when nothing known was declared. A declared UNSPECIFIED that resolves to `narrated` stays UNSPECIFIED. The per-turn value is authoritative (section 6b). |
+| `tool_activity` | the declared level lowered to `output.tool_activity_max`; `detail` drops to `status` when the instance's verification is `none` (`output.rs:84-105`, `:118-157`). Per-turn clamps for groups and reply hooks are applied later. |
+| `thinking` | echoed as `stream` only when declared AND `output.thinking_max` is `stream` AND verification is not `none` (`output.rs:36-48`); group and hook clamps apply per turn. |
+| every other field (`streaming`, `attachments`, `consulted_links`, `redaction`, `presence`, `tool_events`, `retractions`, `acks`, `roster`, `max_message_bytes`) | echoed exactly as declared. In particular `roster` is accepted or refused per frame, not at `Register` (section 6d). |
+
+Read `effective_features`, not your own declaration, for `approvals`, `reply_mode`, `tool_activity` and `thinking`.
+
+### Channel manifest reference
+
+A channel TYPE is registered with `kubeclaw-admin registry put channel <file>` (`PUT /admin/registry/channels/<type>`). The
+body is checked against `crates/proto/schemas/manifest-channel.schema.json`; no other keys are allowed
+(`additionalProperties: false`). The name must not use the reserved `kubeclaw` namespace.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `type` | string `^[a-z0-9-]+$` | yes | | The channel type name; instances refer to it. |
+| `image` | string, digest-pinned (`...@sha256:<64 hex>`) | no | none | Informational. Nothing spawns a channel image (migration 0040); the pin shape is checked when present. |
+| `credential_mode` | `brokered` or `local` | yes | | Whether the adapter's outbound credentials live in the broker (`brokered`) or with the adapter (`local`, section "State of a `credential_mode: local` adapter"). |
+| `verification` | `none`, `oidc_jwt`, `matrix_event`, `signed_webhook`, `adapter_attested` | yes | | The scheme that proves who sent an `Inbound` (section 8). Flipping an existing type from `adapter_attested` to `none` is allowed but logged and audited, because the unverified ceiling may be wider. |
+| `allowed_entries` | array of unique non-empty strings | yes | | Broker catalog entry ids this channel type may name. Each must exist in the live catalog and be compatible with `credential_mode` (otherwise 400). |
+| `features` | object | no | none | Informational only (see above). It accepts the same flags as `Register.features` (including `consulted_links`, `redaction` and `presence`): optional booleans `streaming`, `attachments`, `threads`, `reactions`, `consulted_links`, `redaction`, `presence`, and integer `max_message_bytes` (>= 0, 0 = no limit). Unknown keys are refused. |
+| `verification_config` | object | required when `verification` is `signed_webhook`, forbidden otherwise | | The vendor shape of a signed webhook (below). |
+
+#### `verification_config` (`signed_webhook` only)
+
+Parsed by `crates/coordinator/src/auth/signed_webhook.rs:23-70`; the pipeline runs in the order of `verify_signed_webhook`
+(`:466`): size limits (body 1 MiB, 64 headers, 16 KiB of header bytes), headers, skew, JSON body, namespace, guards,
+conversation ref, then the one broker round trip that checks the HMAC-SHA256. Pointers are RFC 6901 JSON pointers into the
+signed JSON body and must start with `/`.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `signature_header` | string | yes | | Name of the request header carrying the signature (matched case-insensitively). |
+| `signature_prefix` | string | no | `""` | Stripped from the start of the header value before the hex signature is read (for example `v0=`); a value without it is `signature_invalid`. |
+| `timestamp_header` | string | yes | | Header carrying the request time as integer seconds. |
+| `basestring_template` | string | yes | | The signed string, with `{timestamp}` and `{body}` substituted. Both placeholders are required at least once and no other placeholder is allowed; an unterminated `{` is refused at registration (`registry_routes.rs:1046`). |
+| `max_skew_secs` | integer 1-900 | no | `300` | The largest allowed difference between the timestamp header and the coordinator's clock; beyond it the delivery is refused as `skew`. |
+| `identity` | object | yes | | Who the sender is. |
+| `identity.subject_pointer` (`verification_config.identity.subject_pointer`) | pointer | yes | | The sender's id in the body (must resolve to a string). The principal is looked up as `<namespace>:<subject>` under the provider `channel:<instance>`. |
+| `identity.namespace_pointer` (`verification_config.identity.namespace_pointer`) | pointer | yes | | A body value (for example a workspace id) that must equal the instance's `verification_namespace`, else `namespace_mismatch`. |
+| `text_pointer` | pointer | yes | | The message text in the body (must resolve to a string). |
+| `conversation_pointer` | pointer | yes | | The conversation id in the body. The adapter's `Inbound.conversation_ref` must equal the derived ref, else `conversation_mismatch`. |
+| `thread_pointer` | pointer | no | none | When set and it resolves, the conversation ref is `<conversation>:<thread>`; when it does not resolve the ref is the conversation alone. |
+| `guards` | object | no | no guards | Extra conditions on the body, checked before the signature. |
+| `guards.require_equals` | array of `{pointer, value}` | no | `[]` | Each entry's `pointer` must resolve to a string equal to its `value` (`verification_config.guards.require_equals`, `verification_config.guards.require_equals.pointer`, `verification_config.guards.require_equals.value`). |
+| `guards.require_present` (`verification_config.guards.require_present`) | array of pointers | no | `[]` | Each pointer must resolve to some value. |
+| `guards.require_absent` (`verification_config.guards.require_absent`) | array of pointers | no | `[]` | Each pointer must NOT resolve (for example to ignore bot messages). |
+
+A message with attachments is refused (`attachments_not_supported`) on this scheme.
+
+### Channel instance manifest reference
+
+An instance is registered with `kubeclaw-admin channel-instance put <file>` (`PUT /admin/channel-instances/<id>`, scope
+`admin:channel_instances`). It is a full replace: every optional field omitted resets to its default. The body is checked
+against `crates/proto/schemas/manifest-channel-instance.schema.json` (no other keys allowed) and then by
+`crates/coordinator/src/admin/channel_instance_routes.rs`.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `id` | string `^[a-z0-9-]+$` | yes | | Must equal the id in the URL. |
+| `type` | string | yes | | A registered channel type (unknown: 400). Cannot be changed on an existing instance (409). |
+| `config` | object | no | `{}` | Operator-supplied settings delivered to the adapter in `Registered.config_json`. Not a place for secrets. |
+| `oidc` | object `{issuer, audience, jwks_url}`, all required non-empty strings | no | install-wide verifier | Per-instance `oidc_jwt` verifier override. `jwks_url` must be http(s) with a host; `audience` must differ from the admin OIDC audience. Section 8a. |
+| `ceiling_role` | string | no | install-wide ceiling | Name of an existing role that caps this instance instead of `unverified-ceiling` / `attested-ceiling` (unknown role: 400). |
+| `verification_credential` | string | required when the type is `signed_webhook` | none | The broker catalog entry id of the HMAC signing secret (the id, never the secret). One entry may be bound to only one instance (409 otherwise). A whitespace-only value counts as absent. |
+| `verification_namespace` | string | required when the type is `signed_webhook` | none | The value that `verification_config.identity.namespace_pointer` must resolve to (for example a Slack team id), and the prefix of the principal's wire subject. |
+| `system_prompt` | string, non-blank | no | none (the install-wide prompt applies) | The system prompt for turns on this instance, at most 32768 UTF-8 bytes, no NUL (INSTALL, "Operator system prompt"). |
+| `group_policy` | `dm_only` or `members` | no | `dm_only` | `members` is accepted only for `adapter_attested` types (else 400 `group_policy_not_applicable`); section 13 "Groups". |
+| `output` | object | no | every default below | Caps what adapters may receive (INSTALL, "Operating channel output"; sections 6b and 6c). `null` means absent; unknown keys are refused. |
+| `output.reply_max` | `narrated`, `final`, `summary` | no | `narrated` | Most of a turn's text the instance may deliver. |
+| `output.reply_default` | same enum | no | `reply_max` | What an adapter that declares nothing gets; more exposing than `reply_max` is a 400. |
+| `output.tool_activity_max` | `none`, `status`, `detail` | no | `none` | Most tool activity an adapter may receive. |
+| `output.detail_in_groups` | boolean | no | `false` | Whether `detail` is delivered in group conversations. |
+| `output.thinking_max` | `none`, `stream` | no | `none` | Whether thinking frames may be delivered. |
+| `output.thinking_in_groups` | boolean | no | `false` | Whether thinking is delivered in group conversations. |
+| `output.activity_detail` | boolean | no | `false` | Whether the activity viewer may show detail. |
+| `output.activity_members` | boolean | no | `false` | Whether group members may watch the conversation's activity (needs `members`; INSTALL "Conversation members"). |
+
+Other conditions on a PUT: the type's scheme must be configured on this coordinator (`verifier_not_configured`), and a
+`signed_webhook` type needs both `verification_*` fields.
 
 ## 3. A turn on the wire
 
@@ -176,7 +261,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   before anything else (including frames buffered while you were disconnected). It carries
   `instance_id`, `verification` (the instance's scheme: `none`, `oidc_jwt`, `adapter_attested`,
   `signed_webhook` or `matrix_event`), `effective_features` (the features the coordinator will use
-  for this session: what you declared, unclamped today), `limits` (`max_attachment_bytes`,
+  for this session: what you declared, with `approvals` clamped and the output fields resolved as in "Effective features" in section 2), `limits` (`max_attachment_bytes`,
   `max_pending_per_conversation`, `outbound_buffer_frames`, and `max_inbound_text_bytes` and
   `max_conversation_ref_bytes`, which are 0 from a coordinator that predates them, meaning "not stated"; see
   "Inbound limits" below), `server_version`, and `config_json`
