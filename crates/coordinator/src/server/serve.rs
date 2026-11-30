@@ -205,7 +205,7 @@ pub async fn serve(
         .add_service(crate::channel::channel_server(service));
     let grpc_signal = shutdown.clone().wait();
     // Production (`bound` None) binds inside tonic exactly as before. When a test asks for the bound addresses, the same
-    // bind is made here (std bind, then tonic's `TcpIncoming::from_listener` with the nodelay default and the keepalive above),
+    // bind is made here (tokio bind, then tonic's `TcpIncoming::from_listener` with the nodelay default and the keepalive above),
     // so the listener's real local address can be published (tonic's `TcpIncoming` has no accessor of its own). Only the
     // bind-error context differs from production.
     let grpc: std::pin::Pin<
