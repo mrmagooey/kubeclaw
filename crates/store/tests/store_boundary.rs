@@ -114,11 +114,10 @@ async fn the_parked_notice_recheck_runs_on_the_callers_transaction() {
             .await
             .unwrap();
         let mut tx = pool.begin().await.unwrap();
-        let exist = |i: &'static str, c: &'static str| (i, c);
         for ((instance, conv), want) in [
-            (exist("chan-1", "c1"), (true, true)),
-            (exist("chan-1", "c2"), (true, false)),
-            (exist("chan-x", "c1"), (false, false)),
+            (("chan-1", "c1"), (true, true)),
+            (("chan-1", "c2"), (true, false)),
+            (("chan-x", "c1"), (false, false)),
         ] {
             let got =
                 conversation::channel_instance_and_conversation_exist(&mut tx, instance, conv)

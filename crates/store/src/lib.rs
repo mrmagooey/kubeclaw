@@ -5,7 +5,8 @@
 //! (`quota`, `authz_grants`, `rbac` for the user table, `registry`, `task`, ...). A transaction owned by one caller
 //! moves here whole behind one function; a transaction that mixes coordinator logic with SQL keeps its owner and calls
 //! store functions taking `&mut PgConnection`. Tests (integration test files and `#[cfg(test)]` modules) may still use
-//! SQL directly for setup and assertions. The guard is the coordinator test
+//! SQL directly for setup and assertions. Functions moved here return the raw `sqlx::Error` (not `anyhow`) where the
+//! caller maps specific errors, so call-site error mapping stays unchanged. The guard is the coordinator test
 //! `sql_boundary_tests::production_sql_lives_in_the_store` (spec `docs/specs/2026-11-30-v2-store-boundary.md` S5).
 
 mod ids;
@@ -26,6 +27,7 @@ pub mod capability_health;
 pub mod channel_outbound;
 pub mod conversation;
 pub mod db;
+#[doc(hidden)]
 pub mod fixture;
 pub mod hook_config;
 pub mod hook_names;

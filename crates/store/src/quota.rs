@@ -7,8 +7,8 @@ use sqlx::{PgPool, Postgres, Transaction};
 /// One bucket as `check_and_consume` loads it: (tokens, capacity, refill_per_second, seconds since `updated_at`).
 pub type BucketRow = (f64, f64, f64, f64);
 
-/// What `check_and_consume` writes after its decision: each `Some` is the bucket's new token count. Returned by the
-/// caller's decision; `None` from the decision rolls the transaction back instead.
+/// What `check_and_consume` writes after its decision: each `Some` is the bucket's new token count. `decide` returns
+/// `Option<BucketWrites>`; `None` rolls back. A channel write requires a `channel_instance`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BucketWrites {
     pub principal: Option<f64>,
@@ -133,13 +133,11 @@ pub async fn check_and_consume<T>(
         consume_principal_bucket(&mut tx, principal, kind, nt).await?;
     }
     if let Some(nt) = writes.channel {
-        consume_channel_bucket(
-            &mut tx,
-            channel_instance.expect("channel_new implies channel_instance was Some"),
-            kind,
-            nt,
-        )
-        .await?;
+        let Some(ci) = channel_instance else {
+            // The tx rolls back on drop.
+            anyhow::bail!("channel_new implies channel_instance was Some");
+        };
+        consume_channel_bucket(&mut tx, ci, kind, nt).await?;
     }
     tx.commit().await?;
     Ok(decision)
@@ -170,8 +168,15 @@ pub async fn ensure_principal_bucket(
 }
 
 /// Upserts a bucket: on insert, `tokens` starts at `capacity`; on update, existing `tokens` is clamped to
-/// `min(tokens, capacity)`. Takes the advisory lock on `quota_bucket:<subject>:<kind>` BEFORE the
-/// `SELECT ... FOR UPDATE` (the coordinator's `quota::put_bucket` doc comment explains why).
+/// `min(tokens, capacity)`.
+///
+/// Locked on `quota_bucket:<subject>:<kind>` (same create/update-race reason `put_channel_instance`'s advisory lock
+/// exists, `crates/store/src/registry.rs`) BEFORE the `SELECT ... FOR UPDATE` that follows:
+/// `SELECT ... FOR UPDATE` only locks a row it finds, so for a brand-new `(subject, kind)` it locks nothing at all, and
+/// two concurrent creates would both see no row, both `INSERT`, and the loser would hit the partial unique index as a
+/// raw, unmapped 500 instead of upserting. The advisory lock is keyed BEFORE any row exists, so it closes that gap;
+/// once a row exists, the lock plus `FOR UPDATE` together are what make a concurrent `check_and_consume` on the same
+/// row either fully precede or fully follow this write, never interleave with it.
 pub async fn put_bucket(
     pool: &PgPool,
     subject: &BucketSubject,

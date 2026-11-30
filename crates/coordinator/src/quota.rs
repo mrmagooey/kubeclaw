@@ -249,17 +249,7 @@ pub async fn ensure_principal_bucket(
 /// shrinking `capacity` below the current balance cannot leave a bucket
 /// holding more tokens than it can ever hold again.
 ///
-/// Locked on `quota_bucket:<subject>:<kind>` (same create/update-race
-/// reason `put_channel_instance`'s advisory lock exists,
-/// `crates/store/src/registry.rs`) BEFORE the `SELECT ... FOR UPDATE`
-/// below: `SELECT ... FOR UPDATE` only locks a row it finds, so for a
-/// brand-new `(subject, kind)` it locks nothing at all, and two concurrent
-/// creates would both see no row, both `INSERT`, and the loser would hit
-/// the partial unique index as a raw, unmapped 500 instead of upserting.
-/// The advisory lock is keyed BEFORE any row exists, so it closes that gap;
-/// once a row exists, the lock plus `FOR UPDATE` together are what make a
-/// concurrent `check_and_consume` on the same row either fully precede or
-/// fully follow this write, never interleave with it.
+/// The advisory-lock and row-lock protocol lives with the SQL: see `kubeclaw_store::quota::put_bucket`.
 pub async fn put_bucket(
     pool: &PgPool,
     subject: &BucketSubject,
