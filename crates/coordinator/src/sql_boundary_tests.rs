@@ -8,8 +8,7 @@
 //!   `QueryBuilder::..`, also bare ones when the file imports them with `use sqlx::{..}`;
 //! - string literals (normal, `\`-continued, multi-line, raw) that start with SELECT/INSERT/UPDATE/DELETE/WITH and
 //!   contain FROM/INTO/SET/WHERE/VALUES/RETURNING as a word. A literal that is the first argument of a found call is
-//!   part of that call's site, not a site of its own.
-//!
+//!   part of that call's site, not a site of its own;
 //! - an `as` alias in a `use sqlx..` path (`use sqlx::query as q;`), which would hide a call from the name match.
 //!
 //! Two further guards live here: the text after the shared test-module cut holds nothing but test items
@@ -384,6 +383,11 @@ fn production_sql_lives_in_the_store() {
 fn attribute_at(toks: &[(Tok, usize)], k: usize) -> (bool, usize) {
     let p = |i: usize, s: &str| toks.get(i).map(|t| &t.0) == Some(&Tok::Punct(s.into()));
     let start = k + 1;
+    // Not an outer attribute (`#!` or a stray `#`): count it as a non-test item and keep scanning after it, so a
+    // malformed or inner attribute can never swallow the rest of the tail.
+    if !p(start, "[") {
+        return (false, k + 1);
+    }
     let mut j = start;
     let mut depth = 0;
     while j < toks.len() {
@@ -397,7 +401,11 @@ fn attribute_at(toks: &[(Tok, usize)], k: usize) -> (bool, usize) {
         }
         j += 1;
     }
-    let body: Vec<&Tok> = toks[start..j.min(toks.len())]
+    if j >= toks.len() {
+        // Unclosed `[`: treat as a non-test item rather than consuming the tail.
+        return (false, k + 1);
+    }
+    let body: Vec<&Tok> = toks[start..j]
         .iter()
         .map(|t| &t.0)
         .collect();
@@ -648,6 +656,9 @@ mod meta {
         let bad = "#[cfg(test)]\nmod tests { }\n\nfn prod() {}\n";
         assert_eq!(non_test_items_after_cut(bad), [4]);
         assert_eq!(non_test_items_after_cut("mod tests { }"), [1]);
+        // An inner or unclosed attribute never swallows the production code after it.
+        assert!(!non_test_items_after_cut("#![allow(x)]\nfn prod() {}\n").is_empty());
+        assert!(!non_test_items_after_cut("# fn prod() {}\n").is_empty());
     }
 
     #[test]
