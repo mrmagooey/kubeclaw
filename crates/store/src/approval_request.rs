@@ -229,6 +229,19 @@ pub async fn sweep_pending(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(r.rows_affected())
 }
 
+/// Cancels ONE turn's `pending` rows that are not parked, resolution `coordinator_restart`: the per-turn form of [`sweep_pending`] for
+/// restart recovery of a turn another process owned (docs/specs/2026-11-30-v2-durable-turns.md T7). Returns how many were cancelled.
+pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &str) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
+         WHERE turn_id = $1 AND state = 'pending' AND NOT parked",
+    )
+    .bind(turn_id)
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like
 /// `inbound::prune_inbound_seen`. Pending rows are never deleted. Returns the number removed.
 pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
