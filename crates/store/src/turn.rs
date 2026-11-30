@@ -128,10 +128,13 @@ fn secs(d: Duration) -> f64 {
 }
 
 /// What [`admit_inbound_turn`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdmitOutcome {
     /// The key was newly recorded (or there was no key) and the row was inserted.
     Recorded,
+    /// The key was newly recorded (or there was no key) but the row insert failed (the message is the database error): the insert was
+    /// rolled back alone, so the key write stands and the caller may run the turn without a durable record.
+    KeyOnly(String),
     /// The key was already recorded: nothing was written.
     Duplicate,
 }
@@ -165,7 +168,7 @@ async fn insert_row(
 
 /// T3: records the inbound dedupe key and inserts the turn row, as one unit inside the CALLER's transaction (`conn` must be in one,
 /// or the two writes are not atomic). With `dedupe_key` the key is recorded by the statement `mark_inbound_seen` runs
-/// (`INSERT INTO inbound_seen .. ON CONFLICT DO NOTHING`) and the row is inserted ONLY if the key was newly recorded; without a key
+/// (`INSERT INTO inbound_seen .. ON CONFLICT DO NOTHING`) and the row is inserted ONLY if the key was newly recorded (a failing insert is [`AdmitOutcome::KeyOnly`], not an error); without a key
 /// the row is inserted unconditionally. `state` of the new row is `queued` unless `running` is true (the immediate path: slot granted,
 /// `started_at = now()`).
 pub async fn admit_inbound_turn(
@@ -180,17 +183,23 @@ pub async fn admit_inbound_turn(
             return Ok(AdmitOutcome::Duplicate);
         }
     }
-    insert_row(
-        conn,
-        row,
-        if running {
-            TurnState::Running
-        } else {
-            TurnState::Queued
-        },
-    )
-    .await?;
-    Ok(AdmitOutcome::Recorded)
+    // The insert runs in a savepoint: a failure of it alone must not abort the caller's transaction and lose the recorded key.
+    let mut sp = sqlx::Connection::begin(&mut *conn).await?;
+    let state = if running {
+        TurnState::Running
+    } else {
+        TurnState::Queued
+    };
+    match insert_row(&mut sp, row, state).await {
+        Ok(()) => {
+            sp.commit().await?;
+            Ok(AdmitOutcome::Recorded)
+        }
+        Err(e) => {
+            sp.rollback().await?;
+            Ok(AdmitOutcome::KeyOnly(e.to_string()))
+        }
+    }
 }
 
 /// Inserts a row already `running` (`started_at = now()`): scheduled and follow-up turns, which hold their slot before they start
@@ -200,7 +209,9 @@ pub async fn insert_running(conn: &mut PgConnection, row: &NewTurn) -> Result<()
 }
 
 /// `queued -> running`: the slot was granted. Sets `started_at`, the owner and a fresh lease. `false` when the row is not `queued`
-/// (already running, ended or absent).
+/// (already running, ended or absent). There is no owner predicate, on purpose: a stale owner can only reach this for a row it still
+/// holds in memory, and recovery takes a row over (owner and lease) before anything else touches it, so the worst case is the same
+/// `queued -> running` transition the new owner would make.
 pub async fn mark_running(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -221,7 +232,8 @@ pub async fn mark_running(
 }
 
 /// Ends an unfinished row with `reason` (and nulls its payload: T12). `false` when the row was already ended or is absent, so the
-/// first end wins and a repeat is a no-op.
+/// first end wins and a repeat is a no-op. There is no owner predicate, on purpose: whoever ends a row first settles it, and that is
+/// harmless because recovery ends the rows it took over itself (so a former owner's later end finds the row ended and does nothing).
 pub async fn end(
     exec: impl PgExecutor<'_>,
     id: Uuid,

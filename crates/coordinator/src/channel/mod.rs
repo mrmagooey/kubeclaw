@@ -1669,8 +1669,9 @@ async fn record_seen(deps: &TurnDeps, instance_id: &str, idem: &Option<String>) 
 
 /// T3: [`record_seen`] for a message that carries a turn. In ONE transaction it records the dedupe key and inserts the `turn` row
 /// (payload = the message's data plus the admitting credential), `running` on the immediate path and `queued` on the queued one.
-/// Same outcomes as `record_seen`. A message with no key inserts its row unconditionally; if that insert fails the turn still runs
-/// (it only loses its durability), exactly as it ran with no database write at all before.
+/// Same outcomes as `record_seen`. A message with no key inserts its row unconditionally. If the row insert fails (with or without a
+/// key: the store runs it in a savepoint, so the recorded key stands) the turn still runs (it only loses its durability), exactly as
+/// it ran with no database write at all before; a failure of the dedupe step itself fails closed.
 async fn admit_turn(
     deps: &TurnDeps,
     instance_id: &str,
@@ -1700,16 +1701,22 @@ async fn admit_turn(
     .await;
     match admitted {
         Ok(kubeclaw_store::turn::AdmitOutcome::Recorded) => Seen::Proceed,
+        // The key is recorded (same transaction) but the row insert failed alone: the turn runs without a durable record, like the
+        // keyless case below. Distinct from a dedupe failure, which fails closed.
+        Ok(kubeclaw_store::turn::AdmitOutcome::KeyOnly(why)) => {
+            tracing::warn!(error = %why, instance_id = %instance_id, "turn row insert failed; running without a durable record");
+            Seen::Proceed
+        }
         Ok(kubeclaw_store::turn::AdmitOutcome::Duplicate) => {
             tracing::debug!(instance_id = %instance_id, dedupe_key = ?m.idem, "dropping duplicate inbound delivery");
             Seen::Duplicate
         }
         Err(e) if m.idem.is_none() => {
-            tracing::warn!(error = %e, instance_id = %instance_id, "recording the turn row failed; the turn runs without a durable record");
+            tracing::warn!(error = %e, instance_id = %instance_id, "turn row insert failed; running without a durable record");
             Seen::Proceed
         }
         Err(e) => {
-            // Fail closed: an inbound we cannot prove is new must not start a turn.
+            // The dedupe step itself (or the transaction) failed. Fail closed: an inbound we cannot prove is new must not start a turn.
             tracing::error!(error = %e, instance_id = %instance_id, "inbound dedupe check failed");
             Seen::Failed
         }
@@ -2238,6 +2245,8 @@ pub(crate) enum Dequeued {
     Released,
     /// The message was cancelled while it waited (row `cancelled`, key kept).
     Cancelled,
+    /// A recovered row had no readable payload (row `failed`); never produced by the live waiter path.
+    Failed,
 }
 
 /// What happens to a queued inbound turn once its wait ended (docs/specs/2026-11-30-v2-durable-turns.md T6): the ONE function the
@@ -2331,9 +2340,10 @@ pub(crate) async fn run_recovered_inbound(
     let turn_id = row.id.to_string();
     let Some(payload) = row.payload.and_then(|v| serde_json::from_value::<crate::turn::durable::InboundTurnPayload>(v).ok()) else {
         tracing::error!(turn_id = %turn_id, "a recovered queued turn has no readable payload; ending it");
+        // Defence in depth only (recovery checks the payload before it resumes a row): the row ends `failed`, not `cancelled`.
         drop(grant);
         crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
-        return Dequeued::Cancelled;
+        return Dequeued::Failed;
     };
     let (m, verified_hash) = Accepted::from_payload(payload);
     sink.bind_turn(&turn_id, &row.channel_instance_id);
@@ -2348,24 +2358,25 @@ pub(crate) async fn run_recovered_inbound(
 /// A failed release is logged, never propagated. (If the process dies first the key stays recorded and the row stays unfinished:
 /// recovery settles it. An accepted window, spec 7.)
 async fn release_turn_and_seen(deps: &TurnDeps, instance_id: &str, turn_id: &str, idem: &Option<String>) {
-    let (Some(key), Some(id)) = (idem, crate::turn::durable::turn_uuid(turn_id)) else {
-        if let Some(key) = idem {
+    match (idem, crate::turn::durable::turn_uuid(turn_id)) {
+        (Some(key), Some(id)) => {
+            let released = async {
+                let mut tx = deps.pool.begin().await?;
+                kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, id).await?;
+                tx.commit().await
+            }
+            .await;
+            if let Err(e) = released {
+                tracing::error!(error = %e, instance_id = %instance_id, dedupe_key = %key, "releasing a queued message's dedupe key failed");
+            }
+        }
+        // A turn id that is not a uuid has no row: only the key is released.
+        (Some(key), None) => {
             if let Err(e) = kubeclaw_store::inbound::release_inbound_seen(&deps.pool, instance_id, key).await {
                 tracing::error!(error = %e, instance_id = %instance_id, dedupe_key = %key, "releasing a queued message's dedupe key failed");
             }
-        } else {
-            crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Released).await;
         }
-        return;
-    };
-    let released = async {
-        let mut tx = deps.pool.begin().await?;
-        kubeclaw_store::turn::release_inbound_turn(&mut tx, instance_id, key, id).await?;
-        tx.commit().await
-    }
-    .await;
-    if let Err(e) = released {
-        tracing::error!(error = %e, instance_id = %instance_id, dedupe_key = %key, "releasing a queued message's dedupe key failed");
+        (None, _) => crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Released).await,
     }
 }
 
@@ -2375,6 +2386,9 @@ async fn fail_before_turn(deps: &TurnDeps, instance_id: &str, turn_id: &str, ide
     if idem.is_some() {
         release_turn_and_seen(deps, instance_id, turn_id, idem).await;
     } else {
+        // No key to free, so there is nothing a replay could duplicate: the turn simply failed before it started (`failed`), where
+        // `release_turn_and_seen` (a gate refusal or a shutdown of a QUEUED message, keyless too) says `released`: the message was
+        // never run and is to be resent.
         crate::turn::durable::end_row(&deps.pool, turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }

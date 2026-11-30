@@ -64,6 +64,30 @@ async fn lapse(w: &World, id: Uuid) {
 }
 
 #[tokio::test]
+async fn a_failing_row_insert_keeps_the_recorded_key_and_reports_key_only() {
+    let w = world().await;
+    sqlx::query("ALTER TABLE turn ADD CONSTRAINT test_no_rows CHECK (false) NOT VALID")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let t = new_turn(&w, ME);
+    assert!(matches!(
+        admit(&w, Some("kx"), &t, false).await,
+        AdmitOutcome::KeyOnly(_)
+    ));
+    assert!(get(&w.pool, t.id).await.unwrap().is_none());
+    assert_eq!(
+        count(
+            &w.pool,
+            "SELECT count(*) FROM inbound_seen WHERE dedupe_key = 'kx'"
+        )
+        .await,
+        1,
+        "the key write stands"
+    );
+}
+
+#[tokio::test]
 async fn admit_with_a_new_key_records_key_and_row() {
     let w = world().await;
     let t = new_turn(&w, ME);
@@ -266,12 +290,19 @@ async fn renew_and_release_leases_touch_only_this_owners_unfinished_rows() {
     }
     assert_eq!(renew_leases(&w.pool, ME, LEASE).await.unwrap(), 1);
     let lease = |id| get(&w.pool, id);
-    assert!(lease(mine.id).await.unwrap().unwrap().lease_until > chrono::Utc::now());
-    assert!(lease(theirs.id).await.unwrap().unwrap().lease_until < chrono::Utc::now());
-    assert!(lease(done.id).await.unwrap().unwrap().lease_until < chrono::Utc::now());
+    // Compared against the database clock (the leases are set from it), not the test host's.
+    let db_now = || async {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT now()")
+            .fetch_one(&w.pool)
+            .await
+            .unwrap()
+    };
+    assert!(lease(mine.id).await.unwrap().unwrap().lease_until > db_now().await);
+    assert!(lease(theirs.id).await.unwrap().unwrap().lease_until < db_now().await);
+    assert!(lease(done.id).await.unwrap().unwrap().lease_until < db_now().await);
 
     assert_eq!(release_leases(&w.pool, ME).await.unwrap(), 1);
-    assert!(lease(mine.id).await.unwrap().unwrap().lease_until <= chrono::Utc::now());
+    assert!(lease(mine.id).await.unwrap().unwrap().lease_until <= db_now().await);
     assert_eq!(count_unfinished(&w.pool).await.unwrap(), 2);
 }
 
@@ -516,11 +547,12 @@ async fn partial_indexes_serve_the_scans() {
         .await
         .unwrap();
     for (sql, index) in [
-        ("SELECT count(*) FROM turn WHERE state <> 'ended'", "turn_unfinished_"),
+        ("SELECT count(*) FROM turn WHERE state <> 'ended'", "turn_unfinished_lease"),
         ("SELECT id FROM turn WHERE state = 'ended' AND ended_at < now() - interval '30 days' ORDER BY ended_at, id LIMIT 10", "turn_ended_retention"),
     ] {
         let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {sql}")).fetch_all(&mut *conn).await.unwrap();
-        assert!(plan.join("\n").contains(index), "{index} unused:\n{}", plan.join("\n"));
+        let plan = plan.join("\n");
+        assert!(plan.contains(&format!("Index Only Scan using {index} on turn")) || plan.contains(&format!("Index Scan using {index} on turn")), "{index} unused:\n{plan}");
     }
 }
 

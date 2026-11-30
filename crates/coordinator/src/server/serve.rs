@@ -160,16 +160,18 @@ pub async fn serve(
     // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
     // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
     // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
-    let recovery = crate::turn::recovery::Recovery {
-        deps: deps.clone(),
-        sink: wiring.sink.clone(),
-        max_age: std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
-    };
-    match crate::turn::recovery::recover_pass(&recovery).await {
-        Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
-        Ok(_) => {}
+    let recovery = crate::turn::recovery::Recovery::new(
+        deps.clone(),
+        wiring.sink.clone(),
+        std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
+    );
+    // Bounded: a stuck claim (a lock, a slow database) must not hold up the listener; the loop retries.
+    match tokio::time::timeout(std::time::Duration::from_secs(30), crate::turn::recovery::recover_pass(&recovery)).await {
+        Ok(Ok(c)) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
+        Ok(Ok(_)) => {}
         // Not fatal: the 30 s loop retries, and the lazy heal still covers an orphan `tool_use`.
-        Err(e) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
+        Ok(Err(e)) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
+        Err(_) => tracing::warn!("startup turn recovery timed out after 30 s; continuing, the turn_recovery loop will retry"),
     }
     let _turn_recovery_loop = crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in
@@ -286,6 +288,8 @@ pub async fn serve(
     if tokio::time::timeout(TURN_LEASE_STOP_WAIT, turn_lease_loop).await.is_err() {
         tracing::warn!("the turn_lease loop did not stop in time; releasing the turn leases anyway");
     }
+    // In-flight turns (recovered ones included) are cut at exit, not drained (T9): this only hands their rows over, and the next process's
+    // recovery settles them (`interrupted`). Nothing tracks the detached recovered runs.
     match kubeclaw_store::turn::release_leases(pool, deps.background.instance_id()).await {
         Ok(n) => tracing::info!(rows = n, "released this process's turn leases"),
         Err(e) => tracing::warn!(error = %e, "releasing the turn leases failed; they lapse after one lease"),

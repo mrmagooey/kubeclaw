@@ -425,6 +425,41 @@ async fn an_inbound_without_a_key_still_gets_a_row_and_records_no_key() {
     assert_eq!(seen, 0);
 }
 
+/// A turn row insert that fails (here a CHECK that no `inbound` row satisfies) loses only the durable record: the turn still runs, with
+/// or without a dedupe key, and the key (when sent) stays recorded in the same transaction.
+#[tokio::test]
+async fn a_failing_turn_row_insert_still_runs_the_turn_and_keeps_the_key() {
+    let (pool, _g) = test_pool().await;
+    insert_channel(&pool, "chan-norow", "cred").await;
+    link_identity(&pool, "chan-norow", "alice-native").await;
+    sqlx::query(
+        "ALTER TABLE turn ADD CONSTRAINT test_no_inbound CHECK (kind <> 'inbound') NOT VALID",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (_deps, _registry, addr) = spawn_server(
+        pool.clone(),
+        Arc::new(FakeLlm::scripted(vec![reply("keyed"), reply("keyless")])),
+    )
+    .await;
+    let (tx, mut stream) = connect_and_register(addr, "chan-norow", "cred").await;
+    for key in ["k-1", ""] {
+        send_in(&tx, inbound("conv", key)).await;
+        recv_start(&mut stream).await;
+        let end = recv_end(&mut stream).await;
+        assert!(end.error.is_none(), "the turn ran: {end:?}");
+    }
+    assert_eq!(turn_row_count(&pool).await, 0, "no row was written");
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM inbound_seen WHERE channel_instance_id = 'chan-norow'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(seen, 1, "the keyed message's dedupe key stands");
+}
+
 /// k1 runs, k2 queues behind it, then the credential is rotated and the session revoked: k2's dequeue gate ends it.
 #[tokio::test]
 async fn a_queued_message_whose_credential_was_revoked_ends_its_row_released_and_the_key_is_free() {
@@ -749,11 +784,19 @@ async fn the_turn_lease_loop_renews_this_owners_unfinished_rows_and_stops_on_shu
         .await
         .unwrap();
 
+    // The leases are set from the database clock, so they are compared against it, not the test host's.
+    let db_now = || async {
+        sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>("SELECT now()")
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+    };
+    let before = db_now().await;
     let (trigger, shutdown) = kubeclaw_broker::shutdown::Shutdown::channel();
     let handle =
         kubeclaw_coordinator::turn::durable::spawn_lease_loop(pool.clone(), owner, shutdown);
     let renewed = until_row(&pool, &mine.to_string(), |r| {
-        r.lease_until > chrono::Utc::now() + chrono::Duration::seconds(30)
+        r.lease_until > before + chrono::Duration::seconds(30)
     })
     .await;
     assert_eq!(renewed.owner_instance, owner);
@@ -763,7 +806,7 @@ async fn the_turn_lease_loop_renews_this_owners_unfinished_rows_and_stops_on_shu
             .unwrap()
             .unwrap()
             .lease_until
-            < chrono::Utc::now(),
+            < db_now().await,
         "another owner's lease is left to lapse"
     );
     trigger.fire();

@@ -92,6 +92,12 @@ pub fn turn_uuid(turn_id: &str) -> Option<Uuid> {
     Uuid::parse_str(turn_id).ok()
 }
 
+/// Removes U+0000 from a text column value (`conversation_ref`, `source_ref`): Postgres TEXT cannot hold it, the same reason
+/// [`scrub_nul`] cleans the payload. The slot key and the row then agree on the scrubbed form.
+fn scrub_str(s: &str) -> String {
+    s.replace('\0', "")
+}
+
 /// A row for an inbound turn (state is chosen by `admit_inbound_turn`).
 pub fn inbound_row(
     owner: Uuid,
@@ -105,7 +111,7 @@ pub fn inbound_row(
         id: turn_id,
         kind: TurnKind::Inbound,
         channel_instance_id: channel_instance.to_string(),
-        conversation_ref: conversation_ref.to_string(),
+        conversation_ref: scrub_str(conversation_ref),
         principal_id: principal,
         conversation_id: None,
         source_ref: None,
@@ -145,10 +151,10 @@ pub fn running_row(
         id: turn_id,
         kind,
         channel_instance_id: channel_instance.to_string(),
-        conversation_ref: conversation_ref.to_string(),
+        conversation_ref: scrub_str(conversation_ref),
         principal_id: principal,
         conversation_id: Some(conversation),
-        source_ref: Some(source_ref),
+        source_ref: Some(scrub_str(&source_ref)),
         payload: None,
         owner,
         lease: LEASE,
@@ -292,6 +298,22 @@ mod tests {
             v,
             serde_json::json!({"a": "xy", "b": ["z", 1], "c": {"d": "ok"}})
         );
+    }
+
+    #[test]
+    fn nul_is_scrubbed_from_the_ref_columns() {
+        let row = running_row(
+            Uuid::new_v4(),
+            TurnKind::Scheduled,
+            Uuid::new_v4(),
+            "chan",
+            "ro\u{0}om",
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            "s\u{0}1".into(),
+        );
+        assert_eq!(row.conversation_ref, "room");
+        assert_eq!(row.source_ref.as_deref(), Some("s1"));
     }
 
     #[test]

@@ -622,6 +622,94 @@ async fn a_queued_row_whose_credential_was_revoked_ends_released_with_the_coded_
     assert!(kubeclaw_coordinator::turn::metrics::recovered_total("released") > released_before);
 }
 
+/// Seeds a queued row with a CURRENT credential whose payload fails ONE dequeue gate; asserts the coded End, `released` and a free key.
+async fn assert_gate_releases(
+    instance: &str,
+    code: &str,
+    weak_sender: Option<&str>,
+    arrange: impl FnOnce(PgPool, Uuid) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
+) {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, instance).await;
+    let user = insert_active_user(&pool).await;
+    arrange(pool.clone(), user).await;
+    let hash = kubeclaw_store::registry::hash_credential(CRED);
+    let id = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    let mut payload = payload_for(user, "stale", Some("dedupe-g"), &hash);
+    payload.weak_sender = weak_sender.map(str::to_string);
+    let row = inbound_row(dead, id, instance, "conv-g", user, &payload);
+    let mut tx = pool.begin().await.unwrap();
+    turn_store::admit_inbound_turn(&mut tx, instance, Some("dedupe-g"), &row, false)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    abandon(&pool, id, dead, 30).await;
+    let p = process(&pool, vec![reply("must not run")]);
+    let mut rx = p.attach(instance);
+
+    let counts = recover_pass(&p.recovery(900)).await.unwrap();
+    assert_eq!(counts.resumed, 1, "it was admitted; the gate refused it");
+    let (_, end) = next_end(&mut rx).await;
+    assert_eq!(end.turn_id, id.to_string());
+    assert_eq!(end.error.unwrap().code, code);
+    let r = until_row(&pool, id, "ended", |r| r.state == TurnState::Ended).await;
+    assert_eq!(r.end_reason, Some(EndReason::Released));
+    let seen: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM inbound_seen WHERE channel_instance_id = $1")
+            .bind(instance)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(seen, 0, "the released key is free for the adapter's replay");
+    assert!(p.llm.requests().is_empty());
+    assert!(
+        !p.deps
+            .turn_control
+            .key_busy(&SlotKey::new(instance, "conv-g")),
+        "the slot was released"
+    );
+}
+
+#[tokio::test]
+async fn a_queued_row_whose_sender_needs_a_relink_ends_released_with_the_key_free() {
+    assert_gate_releases(
+        "chan-relink",
+        kubeclaw_coordinator::channel::IDENTITY_NEEDS_RELINK_CODE,
+        Some("weak-native"),
+        |pool, user| {
+            Box::pin(async move {
+                sqlx::query("INSERT INTO identity (provider, subject, user_id, needs_relink) VALUES ('channel:chan-relink', 'weak-native', $1, true)")
+                    .bind(user)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            })
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_queued_row_of_a_group_conversation_no_longer_admitted_ends_released_with_the_key_free() {
+    assert_gate_releases(
+        "chan-group",
+        kubeclaw_coordinator::channel::GROUP_TOOLS_DISABLED_CODE,
+        None,
+        |pool, _| {
+            Box::pin(async move {
+                // The payload's conversation kind is unspecified (not Direct): an adapter-attested type with the default `dm_only`
+                // policy refuses it.
+                sqlx::query("UPDATE channel_manifest SET verification = 'adapter_attested' WHERE type = 'chan-group-type'")
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            })
+        },
+    )
+    .await;
+}
+
 // ---------- (d) expired ----------
 
 #[tokio::test]
@@ -907,6 +995,154 @@ async fn a_running_follow_up_row_is_interrupted_never_rerun_and_its_task_stays_p
         p.llm.requests().is_empty(),
         "a follow-up row is never re-run"
     );
+
+    // The delivery lease lapses: the delivery loop runs a NEW follow-up turn (a different turn id) and the task is delivered.
+    sqlx::query("UPDATE task SET next_attempt_at = now() - interval '1 second' WHERE id = $1")
+        .bind(task_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Delivery re-authorizes the task's resource under the channel's ceiling: a verified channel type with the grants in place.
+    sqlx::query("UPDATE channel_manifest SET verification = 'oidc_jwt' WHERE type = 'chan-f-type'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    common::grant_both(
+        &pool,
+        &kubeclaw_store::PrincipalId(user),
+        "chan-f",
+        "tool:slow",
+    )
+    .await;
+    let outcomes =
+        kubeclaw_coordinator::task::delivery::deliver_pending_and_wait(&p.deps, chrono::Utc::now())
+            .await
+            .unwrap();
+    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+    let (_, end2) = next_end(&mut rx).await;
+    assert_ne!(
+        end2.turn_id,
+        turn.to_string(),
+        "a NEW turn, not the cut one"
+    );
+    assert!(end2.error.is_none(), "{end2:?}");
+    assert_eq!(p.llm.requests().len(), 1, "the follow-up ran once");
+    let delivered: String = sqlx::query_scalar("SELECT delivery_status FROM task WHERE id = $1")
+        .bind(task_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(delivered, "delivered");
+}
+
+// ---------- heal under the slot, poison rows ----------
+
+#[tokio::test]
+async fn a_live_turn_holding_the_slot_skips_the_eager_heal_and_a_free_slot_is_left_free_after_it() {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-heal").await;
+    let cut = seed_cut_turn(&pool, "chan-heal").await;
+    let p = process(&pool, vec![]);
+    let live = p
+        .deps
+        .turn_control
+        .try_start(
+            SlotKey::new("chan-heal", "conv-a"),
+            Admission {
+                turn_id: "live-turn".to_string(),
+                owner: Owner::new(kubeclaw_store::PrincipalId(Uuid::new_v4()), ""),
+                idempotency_key: None,
+            },
+        )
+        .expect("the slot is free");
+
+    let counts = recover_pass(&p.recovery(900)).await.unwrap();
+    assert_eq!(counts.interrupted, 1);
+    let r = row(&pool, cut.turn).await;
+    assert_eq!(
+        r.end_reason,
+        Some(EndReason::Interrupted),
+        "the row is settled regardless"
+    );
+    assert!(
+        tool_rows(&pool, cut.conv).await.is_empty(),
+        "the live turn's in-flight tool_use got no synthetic result"
+    );
+    drop(live);
+
+    // A second dead row on the same conversation, slot now free: it heals, and the slot is released afterwards.
+    let again = seed_running_inbound(
+        &pool,
+        "chan-heal",
+        "conv-a",
+        insert_active_user(&pool).await,
+        cut.conv,
+    )
+    .await;
+    recover_pass(&p.recovery(900)).await.unwrap();
+    assert_eq!(
+        row(&pool, again).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+    assert_eq!(
+        tool_rows(&pool, cut.conv).await.len(),
+        1,
+        "a free slot heals"
+    );
+    assert!(
+        p.deps
+            .turn_control
+            .try_start(
+                SlotKey::new("chan-heal", "conv-a"),
+                Admission {
+                    turn_id: "after".to_string(),
+                    owner: Owner::new(kubeclaw_store::PrincipalId(Uuid::new_v4()), ""),
+                    idempotency_key: None,
+                },
+            )
+            .is_some(),
+        "the heal released the slot"
+    );
+}
+
+#[tokio::test]
+async fn a_row_whose_settling_fails_does_not_block_the_rows_behind_it() {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-poison").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-poison", "conv-p", user).await;
+    let poison = seed_running_inbound(&pool, "chan-poison", "conv-p", user, conv).await;
+    let good = seed_running_inbound(&pool, "chan-poison", "conv-q", user, conv).await;
+    sqlx::query("UPDATE turn SET created_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(poison)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Ending this one row always fails (a CHECK on the ended shape), so its savepoint rolls back.
+    sqlx::query(&format!(
+        "ALTER TABLE turn ADD CONSTRAINT test_poison CHECK (id <> '{poison}' OR state <> 'ended') NOT VALID"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let p = process(&pool, vec![]);
+
+    for _ in 0..2 {
+        let counts = recover_pass(&p.recovery(900)).await.unwrap();
+        assert!(counts.interrupted <= 1, "{counts:?}");
+        assert_eq!(
+            row(&pool, good).await.end_reason,
+            Some(EndReason::Interrupted),
+            "the row behind the poison one is settled"
+        );
+        let r = row(&pool, poison).await;
+        assert_eq!(
+            r.state,
+            TurnState::Running,
+            "the poison row is left for the next pass: {r:?}"
+        );
+        assert_ne!(r.owner_instance, p.id(), "and was not taken over");
+    }
 }
 
 // ---------- (g) own rows ----------

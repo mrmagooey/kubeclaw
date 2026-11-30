@@ -24,10 +24,8 @@ CREATE TABLE turn (
 
 -- Lease renewal and lapsed-row recovery scan only unfinished rows.
 CREATE INDEX turn_unfinished_lease ON turn (lease_until) WHERE state <> 'ended';
--- The per-slot queue order of unfinished rows.
-CREATE INDEX turn_unfinished_slot ON turn (channel_instance_id, conversation_ref, created_at) WHERE state <> 'ended';
 -- Retention: ended rows by the time they ended.
-CREATE INDEX turn_ended_retention ON turn (ended_at) WHERE state = 'ended';
+CREATE INDEX turn_ended_retention ON turn (ended_at, id) WHERE state = 'ended';
 -- Conversation erase and the conversation FK cascade.
 CREATE INDEX turn_conversation_idx ON turn (conversation_id) WHERE conversation_id IS NOT NULL;
 -- Principal FK cascade.
