@@ -11,6 +11,7 @@ pub(crate) mod channel_output;
 pub use channel_output::render_reply_summaries;
 pub mod context;
 pub mod control;
+pub mod durable;
 pub(crate) mod delegation;
 pub mod failure;
 mod body;
@@ -3929,7 +3930,9 @@ async fn persist_user_row(
     // Anthropic takes a plain string or an array of content blocks for user turns. With attachments (A6): reference blocks,
     // never bytes, bound to the row via `message_attachment` in the same transaction (`bind_attachments`, blob rows locked sorted).
     let (content, shas) = user_row_content(text, owned_blobs, names);
-    let appended = kubeclaw_store::conversation::append_user_row(
+    // T12: the turn row's inbound payload is nulled in the same transaction as this insert (`append_user_row` already runs one, so
+    // no behaviour changes); a turn id with no row (a scheduled turn, a test) changes nothing.
+    let appended = kubeclaw_store::conversation::append_user_row_for_turn(
         &deps.pool,
         kubeclaw_store::conversation::NewUserRow {
             conversation: ctx.conversation,
@@ -3941,6 +3944,7 @@ async fn persist_user_row(
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
+        durable::turn_uuid(&ctx.turn_id.0),
     )
     .await;
     if owned_blobs.is_empty() {
@@ -4300,6 +4304,10 @@ async fn run_turn_inner(
         }
     };
 
+    // T4: the turn's durable row. `end` below records the reason; a guard dropped without it (a panic) spawns a best-effort `failed`.
+    // Created only after the id was accepted as unique (above), so a refused duplicate id never ends the live turn's row.
+    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &ctx.turn_id.0);
+
     // The activity entry opens once the turn is registered (a turn refused above opens none). A local guard: a panic or any early return
     // below publishes `failed` / `cancelled` through its `Drop`. Its detail and members flags are read once, here.
     let activity = activity::open_info(deps, &ctx)
@@ -4379,6 +4387,12 @@ async fn run_turn_inner(
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
     let ending = resolve_end(step, decision);
     let (end_outcome, reason) = ending_outcome(&ending);
+    // The row's end reason: a cancel and a deadline stop are both `cancelled`; an error or refusal is `failed`.
+    let row_reason = match &ending {
+        Ending::Finished(Ok(_)) => kubeclaw_store::turn::EndReason::Completed,
+        Ending::Finished(Err(_)) => kubeclaw_store::turn::EndReason::Failed,
+        Ending::Interrupted(_) => kubeclaw_store::turn::EndReason::Cancelled,
+    };
     log_finished(end_outcome, reason);
     timer.set_outcome(match &ending {
         Ending::Interrupted(Interrupt::TimedOut) => metrics::TurnOutcome::TimedOut,
@@ -4424,6 +4438,9 @@ async fn run_turn_inner(
         }
         Ending::Interrupted(why) => end_interrupted(deps, &ctx, why, &trail).await,
     };
+    // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
+    // never changes what was sent: a database error is only logged.
+    row_guard.end(row_reason).await;
 
     // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
     // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below

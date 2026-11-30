@@ -544,3 +544,108 @@ fn enums_round_trip() {
     }
     assert!(EndReason::parse("nope").is_none());
 }
+
+#[tokio::test]
+async fn the_user_row_insert_nulls_the_turn_payload_in_its_own_transaction() {
+    use kubeclaw_store::conversation::{
+        append_user_row_for_turn, load_or_create_conversation, NewUserRow,
+    };
+    let w = world().await;
+    let conv = load_or_create_conversation(&w.pool, "c1", "room")
+        .await
+        .unwrap();
+    let t = new_turn(&w, ME);
+    admit(&w, Some("k1"), &t, true).await;
+    let content = json!("hello");
+    let new_row = || NewUserRow {
+        conversation: conv,
+        instance: "c1",
+        conversation_ref: "room",
+        content: &content,
+        attachment_shas: &[],
+        native_identity: None,
+        native_message_id: None,
+        retained: &[],
+    };
+    // A turn id with no row changes nothing; the row's payload is still there.
+    append_user_row_for_turn(&w.pool, new_row(), Some(Uuid::new_v4()))
+        .await
+        .unwrap();
+    assert!(get(&w.pool, t.id).await.unwrap().unwrap().payload.is_some());
+    // The row's own id: message and null land together.
+    let id = append_user_row_for_turn(&w.pool, new_row(), Some(t.id))
+        .await
+        .unwrap();
+    assert!(id > 0);
+    let r = get(&w.pool, t.id).await.unwrap().unwrap();
+    assert_eq!(
+        (r.payload, r.state),
+        (None, TurnState::Running),
+        "nulled, not ended"
+    );
+}
+
+#[tokio::test]
+async fn the_schedule_transaction_variants_roll_back_together() {
+    use kubeclaw_store::schedule::{
+        advance_next_fire_at_tx, create_schedule, set_last_turn_id_tx, set_pending_delivery_tx,
+        ScheduleWrite, Trigger,
+    };
+    let w = world().await;
+    let id = create_schedule(
+        &w.pool,
+        kubeclaw_store::PrincipalId(w.user),
+        "c1",
+        "room",
+        "p",
+        Trigger::Cron("* * * * * *".into()),
+    )
+    .await
+    .unwrap();
+    let state = |pool: PgPool| async move {
+        sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, Option<String>, bool)>(
+            "SELECT next_fire_at, last_turn_id, pending_delivery FROM schedule WHERE id = $1",
+        )
+        .bind(id.0)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+    };
+    let before = state(w.pool.clone()).await;
+    let now = chrono::Utc::now() + chrono::Duration::seconds(30);
+    let mut tx = w.pool.begin().await.unwrap();
+    assert_eq!(
+        advance_next_fire_at_tx(&mut tx, id, &Trigger::Cron("* * * * * *".into()), now)
+            .await
+            .unwrap(),
+        ScheduleWrite::Applied
+    );
+    set_last_turn_id_tx(&mut tx, id, "t-1").await.unwrap();
+    set_pending_delivery_tx(&mut tx, id, true).await.unwrap();
+    drop(tx); // rolled back
+    assert_eq!(state(w.pool.clone()).await, before);
+    let mut tx = w.pool.begin().await.unwrap();
+    let _ = advance_next_fire_at_tx(&mut tx, id, &Trigger::Cron("* * * * * *".into()), now)
+        .await
+        .unwrap();
+    set_last_turn_id_tx(&mut tx, id, "t-1").await.unwrap();
+    set_pending_delivery_tx(&mut tx, id, true).await.unwrap();
+    tx.commit().await.unwrap();
+    let after = state(w.pool.clone()).await;
+    assert!(after.0 > before.0 && after.1.as_deref() == Some("t-1") && after.2);
+    // A cancelled schedule: nothing written, and the outcome is classified on the same connection.
+    kubeclaw_store::schedule::admin_cancel_schedule(
+        &w.pool,
+        id,
+        kubeclaw_store::PrincipalId(w.user),
+    )
+    .await
+    .unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    assert_eq!(
+        advance_next_fire_at_tx(&mut tx, id, &Trigger::Cron("* * * * * *".into()), now)
+            .await
+            .unwrap(),
+        ScheduleWrite::SkippedCancelled
+    );
+}

@@ -151,7 +151,8 @@ pub async fn serve(
         crate::secrets::chat::SecretChat::new(secret_writer.clone()),
     ));
 
-    let background_for_shutdown = spawn_background_loops(&wiring, &shutdown);
+    // `_turn_lease_loop` resolves once the `turn_lease` loop has stopped on shutdown; recovery's `release_leases` (T9) awaits it.
+    let (background_for_shutdown, _turn_lease_loop) = spawn_background_loops(&wiring, &shutdown);
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in
     // `build_wiring`) has its own `SqlPolicyEngine` handle (a thin wrapper over a cloned `PgPool`, cheap to build a second of)
     // rather than sharing `deps.policy`'s: that field's declared type (`Arc<dyn PolicyEngine + Send + Sync>`, see

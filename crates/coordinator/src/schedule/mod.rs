@@ -395,10 +395,15 @@ async fn run_scheduled(deps: &TurnDeps, run: ScheduledRun) -> anyhow::Result<Fir
 /// the tick's own `catch_unwind`) and always releases the slot.
 async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
     let id = run.schedule;
-    match AssertUnwindSafe(run_scheduled(&deps, run))
+    let turn_id = run.ctx.turn_id.0.clone();
+    let ran = AssertUnwindSafe(run_scheduled(&deps, run))
         .catch_unwind()
-        .await
-    {
+        .await;
+    // A failure after the turn row was inserted but before the turn itself ended it leaves the row unfinished (a no-op otherwise).
+    if !matches!(ran, Ok(Ok(_))) {
+        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
+    }
+    match ran {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::error!(
             schedule_id = %id.0, error = %e,
@@ -613,9 +618,24 @@ async fn prepare_fire(
     // that one firing. Accepted -- the alternative is an unbounded retry
     // storm of paid LLM/Job cost, which is strictly worse than skipping one
     // occurrence.
-    match kubeclaw_store::schedule::advance_next_fire_at(&deps.pool, row.id, &row.trigger, now)
-        .await?
-    {
+    //
+    // T10 (docs/specs/2026-11-30-v2-durable-turns.md): the advance, `last_turn_id`, `pending_delivery` and the turn's durable row
+    // (`running`: the slot is already held) are ONE transaction, so a crash leaves either none of them or all of them. After a
+    // crash with all of them, recovery ends the row `interrupted` and the redelivery state stays consistent. A cancel that wins
+    // (SkippedCancelled / Missing) wrote nothing, so the transaction is simply dropped (rolled back).
+    // The turn id was minted as a uuid above; the parse cannot fail.
+    let turn_row = crate::turn::durable::running_row(
+        deps.background.instance_id(),
+        kubeclaw_store::turn::TurnKind::Scheduled,
+        uuid::Uuid::parse_str(&ctx.turn_id.0)?,
+        &row.channel_instance,
+        &row.conversation_ref,
+        row.principal.0,
+        ctx.conversation.0,
+        row.id.0.to_string(),
+    );
+    let mut tx = deps.pool.begin().await?;
+    match kubeclaw_store::schedule::advance_next_fire_at_tx(&mut tx, row.id, &row.trigger, now).await? {
         kubeclaw_store::schedule::ScheduleWrite::Applied => {}
         kubeclaw_store::schedule::ScheduleWrite::SkippedCancelled => {
             return Ok(Prepared::Done(FireOutcome::SkippedCancelled));
@@ -624,29 +644,22 @@ async fn prepare_fire(
             anyhow::bail!("schedule {} vanished while firing", row.id.0);
         }
     }
+    // Fix A (final review round): records the turn_id -> schedule mapping that `ConnectionRegistry`'s redelivery hook (wired in
+    // `kubeclaw-coordinator`'s `run_server`) needs to clear `pending_delivery` when a buffered result set below is later redelivered
+    // on reconnect -- a transition the immediate `RouteOutcome::Delivered` check further down can only ever catch for a connection
+    // that was already live when this turn ran.
+    kubeclaw_store::schedule::set_last_turn_id_tx(&mut tx, row.id, &ctx.turn_id.0).await?;
+    // Marked pending BEFORE the turn runs, not after: the guarantee is "at most one undelivered result", and the result becomes
+    // undelivered the moment this turn starts producing one, not once it finishes.
+    kubeclaw_store::schedule::set_pending_delivery_tx(&mut tx, row.id, true).await?;
+    kubeclaw_store::turn::insert_running(&mut tx, &turn_row).await?;
+    tx.commit().await?;
 
-    // Bind before `run_turn`'s first `send_*`: an originated turn never
-    // passes through `channel::mod`'s `handle_inbound` (the only other
-    // `bind_turn` caller), so without this call `send_end` below has no
-    // `instance_id` to route through, `RouteOutcome::Delivered` could never
-    // happen for a fired schedule, and `pending_delivery` would wedge
-    // forever by a different path than the one this task fixes.
+    // Bind before `run_turn`'s first `send_*`, after the commit: an originated turn never passes through `channel::mod`'s
+    // `handle_inbound` (the only other `bind_turn` caller), so without this call `send_end` below has no `instance_id` to route
+    // through, `RouteOutcome::Delivered` could never happen for a fired schedule, and `pending_delivery` would wedge forever.
     deps.outbound
         .bind_turn(&ctx.turn_id.0, &row.channel_instance);
-
-    // Fix A (final review round): records the turn_id -> schedule mapping
-    // that `ConnectionRegistry`'s redelivery hook (wired in
-    // `kubeclaw-coordinator`'s `run_server`) needs to clear
-    // `pending_delivery` when a buffered result set below is later
-    // redelivered on reconnect -- a transition the immediate
-    // `RouteOutcome::Delivered` check further down can only ever catch for
-    // a connection that was already live when this turn ran.
-    kubeclaw_store::schedule::set_last_turn_id(&deps.pool, row.id, &ctx.turn_id.0).await?;
-
-    // Marked pending BEFORE the turn runs, not after: the guarantee is "at
-    // most one undelivered result", and the result becomes undelivered the
-    // moment this turn starts producing one, not once it finishes.
-    kubeclaw_store::schedule::set_pending_delivery(&deps.pool, row.id, true).await?;
     Ok(Prepared::Run(Box::new(ScheduledRun {
         ctx,
         payload: row.payload.clone(),

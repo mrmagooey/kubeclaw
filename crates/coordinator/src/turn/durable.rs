@@ -1,0 +1,309 @@
+//! Durable turn records on the coordinator side (docs/specs/2026-11-30-v2-durable-turns.md T3-T5, T10-T12).
+//!
+//! The `turn` table itself lives in `kubeclaw_store::turn`; this module holds what the coordinator adds around it: the serde payload
+//! of an admitted inbound ([`InboundTurnPayload`], the data fields of `channel::Accepted` plus the admitting credential's verified
+//! hash), the row builders for the four turn sources, the best-effort end writes, the drop guard of `run_turn_inner`
+//! ([`TurnRowGuard`]) and the `turn_lease` loop ([`spawn_lease_loop`]). Recovery (T3 of the plan) is added here later.
+//!
+//! A row write NEVER changes what a turn sends or blocks it: every write here logs a warning on a database error and carries on.
+
+use std::time::Duration;
+
+use kubeclaw_proto::channel::AttachmentRef;
+use kubeclaw_store::turn::{self as store, EndReason, NewTurn, TurnKind};
+use serde::{Deserialize, Serialize};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use super::control::Owner;
+
+/// How long a row's lease runs from each grant or renewal (T5).
+pub const LEASE: Duration = Duration::from_secs(60);
+/// How often the `turn_lease` loop renews this process's leases (T5): three renewals per lease.
+pub const RENEW_EVERY: Duration = Duration::from_secs(20);
+
+/// An attachment reference as stored in the payload (the proto type is not serde).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentPayload {
+    pub uri: String,
+    pub mime: String,
+    pub size: u64,
+    pub sha256: String,
+    pub name: String,
+}
+
+impl From<&AttachmentRef> for AttachmentPayload {
+    fn from(a: &AttachmentRef) -> Self {
+        Self {
+            uri: a.uri.clone(),
+            mime: a.mime.clone(),
+            size: a.size,
+            sha256: a.sha256.clone(),
+            name: a.name.clone(),
+        }
+    }
+}
+
+impl From<AttachmentPayload> for AttachmentRef {
+    fn from(a: AttachmentPayload) -> Self {
+        AttachmentRef {
+            uri: a.uri,
+            mime: a.mime,
+            size: a.size,
+            sha256: a.sha256,
+            name: a.name,
+        }
+    }
+}
+
+/// T3: everything a recovered inbound turn needs that is data (nothing session-bound): the fields of `channel::Accepted` plus the
+/// admitting credential's `verified_hash` (the dequeue gate re-checks it). Stored in `turn.payload` until the user `message` row exists
+/// (T12). `Accepted` converts to and from it in `channel/mod.rs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundTurnPayload {
+    /// `Owner`: the principal and, for the anonymous principal only, the channel identity.
+    pub owner_principal: Uuid,
+    pub owner_anon_subject: Option<String>,
+    pub principal: Uuid,
+    pub idem: Option<String>,
+    pub text: String,
+    pub attachments: Vec<AttachmentPayload>,
+    pub weak_sender: Option<String>,
+    pub direct: bool,
+    pub native_identity: String,
+    pub conversation_kind: i32,
+    pub native_message_id: String,
+    pub claim: bool,
+    pub verified_hash: String,
+}
+
+impl InboundTurnPayload {
+    /// The `Owner` this payload was admitted under.
+    pub fn owner(&self) -> Owner {
+        Owner::from_parts(
+            kubeclaw_store::PrincipalId(self.owner_principal),
+            self.owner_anon_subject.clone(),
+        )
+    }
+}
+
+/// The row id of a turn id: `None` for a turn id that is not a uuid (a test's `"t1"`), which then has no row.
+pub fn turn_uuid(turn_id: &str) -> Option<Uuid> {
+    Uuid::parse_str(turn_id).ok()
+}
+
+/// A row for an inbound turn (state is chosen by `admit_inbound_turn`).
+pub fn inbound_row(
+    owner: Uuid,
+    turn_id: Uuid,
+    channel_instance: &str,
+    conversation_ref: &str,
+    principal: Uuid,
+    payload: &InboundTurnPayload,
+) -> NewTurn {
+    NewTurn {
+        id: turn_id,
+        kind: TurnKind::Inbound,
+        channel_instance_id: channel_instance.to_string(),
+        conversation_ref: conversation_ref.to_string(),
+        principal_id: principal,
+        conversation_id: None,
+        source_ref: None,
+        // A plain data struct always serializes; the fallback only keeps this infallible.
+        payload: serde_json::to_value(payload).ok().map(scrub_nul),
+        owner,
+        lease: LEASE,
+    }
+}
+
+/// jsonb cannot hold U+0000, and adapter-supplied strings can carry it. Removes it from every string of `v` (the user message row is
+/// NUL-scrubbed the same way when the text is stored). Fields where the NUL changes the outcome (`native_message_id`,
+/// `native_identity`) are made storable-or-empty by `Accepted::to_payload` BEFORE this runs.
+fn scrub_nul(mut v: serde_json::Value) -> serde_json::Value {
+    match &mut v {
+        serde_json::Value::String(s) if s.contains('\0') => *s = s.replace('\0', ""),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| *x = scrub_nul(x.take())),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|x| *x = scrub_nul(x.take())),
+        _ => {}
+    }
+    v
+}
+
+/// A row for a turn that holds its slot before it starts (scheduled T10, follow-ups T11): inserted `running`.
+#[allow(clippy::too_many_arguments)]
+pub fn running_row(
+    owner: Uuid,
+    kind: TurnKind,
+    turn_id: Uuid,
+    channel_instance: &str,
+    conversation_ref: &str,
+    principal: Uuid,
+    conversation: Uuid,
+    source_ref: String,
+) -> NewTurn {
+    NewTurn {
+        id: turn_id,
+        kind,
+        channel_instance_id: channel_instance.to_string(),
+        conversation_ref: conversation_ref.to_string(),
+        principal_id: principal,
+        conversation_id: Some(conversation),
+        source_ref: Some(source_ref),
+        payload: None,
+        owner,
+        lease: LEASE,
+    }
+}
+
+/// Best-effort: ends the row of `turn_id` with `reason`. A turn id that is not a uuid has no row; a database error is logged only.
+pub async fn end_row(pool: &PgPool, turn_id: &str, reason: EndReason) {
+    let Some(id) = turn_uuid(turn_id) else { return };
+    if let Err(e) = store::end(pool, id, reason).await {
+        tracing::warn!(error = %e, turn_id = %turn_id, reason = reason.as_str(), "ending the turn row failed; recovery will settle it");
+    }
+}
+
+/// T11: inserts a follow-up's row (`running`: its slot and lease are already held). Best-effort: a database error is logged and the
+/// follow-up runs without a durable record, exactly as it ran before the table existed.
+pub async fn insert_followup_row(pool: &PgPool, row: NewTurn) {
+    let id = row.id;
+    let inserted = async {
+        let mut conn = pool.acquire().await?;
+        store::insert_running(&mut conn, &row).await
+    }
+    .await;
+    if let Err(e) = inserted {
+        tracing::warn!(error = %e, turn_id = %id, "recording a follow-up turn row failed; it runs without a durable record");
+    }
+}
+
+/// Best-effort: `queued -> running` for the queued inbound path (T4).
+pub async fn mark_running(pool: &PgPool, owner: Uuid, turn_id: &str) {
+    let Some(id) = turn_uuid(turn_id) else { return };
+    if let Err(e) = store::mark_running(pool, id, owner, LEASE).await {
+        tracing::warn!(error = %e, turn_id = %turn_id, "marking the turn row running failed");
+    }
+}
+
+/// Best-effort: records the conversation of a turn once known.
+pub async fn set_conversation(pool: &PgPool, turn_id: &str, conversation: Uuid) {
+    let Some(id) = turn_uuid(turn_id) else { return };
+    if let Err(e) = store::set_conversation_id(pool, id, conversation).await {
+        tracing::warn!(error = %e, turn_id = %turn_id, "recording the turn row's conversation failed");
+    }
+}
+
+/// T4: held by `run_turn_inner` for the life of the turn. [`Self::end`] writes the row's end with an explicit reason (and disarms the
+/// guard). A guard dropped without it (a panic, or a dropped future) SPAWNS a best-effort `failed` write: `Drop` never awaits
+/// I/O. If the process is exiting the write may be lost; the row then stays `running` and recovery ends it `interrupted`, which is the
+/// right outcome for a cut turn.
+pub struct TurnRowGuard {
+    pool: PgPool,
+    id: Option<Uuid>,
+    turn_id: String,
+}
+
+impl TurnRowGuard {
+    pub fn new(pool: &PgPool, turn_id: &str) -> Self {
+        Self {
+            pool: pool.clone(),
+            id: turn_uuid(turn_id),
+            turn_id: turn_id.to_string(),
+        }
+    }
+
+    /// Ends the row with `reason` and disarms the drop guard.
+    pub async fn end(&mut self, reason: EndReason) {
+        if self.id.take().is_some() {
+            end_row(&self.pool, &self.turn_id, reason).await;
+        }
+    }
+}
+
+impl Drop for TurnRowGuard {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else { return };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let pool = self.pool.clone();
+        rt.spawn(async move {
+            if let Err(e) = store::end(&pool, id, EndReason::Failed).await {
+                tracing::warn!(error = %e, turn_id = %id, "ending the turn row after an abnormal exit failed; recovery will settle it");
+            }
+        });
+    }
+}
+
+/// T5: the `turn_lease` loop. Every [`RENEW_EVERY`] it extends the lease of this process's unfinished rows (the first pass runs at
+/// once). STOP DESIGN: it ends on the shutdown signal, between renewals (a renewal in flight is completed first), and the returned
+/// handle resolves only after its last renewal, so a caller that awaits the handle can call `release_leases` knowing no later
+/// renewal re-extends a released lease (T9 does this at the end of `serve`).
+pub fn spawn_lease_loop(
+    pool: PgPool,
+    owner: Uuid,
+    shutdown: kubeclaw_broker::shutdown::Shutdown,
+) -> tokio::task::JoinHandle<()> {
+    use crate::supervise::{self, FailureEpisode, PassResult, Transition};
+    supervise::spawn_loop("turn_lease", move |handle| async move {
+        let mut interval = tokio::time::interval(RENEW_EVERY);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let stop = shutdown.wait();
+        tokio::pin!(stop);
+        let mut episode = FailureEpisode::default();
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => return,
+                _ = interval.tick() => {}
+            }
+            let result = store::renew_leases(&pool, owner, LEASE).await;
+            match episode.observe(result.is_err()) {
+                Transition::Failed => {
+                    tracing::warn!(error = ?result.as_ref().err(), "renewing the turn row leases failed; retrying at the next tick")
+                }
+                Transition::Recovered => tracing::info!("renewing the turn row leases recovered"),
+                Transition::Unchanged => {}
+            }
+            handle.pass(if result.is_ok() {
+                PassResult::Ok
+            } else {
+                PassResult::Failed
+            });
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_non_uuid_turn_id_has_no_row() {
+        assert!(turn_uuid("t1").is_none());
+        assert!(turn_uuid(&Uuid::new_v4().to_string()).is_some());
+    }
+
+    #[test]
+    fn nul_is_scrubbed_from_every_string_of_a_payload() {
+        let v =
+            scrub_nul(serde_json::json!({"a": "x\u{0}y", "b": ["\u{0}z", 1], "c": {"d": "ok"}}));
+        assert_eq!(
+            v,
+            serde_json::json!({"a": "xy", "b": ["z", 1], "c": {"d": "ok"}})
+        );
+    }
+
+    #[test]
+    fn attachment_payload_round_trips() {
+        let a = AttachmentRef {
+            uri: "u".into(),
+            mime: "m".into(),
+            size: 7,
+            sha256: "s".into(),
+            name: "n".into(),
+        };
+        let back: AttachmentRef = AttachmentPayload::from(&a).into();
+        assert_eq!(back, a);
+    }
+}

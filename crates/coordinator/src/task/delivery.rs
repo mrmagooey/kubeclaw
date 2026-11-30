@@ -666,6 +666,23 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
         drop(slot);
         return Ok(Attempt::Done(DeliveryOutcome::Deferred));
     }
+    // T11: the follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
+    if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
+        crate::turn::durable::insert_followup_row(
+            &deps.pool,
+            crate::turn::durable::running_row(
+                deps.background.instance_id(),
+                kubeclaw_store::turn::TurnKind::TaskResult,
+                id,
+                &row.channel_instance,
+                &row.conversation_ref,
+                row.principal.0,
+                conversation,
+                row.id.0.to_string(),
+            ),
+        )
+        .await;
+    }
     // 8. Run.
     Ok(Attempt::Run(Box::new(FollowUp {
         ctx: TurnContext {
@@ -718,6 +735,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
     })
     .catch_unwind()
     .await;
+    let failed_early = !matches!(ran, Ok(Ok(())));
     match ran {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!(task = %id.0, error = ?e, "a task follow-up turn failed"),
@@ -726,6 +744,10 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
             "PANIC in a task follow-up turn -- recovered; its conversation slot was released. \
              This is an operational emergency: investigate the root cause."
         ),
+    }
+    // A failure BEFORE the turn started (building the injection) leaves its row unfinished: end it (a no-op once the turn ended it).
+    if failed_early {
+        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     // The turn failed BEFORE the injection (principal disabled in the gap, a quota race, a build error): the
     // row is still pending. Back off, never a tight loop; an injected row is `delivered` and is left alone.
@@ -901,6 +923,23 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         drop(slot);
         return Ok(GroupAttempt::Done(DeliveryOutcome::Deferred));
     }
+    // T11: the group follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
+    if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
+        crate::turn::durable::insert_followup_row(
+            &deps.pool,
+            crate::turn::durable::running_row(
+                deps.background.instance_id(),
+                kubeclaw_store::turn::TurnKind::TaskGroupResult,
+                id,
+                &group.channel_instance_id,
+                &group.conversation_ref,
+                principal.0,
+                group.conversation_id,
+                group.id.to_string(),
+            ),
+        )
+        .await;
+    }
     // 9. Run.
     let header = group_header(group.id, authorized.len(), group.size, &cancelled);
     Ok(GroupAttempt::Run(Box::new(GroupFollowUp {
@@ -942,6 +981,7 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
     })
     .catch_unwind()
     .await;
+    let failed_early = !matches!(ran, Ok(Ok(())));
     match ran {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!(group = %gid, error = ?e, "a task group follow-up turn failed"),
@@ -950,6 +990,10 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
             "PANIC in a task group follow-up turn -- recovered; its conversation slot was released. \
              This is an operational emergency: investigate the root cause."
         ),
+    }
+    // A failure BEFORE the turn started (building the injections) leaves its row unfinished: end it (a no-op once the turn ended it).
+    if failed_early {
+        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     match task_group::get_group(&deps.pool, gid).await {
         Ok(Some(g)) if g.status == "open" => {

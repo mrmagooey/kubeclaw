@@ -76,6 +76,19 @@ impl Owner {
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
+
+    /// The owner's two fields, for the durable turn payload (`turn::durable`).
+    pub(crate) fn parts(&self) -> (PrincipalId, Option<&str>) {
+        (self.principal, self.anon_subject.as_deref())
+    }
+
+    /// The inverse of [`Self::parts`].
+    pub(crate) fn from_parts(principal: PrincipalId, anon_subject: Option<String>) -> Self {
+        Owner {
+            principal,
+            anon_subject,
+        }
+    }
 }
 
 /// Who cancelled a turn: recorded with the cancel, used for the audit row.
