@@ -17,27 +17,20 @@ use std::collections::{BTreeMap, BTreeSet};
 /// It may only shrink. It must be EMPTY when the store-boundary cycle ends (T2 deletes it and asserts zero sites).
 const REMAINING: &[(&str, usize)] = &[
     ("coordinator/src/activity/mod.rs", 2),
-    ("coordinator/src/admin/binding_routes.rs", 3),
     ("coordinator/src/admin/catalog_drift.rs", 1),
     ("coordinator/src/admin/registry_routes.rs", 3),
     ("coordinator/src/admin/sandbox_routes.rs", 1),
     ("coordinator/src/admin/service_routes.rs", 3),
     ("coordinator/src/admin/user_routes.rs", 7),
-    ("coordinator/src/auth/signed_webhook.rs", 1),
-    ("coordinator/src/channel/auth.rs", 1),
     ("coordinator/src/channel/device.rs", 1),
-    ("coordinator/src/hook_notice.rs", 1),
     ("coordinator/src/parked_notice.rs", 1),
     ("coordinator/src/principal_claims.rs", 1),
     ("coordinator/src/schedule/mod.rs", 3),
     ("coordinator/src/secrets/lifecycle.rs", 5),
-    ("coordinator/src/secrets/notice.rs", 1),
     ("coordinator/src/task/agent.rs", 3),
-    ("coordinator/src/task/delivery.rs", 1),
     ("coordinator/src/task/store_result.rs", 1),
     ("coordinator/src/turn/channel_output.rs", 1),
     ("coordinator/src/turn/mod.rs", 3),
-    ("coordinator/src/turn/tools.rs", 1),
 ];
 
 const CALLS: &[&str] = &["query", "query_as", "query_scalar", "raw_sql"];

@@ -487,10 +487,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
 
 pub(crate) async fn channel_exists(pool: &sqlx::PgPool, id: &str) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
+        kubeclaw_store::registry::channel_instance_exists(pool, id).await?,
     )
 }
 
