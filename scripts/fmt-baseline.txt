@@ -141,6 +141,7 @@ crates/coordinator/src/turn/agent/run_metrics.rs
 crates/coordinator/src/turn/approval.rs
 crates/coordinator/src/turn/approval_row.rs
 crates/coordinator/src/turn/attachment_tools.rs
+crates/coordinator/src/turn/body.rs
 crates/coordinator/src/turn/channel_output.rs
 crates/coordinator/src/turn/context.rs
 crates/coordinator/src/turn/control.rs

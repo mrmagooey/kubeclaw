@@ -44,130 +44,10 @@ pub(super) async fn run_turn_body(
         .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
         .await?;
 
-    // S3-T4: disabled principal. `authorize()` (`kubeclaw_policy::sql`)
-    // already denies every grant for a disabled user, but that alone would
-    // just leave the model talking with zero visible tools -- the same
-    // "conversation, zero tools" shape architecture §4.2 deliberately gives
-    // an UNRESOLVED (anonymous) identity. A disable is not that: it must
-    // refuse the turn outright, mirroring `QuotaDecision::AnonymousDenied`'s
-    // fail-closed rule immediately below, and -- like that check -- before
-    // the LLM is ever called. Covers both an inbound turn (`channel::mod::
-    // handle_inbound`) and an originated one (`schedule::fire_one`, which
-    // already checks status itself before ever calling `run_turn` -- this is
-    // redundant there, not a gap, and keeps a single second-line check for
-    // every caller of `run_turn` regardless of how future callers resolve
-    // `ctx.principal`).
-    let active: Option<bool> =
-        kubeclaw_store::rbac::user_is_active(&deps.pool, ctx.principal.0).await?;
-    if active != Some(true) {
-        return Err(PrincipalDisabled.into());
-    }
-
-    // Step 5: quota.
-    match quota::check_and_consume(
-        &deps.pool,
-        &ctx.principal,
-        Some(&ctx.channel_instance),
-        QuotaKind::LlmTurn,
-    )
-    .await?
-    {
-        QuotaDecision::Allow => {}
-        QuotaDecision::Exceeded { retry_after_secs } => {
-            return Err(QuotaExceeded { retry_after_secs }.into());
-        }
-        // fu-11: a distinct error type, not `QuotaExceeded { retry_after_secs:
-        // u64::MAX }` -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc
-        // comment for why that shape must never reach the wire.
-        QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
-    }
-
-    // A5: every attachment this inbound named must belong to THIS channel
-    // instance. `AttachmentRef.uri` is `blob:sha256:<hex>` (A3); anything
-    // else, or any sha256 this instance never uploaded, fails the whole
-    // turn closed -- content addressing without an ownership check would
-    // let any channel probe for or reuse another channel's uploaded bytes
-    // by guessing a hash. Identity comes only from `ctx.channel_instance`
-    // (the verified turn context), never from a field on `attachments`
-    // itself -- a mismatched sha256/mime/size in the inbound's own
-    // `AttachmentRef` cannot override the stored row: `fetch_owned_blob`
-    // is looked up by `sha256` alone, and every value used from here on
-    // (`owned_blobs`) is the DATABASE's row, not the inbound's claim.
-    // D31/D32: advisory wire names, sanitised, keyed by sha256 (the stored blob row, not the wire, stays authoritative).
-    let names = inbound_names(&attachments);
-    let mut owned_blobs: Vec<kubeclaw_store::attachment::BlobRow> =
-        Vec::with_capacity(attachments.len());
-    for a in &attachments {
-        let Some(sha256) = a.uri.strip_prefix("blob:sha256:") else {
-            tracing::warn!(
-                channel_instance = ?ctx.channel_instance,
-                uri = ?a.uri,
-                "rejecting inbound: attachment uri is not a well-formed blob:sha256:<hex> reference"
-            );
-            anyhow::bail!("malformed attachment reference");
-        };
-        match kubeclaw_store::attachment::fetch_owned_blob(
-            &deps.pool,
-            &ctx.channel_instance,
-            sha256,
-        )
-        .await?
-        {
-            Some(row) => owned_blobs.push(row),
-            None => {
-                tracing::warn!(
-                    channel_instance = ?ctx.channel_instance,
-                    sha256 = ?sha256,
-                    "rejecting inbound: attachment not owned by this channel instance"
-                );
-                return Err(AttachmentNotOwned.into());
-            }
-        }
-    }
-
-    // A9: every owned attachment's bytes, base64-encoded, fetched once and
-    // reused for both the on_attachment hook payload (below) and A8's
-    // current-turn image resolution (in build_prompt) -- never read from
-    // the blob store twice for the same turn.
-    let mut resolved: HashMap<String, String> = HashMap::new();
-    // A large blob is never loaded: no entry in `resolved`, label and handle only (docs/specs/2026-10-29-v2-small-interface-items.md 6.3).
-    for blob in owned_blobs.iter().filter(|b| is_inline(b)) {
-        let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
-            &deps.pool,
-            &ctx.channel_instance,
-            &blob.sha256,
-        )
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "attachment sha256={} vanished between resolution and use in the same turn",
-                blob.sha256
-            )
-        })?;
-        resolved.insert(
-            blob.sha256.clone(),
-            base64::engine::general_purpose::STANDARD.encode(&bytes),
-        );
-    }
-
-    // C17: the gateway can serve this message's attachments by handle DURING the hooks, before the user row exists. Registered only when
-    // there are attachments (a text-only or task-result turn registers nothing); the guard lives to the end of this function, so it spans
-    // both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
-    // above already proved the channel instance owns each blob.
-    let _pending = if owned_blobs.is_empty() {
-        None
-    } else {
-        let items = owned_blobs
-            .iter()
-            .map(|b| live::PendingItem {
-                channel_instance_id: b.channel_instance_id.clone(),
-                sha256: b.sha256.clone(),
-                mime: b.mime.clone(),
-                name: names.get(&b.sha256).cloned(),
-            })
-            .collect();
-        Some(deps.pending_attachments.register(&ctx.turn_id.0, ctx.conversation, items)?)
-    };
+    let admitted = admit_input(deps, ctx, &attachments).await?;
+    let AdmittedInput { owned_blobs, names, resolved, pending } = admitted;
+    // Named, never `let _ =`: the guard must live to the end of this function (declaration order = drop order).
+    let _pending = pending;
 
     // Before this turn's user message is appended (a synthetic result must directly follow its
     // assistant row): heal a history an earlier dead turn left wedged (spec §14 C4).
@@ -184,79 +64,7 @@ pub(super) async fn run_turn_body(
 
     close_orphan_tool_uses(deps, ctx).await;
 
-    // G5b: a task follow-up injects its synthetic pair HERE, where a user message would go: after the
-    // quota check and the orphan heal, in ONE transaction that also flips the task `pending -> delivered`
-    // (spec §9.3, R8). `AlreadyHandled` = another worker or a restart delivered it first: this turn fails
-    // with the fixed generic error and adds nothing.
-    // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
-    let guard_authz = hooks::GuardAuthz::default();
-    let mut seeded_rich = None;
-    if !injections.is_empty() {
-        anyhow::ensure!(group.is_some() || injections.len() == 1, "a follow-up of several tasks needs its task group");
-        let n = injections.len();
-        let framing = match &group {
-            Some(_) => crate::task::delivery::Framing::Group { member_cap: crate::task::member_cap(n) },
-            None => crate::task::delivery::Framing::Single,
-        };
-        let images_enabled = deps.llm.supports_images();
-        // ONE rich state for the whole turn; each member is loaded, guarded and framed, then DROPPED before the next (peak raw
-        // memory: one member).
-        let mut state = rich::TurnRichState::default();
-        let mut finished: Vec<FinishedMemberEntry> = Vec::with_capacity(n);
-        for mut inj in injections {
-            crate::task::delivery::load_lazy(deps, &mut inj).await?;
-            // The stored result text was filtered by its writer and is never rescanned. Delivery filters exactly the two texts it
-            // creates itself: the spill preview below (file content the model is about to read) and a guard's replacement text.
-            let rules = deps.turn_control.output_rules();
-            let subject = crate::task::store_result::AuditSubject {
-                principal: Some(ctx.principal.0),
-                subject: format!("task:{}", inj.task_id.0),
-                tool: inj.rule_tool.clone(),
-                agent_run: None,
-            };
-            if let Some(preview) = inj.output.as_mut().and_then(|o| o.text.take()) {
-                let applied = rules.apply(serde_json::Value::String(preview), crate::output_rules::Shape::Plain, inj.rule_tool.as_deref()).await;
-                crate::task::store_result::record_pass(&deps.pool, inj.rule_tool.as_deref(), &applied.hits, applied.overrun, &subject).await;
-                let text = match applied.value {
-                    serde_json::Value::String(t) => t,
-                    _ => crate::output_rules::WITHHELD.to_string(),
-                };
-                if let Some(o) = inj.output.as_mut() {
-                    o.text = Some(text);
-                }
-            }
-            // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE anything is persisted. A core
-            // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
-            // pending, the worker defers, and the redelivery is guarded again. The budget is split across the n members.
-            let verdict = if inj.core_text {
-                hooks::ToolResultVerdict::Pass
-            } else {
-                let call = hooks::ToolResultCall {
-                    tool: &inj.tool,
-                    source: hooks::ToolResultSource::Task,
-                    tool_use_id: &inj.tool_use_id,
-                    result: &inj.raw,
-                    max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
-                };
-                let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
-                trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it
-                filter_replacement(rules, &deps.pool, inj.rule_tool.as_deref(), &subject, guarded.verdict).await.0
-            };
-            let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
-            let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
-            finished.push(FinishedMemberEntry { task_id, failure, tool, member });
-        }
-        let previews: Vec<(uuid::Uuid, String)> = finished.iter_mut().filter_map(|f| f.member.agent_preview.take()).collect();
-        persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
-        // D4: the follow-up committed, so these results are what the parent model now sees; the previews follow the delivery.
-        for (run, text) in previews {
-            // Derived from the delivered content, which its writer filtered, and from the passes above: no scan.
-            if let Err(error) = crate::task::store_result::set_preview_prefiltered(&deps.pool, run, None, &text).await {
-                tracing::warn!(?error, %run, "could not store the guarded preview of a delivered subagent run");
-            }
-        }
-        seeded_rich = Some(state);
-    }
+    let FollowupSeed { guard_authz, seeded_rich } = inject_task_followups(deps, ctx, trail, injections, &group).await?;
 
     // Step 6: visible tool list.
     let visible_tools = visible_tool_list_with_agent_models(
@@ -284,73 +92,8 @@ pub(super) async fn run_turn_body(
     // The one exception is text an opted-in `on_attachment` hook returns in `_meta["kubeclaw/retain"]`: it is stored with the
     // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
     // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
-    let mut native_documents: HashSet<String> = HashSet::new();
-    let mut inbound_documents: Vec<(String, u64)> = Vec::new();
-    let mut injected_context = Vec::new();
-    let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
-    let mut consumed_shas: HashSet<String> = HashSet::new();
-    // Filled at the end of the on_attachment block (after every refusal check) and stored by `persist_user_row`.
-    let mut retained: Vec<kubeclaw_store::attachment::RetainedText> = Vec::new();
-    let mut retained_log: Vec<RetainedLog> = Vec::new();
-    if !owned_blobs.is_empty() {
-        let descriptors = attachment_descriptors(&owned_blobs, &resolved, &names)?;
-        let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
-        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
-        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined below.
-        consumed_shas = hooks::consumed_by(&records)
-            .into_iter()
-            .filter_map(|i| owned_blobs.get(i))
-            .map(|b| b.sha256.clone())
-            .collect();
-        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
-        // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
-        let has_audio = owned_blobs.iter().any(|b| {
-            crate::blob::attachment_kind(&b.mime) == Some(crate::blob::AttachmentKind::Audio)
-        });
-        if has_audio && !hooks::audio_covered(&records) {
-            return Err(AudioTranscriptionUnavailable.into());
-        }
-        // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
-        // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
-        if let Some(index) = owned_blobs
-            .iter()
-            .enumerate()
-            .find(|(i, b)| !is_inline(b) && !hooks::item_covered(&records, *i))
-            .map(|(i, _)| i)
-        {
-            tracing::warn!(index, "large attachment not handled by any on_attachment hook");
-            return Err(AttachmentTooLargeUnhandled.into());
-        }
-        // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
-        // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
-        let native =
-            native_document_indices(&owned_blobs, &records, |m| deps.llm.supports_document(m))?;
-        let sizes: Vec<(&str, u64)> = native
-            .iter()
-            .map(|&i| {
-                (
-                    owned_blobs[i].mime.as_str(),
-                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
-                )
-            })
-            .collect();
-        if !context::native_documents_fit(deps.context_window_tokens, &sizes) {
-            return Err(DocumentTooLargeForModel.into());
-        }
-        native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
-        inbound_documents = native
-            .iter()
-            .map(|&i| {
-                (
-                    owned_blobs[i].mime.clone(),
-                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
-                )
-            })
-            .collect();
-        (retained, retained_log) = retained_for_row(&records);
-        injected_context.extend(attachment_injected);
-        hook_links.extend(attachment_links);
-    }
+    let HookSeed { native_documents, inbound_documents, mut injected_context, mut hook_links, consumed_shas, retained, retained_log } =
+        run_attachment_hooks(deps, ctx, &owned_blobs, &resolved, &names).await?;
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
     // or a turn with no user text is never first.
     let first_turn = match &user_message {
@@ -526,81 +269,9 @@ pub(super) async fn run_turn_body(
             max_tokens: deps.max_output_tokens,
             thinking_budget: call_thinking,
         };
-        // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
-        let mut model_scope = tap.model_call(batch_no, &deps.model);
-        let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
-        trail.metrics().begin_call();
-        // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
-        let mut call_usage = metrics::CallUsage::new(&trail.metrics);
-
-        let mut turn_text = String::new();
-        let mut tool_calls: Vec<ModelCall> = Vec::new();
-        // The provider's own count of this call's prompt size (spec §7 step
-        // 4) -- `None` if the provider sent no `Usage` event (a malformed
-        // usage block, per T2), in which case `append_message` below stores
-        // `NULL` and the next `estimate` falls back to chars/4 for this row.
-        let mut measured: Option<i32> = None;
-        let mut stop_reason: Option<String> = None;
+        let StreamedReply { mut turn_text, mut tool_calls, measured, stop_reason, thinking_blocks } =
+            consume_model_stream(deps, ctx, trail, tap, req, batch_no, &visible, &thinking_frames, call_thinking, covered, narrated).await?;
         let mut cut_off = false;
-        // This call's complete thinking blocks, in order; stored first in the assistant row (T4), never delivered (T5).
-        let mut thinking_blocks: Vec<serde_json::Value> = Vec::new();
-        while let Some(event) = stream.next().await {
-            match event? {
-                // Deltas become live-only frames (T7) when this call has thinking enabled and the effective level is `stream`; they
-                // never enter the turn text. The signed blocks are kept for replay.
-                StreamEvent::ThinkingDelta(delta) => {
-                    if let (Some(frames), Some(_)) = (&thinking_frames, call_thinking) {
-                        frames.send(deps, ctx, batch_no, &delta, false).await;
-                    }
-                }
-                StreamEvent::ThinkingBlock(block) => {
-                    if let (Some(frames), Some(_)) = (&thinking_frames, call_thinking) {
-                        if block["type"].as_str() == Some("redacted_thinking") {
-                            frames.send(deps, ctx, batch_no, "", true).await;
-                        }
-                    }
-                    thinking_blocks.push(block);
-                }
-                StreamEvent::TextDelta(delta) => {
-                    turn_text.push_str(&delta);
-                    // A covered turn streams nothing: the verdict comes first (spec 4.2). `final` and `summary` never stream (O5).
-                    if !covered && narrated {
-                        deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
-                    }
-                }
-                StreamEvent::ToolCall {
-                    id,
-                    name,
-                    arguments,
-                } => {
-                    // D6: the rationale leaves the arguments here, before history, validation, guards, the digest or dispatch see
-                    // them. Stripped even when injection is off, unless the tool's own schema declares the name.
-                    let mut arguments = arguments;
-                    let declares = visible.iter().find(|t| t.name == name).is_some_and(|t| rationale::declares(&t.input_schema));
-                    let rationale = rationale::strip(declares, &mut arguments);
-                    tool_calls.push(ModelCall { id, name, arguments, rationale });
-                }
-                StreamEvent::End {
-                    stop_reason: reason,
-                } => {
-                    model_scope.stop_reason(&reason);
-                    stop_reason = Some(reason);
-                }
-                StreamEvent::Usage {
-                    input_tokens,
-                    output_tokens,
-                } => {
-                    // Saturating, not wrapping: `prompt_tokens` is `i32` in
-                    // the store (spec T1), and a `u32` input_tokens count
-                    // above `i32::MAX` must clamp rather than go negative.
-                    measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
-                    call_usage.set(input_tokens, output_tokens);
-                    model_scope.usage(input_tokens, output_tokens);
-                }
-            }
-        }
-        drop(call_usage);
-        drop(model_scope);
         if is_output_truncation(stop_reason.as_deref()) {
             // B4: EVERY tool call of this response is dropped, complete or not (a cut block whose JSON happens to parse is
             // indistinguishable from a whole one). Clearing BEFORE `assistant_blocks` is built means the stored row, the in-memory tail
@@ -620,25 +291,7 @@ pub(super) async fn run_turn_body(
         }
         final_text.push_str(&turn_text);
 
-        // Anthropic's real content-block array for an assistant turn (Task
-        // 10 fix, same reasoning as the user message above): a `text`
-        // block (only if the model actually said something) followed by
-        // one `tool_use` block per call, never the ad-hoc
-        // `{"text":..., "tool_calls":[...]}` object this used to build --
-        // that shape is not valid `content` for a `role: "assistant"`
-        // message on the wire, and a real (or realistic fake) provider
-        // reading this back as history would see no text and no tool use
-        // at all.
-        let mut assistant_blocks: Vec<serde_json::Value> = thinking_blocks;
-        if !turn_text.is_empty() {
-            assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
-        }
-        for ModelCall { id, name, arguments: args, .. } in &tool_calls {
-            assistant_blocks.push(
-                serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
-            );
-        }
-        let full_content = serde_json::json!(assistant_blocks);
+        let full_content = assistant_content(thinking_blocks, &turn_text, &tool_calls);
         if tool_calls.is_empty() {
             if let Some(plan) = &reply_plan {
                 // O7: the guard reviews the text that will be delivered (narrated: the joined text; final: the last call's; summary: the
@@ -681,37 +334,8 @@ pub(super) async fn run_turn_body(
                 .await;
             }
         }
-        // A covered iteration that produced text persists its tool_use blocks only; the full row is held until the verdict
-        // (spec 4.4). The in-memory tail keeps the FULL content, so the model's own context in the turn is unaffected.
-        let held_text = covered && !turn_text.is_empty();
-        let stored_content = if held_text {
-            held::tool_use_only(&full_content)
-        } else {
-            full_content.clone()
-        };
-        let assistant_id = append_message(
-            &deps.pool,
-            ctx.conversation,
-            "assistant",
-            &stored_content,
-            measured,
-        )
-        .await?;
-        if held_text {
-            held_rows.push(assistant_id, full_content.clone());
-        }
-        // Pushed onto the in-memory tail with the row's real id and the
-        // measured usage that row was just persisted with -- `estimate`'s
-        // next call needs both: the id to know this row is a valid anchor
-        // (not measured against a now-stale, pre-compaction prompt), and
-        // the token count to use as that anchor.
-        trail.record(assistant_id);
-        ctxw.messages.push(StoredMessage {
-            id: assistant_id,
-            role: StoreRole::Assistant,
-            content: full_content,
-            prompt_tokens: measured,
-        });
+        let assistant_id =
+            persist_assistant_row(deps, ctx, trail, &mut ctxw, &mut held_rows, covered, &turn_text, full_content, measured).await?;
 
         if tool_calls.is_empty() {
             // Docs/specs/2026-11-27-v2-channel-output.md section 3.1 / O8: the final row is stored; a `summary` turn then generates its
@@ -802,4 +426,498 @@ pub(super) async fn run_turn_body(
     anyhow::bail!(
         "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
     )
+}
+
+/// What `admit_input` hands back: the owned blob rows, the sanitised wire names, the inlined bytes and the
+/// pending-attachment registration guard (`None` when the turn has no attachments).
+struct AdmittedInput {
+    owned_blobs: Vec<kubeclaw_store::attachment::BlobRow>,
+    names: HashMap<String, String>,
+    resolved: HashMap<String, String>,
+    pending: Option<live::PendingGuard>,
+}
+
+/// Phases 2-5 of `run_turn_body`: disabled-principal check, quota, attachment ownership, blob inlining and the pending-attachment
+/// registration. Every refusal ends the turn before any model call or presence indicator.
+async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[AttachmentRef]) -> anyhow::Result<AdmittedInput> {
+    // S3-T4: disabled principal. `authorize()` (`kubeclaw_policy::sql`)
+    // already denies every grant for a disabled user, but that alone would
+    // just leave the model talking with zero visible tools -- the same
+    // "conversation, zero tools" shape architecture §4.2 deliberately gives
+    // an UNRESOLVED (anonymous) identity. A disable is not that: it must
+    // refuse the turn outright, mirroring `QuotaDecision::AnonymousDenied`'s
+    // fail-closed rule immediately below, and -- like that check -- before
+    // the LLM is ever called. Covers both an inbound turn (`channel::mod::
+    // handle_inbound`) and an originated one (`schedule::fire_one`, which
+    // already checks status itself before ever calling `run_turn` -- this is
+    // redundant there, not a gap, and keeps a single second-line check for
+    // every caller of `run_turn` regardless of how future callers resolve
+    // `ctx.principal`).
+    let active: Option<bool> =
+        kubeclaw_store::rbac::user_is_active(&deps.pool, ctx.principal.0).await?;
+    if active != Some(true) {
+        return Err(PrincipalDisabled.into());
+    }
+
+    // Step 5: quota.
+    match quota::check_and_consume(
+        &deps.pool,
+        &ctx.principal,
+        Some(&ctx.channel_instance),
+        QuotaKind::LlmTurn,
+    )
+    .await?
+    {
+        QuotaDecision::Allow => {}
+        QuotaDecision::Exceeded { retry_after_secs } => {
+            return Err(QuotaExceeded { retry_after_secs }.into());
+        }
+        // fu-11: a distinct error type, not `QuotaExceeded { retry_after_secs:
+        // u64::MAX }` -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc
+        // comment for why that shape must never reach the wire.
+        QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
+    }
+
+    // A5: every attachment this inbound named must belong to THIS channel
+    // instance. `AttachmentRef.uri` is `blob:sha256:<hex>` (A3); anything
+    // else, or any sha256 this instance never uploaded, fails the whole
+    // turn closed -- content addressing without an ownership check would
+    // let any channel probe for or reuse another channel's uploaded bytes
+    // by guessing a hash. Identity comes only from `ctx.channel_instance`
+    // (the verified turn context), never from a field on `attachments`
+    // itself -- a mismatched sha256/mime/size in the inbound's own
+    // `AttachmentRef` cannot override the stored row: `fetch_owned_blob`
+    // is looked up by `sha256` alone, and every value used from here on
+    // (`owned_blobs`) is the DATABASE's row, not the inbound's claim.
+    // D31/D32: advisory wire names, sanitised, keyed by sha256 (the stored blob row, not the wire, stays authoritative).
+    let names = inbound_names(attachments);
+    let mut owned_blobs: Vec<kubeclaw_store::attachment::BlobRow> =
+        Vec::with_capacity(attachments.len());
+    for a in attachments {
+        let Some(sha256) = a.uri.strip_prefix("blob:sha256:") else {
+            tracing::warn!(
+                channel_instance = ?ctx.channel_instance,
+                uri = ?a.uri,
+                "rejecting inbound: attachment uri is not a well-formed blob:sha256:<hex> reference"
+            );
+            anyhow::bail!("malformed attachment reference");
+        };
+        match kubeclaw_store::attachment::fetch_owned_blob(
+            &deps.pool,
+            &ctx.channel_instance,
+            sha256,
+        )
+        .await?
+        {
+            Some(row) => owned_blobs.push(row),
+            None => {
+                tracing::warn!(
+                    channel_instance = ?ctx.channel_instance,
+                    sha256 = ?sha256,
+                    "rejecting inbound: attachment not owned by this channel instance"
+                );
+                return Err(AttachmentNotOwned.into());
+            }
+        }
+    }
+
+    // A9: every owned attachment's bytes, base64-encoded, fetched once and
+    // reused for both the on_attachment hook payload (below) and A8's
+    // current-turn image resolution (in build_prompt) -- never read from
+    // the blob store twice for the same turn.
+    let mut resolved: HashMap<String, String> = HashMap::new();
+    // A large blob is never loaded: no entry in `resolved`, label and handle only (docs/specs/2026-10-29-v2-small-interface-items.md 6.3).
+    for blob in owned_blobs.iter().filter(|b| is_inline(b)) {
+        let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
+            &deps.pool,
+            &ctx.channel_instance,
+            &blob.sha256,
+        )
+        .await?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "attachment sha256={} vanished between resolution and use in the same turn",
+                blob.sha256
+            )
+        })?;
+        resolved.insert(
+            blob.sha256.clone(),
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+        );
+    }
+
+    // C17: the gateway can serve this message's attachments by handle DURING the hooks, before the user row exists. Registered only when
+    // there are attachments (a text-only or task-result turn registers nothing); the guard lives to the end of this function, so it spans
+    // both hook phases and drops on every exit (Ok, Err, cancel, deadline, panic unwind). It authorises nothing new: `fetch_owned_blob`
+    // above already proved the channel instance owns each blob.
+    let pending = if owned_blobs.is_empty() {
+        None
+    } else {
+        let items = owned_blobs
+            .iter()
+            .map(|b| live::PendingItem {
+                channel_instance_id: b.channel_instance_id.clone(),
+                sha256: b.sha256.clone(),
+                mime: b.mime.clone(),
+                name: names.get(&b.sha256).cloned(),
+            })
+            .collect();
+        Some(deps.pending_attachments.register(&ctx.turn_id.0, ctx.conversation, items)?)
+    };
+    Ok(AdmittedInput { owned_blobs, names, resolved, pending })
+}
+
+/// What `inject_task_followups` hands back for the later phases.
+struct FollowupSeed {
+    guard_authz: hooks::GuardAuthz,
+    seeded_rich: Option<rich::TurnRichState>,
+}
+
+/// Phase 7 of `run_turn_body`: injects a task follow-up's synthetic pair (one transaction that also flips the task `pending ->
+/// delivered`), guarding each member's result. Creates the turn's guard-authorization memo.
+async fn inject_task_followups(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    injections: Vec<TaskInjection>,
+    group: &Option<GroupInjection>,
+) -> anyhow::Result<FollowupSeed> {
+    // G5b: a task follow-up injects its synthetic pair HERE, where a user message would go: after the
+    // quota check and the orphan heal, in ONE transaction that also flips the task `pending -> delivered`
+    // (spec §9.3, R8). `AlreadyHandled` = another worker or a restart delivered it first: this turn fails
+    // with the fixed generic error and adds nothing.
+    // The guard-authorization memo for this turn: the task result guard and every tool-result guard below share it.
+    let guard_authz = hooks::GuardAuthz::default();
+    let mut seeded_rich = None;
+    if !injections.is_empty() {
+        anyhow::ensure!(group.is_some() || injections.len() == 1, "a follow-up of several tasks needs its task group");
+        let n = injections.len();
+        let framing = match group {
+            Some(_) => crate::task::delivery::Framing::Group { member_cap: crate::task::member_cap(n) },
+            None => crate::task::delivery::Framing::Single,
+        };
+        let images_enabled = deps.llm.supports_images();
+        // ONE rich state for the whole turn; each member is loaded, guarded and framed, then DROPPED before the next (peak raw
+        // memory: one member).
+        let mut state = rich::TurnRichState::default();
+        let mut finished: Vec<FinishedMemberEntry> = Vec::with_capacity(n);
+        for mut inj in injections {
+            crate::task::delivery::load_lazy(deps, &mut inj).await?;
+            // The stored result text was filtered by its writer and is never rescanned. Delivery filters exactly the two texts it
+            // creates itself: the spill preview below (file content the model is about to read) and a guard's replacement text.
+            let rules = deps.turn_control.output_rules();
+            let subject = crate::task::store_result::AuditSubject {
+                principal: Some(ctx.principal.0),
+                subject: format!("task:{}", inj.task_id.0),
+                tool: inj.rule_tool.clone(),
+                agent_run: None,
+            };
+            if let Some(preview) = inj.output.as_mut().and_then(|o| o.text.take()) {
+                let applied = rules.apply(serde_json::Value::String(preview), crate::output_rules::Shape::Plain, inj.rule_tool.as_deref()).await;
+                crate::task::store_result::record_pass(&deps.pool, inj.rule_tool.as_deref(), &applied.hits, applied.overrun, &subject).await;
+                let text = match applied.value {
+                    serde_json::Value::String(t) => t,
+                    _ => crate::output_rules::WITHHELD.to_string(),
+                };
+                if let Some(o) = inj.output.as_mut() {
+                    o.text = Some(text);
+                }
+            }
+            // Spec 6.3: the result guard runs on the RAW result, inside this turn, BEFORE anything is persisted. A core
+            // timeout text skips it. An Err here (infrastructure) fails the turn before anything is persisted: the rows stay
+            // pending, the worker defers, and the redelivery is guarded again. The budget is split across the n members.
+            let verdict = if inj.core_text {
+                hooks::ToolResultVerdict::Pass
+            } else {
+                let call = hooks::ToolResultCall {
+                    tool: &inj.tool,
+                    source: hooks::ToolResultSource::Task,
+                    tool_use_id: &inj.tool_use_id,
+                    result: &inj.raw,
+                    max_response_bytes: context::response_budget_bytes(deps.context_window_tokens, n),
+                };
+                let guarded = hooks::run_tool_result_hooks(deps, ctx, &call, &guard_authz).await?;
+                trail.add_notices(guarded.notices, notice::DELIVERY_POS); // at most one per (hook, capability) however many members triggered it
+                filter_replacement(rules, &deps.pool, inj.rule_tool.as_deref(), &subject, guarded.verdict).await.0
+            };
+            let (task_id, failure, tool) = (inj.task_id, inj.failure, inj.tool.clone());
+            let member = crate::task::delivery::finish_member(inj, images_enabled, verdict, &mut state, framing);
+            finished.push(FinishedMemberEntry { task_id, failure, tool, member });
+        }
+        let previews: Vec<(uuid::Uuid, String)> = finished.iter_mut().filter_map(|f| f.member.agent_preview.take()).collect();
+        persist_followup(deps, ctx, trail, group.as_ref(), finished).await?;
+        // D4: the follow-up committed, so these results are what the parent model now sees; the previews follow the delivery.
+        for (run, text) in previews {
+            // Derived from the delivered content, which its writer filtered, and from the passes above: no scan.
+            if let Err(error) = crate::task::store_result::set_preview_prefiltered(&deps.pool, run, None, &text).await {
+                tracing::warn!(?error, %run, "could not store the guarded preview of a delivered subagent run");
+            }
+        }
+        seeded_rich = Some(state);
+    }
+    Ok(FollowupSeed { guard_authz, seeded_rich })
+}
+
+/// What `run_attachment_hooks` hands back: the attachment-derived inputs of the prompt and of the user row.
+struct HookSeed {
+    native_documents: HashSet<String>,
+    inbound_documents: Vec<(String, u64)>,
+    injected_context: Vec<serde_json::Value>,
+    hook_links: Vec<rich::ConsultedLink>,
+    consumed_shas: HashSet<String>,
+    retained: Vec<kubeclaw_store::attachment::RetainedText>,
+    retained_log: Vec<RetainedLog>,
+}
+
+/// Phase 9 of `run_turn_body`: the `on_attachment` hooks and every refusal check that follows them (audio, large item, native
+/// documents), all before the user row exists. A turn without attachments returns the empty seed.
+async fn run_attachment_hooks(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+    names: &HashMap<String, String>,
+) -> anyhow::Result<HookSeed> {
+    let mut native_documents: HashSet<String> = HashSet::new();
+    let mut inbound_documents: Vec<(String, u64)> = Vec::new();
+    let mut injected_context = Vec::new();
+    let mut hook_links: Vec<rich::ConsultedLink> = Vec::new();
+    let mut consumed_shas: HashSet<String> = HashSet::new();
+    // Filled at the end of the on_attachment block (after every refusal check) and stored by `persist_user_row`.
+    let mut retained: Vec<kubeclaw_store::attachment::RetainedText> = Vec::new();
+    let mut retained_log: Vec<RetainedLog> = Vec::new();
+    if !owned_blobs.is_empty() {
+        let descriptors = attachment_descriptors(owned_blobs, resolved, names)?;
+        let records = hooks::run_attachment_hooks(deps, ctx, &descriptors).await?;
+        let (attachment_injected, attachment_links) = hooks::injected_content_with_links(&records);
+        // D: consumed shas, keyed by sha (the resolved map is keyed by sha). Images of a consumed item are not inlined below.
+        consumed_shas = hooks::consumed_by(&records)
+            .into_iter()
+            .filter_map(|i| owned_blobs.get(i))
+            .map(|b| b.sha256.clone())
+            .collect();
+        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
+        // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
+        let has_audio = owned_blobs.iter().any(|b| {
+            crate::blob::attachment_kind(&b.mime) == Some(crate::blob::AttachmentKind::Audio)
+        });
+        if has_audio && !hooks::audio_covered(&records) {
+            return Err(AudioTranscriptionUnavailable.into());
+        }
+        // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
+        // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
+        if let Some(index) = owned_blobs
+            .iter()
+            .enumerate()
+            .find(|(i, b)| !is_inline(b) && !hooks::item_covered(&records, *i))
+            .map(|(i, _)| i)
+        {
+            tracing::warn!(index, "large attachment not handled by any on_attachment hook");
+            return Err(AttachmentTooLargeUnhandled.into());
+        }
+        // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
+        // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
+        let native =
+            native_document_indices(owned_blobs, &records, |m| deps.llm.supports_document(m))?;
+        let sizes: Vec<(&str, u64)> = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.as_str(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        if !context::native_documents_fit(deps.context_window_tokens, &sizes) {
+            return Err(DocumentTooLargeForModel.into());
+        }
+        native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
+        inbound_documents = native
+            .iter()
+            .map(|&i| {
+                (
+                    owned_blobs[i].mime.clone(),
+                    u64::try_from(owned_blobs[i].size).unwrap_or(u64::MAX),
+                )
+            })
+            .collect();
+        (retained, retained_log) = retained_for_row(&records);
+        injected_context.extend(attachment_injected);
+        hook_links.extend(attachment_links);
+    }
+    Ok(HookSeed { native_documents, inbound_documents, injected_context, hook_links, consumed_shas, retained, retained_log })
+}
+
+/// One model call's collected reply (`consume_model_stream`).
+struct StreamedReply {
+    turn_text: String,
+    tool_calls: Vec<ModelCall>,
+    measured: Option<i32>,
+    stop_reason: Option<String>,
+    thinking_blocks: Vec<serde_json::Value>,
+}
+
+/// The stream-consume block of one loop iteration: opens the model call, folds its usage into the turn totals, relays text chunks and
+/// thinking frames, and collects the tool calls, thinking blocks, measured prompt size and stop reason.
+#[allow(clippy::too_many_arguments)]
+async fn consume_model_stream(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    tap: &ActivityTap,
+    req: CompletionRequest,
+    batch_no: u32,
+    visible: &[tools::VisibleTool],
+    thinking_frames: &Option<channel_output::ThinkingFrames>,
+    call_thinking: Option<u32>,
+    covered: bool,
+    narrated: bool,
+) -> anyhow::Result<StreamedReply> {
+    // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
+    let mut model_scope = tap.model_call(batch_no, &deps.model);
+    let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
+    trail.metrics().begin_call();
+    // Folds this call's usage into the turn totals when it drops, however the call ends (spec 4.7).
+    let mut call_usage = metrics::CallUsage::new(&trail.metrics);
+
+    let mut turn_text = String::new();
+    let mut tool_calls: Vec<ModelCall> = Vec::new();
+    // The provider's own count of this call's prompt size (spec §7 step
+    // 4) -- `None` if the provider sent no `Usage` event (a malformed
+    // usage block, per T2), in which case `append_message` below stores
+    // `NULL` and the next `estimate` falls back to chars/4 for this row.
+    let mut measured: Option<i32> = None;
+    let mut stop_reason: Option<String> = None;
+    // This call's complete thinking blocks, in order; stored first in the assistant row (T4), never delivered (T5).
+    let mut thinking_blocks: Vec<serde_json::Value> = Vec::new();
+    while let Some(event) = stream.next().await {
+        match event? {
+            // Deltas become live-only frames (T7) when this call has thinking enabled and the effective level is `stream`; they
+            // never enter the turn text. The signed blocks are kept for replay.
+            StreamEvent::ThinkingDelta(delta) => {
+                if let (Some(frames), Some(_)) = (thinking_frames, call_thinking) {
+                    frames.send(deps, ctx, batch_no, &delta, false).await;
+                }
+            }
+            StreamEvent::ThinkingBlock(block) => {
+                if let (Some(frames), Some(_)) = (thinking_frames, call_thinking) {
+                    if block["type"].as_str() == Some("redacted_thinking") {
+                        frames.send(deps, ctx, batch_no, "", true).await;
+                    }
+                }
+                thinking_blocks.push(block);
+            }
+            StreamEvent::TextDelta(delta) => {
+                turn_text.push_str(&delta);
+                // A covered turn streams nothing: the verdict comes first (spec 4.2). `final` and `summary` never stream (O5).
+                if !covered && narrated {
+                    deps.outbound.send_chunk(&ctx.turn_id.0, &delta).await?;
+                }
+            }
+            StreamEvent::ToolCall {
+                id,
+                name,
+                arguments,
+            } => {
+                // D6: the rationale leaves the arguments here, before history, validation, guards, the digest or dispatch see
+                // them. Stripped even when injection is off, unless the tool's own schema declares the name.
+                let mut arguments = arguments;
+                let declares = visible.iter().find(|t| t.name == name).is_some_and(|t| rationale::declares(&t.input_schema));
+                let rationale = rationale::strip(declares, &mut arguments);
+                tool_calls.push(ModelCall { id, name, arguments, rationale });
+            }
+            StreamEvent::End {
+                stop_reason: reason,
+            } => {
+                model_scope.stop_reason(&reason);
+                stop_reason = Some(reason);
+            }
+            StreamEvent::Usage {
+                input_tokens,
+                output_tokens,
+            } => {
+                // Saturating, not wrapping: `prompt_tokens` is `i32` in
+                // the store (spec T1), and a `u32` input_tokens count
+                // above `i32::MAX` must clamp rather than go negative.
+                measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
+                call_usage.set(input_tokens, output_tokens);
+                model_scope.usage(input_tokens, output_tokens);
+            }
+        }
+    }
+    drop(call_usage);
+    drop(model_scope);
+    Ok(StreamedReply { turn_text, tool_calls, measured, stop_reason, thinking_blocks })
+}
+
+/// The assistant row's content: thinking blocks first, then the text block (only if the model said something), then one `tool_use`
+/// block per call.
+fn assistant_content(thinking_blocks: Vec<serde_json::Value>, turn_text: &str, tool_calls: &[ModelCall]) -> serde_json::Value {
+    // Anthropic's real content-block array for an assistant turn (Task
+    // 10 fix, same reasoning as the user message above): a `text`
+    // block (only if the model actually said something) followed by
+    // one `tool_use` block per call, never the ad-hoc
+    // `{"text":..., "tool_calls":[...]}` object this used to build --
+    // that shape is not valid `content` for a `role: "assistant"`
+    // message on the wire, and a real (or realistic fake) provider
+    // reading this back as history would see no text and no tool use
+    // at all.
+    let mut assistant_blocks: Vec<serde_json::Value> = thinking_blocks;
+    if !turn_text.is_empty() {
+        assistant_blocks.push(serde_json::json!({"type": "text", "text": turn_text}));
+    }
+    for ModelCall { id, name, arguments: args, .. } in tool_calls {
+        assistant_blocks.push(
+            serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": args}),
+        );
+}
+    serde_json::json!(assistant_blocks)
+}
+
+/// Stores one iteration's assistant row, holds its text back when the turn is covered by a reply guard, records it on the trail and
+/// pushes it onto the in-memory tail. Returns the row id.
+#[allow(clippy::too_many_arguments)]
+async fn persist_assistant_row(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    ctxw: &mut LoadedContext,
+    held_rows: &mut held::HeldRows,
+    covered: bool,
+    turn_text: &str,
+    full_content: serde_json::Value,
+    measured: Option<i32>,
+) -> anyhow::Result<i64> {
+    // A covered iteration that produced text persists its tool_use blocks only; the full row is held until the verdict
+    // (spec 4.4). The in-memory tail keeps the FULL content, so the model's own context in the turn is unaffected.
+    let held_text = covered && !turn_text.is_empty();
+    let stored_content = if held_text {
+        held::tool_use_only(&full_content)
+    } else {
+        full_content.clone()
+    };
+    let assistant_id = append_message(
+        &deps.pool,
+        ctx.conversation,
+        "assistant",
+        &stored_content,
+        measured,
+    )
+    .await?;
+    if held_text {
+        held_rows.push(assistant_id, full_content.clone());
+    }
+    // Pushed onto the in-memory tail with the row's real id and the
+    // measured usage that row was just persisted with -- `estimate`'s
+    // next call needs both: the id to know this row is a valid anchor
+    // (not measured against a now-stale, pre-compaction prompt), and
+    // the token count to use as that anchor.
+    trail.record(assistant_id);
+    ctxw.messages.push(StoredMessage {
+        id: assistant_id,
+        role: StoreRole::Assistant,
+        content: full_content,
+        prompt_tokens: measured,
+    });
+    Ok(assistant_id)
 }
