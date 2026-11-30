@@ -86,5 +86,18 @@ printf '%s\n' "$real/src/a.rs" "/elsewhere/c.rs" | ( source "$CI"; fmt_relative 
 [ "$rc" != 0 ]; check "fmt_relative fails for a path outside the root" $?
 grep -q "/elsewhere/c.rs" "$T/relerr"; check "fmt_relative names the path outside the root" $?
 
+# fmt_classify: exit 1 with paths and a clean stderr is "files differ"; an error on stderr, exit 1 with no path, or another
+# exit status is a failure (rustfmt prints no path at all when a file does not parse).
+classify() { ( source "$CI"; fmt_classify "$1" "$2" "$3" test ) > "$T/clout" 2>&1; }
+: > "$T/empty"; echo "$real/src/a.rs" > "$T/paths"
+printf 'error: this file contains an unclosed delimiter\nError writing files: failed to resolve mod `b`\n' > "$T/perr"
+classify 0 "$T/empty" "$T/empty"; check "fmt_classify: exit 0 is clean" $?
+classify 1 "$T/paths" "$T/empty"; check "fmt_classify: exit 1 with paths is differences, not an error" $?
+! classify 1 "$T/empty" "$T/perr"; check "fmt_classify: a parse error fails" $?
+grep -q 'unclosed delimiter' "$T/clout"; check "fmt_classify shows the error message" $?
+! classify 1 "$T/paths" "$T/perr"; check "fmt_classify: an error fails even with paths listed" $?
+! classify 1 "$T/empty" "$T/empty"; check "fmt_classify: exit 1 with no path and no message fails" $?
+! classify 101 "$T/empty" "$T/empty"; check "fmt_classify: another exit status fails" $?
+
 echo
 if [ "$FAILS" = 0 ]; then echo "ci_test: all ok"; else echo "ci_test: $FAILS FAILED"; exit 1; fi

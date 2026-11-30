@@ -113,15 +113,39 @@ fmt_relative() {
   return $rc
 }
 
-# Repo-relative, sorted, unique list of rustfmt-unclean files in both workspaces.
+# fmt_classify <exit status> <stdout file> <stderr file> <label>: whether one `cargo fmt --all -- --check -l` run is usable.
+# Observed (rustfmt 1.98.1, a scratch crate): clean -> exit 0, nothing printed; files differ -> exit 1, the paths on stdout,
+# stderr empty; a file that does not parse or a missing module -> exit 1, stdout EMPTY (the paths of the other unformatted
+# files are not printed either) and `error: ..` / `Error writing files: ..` on stderr. So exit 1 means "differences" only
+# with paths on stdout and no error on stderr; anything else fails, with stderr shown.
+fmt_classify() {
+  local rc="$1" out="$2" err="$3" label="$4"
+  if grep -qi 'error' "$err"; then
+    echo "fmt: ERROR: cargo fmt failed in $label (exit $rc):"; sed 's/^/  /' "$err"; return 1
+  fi
+  case "$rc" in
+    0) return 0 ;;
+    1) if [ -s "$out" ]; then return 0; fi
+       echo "fmt: ERROR: cargo fmt exited 1 in $label but listed no file:"; sed 's/^/  /' "$err"; return 1 ;;
+    *) echo "fmt: ERROR: cargo fmt exited $rc in $label:"; sed 's/^/  /' "$err"; return 1 ;;
+  esac
+}
+
+# Repo-relative, sorted, unique list of rustfmt-unclean files in both workspaces. Fails (after printing why) when either
+# cargo fmt run errored, so a parse error never counts as clean.
 fmt_unclean() {
-  local raw rc=0; raw="$(mktemp)"
-  {
-    cargo fmt --all -- --check -l 2>/dev/null || true
-    (cd e2e && cargo fmt --all -- --check -l 2>/dev/null || true)
-  } > "$raw"
-  fmt_relative "$ROOT" < "$raw" | LC_ALL=C sort -u || rc=1
-  rm -f "$raw"
+  local d out err all rc=0 frc
+  out="$(mktemp)"; err="$(mktemp)"; all="$(mktemp)"
+  for d in . e2e; do
+    frc=0
+    (cd "$d" && cargo fmt --all -- --check -l) > "$out" 2> "$err" || frc=$?
+    fmt_classify "$frc" "$out" "$err" "$( [ "$d" = . ] && echo 'the root workspace' || echo "$d/")" >&2 || rc=1
+    cat "$out" >> "$all"
+  done
+  if [ "$rc" = 0 ]; then
+    fmt_relative "$ROOT" < "$all" | LC_ALL=C sort -u || rc=1
+  fi
+  rm -f "$out" "$err" "$all"
   return $rc
 }
 
