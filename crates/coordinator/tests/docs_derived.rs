@@ -72,10 +72,17 @@ const KNOWN_UNDOCUMENTED_CLI: &[&str] = &[
 /// Fewer than this many subcommand paths means the help walk stopped finding them (129 on 2026-11-29).
 const CLI_PATH_FLOOR: usize = 120;
 
+/// `kubeclaw-admin <path> --help`. The child's environment pins clap's output (no colour, no terminal-width wrapping that
+/// depends on the caller's terminal), so the parse below sees the same text on every host.
 fn admin_help(path: &[String]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_kubeclaw-admin"))
         .args(path)
         .arg("--help")
+        .env("NO_COLOR", "1")
+        .env("CLICOLOR", "0")
+        .env_remove("CLICOLOR_FORCE")
+        .env("COLUMNS", "100")
+        .env("TERM", "dumb")
         .output()
         .unwrap_or_else(|e| panic!("running kubeclaw-admin {} --help: {e}", path.join(" ")));
     assert!(
