@@ -65,7 +65,7 @@ fn install_changelog_and_state_record_the_feature() {
         &read_norm("docs/PROJECT-STATE.md"),
         &[
             "### From tool-call rationale, `docs/specs/2026-11-21-v2-tool-call-rationale.md`",
-            "`feat/tool-rationale`, NOT merged",
+            "`feat/tool-rationale` (merged to `main` 2026-11-21 at `66c0ac20`",
             "The rationale is untrusted model text",
             "migration `0071_tool_call_rationale.sql`",
         ],

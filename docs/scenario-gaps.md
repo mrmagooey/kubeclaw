@@ -1,6 +1,7 @@
 # Scenario gap analysis
 
 **Date:** 2026-10-30. **Tree:** `v2` @ `ab2faf76`. **Scenarios:** `docs/scenarios.md` #1-#10.
+**Status update 2026-11-30:** see "Status after phase 1 and phase 2" below; the analysis itself is unchanged history.
 
 One read-only Sonnet subagent traced each scenario through the code and docs. Nothing was built or run, so
 "supported" below means implemented and documented, not runtime-verified. The email analysis (#6) was done from specs
@@ -25,6 +26,52 @@ a third party builds on KubeClaw's interfaces (reference adapters are vehicles, 
 | 8 | nmap scan | Partial | No argument-aware authorization ✔ (high) |
 | 9 | Failure notification | Model-only | No typed tool-failure event on the channel protocol ✔ (high) |
 | 10 | Register an MCP server | Supported for in-cluster HTTP | No OAuth for remote MCP; no stdio (tool-surface control: done, capability `tools`) (medium) |
+
+## Status after phase 1 and phase 2 (2026-11-30)
+
+The analysis above is dated 2026-10-30 and is kept as written. This section records where each scenario stands now, on branch
+`docs/phase2` (on top of `programme/arch-review`; phase-1 cycles 1-8 are merged there, **not to `main`**). Statuses are
+**present** (implemented and documented), **partial** (a documented limit or missing piece) or **absent** (not built). Like the
+analysis, they are from code and docs, not a fresh run, except where the evidence names a gate test.
+
+Phase 1 changed these things that touch the scenarios: runtime visibility (metrics, `/readyz`, pool sizing, loop liveness), central
+admin authorization, retention of operational rows, a Postgres backup and restore component, durable turn rows with restart
+recovery, and the store and module refactors (no behaviour change). Phase 2 changed documentation only: root README with the
+ecosystem table, INSTALL (quick start, sizing, HA, uninstall, keyring rotation, backup), ADMIN-API field lists and 409 table, author
+guide manifest references, and derived doc tests with no undocumented CLI path or manifest field.
+
+### The ten scenarios
+
+| # | Scenario | Status | Evidence and what changed since 2026-10-30 |
+|---|---|---|---|
+| 1 | Web chat, username/password | present | OIDC web adapter, or the `kc-http-channel` adapter's local users mode (README ecosystem table; adapter-side, so core still has no local-session verification scheme and local accounts still sign in only to the admin API). The end-to-end recipe is the `kubeclaw-local` scripts and INSTALL "Quick start". |
+| 2 | Remember across sessions | present | A memory-style capability (`kubeclaw-capability-rag`, README table) with `on_turn_pre`, `on_principal_erased` and the opt-in `conversation_kind` claim. Still open: a user-initiated "forget me" (erase is operator-only, see ADMIN-API user erase). |
+| 3 | Web search with subagents | present | `kubeclaw/run_agent`, `kubeclaw/start_agent`, `kubeclaw/join_tasks`, operator profiles, capability-started runs through `POST /v1/agent-runs` (PROJECT-STATE subagent rows, merged to `main`). New on the integration branch: a restart ends an interrupted foreground turn with `coordinator_restarted` instead of losing it, and background runs resume by lease (durable turns; INSTALL "High availability and restarts"). One coordinator replica is still assumed (risks 111, 169). |
+| 4 | PDF summary | present | Unchanged: native up to 5 MiB within the budget, a by-handle `on_attachment` capability above; retained derived text (`hook_config.retain`). The model still cannot route an earlier large attachment to a by-handle capability. |
+| 5 | Safety review hook | present | `on_turn_reply` with `scope: "all"` mandatory coverage and `include_rich`; unchanged. Service-mode `/mcp` stays unguarded. |
+| 6 | Send an email | partial | Through HTTP mail APIs with broker-stamped keys and approvals. Still absent: SMTP AUTH credential injection, OAuth for per-user mailboxes, an enforced recipient restriction beyond what a `kubeclaw.on_tool_call` guard can do. |
+| 7 | Connecting via Signal | present | The adapter is built out of tree (`kubeclaw-channel-signal`, README table) over `adapter_attested`; retractions, acks and group handling are in. Still no inbound edit or disappearing-timer event. |
+| 8 | nmap scan | partial | Tool arguments now reach a `kubeclaw.on_tool_call` guard (cross-cutting #1, delivered), so a guard can refuse out-of-scope targets; the operator still writes that guard and the NetworkPolicy `ipBlock`, `NET_RAW` needs a privileged or exempt namespace, and there are no partial results. |
+| 9 | Failure notification | present | Typed tool failures (`OutboundEnd.tool_failures` behind `Features.tool_events`), hook notices, and on the integration branch metrics, `/readyz` and loop-liveness gauges for operators (INSTALL "Metrics"). Still open: the circuit-breaker outage is visible to operators, not to the user; background failure wording is an LLM turn. |
+| 10 | Register an MCP server | partial | In-cluster streamable HTTP, tools only, per-tool grants, health probe, tool-surface control (capability `tools`). Still absent: OAuth for remote MCP servers, a stdio transport, per-user upstream identity for unmodified servers. |
+
+### Capabilities the programme calls scenarios (not in `docs/scenarios.md`; phase 3 works on them)
+
+These are not in `docs/scenarios.md` and have no per-scenario analysis above. The statuses below are today's, from the code and docs.
+Nothing here says phase 3 has begun or what it will deliver.
+
+| Scenario | Status | Evidence today |
+|---|---|---|
+| Single-user self-host first run | partial | INSTALL "Quick start" (eight steps) and `kubeclaw-local` (minikube, core, rag, kc-web in local mode) work, but the path needs a registry, kustomize with `replacements:`, three hand-made Secrets and manual admin seeding; there is no single command. |
+| Team token and cost accounting, budgets | partial | Quotas count calls and per-kind buckets (risk 115), including `agent_run`; there is no token or money accounting per user or team, and no budget that stops spending. Per-turn LLM and pool metrics exist (INSTALL "Metrics"), not per-principal. |
+| Long-running autonomy across restarts | partial | Schedules, background tasks, background agent runs (resumed by lease) and durable `turn` rows with `turn_recovery` (a queued inbound turn resumes; a running turn, scheduled firing or follow-up ends `interrupted` and is not re-run; tools never re-run). One coordinator replica; no checkpointing inside a turn. |
+| Data governance | partial | Retention loop for operational rows (audit, outbox, task results, agent runs, turns, blobs; only outbox defaults on, 30 days); `DeleteConversation`; operator user erase with `on_principal_erased`; Postgres backup and restore (INSTALL "Backup and restore"). Absent: a retention policy for conversations (risk 33), an audit export, user self-erasure, and a post-restore sweep hold (after restoring an older dump the volume sweep deletes PVCs created since). |
+| Extension ecosystem (release tags, SDK) | partial | Guides, conformance harness, `reference/` vehicles and the README ecosystem table; `scripts/release.sh` and `CHANGELOG.md` exist. No release is tagged or published (guide section 17), and there is no SDK beyond the `kubeclaw-proto` crate. |
+| External run-agent API | partial | A capability can start a run through the gateway (`POST /v1/agent-runs`, capability author guide 5q); the admin API lists and reads runs (`GET /admin/agent-runs`). Absent: a public API for an external (non-capability) client to start and follow a run. |
+| Multiple LLM providers with routing and fallback | absent | One provider implementation (`crates/coordinator/src/llm/anthropic.rs`) through the broker's `anthropic` entry; per-profile model names and context windows exist (`KUBECLAW_MODEL_CONTEXT_WINDOWS`), but no second provider, routing or fallback. |
+| Multi-tenancy | absent | One organization per install: one Postgres, one namespace, one set of roles. Users, roles and grants isolate principals, not tenants. |
+| OAuth credential kind in the broker | absent | Cross-cutting #4 stands: catalog credentials are static secrets (file, Kubernetes or Vault backends); no connect or refresh flow. |
+| Voice and audio | partial | Adapters may attach `audio/*` (accepted by the coordinator, forwarded to a capability); there is no speech-to-text in core, only the out-of-tree `kubeclaw-capability-transcription` (README table), and no speech output. |
 
 ## Cross-cutting interface gaps
 
