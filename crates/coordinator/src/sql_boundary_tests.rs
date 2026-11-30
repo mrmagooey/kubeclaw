@@ -405,10 +405,7 @@ fn attribute_at(toks: &[(Tok, usize)], k: usize) -> (bool, usize) {
         // Unclosed `[`: treat as a non-test item rather than consuming the tail.
         return (false, k + 1);
     }
-    let body: Vec<&Tok> = toks[start..j]
-        .iter()
-        .map(|t| &t.0)
-        .collect();
+    let body: Vec<&Tok> = toks[start..j].iter().map(|t| &t.0).collect();
     let is_test = body
         == [
             &Tok::Punct("[".into()),
