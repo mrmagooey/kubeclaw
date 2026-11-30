@@ -74,5 +74,17 @@ for f in fmt-baseline.txt clippy-baseline.txt; do
   grep -q 'only ever shrink' "$ROOT/scripts/$f"; check "$f says it should only shrink" $?
 done
 
+# fmt_relative: cargo fmt prints canonical paths; ROOT reached through a symlink must still keep them (and a path outside
+# the root must fail, not vanish). Sourced in a subshell: ci.sh defines its functions and returns before the dispatch.
+mkdir -p "$T/real/src"; ln -s "$T/real" "$T/link"
+real="$(cd "$T/real" && pwd -P)"
+printf '%s\n' "$real/src/a.rs" "$real/b.rs" > "$T/canon"
+( source "$CI"; fmt_relative "$T/link" ) < "$T/canon" > "$T/rel" 2> "$T/relerr"; rc=$?
+[ "$rc" = 0 ]; check "fmt_relative with a symlinked root exits 0 (exit $rc)" $?
+[ "$(cat "$T/rel")" = "$(printf 'src/a.rs\nb.rs')" ]; check "fmt_relative with a symlinked root keeps every canonical path" $?
+printf '%s\n' "$real/src/a.rs" "/elsewhere/c.rs" | ( source "$CI"; fmt_relative "$T/link" ) > "$T/rel" 2> "$T/relerr"; rc=$?
+[ "$rc" != 0 ]; check "fmt_relative fails for a path outside the root" $?
+grep -q "/elsewhere/c.rs" "$T/relerr"; check "fmt_relative names the path outside the root" $?
+
 echo
 if [ "$FAILS" = 0 ]; then echo "ci_test: all ok"; else echo "ci_test: $FAILS FAILED"; exit 1; fi

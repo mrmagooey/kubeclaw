@@ -18,7 +18,8 @@
 # of target/ size); incremental compilation is pointless on a cold CI checkout and costs disk.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# The physical path (`pwd -P`): cargo prints canonical paths, so a logical ROOT reached through a symlink would match none of them.
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 
 export CARGO_PROFILE_DEV_DEBUG=0
@@ -94,19 +95,45 @@ job_test_coordinator_it() {
 }
 
 # ---------------------------------------------------------------- lint
+# fmt_relative <root>: stdin is the path list `cargo fmt -- --check -l` printed (canonical, absolute paths); stdout the same
+# paths relative to <root>. <root> is canonicalised first (it may be reached through a symlink). A path that is not under
+# <root> is an error (reported on stderr, exit 1), never silently dropped: dropping it would make the file count as clean.
+fmt_relative() {
+  local root line rc=0
+  root="$(cd "$1" && pwd -P)" || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    [ -n "$line" ] || continue
+    if [[ "$line" == "$root/"* ]]; then
+      printf '%s\n' "${line#"$root/"}"
+    else
+      echo "fmt: ERROR: cargo fmt printed a path outside the repository root $root: $line" >&2
+      rc=1
+    fi
+  done
+  return $rc
+}
+
 # Repo-relative, sorted, unique list of rustfmt-unclean files in both workspaces.
 fmt_unclean() {
+  local raw rc=0; raw="$(mktemp)"
   {
     cargo fmt --all -- --check -l 2>/dev/null || true
     (cd e2e && cargo fmt --all -- --check -l 2>/dev/null || true)
-  } | sed -n "s|^$ROOT/||p" | LC_ALL=C sort -u
+  } > "$raw"
+  fmt_relative "$ROOT" < "$raw" | LC_ALL=C sort -u || rc=1
+  rm -f "$raw"
+  return $rc
 }
 
 baseline_lines() { grep -v '^[[:space:]]*#' "$1" | grep -v '^[[:space:]]*$' || true; }
 
 lint_fmt() { # lint_fmt <update 0|1>
   echo "+ cargo fmt --all -- --check -l   (root and e2e/ workspaces)" >&2
-  local cur; cur="$(mktemp)"; fmt_unclean > "$cur"
+  local cur; cur="$(mktemp)"
+  if ! fmt_unclean > "$cur"; then
+    echo "fmt: ERROR: the list of unformatted files could not be computed (see above); the ratchet was not checked"
+    rm -f "$cur"; return 1
+  fi
   if [ "$1" = 1 ]; then
     {
       echo "# Files that are not rustfmt-clean (cargo fmt --all -- --check -l, root and e2e/ workspaces), one repo-relative path per line."
@@ -273,6 +300,8 @@ job_backup_scripts() {
 }
 
 # ---------------------------------------------------------------- dispatch
+# Sourced (scripts/tests/ci_test.sh does, in a subshell, to test the helper functions without cargo): define, do not run.
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
 [ $# -ge 1 ] || { usage >&2; exit 2; }
 job="$1"; shift
 case "$job" in
