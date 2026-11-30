@@ -277,8 +277,7 @@ impl SessionStore {
     /// created, so a DB outage refuses login rather than issuing a session
     /// with no verifiable `issued_at`.
     async fn issue(&self, pool: &sqlx::PgPool, principal: PrincipalId) -> anyhow::Result<String> {
-        let issued_at: chrono::DateTime<chrono::Utc> =
-            sqlx::query_scalar("SELECT now()").fetch_one(pool).await?;
+        let issued_at: chrono::DateTime<chrono::Utc> = kubeclaw_store::db::now(pool).await?;
 
         Ok(self.insert(principal, issued_at, SESSION_TTL).await)
     }
