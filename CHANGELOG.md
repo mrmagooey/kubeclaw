@@ -7,6 +7,9 @@ All notable changes to the KubeClaw channel contract (`kubeclaw-proto`) and conf
 ## [Unreleased]
 
 ### Added
+- Store boundary (`docs/specs/2026-11-30-v2-store-boundary.md`; no migration, no proto change, no behaviour change)
+  - Every production SQL statement of `kubeclaw-coordinator` and `kubeclaw-policy` now lives in `kubeclaw-store` (113 sites in 43 files moved verbatim: same SQL text, bind order and error mapping). New store modules `quota`, `authz_grants`, `fixture` and `db`; user lookups in `rbac`, channel and manifest reads in `registry`. Two mixed transactions (the parked-notice claim and the background agent-run finish) stay owned by the coordinator and call store functions on its connection.
+  - The guard `production_sql_lives_in_the_store` (`crates/coordinator/src/sql_boundary_tests.rs`) fails on any SQL literal or `sqlx::query*` call in non-test coordinator code; the rule is written down in `crates/store/src/lib.rs`.
 - CI configuration and doc-test rework (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md`; no migration, no proto change; `docs/DOC-TESTS.md`, INSTALL "Development and CI")
   - `scripts/ci.sh <job>` is the single entry point (`--list` names the jobs): `lint` (formatting and clippy ratchets against `scripts/fmt-baseline.txt` and `scripts/clippy-baseline.txt`, failing only when a file or lint gets worse; `lint --update` rewrites them), `test-core`, `test-coordinator-lib`, `test-coordinator-it <k>/<n>`, `docs`, `backup-scripts`. It trims debug info and incremental builds for its own runs only.
   - `.github/workflows/ci.yml` calls one `ci.sh` line per job on pushes to main and on pull requests; `.github/workflows/e2e.yml` (manual) brings up one minikube cluster and runs the smoke tier. **Neither has run on a hosted runner yet**, and it is not known whether the Forgejo server has runners; every job passes locally.
