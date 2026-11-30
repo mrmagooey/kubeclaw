@@ -111,3 +111,54 @@ What the first runs found:
 - Baselines: 542 files not rustfmt-clean (`scripts/fmt-baseline.txt`); 37 clippy lints, 374 warnings (`scripts/clippy-baseline.txt`; both workspaces, de-duplicated
   per lint, file, line, column and message, a macro from outside the repository counted at its call site).
 - Not verified: no hosted runner, no Forgejo runner, `actionlint` not installed here.
+
+### 4.4 Review fixes
+
+Each is one commit on this branch; none weakens a doc-test assertion or a gate check.
+
+1. Formatting ratchet from a symlinked checkout: `ROOT` is now `pwd -P` (cargo prints canonical paths, so the logical path
+   stripped nothing and every file looked clean). The strip is `fmt_relative`, which canonicalises its root and fails for
+   any path not under it; `ci_test.sh` tests it with a symlinked root (ci.sh can be sourced: it defines and returns before the
+   dispatch).
+2. rustfmt errors: `cargo fmt --all -- --check -l` exits 1 for differences (paths on stdout, stderr empty) and also for a
+   file that does not parse or a missing module; then it prints NO path at all and `error: ..` / `Error writing files: ..` on
+   stderr (observed on a scratch crate). `fmt_classify` accepts exit 0, or exit 1 with paths and no error line; anything else
+   fails the job and shows stderr.
+3. `lint --update` writes both baselines or neither: refused when cargo fmt or cargo clippy failed in either workspace or
+   clippy reports compile errors; each baseline goes to a temp file in its directory and is moved into place at the end. An
+   EXIT trap removes ci.sh's temp files (INT and TERM exit through it). `LC_ALL=C` is scoped to `sort`/`comm`, not exported.
+4. The committed `scripts/__pycache__/*.pyc` is gone; `__pycache__/` and `*.pyc` are ignored; the extractor sets
+   `sys.dont_write_bytecode` and its usage says `python3 -B`.
+5. `e2e.yml` sets the minikube node to `KUBECLAW_E2E_MEMORY` 6144 MiB / `KUBECLAW_E2E_CPUS` 2 (harness defaults 8192 / 4),
+   overridable by repository variables of the same names; the runner-size assumption is in its header. Still UNVERIFIED.
+6. `CARGO_BUILD_JOBS: 2` on `test-coordinator-lib` and the `test-coordinator-it` matrix (largest process 2.8-3.9 GB); other
+   jobs keep 4.
+7. `Swatinem/rust-cache` only on `lint` and `docs`, with `save-if` on main (four ~4.3 GB shard caches plus the rest would
+   exceed a 10 GB repository cache cap). This replaces the "every job under 5 GB" rule of 4.3.
+8. The coordinator `docs_*` files run in the `docs` job only; the shards partition the other integration test files
+   (`ci_test.sh`: shards + docs stems == all files, disjoint).
+9. `docs_derived.rs` walks each manifest schema at every depth through `properties`, `items`, `oneOf`/`anyOf`/`allOf`,
+   `additionalProperties` object schemas and local `$ref`s. Notation: `parent.child`; items and branches are transparent;
+   a map's free key is `*` (`hook_config.*.budget_secs`).
+10. A nested field counts as mentioned when its dotted path is in backticks anywhere (`*` matches one segment), or the child
+    is in backticks in the same Markdown section (between headings of any level, fences excluded) as a backticked mention
+    of the parent. Unit-tested.
+11. The `kubeclaw-admin --help` children run with `NO_COLOR=1`, `CLICOLOR=0`, no `CLICOLOR_FORCE`, `COLUMNS=100`,
+    `TERM=dumb`.
+12. `ci_workflows.rs`: every `uses:` names `v<major>` or `v<major>.<minor>.<patch>`, except `dtolnay/rust-toolchain@stable`
+    with `with.toolchain` equal to rust-toolchain.toml's channel; `azure/setup-kubectl` passes an explicit `version`
+    (`v1.31.4`, a stable release from December 2024, chosen offline).
+13. `support_docs` prints a forbidden needle longer than 120 characters as its first 120 characters and `…` inside its
+    context when the window exceeds the cap; CHANGELOG names the four helper files in three crates; the channel-irc comment
+    indent is restored.
+14. The shared `assert_absent` fails on an empty needle again (the private copies did); `docs_support_selftest.rs` now has
+    16 tests.
+
+`KNOWN_UNDOCUMENTED_MANIFEST_FIELDS` grew (the docs phase's work list), from 19 to 32 entries:
+- from the deeper walk (9): `manifest-channel.schema.json` `verification_config.guards.require_absent`,
+  `verification_config.guards.require_equals`, `verification_config.guards.require_equals.pointer`,
+  `verification_config.guards.require_equals.value`, `verification_config.guards.require_present`,
+  `verification_config.identity.namespace_pointer`, `verification_config.identity.subject_pointer`;
+  `manifest-tool.schema.json` `identity_claims.groups.prefixes`, `identity_claims.groups.sources`.
+- from the section rule (10): `manifest-capability.schema.json` `upstream.credential`; `manifest-sandbox.schema.json`
+  `commands.allow`, `run_as.uid`; `manifest-tool.schema.json` `run_as.uid`.
