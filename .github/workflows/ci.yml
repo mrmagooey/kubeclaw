@@ -16,6 +16,8 @@
 #   lint 2 min, 1.0 GB target, 2.7 GB largest process | test-core 6 min, 6.7 GB, 2.8 GB | test-coordinator-lib 1.6 min, 1.6 GB, 3.9 GB
 #   test-coordinator-it 3-5 min per shard, 4.2-4.5 GB, 2.8 GB | docs 1.5 min, 2.2 GB, 2.8 GB | backup-scripts 1.2 min, no target.
 # The full table is in docs/specs/2026-11-29-v2-ci-and-doc-tests.md 4.3; without the trimmed profile one shard's target was 23 GB.
+# Memory: test-coordinator-lib and the test-coordinator-it shards set CARGO_BUILD_JOBS=2 (their largest single process, a test
+# binary's link, measured 2.8-3.9 GB; two concurrent links stay under a 7 GB runner); every other job keeps scripts/ci.sh's default 4.
 # All of them fit a standard runner (about 14 GB free disk, 7 GB memory) on those numbers, so none needs a large runner. A job that
 # did not fit would be written with `if: vars.CI_LARGE_RUNNER != ''` and `runs-on: ${{ vars.CI_LARGE_RUNNER }}`: it is then skipped
 # (not red) until the repository variable CI_LARGE_RUNNER names a larger runner. Swatinem/rust-cache is used only where the measured
@@ -65,6 +67,8 @@ jobs:
   test-coordinator-lib:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -76,6 +80,8 @@ jobs:
   test-coordinator-it:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 2
     strategy:
       fail-fast: false
       matrix:

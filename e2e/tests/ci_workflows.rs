@@ -389,6 +389,31 @@ fn e2e_workflow_sizes_the_minikube_node_for_a_hosted_runner_and_lets_variables_o
 }
 
 #[test]
+fn the_coordinator_test_jobs_build_with_two_jobs_and_the_others_with_the_ci_sh_default() {
+    // The coordinator's test binaries link at 2.8-3.9 GB each; two at once fit a 7 GB runner, four would not.
+    let doc = parse(".github/workflows/ci.yml");
+    for (name, job) in jobs(&doc) {
+        let v = get(job, "env").and_then(|e| get(e, "CARGO_BUILD_JOBS"));
+        let n = v.map(|v| {
+            v.as_u64()
+                .unwrap_or_else(|| panic!("job {name}: CARGO_BUILD_JOBS must be an integer, got {v:?}"))
+        });
+        if name == "test-coordinator-lib" || name == "test-coordinator-it" {
+            assert_eq!(n, Some(2), "job {name} must set CARGO_BUILD_JOBS: 2");
+        } else {
+            assert!(
+                n.is_none_or(|n| n == 4),
+                "job {name}: CARGO_BUILD_JOBS stays at scripts/ci.sh's default 4"
+            );
+        }
+    }
+    assert!(
+        read("scripts/ci.sh").contains(r#"export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}""#),
+        "scripts/ci.sh's default build jobs changed"
+    );
+}
+
+#[test]
 fn the_installed_toolchain_is_the_one_rust_toolchain_toml_pins() {
     let pinned = read("rust-toolchain.toml");
     let channel = pinned
