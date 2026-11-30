@@ -88,7 +88,16 @@ crates/coordinator/src/identity_link.rs
 crates/coordinator/src/jobs/disabled.rs
 crates/coordinator/src/jobs/exec_template.rs
 crates/coordinator/src/jobs/fake.rs
-crates/coordinator/src/jobs/k8s.rs
+crates/coordinator/src/jobs/k8s/background.rs
+crates/coordinator/src/jobs/k8s/egress.rs
+crates/coordinator/src/jobs/k8s/env.rs
+crates/coordinator/src/jobs/k8s/exit.rs
+crates/coordinator/src/jobs/k8s/foreground.rs
+crates/coordinator/src/jobs/k8s/mod.rs
+crates/coordinator/src/jobs/k8s/probe.rs
+crates/coordinator/src/jobs/k8s/spec.rs
+crates/coordinator/src/jobs/k8s/volumes.rs
+crates/coordinator/src/jobs/k8s/warm.rs
 crates/coordinator/src/jobs/mod.rs
 crates/coordinator/src/lib.rs
 crates/coordinator/src/lifecycle.rs

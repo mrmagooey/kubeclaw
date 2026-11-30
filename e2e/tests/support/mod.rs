@@ -668,7 +668,7 @@ pub fn job_names() -> Result<Vec<String>> {
 
 /// The `spec.template.spec.containers[0].image` a named Job was created
 /// with -- set at CREATE time, before any pull is attempted
-/// (`K8sJobRunner::run`, crates/coordinator/src/jobs/k8s.rs), so this is
+/// (`K8sJobRunner::run`, crates/coordinator/src/jobs/k8s/), so this is
 /// safe to read the instant the Job appears in `job_names()`, regardless
 /// of whether it ever successfully pulls or runs.
 pub fn job_image(name: &str) -> Result<String> {

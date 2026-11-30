@@ -341,7 +341,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Mechanism | Location |
 |---|---|
 | Turn loop | `crates/coordinator/src/turn/mod.rs` |
-| Command-template tools: the `exec` template (registration validation and call-time rendering) `crates/coordinator/src/jobs/exec_template.rs`, the install init container and spec feed `jobs/k8s.rs`, the static executor `crates/exec`, the e2e fixture `reference/echo-args`; spec `docs/specs/2026-11-26-v2-exec-templates.md`, migration `0081` | `crates/coordinator/src/jobs/exec_template.rs`, `crates/exec` |
+| Command-template tools: the `exec` template (registration validation and call-time rendering) `crates/coordinator/src/jobs/exec_template.rs`, the install init container and spec feed `jobs/k8s/`, the static executor `crates/exec`, the e2e fixture `reference/echo-args`; spec `docs/specs/2026-11-26-v2-exec-templates.md`, migration `0081` | `crates/coordinator/src/jobs/exec_template.rs`, `crates/exec` |
 | Subagents: run loop, admission, offering, result framing, metrics (`turn/agent/{mod,run,run_metrics}.rs`); background runs: the agent pass in the task tick, lease recovery, watcher (`task/agent.rs`); profiles and runs (`agent_profile`, `agent_run`, `create_task` `agent` arm) | `crates/coordinator/src/turn/agent/`, `crates/coordinator/src/task/agent.rs`, `crates/coordinator/src/admin/agent_routes.rs`, `crates/store/src/agent_run.rs`, `crates/store/src/task.rs`, `crates/store/migrations/0072_agent.sql` |
 | Attachment handles (`att_` + 12 hex, `read_attachment`/`list_attachments`, gateway `GET /v1/attachments/:handle`) | `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/attachment_tools.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Retained attachment text (`message_attachment.retained`, `hook_config.retain`, `_meta["kubeclaw/retain"]`, `read_attachment` text reads) | `crates/store/src/attachment.rs`, `crates/store/src/attachment_handle.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/turn/attachment_tools.rs` |
@@ -355,7 +355,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Large attachments (upload tier, `by_handle`, pending registry, consume flag) | `crates/coordinator/src/blob.rs`, `crates/coordinator/src/turn/live.rs`, `crates/coordinator/src/turn/hooks.rs`, `crates/coordinator/src/gateway/attachments.rs` |
 | Turn origination (scheduled turns) | `crates/coordinator/src/schedule/mod.rs` |
 | Quota (token bucket) | `crates/coordinator/src/quota.rs` |
-| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s.rs` |
+| Job runner (T3 sandbox) | `crates/coordinator/src/jobs/k8s/` |
 | MCP capability client | `crates/coordinator/src/capability/` |
 | Local + OIDC auth | `crates/coordinator/src/auth/` |
 | Admin REST | `crates/coordinator/src/admin/` |
@@ -367,7 +367,7 @@ re-authorize then dispatch (MCP call or Kubernetes Job) → 10 stream, run
 | Attachment ownership check + prompt resolution (image block / historical placeholder / render cap) | `crates/coordinator/src/turn/mod.rs` (`AttachmentNotOwned`/`AttachmentGone`), `crates/coordinator/src/turn/context.rs` |
 | Tool output rules: engine (snapshot, validation, scan, metrics), hit audit | `crates/coordinator/src/output_rules/`, `crates/store/src/tool_output_rule.rs` |
 | Tool output rules at every result path: foreground `finish_call` and the one task-result wrapper (`store_result`: capability, Job and agent completions, previews); admin API and CLI | `crates/coordinator/src/turn/mod.rs`, `crates/coordinator/src/task/store_result.rs`, `crates/coordinator/src/admin/tool_output_rule_routes.rs`, `crates/coordinator/src/bin/kubeclaw-admin.rs` |
-| Foreground tool Job log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, `tool output too large`, a failed log read fails the call) | `crates/coordinator/src/jobs/k8s.rs`, `crates/coordinator/src/config.rs` |
+| Foreground tool Job log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, `tool output too large`, a failed log read fails the call) | `crates/coordinator/src/jobs/k8s/`, `crates/coordinator/src/config.rs` |
 
 ---
 
@@ -1469,7 +1469,7 @@ test and unit tests on `tool_job_failed`'s pure mapping, but left the
 `K8sJobRunner` call sites themselves mutation-untested (confirmed
 empirically: reverting any one of the four to a bare `?` passed every
 test that existed at the time). Round 1 closed that specific gap instead
-of just documenting it: `jobs/k8s.rs`'s own `#[cfg(test)]` module now
+of just documenting it: `jobs/k8s/`'s own test modules now
 builds a real `K8sJobRunner` over a fake, non-cluster `kube::Client`
 (`kube::Client::new(service, ns)`, kube 0.95, accepts any
 `tower::Service` — `tower`/`http`/`http-body-util` added as coordinator
@@ -1573,7 +1573,7 @@ against a real Conduit homeserver:
     module (R102).** Fix round 1 (R-G1-2) added real-`K8sJobRunner`-
     over-fake-apiserver tests for `resolve_base_url_envs`,
     `secrets.create`, `jobs.create`, and `wait_for_pod`'s failure points
-    (`crates/coordinator/src/jobs/k8s.rs`), but `attach_and_feed_stdin`'s
+    (`crates/coordinator/src/jobs/k8s/`), but `attach_and_feed_stdin`'s
     success path is a real WebSocket upgrade (`Api::attach`), not
     cheaply mockable over a plain `tower::Service`; it and
     `wait_for_exit_code` remain covered only by e2e, not by a
@@ -3114,7 +3114,7 @@ previously only `Range` entries got one, the same as `websocket::handle`
 and the tunnel path already did. See §4's new risk 101 for the one case
 (`Tunnel` + `credential_ref`) this still doesn't audit.
 
-**Coordinator half.** `crates/coordinator/src/jobs/k8s.rs`'s
+**Coordinator half.** `crates/coordinator/src/jobs/k8s/`'s
 main-container path now matches the workspace-prep path's error
 posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
 (fix round 1)" note above in §5j for the full account, including the new
@@ -3124,7 +3124,7 @@ posture — see the updated "`wait_for_pod`'s own error posture, UPDATED
 attachment's bytes before framing them. This changes no behaviour.
 
 Files touched: `crates/broker/src/{proxy.rs,websocket.rs}`,
-`crates/broker/tests/proxy.rs`, `crates/coordinator/src/{jobs/k8s.rs,
+`crates/broker/tests/proxy.rs`, `crates/coordinator/src/{jobs/k8s/,
 workspace_frame.rs,bin/kubeclaw-coordinator.rs}`,
 `crates/coordinator/tests/{attachments_turn.rs,unpack_workspace_cli.rs}`,
 `crates/coordinator/Cargo.toml` and `Cargo.lock` (the dev-deps `tower`,

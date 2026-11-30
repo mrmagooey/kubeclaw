@@ -71,7 +71,7 @@ pub struct DecodedAttachment {
 /// other way around).
 ///
 /// Takes borrowed `&str`/`&[u8]`, not owned `String`/`Vec<u8>` -- Task 2
-/// (gap/followups-g1b): the one real caller (`jobs::k8s::feed_workspace`)
+/// (gap/followups-g1b): the one real caller (`jobs::k8s::foreground::feed_workspace`)
 /// previously had to `.clone()` every attachment's `sha256`/`mime`/`bytes`
 /// just to build the `Vec<(String, String, Vec<u8>)>` this function's old
 /// signature demanded, on top of the copy this function already makes

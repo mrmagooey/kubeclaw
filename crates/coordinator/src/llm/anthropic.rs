@@ -52,7 +52,7 @@ pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
 ///
 /// Generous on purpose: a long reply from a real model legitimately streams
 /// for minutes, so this is a deadlock breaker, not a latency budget. It must
-/// stay comfortably above the tool-Job ceiling in `jobs/k8s.rs` for the same
+/// stay comfortably above the tool-Job ceiling in `jobs/k8s/` for the same
 /// reason -- expiring first would turn a slow-but-healthy tool result into a
 /// failed turn.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);

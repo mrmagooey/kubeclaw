@@ -147,7 +147,7 @@ rcgen = "0.13"
 # tokens with and publishes as a JWKS. Never a runtime dependency -- the
 # coordinator only ever *verifies* against keys an IdP publishes.
 rsa = "0.9"
-# Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s.rs's own
+# Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s/'s own
 # `#[cfg(test)]` module build a real `kube::Client` over a fake (non-
 # cluster) apiserver via `Client::new(service, ns)` (kube 0.95 accepts any
 # `tower::Service`), so `K8sJobRunner::attempt`/`run_and_collect` can be
@@ -161,5 +161,5 @@ tower = { version = "0.4", features = ["util"] }
 fake-llm = { path = "../../reference/fake-llm" }
 http = "1"
 http-body-util = "0.1"
-# jobs/k8s.rs stdin_delivery_tests: a fake attach websocket server (already locked via kube's `ws` feature).
+# jobs/k8s/foreground.rs stdin_delivery_tests: a fake attach websocket server (already locked via kube's `ws` feature).
 tokio-tungstenite = "0.24"

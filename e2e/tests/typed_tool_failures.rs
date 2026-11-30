@@ -17,7 +17,7 @@
 // follow-up case: the only background tool fixture (`tool-slow`) has no failing mode, and its deadline test is a timed_out/failed
 // race, so a deterministic failed-job `tool_error` follow-up is N/A on the cluster (pinned by the task integration tests).
 //
-// The runner case uses `badcred` (a declared credential the broker catalog lacks). In `jobs/k8s.rs` `attempt` that is NOT a
+// The runner case uses `badcred` (a declared credential the broker catalog lacks). In `jobs/k8s/` `attempt` that is NOT a
 // JobRunner `Err`: `resolved_envs` fails first and `tool_job_failed` returns `JobResult::Error{"the tool could not be run"}`
 // (unit-pinned by `resolve_base_url_envs_error_fails_only_this_tool_call`). The wire contract asserted here is identical
 // (`tool_unavailable`); the true runner-`Err` conversion is integration-pinned in Task 4.

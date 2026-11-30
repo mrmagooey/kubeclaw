@@ -91,7 +91,7 @@ reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel at
 reference/echo-args/* exec_templates
 crates/exec/* exec_templates sandbox_exec warm_sandboxes
 crates/coordinator/src/jobs/exec_template.rs exec_templates sandbox_exec warm_sandboxes
-crates/coordinator/src/jobs/k8s.rs exec_templates sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/jobs/k8s/* exec_templates sandbox_exec warm_sandboxes managed_volumes
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments

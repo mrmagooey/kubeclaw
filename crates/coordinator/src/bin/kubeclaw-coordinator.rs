@@ -159,7 +159,7 @@ async fn main() -> anyhow::Result<()> {
             // capability token "when it creates a tool Job, or a channel or
             // capability Deployment" -- but the coordinator does not create
             // channel/capability Deployments, operator-authored manifests do
-            // (verified: `KeyRing::mint` is called only from `jobs/k8s.rs`,
+            // (verified: `KeyRing::mint` is called only from `jobs/k8s/`,
             // for a tool Job it DOES create, and `llm/anthropic.rs`, for its
             // own outbound calls). Growing a Deployment controller to close
             // that gap is a much larger change nothing else needs yet, so
@@ -1693,7 +1693,7 @@ fn parse_register_tool(spec: &str) -> anyhow::Result<ParsedTool> {
 /// ONE credential (`vec![""]`), not as "zero credentials" (`vec![]`) --
 /// indistinguishable, to every downstream reader of `tool_manifest.
 /// credentials`, from a tool that genuinely declares a credential whose id
-/// happens to be empty. `resolve_base_url_envs` (jobs/k8s.rs) then looks
+/// happens to be empty. `resolve_base_url_envs` (jobs/k8s/) then looks
 /// up `""` in the broker catalog on every dispatch, finds no entry (no
 /// catalog id is ever empty), and bails -- turning every call to such a
 /// tool into an opaque turn_error. The real admin `PUT /tool` route can
@@ -2193,7 +2193,7 @@ mod tests {
     // GATE8 debug regression: an empty credential_id (`--register-tool
     // name:image:`, the "no credential" sentinel) must store zero
     // credentials, never `vec![""]` -- `resolve_base_url_envs`
-    // (jobs/k8s.rs) looks up every entry in `tool_manifest.credentials`
+    // (jobs/k8s/) looks up every entry in `tool_manifest.credentials`
     // against the broker catalog and bails if any id is absent, and no
     // catalog id is ever empty. Mutation that must make this fail:
     // `vec![credential_id.to_string()]` unconditionally (the pre-fix

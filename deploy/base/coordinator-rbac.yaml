@@ -25,7 +25,7 @@ rules:
     resources: ["pods/log"]
     verbs: ["get"]
   # Task 10 fix: this Role predates K8sJobRunner (crates/coordinator/src/
-  # jobs/k8s.rs) and was missing two permissions that code needs on every
+  # jobs/k8s/) and was missing two permissions that code needs on every
   # single tool call, not just some — a gap that could only ever surface by
   # actually running a real turn against a real cluster, which is exactly
   # what this task is the first to do.

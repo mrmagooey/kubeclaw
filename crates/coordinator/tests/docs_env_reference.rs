@@ -78,13 +78,13 @@ fn vars_in(src: &str) -> BTreeSet<String> {
                 .iter()
                 .map(|l| l.trim_start())
                 .find(|l| !l.starts_with("#[") && !l.starts_with("//"));
-            if next.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ")) {
+            if next.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ") || l.starts_with("pub(super) mod ")) {
                 // the `mod x {` line itself opens the block: fold it into the depth below
                 let mod_line = lines[i..]
                     .iter()
                     .position(|l| {
                         let l = l.trim_start();
-                        l.starts_with("mod ") || l.starts_with("pub mod ")
+                        l.starts_with("mod ") || l.starts_with("pub mod ") || l.starts_with("pub(super) mod ")
                     })
                     .unwrap();
                 i += mod_line;

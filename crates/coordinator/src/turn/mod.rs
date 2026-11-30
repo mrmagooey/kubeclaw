@@ -2483,7 +2483,7 @@ async fn dispatch_external_tool_call(
             // A `JobRunner` `Err` (an infrastructure failure, as opposed to a `JobResult::Error` / `Timeout`, both handled
             // below) fails ONLY this call: it is logged here (the one place the cause is still available; the channel and the
             // model see only the fixed text), and the batch and the turn go on (docs/specs/2026-10-30-v2-typed-tool-failures.md
-            // D8). The pre-Job bail sites in `jobs/k8s.rs` (gateway base-URL fold, egress mismatch, reserved env, keyring mint,
+            // D8). The pre-Job bail sites in `jobs/k8s/` (gateway base-URL fold, egress mismatch, reserved env, keyring mint,
             // credential ids, `build_job_spec`) return `Err` too and take this same path. A DB failure persisting a real result
             // elsewhere in the loop stays turn-ending and still uses `persist_synthetic_error_results`.
             // V4-V7: the tool's managed volumes are taken (leases, heartbeats) just before the Job; `held` releases them behind the release
