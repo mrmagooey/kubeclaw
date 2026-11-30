@@ -42,6 +42,8 @@ jobs:
         with:
           start: false
       - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
       - name: Bring up the e2e cluster
         run: e2e/cluster-up.sh
       - name: Smoke tier of the gate

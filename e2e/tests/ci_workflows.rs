@@ -1,7 +1,8 @@
 //! Cluster-free checks of `.github/workflows/ci.yml` and `e2e.yml` (docs/specs/2026-11-29-v2-ci-and-doc-tests.md C6).
 //! No runner exists here, so this only pins what can be pinned: both files parse; every ci.yml job is one `scripts/ci.sh <job>`
-//! line naming a job `scripts/ci.sh --list` accepts; the shard matrix agrees with the `/n` of the run line; every action carries
-//! a version; permissions are read-only; neither file claims a hosted run; e2e.yml is manual and marked unverified.
+//! line naming a job `scripts/ci.sh --list` accepts; the shard matrix agrees with the `/n` of the run line; every action is
+//! pinned to a version tag (or rust-toolchain@stable with the pinned toolchain), kubectl to an explicit version; permissions
+//! are read-only; neither file claims a hosted run; e2e.yml is manual and marked unverified.
 //! Needs only bash (for `scripts/ci.sh --list`), no cargo build and no cluster.
 use std::path::PathBuf;
 use std::process::Command;
@@ -246,21 +247,108 @@ fn collect_uses(v: &Value, out: &mut Vec<String>) {
     }
 }
 
+fn toolchain_channel() -> String {
+    read("rust-toolchain.toml")
+        .lines()
+        .find_map(|l| {
+            l.trim().strip_prefix("channel").map(|r| {
+                r.trim_start_matches([' ', '='])
+                    .trim_matches('"')
+                    .to_string()
+            })
+        })
+        .expect("channel in rust-toolchain.toml")
+}
+
+/// A version tag: `v<major>` or `v<major>.<minor>.<patch>`, digits only.
+fn is_version_tag(v: &str) -> bool {
+    let Some(rest) = v.strip_prefix('v') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('.').collect();
+    (parts.len() == 1 || parts.len() == 3)
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
 #[test]
-fn every_action_carries_a_version() {
+fn the_version_tag_rule_accepts_and_refuses_what_it_should() {
+    for ok in ["v4", "v2", "v0.0.19", "v1.31.4"] {
+        assert!(is_version_tag(ok), "{ok}");
+    }
+    for bad in [
+        "main",
+        "master",
+        "stable",
+        "",
+        "4",
+        "v",
+        "v4.1",
+        "v4.x",
+        "v1.2.3.4",
+        "v1.2.3-rc1",
+        "latest",
+        "abc123",
+    ] {
+        assert!(!is_version_tag(bad), "{bad}");
+    }
+}
+
+#[test]
+fn every_action_is_pinned_to_a_version_tag() {
+    let channel = toolchain_channel();
     for f in WORKFLOWS {
-        let mut uses = vec![];
-        collect_uses(&parse(f), &mut uses);
-        assert!(!uses.is_empty(), "{f}: no actions at all?");
-        for u in uses {
-            let (_, ver) = u
-                .split_once('@')
-                .unwrap_or_else(|| panic!("{f}: `uses: {u}` has no @version"));
-            assert!(
-                !ver.is_empty() && ver != "main" && ver != "master",
-                "{f}: `uses: {u}` must pin a version tag"
-            );
+        let doc = parse(f);
+        let mut all_uses = vec![];
+        collect_uses(&doc, &mut all_uses);
+        assert!(!all_uses.is_empty(), "{f}: no actions at all?");
+        let mut step_uses = 0;
+        for (name, job) in jobs(&doc) {
+            for s in steps(job) {
+                let Some(u) = get(s, "uses").and_then(Value::as_str) else {
+                    continue;
+                };
+                step_uses += 1;
+                let (action, ver) = u
+                    .split_once('@')
+                    .unwrap_or_else(|| panic!("{f}: job {name}: `uses: {u}` has no @version"));
+                let with = |k: &str| {
+                    get(s, "with")
+                        .and_then(|w| get(w, k))
+                        .and_then(Value::as_str)
+                };
+                if action == "dtolnay/rust-toolchain" && ver == "stable" {
+                    // the branch name only selects the action's code; the toolchain itself must be the pinned one
+                    assert_eq!(
+                        with("toolchain"),
+                        Some(channel.as_str()),
+                        "{f}: job {name}: dtolnay/rust-toolchain@stable needs `with.toolchain` equal to rust-toolchain.toml's channel"
+                    );
+                } else {
+                    assert!(
+                        is_version_tag(ver),
+                        "{f}: job {name}: `uses: {u}` must name a version tag v<major> or v<major>.<minor>.<patch>"
+                    );
+                }
+                if action == "azure/setup-kubectl" {
+                    let v = with("version").unwrap_or_else(|| {
+                        panic!(
+                            "{f}: job {name}: azure/setup-kubectl needs an explicit `with.version`"
+                        )
+                    });
+                    assert!(
+                        is_version_tag(v) && v.matches('.').count() == 2,
+                        "{f}: job {name}: kubectl version {v:?} must be v<major>.<minor>.<patch>"
+                    );
+                }
+            }
         }
+        assert_eq!(
+            step_uses,
+            all_uses.len(),
+            "{f}: a `uses:` outside a step (a reusable workflow?) is not checked: {all_uses:?}"
+        );
     }
 }
 
@@ -395,8 +483,9 @@ fn the_coordinator_test_jobs_build_with_two_jobs_and_the_others_with_the_ci_sh_d
     for (name, job) in jobs(&doc) {
         let v = get(job, "env").and_then(|e| get(e, "CARGO_BUILD_JOBS"));
         let n = v.map(|v| {
-            v.as_u64()
-                .unwrap_or_else(|| panic!("job {name}: CARGO_BUILD_JOBS must be an integer, got {v:?}"))
+            v.as_u64().unwrap_or_else(|| {
+                panic!("job {name}: CARGO_BUILD_JOBS must be an integer, got {v:?}")
+            })
         });
         if name == "test-coordinator-lib" || name == "test-coordinator-it" {
             assert_eq!(n, Some(2), "job {name} must set CARGO_BUILD_JOBS: 2");
@@ -436,22 +525,16 @@ fn the_rust_cache_is_on_lint_and_docs_only_and_saved_from_main_only() {
         }
     }
     cached.sort();
-    assert_eq!(cached, ["docs", "lint"], "rust-cache belongs on lint and docs only");
+    assert_eq!(
+        cached,
+        ["docs", "lint"],
+        "rust-cache belongs on lint and docs only"
+    );
 }
 
 #[test]
 fn the_installed_toolchain_is_the_one_rust_toolchain_toml_pins() {
-    let pinned = read("rust-toolchain.toml");
-    let channel = pinned
-        .lines()
-        .find_map(|l| {
-            l.trim().strip_prefix("channel").map(|r| {
-                r.trim_start_matches([' ', '='])
-                    .trim_matches('"')
-                    .to_string()
-            })
-        })
-        .expect("channel in rust-toolchain.toml");
+    let channel = toolchain_channel();
     let doc = parse(".github/workflows/ci.yml");
     let mut installs = 0;
     for (name, job) in jobs(&doc) {

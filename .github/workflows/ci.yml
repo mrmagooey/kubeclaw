@@ -106,8 +106,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: 1.98.1
-      # The hosted image ships kubectl; this step makes the dependency explicit (the render tests run `kubectl kustomize`).
+      # The hosted image ships kubectl; this step makes the dependency explicit (the render tests run `kubectl kustomize`) and pins
+      # its version (v1.31.4, a stable release from December 2024; chosen offline, not checked against the release list today).
       - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
