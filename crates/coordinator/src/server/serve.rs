@@ -1,0 +1,417 @@
+//! Stages 8-11 of startup and the run: the listeners, the background loops, the gRPC server and the drain.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use anyhow::Context;
+use kubeclaw_broker::shutdown::{drain_deadline, Shutdown};
+use tokio::sync::watch;
+use tonic::transport::Server;
+
+use super::loops::spawn_background_loops;
+use super::Wiring;
+use crate::channel::ChannelServiceImpl;
+use crate::{admin_router, AdminState, BlobState};
+use kubeclaw_proto::channel::channel_service_server::ChannelServiceServer;
+
+/// F1 follow-up (att-f1-brief.md): header-read timeout shared by the
+/// admin and blob HTTP listeners (see `serve_admin`/`serve_blob` below,
+/// which both go through `crate::net::serve_with_header_timeout`
+/// to reach it) -- guards against a client that trickles the request
+/// line/headers themselves (slowloris). NOT applied to the gRPC listener,
+/// see `GRPC_HTTP2_KEEPALIVE_INTERVAL`'s doc comment below.
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long open gRPC `Session` streams get to wind down after SIGTERM before
+/// they are severed (see `run_server`).
+const GRPC_SESSION_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// F1 follow-up: gRPC (:9000) HTTP2 keepalive ping interval. The gRPC
+/// `ChannelService` holds LONG-LIVED bidirectional streams (channel
+/// `Register` sessions) -- a whole-request timeout (tonic's own
+/// `Server::timeout()`) would apply to those streams too and silently end
+/// every live channel session at this duration, so this deliberately does
+/// NOT set one. HTTP2 keepalive pings instead reap a dead/stalled peer
+/// (dropped connection, hung client) without touching a healthy
+/// long-lived stream.
+const GRPC_HTTP2_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long a gRPC peer has to ack a keepalive ping before the connection
+/// is considered dead and closed. Paired with
+/// `GRPC_HTTP2_KEEPALIVE_INTERVAL` above.
+const GRPC_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// TCP-level keepalive on the gRPC listener, alongside the HTTP2-level
+/// keepalive above -- catches a peer whose TCP connection has gone dark
+/// below the HTTP2 layer entirely (e.g. a dropped network path with no
+/// RST/FIN ever delivered).
+const GRPC_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The address each listener bound, published by [`serve`] right after the bind when a caller passes a sender.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BoundAddrs {
+    pub gateway: Option<SocketAddr>,
+    pub metrics: Option<SocketAddr>,
+    pub admin: Option<SocketAddr>,
+    pub blob: Option<SocketAddr>,
+    pub grpc: Option<SocketAddr>,
+}
+
+fn publish(bound: &Option<Arc<watch::Sender<BoundAddrs>>>, set: impl FnOnce(&mut BoundAddrs)) {
+    if let Some(tx) = bound {
+        tx.send_modify(set);
+    }
+}
+
+/// Binds the listeners, starts the background loops, serves gRPC until shutdown and drains.
+/// `bound` is for tests (production passes `None`): each listener's address is published right after its bind.
+pub async fn serve(
+    wiring: Wiring,
+    shutdown: Shutdown,
+    serving: Arc<std::sync::atomic::AtomicBool>,
+    bound: Option<watch::Sender<BoundAddrs>>,
+) -> anyhow::Result<()> {
+    let bound = bound.map(Arc::new);
+    let config = &wiring.config;
+    let pool = &wiring.pool;
+    let turn_control = &wiring.turn_control;
+    let listener_tls = &wiring.listener_tls;
+    let deps = &wiring.deps;
+    let secret_writer = &wiring.secret_writer;
+    // Bound inline: a bind failure aborts startup rather than leaving a
+    // coordinator running with no gateway.
+    let gateway_bind = config.gateway_bind;
+    let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
+        .await
+        .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
+    publish(&bound, |b| b.gateway = gateway_listener.local_addr().ok());
+    // Opt-in (`KUBECLAW_METRICS_BIND`), bound inline for the same reason: a configured listener that cannot bind is fatal.
+    let metrics_listener = match config.metrics_bind {
+        Some(bind) => Some(
+            tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("binding metrics listener on {bind}"))?,
+        ),
+        None => None,
+    };
+    if let Some(l) = &metrics_listener {
+        publish(&bound, |b| b.metrics = l.local_addr().ok());
+    }
+    // Graceful shutdown (handler installed in `run_server`): stop accepting on
+    // every listener and let in-flight HTTP exchanges finish, bounded by
+    // `DRAIN_DEADLINE` (see the end of this function). gRPC sessions and
+    // streams still open at the deadline are severed at exit, by design.
+    serving.store(true, std::sync::atomic::Ordering::SeqCst);
+    {
+        let logged = shutdown.clone();
+        tokio::spawn(async move {
+            logged.wait().await;
+            tracing::info!("shutdown signal received; draining");
+        });
+    }
+    {
+        // On shutdown `TurnControl::shutdown` refuses every NEW message (`turn_error`) and ends the
+        // queued ones (`turn_error`); it does not touch a RUNNING turn. This task runs on its own,
+        // concurrently with (not after) the gRPC drain below, so an `Inbound` that arrives during
+        // `GRPC_SESSION_GRACE` is already refused with `turn_error`, not run.
+        let tc = turn_control.clone();
+        let s = shutdown.clone();
+        tokio::spawn(async move {
+            s.wait().await;
+            tc.shutdown();
+        });
+    }
+    let gateway_task = tokio::spawn(supervise_gateway(
+        serve_gateway(gateway_listener, wiring.gateway_state.clone(), shutdown.clone()),
+        shutdown.clone(),
+        |code| std::process::exit(code),
+    ));
+
+    // Unsupervised by design: if this server exits with an error it is only logged below, so scraping stops but the coordinator keeps
+    // running (the metrics are an observability aid, not worth taking the control plane down for).
+    if let Some(listener) = metrics_listener {
+        let s = shutdown.clone();
+        tokio::spawn(async move {
+            tracing::info!(bind = ?listener.local_addr().ok(), "metrics listening");
+            if let Err(e) = crate::net::serve_with_header_timeout(
+                listener,
+                crate::metrics::router(),
+                HEADER_READ_TIMEOUT,
+                s,
+            )
+            .await
+            {
+                tracing::error!(error = %e, "metrics listener exited");
+            }
+        });
+    }
+    // Spec 5.2: users store keys by chatting. The command is consumed regardless (P1); this enables storing.
+    let service = ChannelServiceImpl::new(wiring.registry.clone(), deps.clone(), wiring.sink.clone()).with_secret_chat(Arc::new(
+        crate::secrets::chat::SecretChat::new(secret_writer.clone()),
+    ));
+
+    let background_for_shutdown = spawn_background_loops(&wiring, &shutdown);
+    let admin_state = wiring.admin_state.clone();
+    let admin_bound = bound.clone();
+    let admin_bind = config.admin_bind;
+    let admin_shutdown = shutdown.clone();
+    let admin_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
+    let admin_task = tokio::spawn(async move {
+        if let Err(e) = serve_admin(admin_bind, admin_state, admin_shutdown, admin_tls, admin_bound).await {
+            tracing::error!(error = %e, "admin REST server exited");
+        }
+    });
+
+
+    let blob_state = wiring.blob_state.clone();
+    let readiness = wiring.readiness.clone();
+    let blob_bound = bound.clone();
+    let blob_bind = config.blob_bind;
+    let blob_shutdown = shutdown.clone();
+    let blob_tls = listener_tls.as_ref().map(|t| t.acceptor.clone());
+    let blob_task = tokio::spawn(async move {
+        if let Err(e) = serve_blob(blob_bind, blob_state, readiness, blob_shutdown, blob_tls, blob_bound).await {
+            tracing::error!(error = %e, "blob upload server exited");
+        }
+    });
+
+
+    tracing::info!(bind = %config.grpc_bind, namespace = %config.namespace, "kubeclaw-coordinator starting");
+    // The gRPC surface is one long-lived bidi `Session` stream per channel
+    // adapter, which never finishes on its own, so waiting for streams to end
+    // would burn the whole drain deadline on every rollout. The server stops
+    // accepting (GOAWAY) at once; sessions get `GRPC_SESSION_GRACE` to wind
+    // down and are then severed (adapters reconnect, as after any restart).
+    // Standard gRPC health service (grpc.health.v1) for the kubelet's grpc probe: SERVING from
+    // here on, since every dependency the listener needs was initialised above.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<ChannelServiceServer<ChannelServiceImpl>>()
+        .await;
+    let mut grpc_builder = Server::builder();
+    if let Some(t) = &listener_tls {
+        grpc_builder = grpc_builder
+            .tls_config(t.grpc.clone())
+            .context("configuring gRPC listener TLS")?;
+    }
+    let grpc_router = grpc_builder
+        .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+        .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
+        .add_service(health_service)
+        .add_service(crate::channel::channel_server(service));
+    let grpc_signal = shutdown.clone().wait();
+    // Production (`bound` None) binds inside tonic exactly as before. When a test asks for the bound addresses, the same
+    // bind is made here with tonic's own `TcpIncoming` (the nodelay default and the keepalive above), so its address can be published.
+    let grpc: std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), tonic::transport::Error>> + Send>,
+    > = match &bound {
+        None => Box::pin(grpc_router.serve_with_shutdown(config.grpc_bind, grpc_signal)),
+        Some(_) => {
+            let incoming = tonic::transport::server::TcpIncoming::new(
+                config.grpc_bind,
+                true,
+                Some(GRPC_TCP_KEEPALIVE),
+            )
+            .map_err(|e| anyhow::anyhow!("binding the gRPC listener on {}: {e}", config.grpc_bind))?;
+            publish(&bound, |b| b.grpc = Some(config.grpc_bind));
+            Box::pin(grpc_router.serve_with_incoming_shutdown(incoming, grpc_signal))
+        }
+    };
+    match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
+    {
+        Ok(served) => served?,
+        Err(_) => tracing::info!(
+            grace = ?GRPC_SESSION_GRACE,
+            "gRPC sessions still open after the grace period; severing them"
+        ),
+    }
+    // The HTTP listeners (admin, blob, gateway) drain their in-flight
+    // requests. Nothing here waits for TURNS: a running turn (channel-driven or a detached
+    // scheduled one) is cut at process exit with NO OutboundEnd, queued messages were already
+    // ended `turn_error` by `TurnControl::shutdown` (above), and adapters replay what they
+    // never saw an End for (at-least-once before start, spec D4). Background tasks
+    // (scheduler, pruner, ...) hold no state that needs flushing -- every turn/schedule write
+    // is already committed to Postgres -- so process exit ends them.
+    let drain = async {
+        let _ = tokio::join!(admin_task, blob_task, gateway_task);
+    };
+    // Hitting the deadline is normal (long streams outlive it by design):
+    // warn and exit 0, severing whatever is left.
+    // (Test-only: KUBECLAW_DRAIN_DEADLINE_SECS shortens it; see
+    // `shutdown::drain_deadline`.)
+    let deadline = drain_deadline();
+    match kubeclaw_broker::shutdown::with_deadline(drain, shutdown, deadline).await {
+        Ok(()) => tracing::info!("shutdown complete"),
+        Err(e) => tracing::warn!(
+            deadline = ?deadline,
+            "{e}; severing remaining connections"
+        ),
+    }
+    // L11: the background subagent runs are stopped without a write, then this process's leases are released, so the next process
+    // recovers their rows on its first pass instead of one lease later.
+    background_for_shutdown.shutdown_agents(pool).await;
+    Ok(())
+}
+
+/// Serves the admin REST API (architecture §8) on its own bind address --
+/// via `net::serve_with_header_timeout` rather than a plain `axum::serve`
+/// loop (F1 follow-up: `axum::serve` doesn't expose hyper's
+/// `header_read_timeout`, see that function's doc comment). The
+/// whole-request timeout itself is wired inside `admin_router` from
+/// `AdminState::request_timeout`.
+async fn serve_admin(
+    bind: std::net::SocketAddr,
+    state: Arc<AdminState>,
+    shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    bound: Option<Arc<watch::Sender<BoundAddrs>>>,
+) -> anyhow::Result<()> {
+    let app = admin_router(state);
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding admin REST listener on {bind}"))?;
+    publish(&bound, |b| b.admin = listener.local_addr().ok());
+    tracing::info!(%bind, "admin REST API listening");
+    crate::net::serve_maybe_tls(listener, app, HEADER_READ_TIMEOUT, shutdown, tls)
+        .await
+        .context("serving admin REST API")?;
+    Ok(())
+}
+
+/// Serves the attachment blob upload server (spec A3) on its own bind
+/// address -- the port M2a's manifest always declared but nothing ever
+/// listened on (`CoordinatorConfig::blob_bind`'s doc comment). Via
+/// `net::serve_with_header_timeout`, same reasoning as `serve_admin`
+/// above; the whole-request timeout and concurrency cap are wired inside
+/// `blob_router` from `BlobState`'s fields.
+async fn serve_blob(
+    bind: std::net::SocketAddr,
+    state: Arc<BlobState>,
+    readiness: crate::readiness::Readiness,
+    shutdown: Shutdown,
+    tls: Option<tokio_rustls::TlsAcceptor>,
+    bound: Option<Arc<watch::Sender<BoundAddrs>>>,
+) -> anyhow::Result<()> {
+    // `/readyz` merges outside the router's timeout and concurrency layers, like the `/healthz` already merged by `blob_router`.
+    let app = crate::blob_router(state).merge(crate::net::readyz_router(readiness));
+    let listener = tokio::net::TcpListener::bind(bind)
+        .await
+        .with_context(|| format!("binding blob upload listener on {bind}"))?;
+    publish(&bound, |b| b.blob = listener.local_addr().ok());
+    tracing::info!(%bind, "attachment blob upload server listening");
+    crate::net::serve_maybe_tls(listener, app, HEADER_READ_TIMEOUT, shutdown, tls)
+        .await
+        .context("serving attachment blob upload server")?;
+    Ok(())
+}
+
+/// The gateway is a startup invariant (a bind failure aborts startup), so it must
+/// not die silently afterwards either: when `serve` returns for any reason, log and
+/// call `exit(1)` so Kubernetes restarts the pod. `exit` is injected for tests.
+/// An `Ok` return is only legitimate once graceful shutdown has been requested
+/// (the drain finished); before that it is as fatal as an `Err`.
+async fn supervise_gateway(
+    serve: impl std::future::Future<Output = anyhow::Result<()>>,
+    shutdown: Shutdown,
+    exit: impl FnOnce(i32),
+) {
+    let result = serve.await;
+    if matches!(result, Ok(())) && shutdown.is_triggered() {
+        return;
+    }
+    match result {
+        Err(e) => {
+            tracing::error!(error = %e, "workload gateway exited; terminating the coordinator")
+        }
+        Ok(()) => tracing::error!("workload gateway stopped serving; terminating the coordinator"),
+    }
+    exit(1);
+}
+
+/// Serves the workload gateway (spec §4.4) on its own bind address, same
+/// shape as `serve_blob`.
+async fn serve_gateway(
+    listener: tokio::net::TcpListener,
+    state: Arc<crate::gateway::GatewayState>,
+    shutdown: Shutdown,
+) -> anyhow::Result<()> {
+    let app = crate::gateway::router(state);
+    tracing::info!(bind = ?listener.local_addr().ok(), "workload gateway listening");
+    crate::net::serve_with_header_timeout(
+        listener,
+        app,
+        HEADER_READ_TIMEOUT,
+        shutdown,
+    )
+    .await
+    .context("serving workload gateway")?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn supervise_gateway_exits_when_the_listener_stops_and_not_before() {
+        let exited = std::sync::atomic::AtomicI32::new(0);
+        // Positive control: a still-serving future never triggers the exit.
+        let (trigger, shutdown) = Shutdown::channel();
+        let pending = supervise_gateway(
+            std::future::pending::<anyhow::Result<()>>(),
+            shutdown.clone(),
+            |c| exited.store(c, std::sync::atomic::Ordering::SeqCst),
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), pending)
+                .await
+                .is_err()
+        );
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // A post-startup serve error exits non-zero.
+        supervise_gateway(
+            async { Err(anyhow::anyhow!("accept loop died")) },
+            shutdown.clone(),
+            |c| exited.store(c, std::sync::atomic::Ordering::SeqCst),
+        )
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A clean return is just as fatal: the gateway is gone either way.
+        exited.store(0, std::sync::atomic::Ordering::SeqCst);
+        supervise_gateway(async { Ok(()) }, shutdown.clone(), |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // ...unless shutdown was requested: then a clean drain is expected
+        // and must NOT take the process down with exit(1).
+        exited.store(0, std::sync::atomic::Ordering::SeqCst);
+        trigger.fire();
+        supervise_gateway(async { Ok(()) }, shutdown.clone(), |c| {
+            exited.store(c, std::sync::atomic::Ordering::SeqCst)
+        })
+        .await;
+        assert_eq!(exited.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    /// F1 follow-up: this only asserts the exact chain `run_server` uses
+    /// compiles and the configured durations are sane -- tonic's `Server`
+    /// builder has no getters, so there is no way to assert the values
+    /// took effect without actually driving traffic through a live
+    /// connection (out of scope for a deterministic unit test; per the
+    /// brief, no flaky timing test). What matters most here is what's
+    /// absent: `.timeout(..)` is never called, since it would apply to
+    /// channels' long-lived bidi streams too (see
+    /// `GRPC_HTTP2_KEEPALIVE_INTERVAL`'s doc comment).
+    #[test]
+    fn grpc_server_builder_configures_keepalive_with_no_whole_request_timeout() {
+        let _builder = Server::builder()
+            .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+            .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE));
+        assert!(GRPC_HTTP2_KEEPALIVE_INTERVAL > std::time::Duration::ZERO);
+        assert!(GRPC_HTTP2_KEEPALIVE_TIMEOUT > std::time::Duration::ZERO);
+        assert!(GRPC_TCP_KEEPALIVE > std::time::Duration::ZERO);
+    }
+}

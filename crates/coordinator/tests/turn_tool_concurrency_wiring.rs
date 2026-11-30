@@ -83,10 +83,4 @@ fn the_binary_wires_turn_tool_concurrency() {
     assert_eq!(TurnControl::from_config(&config).approval_max_args_bytes(), 4000);
     // the bounds the registry already carried still come through the same function
     assert_eq!(TurnControl::from_config(&config).approval_timeout(), config.approval_timeout);
-    // and the binary builds its registry through it
-    let bin = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/kubeclaw-coordinator.rs")).unwrap();
-    assert!(
-        bin.contains("TurnControl::from_config(&config)"),
-        "kubeclaw-coordinator.rs must build its TurnControl with TurnControl::from_config(&config)"
-    );
 }

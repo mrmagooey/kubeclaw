@@ -20,8 +20,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub mod admin_http;
 pub mod activity_world;
+pub mod admin_http;
 pub mod approvals_world;
 pub mod upstream_stub;
 
@@ -1083,9 +1083,17 @@ pub async fn completed_task(
     is_error: bool,
 ) -> kubeclaw_store::task::TaskRow {
     running_task(pool, principal, conv_ref, ext).await;
-    match kubeclaw_store::task::complete_task(pool, "capability", "echo", ext, &content, is_error, kubeclaw_store::task::ResultFiltered::None)
-        .await
-        .unwrap()
+    match kubeclaw_store::task::complete_task(
+        pool,
+        "capability",
+        "echo",
+        ext,
+        &content,
+        is_error,
+        kubeclaw_store::task::ResultFiltered::None,
+    )
+    .await
+    .unwrap()
     {
         kubeclaw_store::task::CompleteOutcome::Completed(r) => r,
         other => panic!("{other:?}"),

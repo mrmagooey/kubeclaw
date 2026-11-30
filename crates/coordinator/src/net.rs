@@ -1,7 +1,7 @@
 //! Shared HTTP-listener plumbing for the coordinator's admin (:9002) and
 //! blob-upload (:9001) axum servers -- NOT the gRPC `ChannelService`
 //! (:9000), which gets HTTP2 keepalive instead of a whole-request timeout
-//! (see `kubeclaw-coordinator.rs`'s `GRPC_HTTP2_KEEPALIVE_INTERVAL` doc
+//! (see `server/serve.rs`'s `GRPC_HTTP2_KEEPALIVE_INTERVAL` doc
 //! comment for why: a request timeout would kill every long-lived channel
 //! session).
 //!

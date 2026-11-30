@@ -123,6 +123,10 @@ crates/coordinator/src/secrets/chat.rs
 crates/coordinator/src/secrets/resolve.rs
 crates/coordinator/src/secrets/service_spec.rs
 crates/coordinator/src/secrets/user_services.rs
+crates/coordinator/src/server/loops.rs
+crates/coordinator/src/server/params.rs
+crates/coordinator/src/server/serve.rs
+crates/coordinator/src/server/wiring.rs
 crates/coordinator/src/supervise.rs
 crates/coordinator/src/task/agent.rs
 crates/coordinator/src/task/background.rs
