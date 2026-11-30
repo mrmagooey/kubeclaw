@@ -1794,10 +1794,10 @@ the payload is a UUID and an event name only.
 An attachment hook turns what the user sent (a voice note, a photo) into content the model can use: a transcript, a caption, a
 description. Declare `kubeclaw.on_attachment` in the manifest's `hooks` array and serve a tool of that name. Both spellings are valid:
 `kubeclaw.on_attachment` is the preferred one and `kubeclaw/on_attachment` stays accepted. The same goes for every reserved hook
-(`kubeclaw.on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw.on_principal_disabled`, `kubeclaw.on_principal_enabled`,
-`kubeclaw.on_principal_erased`). Declaring both spellings of the same hook is a 400. The coordinator calls your capability with the
+(`kubeclaw.on_turn_pre`, `kubeclaw.on_turn_reply`, `kubeclaw.on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw.on_tool_call`,
+`kubeclaw.on_principal_disabled`, `kubeclaw.on_principal_enabled`, `kubeclaw.on_principal_erased`, `kubeclaw.on_task_complete`). Declaring both spellings of the same hook is a 400. The coordinator calls your capability with the
 spelling you declared, so serve that one (answering both is harmless). Any tool name that starts with `kubeclaw.` or `kubeclaw/` is never shown to the model and is
-refused on the gateway's `/mcp`, whether or not it is one of the six hook names.
+refused on the gateway's `/mcp`, whether or not it is one of the ten hook names (the ten are listed in the manifest reference, [section 5r](#5r-capability-manifest-reference)).
 
 **The call.** `tools/call` of `kubeclaw.on_attachment` with `arguments` `{"attachments": [block, ...]}`. Each block has:
 
@@ -1959,7 +1959,7 @@ A withheld tool result does not end the turn: the model sees the fixed text and 
 channel sees a start and an error end; the wire error code stays `turn_error`). The turn's outcome is `refused` for a deny and `failed` for a closed Failure.
 
 **What you receive.** `on_tool_result` arguments (schema `crates/proto/schemas/hook-on-tool-result-args.schema.json`):
-`{"tool": "echo__echo", "source": "builtin" | "registry" | "capability" | "sandbox" | "task", "is_error": <bool>, "turn_kind": "inbound" | "scheduled" | "task_result" | "agent_run", "content": [...]}` (`"agent_run"` for a call a subagent run made, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)).
+`{"tool": "echo__echo", "source": "builtin" | "registry" | "capability" | "sandbox" | "task", "is_error": <bool>, "turn_kind": "inbound" | "scheduled" | "task_result" | "agent_run", "content": [...], "agent_started_via": "capability:<name>"}` (`"agent_run"` for a call a subagent run made, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent); `agent_started_via` only inside a run a capability started; `content` only with `include_content`).
 `content` is the raw MCP content array exactly as the tool returned it, and is present only with `include_content`; without it you see the metadata only. The request
 `_meta` carries `kubeclaw/turn_id` and `kubeclaw/tool_use_id`; tool arguments are never sent (an `on_tool_call` guard is the one hook that receives arguments, see [5n-3](#5n-3-argument-guard-kubeclawon_tool_call)). The payload is built per capability under the 8 MiB inline ceiling; oversize is a
 Failure. A replacement is your text blocks joined with `"\n"` (non-text blocks are ignored), at most the call's `max_response_bytes`, and then flows through the normal
@@ -2060,6 +2060,20 @@ Spec: `docs/specs/2026-10-30-v2-tool-call-guard.md`. An argument guard is a capa
 ```
 {"tool": "mail__send", "source": "capability", "turn_kind": "inbound", "arguments": {...}, "capability": "mail", "raw_tool": "send"}
 ```
+
+Every field (built by `tool_call_args` and `tool_call_args_for`, `crates/coordinator/src/turn/hooks.rs:1451-1480`; pinned to the schema, which allows no other key):
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `tool` | string | always | The model-visible tool name (`<cap>__<tool>` for a capability tool). |
+| `source` | `"builtin"`, `"registry"`, `"capability"`, `"sandbox"` | always | Where the tool comes from; `"sandbox"` is a `kubeclaw/sandbox_exec` call. |
+| `turn_kind` | `"inbound"`, `"scheduled"`, `"task_result"`, `"gateway"`, `"agent_run"` | always | The kind of turn. `"gateway"` is a call another capability makes through the workload gateway's `/mcp` under a user-mode delegation (no model turn exists; no `kubeclaw/tool_use_id`; 5n-4); `"agent_run"` is a call made inside a subagent run (5p). |
+| `arguments` | any JSON | always | What the model sent (validated, see below). |
+| `capability` | string | only when `source` is `"capability"` | The capability that serves the tool. |
+| `raw_tool` | string | only when `source` is `"capability"` | The tool's name as that capability lists it. |
+| `agent_started_via` | string `capability:<name>` | only inside a subagent run that a capability started | Who started the run; never present for a model-started run or an ordinary turn or a gateway call (`ctx.started_via`). `on_tool_result` carries it too. |
+
+A guard that checks `turn_kind` strictly must accept all five values.
 
 `tool` is the model-visible name; `source` is `"builtin"`, `"registry"`, `"capability"` or `"sandbox"` (a `kubeclaw/sandbox_exec` call); `turn_kind` is `"inbound"`, `"scheduled"`, `"task_result"` or `"agent_run"` (a call made inside a subagent run, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent); a strict mandatory guard must accept it). `capability` and `raw_tool` are present only for `source: "capability"`. `arguments` is the JSON the model sent, validated against the tool's input schema except for builtin (`kubeclaw/*`) tools, whose arguments are checked later by the tool itself (`kubeclaw/sandbox_exec` is the exception: its arguments ARE schema-checked before the guard, unlike the other `kubeclaw/*` builtins); a guard must not assume a builtin's arguments are a well-formed object. For `kubeclaw/sandbox_exec` the guard sees `argv` BEFORE basename resolution (the model's `argv[0]` as sent), so a guard denying `/bin/rm` must also deny the bare `rm`. The request `_meta` carries `kubeclaw/turn_id` and `_meta["kubeclaw/tool_use_id"]`. The payload is built per capability under the 8 MiB inline ceiling; an oversize payload is a Failure.
 
@@ -2451,6 +2465,51 @@ Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"ty
 The run's context is `origin: not_direct`, so per-user service credentials are not available to its tools, the same as for background runs.
 
 The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`. Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
+
+## 5r. Capability manifest reference
+
+Every field of a capability manifest, from `crates/proto/schemas/manifest-capability.schema.json` (no other key is allowed: `additionalProperties: false`) and
+the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registry put capability <file>`;
+`parse_capability_manifest` and `validate_parsed_capability` in `crates/coordinator/src/admin/registry_routes.rs:517-600`, helpers in
+`crates/coordinator/src/admin/validation.rs`). Stored manifests are never re-validated at load, only at PUT.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `name` | string `^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61 characters | yes | | The capability's name (section "Capability names"). Not in the reserved `kubeclaw` namespace. |
+| `image` | string, digest-pinned (`...@sha256:<64 hex>`) | yes | | The image the capability runs from. Recorded with the manifest and returned by GET; the coordinator dials `endpoint`, it does not start this image for a capability. |
+| `endpoint` | URI, scheme `http` or `https` | yes | | Where the coordinator dials `tools/call` and hook calls. With `workload`, the host must be exactly `<service>.<workload.namespace>.svc.cluster.local` (no userinfo, no IP literal); with `upstream`, it must match the catalog entry's scheme, host and port. Plain `http` and a host that is not a cluster service name are accepted with a warning. |
+| `credentials` | array of at most 16 catalog credential ids | yes (may be `[]`) | | Broker catalog entries this capability may be given a token for (section 5h "Third-party credentials"). Every id must exist in the catalog (or be a service name); a tunnel or verify-only entry is refused. Declaring one confers nothing: the service principal needs a grant. |
+| `user_credentials` | array of at most 64 service names `^[a-z0-9][a-z0-9-]{0,62}$` | no | `[]` | Per-user service credentials the capability may receive (section 5h "Per-user credentials"); at most 16 DISTINCT names. Not looked up at PUT. |
+| `hooks` | array of hook names | yes (may be `[]`) | | The reserved hooks the capability serves. There are ten hook kinds, each with two spellings (`kubeclaw.on_x` preferred, `kubeclaw/on_x` accepted): `on_turn_pre`, `on_attachment`, `on_tool_result`, `on_tool_call`, `on_turn_reply`, `on_turn_post`, `on_principal_disabled`, `on_principal_enabled`, `on_principal_erased`, `on_task_complete` (`crates/store/src/hook_names.rs`, `HookKind::ALL`). An unknown name is a 400; declaring both spellings of one hook is a 400. |
+| `hook_config` | object keyed by a declared hook name | no | `{}` | Per-hook settings (below). A key must name a hook that `hooks` declares, once. |
+| `approval_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls wait for the user's approval (section 5f-1). |
+| `parallel_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls may overlap within a turn (section 5f-2); an item also in `approval_tools` is gated and runs alone (warning). |
+| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `agents` (at most 20 profile names), `capabilities` (names of other capabilities). Section 1. |
+| `identity_claims` | object | no | none (no claim is disclosed) | What the identity token discloses about the user: `username`, `email`, `conversation_kind` (booleans) and `groups` (`true`, or an object `{prefixes, sources}`, at least one of the two, `prefixes` 1 or more strings of at most 128 characters, `sources` `local`, `oidc:*` or `oidc:<issuer>`). Section 5c. |
+| `workload` | object `{namespace, service_account}` | no | none | The Kubernetes ServiceAccount the capability runs as, so it can exchange its pod token for a delegation (section 5h "The exchange"). `namespace` must not be the KubeClaw namespace; the pair may be declared by one capability only. Setting or changing it needs the actor to dominate the capability's service principal's grants. |
+| `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
+| `upstream.credential` | string, 1 to 63 characters | yes, inside `upstream` | | The catalog `Host` entry that stamps the credential; its host, port and scheme must equal `endpoint`'s. `upstream` cannot be combined with `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` or `workload`. |
+| `tools` | object | no | none (every tool the server lists) | The tool surface policy for a fronted server (section 5k-2): `allow` (up to 256 unique tool names), `pins` (tool name to the 64-hex SHA-256 of its definition, up to 256) and `descriptions` (tool name to replacement description, 1 to 2048 characters, up to 256). With `allow` present, `pins` and `descriptions` may name only listed tools. |
+
+#### `hook_config` entry
+
+Each entry is an object with no other keys; the checks are `hook_config_errors` (`validation.rs:979`). Every member is optional.
+
+| Member | Type | Allowed on | Default | Meaning |
+|---|---|---|---|---|
+| `budget_secs` | integer 1 to 120 | `on_turn_pre`, `on_attachment`, `on_tool_result`, `on_tool_call`, `on_turn_reply`, `on_turn_post`, `on_task_complete` | 10 | How long the coordinator waits for the hook. |
+| `mime` | array of 1 to 16 MIME patterns | `on_attachment` | images and audio only | Which attachment types are sent (section 5n). |
+| `include_text` | boolean | `on_turn_pre`, `on_turn_reply`, `on_turn_post` | false | Send the turn's text. |
+| `on_error` | `open` or `closed` | `on_turn_pre`, `on_tool_result`, `on_turn_reply`, `on_tool_call` | `open` on `on_turn_pre`, `closed` on the other three | What a Failure does. |
+| `include_content` | boolean | `on_tool_result` | false | Send the raw result content. |
+| `include_rich` | boolean | `on_turn_reply` | false | Send attachments and links. |
+| `include_metadata` | boolean | `on_turn_post` | false | Send tool and usage metadata. |
+| `include_result` | boolean | `on_task_complete` | false | Send the task's result text (at most 16,000 characters). |
+| `by_handle` | boolean | `on_attachment` | false | Also send attachments above 5 MiB as a handle. |
+| `retain` | boolean | `on_attachment` | false | Store the text the hook returns for later turns. |
+| `scope` | `granted` or `all` | the four guards: `on_turn_pre`, `on_turn_reply`, `on_tool_result`, `on_tool_call` | `granted` | `all` runs the guard for every principal (section 5n-4). |
+
+The lifecycle hooks (`on_principal_*`) accept none of these members. A member on a hook that does not allow it is a 400 naming the allowed hooks.
 
 ## 6. What to expect
 
