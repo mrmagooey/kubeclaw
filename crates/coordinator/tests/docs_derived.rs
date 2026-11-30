@@ -2,8 +2,10 @@
 //! code are read from code, not typed into a test.
 //!
 //! * CLI: every `kubeclaw-admin` subcommand path, found by walking `--help` of the built binary, is written in docs/INSTALL.md.
-//! * Manifest schemas: every top-level property (and one level of nested property of an object property) of each manifest
-//!   schema in crates/proto/schemas is mentioned in backticks in the author document of that manifest.
+//! * Manifest schemas: every property of each manifest schema in crates/proto/schemas, at any depth (through `properties`,
+//!   array `items`, `oneOf`/`anyOf`/`allOf` branches, `additionalProperties` maps and local `$ref`s; path notation in `walk`:
+//!   `parent.child`, items and branches transparent, a map's free key is `*`), is mentioned in backticks in the author
+//!   document of that manifest.
 //!
 //! Gaps that exist today are listed in `KNOWN_UNDOCUMENTED_*`. The lists may only shrink: an entry that is now documented, or
 //! that names something that no longer exists, fails, so the list is deleted from as the documentation is written. A new gap
@@ -285,7 +287,7 @@ fn every_kubeclaw_admin_subcommand_path_is_documented_in_install() {
 
 // ---------- manifest schemas ----------
 
-/// `(schema, field)` pairs (field `parent.child` for one nested level) that the author document does not mention in backticks
+/// `(schema, field)` pairs (field a dotted path, notation in `walk`) that the author document does not mention in backticks
 /// today. May only shrink.
 const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
     (
@@ -308,7 +310,35 @@ const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
     ("manifest-channel.schema.json", "verification_config.guards"),
     (
         "manifest-channel.schema.json",
+        "verification_config.guards.require_absent",
+    ),
+    (
+        "manifest-channel.schema.json",
+        "verification_config.guards.require_equals",
+    ),
+    (
+        "manifest-channel.schema.json",
+        "verification_config.guards.require_equals.pointer",
+    ),
+    (
+        "manifest-channel.schema.json",
+        "verification_config.guards.require_equals.value",
+    ),
+    (
+        "manifest-channel.schema.json",
+        "verification_config.guards.require_present",
+    ),
+    (
+        "manifest-channel.schema.json",
         "verification_config.identity",
+    ),
+    (
+        "manifest-channel.schema.json",
+        "verification_config.identity.namespace_pointer",
+    ),
+    (
+        "manifest-channel.schema.json",
+        "verification_config.identity.subject_pointer",
     ),
     (
         "manifest-channel.schema.json",
@@ -341,6 +371,14 @@ const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
     ),
     ("manifest-tool.schema.json", "identity_claims.email"),
     ("manifest-tool.schema.json", "identity_claims.groups"),
+    (
+        "manifest-tool.schema.json",
+        "identity_claims.groups.prefixes",
+    ),
+    (
+        "manifest-tool.schema.json",
+        "identity_claims.groups.sources",
+    ),
     ("manifest-tool.schema.json", "identity_claims.username"),
     ("manifest-tool.schema.json", "run_as.gid"),
 ];
@@ -392,26 +430,129 @@ fn schema_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../proto/schemas")
 }
 
-/// Top-level property names, plus `parent.child` for each property that is an object with its own `properties`.
+/// Every property name of a manifest schema, as a dotted path (see `walk`).
 fn fields_of(schema_file: &str) -> Vec<String> {
     let text = std::fs::read_to_string(schema_dir().join(schema_file))
         .unwrap_or_else(|e| panic!("reading {schema_file}: {e}"));
     let v: serde_json::Value =
         serde_json::from_str(&text).unwrap_or_else(|e| panic!("{schema_file} is not JSON: {e}"));
-    let mut out = Vec::new();
-    let props = v
-        .get("properties")
-        .and_then(|p| p.as_object())
-        .unwrap_or_else(|| panic!("{schema_file} has no top-level properties"));
-    for (name, def) in props {
-        out.push(name.clone());
-        if let Some(nested) = def.get("properties").and_then(|p| p.as_object()) {
-            for child in nested.keys() {
-                out.push(format!("{name}.{child}"));
+    assert!(
+        v.get("properties").and_then(|p| p.as_object()).is_some(),
+        "{schema_file} has no top-level properties"
+    );
+    fields_of_value(&v, schema_file)
+}
+
+/// The dotted property paths of a schema value, sorted and de-duplicated.
+fn fields_of_value(root: &serde_json::Value, what: &str) -> Vec<String> {
+    let mut out = BTreeSet::new();
+    walk(root, root, &[], &mut out, what, 0);
+    out.into_iter().collect()
+}
+
+/// Path notation (the names in KNOWN_UNDOCUMENTED_MANIFEST_FIELDS): property names joined by `.`. Array `items` (and
+/// tuple items), `oneOf` / `anyOf` / `allOf` branches are transparent: `volumes.items.properties.class` is `volumes.class`,
+/// `identity_claims.groups.oneOf[1].properties.prefixes` is `identity_claims.groups.prefixes`. An `additionalProperties`
+/// object schema (a map whose keys are free) is the segment `*`: `hook_config.additionalProperties.properties.budget_secs`
+/// is `hook_config.*.budget_secs`. A local `$ref` (`#/definitions/..`, `#/$defs/..`) is followed. `if` / `then` / `else`
+/// are not walked (they constrain properties declared elsewhere).
+fn walk(
+    root: &serde_json::Value,
+    v: &serde_json::Value,
+    prefix: &[String],
+    out: &mut BTreeSet<String>,
+    what: &str,
+    depth: usize,
+) {
+    assert!(
+        depth < 64,
+        "{what}: schema nesting deeper than 64 at {prefix:?} (a $ref cycle?)"
+    );
+    let Some(obj) = v.as_object() else { return };
+    if let Some(r) = obj.get("$ref").and_then(|r| r.as_str()) {
+        let target = r
+            .strip_prefix('#')
+            .and_then(|p| root.pointer(p))
+            .unwrap_or_else(|| {
+                panic!("{what}: $ref {r:?} at {prefix:?} is not a local reference that resolves")
+            });
+        walk(root, target, prefix, out, what, depth + 1);
+    }
+    if let Some(props) = obj.get("properties").and_then(|p| p.as_object()) {
+        for (name, sub) in props {
+            let mut path = prefix.to_vec();
+            path.push(name.clone());
+            out.insert(path.join("."));
+            walk(root, sub, &path, out, what, depth + 1);
+        }
+    }
+    match obj.get("items") {
+        Some(serde_json::Value::Array(items)) => {
+            for i in items {
+                walk(root, i, prefix, out, what, depth + 1);
+            }
+        }
+        Some(i) => walk(root, i, prefix, out, what, depth + 1),
+        None => {}
+    }
+    for key in ["oneOf", "anyOf", "allOf"] {
+        if let Some(branches) = obj.get(key).and_then(|b| b.as_array()) {
+            for b in branches {
+                walk(root, b, prefix, out, what, depth + 1);
             }
         }
     }
-    out
+    if let Some(ap) = obj.get("additionalProperties").filter(|a| a.is_object()) {
+        let mut path = prefix.to_vec();
+        path.push("*".to_string());
+        walk(root, ap, &path, out, what, depth + 1);
+    }
+}
+
+#[test]
+fn the_schema_walk_follows_items_branches_maps_and_refs() {
+    let schema: serde_json::Value = serde_json::from_str(
+        r##"{
+          "properties": {
+            "volumes": { "type": "array", "items": { "properties": { "class": {}, "path": {} } } },
+            "groups": { "oneOf": [ { "type": "boolean" }, { "properties": { "prefixes": {} } } ] },
+            "both": { "anyOf": [ { "properties": { "a": {} } } ], "allOf": [ { "properties": { "b": {} } } ] },
+            "hooks": { "additionalProperties": { "properties": { "budget_secs": {} } } },
+            "names": { "additionalProperties": { "type": "string" } },
+            "closed": { "additionalProperties": false, "properties": { "x": {} } },
+            "tuple": { "items": [ { "properties": { "first": {} } } ] },
+            "viaref": { "$ref": "#/$defs/thing" },
+            "viadef": { "$ref": "#/definitions/other" }
+          },
+          "$defs": { "thing": { "properties": { "inner": { "properties": { "deep": {} } } } } },
+          "definitions": { "other": { "properties": { "o": {} } } }
+        }"##,
+    )
+    .unwrap();
+    let got = fields_of_value(&schema, "test schema");
+    let want = [
+        "both",
+        "both.a",
+        "both.b",
+        "closed",
+        "closed.x",
+        "groups",
+        "groups.prefixes",
+        "hooks",
+        "hooks.*.budget_secs",
+        "names",
+        "tuple",
+        "tuple.first",
+        "viadef",
+        "viadef.o",
+        "viaref",
+        "viaref.inner",
+        "viaref.inner.deep",
+        "volumes",
+        "volumes.class",
+        "volumes.path",
+    ];
+    assert_eq!(got, want);
 }
 
 /// Whether `doc` mentions `field` in backticks. A name is mentioned as `` `name` `` or when a longer backticked expression
@@ -430,7 +571,10 @@ fn mentioned(doc: &str, field: &str) -> bool {
     };
     match field.split_once('.') {
         None => plain(field),
-        Some((parent, child)) => plain(field) || (plain(parent) && plain(child)),
+        Some((parent, _)) => {
+            let child = field.rsplit('.').next().unwrap();
+            plain(field) || (plain(parent) && plain(child))
+        }
     }
 }
 
