@@ -11,7 +11,11 @@
 //!   mentions the route's resource string.
 //!
 //! Matching is exact after normalisation: the doc and axum both spell path parameters `:name`, so no rewriting is
-//! needed; a heading's text is trimmed and compared whole, never by substring. Field-level accuracy is out of scope.
+//! needed; a heading's text is trimmed and compared whole, never by substring.
+//!
+//! The second half of the file checks field and error-code sets (the approval, agent-run, schedule and audit objects, the
+//! channel-instance body, the run statuses and the `409` codes) against sets derived from the code. Value-level accuracy
+//! (types, meanings, the `via` values) is not checked.
 
 use std::collections::BTreeSet;
 
@@ -314,4 +318,344 @@ fn the_reference_states_the_cross_cutting_facts() {
     ] {
         assert!(doc.contains(needle), "ADMIN-API.md must mention {needle:?}");
     }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Field-level and error-code checks. Each derives its expected set from the code (a serialized struct, a handler's source,
+// the request schema or the status enum), never from a list kept here, and asserts the set is non-trivial so a broken
+// extraction cannot pass by comparing two empty sets.
+// ---------------------------------------------------------------------------------------------------------------------
+
+use std::collections::BTreeSet as Set;
+
+fn route_section(doc: &str, method: &str, path: &str) -> String {
+    let (at, _, _) = route_headings(doc)
+        .into_iter()
+        .find(|(_, m, p)| m == method && p == path)
+        .unwrap_or_else(|| panic!("no heading for {method} {path}"));
+    section(doc, at)
+}
+
+/// The names between the first `{` and the next `}` after `marker` in `text`, split on commas (newlines and spaces trimmed).
+fn brace_set(text: &str, marker: &str) -> Set<String> {
+    let at = text
+        .find(marker)
+        .unwrap_or_else(|| panic!("marker {marker:?} not found in the doc section"));
+    let rest = &text[at + marker.len()..];
+    let open = rest.find('{').expect("no `{` after the marker");
+    let close = rest[open..].find('}').expect("no closing `}`") + open;
+    rest[open + 1..close]
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Every backticked token in the first cell of each markdown table row of `text`.
+fn first_cell_tokens(text: &str) -> Set<String> {
+    let mut out = Set::new();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("| ") else {
+            continue;
+        };
+        let cell = rest.split(" | ").next().unwrap_or("");
+        let mut parts = cell.split('`');
+        parts.next();
+        while let (Some(tok), Some(_)) = (parts.next(), parts.next()) {
+            out.insert(tok.to_string());
+        }
+    }
+    out
+}
+
+/// The backticked tokens in the first column of the markdown table whose header row is exactly `header` (and no other table).
+fn table_first_column(text: &str, header: &str) -> Set<String> {
+    let mut lines = text.lines().skip_while(|l| *l != header);
+    assert!(lines.next().is_some(), "table {header:?} not found");
+    let mut out = Set::new();
+    for line in lines.skip(1).take_while(|l| l.starts_with("| ")) {
+        let cell = line[2..].split(" | ").next().unwrap_or("");
+        let mut parts = cell.split('`');
+        parts.next();
+        while let (Some(tok), Some(_)) = (parts.next(), parts.next()) {
+            out.insert(tok.to_string());
+        }
+    }
+    out
+}
+
+/// The source of the free function `name` in `src`, up to its closing `\n}` at column 0.
+fn fn_body<'a>(src: &'a str, name: &str) -> &'a str {
+    let start = src
+        .find(&format!("fn {name}("))
+        .unwrap_or_else(|| panic!("fn {name} not found"));
+    let end = src[start..].find("\n}\n").expect("fn end") + start;
+    &src[start..end]
+}
+
+/// Keys written as `"key":` at the start of a line (a `json!({ ... })` literal, one key per line).
+fn json_literal_keys(body: &str) -> Set<String> {
+    body.lines()
+        .filter_map(|l| {
+            let l = l.trim_start().strip_prefix('"')?;
+            let (key, rest) = l.split_once('"')?;
+            rest.starts_with(':').then(|| key.to_string())
+        })
+        .collect()
+}
+
+/// Keys assigned as `v["key"] = ...`.
+fn index_assigned_keys(body: &str) -> Set<String> {
+    body.lines()
+        .filter_map(|l| {
+            let l = l.trim_start().strip_prefix("v[\"")?;
+            let (key, rest) = l.split_once('"')?;
+            rest.starts_with("] =").then(|| key.to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn the_field_extractors_read_the_known_shapes() {
+    let doc = "A run is `{id, profile,\nmode}` x\n| `a`, `b` | t |\n| `c` | t |\n| plain | t |\n";
+    assert_eq!(
+        brace_set(doc, "A run is `"),
+        ["id", "profile", "mode"].map(String::from).into_iter().collect()
+    );
+    assert_eq!(
+        first_cell_tokens(doc),
+        ["a", "b", "c"].map(String::from).into_iter().collect()
+    );
+    let tbl = "| `x` | t |\n| `a`, `b` | t |\n\n| `status` | M |\n| --- | --- |\n| `p` | `q` |\n| `r`, `s` | t |\n\n| `z` | t |\n";
+    assert_eq!(
+        table_first_column(tbl, "| `status` | M |"),
+        ["p", "r", "s"].map(String::from).into_iter().collect()
+    );
+    let src = "fn f() -> Value {\n    json!({\n        \"id\": r.id,\n        \"x\": 1,\n    })\n}\n";
+    assert_eq!(json_literal_keys(fn_body(src, "f")).len(), 2);
+    assert_eq!(index_assigned_keys("    v[\"a\"] = 1;\n    v[\"b\"] = 2;\n    other[\"c\"] = 3;\n").len(), 2);
+}
+
+#[test]
+fn the_approval_object_documents_every_serialized_field() {
+    use kubeclaw_coordinator::turn::approval::{ApprovalState, ApprovalView};
+    use kubeclaw_store::PrincipalId;
+    let now = chrono::Utc::now();
+    let view = ApprovalView {
+        id: uuid::Uuid::nil(),
+        principal: PrincipalId(uuid::Uuid::nil()),
+        state: ApprovalState::Pending,
+        resolution: None,
+        tool: "t".into(),
+        source: serde_json::json!({}),
+        reasons: serde_json::json!([]),
+        rewritten_by: None,
+        arguments_sha256: String::new(),
+        turn_id: String::new(),
+        channel_instance: String::new(),
+        conversation_ref: String::new(),
+        created_at: now,
+        expires_at: now,
+        decided_at: None,
+        rationale: None,
+        agent_run: None,
+        parked: false,
+        announced: false,
+    };
+    let keys: Set<String> = serde_json::to_value(&view)
+        .unwrap()
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert!(keys.len() >= 17 && keys.contains("announced"), "{keys:?}");
+    let doc = read("../../docs/ADMIN-API.md");
+    // The object is documented in the intro of the `## User approvals` group, not under a route.
+    let (at, _, _) = route_headings(&doc)
+        .into_iter()
+        .find(|(_, m, p)| m == "GET" && p == "/v1/approvals")
+        .unwrap();
+    let intro = group_intro(&doc, at);
+    // The base fields, then the subagent fields as a second group; the two must not overlap.
+    let base = brace_set(&intro, "- **Object.** `");
+    let extra = brace_set(&intro, "the subagent fields `");
+    assert!(base.is_disjoint(&extra), "{base:?} {extra:?}");
+    let documented: Set<String> = base.union(&extra).cloned().collect();
+    assert_eq!(documented, keys, "User approvals `Object.` lists vs the serialized ApprovalView");
+}
+
+#[test]
+fn the_run_schedule_and_audit_objects_document_every_field() {
+    let doc = read("../../docs/ADMIN-API.md");
+
+    // Agent runs: the list object, then the extra detail fields.
+    let agent = read("src/admin/agent_routes.rs");
+    let summary = json_literal_keys(fn_body(&agent, "run_summary"));
+    let detail = index_assigned_keys(fn_body(&agent, "run_full"));
+    assert!(summary.len() >= 20 && detail.len() >= 12, "{summary:?} {detail:?}");
+    let list = route_section(&doc, "GET", "/admin/agent-runs");
+    assert_eq!(brace_set(&list, "A run in a list is `"), summary, "agent run list object");
+    let one = route_section(&doc, "GET", "/admin/agent-runs/:id");
+    let documented = first_cell_tokens(&one);
+    // The detail view adds exactly the keys `run_full` assigns on top of the summary.
+    for k in detail.iter().filter(|k| !summary.contains(*k)) {
+        assert!(documented.contains(k), "agent run detail field {k} is not in the detail table");
+    }
+    for k in &documented {
+        assert!(
+            summary.contains(k) || detail.contains(k),
+            "agent run detail table documents {k}, which the handler does not serialize"
+        );
+    }
+
+    // Run statuses: every `as_str` arm of the store enum is a row of the status table.
+    let store = read("../store/src/agent_run.rs");
+    let as_str = fn_body_method(&store, "as_str", "RunStatus::Pending");
+    let statuses: Set<String> = as_str
+        .lines()
+        .filter_map(|l| {
+            let (_, v) = l.split_once("=> \"")?;
+            Some(v.split('"').next()?.to_string())
+        })
+        .collect();
+    assert!(statuses.len() >= 9 && statuses.contains("waiting"), "{statuses:?}");
+    let doc_statuses = table_first_column(&list, "| `status` | Meaning |");
+    assert_eq!(doc_statuses, statuses, "run status table vs RunStatus::as_str");
+
+    // Schedules.
+    let sched = read("src/admin/schedule_routes.rs");
+    let keys = json_literal_keys(fn_body(&sched, "schedule_json"));
+    assert!(keys.len() >= 14, "{keys:?}");
+    let doc_sched = route_section(&doc, "GET", "/admin/schedules");
+    assert_eq!(brace_set(&doc_sched, "each `"), keys, "schedule object");
+
+    // Audit rows: the fields of the response struct.
+    let audit = read("src/admin/audit_routes.rs");
+    let start = audit.find("struct AuditRowResponse {").expect("struct");
+    let end = audit[start..].find("\n}").unwrap() + start;
+    let fields: Set<String> = audit[start..end]
+        .lines()
+        .skip(1)
+        .filter_map(|l| {
+            let l = l.trim();
+            let (name, _) = l.split_once(": ")?;
+            (!l.starts_with("//") && !name.contains(' ')).then(|| name.to_string())
+        })
+        .collect();
+    assert!(fields.len() >= 12 && fields.contains("via") && fields.contains("turn_id"), "{fields:?}");
+    let doc_audit = route_section(&doc, "GET", "/admin/audit/authz");
+    // The field table lists exactly the response struct's fields.
+    assert_eq!(first_cell_tokens(&doc_audit), fields, "audit row field table vs AuditRowResponse");
+}
+
+/// The text of the `fn name` whose body mentions `needle` (an enum's `as_str` among several types' in one file).
+fn fn_body_method<'a>(src: &'a str, name: &str, needle: &str) -> &'a str {
+    let mut from = 0;
+    while let Some(p) = src[from..].find(&format!("fn {name}(")) {
+        let start = from + p;
+        let end = src[start..].find("\n    }\n").map_or(src.len(), |e| start + e);
+        if src[start..end].contains(needle) {
+            return &src[start..end];
+        }
+        from = start + 1;
+    }
+    panic!("no fn {name} containing {needle}");
+}
+
+#[test]
+fn the_channel_instance_body_documents_every_schema_property() {
+    let schema: serde_json::Value = serde_json::from_str(&read("../proto/schemas/manifest-channel-instance.schema.json")).unwrap();
+    let props = schema["properties"].as_object().unwrap();
+    let output = props["output"]["properties"].as_object().unwrap();
+    assert!(props.len() >= 9 && output.len() >= 8, "schema read looks broken");
+    let doc = read("../../docs/ADMIN-API.md");
+    let put = route_section(&doc, "PUT", "/admin/channel-instances/:id");
+    let table = first_cell_tokens(&put);
+    for k in props.keys() {
+        assert!(table.contains(k), "channel instance body field {k} is not in the body table");
+    }
+    // The `output` keys are described in the paragraph that introduces the `output` object, each as "`key` (".
+    let para_at = put.find("An optional `output` object").expect("the `output` paragraph");
+    let para = put[para_at..].split("\n\n").next().unwrap();
+    for k in output.keys() {
+        assert!(para.contains(&format!("`{k}` (")), "channel instance output key {k} is not described in the output paragraph");
+    }
+    for k in &table {
+        assert!(
+            props.contains_key(k),
+            "the body table documents {k}, which the schema does not allow"
+        );
+    }
+}
+
+/// The `409` codes of the admin handlers: every `AdminError::conflict("code", ..)` (or a `const` code), plus the generic
+/// `conflict` for a `StatusCode::CONFLICT` conversion. The format-built `cannot_{action_name}_self` family is derived from the
+/// `StatusAction` variants the handler names (and the format string itself is asserted to exist); `cannot_erase_self` is a
+/// plain literal and is found like the others.
+#[test]
+fn every_409_code_is_in_the_conflict_table_and_back() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
+    let mut files = Vec::new();
+    for e in std::fs::read_dir(&dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.extension().is_some_and(|x| x == "rs") {
+            let src = std::fs::read_to_string(&p).unwrap();
+            // Production code only: tests may build conflicts of their own. Cut at the `#[cfg(test)] mod` block (a
+            // `#[cfg(test)]` on a single item earlier in the file must not hide the production code after it).
+            let prod = match src.find("\n#[cfg(test)]\nmod ") {
+                Some(at) => {
+                    assert!(at > 0, "{}: no production code before its test module", p.display());
+                    src[..at].to_string()
+                }
+                None => src,
+            };
+            files.push((p, prod));
+        }
+    }
+    let all: String = files.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join("\n");
+    let const_value = |name: &str| -> String {
+        let needle = format!("const {name}: &str = \"");
+        let at = all.find(&needle).unwrap_or_else(|| panic!("const {name} not found"));
+        all[at + needle.len()..].split('"').next().unwrap().to_string()
+    };
+    let mut codes = Set::new();
+    for (_, src) in &files {
+        for chunk in src.split("AdminError::conflict(").skip(1) {
+            let arg = chunk.trim_start();
+            if let Some(rest) = arg.strip_prefix('"') {
+                codes.insert(rest.split('"').next().unwrap().to_string());
+            } else if arg.starts_with("format!(") {
+                // `cannot_{action_name}_self`, handled below.
+            } else {
+                let name: String = arg.chars().take_while(|c| c.is_ascii_uppercase() || *c == '_').collect();
+                assert!(!name.is_empty(), "unrecognised conflict code argument: {:?}", &arg[..40.min(arg.len())]);
+                codes.insert(const_value(&name));
+            }
+        }
+        if src.contains("StatusCode::CONFLICT") {
+            codes.insert("conflict".to_string());
+        }
+    }
+    assert!(all.contains("format!(\"cannot_{action_name}_self\")"), "the self-action codes moved: update this test");
+    for a in ["approve", "disable", "enable"] {
+        assert!(all.contains(&format!("StatusAction::{}", a[..1].to_uppercase() + &a[1..])), "action {a}");
+        codes.insert(format!("cannot_{a}_self"));
+    }
+    assert!(
+        codes.len() >= 30 && ["not_pending", "in_use", "conflict", "secret_referenced", "backend_read_only", "cannot_erase_self"].iter().all(|c| codes.contains(*c)),
+        "extraction looks broken: {codes:?}"
+    );
+
+    let doc = read("../../docs/ADMIN-API.md");
+    let (at, _) = doc
+        .lines()
+        .enumerate()
+        .find(|(_, l)| *l == "### 409 conflict codes")
+        .expect("ADMIN-API.md needs a `### 409 conflict codes` section");
+    let documented = first_cell_tokens(&section(&doc, at));
+    let missing: Vec<_> = codes.difference(&documented).collect();
+    assert!(missing.is_empty(), "409 codes in the handlers but not in the table: {missing:?}");
+    let stale: Vec<_> = documented.difference(&codes).filter(|c| *c != "code").collect();
+    assert!(stale.is_empty(), "409 codes in the table that no handler returns: {stale:?}");
 }

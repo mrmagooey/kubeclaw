@@ -8,13 +8,20 @@ document means the document and a pinned fact have parted: fix the document, or,
 - `e2e/tests/docs_*.rs`: prose and structure pins, one file per feature, each a no-cluster file listed in
   `e2e/gate/no-cluster.txt`. They share `e2e/tests/support_docs/mod.rs` (`read_norm`, `assert_mentions`, `assert_absent`,
   `assert_heading`, `assert_table_row`), which is itself tested by `e2e/tests/docs_support_selftest.rs`.
-- `crates/coordinator/tests/docs_*.rs`: derived checks (`docs_env_reference.rs`, `docs_admin_api.rs`, `docs_derived.rs`).
+- `crates/coordinator/tests/docs_*.rs`: derived checks (`docs_env_reference.rs`, `docs_admin_api.rs`, `docs_derived.rs`,
+  `docs_install_b2.rs`, and the per-feature files `docs_capability_credentials.rs`, `docs_capability_health.rs`,
+  `docs_device_identity.rs`, `docs_registration_policy.rs`, `docs_workload_identity.rs`).
 
 ## The three kinds
 
 1. **Derived**: the fact comes from code, so the test reads the code. Example: `docs_env_reference.rs` scans the source for
    `KUBECLAW_*` variables and requires a row for each in INSTALL; `docs_derived.rs` walks `kubeclaw-admin --help` and requires
-   every subcommand path in INSTALL, and every property of each manifest schema in its author guide.
+   every subcommand path in INSTALL, and every property of each manifest schema in its author guide; `docs_admin_api.rs` checks
+   ADMIN-API.md against the admin route table in both directions and, since the docs phase, the field sets of the approval,
+   agent-run, schedule, audit and channel-instance objects, the run statuses and the `409` code table against the handlers;
+   `docs_install_b2.rs` checks that INSTALL's contents and quick start links resolve, that the documented `anthropic` catalog
+   entry parses with the broker's own parser, that every Service-CIDR literal in `deploy/` is a row of step 3 (right file and
+   line), and that the PostgreSQL minimum is stated as 15 everywhere.
 2. **Structural**: a heading or table row exists. Example: `docs_thinking.rs` pins `## Operating thinking` and the row
    ``| `KUBECLAW_THINKING_BUDGET_TOKENS` | unset (off) |``.
 3. **Prose pin**: an exact sentence. Example: `docs_thinking.rs` pins `**Thinking text is untrusted.**`.
@@ -45,11 +52,13 @@ To update a pin: edit the needle in the `docs_*.rs` file to the new wording (cop
 test. If you refactor test files themselves, `scripts/doc-test-needles.py` prints every needle with its polarity and
 document; the output before and after must be identical (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md` section 4).
 
-## Known gaps
+## No exemptions
 
-`docs_derived.rs` holds `KNOWN_UNDOCUMENTED_CLI` and `KNOWN_UNDOCUMENTED_MANIFEST_FIELDS`: what is undocumented today. They may
-only shrink. Documenting an entry makes the test fail until you delete the entry; a new subcommand or schema property that is
-not documented fails. Never add an entry to make a new gap pass.
+`docs_derived.rs` asserts that every `kubeclaw-admin` subcommand path is written in INSTALL and every manifest schema property
+is mentioned in the author guide of its manifest. It has no exemption list: the former `KNOWN_UNDOCUMENTED_CLI` and
+`KNOWN_UNDOCUMENTED_MANIFEST_FIELDS` were emptied and removed by the docs phase, so a new subcommand or schema property that is
+not documented fails the test. Never add an exemption to make a new gap pass; document it. (`CLI_PATH_FLOOR` only guards the
+help walker: it fails if the walk finds fewer paths than expected.)
 
 ## Running them
 

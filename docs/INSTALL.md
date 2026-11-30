@@ -1,6 +1,8 @@
 # KubeClaw v2 — production install runbook
 
-Ordered operator steps for `kubectl apply -k deploy/overlays/production`.
+Ordered operator steps for `kubectl apply -k <your overlay>`, where your overlay is `deploy/overlays/production` (image refs edited in place) or, better, your
+own kustomization that lists it under `resources:` and layers your patches on top (Service CIDR, model, catalog, OIDC, components). The two are the only
+flows: **never apply `deploy/base` itself**.
 Every command below is a real CLI invocation this repository ships today —
 nothing here is automated. That is deliberate: spec §8 forbids a default
 admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
@@ -12,8 +14,11 @@ operator CLI step, not a Job or a hook.
 declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
 overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
 `KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
-The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
-(see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
+The rewrite only swaps the namespace segment: the OIDC variables still hold the **e2e fixture's values** (the issuer names an in-cluster Dex service,
+`http://dex.<namespace>.svc.cluster.local:5556`, which a production install does not have; the audiences are `KUBECLAW_OIDC_AUDIENCE=kubeclaw-web` and
+`KUBECLAW_ADMIN_OIDC_AUDIENCE=kubeclaw-admin`), and the production overlay does not replace them: they come from `deploy/base/coordinator.yaml`. If you use OIDC, replace
+all of them in your own overlay (see "OIDC sign-in through the broker", step 3); if you do not, leave channels and admin login on the other verification types and note that
+the admin audience still enables admin OIDC login against that issuer (which no IdP serves), so unset or replace it. The broker catalog's JSON is not rewritten; see section 8.
 
 **Upgrading any install? Take a backup first and follow [Upgrading](#upgrading); the bundled Postgres has no replication, and migrations only go forward (see [Backup and restore](#backup-and-restore)).**
 
@@ -24,6 +29,27 @@ The rewrite only swaps the namespace segment: the OIDC variables still name an i
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
+
+## Contents
+
+- [Quick start](#quick-start)
+- Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
+- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
+- Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
+
+## Quick start
+
+The shortest path to a working install, each line pointing at the section that has the commands and the reasons. Do not skip a
+step because it looks optional here.
+
+1. Have a cluster, `kubectl` with a kustomize that supports `replacements:`, and a registry ([0](#0-tooling)). Postgres: the bundled image (16), or your own 15 or newer.
+2. Build and push the two images, then set `images:` in your overlay ([1](#1-build-and-push-images-to-a-real-registry), [2](#2-set-the-image-refs)).
+3. If the Service CIDR is not `10.96.0.0/12`, patch every pinned address in [3](#3-if-your-clusters-service-cidr-differs-from-10960012). Create the namespace ([4](#4-namespace)).
+4. Create the three Secrets: `postgres-credentials`, `broker-credentials` (with the model API key) and `broker-signing-key` ([5](#5-secrets-the-manifests-reference-but-do-not-create), [6](#6-the-brokers-signing-key)).
+5. In **your own overlay on top of `deploy/overlays/production`**, set the model (`KUBECLAW_MODEL`), your OIDC values if you use OIDC, and the catalog with the `anthropic` entry and its `broker-egress` clause ([the model](#choose-the-model-kubeclaw_model), [the `anthropic` entry](#the-anthropic-catalog-entry), [8](#8-populate-the-catalog)).
+6. `kubectl apply -k <your overlay>`, then wait for the five Deployments ([7](#7-apply)).
+7. Seed the admin account ([10](#10-seed-the-admin-account-mandatory-no-default--spec-8)), register your channel and mint its credential ([12](#12-register-manifests-and-mint-credentials)), and run the checks ([13](#13-verify)).
+8. Before you rely on it: [Sizing](#sizing), [High availability and restarts](#high-availability-and-restarts), a [backup](#backup-and-restore), and [network exposure](#network-exposure-and-listener-tls).
 
 ## 0. Tooling
 
@@ -93,37 +119,83 @@ images:
     newTag: CHANGEME
 ```
 
-Edit this file in place (or layer your own overlay on top — see step 3) and
+Edit this file in place (or, as every later step assumes, layer your own overlay
+on top of it: a kustomization whose `resources:` lists `../production`, with its own `images:` block) and
 replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
 
 ## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
 
-Three pinned values must fall inside your cluster's real Service CIDR:
+`deploy/base` pins addresses of minikube's default Service CIDR in **ten places** (verified against `deploy/base` and `deploy/components`).
+Every one must fall inside your cluster's real Service CIDR, or be the right address in it, and all must be patched **together**:
 
-- `restricted-dns`'s Service `clusterIP` (`10.96.0.53`,
-  `deploy/base/restricted-dns.yaml`) — every T1/T2/T3 workload pod's
-  `dnsConfig.nameservers` points at it by literal IP, and the coordinator
-  also passes it to every tool Job as `KUBECLAW_RESTRICTED_DNS_IP`.
-- `broker-dns`'s Service `clusterIP` (`10.96.0.54`,
-  `deploy/base/broker-dns.yaml`) — `deploy/base/broker.yaml`'s
-  `dnsConfig.nameservers` points at it the same way.
-- `KUBECLAW_INTERNAL_RANGES` (`deploy/base/broker.yaml`'s env var on the
-  `broker` container, currently `10.244.0.0/16,10.96.0.0/12` — minikube's
-  default pod and Service CIDRs). The broker refuses to start if this is
-  missing or malformed and any catalog entry is a `Range`
-  (`Catalog::validate_ranges`).
+| What | Default | Where |
+|---|---|---|
+| `restricted-dns` Service `clusterIP` | `10.96.0.53` | `deploy/base/restricted-dns.yaml` (`spec.clusterIP`, line 98) |
+| `broker-dns` Service `clusterIP` | `10.96.0.54` | `deploy/base/broker-dns.yaml` (`spec.clusterIP`, line 127) |
+| the broker pod's DNS server (must equal `broker-dns`'s) | `10.96.0.54` | `deploy/base/broker.yaml` (`dnsConfig.nameservers`, line 54) |
+| the coordinator pod's DNS server (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (`dnsConfig.nameservers`, line 71) |
+| `KUBECLAW_RESTRICTED_DNS_IP`, which the coordinator passes to every tool Job (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (env, line 133) |
+| `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 105) |
+| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 323) |
+| the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
+| the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
+| the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
 
-All three must be patched **together**, in your own overlay layered on top
-of `deploy/overlays/production` (a `kustomization.yaml` with `resources: [
-../../deploy/overlays/production]` plus JSON6902 patches for the two
-Service `clusterIP` fields and the `KUBECLAW_INTERNAL_RANGES` env var). A
-mismatch fails closed — the broker refuses to start, or a request is
-refused — but is easy to misdiagnose, so check your cluster's real range
-first:
+(`deploy/reference/netpol-probe.yaml` also names `10.96.0.53`, in the probe pod's `dnsConfig`; set it to your `restricted-dns` address before you run the
+probes of step 13.) The line numbers drift: search for the literals, `grep -rn '10\.96\.\|10\.244\.' deploy`, and treat any hit not in this table as one more value to patch.
+A mismatch fails closed (the broker refuses to start, a lookup fails, or the API server is unreachable) but is easy to misdiagnose.
+Find your cluster's values first:
 
 ```bash
 kubectl cluster-info dump | grep -i service-cluster-ip-range
+kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}'      # the address for the three 10.96.0.1/32 rules
 ```
+
+Pick two free addresses in your Service CIDR for `restricted-dns` and `broker-dns` (the defaults are the `.53` and `.54` of the first /24). Patch them in **your own
+overlay layered on top of `deploy/overlays/production`** (a `kustomization.yaml` whose `resources:` lists the production overlay). Example for a Service CIDR of `10.0.0.0/16` and a pod CIDR of `10.1.0.0/16`:
+
+```yaml
+patches:
+  - target: {kind: Service, name: restricted-dns}
+    patch: |-
+      - {op: replace, path: /spec/clusterIP, value: 10.0.0.53}
+  - target: {kind: Service, name: broker-dns}
+    patch: |-
+      - {op: replace, path: /spec/clusterIP, value: 10.0.0.54}
+  - target: {kind: Deployment, name: broker}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/dnsConfig/nameservers/0, value: 10.0.0.54}
+  - target: {kind: Deployment, name: coordinator}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/dnsConfig/nameservers/0, value: 10.0.0.53}
+  - target: {kind: NetworkPolicy, name: coordinator-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/1/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  - target: {kind: NetworkPolicy, name: broker-dns-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/1/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  - target: {kind: NetworkPolicy, name: restricted-dns-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  # only with the `kubernetes` secret backend component (its policy does not exist otherwise, and a patch with no target match is silently ignored)
+  - target: {kind: NetworkPolicy, name: broker-egress-kube-api}
+    patch: |-
+      - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  # the two env values, by name (a strategic-merge patch; env entries merge on `name`)
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: broker}
+      spec: {template: {spec: {containers: [{name: broker, env: [{name: KUBECLAW_INTERNAL_RANGES, value: "10.1.0.0/16,10.0.0.0/16"}]}]}}}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [{name: KUBECLAW_RESTRICTED_DNS_IP, value: 10.0.0.53}]}]}}}
+```
+
+The `egress/N` indexes are those of the rendered base at the time of writing; check them with `kubectl kustomize <your overlay>` (the rule is the one whose `ipBlock` is
+`10.96.0.1/32`) before you apply. A Service's `clusterIP` cannot be changed on a live Service: on an existing install delete `restricted-dns` and `broker-dns` first.
 
 ## 4. Namespace
 
@@ -189,7 +261,7 @@ Both the broker and the coordinator mount the same Secret.
 ## 7. Apply
 
 ```bash
-kubectl apply -k deploy/overlays/production
+kubectl apply -k <your overlay>      # deploy/overlays/production itself if you changed nothing but the image refs
 ```
 
 This renders (in order) `deploy/base/`'s eight manifests — `namespace.yaml`,
@@ -228,14 +300,13 @@ apply itself and should converge quickly. If `broker` or `coordinator`
 does not converge within its timeout, check, in order: (1) steps 5-6's
 three Secrets exist with the exact key names each manifest expects
 (`kubectl get secret -n kubeclaw`, `kubectl describe pod -n kubeclaw
-deploy/broker` for the specific mount error); (2) the pinned ClusterIPs
-(step 3) actually fall inside your cluster's real Service CIDR — a
+deploy/broker` for the specific mount error); (2) the pinned addresses
+(step 3's table) actually fall inside your cluster's real Service CIDR — a
 mismatch here is the classic fails-closed-but-hard-to-diagnose failure:
 the broker either refuses to start (bad `KUBECLAW_INTERNAL_RANGES`) or
 starts but can never resolve anything (a `dnsConfig.nameservers` IP that
 isn't actually `restricted-dns`/`broker-dns`'s real address on this
-cluster); (3) step 3's three values (`restricted-dns`'s IP, `broker-dns`'s
-IP, `KUBECLAW_INTERNAL_RANGES`) are self-consistent with each other and
+cluster); (3) step 3's values (the two DNS Service IPs and every place that repeats them, `KUBECLAW_INTERNAL_RANGES`, the API server rules) are self-consistent with each other and
 with the real cluster — `kubectl logs -n kubeclaw deploy/broker` names the
 first startup failure directly if there is one.
 
@@ -279,6 +350,86 @@ For each real upstream:
    ConfigMap refresh is not fast enough to rely on).
 
 **Remote MCP hosts (capability `upstream`).** A third-party MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)). The broker is the only component that holds the key.
+
+### The `anthropic` catalog entry
+
+The coordinator's own model calls go through the broker like every other upstream. `AnthropicProvider` posts to
+`<broker>/anthropic/v1/messages` (`crates/coordinator/src/llm/anthropic.rs`), carrying a per-call token that names the credential
+`anthropic` (`ANTHROPIC_CREDENTIAL`, same file) and an `anthropic-version` header, and **no API key**: the broker stamps the key.
+So a working install needs a catalog entry whose `id` is exactly `anthropic`, and `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` (set by
+`deploy/base`, with the namespace rewritten by the production overlay) must be the broker URL ending in `/anthropic`. Without the
+entry every turn fails at the broker (the e2e cluster points the same entry at its fake LLM, `e2e/manifests/broker-catalog-patch.yaml`).
+
+For the Anthropic API add this entry to the `entries` array of the `broker-catalog` ConfigMap's `catalog.json` (this block is parsed by
+`Catalog::from_json` in the doc test `crates/coordinator/tests/docs_install_b2.rs`):
+
+```json
+{ "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https",
+  "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+```
+
+- **The ConfigMap holds one string, so a patch restates the whole catalog.** `catalog.json` is a single string value (`data["catalog.json"]`); a kustomize patch replaces the string, it does not merge into `entries`.
+  Your overlay's patch must therefore carry the base's `kubeclaw-gateway` entry (with its `host` and `ANTHROPIC_BASE_URL` edited to your namespace) **and** `anthropic`; omit the first and the workload gateway disappears. Shape, for the namespace `kubeclaw`:
+
+  ```yaml
+  patches:
+    - patch: |-
+        apiVersion: v1
+        kind: ConfigMap
+        metadata: {name: broker-catalog}
+        data:
+          catalog.json: |
+            {
+              "entries": [
+                { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+                { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+              ]
+            }
+  ```
+
+  Every further entry (section 8 step 1) goes in the same string. With `kubectl edit` you edit that one string directly instead.
+- **`position` is `x-api-key`, not the default.** The bare string `"header"` stamps `Authorization: Bearer <secret>`; the Anthropic
+  API authenticates a key with the `x-api-key` header, so use the named-header object above (it stamps the raw secret).
+- **The key** is the `anthropic-api-key` key of `broker-credentials` (section 5): `kubectl patch secret broker-credentials -n kubeclaw --type merge -p '{"stringData": {"anthropic-api-key": "<your key>"}}'`.
+  `credential_ref.name` must be `broker-credentials` with the default `file` backend.
+- **The network clause.** Add a `to:` clause to `broker-egress` for the addresses `api.anthropic.com` resolves to, port 443 (section 8 step 2: the
+  catalog and the policy compose by intersection; without the clause the call fails as `502 upstream request failed`).
+  `broker-dns` resolves the name for the broker (section 9).
+- **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap (above), then
+  restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same.
+
+### Choose the model (`KUBECLAW_MODEL`)
+
+`KUBECLAW_MODEL` is the model name the coordinator sends on every turn. It is read once at startup
+(`crates/coordinator/src/server/wiring.rs`); if it is unset the coordinator uses the placeholder `claude-3-5-sonnet-fake`
+(`DEFAULT_MODEL`, same file), which the real Anthropic API rejects, and `deploy/base/coordinator.yaml` does not set it. **A production
+install must set it.** The coordinator does not check the name: a wrong one starts fine and fails per turn at the upstream.
+
+Set it in your own overlay (on top of `deploy/overlays/production`) with a strategic-merge patch:
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_MODEL
+                    value: "<a model id your Anthropic account can call>"
+```
+
+What else follows from it:
+
+- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others. An agent profile's `model` must be this model or one on that list.
+- **Context windows.** `KUBECLAW_CONTEXT_WINDOW_TOKENS` (default 200000) is the window assumed for turns. `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens,...`, empty by default) gives a profile's subagent runs a per-model window; an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`, or malformed, stops startup (`crates/coordinator/src/config.rs`). Both are in the variable reference.
+- **Changing it** takes a coordinator restart. Do not change it while a tool loop is in progress ("Operating thinking" explains the provider-side rejection).
 
 ### Several hosts for one `local` channel (#149)
 
@@ -574,7 +725,8 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
 - **Find and disable a user.** `kubeclaw-admin users` prints a JSON array of `{user_id, username, status}`; filter it, for
   example `kubeclaw-admin users | jq -r '.[] | select(.username | startswith("oidc:")) | .username'`. Disable one with
   `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
-  bindings are kept for `user enable`.
+  bindings are kept for `user enable`. `kubeclaw-admin user get <username>` (`GET /admin/users/:username`, `read` on `admin:users`) prints
+  one user's row.
 
 This is the `open` mode; see Controlling registration to close it, gate it or hold new users for approval.
 
@@ -821,6 +973,12 @@ start, so a re-run is a no-op instead of a failure:
 kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
 ```
 
+Local accounts other than `admin` are made with `kubeclaw-admin user create --username <name> [--password-stdin]` (needs `admin:users`; without
+`--password-stdin` the user is channel-only and can never log in with a password). To set or reset a local account's password use
+`kubeclaw-admin user set-password --username <name>`: the new password is read from **stdin** (never argv), `POST /admin/users/:username/password`,
+needs `admin` on `admin:users`, and is escalation-guarded like `link-identity`, because a password reset is an impersonation path: the
+caller must already hold every grant the target holds. The password is never echoed back.
+
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 
 Every channel type whose manifest declares `"verification": "none"`
@@ -945,6 +1103,11 @@ independent: widening one never widens the other.
 - **Pinning a key at link time:** `kubeclaw-admin link-identity --provider channel:<instance> --subject <id>
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
   (trust on first use, risk 234).
+- **Looking at and removing a link:** `kubeclaw-admin identity get --provider channel:<instance> --subject <id>` prints one link
+  (`GET /admin/identities/:provider/:subject`, `read` on `admin:users`), and `kubeclaw-admin unlink-identity --provider channel:<instance>
+  --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success; like `link-identity` it is escalation-guarded: `403 escalation_refused` unless the caller dominates the linked user's
+  grants). `unlink-identity` requires the `channel:<instance-id>` provider form, as `link-identity` does; `identity get` reads whatever provider it is given
+  (for example an `oidc:` link). To re-link a pair that is already linked, unlink it first.
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
@@ -993,6 +1156,12 @@ Session lifetime, logout and brute-force protection:
 * `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
   (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
   `KUBECLAW_ADMIN_TOKEN`.
+* `kubeclaw-admin login-oidc` is `login` for an OIDC account (see "Admin OIDC login and per-channel OIDC"): it has no flags, reads the
+  ID token from **stdin** (an ID token is a bearer credential and never goes in argv, so `kubeclaw-admin login-oidc <<<"$ID_TOKEN"`),
+  sends `{"type":"oidc","id_token":...}` to `POST /authenticate` and prints the session token on stdout. It is refused unless the
+  coordinator has `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and the token carries that `aud`.
+* `kubeclaw-admin whoami` (`GET /admin/whoami`, any valid session token or API key, no grant) prints the caller as JSON,
+  `{"user_id": ..., "username": ...}`; use it to check which account a token belongs to.
 * `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
   `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
   limit is the effective one). After **5 consecutive failures** the key is refused with `429`
@@ -1073,7 +1242,7 @@ Two defences sit between a tool and everything that reads its result (spec `docs
 
 **The log cap.** The coordinator reads at most `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB, `65536..=67108864`) of a foreground tool Job's log (wrapper, command-template and sandbox Jobs alike). A longer log becomes the error result `tool output too large` (the typed failure is `tool_unavailable`; a non-zero exit keeps its code in the text but loses the diagnostic tail, and an OOM kill keeps its OOM diagnosis). A log read that fails now fails that call (`the tool could not be run`) instead of reading as empty output. The cap is a ceiling on what the coordinator reads, not a guarantee: the kubelet rotates a container log at its `containerLogMaxSize` (default 10 MiB), so a cap above that cannot be enforced for logs the kubelet already cut. Raise the cap and `containerLogMaxSize` together. Foreground Job logs have their own cap; the background path keeps its own fixed 8 MiB and does not follow the variable.
 
-**Output rules.** An operator with `admin:tool_output_rules` stores up to 100 rules (`kubeclaw-admin tool-output-rule put --file rule.json`, `ls`, `get`, `delete`; the API is in `ADMIN-API.md` "Tool output rules"). A rule has a literal or regex matcher, an action (`redact` replaces each match with `[redacted]` or `[redacted: <label>]`, `withhold` replaces the whole result with `tool output withheld`), the tools it applies to (names as the model sees them, capability tools as `<capability>__<tool>`, or `*`) and an optional `rich: drop`. A write takes effect on the next result of the replica that answered and on other replicas within 5 seconds. Core applies the rules to the text blocks (and text `resource` blocks, their `uri` included) of every tool result that reaches a model or a task row: foreground calls (including a subagent run's inner calls), capability and background task results, and agent-run previews. Delivery filters the two texts it builds itself: the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text. Stored results are not rescanned, and rules are not retroactive.
+**Output rules.** An operator with `admin:tool_output_rules` stores up to 100 rules (`kubeclaw-admin tool-output-rule put --file rule.json`, `kubeclaw-admin tool-output-rule ls` (each rule with its `hits` since the answering replica started), `kubeclaw-admin tool-output-rule get <name>` and `kubeclaw-admin tool-output-rule delete <name>`; `read` on `admin:tool_output_rules` for `ls` and `get`, `admin` for `put` and `delete`; the API is in `ADMIN-API.md` "Tool output rules"). A rule has a literal or regex matcher, an action (`redact` replaces each match with `[redacted]` or `[redacted: <label>]`, `withhold` replaces the whole result with `tool output withheld`), the tools it applies to (names as the model sees them, capability tools as `<capability>__<tool>`, or `*`) and an optional `rich: drop`. A write takes effect on the next result of the replica that answered and on other replicas within 5 seconds. Core applies the rules to the text blocks (and text `resource` blocks, their `uri` included) of every tool result that reaches a model or a task row: foreground calls (including a subagent run's inner calls), capability and background task results, and agent-run previews. Delivery filters the two texts it builds itself: the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text. Stored results are not rescanned, and rules are not retroactive.
 
 **Rollout and stored results.** Define rules only after every replica runs the new image: an older replica never reads the rule table, so during a rolling upgrade it applies none and stores results unfiltered. Results already stored but not yet delivered are not rescanned when a rule is added or changed; cancel or delete the task to stop one. Every hit writes its `authz_audit` row inline with the result path, so a `*` rule that matches often adds one insert per hit to that path; scope a rule that matches often to the tools that need it.
 
@@ -1116,6 +1285,11 @@ returns no credential. Lose it and you mint a replacement with `kubeclaw-admin c
 Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
 `x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
 listener (9001).
+
+The other instance verbs need `admin:channel_instances` (`read` for the first two, `admin` for `delete`): `kubeclaw-admin channel-instance list`
+prints every instance as a JSON array, `kubeclaw-admin channel-instance get <id>` prints one (neither ever shows a credential), and
+`kubeclaw-admin channel-instance delete <id>` removes it (`DELETE /admin/channel-instances/:id`, no output on success). A delete is refused
+with 409 `in_use` while the instance still has active or failed schedules (cancel them first, see "Operating schedules").
 
 **Rotate on a schedule, and use TLS.** The session credential never expires and it can also mint broker tokens through renewal, so rotate it at
 least every 90 days and after any suspected leak (`channel-instance rotate-credential`, which refuses the old value at once and ends the live session).
@@ -1162,6 +1336,30 @@ kubeclaw-admin binding create --role irc-tools --subject-kind channel_instance -
 # the user side: the same role (or any role holding the grant) bound to the user the sender is linked to
 kubeclaw-admin binding create --role irc-tools --subject-kind user --subject dev-user
 ```
+
+Roles, bindings and groups also need inspecting and removing. All of these use `admin:roles` (bindings and roles) or `admin:groups`, `read` for
+the listing verbs and `admin` for the changing ones, and a list prints a JSON array (`--limit N` caps the rows, otherwise every page is fetched):
+
+```bash
+kubeclaw-admin role list                                   # every role with its permissions
+kubeclaw-admin role delete <name>                          # DELETE /admin/roles/:name
+kubeclaw-admin binding list [--role <name>] [--subject <name>]
+kubeclaw-admin binding get --role <name> --subject-kind <kind> --subject <name>
+kubeclaw-admin binding delete --role <name> --subject-kind <kind> --subject <name>
+kubeclaw-admin group create <name>                         # a local group (POST /admin/groups); bind roles to it with --subject-kind group
+kubeclaw-admin group list                                  # each group with its local and IdP member counts
+kubeclaw-admin group get <name>
+kubeclaw-admin group members <name>                        # username and source ("local" or "oidc:<issuer>")
+kubeclaw-admin group add-member --group <name> --username <user>
+kubeclaw-admin group remove-member --group <name> --username <user>
+kubeclaw-admin group delete <name>
+```
+
+`role put` and `role delete` are escalation-guarded: the caller must already hold every permission the role would hold (for `put`, the set after
+the write; for `delete`, the current set), and the same guard covers `binding create` and `binding delete` against the role's permissions.
+`group add-member` and `group remove-member` are guarded the same way against the union of the roles bound to the group; `add-member` is
+idempotent and records source `local`, and `remove-member` removes only a local membership (an IdP-managed one is refused with 409; remove it at the
+identity provider). `group delete` is refused with 409 while any role is still bound to the group: `binding delete` those first.
 
 If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
 parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
@@ -1211,7 +1409,9 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
-`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list). `kubeclaw-admin registry delete tool|capability|channel --name <name>`
+removes one (`DELETE /admin/registry/<kind>/<name>`, `admin` on the matching resource; for a channel the `--name` is its `type`). A channel manifest that a
+channel instance still references is refused with 409, so delete the instances first. Deleting a capability also retires `svc:<cap>` (see "Operator reference").
 
 A capability manifest's `image` is a provenance field: KubeClaw stores and logs it and never checks it against the pod that
 actually serves the endpoint (PROJECT-STATE risk 211). Pin by digest for your own records, and verify the deployment yourself.
@@ -1796,7 +1996,7 @@ conversation as its owner and refuses any other user with `conversation_not_owne
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
 `kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`, and `conversation get <id>` shows one. All need the grant
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>` (not together with `--unowned`), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
 `admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
@@ -2444,6 +2644,130 @@ none` channels is denied by default.
 
 Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
 
+## Sizing
+
+What the repository fixes, and what it leaves to you.
+
+**The manifests declare no CPU or memory requests or limits.** Not on `broker`, `coordinator`, `postgres`, `restricted-dns` or `broker-dns` in
+`deploy/base`, and not on the backup pods (`deploy/components/postgres-backup/kustomization.yaml` says so). With no requests the pods are
+`BestEffort` and are the first evicted under node pressure, so set them in your overlay (a strategic-merge patch naming the container,
+as in "Choose the model"). This repository has not measured a production load, so it gives no CPU or memory figures: start from what you
+observe (`kubectl top pod`, the Prometheus metrics in "Metrics") and raise from there.
+
+What ships, and what moves with load:
+
+| Component | Shipped | What drives its size |
+|---|---|---|
+| `coordinator` | 1 replica, `Recreate` (`deploy/base/coordinator.yaml`) | concurrent turns and tool calls (`KUBECLAW_TURN_TOOL_CONCURRENCY` default 4 per turn), background work (`KUBECLAW_BACKGROUND_JOBS_MAX` default 32 Jobs, `KUBECLAW_AGENT_MAX_BACKGROUND` default 50 runs), in-memory activity buffers (`KUBECLAW_ACTIVITY_RETENTION_SECS`), the tool log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, 8 MiB per foreground Job) |
+| `broker` | 1 replica | concurrent upstream calls and tunnels |
+| `postgres` | 1 replica, `Recreate`, `postgres-data` 10Gi (`deploy/overlays/production/postgres-pvc.yaml`) | the database (below) |
+| `restricted-dns`, `broker-dns` | 1 replica each | name lookups |
+| backup component (opt-in) | `postgres-backup` claim 20Gi | at least the largest dump times (`BACKUP_KEEP` + 1) ("Backup and restore", "Sizing") |
+
+**Database.** Everything is in one PostgreSQL database. The coordinator's pool is `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, `2..=100`), plus one
+readiness connection; keep Postgres's own connection limit above that. Raise the pool only when `kubeclaw_db_pool_in_use_connections` stays near
+`kubeclaw_db_pool_max_connections` ("Background loops" in "Metrics"). The size of `postgres-data` grows with:
+
+- conversations, summaries and attachment blobs, which are **never pruned by age** (see "Retention", "What is never pruned"): plan for steady growth proportional to your users and attachments;
+- the audit log, finished agent runs and task results, which are kept forever by default (`KUBECLAW_RETENTION_AUDIT_DAYS`, `KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS` default to `0`);
+- the outboxes and durable turn rows, which are pruned after 30 days by default.
+
+A restore needs headroom of roughly the size of the data on top of it ("Backup and restore", "Sizing"). Resize the claim before it fills; a
+volume that cannot grow means a dump and restore.
+
+**Rule of thumb, from those facts only:** a small install is the shipped single replicas with requests set from observation, the 10Gi claim
+and the retention variables above set to values you can afford; a larger one changes the database first (an external PostgreSQL, below), then
+the pool, and keeps the coordinator at one replica regardless ("High availability and restarts").
+
+## High availability and restarts
+
+Be clear about what this install is: **a single-instance deployment that recovers quickly, not a highly available one.**
+
+- **The coordinator runs exactly one replica, by design.** The slots and ordering of turns (`TurnControl`), live-turn state, approvals,
+  admin sessions and the activity buffers are in process memory; two replicas would each hold their own queue and could run two turns of one
+  conversation at once, and a cancel reaches only the replica holding the turn (`deploy/base/coordinator.yaml`, `replicas: 1` with the
+  comment; PROJECT-STATE risk 169). Its Deployment is `Recreate`, so an upgrade or restart is a short outage, not a rolling one. Do not scale it; the
+  durable-turn rows make the queue survive a restart but do not make a second replica safe (see "Durable turns" and
+  "Still ONE coordinator replica" under the turn-control section).
+- **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
+  the single-use tokens it has accepted in process memory (`InternalState::seen`, `crates/broker/src/internal.rs`), and its per-entry tunnel counters are per
+  process (`crates/broker/src/connect.rs`), so a second replica would split both: replay protection of those tokens and the concurrency caps
+  would apply per replica. This repository neither tests nor documents a multi-replica broker; treat one replica as the supported shape.
+- **Postgres** is either the bundled single pod on one ReadWriteOnce volume (`Recreate`, no replication, no point-in-time recovery: "Backup and restore")
+  or **an external managed PostgreSQL 15 or newer**, which is where you get replication, failover and PITR ("External PostgreSQL"). The coordinator
+  needs the database to be up: while it is down `/readyz` answers `503 database unavailable` ("Readiness") and the coordinator comes back by itself.
+- **The DNS pods** (`restricted-dns`, `broker-dns`) are single replicas too; while one is down the workloads that use it cannot resolve names.
+
+**What survives a restart.** Everything in the database: users, grants, manifests, conversations, tasks, schedules, approvals, and the durable
+`turn` rows. A queued message is run again after a crash, a running turn is ended `coordinator_restarted` and reported rather than re-run, background
+runs are requeued by lease, and results wait for the adapter to reconnect. The details and the 60 s lease are in "After a restart" under "Operating
+turn control (G5a)" and in "After a restart; leases; run ONE coordinator replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
+**What does not:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
+when a second restart comes before an adapter attaches, and everything in a bundled Postgres whose volume is lost.
+
+## Keyring rotation
+
+The keyring (`broker-signing-key`, file `keyring.json`) holds one active Ed25519 signing key and the public keys of every key still trusted, each under a
+`kid` (`KeyRingFile`, `crates/broker/src/token.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
+`kid`; the active key signs new tokens. The coordinator and the broker each **load the file once at startup** (`KeyRing::load`); there is no reload, so a changed
+Secret takes effect only when both are restarted.
+
+**Support is partial, and say so precisely.** The code supports a ring with several verification keys (`KeyRing::rotate` adds a key, makes it the active signer and keeps the old
+public key verifying, and `to_json`/`from_json` keep the retired keys across restarts). The `kubeclaw-broker` binary has no `rotate` subcommand: its only keyring command is
+`init-keyring`, which always writes a new single-key ring with the `kid` `k1`. So a rotation is an edit of the JSON file, done offline:
+
+```bash
+# old.json is the current keyring (kubectl get secret broker-signing-key -n kubeclaw -o jsonpath='{.data.keyring\.json}' | base64 -d > old.json)
+kubeclaw-broker init-keyring new.json                  # a fresh key, kid "k1" inside new.json
+jq -n --slurpfile o old.json --slurpfile n new.json --arg kid k2 \
+  '{active_kid: $kid, signing_key_seed: $n[0].signing_key_seed,
+    verifying_keys: ($o[0].verifying_keys + {($kid): $n[0].verifying_keys.k1})}' > rotated.json
+chmod 0400 rotated.json
+kubectl create secret generic broker-signing-key -n kubeclaw --from-file=keyring.json=rotated.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+shred -u old.json new.json rotated.json
+kubectl -n kubeclaw rollout restart deployment/broker deployment/coordinator
+```
+
+The `kid` you choose (`k2` above) must not already be in `verifying_keys`; use a new one each time. The file holds a private key in the clear: handle it as step 6 does.
+The coordinator signs its model-call and Job tokens with the new key from its first use after the restart (a model-call token lasts 5 minutes).
+
+**Retiring the old key.** Tokens signed by the old key verify as long as its public key stays in `verifying_keys`. Remove it (delete the entry, apply the Secret,
+restart both Deployments) only when nothing signed by it should still work, because removing it makes **every** token that key signed fail with `401 invalid token`, until the holder gets a new one:
+
+- broker tokens issued at a capability's exchange last up to 15 minutes (see "Revocation" under "Operating externally-deployed capabilities"): wait that long after the last signing;
+- channel tokens last up to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h by default) unless renewed, and capability service tokens 30 days by default (90 at most): mint them again after removal (section 12, "Lifetime and renewal" for channel tokens, and the capability steps). Admin API keys are not affected: they are random `kcak_` values stored as SHA-256 hashes, not keyring-signed.
+
+That is also the revocation path for a leaked token: retire the key that signed it ("Lifetime and renewal" in section 12). Nothing in the database is encrypted with this key
+("Backup and restore", "What else to back up"); losing the keyring, as opposed to rotating it, invalidates every outstanding token.
+
+## Uninstall
+
+Back up first if you may want the data ("Backup and restore"): everything below is irreversible. Read what each command removes before running it.
+
+1. **Stop the traffic.** Disconnect or delete the channel adapters and anything that calls the admin API.
+2. **Delete the namespaced objects.** `kubectl delete -k <your overlay>` removes everything that overlay renders, **including the Namespace itself**
+   (`deploy/base/namespace.yaml`, named `kubeclaw` unless your overlay's `namespace:` renames it; the single-namespace overlay renders it too). Deleting a Namespace cascades to **every namespaced object in it, whether or not the overlay
+   rendered it**: the hand-made Secrets, the run-time Jobs, pods and managed-volume claims of step 3, and the data of every PersistentVolumeClaim. This is irreversible, so take the backup first ("Backup and restore"). The overlay renders the five Deployments, Services, ConfigMaps, ServiceAccounts, Roles and
+   RoleBindings, NetworkPolicies and, **with the production overlay, the PersistentVolumeClaim `postgres-data`, which deletes the database** (the volume's data goes with it if its reclaim
+   policy is `Delete`; with `Retain` the PersistentVolume stays and holds the data until you delete it). Components you added (`postgres-backup`, `metrics`, `managed-volumes`, ...) are removed
+   the same way, and the backup claim `postgres-backup` with its dumps with them: copy the dumps off first.
+   **To keep the namespace or some of its data**, do not run `delete -k` on the whole overlay. Either build the overlay without the Namespace (render it with `kubectl kustomize <your overlay>`, remove the `kind: Namespace` document, and pipe the rest to `kubectl delete -f -`), or delete selectively
+   (`kubectl delete deployment,service,configmap,networkpolicy,serviceaccount,role,rolebinding -n kubeclaw -l ...` or by name) and leave `postgres-data`, `postgres-backup` and the Secrets in place.
+3. **What the coordinator created at run time** (none of it is in the overlay; step 2 removes it only because it removes the Namespace. If you kept the namespace, delete it yourself): tool and capability Jobs and their pods
+   (the coordinator labels them, for example `kubeclaw.io/workload` and `kubeclaw.io/tool`), the Job token Secrets, warm sandboxes (`kubeclaw.io/warm`), and **managed-volume PersistentVolumeClaims**
+   named `kc-vol-<12 hex>` and labelled `kubeclaw.io/volume=true`. Their data is deleted with the claim. Find them with
+   `kubectl get pvc -n kubeclaw -l kubeclaw.io/volume=true`. Deleting the namespace (step 2) removes all of them.
+4. **Secrets you created by hand:** `postgres-credentials`, `broker-credentials`, `broker-signing-key` (and any capability service-token Secret you stored). They are not in the overlay, so only the Namespace delete of step 2 removes them; if you kept the namespace, `kubectl delete secret` them. Revoke the model API key
+   and the OIDC client secret at their providers; deleting a Secret does not.
+5. **Check what is left:** `kubectl get all,pvc,secret,configmap -n kubeclaw` (if the namespace still exists, or `kubectl get namespace kubeclaw` returns `NotFound` when step 2 removed it). If you rendered the overlay without the Namespace and now want it gone, `kubectl delete namespace kubeclaw`.
+6. **Delete the cluster-scoped objects, which a namespace delete does not touch:** the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns` and the ClusterRoleBindings
+   `kubeclaw-restricted-dns`, `kubeclaw-broker-dns` and `kubeclaw-coordinator-auth-delegator` (`deploy/base`; `kubectl delete -k` removes them as it renders them, but deleting only the namespace does not). With
+   the single-namespace overlay there are none ("Single-namespace mode"). KubeClaw installs no CustomResourceDefinitions and no webhooks (the `CiliumNetworkPolicy` objects are namespaced and need Cilium's own CRD). If you used the least-privilege flow, the cluster admin also created the ClusterRole and ClusterRoleBinding `kubeclaw-deployer` (`deploy/reference/deployer-rbac.yaml`) and the Namespace's Pod Security labels (`deploy/reference/admin-bootstrap.sh`). Check with `kubectl get clusterrole,clusterrolebinding | grep kubeclaw`.
+7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (`deploy/secret-namespaces`, the `kubernetes` secret backend; they are a separate standalone kustomization, **not** part of any overlay's resources, so step 2 never touches them: `kubectl delete -k deploy/secret-namespaces`; deleting them deletes the managed secrets),
+   and any capability namespaces you labelled `kubeclaw.io/capability-namespace` with what you deployed in them.
+8. **Leftovers outside the cluster:** images in your registry, any external PostgreSQL database, Vault secrets under your prefix, the IdP clients, and your copies of the keyring and dumps.
+
 ## Environment variable reference
 
 Every `KUBECLAW_*` variable the coordinator and the broker read, taken from their parse sites
@@ -2596,6 +2920,21 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_ADMIN_API_KEY` | unset (or `--api-key`) | Admin API key (`kcak_...`, from `kubeclaw-admin api-key create`) used instead of a session token; same grants as its owner. Preferred over the flag, which leaks through `ps`. | all |
 | `KUBECLAW_ADMIN_CA_FILE` | unset (or `--ca-file`) | PEM file of an extra CA to trust for an `https://` admin URL (coordinator listener TLS with a private CA). Without it the built-in web roots apply. | all |
 
+Every `kubeclaw-admin` subcommand path is written out in this runbook (a test walks `kubeclaw-admin --help` and fails on one that is not). Where each group is
+described, with the grant it needs (`kubeclaw-admin <group> --help` lists the verbs and flags):
+
+| Commands | Grant | Where |
+|---|---|---|
+| `login`, `login-oidc`, `logout`, `whoami`, `api-key` | none (`admin:users` for another user's keys) | step 12, "Admin API keys" |
+| `users`, `user`, `registration`, `link-identity`, `unlink-identity`, `identity` | `admin:users`, `admin:registration` | "First sign-in", "Controlling registration", step 10, step 11a |
+| `role`, `binding`, `group` | `admin:roles`, `admin:groups` | step 11, "Give a channel's users tool access" |
+| `registry`, `capability`, `channel-token`, `channel-instance` | `admin:tools`, `admin:capabilities`, `admin:channels`, `admin:channel_tokens`, `admin:channel_instances` | step 12 |
+| `quota` | `admin:quota` | "Operating quota buckets" |
+| `schedule`, `turn`, `task`, `approval`, `conversation`, `audit` | `admin:schedules`, `admin:turns`, `admin:tasks`, `admin:approvals`, `admin:conversations`, `admin:audit` | "Operating schedules", "Operating turn control", "Operating approvals", "Operating background tasks", "Retention" |
+| `agent-profile`, `agent-run` | `admin:agent_profiles`, `admin:agent_runs` | "Operating subagents" |
+| `sandbox`, `volume`, `tool-output-rule` | `admin:sandboxes`, `admin:volumes`, `admin:tool_output_rules` | "Operating sandboxes", "Managed volumes", "Tool output defences" |
+| `secret`, `service` | `admin:secrets`, `admin:services` | "Operating secret backends and dynamic services" |
+
 ### Job runner modes
 
 `kubernetes` builds a Kubernetes client (in-cluster config, or `KUBECONFIG`) and runs tools as Jobs;
@@ -2638,6 +2977,7 @@ Spec `docs/specs/2026-11-26-v2-exec-templates.md`; tool author guide section 13.
 
 Spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; tool author guide section 14; routes in `docs/ADMIN-API.md`, "Sandboxes". Migration `0082` adds the table `sandbox_manifest` (a new table: nothing existing changes, and the image CHECK is the tool table's exact-digest pattern). Apply it before using `kubeclaw-admin sandbox`.
 
+- **Registering and removing sandboxes.** All four verbs need `admin:sandboxes` (`read` for `get` and `list`): `kubeclaw-admin sandbox put --file <sandbox.json>` upserts a sandbox (the file's own `name` is the one that is `PUT`; warnings are printed to stderr), `kubeclaw-admin sandbox get <name>` prints one, `kubeclaw-admin sandbox list` prints every sandbox as a JSON array, and `kubeclaw-admin sandbox delete <name>` removes one. The manifest fields are in the tool author guide, section 14.
 - **Turn it on.** Set `KUBECLAW_SANDBOX_EXEC=true` on the coordinator and grant `invoke sandbox:<name>` to the users and channel instances that may use each sandbox (a separate permission: `tool:*` never covers it). The executor is delivered as for command-template tools (the `kubeclaw-exec-install` init container), so the same coordinator-image requirements apply.
 - **The deny policy.** `deploy/base/networkpolicy.yaml` ships `kubeclaw-sandbox-deny`, which selects `kubeclaw.io/sandbox: "none"` pods and has no rules (no egress, no ingress). The coordinator checks that it exists before every `network: none` dispatch and refuses the call when it does not (cached 30 s when present and 5 s when missing, so a deletion takes up to 30 s to show and a restore up to 5 s). The Role `coordinator-jobs` (`deploy/base/coordinator-rbac.yaml`) therefore holds `get` on `networkpolicies` with `resourceNames: [kubeclaw-sandbox-deny]` and nothing else about NetworkPolicies; an install with its own Role (including the single-namespace one, which inherits the base Role) must add that rule, or every `none` sandbox is refused as if the policy were missing. The least-privilege deployer already manages NetworkPolicies and needs no change.
 - **Check that your CNI enforces it.** "No network" holds only while the policy exists AND the CNI enforces NetworkPolicy; a CNI that does not (flannel without a policy engine, for example) leaves the pod with open egress. Test once on your cluster: register a `network: none` sandbox whose allowlist has `wget` or `nc`, approve a call that fetches `http://broker.<namespace>.svc.cluster.local:8443/`, and expect a connection or name-resolution failure; the same call from a `network: broker` sandbox must get an HTTP answer (the e2e suite `e2e/tests/sandbox_exec.rs` does exactly this on Cilium).
@@ -2671,6 +3011,7 @@ Spec `docs/specs/2026-11-26-v2-managed-volumes.md`; tool author guide section 14
 - **Startup check.** The coordinator asks the API server (a `SelfSubjectAccessReview`, no extra RBAC) whether it may `create persistentvolumeclaims` and logs the answer at startup. A definitive answer is cached; after adding the component restart the coordinator.
 - **Storage class requirements.** Coordinator-created claims are `ReadWriteOnce` and use the class's `storage_class` or the cluster default. The storage class must have `reclaimPolicy: Delete`, otherwise a deleted PVC leaves its PV (and the user's data) behind (risk 370); the coordinator has no cluster-scoped rights to check this. A `WaitForFirstConsumer` class works (the claim binds when the first Job is scheduled). Deployment classes mount an operator claim that must offer `ReadOnlyMany` or `ReadWriteMany`.
 - **Erasure timing.** Erasing a conversation or user marks the volumes at once; a sweep every 60 s deletes the PVCs and drops the rows (`volumes_pending` in the erase response counts them). The same sweep deletes idle volumes (class `idle_days`), returns volumes whose lease lapsed to `ready` once no labelled pod remains, and deletes orphan `kc-vol-*` PVCs older than 10 minutes that no row, no class claim and no owner reference accounts for. With `KUBECLAW_VOLUMES` off the sweep still deletes erasing volumes and orphans when RBAC allows. A coordinator restart in the middle of a call delays reuse of its volume by the lease plus up to 60 s (risk 372).
+- **Classes.** `kubeclaw-admin volume put --file <class.json>` upserts a class (the file's own `name` is the one that is `PUT`), `kubeclaw-admin volume get <name>` prints one, `kubeclaw-admin volume list` prints every class as a JSON array and `kubeclaw-admin volume delete <name>` removes one; all need `admin:volumes` (`read` for `get` and `list`).
 - **Operating.** `kubeclaw-admin volume instances <class>` lists a class's volumes; `--erase <id>` or `--erase-all` marks them for deletion. A class cannot be deleted while a manifest names it or instances exist.
 - **Metrics.** `kubeclaw_volume_created_total{class}`, `kubeclaw_volume_deleted_total{class,reason}` (`idle`, `erased`, `operator`, `orphan`, and `other` for rows that never got a PVC: `unprovisioned`, `create_failed`; an orphan PVC has no known class and counts under `class="unknown"`), `kubeclaw_volume_busy_total{class}` (calls that gave up waiting), `kubeclaw_volume_delete_failures_total{class}` and the gauge `kubeclaw_volume_active`. The gauge is per process (whichever sweep ran last): with several replicas use the maximum across them. A lapsed volume whose pods persist for 10 sweeps in a row is logged once at warn level (`has had pods for many sweeps in a row`); there is no separate metric. A persistently growing `kubeclaw_volume_delete_failures_total` means a PVC the coordinator cannot delete; it stays counted against the quotas.
 - See PROJECT-STATE risks 369-374.
@@ -2688,7 +3029,7 @@ Docker daemon (Postgres and Vault run as throwaway containers); the `docs` job n
 but no cluster. After editing anything under `docs/` run `scripts/ci.sh docs`; `docs/DOC-TESTS.md` explains what the doc tests
 check and how to update one. `.github/workflows/ci.yml` runs the same jobs on pushes to main and on pull requests, and
 `.github/workflows/e2e.yml` (manual) runs the smoke tier on one minikube cluster; neither has run on a hosted runner yet. The
-full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`).
+full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`). The harness's default minikube profile and kubectl context is `kubeclaw-e2e` (override with `KUBECLAW_E2E_PROFILE`); shards 2..4 are `kubeclaw-e2e-2..4`.
 
 ## Running outside Kubernetes
 
@@ -2906,6 +3247,25 @@ Running Jobs keep the posture they were spawned with, and in-flight Jobs run to 
 - An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
 - Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). A tool that declares `background.reporting` can post progress notes and spill a large report; without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that); foreground Job logs have their own cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, default 8 MiB, see "Tool output defences"), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
 
+## Operating quota buckets
+
+A quota bucket is a token bucket per subject and kind (see the per-feature sections for the kinds that matter to them). `kubeclaw-admin quota set` upserts
+one, and `list`, `get` and `delete` inspect and remove it. All need `admin:quota` (`read` for `list` and `get`, `admin` for `set` and `delete`); there is no
+escalation guard, because a bucket bounds consumption and grants nothing. The subject is exactly one of `--user <username>` or `--channel-instance <id>`:
+
+```bash
+kubeclaw-admin quota set --user <username> --kind llm_turn --capacity 20 --refill-per-second 0.05
+kubeclaw-admin quota list                                  # every bucket, as a JSON array
+kubeclaw-admin quota get --user <username> --kind llm_turn  # GET /admin/quota/user/<username>/llm_turn
+kubeclaw-admin quota get --channel-instance <id> --kind llm_turn
+kubeclaw-admin quota delete --user <username> --kind llm_turn
+```
+
+`--kind` is one of `llm_turn`, `tool_invocation`, `schedule_create`, `schedule_fire`, `llm_call`, `embedding_call`, `task_create`, `attachment_fetch` or
+`agent_run`. A new bucket starts full; an update that lowers `--capacity` clamps the current tokens down to it. **Deleting a bucket is not symmetric:** for a named
+user the kind becomes **unrestricted** again (a missing bucket is opt-in), but for `--user anonymous` it becomes **denied** again unless a `--channel-instance` bucket for that kind also exists: the anonymous principal is
+denied only when neither its own bucket nor the channel-instance bucket exists (a channel-instance bucket alone also admits anonymous senders).
+
 ## Operating schedules (migration 0027)
 
 A schedule is a deferred or recurring turn in one conversation, created by the
@@ -2952,8 +3312,8 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 - Cancelling refunds no quota. `schedule_create` and `schedule_fire` are
   per-principal (and per-channel) rate-limit quota buckets (token buckets);
   `schedule_create` is not an active-schedule count, so there is no slot to
-  return. Manage the buckets with `kubeclaw-admin quota set|list|delete` (see
-  PROJECT-STATE, "quota administration").
+  return. Manage the buckets with `kubeclaw-admin quota set`, `quota list` and `quota delete` (see
+  "Operating quota buckets").
 - The model's tools are `kubeclaw/list_schedules` and `kubeclaw/cancel_schedule`.
   What the model sees: at most 50 schedules of its own conversation (live
   first, then cancelled; `truncated: true` if more), payloads clipped to 500
@@ -3003,6 +3363,7 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 
 ```bash
 kubeclaw-admin turn list                  # running and queued turns, oldest first
+kubeclaw-admin turn get <turn-id>         # one turn (GET /admin/turns/:turn_id)
 kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 ```
 
@@ -3077,6 +3438,24 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
     safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
     are per process, and recovery assumes that a lapsed row belongs to a dead process (risk 169).
 - Existing installs need no change: adapters that never send `control` behave as before.
+
+## Operating approvals (operator view)
+
+A tool call that needs approval (`requires_approval`, `approval_tools`, a guard `ask`, a sandbox call) is decided by the **user** whose turn raised it, through
+`/approve` in the channel or the `/v1/approvals` API (`docs/ADMIN-API.md`, "User approvals"). An operator with `admin:approvals` sees every user's approvals
+and may refuse a pending one, but can never approve one:
+
+```bash
+kubeclaw-admin approval list [--user <username>] [--state <state>]   # newest first; state is pending|approved|denied|expired|cancelled
+kubeclaw-admin approval get <approval-id>                           # one approval (GET /admin/approvals/:id)
+kubeclaw-admin approval deny <approval-id>                          # POST /admin/approvals/:id/deny
+```
+
+`list` and `get` need `read` on `admin:approvals` and print JSON (a list is an array); the call's arguments are never shown. An unknown `--user` is `not found`.
+`deny` needs `admin`: the model is told that an operator declined the call; it prints the recorded approval object as JSON. It answers 404 for an unknown id,
+202 with the approval still shown as pending when the waiting turn has not acknowledged the decision within the acknowledgement wait (read it again with `get`), and 409 `not_pending` when the
+approval was already decided, expired or cancelled,
+and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 
 ## Operating background tasks (G5b)
 
@@ -3635,6 +4014,11 @@ Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a m
 # a profile; put needs admin on admin:agent_profiles (at most 20 profiles exist)
 kubeclaw-admin agent-profile put scout --file /tmp/scout.json
 # {"description": "Fetches and summarises pages", "system_prompt": "...", "tools": ["http_get"], "max_iterations": 10, "timeout_seconds": 300}
+
+# read and remove them (admin:agent_profiles, read for the first two)
+kubeclaw-admin agent-profile list             # every profile, as a JSON array
+kubeclaw-admin agent-profile get scout
+kubeclaw-admin agent-profile delete scout     # a run already started keeps its snapshot of the profile
 
 # the grants, in a role bound to the user and to the channel instance
 echo '{"permissions": [
@@ -4239,7 +4623,9 @@ kubeclaw-admin service add github --url https://api.github.com --auth bearer --s
 kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
 kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
 kubeclaw-admin service get <id>
-kubeclaw-admin service approve <id>                                          # also reject | disable
+kubeclaw-admin service approve <id>                                          # pending|disabled -> active; prints "<name> <status>"
+kubeclaw-admin service reject <id>                                           # pending -> rejected
+kubeclaw-admin service disable <id>                                          # pending|active -> disabled
 kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
 ```
 

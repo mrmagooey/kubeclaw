@@ -1,7 +1,7 @@
 # UNVERIFIED: this workflow has never run on any runner. It is a starting point, written from e2e/cluster-up.sh and from the
 # sibling repositories' e2e workflows (kubeclaw-capability-rag, kc-postgres-capability), not from a run.
 #
-# Manual only (workflow_dispatch). It brings up ONE minikube cluster (profile kubeclaw-v2) with e2e/cluster-up.sh, then runs the
+# Manual only (workflow_dispatch). It brings up ONE minikube cluster (profile kubeclaw-e2e) with e2e/cluster-up.sh, then runs the
 # smoke tier of the gate on it (e2e/gate.sh --tier smoke; the file list is e2e/gate/smoke.txt). cluster-up.sh builds every e2e
 # image from source, so a cold run is long (the timeout below is a guess, not a measurement). Needs Docker.
 #
@@ -21,7 +21,7 @@ on:
 permissions:
   contents: read
 env:
-  KUBECLAW_E2E_PROFILE: kubeclaw-v2
+  KUBECLAW_E2E_PROFILE: kubeclaw-e2e
   KUBECLAW_E2E_MEMORY: ${{ vars.KUBECLAW_E2E_MEMORY || '6144' }}
   KUBECLAW_E2E_CPUS: ${{ vars.KUBECLAW_E2E_CPUS || '2' }}
 jobs:

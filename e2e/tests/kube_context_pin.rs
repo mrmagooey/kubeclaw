@@ -1,5 +1,5 @@
 //! Harness guard (docs/specs/2026-10-07-v2-workload-identity.md §18): every `kubectl` the e2e support code spawns is
-//! pinned to the harness context (`KUBECLAW_E2E_PROFILE`, default `kubeclaw-v2`), so a shared current-context change (another agent running `kubectl config
+//! pinned to the harness context (`KUBECLAW_E2E_PROFILE`, default `kubeclaw-e2e`), so a shared current-context change (another agent running `kubectl config
 //! use-context`, a second minikube profile) cannot redirect the tests. No cluster is contacted here.
 use std::path::{Path, PathBuf};
 
@@ -95,7 +95,7 @@ fn every_minikube_invocation_names_the_env_derived_profile() {
                 assert!(
                     window.contains("\"-p\"")
                         && window.contains("kube_context()")
-                        && !window.contains("\"kubeclaw-v2\""),
+                        && !window.contains("\"kubeclaw-e2e\""),
                     "{}:{}: minikube without -p &kube_context():\n{window}",
                     path.display(),
                     i + 1
@@ -116,7 +116,7 @@ fn kubectl_cmd_carries_the_context_flag_first() {
     let want = std::env::var("KUBECLAW_E2E_PROFILE")
         .ok()
         .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "kubeclaw-v2".to_string());
+        .unwrap_or_else(|| "kubeclaw-e2e".to_string());
     assert_eq!(support::kube_context(), want);
     let cmd = support::kubectl_cmd();
     assert_eq!(cmd.get_program().to_string_lossy(), "kubectl");
@@ -163,7 +163,7 @@ fn the_default_profile_and_namespace_equal_the_harness_lib_defaults_and_the_scri
             "{script} must source harness-lib.sh for the pinned kubectl()"
         );
         assert!(
-            !text.contains("PROFILE=\"kubeclaw-v2\""),
+            !text.contains("PROFILE=\"kubeclaw-e2e\""),
             "{script}: the profile comes from KUBECLAW_E2E_PROFILE via harness-lib.sh"
         );
     }

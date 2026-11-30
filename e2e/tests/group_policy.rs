@@ -1,7 +1,7 @@
 // e2e/tests/group_policy.rs
 //
 // Per-channel-instance `group_policy` (`dm_only` default | `members`) on an adapter_attested channel, through the reference
-// vehicle. Requires the cluster from `bash e2e/build-images.sh` + `kubectl --context kubeclaw-v2 apply -k e2e/manifests`; every
+// vehicle. Requires the cluster from `bash e2e/build-images.sh` + `kubectl --context kubeclaw-e2e apply -k e2e/manifests`; every
 // test body starts with `device_env()`. Serial: `--test-threads=1` (the tests mutate the shared `device-e2e` instance).
 mod support;
 

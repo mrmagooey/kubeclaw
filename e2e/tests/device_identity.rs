@@ -1,7 +1,7 @@
 // e2e/tests/device_identity.rs
 //
 // G7 (docs/specs/2026-10-09-v2-device-bound-identity.md): device-bound channel identity, through the reference vehicle.
-// Requires the cluster from `bash e2e/build-images.sh` + `kubectl --context kubeclaw-v2 apply -k e2e/manifests`; every test
+// Requires the cluster from `bash e2e/build-images.sh` + `kubectl --context kubeclaw-e2e apply -k e2e/manifests`; every test
 // body starts with `device_env()`, whose precondition names that command when the cluster is stale. Serial: `--test-threads=1`
 // (the tests share the global attested-ceiling role).
 mod support;

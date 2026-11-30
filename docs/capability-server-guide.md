@@ -16,6 +16,8 @@ A capability is an MCP server reachable over streamable HTTP at one URL (the `en
 `/mcp`). The coordinator is its only client. It lists your tools, and the model can call them as `<capability>__<tool>`. It may
 also call your hooks (section 6). A server that exposes no hooks is a plain tool provider.
 
+Every manifest field, with type, required/default and meaning, is in [capability author guide section 5r](capability-author-guide.md#5r-capability-manifest-reference).
+
 You are semi-trusted. You hold no LLM credential; you reach the model only through the gateway (author guide, section 1 to 3).
 
 ## 2. Serve the endpoint
@@ -71,7 +73,7 @@ What your tool returns, and what the model and the user each see, is
 ## 6. Hooks
 
 A hook is a tool with a reserved name. You declare the ones you serve in the manifest's `hooks` array; no other `kubeclaw/` or `kubeclaw.` name is
-accepted there. Each hook has two spellings: the dotted form is preferred and the `kubeclaw/` form remains accepted (`kubeclaw/on_attachment`, `kubeclaw/on_turn_pre`, `kubeclaw/on_turn_post`, `kubeclaw/on_tool_result`, `kubeclaw/on_principal_disabled`, `kubeclaw/on_principal_enabled`, `kubeclaw/on_principal_erased`, `kubeclaw/on_task_complete`). Declaring both spellings of one hook is a 400, and the coordinator calls you with the
+accepted there. Each hook has two spellings: the dotted form is preferred and the `kubeclaw/` form remains accepted (`kubeclaw/on_attachment`, `kubeclaw/on_turn_pre`, `kubeclaw/on_turn_reply`, `kubeclaw/on_turn_post`, `kubeclaw/on_tool_result`, `kubeclaw/on_tool_call`, `kubeclaw/on_principal_disabled`, `kubeclaw/on_principal_enabled`, `kubeclaw/on_principal_erased`, `kubeclaw/on_task_complete`: ten hooks in all). Declaring both spellings of one hook is a 400, and the coordinator calls you with the
 spelling your manifest declared. The turn hooks are hidden from the model but not outside authorization: the coordinator calls them only for a principal
 who may reach `capability:<your name>`. The three principal-lifecycle hooks are the exception (they are about a user, not called for one; see the capability author guide section 5m). Unlike the lifecycle hooks, which are not checked against any grant, `kubeclaw.on_task_complete` is checked against the task principal's `capability:<name>` grant under the task channel's ceiling (author guide section 5o). Authority: architecture spec section 6.3; M2b spec section 6; code in
 `crates/coordinator/src/turn/hooks.rs`. The attachment hook has its own walkthrough: [Writing an attachment hook](capability-author-guide.md#5n-writing-an-attachment-hook).

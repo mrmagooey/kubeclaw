@@ -173,7 +173,7 @@ pub fn device_configured() -> Result<()> {
     kubectl(&["-n", NAMESPACE, "get", "deployment/channel-device", "-o", "name"]).map_err(|e| {
         anyhow::anyhow!(
             "PRECONDITION: deployment/channel-device is missing ({e:#}): run `bash e2e/build-images.sh` then \
-             `kubectl --context kubeclaw-v2 apply -k e2e/manifests` (cluster-up.sh does both)"
+             `kubectl --context kubeclaw-e2e apply -k e2e/manifests` (cluster-up.sh does both)"
         )
     })?;
     // The deployed coordinator must know the scheme: a stale image would answer the seed below with an opaque CHECK violation.
@@ -181,7 +181,7 @@ pub fn device_configured() -> Result<()> {
     ensure!(
         has_role.trim() == "1",
         "PRECONDITION: the role attested-ceiling does not exist (migration 0033 not applied): the deployed coordinator image predates \
-         G7; run `bash e2e/build-images.sh` then `kubectl --context kubeclaw-v2 apply -k e2e/manifests` and restart deployment/coordinator"
+         G7; run `bash e2e/build-images.sh` then `kubectl --context kubeclaw-e2e apply -k e2e/manifests` and restart deployment/coordinator"
     );
     Ok(())
 }
