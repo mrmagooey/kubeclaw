@@ -7,7 +7,7 @@
 //! and immediately before a turn starts -- never before, so a
 //! rejected/forged delivery can never burn a real key.
 
-use sqlx::PgPool;
+use sqlx::{PgExecutor, PgPool};
 use std::time::Duration;
 
 /// One atomic gate: `true` = first sighting (proceed); `false` = duplicate
@@ -18,17 +18,27 @@ use std::time::Duration;
 /// work, so there is no check-then-insert window for two concurrent
 /// deliveries of the same key to both see "not seen yet".
 pub async fn mark_inbound_seen(
-    pool: &PgPool,
+    exec: impl PgExecutor<'_>,
     channel_instance_id: &str,
     dedupe_key: &str,
 ) -> anyhow::Result<bool> {
+    Ok(try_mark_inbound_seen(exec, channel_instance_id, dedupe_key).await?)
+}
+
+/// [`mark_inbound_seen`] with the raw `sqlx::Error`, for store modules that run it inside their own transaction
+/// (`crate::turn::admit_inbound_turn`). The same single statement.
+pub(crate) async fn try_mark_inbound_seen(
+    exec: impl PgExecutor<'_>,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+) -> Result<bool, sqlx::Error> {
     let inserted: Option<String> = sqlx::query_scalar(
         "INSERT INTO inbound_seen (channel_instance_id, dedupe_key) VALUES ($1, $2) \
          ON CONFLICT DO NOTHING RETURNING dedupe_key",
     )
     .bind(channel_instance_id)
     .bind(dedupe_key)
-    .fetch_optional(pool)
+    .fetch_optional(exec)
     .await?;
     Ok(inserted.is_some())
 }
@@ -54,14 +64,23 @@ pub async fn mark_inbound_seen(
 /// it computed a dedupe key at all, regardless of exactly how far
 /// `mark_inbound_seen` got.
 pub async fn release_inbound_seen(
-    pool: &PgPool,
+    exec: impl PgExecutor<'_>,
     channel_instance_id: &str,
     dedupe_key: &str,
 ) -> anyhow::Result<()> {
+    Ok(try_release_inbound_seen(exec, channel_instance_id, dedupe_key).await?)
+}
+
+/// [`release_inbound_seen`] with the raw `sqlx::Error` (see [`try_mark_inbound_seen`]).
+pub(crate) async fn try_release_inbound_seen(
+    exec: impl PgExecutor<'_>,
+    channel_instance_id: &str,
+    dedupe_key: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query("DELETE FROM inbound_seen WHERE channel_instance_id = $1 AND dedupe_key = $2")
         .bind(channel_instance_id)
         .bind(dedupe_key)
-        .execute(pool)
+        .execute(exec)
         .await?;
     Ok(())
 }

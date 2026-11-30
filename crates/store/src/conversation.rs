@@ -1404,6 +1404,13 @@ async fn erase_core(
     .context("erase: scrub tasks")?
     .rows_affected();
 
+    // Turn rows (docs/specs/2026-11-30-v2-durable-turns.md T12): lock order conversation, then tasks (above), then turn rows. A row
+    // can hold the inbound text of a still-queued message, so it goes with the conversation; by ref too, for a row whose
+    // conversation_id was never set (the conversation delete below would cascade only the others).
+    crate::turn::delete_for_conversation(&mut tx, instance, conversation_ref, conv)
+        .await
+        .context("erase: delete turn rows")?;
+
     // Schedules: soft cancel (both columns together: schedule_cancel_pair), prompt text cleared, ref overwritten.
     // One statement: lock the rows, then count exactly those this erase moved from live to cancelled.
     let schedules_cancelled: i64 = sqlx::query_scalar(

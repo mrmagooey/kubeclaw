@@ -1,0 +1,408 @@
+//! Durable turn records (docs/specs/2026-11-30-v2-durable-turns.md T2-T5, T12; migration `0091_turn.sql`).
+//!
+//! One `turn` row mirrors a turn from admission to end, so a queued inbound message and a turn cut by a restart are recoverable.
+//! The coordinator's `TurnControl` stays the scheduler; rows only mirror it. Ownership follows `agent_run` (migration 0076): a row
+//! carries the `owner_instance` of the process that holds it and a `lease_until` that process renews ([`renew_leases`]); another
+//! process claims lapsed rows ([`claim_lapsed`]) and a graceful shutdown hands its rows over at once ([`release_leases`]).
+//!
+//! Transaction ownership. Functions that must be atomic with another write take `&mut PgConnection` and run inside the CALLER's
+//! transaction ([`admit_inbound_turn`], [`insert_running`], [`release_inbound_turn`], [`claim_lapsed`]); the caller commits. Single
+//! statements take `impl PgExecutor` (a pool or a connection). All functions return the raw `sqlx::Error`.
+
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::{postgres::PgRow, PgConnection, PgExecutor, Row};
+use std::time::Duration;
+use uuid::Uuid;
+
+macro_rules! string_enum {
+    ($(#[$m:meta])* $name:ident { $($variant:ident => $s:literal),+ $(,)? }) => {
+        $(#[$m])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $($variant),+ }
+        impl $name {
+            /// The stored text (the column's CHECK values).
+            pub fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $s),+ }
+            }
+            /// The inverse of [`Self::as_str`]; `None` for any other text.
+            pub fn parse(s: &str) -> Option<Self> {
+                match s { $($s => Some(Self::$variant),)+ _ => None }
+            }
+        }
+    };
+}
+
+string_enum! {
+    /// Which of the four `run_turn` sources a row belongs to.
+    TurnKind { Inbound => "inbound", Scheduled => "scheduled", TaskResult => "task_result", TaskGroupResult => "task_group_result" }
+}
+string_enum! {
+    /// `queued` (admitted, waiting for its slot), `running`, `ended` (always with an [`EndReason`]).
+    TurnState { Queued => "queued", Running => "running", Ended => "ended" }
+}
+string_enum! {
+    /// Why a turn ended.
+    EndReason {
+        Completed => "completed", Failed => "failed", Cancelled => "cancelled",
+        Interrupted => "interrupted", Expired => "expired", Released => "released",
+    }
+}
+
+/// A row to insert. `owner` and `lease` are the admitting process's instance id and lease length.
+#[derive(Debug, Clone)]
+pub struct NewTurn {
+    pub id: Uuid,
+    pub kind: TurnKind,
+    pub channel_instance_id: String,
+    pub conversation_ref: String,
+    pub principal_id: Uuid,
+    pub conversation_id: Option<Uuid>,
+    /// Schedule id, task id or group id (not for inbound).
+    pub source_ref: Option<String>,
+    /// Inbound data until the user message row exists (T12).
+    pub payload: Option<Value>,
+    pub owner: Uuid,
+    pub lease: Duration,
+}
+
+/// A full `turn` row.
+#[derive(Debug, Clone)]
+pub struct TurnRow {
+    pub id: Uuid,
+    pub kind: TurnKind,
+    pub channel_instance_id: String,
+    pub conversation_ref: String,
+    pub principal_id: Uuid,
+    pub conversation_id: Option<Uuid>,
+    pub source_ref: Option<String>,
+    pub payload: Option<Value>,
+    pub state: TurnState,
+    pub end_reason: Option<EndReason>,
+    pub end_routed_at: Option<DateTime<Utc>>,
+    pub owner_instance: Uuid,
+    pub lease_until: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+    pub started_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<DateTime<Utc>>,
+}
+
+const COLUMNS: &str = "id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, state, \
+                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at";
+
+fn decode<T>(col: &str, v: Option<T>) -> Result<T, sqlx::Error> {
+    v.ok_or_else(|| sqlx::Error::Decode(format!("turn.{col}: unknown value").into()))
+}
+
+impl TurnRow {
+    fn from_row(r: &PgRow) -> Result<Self, sqlx::Error> {
+        let kind: String = r.try_get("kind")?;
+        let state: String = r.try_get("state")?;
+        let end_reason: Option<String> = r.try_get("end_reason")?;
+        Ok(Self {
+            id: r.try_get("id")?,
+            kind: decode("kind", TurnKind::parse(&kind))?,
+            channel_instance_id: r.try_get("channel_instance_id")?,
+            conversation_ref: r.try_get("conversation_ref")?,
+            principal_id: r.try_get("principal_id")?,
+            conversation_id: r.try_get("conversation_id")?,
+            source_ref: r.try_get("source_ref")?,
+            payload: r.try_get("payload")?,
+            state: decode("state", TurnState::parse(&state))?,
+            end_reason: match end_reason {
+                Some(s) => Some(decode("end_reason", EndReason::parse(&s))?),
+                None => None,
+            },
+            end_routed_at: r.try_get("end_routed_at")?,
+            owner_instance: r.try_get("owner_instance")?,
+            lease_until: r.try_get("lease_until")?,
+            created_at: r.try_get("created_at")?,
+            started_at: r.try_get("started_at")?,
+            ended_at: r.try_get("ended_at")?,
+        })
+    }
+}
+
+fn secs(d: Duration) -> f64 {
+    d.as_secs_f64()
+}
+
+/// What [`admit_inbound_turn`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdmitOutcome {
+    /// The key was newly recorded (or there was no key) and the row was inserted.
+    Recorded,
+    /// The key was already recorded: nothing was written.
+    Duplicate,
+}
+
+async fn insert_row(
+    conn: &mut PgConnection,
+    row: &NewTurn,
+    state: TurnState,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, \
+                           state, owner_instance, lease_until, started_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(secs => $11), \
+                 CASE WHEN $9 = 'running' THEN now() END)",
+    )
+    .bind(row.id)
+    .bind(row.kind.as_str())
+    .bind(&row.channel_instance_id)
+    .bind(&row.conversation_ref)
+    .bind(row.principal_id)
+    .bind(row.conversation_id)
+    .bind(&row.source_ref)
+    .bind(&row.payload)
+    .bind(state.as_str())
+    .bind(row.owner)
+    .bind(secs(row.lease))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// T3: records the inbound dedupe key and inserts the turn row, as one unit inside the CALLER's transaction (`conn` must be in one,
+/// or the two writes are not atomic). With `dedupe_key` the key is recorded by the statement `mark_inbound_seen` runs
+/// (`INSERT INTO inbound_seen .. ON CONFLICT DO NOTHING`) and the row is inserted ONLY if the key was newly recorded; without a key
+/// the row is inserted unconditionally. `state` of the new row is `queued` unless `running` is true (the immediate path: slot granted,
+/// `started_at = now()`).
+pub async fn admit_inbound_turn(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    dedupe_key: Option<&str>,
+    row: &NewTurn,
+    running: bool,
+) -> Result<AdmitOutcome, sqlx::Error> {
+    if let Some(key) = dedupe_key {
+        if !crate::inbound::try_mark_inbound_seen(&mut *conn, instance_id, key).await? {
+            return Ok(AdmitOutcome::Duplicate);
+        }
+    }
+    insert_row(
+        conn,
+        row,
+        if running {
+            TurnState::Running
+        } else {
+            TurnState::Queued
+        },
+    )
+    .await?;
+    Ok(AdmitOutcome::Recorded)
+}
+
+/// Inserts a row already `running` (`started_at = now()`): scheduled and follow-up turns, which hold their slot before they start
+/// (T10, T11). Runs in the caller's transaction when `conn` is in one (T10 merges it with the schedule advance).
+pub async fn insert_running(conn: &mut PgConnection, row: &NewTurn) -> Result<(), sqlx::Error> {
+    insert_row(conn, row, TurnState::Running).await
+}
+
+/// `queued -> running`: the slot was granted. Sets `started_at`, the owner and a fresh lease. `false` when the row is not `queued`
+/// (already running, ended or absent).
+pub async fn mark_running(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    owner: Uuid,
+    lease: Duration,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET state = 'running', started_at = now(), owner_instance = $2, lease_until = now() + make_interval(secs => $3) \
+         WHERE id = $1 AND state = 'queued'",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(secs(lease))
+    .execute(exec)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Ends an unfinished row with `reason` (and nulls its payload: T12). `false` when the row was already ended or is absent, so the
+/// first end wins and a repeat is a no-op.
+pub async fn end(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    reason: EndReason,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET state = 'ended', end_reason = $2, ended_at = now(), payload = NULL WHERE id = $1 AND state <> 'ended'",
+    )
+    .bind(id)
+    .bind(reason.as_str())
+    .execute(exec)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// [`end`] with `released`: for a row whose key is not (or no longer) recorded.
+pub async fn release(exec: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    end(exec, id, EndReason::Released).await
+}
+
+/// T3: ends the row `released` AND deletes its inbound dedupe key (`release_inbound_seen`'s statement), so a released key can never be
+/// recovered and run twice. Both in the caller's transaction. The key is released even when the row is already ended or absent (a row
+/// from before the table existed); the return value is whether this call ended the row.
+pub async fn release_inbound_turn(
+    conn: &mut PgConnection,
+    instance_id: &str,
+    dedupe_key: &str,
+    id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let ended = end(&mut *conn, id, EndReason::Released).await?;
+    crate::inbound::try_release_inbound_seen(&mut *conn, instance_id, dedupe_key).await?;
+    Ok(ended)
+}
+
+/// T12: clears the payload of an unfinished row (called with the user `message` insert). Idempotent; `false` when nothing changed.
+pub async fn null_payload(exec: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query("UPDATE turn SET payload = NULL WHERE id = $1 AND payload IS NOT NULL")
+            .bind(id)
+            .execute(exec)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// T5: extends the lease of this owner's unfinished rows. Returns how many were renewed.
+pub async fn renew_leases(
+    exec: impl PgExecutor<'_>,
+    owner: Uuid,
+    lease: Duration,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET lease_until = now() + make_interval(secs => $2) WHERE owner_instance = $1 AND state <> 'ended'",
+    )
+    .bind(owner)
+    .bind(secs(lease))
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+/// T9: graceful shutdown hands the owner's unfinished rows over at once (`lease_until = now()`), so the next process's recovery claims
+/// them without waiting a lease. Returns how many rows were released.
+pub async fn release_leases(exec: impl PgExecutor<'_>, owner: Uuid) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET lease_until = now() WHERE owner_instance = $1 AND state <> 'ended'",
+    )
+    .bind(owner)
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
+/// T5: selects up to `limit` unfinished rows whose lease lapsed and whose owner is NOT `self_owner` (a live process never reclaims its
+/// own rows), oldest `created_at` first, `FOR UPDATE SKIP LOCKED`: concurrent claimers get disjoint rows. Returns the full rows,
+/// payload included. The row locks last until the CALLER's transaction ends, and the rows still belong to their old owner: the caller
+/// does its work and then calls [`take_over`] (to run the row) or [`end`] (to finish it) in the same transaction. Claiming is a
+/// separate step from taking over so a caller that decides to leave a row (a gate, a cap) changes nothing.
+pub async fn claim_lapsed(
+    conn: &mut PgConnection,
+    self_owner: Uuid,
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND lease_until < now() AND owner_instance <> $1 \
+         ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(self_owner)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(TurnRow::from_row).collect()
+}
+
+/// Makes `self_owner` the owner of an unfinished row with a fresh lease (the former owner's renewals then touch nothing). `false`
+/// when the row is ended or absent.
+pub async fn take_over(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    self_owner: Uuid,
+    lease: Duration,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3) WHERE id = $1 AND state <> 'ended'",
+    )
+    .bind(id)
+    .bind(self_owner)
+    .bind(secs(lease))
+    .execute(exec)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Marks the End of a recovered or drained row as handed to the End path. `false` when already marked or absent.
+pub async fn set_end_routed(exec: impl PgExecutor<'_>, id: Uuid) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query(
+            "UPDATE turn SET end_routed_at = now() WHERE id = $1 AND end_routed_at IS NULL",
+        )
+        .bind(id)
+        .execute(exec)
+        .await?
+        .rows_affected()
+            == 1,
+    )
+}
+
+/// Sets the conversation once known. `false` when the row is absent.
+pub async fn set_conversation_id(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    conversation_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(
+        sqlx::query("UPDATE turn SET conversation_id = $2 WHERE id = $1")
+            .bind(id)
+            .bind(conversation_id)
+            .execute(exec)
+            .await?
+            .rows_affected()
+            == 1,
+    )
+}
+
+/// One row by id (recovery and tests).
+pub async fn get(exec: impl PgExecutor<'_>, id: Uuid) -> Result<Option<TurnRow>, sqlx::Error> {
+    sqlx::query(&format!("SELECT {COLUMNS} FROM turn WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(exec)
+        .await?
+        .as_ref()
+        .map(TurnRow::from_row)
+        .transpose()
+}
+
+/// T13: the number of unfinished rows, for the gauge. Served by the partial index `turn_unfinished_lease`, so it never counts the
+/// retained ended rows.
+pub async fn count_unfinished(exec: impl PgExecutor<'_>) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT count(*) FROM turn WHERE state <> 'ended'")
+        .fetch_one(exec)
+        .await
+}
+
+/// T12: deletes every turn row of a conversation, inside the conversation erase's transaction. Matches by id and by
+/// `(instance, ref)` (a row whose `conversation_id` was never set). Returns the number deleted.
+pub async fn delete_for_conversation(
+    conn: &mut PgConnection,
+    channel_instance_id: &str,
+    conversation_ref: &str,
+    conversation_id: Uuid,
+) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "DELETE FROM turn WHERE conversation_id = $3 OR (channel_instance_id = $1 AND conversation_ref = $2)",
+    )
+    .bind(channel_instance_id)
+    .bind(conversation_ref)
+    .bind(conversation_id)
+    .execute(conn)
+    .await?
+    .rows_affected())
+}
