@@ -1,6 +1,6 @@
 # v2 god-module split
 
-Status: draft r3 (auto-develop; r1 and r2 not coherent; r2 concerns 1-9 applied in G3, G4, G5, G10, section 5 and section 5a). Cycle 7 of the 2026-11-29 architectural-review programme (integration branch
+Status: approved r3 (auto-develop; coherent at round 3; r1 and r2 concerns applied in G3, G4, G5, G10, sections 5 and 5a). Cycle 7 of the 2026-11-29 architectural-review programme (integration branch
 `programme/arch-review`).
 
 ## 1. Request
@@ -107,4 +107,10 @@ Reviewers check moves with `git diff --color-moved=zebra --color-moved-ws=allow-
 
 ## 6. Implementation notes
 
-(Filled during implementation: measured function sizes, bugs found and left, deviations.)
+Reviewer notes carried into implementation: B tests that need a live database reuse `startup_modes.rs`'s real-Postgres
+harness; the "port taken" B row must fail after `spawn_background_loops` (if the admin bind precedes the loops, pick a later
+failing step and record it); `serve` must not depend on `supervise::watch_shutdown` having been called; timing checks poll
+with generous deadlines; the broker `Shutdown` constructor used by the S test stays reachable.
+
+(Filled during implementation: measured function sizes, accessors added, substituted observables, bugs found and left,
+deviations.)
