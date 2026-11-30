@@ -205,10 +205,22 @@ fn ceil(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// Characters of a long forbidden needle printed in its context (followed by `…`).
+const NEEDLE_HEAD: usize = 120;
+
+/// The occurrence of a forbidden needle at `at` (`len` bytes) with up to 80 bytes of the document on each side. When that
+/// window is longer than `PASSAGE_CAP` and the needle is longer than `NEEDLE_HEAD` characters, the needle is shortened to its
+/// first `NEEDLE_HEAD` characters and `…`, so the text after the occurrence is still shown (cutting the window at the cap would
+/// drop it).
 fn context(doc: &str, at: usize, len: usize) -> String {
     let a = floor(doc, at.saturating_sub(80));
     let b = ceil(doc, at + len + 80);
-    doc[a..b].chars().take(PASSAGE_CAP).collect()
+    let needle = &doc[at..at + len];
+    if doc[a..b].chars().count() <= PASSAGE_CAP || needle.chars().count() <= NEEDLE_HEAD {
+        return doc[a..b].chars().take(PASSAGE_CAP).collect();
+    }
+    let head: String = needle.chars().take(NEEDLE_HEAD).collect();
+    format!("{}{head}…{}", &doc[a..at], &doc[at + len..b])
 }
 
 fn alnum_words(s: &str) -> Vec<String> {

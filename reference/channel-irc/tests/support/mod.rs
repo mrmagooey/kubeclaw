@@ -147,7 +147,8 @@ pub fn channel_irc_binary() -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop(); // reference/
     path.pop(); // workspace root
-                // `cargo build` above wrote into CARGO_TARGET_DIR when it is set (CI jobs and scripts/ci.sh may relocate it).
+
+    // `cargo build` above wrote into CARGO_TARGET_DIR when it is set (CI jobs and scripts/ci.sh may relocate it).
     if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
         path = PathBuf::from(dir);
     } else {

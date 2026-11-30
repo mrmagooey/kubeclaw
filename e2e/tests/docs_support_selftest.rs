@@ -290,3 +290,22 @@ fn the_forbidden_list_covers_gate_selection_rs() {
         "gate_selection.rs still names the kubectl allow-list"
     );
 }
+
+#[test]
+fn a_long_forbidden_needle_is_shortened_so_its_context_after_it_is_still_shown() {
+    let long = "forbidden ".repeat(50); // 500 characters, longer than PASSAGE_CAP
+    let doc = format!("the words before the needle {long}and the words after the needle end here");
+    let msg = panic_text(|| assert_absent("doc", &doc, &[long.as_str()]));
+    let head: String = long.chars().take(120).collect();
+    assert!(
+        msg.contains(&format!(
+            "the words before the needle {head}…and the words after the needle end here"
+        )),
+        "the occurrence shows the needle's first 120 characters, `…` and the text after it: {msg}"
+    );
+    assert!(
+        msg.len() < 1500,
+        "the message stays short: {} bytes",
+        msg.len()
+    );
+}
