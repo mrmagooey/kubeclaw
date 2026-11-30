@@ -2,7 +2,7 @@
 
 How to write a registry **tool** for KubeClaw, including a tool that runs as a **background Job** (G5c). Spec:
 `docs/specs/2026-10-07-v2-background-tool-jobs.md`. Operator notes: `docs/INSTALL.md`, "Operating background tool Jobs
-(G5c)". For tools that are long-lived services (capabilities) see `docs/capability-author-guide.md` and, for writing the server, `docs/capability-server-guide.md`.
+(G5c)". The shortest path from nothing to a working tool is section 15; testing it is section 16. For tools that are long-lived services (capabilities) see `docs/capability-author-guide.md` and, for writing the server, `docs/capability-server-guide.md`.
 
 ## 1. What a tool is
 
@@ -17,8 +17,7 @@ The invocation on stdin:
 {"tool": "scan_site", "arguments": {"url": "https://example.com"}, "turn_id": "turn-00000001", "workspace": "/workspace/turn-00000001"}
 ```
 
-The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is
-the directory where the user's attachments were unpacked, and exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
+The coordinator checks `arguments` against your declared `args_json_schema` before it starts the Job, and returns a tool error to the model (without running your tool) when they do not match. That is a schema check only: `arguments` still come from model output that a prompt injection can steer, so treat them as untrusted input and validate what the schema cannot say (paths, URLs, ranges, relationships between fields). `workspace` is always present in the document (the string `/workspace/<turn_id>`, whose shape the `ToolInvocation` schema requires); it names the directory where the user's attachments were unpacked, and that directory exists only when the manifest says `needs_workspace`. The workspace holds only the current message's attachments; fetch an earlier one through the gateway by handle. An attachment above 5 MiB (the opt-in large tier) is never placed in the workspace: a tool call that needs a workspace is refused while one is present, and the file is fetched by handle.
 
 Files and environment the Job gets, when the manifest asks for them:
 
@@ -35,6 +34,29 @@ Files and environment the Job gets, when the manifest asks for them:
 
 The Job runs as uid 65532 unless the manifest declares `run_as` (section 2), with a read-only-friendly security context and no Kubernetes API token. The root filesystem is read-only; `/tmp` is the only writable path besides `workspace`.
 
+### The Job sandbox: what the pod gives and what changes it
+
+Every tool call runs in a fresh Job built by `build_job_json` (`crates/coordinator/src/jobs/k8s/spec.rs`). The defaults are fixed by the platform; the right-hand column says what can change them.
+
+| Setting | Value | Changed by |
+|---|---|---|
+| user | `runAsNonRoot`, uid and gid 65532, `fsGroup` = the gid, seccomp `RuntimeDefault` | manifest `run_as` (`uid` and `gid`, both 1 or more; section 2) |
+| container security | `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, all capabilities dropped | an egress profile with `NET_RAW` adds that one capability and sets `allowPrivilegeEscalation: true` (section 11); nothing in the manifest |
+| Kubernetes API | no ServiceAccount token (`automountServiceAccountToken: false`) | nothing |
+| restarts and lifetime | `restartPolicy: Never`, `backoffLimit: 0`, `activeDeadlineSeconds` = `timeout_seconds` (a background tool: `background.deadline_seconds`) | `timeout_seconds`, `background` |
+| scratch | `/tmp`, a disk-backed emptyDir (no `medium`, so it does not count against memory), `sizeLimit` `scratch_mib` (default 256); `HOME` and `TMPDIR` are `/tmp` | `scratch_mib`, capped by `KUBECLAW_TOOL_SCRATCH_MAX_MIB` (default 2048) |
+| shared memory | `/dev/shm` only when `shm_mib` is declared: a `medium: Memory` emptyDir, counted against the memory limit; otherwise the runtime's 64 MiB | `shm_mib`, capped by `KUBECLAW_TOOL_SHM_MAX_MIB` (default 1024) |
+| CPU and memory | exactly the manifest's `resources` object, passed through unchanged (none declared means none set) | `resources` |
+| workspace | an emptyDir `workspace`, present only with `needs_workspace` (filled by an init container when the call has attachments) | `needs_workspace` |
+| broker token | Secret volume at `/var/run/kubeclaw/token`, mode 0440, read-only | mounted on every Job except a `network: none` or warm sandbox; what the token may reach follows `credentials` |
+| network | the pod is labelled `kubeclaw.io/workload: "true"`, which the shipped NetworkPolicy selects: egress to the broker and to the restricted DNS only (`dnsPolicy: None`, one nameserver) | an egress profile bound by the operator (`dns: cluster` restores cluster DNS, `ping` sets the ping sysctl, `capabilities`, `requires_approval`; section 11) |
+| proxy | `HTTPS_PROXY` and `https_proxy` for `public` and `tcp` credentials, when the operator set `KUBECLAW_BROKER_PROXY_URL` (section 10) | the credential and the operator variable |
+| executor | for an `exec` tool the `kubeclaw-exec-install` init container supplies `/.kubeclaw/exec`, a 16 MiB read-only volume, and runs it as the container command | `exec` |
+| persistent storage | none | `volumes` (section 14, "Managed volumes") |
+| labels | `kubeclaw.io/tier: t3`, `kubeclaw.io/tool: <name>`, `kubeclaw.io/egress-profile` when bound | nothing |
+
+A sandbox (section 14) is the same pod with `/work` instead of a workspace, `enableServiceLinks: false`, an optional `runtime_class` and, for `network: none`, no token, no DNS and the label `kubeclaw.io/sandbox: "none"` instead of the workload label.
+
 ### Fetching an earlier attachment
 
 Declare `uses.attachments: true`. The model writes the `att_...` handle it sees in the message label into your arguments. Send `GET $KUBECLAW_GATEWAY_URL/v1/attachments/<handle>` with the header `x-kubeclaw-delegation: $KUBECLAW_DELEGATION_TOKEN`; the response body is the raw bytes (`Content-Type` is the stored type; `X-Kubeclaw-Attachment-Name` carries the name when there is one). The errors (`no_conversation`, `not_declared`, `attachment_not_found`, `ambiguous_handle`, `quota_exceeded`) are those of the [capability author guide](capability-author-guide.md#5e-returning-content-what-the-model-and-the-user-each-see). The fixed tool-description sentence about attachments is unchanged.
@@ -44,7 +66,29 @@ Declare `uses.attachments: true`. The model writes the `att_...` handle it sees 
 Schema: `crates/proto/schemas/manifest-tool.schema.json`. Required: `name` (`^[a-z0-9_]+$`), `image`
 (`...@sha256:<64 hex>`), `description`, `args_json_schema`, `credentials`, `timeout_seconds` (1..3600) and
 `needs_workspace`. Optional: `resources`, `identity_claims`, `uses` (`llm`, `embeddings`, `chat`, `attachments`, `capabilities`),
-`background`, `requires_approval`, `parallel_safe`, `scratch_mib`, `run_as`, `shm_mib` and `user_services` (section 9).
+`background`, `requires_approval`, `parallel_safe`, `scratch_mib`, `run_as`, `shm_mib`, `volumes`, `exec` and `user_services` (section 9). No other key is allowed.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `name` | string `^[a-z0-9_]+$` | yes | | The tool's name; the model calls it by this name and the permission is `invoke tool:<name>`. Not in the reserved `kubeclaw` namespace. |
+| `image` | string, digest-pinned | yes | | The image the Job runs. |
+| `description` | non-empty string | yes | | What the model reads when it chooses the tool. |
+| `args_json_schema` | object | yes | | JSON Schema of `arguments`, checked before any Job starts. |
+| `credentials` | array of strings | yes (may be `[]`) | | Broker catalog ids, or operator service names (section 9), the Job's token may use. |
+| `resources` | object | no | `{}` | Kubernetes `resources` of the container, passed through (section 1, "The Job sandbox"). |
+| `timeout_seconds` | integer 1 to 3600 | yes | | The Job's deadline (ignored for a background tool, but still required). |
+| `needs_workspace` | boolean | yes | | Unpack the current message's attachments under `workspace`. |
+| `scratch_mib` | integer 1 to 65536 | no | 256 | Size of `/tmp` (below). |
+| `run_as` | object | no | uid and gid 65532 | `{uid, gid}` (below). |
+| `shm_mib` | integer 1 to 65536 | no | none | Size of `/dev/shm` (below). |
+| `volumes` | array of at most 4 `{class, path, read_only?}` | no | none | Managed volumes (section 14). |
+| `exec` | object | no | none | A command template instead of a wrapper (section 13). |
+| `user_services` | boolean | no | false | The calling user's own service (section 9). |
+| `requires_approval` | boolean | no | false | Hold every call for `/approve`. |
+| `parallel_safe` | boolean | no | false | Allow concurrent calls of one reply. |
+| `background` | object `{deadline_seconds, reporting?}` | no | foreground | Detached Job (below). |
+| `identity_claims` | object | no | nothing disclosed | What `/var/run/kubeclaw/identity` carries about the user: `username` and `email` (booleans), `conversation_kind` (boolean, `"direct"` or `"group"`) and `groups` (`true`, or an object with `prefixes`, the group name must start with one of them, and `sources`, the membership source must equal one of them: `local`, `oidc:*` or `oidc:<issuer>`; at least one of the two). Same rules as for capabilities: capability author guide, section 5c. |
+| `uses` | object | no | nothing | `llm`, `embeddings`, `chat`, `attachments` (booleans) and `capabilities` (names), as in section 1 of the capability author guide; a tool cannot declare `tasks` or `agents`. |
 
 ### `background`
 
@@ -223,7 +267,7 @@ An integer from 1 to 65536: the MiB of private writable disk the Job gets at `/t
 {"run_as": {"uid": 1000, "gid": 1000}}
 ```
 
-The non-root uid and gid the Job runs as. Both are required and from 1 to 2147483647; uid 0 and gid 0 are refused at registration. Absent, the Job runs as 65532:65532. `fsGroup` follows the gid, so the token and the emptyDirs stay readable and writable; nothing else about the security context changes (still non-root, read-only root, no capabilities). Use it when your image was built for another uid (see "Declaring a uid" in section 7).
+The non-root uid and gid the Job runs as: `run_as.uid` and `run_as.gid`. Both are required and from 1 to 2147483647; uid 0 and gid 0 are refused at registration. Absent, the Job runs as 65532:65532. `fsGroup` follows the gid, so the token and the emptyDirs stay readable and writable; nothing else about the security context changes (still non-root, read-only root, no capabilities). Use it when your image was built for another uid (see "Declaring a uid" in section 7).
 
 ### `shm_mib`
 
@@ -617,9 +661,12 @@ Spec: `docs/specs/2026-11-26-v2-exec-templates.md`. A wrapper tool (sections 1 t
 ```json
 {
   "name": "jq_filter",
-  "image": "registry.example/jq@sha256:...",
+  "image": "registry.example/jq@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "description": "Run a jq filter over a JSON document and return the result.",
   "args_json_schema": {"type": "object", "properties": {"filter": {"type": "string"}, "input": {"type": "string"}, "raw": {"type": "boolean"}}, "required": ["filter", "input"], "additionalProperties": false},
+  "credentials": [],
   "timeout_seconds": 30,
+  "needs_workspace": false,
   "exec": {"argv": ["/usr/bin/jq", {"if": "raw", "then": ["-r"]}, "{filter}"], "stdin": "{input}"}
 }
 ```
@@ -634,7 +681,7 @@ Spec: `docs/specs/2026-11-26-v2-exec-templates.md`. A wrapper tool (sections 1 t
 | `allow_dash` | `[]` | Slots whose string values may start with `-` (see below). |
 | `paths` | `{}` | `{"<slot>": "workspace"}`: the slot is a path inside the workspace (see below). Needs `needs_workspace`. |
 
-Every object is closed (`additionalProperties: false`); registration refuses an unknown field with a field-specific `400`.
+Every object is closed (`additionalProperties: false`); registration refuses an unknown field with a field-specific `400`. The `exec` block sits next to the ordinary required manifest fields (`description`, `credentials`, `timeout_seconds`, `needs_workspace`): the example above is a complete manifest and passes registration (the digest is a placeholder of 64 zeros; use your image's).
 
 ### The grammar
 
@@ -721,13 +768,13 @@ Write a JSON file and register it with `kubeclaw-admin sandbox put --file box.js
 | `name` | required | `^[a-z0-9]([a-z0-9_-]{0,38}[a-z0-9])?$` (1 to 40 characters, ending alphanumeric so `sandbox-<name>` is a valid label value); the URL name must equal it. Also the policy resource `sandbox:<name>`. |
 | `image` | required | Pinned by digest, like a tool image. The `kubeclaw-exec-install` init container supplies the executor, so the image needs no wrapper (it may be `FROM scratch` plus the programs). |
 | `description` | required, not blank | What the model reads when it chooses a sandbox. |
-| `commands` | required | `{"mode": "allowlist", "allow": [...]}` (1 to 256 absolute paths) or `{"mode": "any"}`. |
+| `commands` | required | `commands.mode` is `allowlist` with `commands.allow` (1 to 256 absolute paths, each at most 4096 characters), or `any` (no `allow`). |
 | `network` | `none` | `none`, `broker` or `profile` (below). |
 | `credentials` | `[]` | Broker credential ids the pod's token may use. Only with `network` `broker` or `profile`, and only with `approval: always`. A `tunnel` or verify-only catalog entry is refused. |
 | `runtime_class` | none | A Kubernetes RuntimeClass name (gVisor, Kata) for the pod. The operator provides the RuntimeClass. |
 | `limits` | see below | `timeout_seconds` (default 60, 1 to 3600), `cpu` (default `"1"`, at most 64), `memory` (default `"512Mi"`, at most 256Gi), `output_max_bytes` (default 262144, at most 1048576), `work_mib` (default 256). Quantities are Kubernetes quantities. |
-| `approval` | `always` | `always` or `never` (below). |
-| `run_as` | uid and gid 65532 | `{uid, gid}`, as for tools (section 2). Uid 0 and gid 0 are refused. |
+| `approval` | `always` | `always`, `never` or `first_use` (below; `first_use` needs `warm`). |
+| `run_as` | uid and gid 65532 | `run_as.uid` and `run_as.gid`, as for tools (section 2). Uid 0 and gid 0 are refused. |
 
 GET always returns the explicit defaults. A bad field is a `400` with `{code: "invalid_sandbox", field, message}`; `kubeclaw-admin` prints `sandbox rejected: <field>: <message>`.
 
@@ -836,3 +883,98 @@ Spec: `docs/specs/2026-11-26-v2-managed-volumes.md`. A tool Job or a per-call sa
 **What the model sees.** Nothing is added to a tool's description; write yours to say what the directory holds. A sandbox with a volume adds to its description, per volume, "Files in <path> persist across conversations." (principal), "Files in <path> persist for this conversation." (conversation) or "<path> is read-only shared data." (deployment). A sandbox with a volume at `/work` no longer says that files in `/work` are lost when the call ends.
 
 Volumes add risks 369 to 374 (PROJECT-STATE).
+
+## 15. A minimal tool, end to end
+
+The smallest complete tool: it counts the words in a string. Nothing here is optional except the choice of language.
+
+**1. The image contract.** The image is run with no arguments; the coordinator writes one JSON invocation to its stdin (section 1) and reads ONE JSON value from its log (section 3). It runs as a non-root user with a read-only root filesystem and `/tmp` as its only writable path (section 1, "The Job sandbox"), so the image needs no wrapper from KubeClaw and no root.
+
+`wc.py`:
+
+```python
+import json, sys
+
+inv = json.load(sys.stdin)                      # {"tool", "arguments", "turn_id", "workspace"}
+words = len(inv["arguments"]["text"].split())   # the schema below guarantees a string
+print(json.dumps({"content": [{"type": "text", "text": str(words)}]}))
+```
+
+`Dockerfile`:
+
+```dockerfile
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1
+COPY wc.py /app/wc.py
+USER 65532:65532
+ENTRYPOINT ["python", "/app/wc.py"]
+```
+
+`PYTHONDONTWRITEBYTECODE` matters: the root filesystem is read-only, so Python could not write `.pyc` files.
+
+**2. Test the contract before registering.** Build the image and run the tool conformance harness (section 16) with an invocation file `inv.json`: `{"tool": "word_count", "arguments": {"text": "one two three"}, "turn_id": "turn-00000001", "workspace": "/workspace/turn-00000001"}`. Expect `CONFORMANT:` followed by the result with the text `3`.
+
+**3. Push by digest.** The manifest takes `name@sha256:<64 hex>`, not a tag: push the image and copy the digest the registry reports (for example `docker push` prints `digest: sha256:...`).
+
+**4. Register.** `word_count.json`:
+
+```json
+{"name": "word_count",
+ "image": "registry.example.com/word-count@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+ "description": "Count the words in a piece of text.",
+ "args_json_schema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"], "additionalProperties": false},
+ "credentials": [],
+ "timeout_seconds": 10,
+ "needs_workspace": false}
+```
+
+```bash
+kubeclaw-admin registry put tool --file word_count.json    # needs admin:tools; prints any warnings
+```
+
+or `PUT /admin/registry/tools/word_count` with the same body (section 8).
+
+**5. Let someone call it.** A tool is invisible until `invoke tool:word_count` is granted to the user and, for a channel that cannot verify its senders, to the channel (INSTALL, "Give a channel's users tool access"):
+
+```bash
+echo '{"permissions": [{"verb": "invoke", "resource": "tool:word_count"}]}' > /tmp/wc-role.json
+kubeclaw-admin role put word-count --file /tmp/wc-role.json
+kubeclaw-admin binding create --role word-count --subject-kind user --subject dev-user
+# and, on an unverified channel, the same role bound to the channel instance and the trust cap widened (INSTALL step 11)
+```
+
+**6. Invoke.** Ask the model, in a conversation, to count the words of some text. It calls `word_count {"text": "..."}`; the coordinator validates `arguments` against `args_json_schema`, runs the Job, and the model sees the text block `3`. `kubeclaw-admin audit authz --resource tool:word_count` shows why a call was allowed or refused. A tool that exits non-zero, prints anything but one JSON value, or exceeds `timeout_seconds` fails the call with the texts of section 3 (`tool exited <code>: ...`).
+
+The model also sees an optional `kubeclaw_rationale` property on this tool (section 17); your tool never receives it.
+
+## 16. Testing a tool: the conformance harness
+
+`conformance/tool` (crate `kubeclaw-conformance-tool`, a workspace member; binary `conformance-tool`, library `conformance_tool`) runs ONE invocation against a tool image with Docker and checks the output contract. From the repository root, with `docker` on the PATH and the image available locally:
+
+```bash
+cargo run -p kubeclaw-conformance-tool --bin conformance-tool -- <image> <invocation.json>
+```
+
+`<invocation.json>` is the document of section 1 (the harness does not validate it, it pipes the file to the container's stdin). The exit status is 0 and the line is `CONFORMANT: <value>` when the tool conforms; otherwise the status is 1 and the line is `NOT CONFORMANT: <outcome>`. The outcomes (`ToolOutcome`, `conformance/tool/src/lib.rs`):
+
+| Outcome | Meaning |
+|---|---|
+| `Conformant(value)` | exit 0, stdout (trimmed) is one JSON value, and it validates against `crates/proto/schemas/tool-result.schema.json` |
+| `SchemaViolation(error)` | exit 0 and valid JSON, but not a tool result: the schema allows only `content` (required, an array of blocks of type `text`, `image`, `audio`, `resource` or `resource_link`; a `text` block needs `text`, a `resource_link` needs `uri`) and `isError` |
+| `ToolError {exit_code, stderr_tail}` | non-zero exit, or exit 0 with stdout that is not JSON (`exit_code` 0); `stderr_tail` is the last 50 lines |
+| `Timeout {stderr_tail}` | no exit within 30 s (fixed in the binary; the library's `ToolRunRequest.timeout` is a parameter); the container is `docker kill`ed |
+
+What it sets up: `docker run -i --rm --network host`; the token from the environment variable `KUBECLAW_CONFORMANCE_TOKEN`, if set, as a read-only file at `/var/run/kubeclaw/token` (never as an environment variable, so a tool that reads the env instead fails); and, from the harness's own environment, only variables whose names end in `_BASE_URL` or `_SERVICE_URL` (the shape of catalog `base_url_envs` and `user_services`). Nothing else leaks into the container.
+
+What it does NOT check: the Job sandbox. It does not run as uid 65532, does not make the root filesystem read-only, has no `/tmp` volume, no NetworkPolicy and no deadline other than its 30 s. To approximate the sandbox by hand: `docker run -i --rm --read-only --user 65532:65532 --tmpfs /tmp --cap-drop ALL --network none <image> < inv.json`. It does not check `args_json_schema` (the coordinator does, before the Job), the `exec` template, approvals or any quota. The library's own tests (`conformance/tool/tests/reference_tool.rs`) need Docker and build the fixtures in `conformance/tool/tests/fixtures`. There is no harness for a wrapper that needs a token, a service or a delegation beyond the files above.
+
+## 17. `kubeclaw_rationale`
+
+By default the coordinator adds one optional string property, `kubeclaw_rationale` ("Why you are making this call, in one short sentence for the user who may need to approve it. Always provide it."), to every tool definition it sends to the model, so that an approval prompt can show the assistant's stated reason (`crates/coordinator/src/turn/rationale.rs`; `turn/body.rs`). For a tool author:
+
+- **It is a copy.** Only the schema sent to the model changes. Your registered `args_json_schema`, argument validation and capability pin digests are untouched, and `required` and `additionalProperties` are left as they are, so `additionalProperties: false` does not make the model's call invalid.
+- **It is stripped before anything else sees the call.** The property is removed from the call's top-level arguments as soon as the model's calls are collected, before history, validation, guards (`on_tool_call` never sees it), the approval digest and your Job. Your tool never receives `kubeclaw_rationale`.
+- **What is kept.** The text is sanitized (control and format characters dropped, whitespace collapsed, Unicode NFC) and capped at 500 characters including a trailing `…` when cut; a non-string, empty or empty-after-sanitizing value counts as none. It then appears as one quoted line in the approval prompt, as `rationale` on `/v1/approvals` (ADMIN-API), in the audit rows, and in the Activity API when the instance sets `output.activity_detail`. It is untrusted model text: display and audit material, never an input to a permission or policy decision.
+- **When it is not added.** `KUBECLAW_TOOL_RATIONALE=off` (`on` or `off` only, read at startup, default `on`) stops the injection but not the stripping. The property is also skipped for a schema that is not an object schema (a top-level `type` other than `"object"`, or no `type` together with a top-level `oneOf`, `anyOf`, `allOf` or `$ref`), and for a tool whose schema already declares a TOP-LEVEL property of that name: then it is your own argument, it is sent to the model as you wrote it, and it reaches your tool untouched. A property of that name nested deeper does not count.
+
+Do not name a top-level argument `kubeclaw_rationale` unless you mean to take over the name; and do not rely on the text being present or truthful.

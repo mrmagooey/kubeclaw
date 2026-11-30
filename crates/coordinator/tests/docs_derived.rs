@@ -7,9 +7,10 @@
 //!   `parent.child`, items and branches transparent, a map's free key is `*`), is mentioned in backticks in the author
 //!   document of that manifest.
 //!
-//! Gaps that exist today are listed in `KNOWN_UNDOCUMENTED_*`. The lists may only shrink: an entry that is now documented, or
-//! that names something that no longer exists, fails, so the list is deleted from as the documentation is written. A new gap
-//! (a new subcommand, a new field) fails until it is documented. No database, no docker, no network.
+//! The CLI gaps that exist today are listed in `KNOWN_UNDOCUMENTED_CLI`. That list may only shrink: an entry that is now
+//! documented, or that names something that no longer exists, fails, so the list is deleted from as the documentation is
+//! written. Manifest fields have no list: every field must be documented, so a new field (or a new subcommand) fails until it is
+//! documented. No database, no docker, no network.
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -287,106 +288,6 @@ fn every_kubeclaw_admin_subcommand_path_is_documented_in_install() {
 
 // ---------- manifest schemas ----------
 
-/// `(schema, field)` pairs (field a dotted path, notation in `walk`) that the author document does not mention in backticks
-/// today. May only shrink.
-const KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: &[(&str, &str)] = &[
-    ("manifest-capability.schema.json", "upstream.credential"),
-    (
-        "manifest-channel-instance.schema.json",
-        "verification_credential",
-    ),
-    (
-        "manifest-channel-instance.schema.json",
-        "verification_namespace",
-    ),
-    ("manifest-channel.schema.json", "verification_config"),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.basestring_template",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.conversation_pointer",
-    ),
-    ("manifest-channel.schema.json", "verification_config.guards"),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.guards.require_absent",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.guards.require_equals",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.guards.require_equals.pointer",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.guards.require_equals.value",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.guards.require_present",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.identity",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.identity.namespace_pointer",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.identity.subject_pointer",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.max_skew_secs",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.signature_header",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.signature_prefix",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.text_pointer",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.thread_pointer",
-    ),
-    (
-        "manifest-channel.schema.json",
-        "verification_config.timestamp_header",
-    ),
-    ("manifest-sandbox.schema.json", "commands.allow"),
-    ("manifest-sandbox.schema.json", "run_as.gid"),
-    ("manifest-sandbox.schema.json", "run_as.uid"),
-    (
-        "manifest-tool.schema.json",
-        "identity_claims.conversation_kind",
-    ),
-    ("manifest-tool.schema.json", "identity_claims.email"),
-    ("manifest-tool.schema.json", "identity_claims.groups"),
-    (
-        "manifest-tool.schema.json",
-        "identity_claims.groups.prefixes",
-    ),
-    (
-        "manifest-tool.schema.json",
-        "identity_claims.groups.sources",
-    ),
-    ("manifest-tool.schema.json", "identity_claims.username"),
-    ("manifest-tool.schema.json", "run_as.gid"),
-    ("manifest-tool.schema.json", "run_as.uid"),
-];
-
 /// Manifest schema file -> the documents that must mention its fields (any one of them). A file in the schema directory whose
 /// name contains `manifest` must be listed here, so a new manifest cannot be forgotten.
 fn manifest_docs() -> Vec<(&'static str, Vec<(&'static str, &'static str)>)> {
@@ -454,7 +355,7 @@ fn fields_of_value(root: &serde_json::Value, what: &str) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Path notation (the names in KNOWN_UNDOCUMENTED_MANIFEST_FIELDS): property names joined by `.`. Array `items` (and
+/// Path notation (the field names this test reports): property names joined by `.`. Array `items` (and
 /// tuple items), `oneOf` / `anyOf` / `allOf` branches are transparent: `volumes.items.properties.class` is `volumes.class`,
 /// `identity_claims.groups.oneOf[1].properties.prefixes` is `identity_claims.groups.prefixes`. An `additionalProperties`
 /// object schema (a map whose keys are free) is the segment `*`: `hook_config.additionalProperties.properties.budget_secs`
@@ -734,35 +635,15 @@ fn every_manifest_schema_is_mapped_and_yields_properties() {
 #[test]
 fn every_manifest_schema_field_is_documented_in_its_author_guide() {
     let mut undocumented: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut all: BTreeSet<(String, String)> = BTreeSet::new();
     for (schema, docs) in manifest_docs() {
         for f in fields_of(schema) {
-            all.insert((schema.to_string(), f.clone()));
             if !docs.iter().any(|(_, text)| mentioned(text, &f)) {
                 undocumented.insert((schema.to_string(), f));
             }
         }
     }
-    let known: BTreeSet<(String, String)> = KNOWN_UNDOCUMENTED_MANIFEST_FIELDS
-        .iter()
-        .map(|(s, f)| (s.to_string(), f.to_string()))
-        .collect();
-    let new_gaps: Vec<&(String, String)> = undocumented.difference(&known).collect();
     assert!(
-        new_gaps.is_empty(),
-        "manifest fields with no backticked mention in their guide (schema, field): {new_gaps:?}. Document them; do not add them to KNOWN_UNDOCUMENTED_MANIFEST_FIELDS"
-    );
-    let now_documented: Vec<&(String, String)> = known
-        .difference(&undocumented)
-        .filter(|k| all.contains(*k))
-        .collect();
-    assert!(
-        now_documented.is_empty(),
-        "now documented: remove from KNOWN_UNDOCUMENTED_MANIFEST_FIELDS: {now_documented:?}"
-    );
-    let gone: Vec<&(String, String)> = known.iter().filter(|k| !all.contains(*k)).collect();
-    assert!(
-        gone.is_empty(),
-        "KNOWN_UNDOCUMENTED_MANIFEST_FIELDS names fields that no longer exist: {gone:?}"
+        undocumented.is_empty(),
+        "manifest fields with no backticked mention in their guide (schema, field): {undocumented:?}. Document each one in the guide that owns the manifest; there is no allow-list"
     );
 }
