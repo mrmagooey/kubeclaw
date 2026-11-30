@@ -31,8 +31,18 @@ grep -q "test-core" "$T/e"; check "an unknown job prints the accepted list" $?
 "$CI" > /dev/null 2>&1; [ $? = 2 ]; check "no argument exits 2" $?
 
 # shard plan against a fresh listing
-ls "$ROOT"/crates/coordinator/tests/*.rs | xargs -n1 basename | sed 's/\.rs$//' | LC_ALL=C sort > "$T/files"
-[ -s "$T/files" ]; check "the integration test listing is non-empty ($(wc -l < "$T/files") files)" $?
+# The shards partition every integration test file except docs_*.rs (the docs job runs those): checked below against $T/files,
+# the non-docs listing, and here as shards + docs stems == all files, disjoint.
+ls "$ROOT"/crates/coordinator/tests/*.rs | xargs -n1 basename | sed 's/\.rs$//' | LC_ALL=C sort > "$T/allfiles"
+grep '^docs_' "$T/allfiles" > "$T/docsfiles"; grep -v '^docs_' "$T/allfiles" > "$T/files"
+[ -s "$T/files" ]; check "the integration test listing is non-empty ($(wc -l < "$T/files") non-docs files)" $?
+[ -s "$T/docsfiles" ]; check "there are coordinator docs_*.rs files ($(wc -l < "$T/docsfiles"))" $?
+"$CI" test-coordinator-it --plan 4 | cut -f2 > "$T/sharded"
+( source "$CI"; docs_it_stems ) > "$T/docsrun"
+cmp -s "$T/docsrun" "$T/docsfiles"; check "the docs job's coordinator stems are exactly docs_*.rs" $?
+[ -z "$(LC_ALL=C comm -12 <(LC_ALL=C sort "$T/sharded") "$T/docsrun")" ]; check "no docs_* stem is in a shard (disjoint)" $?
+cat "$T/sharded" "$T/docsrun" | LC_ALL=C sort > "$T/union"
+cmp -s "$T/union" "$T/allfiles"; check "shards + coordinator docs stems == every integration test file, each once" $?
 "$CI" test-coordinator-it --plan 4 > "$T/plan4"
 cut -f2 "$T/plan4" | LC_ALL=C sort > "$T/planned"
 cmp -s "$T/files" "$T/planned"; check "the n=4 plan covers every integration test file exactly once" $?

@@ -7,7 +7,8 @@
 #                         NEW unformatted file or a clippy lint above its baseline count. `scripts/ci.sh lint --update` rewrites both.
 #   test-core             cargo test for every workspace member except kubeclaw-coordinator (needs Docker: throwaway Postgres containers).
 #   test-coordinator-lib  the coordinator's unit tests.
-#   test-coordinator-it   the coordinator's integration test files, 4 shards (sorted file names, round robin; needs Docker).
+#   test-coordinator-it   the coordinator's integration test files except docs_*.rs (the docs job runs those), 4 shards (sorted
+#                         file names, round robin; needs Docker).
 #   docs                  the doc tests: coordinator docs_*, the e2e cluster-free set (kubectl kustomize, no cluster), release_test.sh, ci_test.sh.
 #   backup-scripts        scripts/tests/postgres_backup_test.sh against a throwaway Postgres (needs Docker).
 #

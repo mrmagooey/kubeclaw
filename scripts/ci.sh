@@ -7,7 +7,8 @@
 #                                             scripts/clippy-baseline.txt; --update rewrites both
 #   scripts/ci.sh test-core                   cargo test, every workspace member except kubeclaw-coordinator
 #   scripts/ci.sh test-coordinator-lib        the coordinator's unit tests (--lib --bins)
-#   scripts/ci.sh test-coordinator-it <k>/<n> shard k of n of crates/coordinator/tests/*.rs (one cargo invocation);
+#   scripts/ci.sh test-coordinator-it <k>/<n> shard k of n of crates/coordinator/tests/*.rs except docs_*.rs, which the docs
+#                                             job runs (one cargo invocation);
 #                                             `test-coordinator-it --plan <n>` prints "<shard><TAB><stem>" for every shard
 #   scripts/ci.sh docs                        the doc tests: coordinator docs_*, the e2e cluster-free set (needs kubectl on
 #                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh
@@ -63,12 +64,20 @@ run() {
 }
 
 # ---------------------------------------------------------------- shards
-it_stems() { # sorted (bytewise) stems of the top-level integration test files
+all_it_stems() { # sorted (bytewise) stems of every top-level integration test file
   local f
   for f in "$IT_DIR"/*.rs; do
     [ -f "$f" ] || continue
     basename "$f" .rs
   done | LC_ALL=C sort
+}
+
+docs_it_stems() { # the coordinator doc tests (docs_*.rs): the docs job runs them, the shards do not
+  all_it_stems | grep '^docs_' || true
+}
+
+it_stems() { # the stems the shards partition: every integration test file except docs_*
+  all_it_stems | grep -v '^docs_' || true
 }
 
 valid_int() { [[ "$1" =~ ^[0-9]+$ ]] && [ "${#1}" -le 3 ]; }
@@ -341,8 +350,9 @@ job_docs() {
     echo "ci.sh docs: kubectl is not on PATH. The e2e render tests run \`kubectl kustomize\` (no cluster needed, but the binary is)." >&2
     exit 1
   }
-  local flags=() f s
-  for f in "$IT_DIR"/docs_*.rs; do flags+=(--test "$(basename "$f" .rs)"); done
+  local flags=() s
+  while IFS= read -r s; do flags+=(--test "$s"); done < <(docs_it_stems)
+  [ "${#flags[@]}" -gt 0 ] || { echo "ci.sh docs: no $IT_DIR/docs_*.rs found" >&2; exit 1; }
   run cargo test --no-fail-fast -p kubeclaw-coordinator "${flags[@]}"
 
   # The cluster-free set. A kube context that cannot exist and an empty kubeconfig make a stray cluster call fail loudly
