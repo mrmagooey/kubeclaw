@@ -62,6 +62,9 @@ pub struct Wiring {
     pub capabilities: Arc<dyn CapabilityClient>,
     pub live_turns: Arc<crate::turn::live::LiveTurns>,
     pub large_reads: Arc<tokio::sync::Semaphore>,
+    /// The ONLY strong reference to the agent launcher: the gateway holds a `Weak` (G6), so the launcher lives exactly as long as
+    /// this `Wiring` (which `serve` keeps until it returns). Dropping it makes gateway agent runs answer `agent_runs_unavailable`.
+    pub agent_launcher: Arc<crate::turn::agent::launcher::TurnAgentLauncher>,
 }
 
 /// The broker origin without the `/anthropic` credential suffix (the one place that seam is bridged). Used by the model client
@@ -445,7 +448,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         health: health.clone(),
     });
 
-    // G6: the agent launcher holds `Arc<TurnDeps>` and lives for the whole process (this binding is never dropped before `main` returns);
+    // G6: the agent launcher holds `Arc<TurnDeps>` and lives for the whole process (it is returned in `Wiring::agent_launcher`, which `serve` keeps until it returns);
     // the gateway keeps only a `Weak`. Set BEFORE the listener serves, and a failed set aborts startup.
     let agent_launcher: Arc<crate::turn::agent::launcher::TurnAgentLauncher> =
         Arc::new(crate::turn::agent::launcher::TurnAgentLauncher::new(deps.clone()));
@@ -556,5 +559,6 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         capabilities,
         live_turns,
         large_reads,
+        agent_launcher,
     })
 }
