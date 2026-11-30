@@ -2328,3 +2328,195 @@ fn an_external_postgres_overlay_deletes_every_bundled_postgres_object_and_keeps_
     assert!(!first_rule.contains("app: postgres"), "rule 0 must no longer select the bundled pods:\n{egress}");
     assert!(egress.contains("port: 5432"), "the port stays 5432:\n{egress}");
 }
+
+// ---- v2 self-host quick start (docs/specs/2026-12-01-v2-selfhost-first-run.md Q8; deploy/overlays/quickstart) ----
+
+/// The generated-kustomization shape scripts/quickstart/up.sh writes: the committed overlay, ONE mode component, the four image
+/// tags and the replacement that copies the coordinator image into KUBECLAW_WORKSPACE_INIT_IMAGE (images never rewrites an env
+/// value). `with_images` false renders the bare overlay + component, placeholders and all.
+fn quickstart_render(mode: &str, with_images: bool) -> String {
+    let mut k = format!(
+        "resources:\n  - ../../../deploy/overlays/quickstart\ncomponents:\n  - ../../../deploy/components/quickstart-{mode}\n"
+    );
+    if with_images {
+        k.push_str(
+            "images:\n\
+             \x20 - {name: REGISTRY/kubeclaw-broker, newName: kubeclaw-broker, newTag: qs-test}\n\
+             \x20 - {name: REGISTRY/kubeclaw-coordinator, newName: kubeclaw-coordinator, newTag: qs-test}\n\
+             \x20 - {name: REGISTRY/fake-llm, newName: fake-llm, newTag: qs-test}\n\
+             \x20 - {name: REGISTRY/channel-http, newName: channel-http, newTag: qs-test}\n\
+             replacements:\n\
+             \x20 - source: {kind: Deployment, name: coordinator, fieldPath: \"spec.template.spec.containers.[name=coordinator].image\"}\n\
+             \x20   targets:\n\
+             \x20     - select: {kind: Deployment, name: coordinator}\n\
+             \x20       fieldPaths: [\"spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_WORKSPACE_INIT_IMAGE].value\"]\n",
+        );
+    }
+    if mode == "real" {
+        // up.sh's own patch: the real mode has no default model id.
+        k.push_str(
+            "patches:\n  - patch: |-\n      apiVersion: apps/v1\n      kind: Deployment\n      metadata: {name: coordinator}\n      spec:\n        template:\n          spec:\n            containers:\n              - name: coordinator\n                env:\n                  - {name: KUBECLAW_MODEL, value: test-model-id}\n",
+        );
+    }
+    // Tests run in parallel threads of one process: a counter keeps each fixture directory its own.
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    render_custom_overlay(&format!("qs-{mode}-{with_images}-{n}"), &k)
+}
+
+/// The `catalog.json` value of the rendered broker-catalog ConfigMap, whether kustomize wrote it as `|` or `|-`.
+fn quickstart_catalog_json(rendered: &str) -> serde_json::Value {
+    let docs = render_docs(rendered);
+    let cm = doc_of(&docs, "ConfigMap", "broker-catalog").expect("broker-catalog ConfigMap");
+    let start = cm.find("catalog.json: |").expect("catalog.json key") + "catalog.json: |".len();
+    let body = cm[start..].trim_start_matches('-');
+    let end = body.find("\nkind:").unwrap_or(body.len());
+    serde_json::from_str(&body[..end]).expect("catalog.json block must be valid JSON")
+}
+
+#[test]
+fn quickstart_overlay_renders_in_both_modes_and_leaves_no_registry_placeholder_once_images_are_set() {
+    for mode in ["demo", "real"] {
+        let bare = quickstart_render(mode, false);
+        // Positive control: without the images the placeholders ARE there, so the absence below is not vacuous.
+        assert!(bare.contains("REGISTRY/kubeclaw-broker:CHANGEME"), "{mode}: bare render lacks the broker placeholder");
+        assert!(bare.contains("REGISTRY/channel-http:CHANGEME"), "{mode}: bare render lacks the channel placeholder");
+        let rendered = quickstart_render(mode, true);
+        for needle in ["REGISTRY/", "CHANGEME", ":e2e"] {
+            assert!(!rendered.contains(needle), "{mode}: {needle:?} remains after images are set:\n{rendered}");
+        }
+        let docs = render_docs(&rendered);
+        let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
+        assert_eq!(image_of(coord), "kubeclaw-coordinator:qs-test");
+        // The workspace init image follows the coordinator image (the replacement above), not the placeholder.
+        assert!(
+            coord.contains("name: KUBECLAW_WORKSPACE_INIT_IMAGE\n          value: kubeclaw-coordinator:qs-test"),
+            "{mode}: init image not rewritten:\n{coord}"
+        );
+        assert_eq!(image_of(doc_of(&docs, "Deployment", "broker").expect("broker")), "kubeclaw-broker:qs-test");
+        assert_eq!(image_of(doc_of(&docs, "Deployment", "channel-http").expect("channel-http")), "channel-http:qs-test");
+    }
+}
+
+#[test]
+fn quickstart_overlay_carries_no_e2e_oidc_wiring_and_no_e2e_namespace() {
+    for mode in ["demo", "real"] {
+        let rendered = quickstart_render(mode, true);
+        for needle in ["OIDC", "dex", "kubeclaw-web", "kubeclaw-admin\"", "kubeclaw-e2e", "kubeclaw.io/e2e", "imagePullPolicy: Never"] {
+            assert!(!rendered.contains(needle), "{mode}: found {needle:?} in the quickstart render");
+        }
+        // The values the production overlay rewrites for the namespace are still there (only the OIDC trio and the admin audience went).
+        let docs = render_docs(&rendered);
+        let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
+        assert!(coord.contains("name: KUBECLAW_BROKER_ANTHROPIC_BASE_URL\n          value: http://broker.kubeclaw.svc.cluster.local:8443/anthropic"), "{coord}");
+        assert!(coord.contains("name: KUBECLAW_NAMESPACE\n          value: kubeclaw"), "{coord}");
+    }
+}
+
+#[test]
+fn quickstart_marker_configmap_carries_the_label_and_the_mode() {
+    for mode in ["demo", "real"] {
+        let rendered = quickstart_render(mode, true);
+        let docs = render_docs(&rendered);
+        let marker = doc_of(&docs, "ConfigMap", "kubeclaw-quickstart").expect("marker ConfigMap");
+        assert!(marker.contains("kubeclaw.io/quickstart: \"true\""), "{marker}");
+        assert!(marker.contains(&format!("mode: {mode}\n")), "{marker}");
+        assert!(marker.contains("namespace: kubeclaw"), "{marker}");
+    }
+}
+
+#[test]
+fn quickstart_channel_http_pod_has_the_t1_labels_env_and_a_0440_credential_mount() {
+    let rendered = quickstart_render("demo", true);
+    let docs = render_docs(&rendered);
+    let dep = doc_of(&docs, "Deployment", "channel-http").expect("channel-http Deployment");
+    // Both labels the T1 policies select, on the pod template (the second occurrence is the template's).
+    assert_eq!(dep.matches("kubeclaw.io/workload: \"true\"").count(), 2, "{dep}");
+    assert_eq!(dep.matches("kubeclaw.io/tier: t1").count(), 2, "{dep}");
+    assert!(dep.contains("      labels:\n        app: channel-http\n"), "{dep}");
+    for (k, v) in [
+        ("KUBECLAW_COORDINATOR_ADDR", "http://coordinator.kubeclaw.svc.cluster.local:9000"),
+        ("KUBECLAW_BLOB_BASE_URL", "http://coordinator.kubeclaw.svc.cluster.local:9001"),
+        ("KUBECLAW_CHANNEL_INSTANCE_ID", "quickstart"),
+        ("KUBECLAW_CHANNEL_TYPE", "http"),
+        ("KUBECLAW_CHANNEL_CREDENTIAL_FILE", "/var/run/kubeclaw/channel/credential"),
+        ("KUBECLAW_HTTP_BIND", "0.0.0.0:8081"),
+    ] {
+        assert!(dep.contains(&format!("- name: {k}\n          value: {v}\n")), "{k}={v} missing:\n{dep}");
+    }
+    // Non-root, fsGroup for the Secret, and the Secret mounted 0440 (decimal 288 in rendered YAML), read-only.
+    assert!(dep.contains("fsGroup: 65532") && dep.contains("runAsNonRoot: true"), "{dep}");
+    assert!(dep.contains("secretName: quickstart-channel-credential") && dep.contains("defaultMode: 288"), "{dep}");
+    assert!(dep.contains("mountPath: /var/run/kubeclaw/channel\n          name: channel-credential\n          readOnly: true"), "{dep}");
+    assert!(dep.contains("dnsPolicy: None") && dep.contains("10.96.0.53"), "{dep}");
+    // A ClusterIP Service in front of it, and no other kind of exposure.
+    let svc = doc_of(&docs, "Service", "channel-http").expect("channel-http Service");
+    assert!(svc.contains("type: ClusterIP") && svc.contains("port: 8081"), "{svc}");
+    assert!(!rendered.contains("NodePort") && !rendered.contains("LoadBalancer") && !rendered.contains("kind: Ingress"), "{rendered}");
+}
+
+#[test]
+fn quickstart_real_mode_egress_policy_excludes_both_cluster_cidrs() {
+    let rendered = quickstart_render("real", true);
+    let docs = render_docs(&rendered);
+    let np = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-https").expect("quickstart-broker-egress-https");
+    assert!(np.contains("matchLabels:\n      app: broker"), "{np}");
+    assert!(np.contains("cidr: 0.0.0.0/0"), "{np}");
+    assert!(np.contains("- 10.244.0.0/16") && np.contains("- 10.96.0.0/12"), "{np}");
+    assert!(np.contains("port: 443") && np.matches("port:").count() == 1, "only 443:\n{np}");
+    // The same two literals the base broker pins as its internal ranges.
+    let broker = doc_of(&docs, "Deployment", "broker").expect("broker");
+    assert!(broker.contains("10.244.0.0/16,10.96.0.0/12"), "{broker}");
+    // Demo mode has no such clause.
+    assert!(!quickstart_render("demo", true).contains("quickstart-broker-egress-https"));
+}
+
+#[test]
+fn quickstart_catalogs_hold_exactly_the_gateway_and_anthropic_entries_and_parse_with_the_broker() {
+    for (mode, host, port) in [("demo", "fake-llm.kubeclaw.svc.cluster.local", 8080u16), ("real", "api.anthropic.com", 443)] {
+        let rendered = quickstart_render(mode, true);
+        let json = quickstart_catalog_json(&rendered);
+        let catalog = Catalog::from_json(&json).unwrap_or_else(|e| panic!("{mode}: catalog rejected by the broker: {e:#}"));
+        let mut ids: Vec<&str> = catalog.entries.iter().map(|e| e.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["anthropic", "kubeclaw-gateway"], "{mode}");
+        let entries = json["entries"].as_array().expect("entries");
+        let anthropic = entries.iter().find(|e| e["id"] == "anthropic").unwrap();
+        assert_eq!(anthropic["host"], host, "{mode}");
+        assert_eq!(anthropic["port"], port, "{mode}");
+        let gateway = entries.iter().find(|e| e["id"] == "kubeclaw-gateway").unwrap();
+        assert_eq!(gateway["host"], "coordinator.kubeclaw.svc.cluster.local");
+        assert_eq!(gateway["port"], 9003);
+        if mode == "real" {
+            assert_eq!(anthropic["scheme"], "https");
+            assert_eq!(anthropic["position"], serde_json::json!({"type": "header", "name": "x-api-key"}));
+            assert_eq!(
+                anthropic["credential_ref"],
+                serde_json::json!({"kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key"})
+            );
+        } else {
+            assert_eq!(anthropic["scheme"], "http");
+            assert!(anthropic.get("credential_ref").is_none(), "the demo entry holds no credential");
+        }
+    }
+}
+
+#[test]
+fn quickstart_fake_llm_exists_only_in_demo_mode_and_the_demo_model_is_the_fakes() {
+    let demo = quickstart_render("demo", true);
+    let docs = render_docs(&demo);
+    let llm = doc_of(&docs, "Deployment", "fake-llm").expect("demo fake-llm Deployment");
+    assert!(llm.contains("image: fake-llm:qs-test"), "{llm}");
+    assert!(llm.contains("runAsNonRoot: true") && llm.contains("readOnlyRootFilesystem: true"), "{llm}");
+    assert!(!llm.contains("kubeclaw.io/workload"), "an upstream behind the broker is not a workload pod:\n{llm}");
+    assert!(doc_of(&docs, "Service", "fake-llm").is_some());
+    let egress = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-fake-llm").expect("broker egress to fake-llm");
+    assert!(egress.contains("app: broker") && egress.contains("app: fake-llm") && egress.contains("port: 8080"), "{egress}");
+    let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
+    assert!(coord.contains("name: KUBECLAW_MODEL\n          value: claude-3-5-sonnet-fake"), "{coord}");
+
+    let real = quickstart_render("real", true);
+    assert!(!real.contains("fake-llm"), "fake-llm must not appear in real mode");
+    let coord = doc_of(&render_docs(&real), "Deployment", "coordinator").map(str::to_string).expect("coordinator");
+    assert!(!coord.contains("claude-3-5-sonnet-fake"), "real mode has no default model id:\n{coord}");
+}

@@ -1,0 +1,10 @@
+# What scripts/quickstart/{up,status,down}.sh look for before they touch a cluster profile: this object, with this label, in
+# the namespace `kubeclaw`. The model component adds `mode` to its data.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeclaw-quickstart
+  labels:
+    kubeclaw.io/quickstart: "true"
+data:
+  overlay: deploy/overlays/quickstart

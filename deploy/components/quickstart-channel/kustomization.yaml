@@ -1,0 +1,16 @@
+# The quick start's chat surface: reference/channel-http as an in-cluster T1 adapter (spec Q7). Included by
+# deploy/overlays/quickstart.
+#
+# Security property, stated exactly: in-cluster only the coordinator may reach this adapter (the stock T1 policies; nothing
+# allows other ingress), and the operator reaches it through `kubectl port-forward` bound to 127.0.0.1. Any process of any user on
+# that host can post as the single user `me` through the forwarded port while it runs: single-user hosts only.
+#
+# The credential Secret `quickstart-channel-credential` (key `credential`) does not exist at apply time: up.sh creates it from
+# the value the bootstrap pod minted. The volume is NOT optional, on purpose: the pod waits in ContainerCreating (kubelet
+# retries the mount) and then starts with the file in place. `optional: true` would start the container at once, find no file
+# and crash-loop with a back-off of up to five minutes, which is the slower and noisier way to wait for the same Secret. After
+# creating the Secret, `kubectl delete pod -l app=channel-http` skips the kubelet's mount back-off.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - channel-http.yaml

@@ -1,0 +1,23 @@
+# Additive to the base's `broker-egress`: the broker may dial any address outside the cluster on TCP 443. The two exceptions are
+# the literals the base already pins (broker.yaml KUBECLAW_INTERNAL_RANGES, minikube's default pod and Service CIDRs); every
+# `except` entry lies inside the 0.0.0.0/0 it narrows, as the API server requires.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-broker-egress-https
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.244.0.0/16
+              - 10.96.0.0/12
+      ports:
+        - protocol: TCP
+          port: 443

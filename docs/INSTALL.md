@@ -125,7 +125,7 @@ replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
 
 ## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
 
-`deploy/base` pins addresses of minikube's default Service CIDR in **ten places** (verified against `deploy/base` and `deploy/components`).
+`deploy/base` pins addresses of minikube's default Service CIDR in **thirteen places** (verified against `deploy/base` and `deploy/components`).
 Every one must fall inside your cluster's real Service CIDR, or be the right address in it, and all must be patched **together**:
 
 | What | Default | Where |
@@ -140,6 +140,9 @@ Every one must fall inside your cluster's real Service CIDR, or be the right add
 | the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
 | the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
 | the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
+| the quick start's channel pod DNS server (must equal `restricted-dns`'s), **only if** you use the `quickstart-channel` component | `10.96.0.53` | `deploy/components/quickstart-channel/channel-http.yaml` (`dnsConfig.nameservers`, line 28) |
+| the quick start's `quickstart-broker-egress-https` exception for your Service CIDR, **only if** you use the `quickstart-real` component | `10.96.0.0/12` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 20) |
+| the same exception for your pod CIDR | `10.244.0.0/16` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 19) |
 
 (`deploy/reference/netpol-probe.yaml` also names `10.96.0.53`, in the probe pod's `dnsConfig`; set it to your `restricted-dns` address before you run the
 probes of step 13.) The line numbers drift: search for the literals, `grep -rn '10\.96\.\|10\.244\.' deploy`, and treat any hit not in this table as one more value to patch.
