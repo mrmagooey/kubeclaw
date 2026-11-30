@@ -1523,3 +1523,36 @@ pub async fn record_progress(
         retry_after_secs: wait.unwrap_or(1).max(1) as u64,
     })
 }
+
+/// The `running` tasks of a principal (`SELECT id FROM task WHERE principal = $1 AND status = 'running'`): the user-erase
+/// route cancels each.
+pub async fn running_task_ids_of_principal(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: uuid::Uuid,
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM task WHERE principal = $1 AND status = 'running'")
+        .bind(principal)
+        .fetch_all(db)
+        .await
+}
+
+/// Step 0 of a background subagent run's completion attempt (the coordinator owns the transaction): `SET LOCAL
+/// lock_timeout = '2s'` then `SET LOCAL statement_timeout = '5s'`, on the caller's transaction, so a stuck lock fails the
+/// attempt well inside its budget.
+pub async fn set_local_attempt_timeouts(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *conn).await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// Step 1 of that attempt: locks the task row (`FOR UPDATE`) on the caller's transaction and returns `(status, deadline_at >
+/// now())`; `None` when the task row is gone (erased).
+pub async fn lock_status_within_deadline(
+    conn: &mut sqlx::PgConnection,
+    id: TaskId,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as("SELECT status, deadline_at > now() FROM task WHERE id = $1 FOR UPDATE")
+        .bind(id.0)
+        .fetch_optional(conn)
+        .await
+}
