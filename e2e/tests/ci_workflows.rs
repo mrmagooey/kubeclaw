@@ -372,6 +372,23 @@ fn e2e_workflow_is_manual_only_and_marked_unverified() {
 }
 
 #[test]
+fn e2e_workflow_sizes_the_minikube_node_for_a_hosted_runner_and_lets_variables_override_it() {
+    // e2e/harness-lib.sh defaults to 8192 MiB / 4 CPUs, which does not start on a small hosted runner.
+    let doc = parse(".github/workflows/e2e.yml");
+    let env = get(&doc, "env").expect("workflow-level env");
+    for (var, default) in [("KUBECLAW_E2E_MEMORY", "6144"), ("KUBECLAW_E2E_CPUS", "2")] {
+        let v = get(env, var)
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("e2e.yml env must set {var}"));
+        assert_eq!(
+            v,
+            format!("${{{{ vars.{var} || '{default}' }}}}"),
+            "e2e.yml: {var} must default to {default} and be overridable by the repository variable"
+        );
+    }
+}
+
+#[test]
 fn the_installed_toolchain_is_the_one_rust_toolchain_toml_pins() {
     let pinned = read("rust-toolchain.toml");
     let channel = pinned

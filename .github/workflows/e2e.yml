@@ -3,9 +3,15 @@
 #
 # Manual only (workflow_dispatch). It brings up ONE minikube cluster (profile kubeclaw-v2) with e2e/cluster-up.sh, then runs the
 # smoke tier of the gate on it (e2e/gate.sh --tier smoke; the file list is e2e/gate/smoke.txt). cluster-up.sh builds every e2e
-# image from source, so a cold run is long (the timeout below is a guess, not a measurement). Needs Docker, about 4 CPUs and
-# 8 GiB for the node (KUBECLAW_E2E_CPUS / KUBECLAW_E2E_MEMORY default to 4 / 8192): a standard hosted runner with about 7 GB of
-# memory does not have enough, so set a larger runner by editing runs-on or lower KUBECLAW_E2E_MEMORY (untested).
+# image from source, so a cold run is long (the timeout below is a guess, not a measurement). Needs Docker.
+#
+# Node size: e2e/harness-lib.sh gives the minikube node --memory=${KUBECLAW_E2E_MEMORY:-8192} (MiB) and
+# --cpus=${KUBECLAW_E2E_CPUS:-4}; e2e/cluster-up.sh documents no higher minimum. Those defaults cannot start on a small hosted
+# runner, so this workflow sets 6144 MiB / 2 CPUs explicitly. Assumption about the runner: on GitHub, ubuntu-latest has 16 GB RAM /
+# 4 vCPU for public repositories and 7 GB / 2 vCPU for private ones (6144 MiB for the node then leaves little for the builds:
+# expect to need a larger runner there); on Forgejo it depends entirely on the runner. Override both with the repository
+# variables KUBECLAW_E2E_MEMORY and KUBECLAW_E2E_CPUS (for example 8192 / 4 on a larger runner). Whether the smoke tier passes
+# with a 6144 MiB / 2 CPU node is not known.
 #
 # The full four-cluster gate is a LOCAL procedure (e2e/gate-shards.sh); it is not attempted here. Files that need the host
 # fixtures (e2e/gate/shard1-only.txt) run on the fixture profile, which cluster-up.sh creates by default.
@@ -16,6 +22,8 @@ permissions:
   contents: read
 env:
   KUBECLAW_E2E_PROFILE: kubeclaw-v2
+  KUBECLAW_E2E_MEMORY: ${{ vars.KUBECLAW_E2E_MEMORY || '6144' }}
+  KUBECLAW_E2E_CPUS: ${{ vars.KUBECLAW_E2E_CPUS || '2' }}
 jobs:
   smoke:
     runs-on: ubuntu-latest
