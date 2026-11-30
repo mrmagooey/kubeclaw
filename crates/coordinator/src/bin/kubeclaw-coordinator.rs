@@ -1859,200 +1859,45 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     // is compared (not stored) as plaintext.
     let credential = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
 
-    let mut tx = pool
-        .begin()
-        .await
-        .context("beginning seed-e2e-fixture transaction")?;
-
-    // Idempotent re-seed: this command is re-run against the same database
-    // by every e2e suite invocation (not just once against a fresh one), so
-    // a prior run's rows for this exact channel_instance_id/
-    // principal_username must be torn down first, or the channel_instance
-    // insert below hits its primary key. Scoped narrowly to what THIS
-    // fixture created:
-    //   - `role` rows via their `role_binding` to this channel_instance
-    //     (every role `grant_resource` creates is bound to both the
-    //     channel_instance and the user, per its own doc comment), which
-    //     cascades their `role_permission` and `role_binding` rows too.
-    //   - the `user` row, which cascades its `identity` row.
-    //   - the `channel_instance` row itself -- nothing holds a real FK to
-    //     it any more (migration 0008 dropped schedule's), so this is safe
-    //     on its own.
-    // `tool_manifest` rows are left to their existing `ON CONFLICT DO
-    // NOTHING` below: this fixture never changes a tool's definition
-    // between runs, so there is nothing to reconcile there.
-    sqlx::query(
-        "DELETE FROM role WHERE id IN ( \
-             SELECT role_id FROM role_binding \
-             WHERE subject_kind = 'channel_instance' AND subject_id = $1 \
-         )",
-    )
-    .bind(&args.channel_instance_id)
-    .execute(&mut *tx)
-    .await
-    .context("clearing prior e2e-fixture roles for this channel_instance")?;
-
-    sqlx::query(r#"DELETE FROM "user" WHERE username = $1"#)
-        .bind(&args.principal_username)
-        .execute(&mut *tx)
-        .await
-        .context("clearing prior e2e-fixture user")?;
-
-    sqlx::query("DELETE FROM channel_instance WHERE id = $1")
-        .bind(&args.channel_instance_id)
-        .execute(&mut *tx)
-        .await
-        .context("clearing prior e2e-fixture channel_instance")?;
-
-    // Ruling 9: only an explicit --verification rewrites an existing manifest's scheme (the web/matrix/signed e2e seeds rely on
-    // a pre-existing manifest being left alone).
-    let manifest_sql = if explicit.is_some() {
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
-         VALUES ($1, $2, 'brokered', $4, '{}'::jsonb, $3) \
-         ON CONFLICT (type) DO UPDATE SET verification = EXCLUDED.verification"
-    } else {
-        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries) \
-         VALUES ($1, $2, 'brokered', $4, '{}'::jsonb, $3) \
-         ON CONFLICT (type) DO NOTHING"
-    };
-    sqlx::query(manifest_sql)
-        .bind(&args.channel_type)
-        .bind(format!(
-            "registry.example/kubeclaw-channel-{}@sha256:{}",
-            args.channel_type,
-            "0".repeat(64)
-        ))
-        // ponytail: empty, per task-1's controller ruling -- later tasks decide
-        // the e2e-fixture allowed_entries contents.
-        .bind(Vec::<String>::new())
-        .bind(explicit.map_or("none", |v| v.as_db_str()))
-        .execute(&mut *tx)
-        .await
-        .context("inserting channel_manifest")?;
-
-    sqlx::query(
-        "INSERT INTO channel_instance (id, type, config, credential_ref) \
-         VALUES ($1, $2, '{}'::jsonb, $3)",
-    )
-    .bind(&args.channel_instance_id)
-    .bind(&args.channel_type)
-    .bind(kubeclaw_store::registry::hash_credential(&credential))
-    .execute(&mut *tx)
-    .await
-    .with_context(|| {
-        format!(
-            "inserting channel_instance '{}' -- does it already exist?",
-            args.channel_instance_id
-        )
-    })?;
-
-    // Native identity is fixed, not a CLI argument: `resolve_principal`
-    // (crates/store/src/lib.rs) looks up ('channel:<instance_id>',
-    // native_identity), and every test-fixture channel instance created by
-    // this command carries exactly one linked identity, so there is
-    // nothing for a second, differently-named identity to disambiguate.
-    // e2e/tests/support::seed_e2e_fixture and turn.rs's POST bodies both
-    // hardcode the matching "user": "e2e-user" for this same reason.
-    const FIXED_NATIVE_IDENTITY: &str = "e2e-user";
-
-    let user_id: Uuid = sqlx::query_scalar(
-        r#"INSERT INTO "user" (username, status) VALUES ($1, 'active') RETURNING id"#,
-    )
-    .bind(&args.principal_username)
-    .fetch_one(&mut *tx)
-    .await
-    .with_context(|| {
-        format!(
-            "inserting user '{}' -- does it already exist?",
-            args.principal_username
-        )
-    })?;
-
-    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
-        .bind(format!("channel:{}", args.channel_instance_id))
-        .bind(FIXED_NATIVE_IDENTITY)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await
-        .context("inserting identity")?;
-
-    for (((tool, uses), claims), background) in register_tools
+    // Per-tool rows, resolved here and written by the store in the same order.
+    let tools = register_tools
         .iter()
         .zip(&tool_uses)
         .zip(&tool_identity_claims)
         .zip(&tool_background)
-    {
-        // Named override (--register-tool-resources) if this tool has one,
-        // else the same `{}` every fixture-registered tool got before that
-        // flag existed.
-        let resources_json = tool_resources_overrides
-            .iter()
-            .find(|r| r.name == tool.name)
-            .map(|r| r.resources_json.as_str())
-            .unwrap_or("{}");
-        // `--workspace-tool` (docs/specs/2026-09-30-v2-tool-attachments.md,
-        // task-5 fix round 1, finding 3): `needs_workspace` is bound
-        // explicitly on every seed, in BOTH directions, via `ON CONFLICT
-        // ... DO UPDATE` rather than a one-directional follow-up `UPDATE`
-        // after an `ON CONFLICT DO NOTHING` insert. The original shape
-        // could only ever flip a row to `true` and never back to `false`,
-        // so two e2e tests sharing one Postgres (`broker_and_coordinator`'s
-        // `OnceLock`) and reusing the SAME tool name with different
-        // `--workspace-tool` membership would leak whichever value ran
-        // first, regardless of libtest's run order. This upsert makes
-        // every seed call's own `needs_workspace` the ground truth for
-        // that name, independent of what any earlier seed call left
-        // behind.
-        let needs_workspace = args.workspace_tool.iter().any(|n| n == &tool.name);
-        // GATE8 fix-round review: also refresh `credentials` on conflict
-        // (mirroring the `capability_manifest` upsert a few blocks below,
-        // which already does `DO UPDATE SET endpoint = EXCLUDED.endpoint,
-        // hooks = EXCLUDED.hooks`), not just `needs_workspace`. Without
-        // this, a row poisoned by a pre-fix seed run -- or any future seed
-        // call that changes a tool's credential id across runs -- never
-        // self-heals when the (now-fixed) command re-seeds the same tool
-        // name; this debug session's own `tool_workspace_read`/`_plain`
-        // rows needed a manual `UPDATE` to clear exactly because of this
-        // gap.
-        // the seed never declares reporting (a test sets it directly); resetting it on conflict keeps a re-seed valid after a
-        // killed run (P18)
-        sqlx::query(
-            "INSERT INTO tool_manifest (name, image, description, args_json_schema, credentials, resources, timeout_seconds, needs_workspace, uses, identity_claims, background_deadline_seconds) \
-             VALUES ($1, $2, $3, '{}'::jsonb, $4, $5::jsonb, 30, $6, $7, $8, $9) \
-             ON CONFLICT (name) DO UPDATE SET needs_workspace = EXCLUDED.needs_workspace, \
-             credentials = EXCLUDED.credentials, uses = EXCLUDED.uses, \
-             identity_claims = EXCLUDED.identity_claims, \
-             background_deadline_seconds = EXCLUDED.background_deadline_seconds, \
-             background_reporting = false",
-        )
-        .bind(&tool.name)
-        .bind(&tool.image)
-        .bind(format!("e2e fixture tool {}", tool.name))
-        .bind(tool_manifest_credentials(&tool.credential_id))
-        .bind(resources_json)
-        .bind(needs_workspace)
-        // TEST-ONLY `--tool-uses` (F19): applied on conflict too.
-        .bind(uses)
-        // TEST-ONLY --tool-identity-claims: applied on conflict too, so omitting the flag
-        // CLEARS a previous run's declaration.
-        .bind(claims)
-        // TEST-ONLY --tool-background (G5c): applied on conflict too; omitted = NULL (foreground).
-        .bind(background)
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("inserting tool_manifest '{}'", tool.name))?;
-    }
+        .map(|(((tool, uses), claims), background)| {
+            // Named override (--register-tool-resources) if this tool has one,
+            // else the same `{}` every fixture-registered tool got before that
+            // flag existed.
+            let resources_json = tool_resources_overrides
+                .iter()
+                .find(|r| r.name == tool.name)
+                .map(|r| r.resources_json.as_str())
+                .unwrap_or("{}");
+            // `--workspace-tool` (docs/specs/2026-09-30-v2-tool-attachments.md,
+            // task-5 fix round 1, finding 3): two e2e tests sharing one Postgres
+            // (`broker_and_coordinator`'s `OnceLock`) and reusing the SAME tool
+            // name with different `--workspace-tool` membership must each get
+            // their own value; the store's upsert binds it in both directions.
+            let needs_workspace = args.workspace_tool.iter().any(|n| n == &tool.name);
+            kubeclaw_store::fixture::FixtureTool {
+                name: tool.name.clone(),
+                image: tool.image.clone(),
+                credentials: tool_manifest_credentials(&tool.credential_id),
+                resources_json: resources_json.to_string(),
+                needs_workspace,
+                uses: uses.clone(),
+                identity_claims: claims.clone(),
+                background_deadline_seconds: *background,
+            }
+        })
+        .collect();
 
-    for tool_name in &args.grant_tool {
-        grant_resource(
-            &mut tx,
-            &args.channel_instance_id,
-            user_id,
-            &format!("tool:{tool_name}"),
-            ceiling_role,
-        )
-        .await?;
-    }
+    let mut tool_grants: Vec<String> = args
+        .grant_tool
+        .iter()
+        .map(|tool_name| format!("tool:{tool_name}"))
+        .collect();
     // One hop: `invoke` on `credential:<id>` for every credential a
     // GRANTED tool's matching --register-tool declares (M2a spec §5.4's
     // stated equivalence between "who can use the tool" and "who can
@@ -2075,154 +1920,47 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     for tool in &register_tools {
         let has_credential = !tool_manifest_credentials(&tool.credential_id).is_empty();
         if args.grant_tool.iter().any(|t| t == &tool.name) && has_credential {
-            grant_resource(
-                &mut tx,
-                &args.channel_instance_id,
-                user_id,
-                &format!("credential:{}", tool.credential_id),
-                ceiling_role,
-            )
-            .await?;
+            tool_grants.push(format!("credential:{}", tool.credential_id));
         }
     }
 
-    // `capability_manifest` rows (Task 8). `image` needs no real digest --
-    // the turn loop's visible-tool-list step only reads `name`, `endpoint`
-    // and `hooks` (crates/store/src/capability.rs) -- but the table's own
-    // CHECK constraint (0003_registry.sql) still requires a well-formed
-    // `@sha256:` reference, so a synthetic one satisfies it exactly the way
-    // the channel_manifest insert above already does for `image`.
-    // `ON CONFLICT ... DO UPDATE`, not `DO NOTHING`: unlike a registered
-    // tool's definition, a re-seeded capability's endpoint/hooks are
-    // exactly what THIS run's fixture wants to be true, and a prior run's
-    // stale hooks list must not silently linger. The same goes for a prior
-    // run's `hook_config` (#122 #123), which this flag cannot express: reset.
-    for (((cap, uses), claims), approval) in register_capabilities
+    let capabilities = register_capabilities
         .iter()
         .zip(&capability_uses)
         .zip(&capability_identity_claims)
         .zip(&capability_approval_tools)
-    {
-        // The env-gated (`KUBECLAW_ALLOW_SEED_FIXTURE=1`), TEST-ONLY, operator-trusted writer of `capability_manifest`: it is exempt from
-        // the `admin:roles` check that guards every admin write path to a mandatory (`scope: "all"`) hook, and its `ON CONFLICT` resets
-        // `hook_config` (so it can clear an `all` scope). docs/specs/2026-10-30-v2-mandatory-hook-coverage.md 4.3.
-        sqlx::query(
-            "INSERT INTO capability_manifest (name, image, endpoint, credentials, hooks, uses, identity_claims, approval_tools) \
-             VALUES ($1, $2, $3, '{}'::text[], $4, $5, $6, $7) \
-             ON CONFLICT (name) DO UPDATE SET endpoint = EXCLUDED.endpoint, hooks = EXCLUDED.hooks, \
-             uses = EXCLUDED.uses, identity_claims = EXCLUDED.identity_claims, approval_tools = EXCLUDED.approval_tools, hook_config = '{}'::jsonb",
+        .map(
+            |(((cap, uses), claims), approval)| kubeclaw_store::fixture::FixtureCapability {
+                name: cap.name.clone(),
+                endpoint: cap.endpoint.clone(),
+                hooks: cap.hooks.clone(),
+                uses: uses.clone(),
+                identity_claims: claims.clone(),
+                approval_tools: approval.clone(),
+            },
         )
-        .bind(&cap.name)
-        .bind(format!(
-            "registry.example/kubeclaw-capability-{}@sha256:{}",
-            cap.name,
-            "0".repeat(64)
-        ))
-        .bind(&cap.endpoint)
-        .bind(&cap.hooks)
-        // TEST-ONLY `--capability-uses`: applied on conflict too.
-        .bind(uses)
-        // TEST-ONLY `--capability-identity-claims`: applied on conflict too.
-        .bind(claims)
-        // TEST-ONLY `--capability-approval-tools`: applied on conflict too.
-        .bind(approval)
-        .execute(&mut *tx)
-        .await
-        .with_context(|| format!("inserting capability_manifest '{}'", cap.name))?;
-    }
+        .collect();
 
     // Raw resource grants (Task 8): unlike `--grant-tool`, which always
     // formats its argument as `tool:<name>`, `--grant` names the resource
     // verbatim -- e.g. `capability:echo` -- so a fixture can grant
     // anything `PolicyEngine::authorize` checks, not only registry tools.
-    for resource in &args.grant {
-        grant_resource(
-            &mut tx,
-            &args.channel_instance_id,
-            user_id,
-            resource,
-            ceiling_role,
-        )
-        .await?;
-    }
-
-    tx.commit()
-        .await
-        .context("committing seed-e2e-fixture transaction")?;
+    let fixture = kubeclaw_store::fixture::SeedFixture {
+        channel_instance_id: &args.channel_instance_id,
+        channel_type: &args.channel_type,
+        principal_username: &args.principal_username,
+        credential: &credential,
+        rewrite_verification: explicit.is_some(),
+        verification: explicit.map_or("none", |v| v.as_db_str()),
+        ceiling_role,
+        tools,
+        tool_grants,
+        capabilities,
+        grants: args.grant.clone(),
+    };
+    kubeclaw_store::fixture::seed_e2e_fixture(&pool, &fixture).await?;
 
     println!("CHANNEL_CREDENTIAL={credential}");
-    Ok(())
-}
-
-/// Grants `invoke` on `resource` to both `user_id` (the principal's own
-/// grant) and `channel_instance_id` (the channel's ceiling) via one fresh
-/// role bound to both subjects -- `SqlPolicyEngine::authorize`
-/// (crates/policy/src/sql.rs) requires the *intersection* of a principal's
-/// grants and its channel's ceiling, so a resource granted to only one of
-/// the two is invisible to every turn on this channel instance.
-async fn grant_resource(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    channel_instance_id: &str,
-    user_id: Uuid,
-    resource: &str,
-    ceiling_role: &str,
-) -> anyhow::Result<()> {
-    let role_id: Uuid = sqlx::query_scalar("INSERT INTO role (name) VALUES ($1) RETURNING id")
-        .bind(format!("e2e-fixture-{resource}-{}", Uuid::new_v4()))
-        .fetch_one(&mut **tx)
-        .await
-        .context("inserting role")?;
-    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2)")
-        .bind(role_id)
-        .bind(resource)
-        .execute(&mut **tx)
-        .await
-        .context("inserting role_permission")?;
-    sqlx::query(
-        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
-    )
-    .bind(role_id)
-    .bind(user_id.to_string())
-    .execute(&mut **tx)
-    .await
-    .context("inserting role_binding for the user")?;
-    sqlx::query(
-        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'channel_instance', $2)",
-    )
-    .bind(role_id)
-    .bind(channel_instance_id)
-    .execute(&mut **tx)
-    .await
-    .context("inserting role_binding for the channel ceiling")?;
-    // D4 U8(a): every seed-e2e-fixture channel is verification='none'
-    // (unverified, hardcoded above) -- D4's authorize()-time cap
-    // intersects an unverified channel's ceiling with role
-    // unverified-ceiling's own permissions. Without also widening that
-    // role here, every fixture-granted resource would become invisible
-    // to every e2e/integration test using this fixture the instant D4
-    // ships. Idempotent (role_permission's own (role_id, verb, resource)
-    // PK, ON CONFLICT DO NOTHING): this command re-runs against the same
-    // long-lived database on every invocation (see this function's own
-    // doc comment), and unverified-ceiling is a single GLOBAL row this
-    // fixture never deletes/recreates (unlike the per-resource role
-    // above), so a second grant of the same resource must be a no-op.
-    let unverified_ceiling_role_id: Uuid =
-        sqlx::query_scalar("SELECT id FROM role WHERE name = $1")
-            .bind(ceiling_role)
-            .fetch_one(&mut **tx)
-            .await
-            .with_context(|| {
-                format!("looking up the {ceiling_role} role (migrations 0023/0033 must have run)")
-            })?;
-    sqlx::query(
-        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'invoke', $2) \
-         ON CONFLICT (role_id, verb, resource) DO NOTHING",
-    )
-    .bind(unverified_ceiling_role_id)
-    .bind(resource)
-    .execute(&mut **tx)
-    .await
-    .with_context(|| format!("widening {ceiling_role} for the e2e fixture (U8a)"))?;
     Ok(())
 }
 

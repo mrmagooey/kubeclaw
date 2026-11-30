@@ -15,6 +15,7 @@ pub mod capability;
 pub mod capability_health;
 pub mod channel_outbound;
 pub mod conversation;
+pub mod fixture;
 pub mod hook_config;
 pub mod hook_names;
 pub mod hook_notice;

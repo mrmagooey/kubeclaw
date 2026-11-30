@@ -36,7 +36,6 @@ const REMAINING: &[(&str, usize)] = &[
     ("coordinator/src/admin/user_routes.rs", 7),
     ("coordinator/src/auth/local.rs", 1),
     ("coordinator/src/auth/signed_webhook.rs", 1),
-    ("coordinator/src/bin/kubeclaw-coordinator.rs", 17),
     ("coordinator/src/channel/auth.rs", 1),
     ("coordinator/src/channel/device.rs", 1),
     ("coordinator/src/gateway/mod.rs", 1),
