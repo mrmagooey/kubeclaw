@@ -44,7 +44,6 @@ const REMAINING: &[(&str, usize)] = &[
     ("coordinator/src/identity_link.rs", 3),
     ("coordinator/src/parked_notice.rs", 1),
     ("coordinator/src/principal_claims.rs", 1),
-    ("coordinator/src/quota.rs", 15),
     ("coordinator/src/readiness.rs", 1),
     ("coordinator/src/registration.rs", 1),
     ("coordinator/src/schedule/mod.rs", 3),

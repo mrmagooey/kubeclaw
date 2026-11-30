@@ -24,6 +24,7 @@ pub mod link_code;
 pub mod outbox_backlog;
 pub mod output;
 pub mod principal_erase;
+pub mod quota;
 pub mod rbac;
 pub mod roster;
 pub mod sandbox;
