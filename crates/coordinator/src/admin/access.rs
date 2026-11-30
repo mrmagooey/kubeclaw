@@ -268,6 +268,7 @@ pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, ne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::source_scan::non_test_code;
 
     fn auth() -> Access {
         Access::Authenticated {
@@ -340,28 +341,6 @@ mod tests {
         // A listed path with an unlisted method (405 with Allow), and an unlisted path.
         assert_eq!(decide(&t, &Method::DELETE, "/a"), Decision::Miss);
         assert_eq!(decide(&t, &Method::GET, "/zzz"), Decision::Miss);
-    }
-
-    /// `src` up to the test module: the first `#[cfg(test)]` that is followed (after whitespace and further attributes) by `mod`.
-    /// An item-level `#[cfg(test)]` (a method, a field) does not end the scanned code.
-    fn non_test_code(src: &str) -> &str {
-        const MARK: &str = "#[cfg(test)]";
-        let mut from = 0;
-        while let Some(i) = src[from..].find(MARK) {
-            let at = from + i;
-            let mut rest = src[at + MARK.len()..].trim_start();
-            while rest.starts_with("#[") {
-                match rest.find(']') {
-                    Some(e) => rest = rest[e + 1..].trim_start(),
-                    None => break,
-                }
-            }
-            if rest.starts_with("mod ") || rest.starts_with("pub mod ") {
-                return &src[..at];
-            }
-            from = at + MARK.len();
-        }
-        src
     }
 
     /// Every `.rs` file under src/admin (recursively) except the top-level access.rs: (path relative to src/admin, source).
@@ -572,13 +551,6 @@ mod tests {
             call_sites_in("f.rs", src, "require_admin_grant("),
             set(&[("f.rs", "require_admin_grant")])
         );
-    }
-
-    #[test]
-    fn non_test_code_cuts_only_at_the_test_module() {
-        assert_eq!(non_test_code("a #[cfg(test)] fn x() {} b"), "a #[cfg(test)] fn x() {} b");
-        assert_eq!(non_test_code("a #[cfg(test)]\n#[allow(dead_code)]\nmod t {}"), "a ");
-        assert_eq!(non_test_code("a #[cfg(test)] fn x() {} #[cfg(test)] mod t {}"), "a #[cfg(test)] fn x() {} ");
     }
 
     /// An in-handler authorization or authentication outside the middleware is a conscious exception. A new one must be added HERE and,
