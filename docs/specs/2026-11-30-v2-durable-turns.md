@@ -1,6 +1,6 @@
 # v2 durable turns and restart recovery
 
-Status: draft r3 (auto-develop; r1 and r2 not coherent; r2 concerns 1-6 and notes applied in T3, T6, T7, T9, T10, T11, T12). Cycle 8 of the 2026-11-29 architectural-review programme (integration branch
+Status: approved r3 (auto-develop; coherent at round 3; r1 and r2 concerns applied). Cycle 8 of the 2026-11-29 architectural-review programme (integration branch
 `programme/arch-review`).
 
 ## 1. Request
@@ -63,3 +63,18 @@ schedule advance (scheduled), so nothing accepted is held only in memory. `TurnC
 the live process's rows fresh; a recovery pass at startup (before serving) and every 30 s claims lapsed rows: queued ones
 are run, running ones are ended with an eager orphan heal and a `coordinator_restarted` End through the normal End path.
 Graceful shutdown releases the process's leases so the next process sends that End at startup. Recovered queued turns pass the same gates as a dequeued waiter. No change to ordering, caps (except the owner-cap exemption for recovered rows), deadlines or turn internals.
+
+## 5. Implementation notes
+
+Carried from the round-3 review (binding):
+- After `end_recovered` returns `Delivered` for a scheduled row, recovery calls `clear_pending_delivery_by_last_turn_id`
+  itself (the redelivery hook fires only for buffered or stored Ends). When a scheduled row is ended `interrupted` and its End
+  goes to a non-acks instance, `pending_delivery` is cleared too, so a lost in-memory End cannot wedge the schedule.
+- `release_leases` runs after the `turn_lease` loop has stopped (or under a released flag), so no renewal re-extends a
+  released lease; if `serve` returns early on a gRPC error the leases lapse after one lease (comment at the site).
+- `enter_recovered` may return `Running` for an idle key; the recovered path handles both outcomes.
+- The adapter guide states that a second Start for a turn id is possible (a recovered queued turn re-emits its Start).
+- A turn with no conversation row takes the existing no-conversation path, which drops the End when no session is live.
+- The drop-guard `failed` write is best-effort; recovery covers its loss.
+
+(Filled during implementation: deviations, measured numbers.)
