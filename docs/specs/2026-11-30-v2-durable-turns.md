@@ -157,3 +157,4 @@ Review-fix notes (after the first code and spec reviews):
   their rows are settled by the next process.
 - `turn_unfinished_slot` was dropped from migration `0091` (no query used it); `turn_ended_retention` is on `(ended_at, id)`.
 - A duplicate-turn-id refusal in `run_turn_inner` deliberately does NOT end the row: the row of that id belongs to the live turn.
+- End of cycle: full e2e gate 171/171 files, 937 passed (including `restart_recovery`, a real container kill). Late fix e9856e64: the 30 s startup timeout no longer cancels `recover_pass` (spawned task, bounded wait). e2e runs on a cluster that applied an earlier draft of 0091 need that migration reset (the table and its `_sqlx_migrations` row), because 0091 was edited before release.
