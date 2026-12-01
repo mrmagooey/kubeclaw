@@ -313,7 +313,7 @@ diverge() { sql kubeclaw "
   INSERT INTO items VALUES (20001,'new'); DELETE FROM items WHERE id <= 100; DROP TABLE tags;
   CREATE TABLE extra (x int REFERENCES blobs(id)); INSERT INTO extra VALUES (7);
   ALTER TABLE items ADD COLUMN junk int; CREATE INDEX items_junk_idx ON items (junk);
-  INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (91,'newer',true,'\x00',1);" >/dev/null; }
+  INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time) VALUES (999999,'newer',true,'\x00',1);" >/dev/null; }
 diverge
 S1="$(snap kubeclaw)"
 [ "$S1" != "$S0" ]; check "fixture: the live database now differs from the dump" "$?"
@@ -365,7 +365,7 @@ echo "$OUT" | sed 's/^/     | /'
 has "$NMIG migrations applied, latest version $LATEST"; check "the applied-migration count and latest version are printed" "$?"
 [ "$(sql kubeclaw "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relname in ('extra','items_junk_idx')")" = 0 ] &&
   [ "$(sql kubeclaw "select count(*) from information_schema.columns where table_name='items' and column_name='junk'")" = 0 ] &&
-  [ "$(sql kubeclaw "select count(*) from _sqlx_migrations where version=91")" = 0 ]; check "(b) the extra table (with an FK to a dumped table), column, index and migration row are gone" "$?"
+  [ "$(sql kubeclaw "select count(*) from _sqlx_migrations where version=999999")" = 0 ]; check "(b) the extra table (with an FK to a dumped table), column, index and migration row are gone" "$?"
 [ "$(snap --schema-only kubeclaw)" = "$RS0" ] && [ -n "$(snaptxt --schema-only ref_good)" ]; check "(b) schema-only dump of the restored database equals that of a fresh database loaded from the same dump" "$?"
 [ "$(pubmeta kubeclaw)" = "$FRESH_PUB" ] && [ "$(pubmeta kubeclaw)" = "$(pubmeta ref_good)" ]; check "(iii) schema public has the owner, ACL and comment of a freshly initialised database: $(pubmeta kubeclaw)" "$?"
 [ "$(sql kubeclaw "select length(encode(digest('x','sha256'),'hex')) || ' ' || length(gen_random_uuid()::text)")" = "64 36" ] &&
