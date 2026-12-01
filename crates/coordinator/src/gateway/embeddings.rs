@@ -344,7 +344,10 @@ impl Operation for Embeddings {
         let n = usage.prompt_tokens.or(usage.total_tokens)?;
         Some(crate::usage::Measured {
             model: model.to_string(),
-            split: crate::usage::Split { uncached_input: u32::try_from(n).unwrap_or(u32::MAX), ..Default::default() },
+            split: crate::usage::Split {
+                uncached_input: u32::try_from(n).unwrap_or(u32::MAX),
+                ..Default::default()
+            },
         })
     }
     fn log_completed(log: &RequestLog, usage: Usage) {

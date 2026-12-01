@@ -378,8 +378,8 @@ async fn run_inner(
         .collect();
     // One count per run execution (a background run's resume is another execution), on every exit, incl. a dropped future.
     let mut timer = crate::turn::metrics::TurnTimer::start(inner.kind);
-    let mut state = RunState::default();
-    state.usage = Some(crate::usage::UsageContext { agent_run_id: Some(adm.run_id), ..crate::turn::usage_context(inner, kubeclaw_store::usage::Source::Agent) });
+    let usage = crate::usage::UsageContext { agent_run_id: Some(adm.run_id), ..crate::turn::usage_context(inner, kubeclaw_store::usage::Source::Agent) };
+    let mut state = RunState { usage: Some(usage), ..RunState::default() };
     if let Some(bg) = bg.as_deref() {
         // T7: a resumed run continues its counters and its iteration, so `max_iterations` is total and `finish` never writes less.
         state.base = bg.base;

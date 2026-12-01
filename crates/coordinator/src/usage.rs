@@ -45,9 +45,18 @@ static UNMEASURED: CounterVec = CounterVec::new(
     &["source"],
 );
 
-const SOURCES: [Source; 4] = [Source::Turn, Source::Agent, Source::Compaction, Source::Gateway];
+const SOURCES: [Source; 4] = [
+    Source::Turn,
+    Source::Agent,
+    Source::Compaction,
+    Source::Gateway,
+];
 const CLASSES: [&str; 4] = ["input", "cache_creation", "cache_read", "output"];
-const SUBJECT_KINDS: [SubjectKind; 3] = [SubjectKind::User, SubjectKind::Group, SubjectKind::ChannelInstance];
+const SUBJECT_KINDS: [SubjectKind; 3] = [
+    SubjectKind::User,
+    SubjectKind::Group,
+    SubjectKind::ChannelInstance,
+];
 const METRICS: [Metric; 2] = [Metric::Tokens, Metric::CostUsd];
 
 /// Appends the usage families to a `/metrics` body; the unlabelled and the closed-label series exist at 0.
@@ -108,14 +117,28 @@ pub struct CallUsage {
 
 impl CallUsage {
     /// Takes one `StreamEvent::Usage`; `output_tokens: None` counts as 0 output (the provider did report the call).
-    pub fn set(&mut self, uncached_input: u32, cache_creation: u32, cache_read: u32, output: Option<u32>) {
-        self.split = Some(Split { uncached_input, cache_creation, cache_read, output: output.unwrap_or(0) });
+    pub fn set(
+        &mut self,
+        uncached_input: u32,
+        cache_creation: u32,
+        cache_read: u32,
+        output: Option<u32>,
+    ) {
+        self.split = Some(Split {
+            uncached_input,
+            cache_creation,
+            cache_read,
+            output: output.unwrap_or(0),
+        });
     }
     pub fn is_measured(&self) -> bool {
         self.split.is_some()
     }
     pub fn finish(&self, model: &str) -> Option<Measured> {
-        self.split.map(|split| Measured { model: model.to_string(), split })
+        self.split.map(|split| Measured {
+            model: model.to_string(),
+            split,
+        })
     }
 }
 
@@ -142,18 +165,35 @@ pub struct UsageSettings {
 }
 
 impl UsageSettings {
-    pub fn new(prices: ModelPrices, coordinator_model: &str, gateway: &crate::gateway::GatewayConfig) -> Self {
+    pub fn new(
+        prices: ModelPrices,
+        coordinator_model: &str,
+        gateway: &crate::gateway::GatewayConfig,
+    ) -> Self {
         let mut deployment_models: Vec<String> = Vec::new();
         let all = std::iter::once(coordinator_model)
             .chain(gateway.allowed_models.iter().map(String::as_str))
-            .chain(gateway.chat.iter().flat_map(|c| c.models.iter().map(String::as_str)))
-            .chain(gateway.embeddings.iter().flat_map(|e| e.models.iter().map(String::as_str)));
+            .chain(
+                gateway
+                    .chat
+                    .iter()
+                    .flat_map(|c| c.models.iter().map(String::as_str)),
+            )
+            .chain(
+                gateway
+                    .embeddings
+                    .iter()
+                    .flat_map(|e| e.models.iter().map(String::as_str)),
+            );
         for m in all {
             if !deployment_models.iter().any(|d| d == m) {
                 deployment_models.push(m.to_string());
             }
         }
-        UsageSettings { prices, deployment_models }
+        UsageSettings {
+            prices,
+            deployment_models,
+        }
     }
 
     /// Every model this deployment can call right now: the deployment's own models plus the `model` of every stored agent profile
@@ -180,12 +220,18 @@ impl UsageSettings {
     pub async fn warn_unpriced_at_startup(&self, pool: &PgPool) {
         match cost_budget_exists(pool).await {
             Ok(true) => match self.unpriced_models(pool).await {
-                Ok(m) if !m.is_empty() => tracing::warn!(models = %m.join(", "), "cost usage budgets exist but these callable models have no price in KUBECLAW_MODEL_PRICES; their calls count as 0 cost"),
+                Ok(m) if !m.is_empty() => {
+                    tracing::warn!(models = %m.join(", "), "cost usage budgets exist but these callable models have no price in KUBECLAW_MODEL_PRICES; their calls count as 0 cost")
+                }
                 Ok(_) => {}
-                Err(e) => tracing::warn!(error = %format!("{e:#}"), "could not list the callable models to check their prices"),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "could not list the callable models to check their prices")
+                }
             },
             Ok(false) => {}
-            Err(e) => tracing::warn!(error = %format!("{e:#}"), "could not read the usage budgets to check model prices"),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "could not read the usage budgets to check model prices")
+            }
         }
     }
 
@@ -203,7 +249,10 @@ impl UsageSettings {
 
 /// Whether any `cost_usd` usage budget exists.
 pub async fn cost_budget_exists(pool: &PgPool) -> anyhow::Result<bool> {
-    Ok(store::budgets_with_spend(pool, Utc::now()).await?.iter().any(|b| b.metric == Metric::CostUsd))
+    Ok(store::budgets_with_spend(pool, Utc::now())
+        .await?
+        .iter()
+        .any(|b| b.metric == Metric::CostUsd))
 }
 
 const MICRO: i128 = 1_000_000;
@@ -261,7 +310,9 @@ impl ModelPrices {
         for entry in raw.split(';') {
             let bad = |why: &str| format!("KUBECLAW_MODEL_PRICES entry \"{entry}\": {why}");
             let Some((model, nums)) = entry.split_once('=') else {
-                return Err(bad("expected <model>=<input>,<output>,<cache_write>,<cache_read>"));
+                return Err(bad(
+                    "expected <model>=<input>,<output>,<cache_write>,<cache_read>",
+                ));
             };
             if model.is_empty() {
                 return Err(bad("the model id is empty"));
@@ -271,13 +322,21 @@ impl ModelPrices {
             }
             let fields: Vec<&str> = nums.split(',').collect();
             if fields.len() != 4 {
-                return Err(bad(&format!("expected exactly 4 prices (input, output, cache_write, cache_read), got {}", fields.len())));
+                return Err(bad(&format!(
+                    "expected exactly 4 prices (input, output, cache_write, cache_read), got {}",
+                    fields.len()
+                )));
             }
             let mut p = [0u64; 4];
             for (slot, f) in p.iter_mut().zip(&fields) {
                 *slot = parse_usd_per_million(f).map_err(|why| bad(&why))?;
             }
-            let price = Price { input: p[0], output: p[1], cache_write: p[2], cache_read: p[3] };
+            let price = Price {
+                input: p[0],
+                output: p[1],
+                cache_write: p[2],
+                cache_read: p[3],
+            };
             if map.insert(model.to_string(), price).is_some() {
                 return Err(bad("the model is listed twice"));
             }
@@ -294,7 +353,12 @@ fn parse_usd_per_million(s: &str) -> Result<u64, String> {
         None => (s, ""),
     };
     let digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
-    if int.is_empty() || !digits(int) || !digits(frac) || (s.contains('.') && frac.is_empty()) || frac.len() > 6 {
+    if int.is_empty()
+        || !digits(int)
+        || !digits(frac)
+        || (s.contains('.') && frac.is_empty())
+        || frac.len() > 6
+    {
         return Err(bad());
     }
     let int: u64 = int.parse().map_err(|_| format!("\"{s}\" is too large"))?;
@@ -330,7 +394,12 @@ pub async fn record(pool: &PgPool, settings: &UsageSettings, ctx: &UsageContext,
         return;
     }
     let src = ctx.source.as_str();
-    for (class, n) in CLASSES.iter().zip([m.split.uncached_input, m.split.cache_creation, m.split.cache_read, m.split.output]) {
+    for (class, n) in CLASSES.iter().zip([
+        m.split.uncached_input,
+        m.split.cache_creation,
+        m.split.cache_read,
+        m.split.output,
+    ]) {
         TOKENS.add(&[src, class, &m.model], u64::from(n));
     }
     if let Some(c) = cost {
@@ -370,11 +439,18 @@ impl UsageBudgetExceeded {
     }
     /// The gateway message: `usage_budget_exceeded: usage budget reached (<subject> <period>); resets at <RFC3339 UTC>`.
     pub fn gateway_text(&self) -> String {
-        format!("usage_budget_exceeded: usage budget reached ({} {}); resets at {}", self.subject(), self.period.as_str(), self.resets())
+        format!(
+            "usage_budget_exceeded: usage budget reached ({} {}); resets at {}",
+            self.subject(),
+            self.period.as_str(),
+            self.resets()
+        )
     }
     /// Whole seconds from `now` to the reset, at least 1 (`Retry-After`).
     pub fn retry_after_secs(&self, now: DateTime<Utc>) -> u64 {
-        u64::try_from((self.resets_at - now).num_seconds()).unwrap_or(0).max(1)
+        u64::try_from((self.resets_at - now).num_seconds())
+            .unwrap_or(0)
+            .max(1)
     }
 }
 
@@ -392,7 +468,13 @@ impl From<Exhausted> for UsageBudgetExceeded {
 
 impl std::fmt::Display for UsageBudgetExceeded {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{REFUSAL_PREFIX}{}, {}); resets at {}", self.subject(), self.period.as_str(), self.resets())
+        write!(
+            f,
+            "{REFUSAL_PREFIX}{}, {}); resets at {}",
+            self.subject(),
+            self.period.as_str(),
+            self.resets()
+        )
     }
 }
 
@@ -400,7 +482,12 @@ impl std::error::Error for UsageBudgetExceeded {}
 
 /// The budget check before a model call: `Err` = refused (counted in `kubeclaw_budget_refusals_total`); a store error fails open
 /// (logged, counted, `Ok`).
-pub async fn check(pool: &PgPool, principal: Uuid, channel_instance: Option<&str>, now: DateTime<Utc>) -> Result<(), UsageBudgetExceeded> {
+pub async fn check(
+    pool: &PgPool,
+    principal: Uuid,
+    channel_instance: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<(), UsageBudgetExceeded> {
     match store::check_budgets(pool, principal, channel_instance, now).await {
         Ok(None) => Ok(()),
         Ok(Some(e)) => {
@@ -426,8 +513,24 @@ mod tests {
     #[test]
     fn the_spec_example_parses_to_micro_usd_per_million() {
         let p = prices();
-        assert_eq!(p.get("claude-sonnet-4-5"), Some(&Price { input: 3_000_000, output: 15_000_000, cache_write: 3_750_000, cache_read: 300_000 }));
-        assert_eq!(p.get("embed-small"), Some(&Price { input: 20_000, output: 0, cache_write: 0, cache_read: 0 }));
+        assert_eq!(
+            p.get("claude-sonnet-4-5"),
+            Some(&Price {
+                input: 3_000_000,
+                output: 15_000_000,
+                cache_write: 3_750_000,
+                cache_read: 300_000
+            })
+        );
+        assert_eq!(
+            p.get("embed-small"),
+            Some(&Price {
+                input: 20_000,
+                output: 0,
+                cache_write: 0,
+                cache_read: 0
+            })
+        );
         assert!(p.get("other").is_none());
         assert!(ModelPrices::parse("").unwrap().is_empty());
     }
@@ -452,7 +555,10 @@ mod tests {
             ("m=99999999999999999999999,2,3,4", "too large"),
         ] {
             let e = ModelPrices::parse(raw).unwrap_err();
-            assert!(e.starts_with("KUBECLAW_MODEL_PRICES entry \""), "{raw}: {e}");
+            assert!(
+                e.starts_with("KUBECLAW_MODEL_PRICES entry \""),
+                "{raw}: {e}"
+            );
             assert!(e.contains(why), "{raw}: {e}");
         }
         let e = ModelPrices::parse("ok=1,2,3,4;broken=1,2").unwrap_err();
@@ -462,11 +568,25 @@ mod tests {
     #[test]
     fn cost_rounds_half_up_to_micro_usd_per_call() {
         let p = prices();
-        let split = |u, cw, cr, o| Split { uncached_input: u, cache_creation: cw, cache_read: cr, output: o };
+        let split = |u, cw, cr, o| Split {
+            uncached_input: u,
+            cache_creation: cw,
+            cache_read: cr,
+            output: o,
+        };
         // 1000 in * 3 + 100 out * 15 = 3000 + 1500 = 4500 micro-USD
-        assert_eq!(p.cost_microusd("claude-sonnet-4-5", &split(1000, 0, 0, 100)), Some(4500));
+        assert_eq!(
+            p.cost_microusd("claude-sonnet-4-5", &split(1000, 0, 0, 100)),
+            Some(4500)
+        );
         // every class: 1M uncached 3 + 1M write 3.75 + 1M read 0.3 + 1M out 15 = 22.05 USD
-        assert_eq!(p.cost_microusd("claude-sonnet-4-5", &split(1_000_000, 1_000_000, 1_000_000, 1_000_000)), Some(22_050_000));
+        assert_eq!(
+            p.cost_microusd(
+                "claude-sonnet-4-5",
+                &split(1_000_000, 1_000_000, 1_000_000, 1_000_000)
+            ),
+            Some(22_050_000)
+        );
         // embed-small: 25 tokens * 0.02 = 0.5 micro-USD, rounds half up to 1; 24 tokens = 0.48 -> 0
         assert_eq!(p.cost_microusd("embed-small", &split(25, 0, 0, 0)), Some(1));
         assert_eq!(p.cost_microusd("embed-small", &split(24, 0, 0, 0)), Some(0));
@@ -478,7 +598,15 @@ mod tests {
         let mut u = CallUsage::default();
         assert!(u.finish("m").is_none());
         u.set(10, 2, 3, None);
-        assert_eq!(u.finish("m").unwrap().split, Split { uncached_input: 10, cache_creation: 2, cache_read: 3, output: 0 });
+        assert_eq!(
+            u.finish("m").unwrap().split,
+            Split {
+                uncached_input: 10,
+                cache_creation: 2,
+                cache_read: 3,
+                output: 0
+            }
+        );
         u.set(10, 2, 3, Some(7));
         assert_eq!(u.finish("m").unwrap().split.output, 7);
     }
@@ -492,15 +620,34 @@ mod tests {
             period: Period::Month,
             resets_at: "2026-01-01T00:00:00Z".parse().unwrap(),
         };
-        assert_eq!(e.to_string(), "usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z");
+        assert_eq!(
+            e.to_string(),
+            "usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z"
+        );
         assert_eq!(e.gateway_text(), "usage_budget_exceeded: usage budget reached (group eng month); resets at 2026-01-01T00:00:00Z");
         let now: DateTime<Utc> = "2025-12-31T23:00:00Z".parse().unwrap();
         assert_eq!(e.retry_after_secs(now), 3600);
-        assert_eq!(e.retry_after_secs("2026-01-01T00:00:00Z".parse().unwrap()), 1, "at least one second");
-        let u = UsageBudgetExceeded { subject_kind: SubjectKind::User, subject_label: "alice".into(), ..e.clone() };
-        assert!(u.to_string().starts_with("usage budget reached (user alice, month)"));
-        let c = UsageBudgetExceeded { subject_kind: SubjectKind::ChannelInstance, subject_label: "sig-1".into(), ..e };
-        assert!(c.to_string().starts_with("usage budget reached (channel sig-1, month)"));
+        assert_eq!(
+            e.retry_after_secs("2026-01-01T00:00:00Z".parse().unwrap()),
+            1,
+            "at least one second"
+        );
+        let u = UsageBudgetExceeded {
+            subject_kind: SubjectKind::User,
+            subject_label: "alice".into(),
+            ..e.clone()
+        };
+        assert!(u
+            .to_string()
+            .starts_with("usage budget reached (user alice, month)"));
+        let c = UsageBudgetExceeded {
+            subject_kind: SubjectKind::ChannelInstance,
+            subject_label: "sig-1".into(),
+            ..e
+        };
+        assert!(c
+            .to_string()
+            .starts_with("usage budget reached (channel sig-1, month)"));
     }
 
     #[test]
@@ -516,9 +663,20 @@ mod tests {
             "kubeclaw_budget_check_failures_total",
             "kubeclaw_llm_usage_unmeasured_total",
         ] {
-            assert!(out.contains(&format!("# TYPE {name} counter")), "{name}: {out}");
+            assert!(
+                out.contains(&format!("# TYPE {name} counter")),
+                "{name}: {out}"
+            );
         }
-        assert!(out.contains("kubeclaw_llm_usage_unmeasured_total{source=\"gateway\"} "), "{out}");
-        assert!(out.contains("kubeclaw_budget_refusals_total{subject_kind=\"group\",metric=\"cost_usd\"} "), "{out}");
+        assert!(
+            out.contains("kubeclaw_llm_usage_unmeasured_total{source=\"gateway\"} "),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "kubeclaw_budget_refusals_total{subject_kind=\"group\",metric=\"cost_usd\"} "
+            ),
+            "{out}"
+        );
     }
 }

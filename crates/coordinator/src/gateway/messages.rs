@@ -92,7 +92,8 @@ pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
         Some("message_start") => {
             if let Some(n) = v["message"]["usage"]["input_tokens"].as_u64() {
                 usage.input_tokens = Some(n);
-                usage.cache_creation_tokens = v["message"]["usage"]["cache_creation_input_tokens"].as_u64();
+                usage.cache_creation_tokens =
+                    v["message"]["usage"]["cache_creation_input_tokens"].as_u64();
                 usage.cache_read_tokens = v["message"]["usage"]["cache_read_input_tokens"].as_u64();
             }
         }

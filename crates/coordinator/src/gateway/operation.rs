@@ -121,13 +121,31 @@ async fn run<Op: Operation>(
     let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
     if let Some(l) = &ledger {
         let now = chrono::Utc::now();
-        if let Err(refused) = crate::usage::check(&state.pool, l.ctx.principal, l.ctx.channel_instance.as_deref(), now).await {
+        if let Err(refused) = crate::usage::check(
+            &state.pool,
+            l.ctx.principal,
+            l.ctx.channel_instance.as_deref(),
+            now,
+        )
+        .await
+        {
             tracing::info!(target: "gateway.usage", sub = %admitted.claims.sub, via = %admitted.via, "gateway request refused: usage budget reached");
-            let reason = Reason::UsageBudgetExceeded { retry_after_secs: refused.retry_after_secs(now) };
+            let reason = Reason::UsageBudgetExceeded {
+                retry_after_secs: refused.retry_after_secs(now),
+            };
             return Ok(reason.render_with_message(Op::ERROR_SHAPE, &refused.gateway_text()));
         }
     }
-    perform::<Op>(state, &route, admitted, parsed, bytes, headers, permit, ledger).await
+    perform::<Op>(
+        state,
+        &route,
+        admitted,
+        parsed,
+        bytes,
+        headers,
+        (permit, ledger),
+    )
+    .await
 }
 
 /// What records one gateway call in the usage ledger: the state (pool and prices), who and what, and the request's model (the id sent
@@ -140,7 +158,12 @@ struct Ledger {
 
 impl Ledger {
     /// `None` when the delegation's `sub` is not a principal id (admission already refused such a token).
-    fn of(state: &Arc<GatewayState>, claims: &kubeclaw_broker::DelegationClaims, via: &str, model: &str) -> Option<Ledger> {
+    fn of(
+        state: &Arc<GatewayState>,
+        claims: &kubeclaw_broker::DelegationClaims,
+        via: &str,
+        model: &str,
+    ) -> Option<Ledger> {
         let principal = uuid::Uuid::parse_str(&claims.sub).ok()?;
         let channel_instance = match claims.mode {
             DelegationMode::Turn | DelegationMode::Task => claims.channel_instance.clone(),
@@ -152,7 +175,10 @@ impl Ledger {
                 principal,
                 channel_instance,
                 conversation_id: None,
-                turn_id: claims.turn_id.as_deref().and_then(|t| uuid::Uuid::parse_str(t).ok()),
+                turn_id: claims
+                    .turn_id
+                    .as_deref()
+                    .and_then(|t| uuid::Uuid::parse_str(t).ok()),
                 agent_run_id: super::run_of(claims),
                 source: kubeclaw_store::usage::Source::Gateway,
                 via: Some(via.to_string()),
@@ -165,7 +191,9 @@ impl Ledger {
     async fn record<Op: Operation>(&self, usage: Op::Usage) {
         let measured = Op::measured(&usage, &self.model);
         match measured {
-            Some(m) => crate::usage::record(&self.state.pool, &self.state.usage, &self.ctx, &m).await,
+            Some(m) => {
+                crate::usage::record(&self.state.pool, &self.state.usage, &self.ctx, &m).await
+            }
             None => crate::usage::unmeasured(self.ctx.source),
         }
     }
@@ -245,9 +273,14 @@ impl<Op: Operation> Drop for StreamGuard<Op> {
         Op::log_completed(&self.log, self.usage);
         // The caller dropped the stream before it ended: what usage was already scanned is still recorded; none is unmeasured.
         if let Some(l) = self.ledger.take() {
-            match (Op::measured(&self.usage, &l.model), tokio::runtime::Handle::try_current()) {
+            match (
+                Op::measured(&self.usage, &l.model),
+                tokio::runtime::Handle::try_current(),
+            ) {
                 (Some(m), Ok(rt)) => {
-                    rt.spawn(async move { crate::usage::record(&l.state.pool, &l.state.usage, &l.ctx, &m).await });
+                    rt.spawn(async move {
+                        crate::usage::record(&l.state.pool, &l.state.usage, &l.ctx, &m).await
+                    });
                 }
                 _ => crate::usage::unmeasured(l.ctx.source),
             }
@@ -277,8 +310,7 @@ async fn perform<Op: Operation>(
     parsed: Op::Parsed,
     body: bytes::Bytes,
     headers: HeaderMap,
-    permit: tokio::sync::OwnedSemaphorePermit,
-    ledger: Option<Ledger>,
+    (permit, ledger): (tokio::sync::OwnedSemaphorePermit, Option<Ledger>),
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);

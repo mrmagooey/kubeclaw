@@ -241,7 +241,12 @@ impl Operation for Chat {
         let sat = |n: Option<u64>| u32::try_from(n.unwrap_or(0)).unwrap_or(u32::MAX);
         Some(crate::usage::Measured {
             model: model.to_string(),
-            split: crate::usage::Split { uncached_input: sat(usage.prompt_tokens), cache_creation: 0, cache_read: 0, output: sat(usage.completion_tokens) },
+            split: crate::usage::Split {
+                uncached_input: sat(usage.prompt_tokens),
+                cache_creation: 0,
+                cache_read: 0,
+                output: sat(usage.completion_tokens),
+            },
         })
     }
     fn log_completed(log: &RequestLog, usage: Usage) {
