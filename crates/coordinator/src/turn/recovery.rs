@@ -18,7 +18,8 @@
 //! EVERY exit; phase 2 starts the detached runs first, then heals and sends the Ends, in the background.
 //!
 //! The periodic pass also sweeps orphans (`sweep_orphans`): a `running` row of THIS process that no live turn holds, at two consecutive
-//! passes, ends `interrupted`. A failed write on a taken-over row parks it under the nil owner (`store::release_for_reclaim`) so the next
+//! passes, ends `interrupted` and is healed; the coded End goes only for a row recovery took over (`resume_count > 0`, a takeover whose run
+//! never started), never for a normal turn whose End already went out and whose end write was lost. A failed write on a taken-over row parks it under the nil owner (`store::release_for_reclaim`) so the next
 //! pass claims it.
 //!
 //! Per-row writes run in a savepoint of the batch's transaction: a row whose writes fail is logged (its id only) and rolled back alone,
@@ -30,6 +31,7 @@
 
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,6 +84,22 @@ pub struct Recovery {
     pub claim_all: bool,
     /// The orphan sweep's memory: the rows of this process that no live turn held at the previous periodic pass (shared by clones).
     orphan_seen: Arc<Mutex<HashSet<Uuid>>>,
+    /// False between [`Self::await_startup`] and the return of [`recover_startup`]: [`recover_pass`] does nothing meanwhile, so the
+    /// periodic loop (started once the 30 s cap fired the gate) cannot claim a foreign `running` row the startup pass has not reached
+    /// yet and end it `interrupted` instead of resuming it. True from construction (a caller that never runs a startup pass).
+    startup_done: Arc<AtomicBool>,
+    /// Test hook of the orphan sweep: runs between its listing and the write of each confirmed row.
+    #[doc(hidden)]
+    pub sweep_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+/// Sets the flag on every exit of [`recover_startup`] (return, error or panic).
+struct StartupDone(Arc<AtomicBool>);
+
+impl Drop for StartupDone {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Recovery {
@@ -106,7 +124,16 @@ impl Recovery {
             },
             claim_all: true,
             orphan_seen: Arc::default(),
+            startup_done: Arc::new(AtomicBool::new(true)),
+            sweep_hook: None,
         }
+    }
+
+    /// Makes [`recover_pass`] a no-op until [`recover_startup`] has returned (see the field). `serve` calls it on the one value its
+    /// startup task and its periodic loop share.
+    pub fn await_startup(mut self) -> Self {
+        self.startup_done = Arc::new(AtomicBool::new(false));
+        self
     }
 
     /// Sets the resume bounds and the claim mode of the startup pass (see the fields).
@@ -140,6 +167,9 @@ struct Settled {
     row: TurnRow,
     reason: EndReason,
     label: Option<Outcome>,
+    /// Whether the coded End is sent. False only for an orphan of the sweep that no recovery took over: its End (if it ever had one)
+    /// went out live, and a second one would be spurious (and a duplicate `channel_outbound` row on an `acks` instance).
+    send: bool,
 }
 
 fn end_error(reason: EndReason) -> WireError {
@@ -227,6 +257,7 @@ async fn settle_row(
         row,
         reason,
         label,
+        send: true,
     })))
 }
 
@@ -359,6 +390,10 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
 /// are started before anything that can fail or panic (the heal, the End sends): an admitted run holds its slot and its row is taken
 /// over, so dropping it would leave the row unfinished for this process's life.
 pub async fn recover_pass(rec: &Recovery) -> anyhow::Result<RecoveryCounts> {
+    if !rec.startup_done.load(Ordering::SeqCst) {
+        tracing::debug!("recovery: the startup pass has not returned; skipping this periodic pass");
+        return Ok(RecoveryCounts::default());
+    }
     let mut counts = RecoveryCounts::default();
     let Phase1 {
         spawns,
@@ -385,6 +420,7 @@ pub async fn recover_startup(
     rec: &Recovery,
     signal: Phase1Signal,
 ) -> anyhow::Result<RecoveryCounts> {
+    let _done = StartupDone(rec.startup_done.clone());
     let mut counts = RecoveryCounts::default();
     // Phase 1: database only. Each batch is one transaction (claim, decisions, takeovers); its admissions follow its commit.
     let Phase1 {
@@ -406,7 +442,7 @@ pub async fn recover_startup(
 /// The orphan sweep of the periodic pass: a `running` row this process owns that no live turn holds is a row nothing will ever finish
 /// (`renew_leases` renews it for ever and the claims skip own rows): a takeover whose run never started, or a turn whose end write
 /// was lost. Such a row, started more than one lease ago and found not live at two consecutive passes (so a turn that is just starting
-/// or just ending is never caught), ends `interrupted`; its Ends is sent by the caller. Skipped while the process drains: rows then stay
+/// or just ending is never caught), ends `interrupted`; its heal and (for a takeover only) its End are the caller's. Skipped while the process drains: rows then stay
 /// `running` on purpose.
 async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
     let control = &rec.deps.turn_control;
@@ -415,7 +451,14 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
     }
     let pool = &rec.deps.pool;
     let me = rec.deps.background.instance_id();
-    let rows = match store::list_running_owned_older_than(pool, me, LEASE, CLAIM_LIMIT).await {
+    // The live turns are left out in SQL, before the limit: a crowd of live old rows must not hide an orphan behind it.
+    let live: Vec<Uuid> = control
+        .live_ids()
+        .iter()
+        .filter_map(|id| id.parse().ok())
+        .collect();
+    let rows = match store::list_running_owned_older_than(pool, me, LEASE, &live, CLAIM_LIMIT).await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "recovery: listing this process's running rows for the orphan sweep failed");
@@ -435,6 +478,9 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
     };
     let mut out = Vec::new();
     for row in rows.into_iter().filter(|r| confirmed.contains(&r.id)) {
+        if let Some(hook) = &rec.sweep_hook {
+            hook();
+        }
         // Re-checked right before the write: a turn that took the row meanwhile wins.
         if control.is_live(&row.id.to_string()) {
             continue;
@@ -454,10 +500,15 @@ async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
         {
             tracing::error!(error = %e, turn_id = %row.id, "recovery: cancelling an orphaned turn's approvals failed");
         }
+        // A row recovery took over (`resume_count > 0`: a takeover whose run never started) was cut with no End of its own, so it gets
+        // the coded one. Any other orphan is a normal turn whose end write was lost (its reply and End already went out live): it is
+        // ended and healed only.
+        let send = row.resume_count > 0;
         out.push(Settled {
             row,
             reason: EndReason::Interrupted,
             label: None,
+            send,
         });
     }
     out
@@ -542,6 +593,7 @@ async fn admit_runs(
                         row,
                         reason: EndReason::Expired,
                         label: None,
+                        send: true,
                     });
                 }
                 // Shutting down: the row stays owned by this process and its lease is released at the end of `serve`.
@@ -578,6 +630,7 @@ async fn admit_runs(
                             row,
                             reason: EndReason::Interrupted,
                             label: Some(Outcome::Refused),
+                            send: true,
                         });
                     }
                     Entered::Shutdown => {
@@ -669,7 +722,9 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
         if let Some(outcome) = s.label {
             note_resume(s.row.kind.as_str(), outcome.as_str());
         }
-        send_end(&rec.deps, &rec.sink, &s.row, s.reason).await;
+        if s.send {
+            send_end(&rec.deps, &rec.sink, &s.row, s.reason).await;
+        }
     }
 }
 

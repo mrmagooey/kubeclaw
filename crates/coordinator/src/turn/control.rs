@@ -786,6 +786,11 @@ impl TurnControl {
         self.lock().by_turn.contains_key(turn_id)
     }
 
+    /// The ids of every turn this scheduler knows (running or queued), for the orphan sweep's listing.
+    pub fn live_ids(&self) -> Vec<String> {
+        self.lock().by_turn.keys().cloned().collect()
+    }
+
     /// Whether a turn holds `key`'s slot right now.
     pub fn key_busy(&self, key: &SlotKey) -> bool {
         self.lock().slots.get(key).is_some_and(|s| s.running.is_some())

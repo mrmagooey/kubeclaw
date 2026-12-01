@@ -178,7 +178,9 @@ pub async fn serve(
         config.turn_max_resumes,
         std::time::Duration::from_secs(config.turn_resume_max_age_secs),
         config.startup_claim_all,
-    );
+    )
+    // The periodic loop starts when the 30 s cap may have fired the gate while phase 1 still batches: its passes wait for the startup task.
+    .await_startup();
     {
         let recovery = recovery.clone();
         let signal = phase1_gate.signal();

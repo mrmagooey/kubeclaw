@@ -767,8 +767,33 @@ async fn list_running_owned_older_than_returns_only_old_running_rows_of_the_owne
         .execute(&w.pool)
         .await
         .unwrap();
-    let got = list_running_owned_older_than(&w.pool, ME, LEASE, 10)
+    let got = list_running_owned_older_than(&w.pool, ME, LEASE, &[], 10)
         .await
         .unwrap();
     assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![old.id]);
+}
+
+#[tokio::test]
+async fn list_running_owned_older_than_leaves_out_the_excluded_rows_before_the_limit() {
+    let w = world().await;
+    let (live, orphan) = (
+        new_turn(&w, ME, TurnKind::TaskResult),
+        new_turn(&w, ME, TurnKind::TaskResult),
+    );
+    for t in [&live, &orphan] {
+        insert_running_row(&w, t).await;
+    }
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = ANY($1)")
+        .bind(vec![live.id, orphan.id])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    // The live row sorts first: with a limit of one it would hide the orphan if it were dropped after the limit.
+    let got = list_running_owned_older_than(&w.pool, ME, LEASE, &[live.id], 1)
+        .await
+        .unwrap();
+    assert_eq!(
+        got.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![orphan.id]
+    );
 }

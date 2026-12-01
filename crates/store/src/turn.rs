@@ -609,19 +609,23 @@ pub async fn release_for_reclaim(
 }
 
 /// The `running` rows `owner` holds that started more than `older_than` ago, oldest first (the orphan sweep's candidates: the caller
-/// drops the ones a live turn still holds).
+/// drops the ones a live turn still holds). `exclude` (the live turns' ids) is filtered in SQL, before the `limit`, so a crowd of live
+/// old rows cannot hide an orphan behind it.
 pub async fn list_running_owned_older_than(
     exec: impl PgExecutor<'_>,
     owner: Uuid,
     older_than: Duration,
+    exclude: &[Uuid],
     limit: i64,
 ) -> Result<Vec<TurnRow>, sqlx::Error> {
     let rows = sqlx::query(&format!(
         "SELECT {COLUMNS} FROM turn WHERE state = 'running' AND owner_instance = $1 \
-         AND started_at < now() - make_interval(secs => $2) ORDER BY created_at, id LIMIT $3"
+         AND started_at < now() - make_interval(secs => $2) AND id <> ALL($3) \
+         ORDER BY created_at, id LIMIT $4"
     ))
     .bind(owner)
     .bind(secs(older_than))
+    .bind(exclude)
     .bind(limit)
     .fetch_all(exec)
     .await?;

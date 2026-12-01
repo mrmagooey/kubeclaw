@@ -446,12 +446,21 @@ listener) stand; startup recovery now claims every foreign row (R5) and gates th
   the next periodic pass claims it (`claim_lapsed`) and ends it `interrupted` with the coded End.
 - **Orphan sweep.** Each periodic pass lists the `running` rows this process owns that started more than one lease ago and that
   `TurnControl` does not know (`is_live`); a row seen so at two consecutive passes (and still not live right before the write) ends
-  `interrupted` with the coded End. This is the backstop for every path that leaves an owned row without a turn (a lost end write, a failed
-  release). It is skipped while the process drains (rows then stay `running` on purpose).
+  `interrupted`. This is the backstop for every path that leaves an owned row without a turn (a lost end write, a failed release). The
+  coded End is sent only for a row recovery took over (`resume_count > 0`: a takeover whose run never started); any other orphan is a normal
+  turn whose reply and End already went out live, so it is ended and healed and gets NO End (a second one would be spurious, and on an
+  `acks` instance a second `channel_outbound` row for the same turn). The listing leaves the live turns out in SQL (`id <> ALL(live)`), before
+  its limit of 100. It is skipped while the process drains (rows then stay `running` on purpose).
+- **The periodic pass waits for the startup pass.** When the 30 s cap fires the gate while phase 1 still batches, `serve` starts the loop;
+  until `recover_startup` has returned (success, error or panic) a periodic pass returns at once, so it cannot claim a foreign `running` row the
+  startup pass has not reached and end it `interrupted` instead of resuming it.
 - **State 2 does not resend a routed End (section 10.2).** `resend_reply` first checks `turn.end_routed_at` and the existence of a
   `channel_outbound` row for the turn (any state); when either holds the body sends nothing and ends the row `completed` (the resend worker owns
-  a stored End). Remaining duplicate window, documented in risk 5: a non-`acks` instance's End that was sent live and lost with the process, and
-  an acked (deleted) End of an `acks` instance whose `store::end` did not land, cannot be told from a missing End.
+  a stored End). `run_turn` records `end_routed_at` (best effort, logged on error) right after the End of a completed turn was Delivered or
+  Buffered by the sink, before the row's end write, so a crash between the two is skipped on resume. Remaining duplicate window, documented
+  in risk 5: a crash between the sink's send and that one-statement write, and an `acks` End that was acked (its row deleted) while the
+  `end_routed_at` write itself failed, cannot be told from a missing End and are sent once more. (`end_routed_at` is otherwise read only by
+  this check and by tests; recovery sets it with `set_end_routed`, which never overwrites.)
 - **Approval rows match by time (section 10.3).** A cancelled approval row matches a dangling call only when its `created_at` is not before the
   dangling assistant row's `created_at`; a row cancelled by an earlier restart of the same turn no longer makes a later identical call "did not
   run".

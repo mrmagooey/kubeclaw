@@ -1570,12 +1570,13 @@ async fn the_orphan_sweep_ends_an_own_row_nothing_runs_and_leaves_a_live_turns_r
     // First sighting: nothing is ended (a turn that is just starting or ending must not be caught).
     recover_pass(&rec).await.unwrap();
     assert_eq!(row(&pool, orphan).await.state, TurnState::Running);
-    // Second consecutive pass: the orphan ends with the coded End.
+    // Second consecutive pass: the orphan (a normal turn whose end write was lost) ends `interrupted` and is NOT sent a coded End: its
+    // own End already went out live.
     let counts = recover_pass(&rec).await.unwrap();
     assert_eq!(counts.interrupted, 1, "{counts:?}");
     let r = until_ended(&pool, orphan).await;
     assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
-    until_row(&pool, orphan, "End routed", |r| r.end_routed_at.is_some()).await;
+    assert!(r.end_routed_at.is_none(), "no End was sent: {r:?}");
     recover_pass(&rec).await.unwrap();
     assert_eq!(row(&pool, live).await.state, TurnState::Running);
     assert_eq!(
@@ -1620,4 +1621,394 @@ async fn startup_settles_more_rows_than_one_claim_batch() {
             .await
             .unwrap();
     assert_eq!(ended, n as i64);
+}
+
+// ---------- review fixes: sweep End, startup hold, sweep listing, batches ----------
+
+/// The sweep sends the coded End only for a row recovery took over (`resume_count > 0`: its run never started); an orphan that is a
+/// normal turn whose end write was lost is ended and healed only. On an `acks` instance the second would also store a second End row.
+#[tokio::test]
+async fn the_orphan_sweep_sends_the_coded_end_only_for_a_taken_over_row_and_still_heals_the_other()
+{
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-sweep-end", "none").await;
+    let user = insert_active_user(&pool).await;
+    let p = process(&pool);
+    p.registry.set_instance_acks("chan-sweep-end", true);
+    let (plain, conv, _) = seed_inbound(&pool, "chan-sweep-end", "c-plain", user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await;
+    let taken = seed_plain_inbound(&pool, "chan-sweep-end", "c-taken", user).await;
+    for id in [plain, taken] {
+        abandon(&pool, id, p.id(), 50).await;
+    }
+    sqlx::query("UPDATE turn SET resume_count = 1 WHERE id = $1")
+        .bind(taken)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = ANY($1)")
+        .bind(vec![plain, taken])
+        .execute(&pool)
+        .await
+        .unwrap();
+    // The plain orphan's history ends in a dangling call: the heal still runs for it.
+    kubeclaw_store::conversation::append_message(
+        &pool,
+        conv,
+        "assistant",
+        &json!([{"type": "tool_use", "id": "tu-1", "name": "mail__send", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let rec = p.recovery(3, 3600, true);
+    recover_pass(&rec).await.unwrap();
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts.interrupted, 2, "{counts:?}");
+    for id in [plain, taken] {
+        let r = until_ended(&pool, id).await;
+        assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
+    }
+    assert!(row(&pool, plain).await.end_routed_at.is_none());
+    assert!(row(&pool, taken).await.end_routed_at.is_some());
+    for (id, stored) in [(plain, false), (taken, true)] {
+        let found = kubeclaw_store::channel_outbound::exists_for_turn(
+            &pool,
+            "chan-sweep-end",
+            &id.to_string(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, stored, "stored End of {id}");
+    }
+    let results: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM message WHERE conversation_id = $1 AND role = 'tool'",
+    )
+    .bind(conv.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(results, 1, "the plain orphan's dangling call was healed");
+}
+
+/// The periodic pass does nothing until the startup pass has returned: with the startup stuck in its claim, a foreign running row is
+/// not claimed (and ended `interrupted`) by it; after the startup returns the pass runs.
+#[tokio::test]
+async fn the_periodic_pass_waits_for_the_startup_pass() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-hold", "none").await;
+    let user = insert_active_user(&pool).await;
+    let resumable = seed_plain_inbound(&pool, "chan-hold", "c1", user).await;
+    let p = process(&pool);
+    let rec = p.recovery(3, 3600, true).await_startup();
+    // The startup's claim blocks on this table lock.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE turn IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let startup = {
+        let rec = rec.clone();
+        tokio::spawn(async move {
+            recover_startup(&rec, Phase1Gate::new().signal())
+                .await
+                .unwrap()
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!startup.is_finished(), "the startup is held in its claim");
+    let counts = tokio::time::timeout(Duration::from_secs(5), recover_pass(&rec))
+        .await
+        .expect("a held periodic pass returns at once")
+        .unwrap();
+    assert_eq!(counts, RecoveryCounts::default());
+    lock.rollback().await.unwrap();
+    startup.await.unwrap();
+    // The startup resumed the row (it did not end it interrupted).
+    let r = row(&pool, resumable).await;
+    assert_eq!(r.resume_count, 1, "{r:?}");
+    // Now the periodic pass runs: a lapsed foreign row is settled.
+    let conv = conversation_of(&pool, "chan-hold", "c2", user).await;
+    let late = seed_running_row(
+        &pool,
+        TurnKind::TaskResult,
+        "chan-hold",
+        "c2",
+        user,
+        conv,
+        "task-late".into(),
+        None,
+    )
+    .await;
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    assert_eq!(
+        until_ended(&pool, late).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+}
+
+/// The sweep's listing leaves the live turns out in SQL: more live old rows than the listing limit cannot hide an orphan.
+#[tokio::test]
+async fn the_orphan_sweep_finds_an_orphan_behind_more_live_rows_than_its_limit() {
+    use kubeclaw_coordinator::turn::recovery::CLAIM_LIMIT;
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-crowd", "none").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-crowd", "c0", user).await;
+    let p = process(&pool);
+    let mut guards = Vec::new();
+    for i in 0..=(CLAIM_LIMIT as usize) {
+        let conv_ref = format!("live-{i}");
+        let id = seed_running_row(
+            &pool,
+            TurnKind::TaskResult,
+            "chan-crowd",
+            &conv_ref,
+            user,
+            conv,
+            format!("task-{i}"),
+            None,
+        )
+        .await;
+        abandon(&pool, id, p.id(), 50).await;
+        guards.push(held_slot(
+            &p,
+            SlotKey::new("chan-crowd", &conv_ref),
+            &id.to_string(),
+            user,
+        ));
+    }
+    // Inserted last, so it sorts behind every live row.
+    let orphan = seed_running_row(
+        &pool,
+        TurnKind::TaskResult,
+        "chan-crowd",
+        "orphan",
+        user,
+        conv,
+        "task-orphan".into(),
+        None,
+    )
+    .await;
+    abandon(&pool, orphan, p.id(), 50).await;
+    sqlx::query(
+        "UPDATE turn SET started_at = now() - interval '5 minutes' WHERE owner_instance = $1",
+    )
+    .bind(p.id())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rec = p.recovery(3, 3600, true);
+    recover_pass(&rec).await.unwrap();
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    assert_eq!(
+        until_ended(&pool, orphan).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+    let running: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM turn WHERE owner_instance = $1 AND state = 'running'",
+    )
+    .bind(p.id())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(running, CLAIM_LIMIT + 1, "every live row is left alone");
+    drop(guards);
+}
+
+/// The sweep re-checks liveness right before its write: a turn that takes the row between the listing and the write wins.
+#[tokio::test]
+async fn the_orphan_sweep_does_not_end_a_row_that_became_live_after_the_listing() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-race", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-race", "c1", user).await;
+    let p = process(&pool);
+    abandon(&pool, id, p.id(), 50).await;
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let held = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut rec = p.recovery(3, 3600, true);
+    {
+        let (control, held) = (p.deps.turn_control.clone(), held.clone());
+        rec.sweep_hook = Some(Arc::new(move || {
+            let guard = control
+                .try_start(
+                    SlotKey::new("chan-race", "c1"),
+                    kubeclaw_coordinator::turn::control::Admission {
+                        turn_id: id.to_string(),
+                        owner: kubeclaw_coordinator::turn::control::Owner::new(
+                            kubeclaw_store::PrincipalId(user),
+                            "",
+                        ),
+                        idempotency_key: None,
+                    },
+                )
+                .expect("idle key");
+            held.lock().unwrap().push(guard);
+        }));
+    }
+    recover_pass(&rec).await.unwrap();
+    // Confirmed at the second pass; the hook makes the turn live between its listing and the write.
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts, RecoveryCounts::default());
+    assert_eq!(held.lock().unwrap().len(), 1, "the hook ran");
+    assert_eq!(row(&pool, id).await.state, TurnState::Running);
+}
+
+/// A row whose settle write fails is rolled back alone: the rows behind it (also in later batches) settle, and the failed one is not
+/// claimed again by a later batch of the same pass (a sequence counts the attempts: it survives the rollback).
+#[tokio::test]
+async fn a_row_whose_settle_fails_is_skipped_by_the_later_batches_of_the_pass_and_the_rest_settle()
+{
+    use kubeclaw_coordinator::turn::recovery::CLAIM_BATCH;
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-sp", "none").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-sp", "c1", user).await;
+    let n = (CLAIM_BATCH + 10) as usize;
+    let mut ids = Vec::new();
+    for i in 0..n {
+        ids.push(
+            seed_running_row(
+                &pool,
+                TurnKind::TaskResult,
+                "chan-sp",
+                "c1",
+                user,
+                conv,
+                format!("task-{i}"),
+                None,
+            )
+            .await,
+        );
+    }
+    // The oldest row (first of the first batch) fails.
+    let bad = ids[0];
+    sqlx::raw_sql(&format!(
+        "CREATE SEQUENCE settle_attempts; \
+         CREATE FUNCTION fail_one() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.id = '{bad}' THEN PERFORM nextval('settle_attempts'); RAISE EXCEPTION 'forced failure'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER fail_one BEFORE UPDATE ON turn FOR EACH ROW EXECUTE FUNCTION fail_one();"
+    ))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let p = process(&pool);
+    let counts = p.startup(3).await;
+    assert_eq!(counts.interrupted, (n - 1) as u64, "{counts:?}");
+    let (attempts, called): (i64, bool) =
+        sqlx::query_as("SELECT last_value, is_called FROM settle_attempts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((attempts, called), (1, true), "tried once in the pass");
+    let ended: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM turn WHERE id = ANY($1) AND state = 'ended'")
+            .bind(&ids[1..])
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, (n - 1) as i64);
+    let r = row(&pool, bad).await;
+    assert_eq!(r.state, TurnState::Running, "{r:?}");
+    assert_ne!(r.owner_instance, p.id(), "{r:?}");
+    // Once the failure is over, the next pass settles it.
+    sqlx::raw_sql("DROP TRIGGER fail_one ON turn")
+        .execute(&pool)
+        .await
+        .unwrap();
+    recover_pass(&p.recovery(3, 3600, true)).await.unwrap();
+    assert_eq!(
+        until_ended(&pool, bad).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+}
+
+/// More queued rows than one claim batch, over several keys with keys spanning the batch boundary: every row is admitted, and each key's
+/// rows start in `created_at` order.
+#[tokio::test]
+async fn queued_rows_over_several_batches_are_all_admitted_in_per_key_order() {
+    use kubeclaw_coordinator::turn::recovery::CLAIM_BATCH;
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-fifo", "none").await;
+    let user = insert_active_user(&pool).await;
+    let hash = kubeclaw_store::registry::hash_credential(CRED);
+    let keys = 8usize;
+    let per_key = 7usize; // 56 rows > one batch of 50; interleaved, so every key spans both batches
+    assert!((keys * per_key) as i64 > CLAIM_BATCH);
+    let mut by_key: Vec<Vec<Uuid>> = vec![Vec::new(); keys];
+    for round in 0..per_key {
+        for (k, ids) in by_key.iter_mut().enumerate() {
+            let id = Uuid::new_v4();
+            let dead = Uuid::new_v4();
+            let payload = InboundTurnPayload {
+                owner_principal: user,
+                owner_anon_subject: None,
+                principal: user,
+                idem: Some(format!("dedupe-{k}-{round}")),
+                text: format!("message {k}-{round}"),
+                attachments: vec![],
+                weak_sender: None,
+                direct: false,
+                native_identity: "alice-native".into(),
+                conversation_kind: 0,
+                native_message_id: format!("native-{k}-{round}"),
+                claim: true,
+                verified_hash: hash.clone(),
+            };
+            let new = inbound_row(dead, id, "chan-fifo", &format!("key-{k}"), user, &payload);
+            let mut tx = pool.begin().await.unwrap();
+            turn_store::admit_inbound_turn(
+                &mut tx,
+                "chan-fifo",
+                payload.idem.as_deref(),
+                &new,
+                false,
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+            abandon(&pool, id, dead, -10).await;
+            ids.push(id);
+        }
+    }
+    let script = (0..keys * per_key)
+        .map(|i| {
+            vec![
+                StreamEvent::TextDelta(format!("reply {i}")),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ]
+        })
+        .collect();
+    let p = process_with_llm(&pool, Arc::new(FakeLlm::scripted(script)));
+    let counts = recover_pass(&p.recovery(3, 3600, true)).await.unwrap();
+    assert_eq!(counts.resumed, (keys * per_key) as u64, "{counts:?}");
+    for (k, ids) in by_key.iter().enumerate() {
+        let mut started = Vec::new();
+        for id in ids {
+            let r = until_ended(&pool, *id).await;
+            assert_eq!(r.end_reason, Some(EndReason::Completed), "key {k}: {r:?}");
+            started.push(r.started_at.expect("started"));
+        }
+        assert!(
+            started.windows(2).all(|w| w[0] < w[1]),
+            "key {k} started out of order: {started:?}"
+        );
+    }
 }
