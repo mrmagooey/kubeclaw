@@ -139,7 +139,7 @@ async fn populated() -> (PgPool, kubeclaw_test_support::Guard, Uuid, Uuid, Uuid)
 #[tokio::test]
 async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_and_scrubs_labels() {
     let (pool, _g, victim, bystander, shared_conv) = populated().await;
-    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander))
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin")
         .await
         .unwrap();
     assert_eq!(c.schedules_removed, 1);
@@ -237,10 +237,10 @@ async fn erase_principal_rows_removes_the_erased_list_keeps_the_retained_list_an
 #[tokio::test]
 async fn erase_keeps_a_disabled_tombstone_and_is_idempotent() {
     let (pool, _g, victim, bystander, _c) = populated().await;
-    erase_principal_rows(&pool, victim, PrincipalId(bystander))
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin")
         .await
         .unwrap();
-    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander))
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin")
         .await
         .unwrap();
     assert_eq!(
@@ -255,22 +255,22 @@ async fn erase_keeps_a_disabled_tombstone_and_is_idempotent() {
         .unwrap();
     assert_eq!(audits, 1, "a no-op re-run writes no second audit row");
     assert!(matches!(
-        erase_principal_rows(&pool, bystander, PrincipalId(victim)).await,
+        erase_principal_rows(&pool, bystander, PrincipalId(victim), "admin").await,
         Err(PrincipalEraseError::NotDisabled)
     ));
     assert!(matches!(
-        erase_principal_rows(&pool, Uuid::new_v4(), PrincipalId(victim)).await,
+        erase_principal_rows(&pool, Uuid::new_v4(), PrincipalId(victim), "admin").await,
         Err(PrincipalEraseError::NotFound)
     ));
     assert!(matches!(
-        erase_principal_rows(&pool, ANONYMOUS_PRINCIPAL, PrincipalId(victim)).await,
+        erase_principal_rows(&pool, ANONYMOUS_PRINCIPAL, PrincipalId(victim), "admin").await,
         Err(PrincipalEraseError::Protected)
     ));
     // a service principal is protected even when disabled
     let svc: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status, kind) VALUES ('svc:x', 'disabled', 'service') RETURNING id"#)
         .fetch_one(&pool).await.unwrap();
     assert!(matches!(
-        erase_principal_rows(&pool, svc, PrincipalId(victim)).await,
+        erase_principal_rows(&pool, svc, PrincipalId(victim), "admin").await,
         Err(PrincipalEraseError::Protected)
     ));
 }
@@ -295,7 +295,7 @@ async fn principal_erase_nulls_the_note_and_counts_a_row_whose_only_content_is_t
         }
     };
     put_note("indexing 3 of 12").await;
-    erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     let (note, kept_time): (Option<String>, bool) =
         sqlx::query_as("SELECT progress_note, progress_at IS NOT NULL FROM task WHERE id = $1")
             .bind(id)
@@ -305,7 +305,7 @@ async fn principal_erase_nulls_the_note_and_counts_a_row_whose_only_content_is_t
     assert_eq!((note, kept_time), (None, true), "the note is erased, the timestamp kept");
     // The row is already scrubbed; a note written afterwards is its ONLY remaining content and must still be counted.
     put_note("late note").await;
-    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     assert_eq!(c.tasks_scrubbed, 1);
 }
 
@@ -314,7 +314,7 @@ async fn principal_erase_nulls_the_note_and_counts_a_row_whose_only_content_is_t
 async fn a_pending_user_cannot_be_erased_until_rejected() {
     let (pool, _g, _victim, bystander, _c) = populated().await;
     let pending = insert_user(&pool, "pending-victim", None, "pending").await;
-    let err = erase_principal_rows(&pool, pending, PrincipalId(bystander))
+    let err = erase_principal_rows(&pool, pending, PrincipalId(bystander), "admin")
         .await
         .expect_err("a pending user must be rejected before erase");
     assert!(matches!(err, PrincipalEraseError::NotDisabled));
@@ -323,7 +323,7 @@ async fn a_pending_user_cannot_be_erased_until_rejected() {
         .execute(&pool)
         .await
         .unwrap();
-    erase_principal_rows(&pool, pending, PrincipalId(bystander))
+    erase_principal_rows(&pool, pending, PrincipalId(bystander), "admin")
         .await
         .expect("control: once rejected (disabled) the same call succeeds");
 }
@@ -351,11 +351,11 @@ async fn principal_erase_deletes_task_group_where_principal_and_spares_another_p
         let JoinOutcome::Joined { group } = out else { panic!("{out:?}") };
         groups.push(group);
     }
-    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     assert_eq!(c.task_groups_removed, 1);
     let left: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM task_group ORDER BY id").fetch_all(&pool).await.unwrap();
     assert_eq!(left, vec![groups[1]], "the bystander's group survives, the victim's is gone");
-    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     assert_eq!(again.task_groups_removed, 0, "idempotent");
 }
 
@@ -370,7 +370,7 @@ async fn principal_erase_leaves_pending_retraction_alone() {
         .execute(&pool)
         .await
         .unwrap();
-    erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_retraction").fetch_one(&pool).await.unwrap();
     assert_eq!(n, 1);
 }
@@ -394,7 +394,7 @@ async fn erasure_deletes_agent_runs() {
             .unwrap();
         }
     }
-    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     assert_eq!(c.agent_runs_removed, 2);
     let n = |who: Uuid| {
         let pool = pool.clone();
@@ -407,7 +407,7 @@ async fn erasure_deletes_agent_runs() {
         }
     };
     assert_eq!((n(victim).await, n(bystander).await), (0, 2));
-    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     assert_eq!(again.agent_runs_removed, 0, "idempotent");
 }
 
@@ -430,7 +430,7 @@ async fn erasure_deletes_agent_run_transcripts() {
         sqlx::query("INSERT INTO agent_run_message (run_id, seq, role, content) VALUES ($1, 1, 'user', '[]')").bind(id).execute(&pool).await.unwrap();
         runs.push(id);
     }
-    erase_principal_rows(&pool, victim, PrincipalId(bystander)).await.unwrap();
+    erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
     let n = |id: Uuid| {
         let pool = pool.clone();
         async move { sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_run_message WHERE run_id = $1").bind(id).fetch_one(&pool).await.unwrap() }
@@ -459,7 +459,7 @@ async fn principal_erase_removes_roster_rows_and_counts() {
             .unwrap();
     }
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(victim).execute(&pool).await.unwrap();
-    let c = erase_principal_rows(&pool, victim, PrincipalId(admin)).await.unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(admin), "admin").await.unwrap();
     assert_eq!(c.conversation_members_removed, 2);
     let left: Vec<Uuid> = sqlx::query_scalar("SELECT principal FROM conversation_member").fetch_all(&pool).await.unwrap();
     assert_eq!(left, vec![other]);
@@ -471,7 +471,7 @@ async fn principal_erase_removes_roster_rows_and_counts() {
         .await
         .unwrap();
     assert!(reason.contains("conversation_members_removed=2"), "{reason}");
-    let again = erase_principal_rows(&pool, victim, PrincipalId(admin)).await.unwrap();
+    let again = erase_principal_rows(&pool, victim, PrincipalId(admin), "admin").await.unwrap();
     assert_eq!(again.conversation_members_removed, 0);
     assert!(!again.erased_something());
 }

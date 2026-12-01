@@ -171,7 +171,7 @@ async fn erase_sets_erased_at_and_enqueues_once_and_a_rerun_enqueues_nothing() {
     insert_cap(&pool, "a", &ALL).await;
     insert_cap(&pool, "b", &[ALL[2]]).await;
     insert_cap(&pool, "c", &[ALL[0]]).await;
-    let c = erase_principal_rows(&pool, victim, PrincipalId(actor))
+    let c = erase_principal_rows(&pool, victim, PrincipalId(actor), "admin")
         .await
         .unwrap();
     assert!(
@@ -184,7 +184,7 @@ async fn erase_sets_erased_at_and_enqueues_once_and_a_rerun_enqueues_nothing() {
     assert_eq!(r.len(), 2, "a and b declare erased: {r:?}");
     assert!(r.iter().all(|x| x.0 == "erased" && x.3 == erased_at));
     assert_eq!(r[0].2, r[1].2);
-    let again = erase_principal_rows(&pool, victim, PrincipalId(actor))
+    let again = erase_principal_rows(&pool, victim, PrincipalId(actor), "admin")
         .await
         .unwrap();
     assert_eq!(
@@ -233,7 +233,7 @@ async fn a_failed_erase_sets_no_erased_at_and_enqueues_nothing() {
     let actor = insert_user(&pool, "actor", None, "active").await;
     let active = insert_user(&pool, "still-active", None, "active").await;
     insert_cap(&pool, "a", &ALL).await;
-    let r = erase_principal_rows(&pool, active, PrincipalId(actor)).await;
+    let r = erase_principal_rows(&pool, active, PrincipalId(actor), "admin").await;
     assert!(matches!(r, Err(PrincipalEraseError::NotDisabled)));
     assert!(status_row(&pool, active).await.2.is_none());
     assert!(rows(&pool, active).await.is_empty());
@@ -245,7 +245,7 @@ async fn a_failed_erase_sets_no_erased_at_and_enqueues_nothing() {
     .await
     .unwrap();
     assert!(matches!(
-        erase_principal_rows(&pool, svc, PrincipalId(actor)).await,
+        erase_principal_rows(&pool, svc, PrincipalId(actor), "admin").await,
         Err(PrincipalEraseError::Protected)
     ));
     assert!(status_row(&pool, svc).await.2.is_none());
@@ -258,7 +258,7 @@ async fn enabling_an_erased_user_is_refused_and_enqueues_nothing() {
     let actor = insert_user(&pool, "actor", None, "active").await;
     let victim = disabled_user(&pool, "victim").await;
     insert_cap(&pool, "a", &ALL).await;
-    erase_principal_rows(&pool, victim, PrincipalId(actor))
+    erase_principal_rows(&pool, victim, PrincipalId(actor), "admin")
         .await
         .unwrap();
     let before = rows(&pool, victim).await.len();

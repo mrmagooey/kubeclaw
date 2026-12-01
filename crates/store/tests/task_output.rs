@@ -553,7 +553,7 @@ async fn principal_erase_clears_output_columns_and_deletes_chunks_of_every_task_
     let staging = job(&w, "scan").await;
     stage(&w, staging, 0, b"partial").await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.principal.0).execute(&w.pool).await.unwrap();
-    erase_principal_rows(&w.pool, w.principal.0, bob).await.unwrap();
+    erase_principal_rows(&w.pool, w.principal.0, bob, "admin").await.unwrap();
     for id in [finished, staging] {
         let (staged, s, chunks): (i64, Option<String>, i64) = sqlx::query_as(
             "SELECT output_staged, output_sha256, (SELECT count(*) FROM task_output_chunk WHERE task_id = $1) FROM task WHERE id = $1",

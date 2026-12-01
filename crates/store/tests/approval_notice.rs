@@ -458,6 +458,7 @@ async fn erase_deletes_every_notice_writes_no_resolved_and_reports_counts() {
         &w.pool,
         w.user,
         kubeclaw_store::PrincipalId(admin),
+        "admin",
     )
     .await
     .unwrap();

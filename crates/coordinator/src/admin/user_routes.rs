@@ -539,7 +539,7 @@ pub async fn erase_user_route(
     }
 
     // The transactional rest (tasks, schedules, keys, quota, memberships, bindings, labels).
-    let c = match erase_principal_rows(&state.pool, target, principal).await {
+    let c = match erase_principal_rows(&state.pool, target, principal, "admin").await {
         Ok(c) => c,
         Err(PrincipalEraseError::NotDisabled) => {
             return Err(AdminError::conflict(

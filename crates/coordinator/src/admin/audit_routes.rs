@@ -126,6 +126,7 @@ pub async fn list_authz_audit_route(
         q.verdict.as_deref(),
         q.resource.as_deref(),
         since,
+        None,
         before_id,
         page.limit + 1,
     )

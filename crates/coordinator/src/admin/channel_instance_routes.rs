@@ -513,6 +513,7 @@ pub async fn put_channel_instance_route(
         system_prompt.as_deref(),
         new_policy,
         &output,
+        None, // T2 (data governance) wires the request field `conversation_retention_days`
     )
     .await
     {
@@ -538,6 +539,7 @@ pub async fn put_channel_instance_route(
         Ok(ChannelInstancePutOutcome::Updated {
             previous_group_policy,
             previous_output,
+            ..
         }) => {
             // A PUT is a full replace: omitting `output` resets non-default stored settings to the (most exposing) defaults.
             let omitted = body.get("output").is_none_or(serde_json::Value::is_null);

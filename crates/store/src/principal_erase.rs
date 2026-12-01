@@ -73,11 +73,13 @@ impl From<sqlx::Error> for PrincipalEraseError {
 
 /// Erases the rows held for `user` that are not conversations, in ONE transaction. Idempotent: a re-run finds nothing
 /// and returns all-zero counts (and writes no audit row). The caller has already disabled the user and owns the
-/// conversation, service and secret steps.
+/// conversation, service and secret steps. `actor` and `via` (`'admin'` for an operator, `'self'` for self-erasure; the audit row's
+/// `principal` and `via`) name who erases. Also deletes the principal's pending `self_erase_request` rows (uncounted).
 pub async fn erase_principal_rows(
     pool: &PgPool,
     user: uuid::Uuid,
     actor: PrincipalId,
+    via: &str,
 ) -> Result<PrincipalEraseCounts, PrincipalEraseError> {
     if user == ANONYMOUS_PRINCIPAL {
         return Err(PrincipalEraseError::Protected);
@@ -200,6 +202,11 @@ pub async fn erase_principal_rows(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    // The pending self-erasure confirmation (docs/specs/2026-12-01-v2-data-governance.md 5): no count, not "something erased".
+    sqlx::query("DELETE FROM self_erase_request WHERE principal = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
     c.quota_buckets_removed = sqlx::query("DELETE FROM quota_bucket WHERE principal = $1")
         .bind(user)
         .execute(&mut *tx)
@@ -258,7 +265,7 @@ pub async fn erase_principal_rows(
         c.audited = true;
         sqlx::query(
             "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
-             VALUES ($1, 'admin', $2, 'allow', $3, 'admin', now())",
+             VALUES ($1, 'admin', $2, 'allow', $3, $4, now())",
         )
         .bind(actor.0)
         .bind(format!("user:{user}"))
@@ -269,6 +276,7 @@ pub async fn erase_principal_rows(
             c.role_bindings_removed, c.api_keys_removed, c.link_codes_removed, c.quota_buckets_removed,
             c.group_memberships_removed, c.conversation_members_removed, c.usage_rows_removed
         ))
+        .bind(via)
         .execute(&mut *tx)
         .await?;
     }

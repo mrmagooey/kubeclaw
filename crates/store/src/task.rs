@@ -860,6 +860,17 @@ pub async fn admin_cancel_task(
     id: TaskId,
     actor: PrincipalId,
 ) -> anyhow::Result<CancelTaskOutcome> {
+    cancel_task_as(pool, id, actor, "admin").await
+}
+
+/// Unscoped cancel by an actor (`via` `'admin'` or `'self'`): `task.cancelled_by` = `<via>:<actor uuid>`.
+/// `admin_cancel_task` is the `'admin'` wrapper.
+pub async fn cancel_task_as(
+    pool: &PgPool,
+    id: TaskId,
+    actor: PrincipalId,
+    via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
     let mut tx = pool.begin().await?;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM task WHERE id = $1 FOR UPDATE")
@@ -871,7 +882,7 @@ pub async fn admin_cancel_task(
     };
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
-    finish_cancel(tx, id, status, &format!("admin:{}", actor.0)).await
+    finish_cancel(tx, id, status, &format!("{via}:{}", actor.0)).await
 }
 
 /// What gateway admission needs about a LIVE task.

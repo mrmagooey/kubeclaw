@@ -100,10 +100,14 @@ sql othersch "CREATE SCHEMA s; CREATE TABLE s._sqlx_migrations (x int);" >/dev/n
 sql schdb "CREATE TABLE _sqlx_migrations (version bigint); CREATE SCHEMA s; CREATE TABLE s.t (x int);" >/dev/null
 mk_sqlx dbrole; sql dbrole "CREATE TABLE items (id int); CREATE ROLE kc_pgtest_r; GRANT SELECT ON items TO kc_pgtest_r;" >/dev/null
 
+# kubeclaw_restore (the restore marker, migration 0094; restore.sh adds a row and, for a dump older than 0094, the table itself) is
+# excluded from every exactness snapshot, with its sequence: a restored database legitimately differs from a plain pg_restore of the
+# same dump by that table. Its DDL equality with the migration is crates/store/tests/restore_marker_ddl.rs; its rows are checked below.
 snap() { # snap [pg_dump options] DB -> md5 of the dump text (without the random \restrict tokens)
-  docker exec -e PGPASSWORD="$PW" "$SRV" sh -c 'pg_dump -U kubeclaw -h 127.0.0.1 --no-owner "$@" | grep -Ev "^.(un)?restrict " | md5sum' sh "$@"
+  docker exec -e PGPASSWORD="$PW" "$SRV" sh -c 'pg_dump -U kubeclaw -h 127.0.0.1 --no-owner -T "kubeclaw_restore*" "$@" | grep -Ev "^.(un)?restrict " | md5sum' sh "$@"
 }
-snaptxt() { docker exec -e PGPASSWORD="$PW" "$SRV" sh -c 'pg_dump -U kubeclaw -h 127.0.0.1 --no-owner "$@" | grep -Ev "^.(un)?restrict "' sh "$@"; }
+snaptxt() { docker exec -e PGPASSWORD="$PW" "$SRV" sh -c 'pg_dump -U kubeclaw -h 127.0.0.1 --no-owner -T "kubeclaw_restore*" "$@" | grep -Ev "^.(un)?restrict "' sh "$@"; }
+restore_rows() { sql "$1" "SELECT count(*) FROM kubeclaw_restore"; }  # restore_rows DB
 pubmeta() { sql "$1" "SELECT nspowner::regrole || ' ' || coalesce(nspacl::text,'') || ' ' || coalesce(obj_description(oid,'pg_namespace'),'') FROM pg_namespace WHERE nspname='public'"; }
 migs() { sql "$1" "SELECT string_agg(version||':'||description, ',' ORDER BY version) FROM _sqlx_migrations"; }
 fingerprint() { snap "$1"; }
@@ -361,7 +365,9 @@ echo "== restore: (a)+(b) exact restore over a database with extra objects"
 job restore.sh -e "BACKUP_FILE=$GOOD"
 [ "$RC" = 0 ]; check "a normal restore exits 0" "$?"
 echo "$OUT" | sed 's/^/     | /'
-[ "$(snap kubeclaw)" = "$S0" ]; check "(a) the database equals the dump exactly (schema and data, byte for byte of pg_dump)" "$?"
+[ "$(snap kubeclaw)" = "$S0" ]; check "(a) the database equals the dump exactly (schema and data, byte for byte of pg_dump; kubeclaw_restore excluded)" "$?"
+[ "$(restore_rows kubeclaw)" = 1 ] &&
+  [ "$(sql kubeclaw "SELECT dump || ' ' || (released_at IS NULL) || ' ' || (released_by IS NULL) || ' ' || (restored_at > now() - interval '10 minutes' AND restored_at <= clock_timestamp()) FROM kubeclaw_restore")" = "$GOOD true true true" ]; check "the restore wrote exactly one marker row: dump = the file name, released_at NULL, restored_at = now" "$?"
 has "$NMIG migrations applied, latest version $LATEST"; check "the applied-migration count and latest version are printed" "$?"
 [ "$(sql kubeclaw "select count(*) from pg_class c join pg_namespace n on n.oid=c.relnamespace where n.nspname='public' and c.relname in ('extra','items_junk_idx')")" = 0 ] &&
   [ "$(sql kubeclaw "select count(*) from information_schema.columns where table_name='items' and column_name='junk'")" = 0 ] &&
@@ -377,6 +383,7 @@ sql postgres "DROP DATABASE scratch" >/dev/null; sql postgres "CREATE DATABASE s
 job restore.sh -e "BACKUP_FILE=$GOOD" -e PGDATABASE=scratch
 [ "$RC" = 0 ]; check "(f) restore into a pre-created empty scratch database exits 0" "$?"
 [ "$(snap scratch)" = "$S0" ]; check "the scratch database holds the dump's content" "$?"
+[ "$(restore_rows scratch)" = 1 ] && [ "$(restore_rows kubeclaw)" = 1 ]; check "the scratch restore wrote its own marker row; the real database got none" "$?"
 [ "$(snap kubeclaw)" = "$S0" ]; check "the real database is untouched by the scratch restore" "$?"
 
 echo "== restore: (c) rollback to an OLDER schema for real"
@@ -387,6 +394,7 @@ OLD=kubeclaw-20300201T000000Z.dump
 [ "$RC" = 0 ]; check "dump of the schema at migration 85 written" "$?"
 fresh_from "$OLD" ref_old
 A_SCHEMA="$(snap --schema-only ref_old)"; A_MIGS="$(migs ref_old)"; A_ALL="$(snap ref_old)"
+[ "$(sql ref_old "SELECT to_regclass('public.kubeclaw_restore') IS NULL")" = t ]; check "fixture: the migration-85 dump predates kubeclaw_restore (the table is not in it)" "$?"
 migrate dba 86 9999; sql dba "INSERT INTO items VALUES (-2, 'later'); DELETE FROM tags;" >/dev/null
 [ "$(sql dba 'select max(version) from _sqlx_migrations')" = "$LATEST" ] && [ "$(snap --schema-only dba)" != "$A_SCHEMA" ]; check "fixture: dba was migrated forward to $LATEST and now differs" "$?"
 job restore.sh -e "BACKUP_FILE=$OLD" -e PGDATABASE=dba
@@ -394,7 +402,9 @@ job restore.sh -e "BACKUP_FILE=$OLD" -e PGDATABASE=dba
 has "85 migrations applied, latest version 85"; check "...and reports 85 migrations, latest 85" "$?"
 [ "$(snap --schema-only dba)" = "$A_SCHEMA" ]; check "the schema-only dump equals the schema at 85 (tables, columns, indexes and constraints of 86..latest are gone)" "$?"
 [ "$(migs dba)" = "$A_MIGS" ] && [ "$(snap dba)" = "$A_ALL" ]; check "migration rows and all data equal the 85 dump" "$?"
-migrate dba 86 9999; check "re-applying migrations 86..latest by hand succeeds (a newer coordinator could migrate forward again)" "$?"
+[ "$(sql dba "SELECT count(*) || ' ' || coalesce(max(dump), '') || ' ' || bool_and(released_at IS NULL) FROM kubeclaw_restore")" = "1 $OLD true" ]; check "restore.sh created kubeclaw_restore for the pre-0094 dump and wrote one unreleased marker row" "$?"
+migrate dba 86 9999; check "re-applying migrations 86..latest by hand succeeds (a newer coordinator could migrate forward again; 0094 finds the marker table and keeps its row)" "$?"
+[ "$(restore_rows dba)" = 1 ]; check "...the marker row survived the forward migration" "$?"
 migrate ref_old 86 9999
 [ "$(snap --schema-only dba)" = "$(snap --schema-only ref_old)" ] && [ "$(sql dba 'select max(version) from _sqlx_migrations')" = "$LATEST" ]; check "...and the result equals a fresh database loaded from the 85 dump and migrated forward the same way" "$?"
 
@@ -402,10 +412,10 @@ echo "== restore: (d) failure atomicity"
 size="$(wc -c < "$BK/$GOOD")"
 root "head -c $((size - 300)) /backup/$GOOD > /backup/kubeclaw-20300102T000000Z.dump"
 sql kubeclaw "INSERT INTO items VALUES (30000,'marker'); DROP TABLE tags; CREATE TABLE extra (x int);" >/dev/null
-S2="$(snap kubeclaw)"
+S2="$(snap kubeclaw)"; M2="$(restore_rows kubeclaw)"
 job restore.sh -e BACKUP_FILE=kubeclaw-20300102T000000Z.dump
 [ "$RC" != 0 ] && has "restoring" && has "did not commit"; check "a truncated archive that lists fine fails during the restore" "$?"
-[ "$(snap kubeclaw)" = "$S2" ] && extra_exists; check "...and the database is byte-for-byte as it was (the DROP SCHEMA was rolled back)" "$?"
+[ "$(snap kubeclaw)" = "$S2" ] && extra_exists && [ "$(restore_rows kubeclaw)" = "$M2" ]; check "...and the database is byte-for-byte as it was (the DROP SCHEMA was rolled back, no marker row was written)" "$?"
 echo "$OUT" | tail -3 | sed 's/^/     | /'
 # A failure that happens late and for real: the dump grants on a role that does not exist here, so the GRANT fails after the
 # schema was dropped and every table was loaded.
@@ -417,6 +427,23 @@ job restore.sh -e "BACKUP_FILE=$ROLEDUMP"
 [ "$RC" != 0 ] && has "kc_pgtest_r" && has "did not commit"; check "a restore that fails midway (GRANT to a missing role) exits non-zero" "$?"
 [ "$(snap kubeclaw)" = "$S2" ] && extra_exists && [ "$(pubmeta kubeclaw)" = "$FRESH_PUB" ]; check "...and the database is byte-for-byte as it was, the original tables and public schema included" "$?"
 echo "$OUT" | tail -4 | sed 's/^/     | /'
+
+echo "== restore: a dump that already holds marker rows keeps them and the new row is the newest, unreleased one"
+sql postgres "CREATE DATABASE dbmark" >/dev/null; mk_sqlx dbmark; migrate dbmark 1 9999
+sql dbmark "INSERT INTO kubeclaw_restore (restored_at, dump, released_at, released_by) VALUES
+  ('2020-01-01 00:00:00+00', 'old-a.dump', NULL, NULL),
+  ('2020-01-02 00:00:00+00', 'old-b.dump', '2020-01-03 00:00:00+00', gen_random_uuid())" >/dev/null
+OLDROWS="$(sql dbmark "SELECT id, restored_at, dump, released_at IS NULL FROM kubeclaw_restore ORDER BY id")"
+job backup.sh -e PGDATABASE=dbmark -e BACKUP_TIMESTAMP=20300501T000000Z
+MARKDUMP=kubeclaw-20300501T000000Z.dump
+[ "$RC" = 0 ]; check "fixture: a dump holding two old marker rows (the newest of them released)" "$?"
+job restore.sh -e "BACKUP_FILE=$MARKDUMP" -e PGDATABASE=scratch
+[ "$RC" = 0 ]; check "restoring it exits 0" "$?"
+[ "$(sql scratch "SELECT id, restored_at, dump, released_at IS NULL FROM kubeclaw_restore WHERE id <= 2 ORDER BY id")" = "$OLDROWS" ]; check "the two old rows are kept unchanged (including the released one)" "$?"
+[ "$(restore_rows scratch)" = 3 ] &&
+  [ "$(sql scratch "SELECT dump || ' ' || (released_at IS NULL) || ' ' || (id > 2) || ' ' || (restored_at > now() - interval '10 minutes') FROM kubeclaw_restore ORDER BY id DESC LIMIT 1")" = "$MARKDUMP true true true" ]; check "a third row with the greatest id, unreleased and recent, is the newest: the hold is on" "$?"
+job restore.sh -e "BACKUP_FILE=$MARKDUMP" -e PGDATABASE=scratch
+[ "$RC" = 0 ] && [ "$(restore_rows scratch)" = 3 ] && [ "$(sql scratch "SELECT count(*) FROM kubeclaw_restore WHERE released_at IS NULL AND id = (SELECT max(id) FROM kubeclaw_restore)")" = 1 ]; check "restoring the same dump again replaces the rows with the dump's two plus one new unreleased newest (no accumulation across restores of one dump)" "$?"
 
 echo "== restore: only a KubeClaw dump is accepted"
 sql postgres "CREATE DATABASE emptydb" >/dev/null

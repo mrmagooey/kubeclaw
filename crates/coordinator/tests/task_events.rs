@@ -284,7 +284,7 @@ async fn an_erase_deletes_the_pending_event_and_a_row_for_an_erased_user_gives_u
     let admin = common::insert_user(&w.pool, "root").await;
     finished(&w, "chan", "e-1", "x", false).await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.alice.0).execute(&w.pool).await.unwrap();
-    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.alice.0, admin).await.unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.alice.0, admin, "admin").await.unwrap();
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task_event_outbox").fetch_one(&w.pool).await.unwrap();
     assert_eq!(n, 0, "the erase deleted the undelivered event");
     assert_eq!(deliver_pass(&w.deps).await.unwrap(), PassReport::default());

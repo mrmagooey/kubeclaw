@@ -269,6 +269,8 @@ pub struct ConversationAdminRow {
     pub conversation_ref: String,
     pub owner_username: Option<String>,
     pub created_at: chrono::DateTime<chrono::Utc>,
+    /// `conversation.retention_hold` (migration 0094): conversation retention skips a held conversation.
+    pub retention_hold: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -277,6 +279,9 @@ pub enum OwnerFilter {
     None,
     User(uuid::Uuid),
 }
+
+type AdminItemTuple = (String, String, Option<String>, chrono::DateTime<chrono::Utc>, bool);
+type AdminRowTuple = (uuid::Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>, bool);
 
 /// Admin listing ordered `(created_at, id)` ascending; keyset-paged by `after`. Returns up to `limit` rows.
 pub async fn list_conversations(
@@ -292,8 +297,8 @@ pub async fn list_conversations(
         OwnerFilter::None => (Some(true), None),
         OwnerFilter::User(u) => (Some(false), Some(*u)),
     };
-    let rows: Vec<(uuid::Uuid, String, String, Option<String>, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+    let rows: Vec<AdminRowTuple> = sqlx::query_as(
+        r#"SELECT c.id, c.channel_instance_id, c.conversation_ref, u.username, c.created_at, c.retention_hold
            FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
            WHERE ($1::text IS NULL OR c.channel_instance_id = $1)
              AND ($2::bool IS NULL OR (c.owner_principal IS NULL) = $2)
@@ -313,12 +318,13 @@ pub async fn list_conversations(
     .await?;
     Ok(rows
         .into_iter()
-        .map(|(id, instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+        .map(|(id, instance, conversation_ref, owner_username, created_at, retention_hold)| ConversationAdminRow {
             id,
             instance,
             conversation_ref,
             owner_username,
             created_at,
+            retention_hold,
         })
         .collect())
 }
@@ -328,13 +334,8 @@ pub async fn get_conversation_admin(
     pool: &PgPool,
     id: uuid::Uuid,
 ) -> anyhow::Result<Option<ConversationAdminRow>> {
-    let row: Option<(
-        String,
-        String,
-        Option<String>,
-        chrono::DateTime<chrono::Utc>,
-    )> = sqlx::query_as(
-        r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.created_at
+    let row: Option<AdminItemTuple> = sqlx::query_as(
+        r#"SELECT c.channel_instance_id, c.conversation_ref, u.username, c.created_at, c.retention_hold
            FROM conversation c LEFT JOIN "user" u ON u.id = c.owner_principal
            WHERE c.id = $1"#,
     )
@@ -342,14 +343,176 @@ pub async fn get_conversation_admin(
     .fetch_optional(pool)
     .await?;
     Ok(row.map(
-        |(instance, conversation_ref, owner_username, created_at)| ConversationAdminRow {
+        |(instance, conversation_ref, owner_username, created_at, retention_hold)| ConversationAdminRow {
             id,
             instance,
             conversation_ref,
             owner_username,
             created_at,
+            retention_hold,
         },
     ))
+}
+
+/// Which conversations a retention selection covers (docs/specs/2026-12-01-v2-data-governance.md 6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope<'a> {
+    /// The effective policy of each conversation: its channel instance's `conversation_retention_days`, else the default; optionally
+    /// narrowed to one instance.
+    Policy(Option<&'a str>),
+    /// A hypothetical uniform policy of `n` days for every conversation in scope (per-instance overrides ignored); optionally narrowed
+    /// to one instance.
+    Days(i32, Option<&'a str>),
+}
+
+impl Scope<'_> {
+    /// `(uniform days or NULL, instance or NULL)` as the two statement parameters.
+    fn binds(&self) -> (Option<i32>, Option<&str>) {
+        match *self {
+            Scope::Policy(i) => (None, i),
+            Scope::Days(n, i) => (Some(n), i),
+        }
+    }
+}
+
+/// A conversation past its retention age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Idle {
+    pub id: uuid::Uuid,
+    pub instance: String,
+    pub conversation_ref: String,
+    /// The newest `message.created_at`, else `conversation.created_at`.
+    pub last_activity: chrono::DateTime<chrono::Utc>,
+}
+
+/// The candidate set shared by `idle_candidates` and `idle_counts`. Binds: `$1` uniform days (NULL = policy), `$2` default days,
+/// `$3` instance (NULL = all). Effective days > 0 and last activity older than that many days. Last activity is served by
+/// `message_conversation_idx`; the scan is O(conversations).
+const IDLE_FROM: &str = "FROM conversation c \
+     JOIN channel_instance ci ON ci.id = c.channel_instance_id \
+     CROSS JOIN LATERAL (SELECT COALESCE((SELECT max(m.created_at) FROM message m WHERE m.conversation_id = c.id), c.created_at) AS last_activity) la \
+     WHERE ($3::text IS NULL OR c.channel_instance_id = $3) \
+       AND COALESCE($1::int, ci.conversation_retention_days, $2::int) > 0 \
+       AND la.last_activity < now() - COALESCE($1::int, ci.conversation_retention_days, $2::int) * interval '1 day'";
+
+/// Conversations idle past their retention age, NOT held, oldest first by `(last_activity, id)`; `after` is the keyset cursor (the last
+/// row of the previous page) so a conversation a pass skipped is not selected again in the same pass. `default_days` is the deployment
+/// default (0 = keep). Spec 6.2.
+pub async fn idle_candidates(
+    pool: &PgPool,
+    default_days: i32,
+    scope: Scope<'_>,
+    after: Option<(chrono::DateTime<chrono::Utc>, uuid::Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<Idle>> {
+    let (days, instance) = scope.binds();
+    let rows: Vec<(uuid::Uuid, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(&format!(
+        "SELECT c.id, c.channel_instance_id, c.conversation_ref, la.last_activity {IDLE_FROM} \
+           AND NOT c.retention_hold \
+           AND ($4::timestamptz IS NULL OR (la.last_activity, c.id) > ($4, $5)) \
+         ORDER BY la.last_activity, c.id LIMIT $6"
+    ))
+    .bind(days)
+    .bind(default_days)
+    .bind(instance)
+    .bind(after.map(|a| a.0))
+    .bind(after.map(|a| a.1))
+    .bind(limit)
+    .fetch_all(pool)
+    .await
+    .context("idle_candidates")?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, instance, conversation_ref, last_activity)| Idle { id, instance, conversation_ref, last_activity })
+        .collect())
+}
+
+/// What the retention preview reports for one scope (spec 6.5): `total` counts idle conversations past the cutoff INCLUDING held ones,
+/// `held` the held ones; the two timestamps range over the NOT held ones (`total - held` conversations; `None` when there are none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdleCounts {
+    pub total: i64,
+    pub held: i64,
+    pub oldest: Option<chrono::DateTime<chrono::Utc>>,
+    pub newest: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// `idle_candidates`' predicate, counted. Spec 6.2 and 6.5.
+pub async fn idle_counts(pool: &PgPool, default_days: i32, scope: Scope<'_>) -> anyhow::Result<IdleCounts> {
+    let (days, instance) = scope.binds();
+    let (total, held, oldest, newest): (i64, i64, Option<chrono::DateTime<chrono::Utc>>, Option<chrono::DateTime<chrono::Utc>>) =
+        sqlx::query_as(&format!(
+            "SELECT count(*), count(*) FILTER (WHERE c.retention_hold), \
+                    min(la.last_activity) FILTER (WHERE NOT c.retention_hold), max(la.last_activity) FILTER (WHERE NOT c.retention_hold) \
+             {IDLE_FROM}"
+        ))
+        .bind(days)
+        .bind(default_days)
+        .bind(instance)
+        .fetch_one(pool)
+        .await
+        .context("idle_counts")?;
+    Ok(IdleCounts { total, held, oldest, newest })
+}
+
+/// Whether the conversation has work retention must not destroy (spec 6.3 step 3): a pending `approval_request` for its instance and
+/// ref, a running task, or an `agent_run` that is not terminal (`pending`, `running`, `waiting`; the `agent_run_status_check` set of
+/// migration 0078). The caller holds the conversation's turn slot. A read error is an `Err`: the caller skips the conversation.
+pub async fn has_open_work(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM approval_request a JOIN conversation c ON c.id = $1 \
+                        WHERE a.channel_instance = c.channel_instance_id AND a.conversation_ref = c.conversation_ref AND a.state = 'pending') \
+             OR EXISTS (SELECT 1 FROM task WHERE conversation_id = $1 AND status = 'running') \
+             OR EXISTS (SELECT 1 FROM agent_run WHERE conversation_id = $1 AND status IN ('pending', 'running', 'waiting'))",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .context("has_open_work")
+}
+
+/// The outcome of `set_hold`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetHold {
+    NotFound,
+    /// The flag already had this value: nothing written, no audit row.
+    Unchanged,
+    Changed,
+}
+
+/// Sets `conversation.retention_hold` (spec 6.4). A change writes one audit row in the same transaction (principal `actor`, verb `admin`,
+/// resource `conversation:<uuid>`, `via` `'admin'`, reason `retention_hold <old> -> <new>`); an idempotent call writes none.
+pub async fn set_hold(pool: &PgPool, id: uuid::Uuid, hold: bool, actor: crate::PrincipalId) -> anyhow::Result<SetHold> {
+    let mut tx = pool.begin().await.context("set_hold: begin")?;
+    let old: Option<bool> = sqlx::query_scalar("SELECT retention_hold FROM conversation WHERE id = $1 FOR UPDATE")
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("set_hold: lock")?;
+    let Some(old) = old else {
+        return Ok(SetHold::NotFound);
+    };
+    if old == hold {
+        return Ok(SetHold::Unchanged);
+    }
+    sqlx::query("UPDATE conversation SET retention_hold = $2 WHERE id = $1")
+        .bind(id)
+        .bind(hold)
+        .execute(&mut *tx)
+        .await
+        .context("set_hold: update")?;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         VALUES ($1, 'admin', $2, 'allow', $3, 'admin', now())",
+    )
+    .bind(actor.0)
+    .bind(format!("conversation:{id}"))
+    .bind(format!("retention_hold {old} -> {hold}"))
+    .execute(&mut *tx)
+    .await
+    .context("set_hold: audit")?;
+    tx.commit().await.context("set_hold: commit")?;
+    Ok(SetHold::Changed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1333,10 +1496,21 @@ pub async fn erase_by_id(
     id: uuid::Uuid,
     actor: crate::PrincipalId,
 ) -> anyhow::Result<Option<EraseCounts>> {
+    erase_by_id_as(pool, id, EraseBy::Admin(actor.0)).await
+}
+
+/// `erase_by_id` for any actor (docs/specs/2026-12-01-v2-data-governance.md 8.5, 6.3). `Ok(None)` = unknown id, and for
+/// `EraseBy::Retention` also: the conversation is held or no longer idle past `days` once locked (a hold set or a message that arrived
+/// since selection wins); nothing changed. `EraseBy::Channel` is not addressable by id (it needs no id: use [`erase`]) and returns an
+/// error. Same turn-slot precondition as [`erase`].
+pub async fn erase_by_id_as(pool: &PgPool, id: uuid::Uuid, by: EraseBy) -> anyhow::Result<Option<EraseCounts>> {
+    if matches!(by, EraseBy::Channel) {
+        anyhow::bail!("erase_by_id_as: EraseBy::Channel has no actor to audit; use erase");
+    }
     let Some((instance, _ref)) = conversation_slot(pool, id).await? else {
         return Ok(None);
     };
-    erase_core(pool, &instance, EraseTarget::Id(id), EraseBy::Admin(actor.0)).await
+    erase_core(pool, &instance, EraseTarget::Id(id), by).await
 }
 
 /// `(channel_instance_id, conversation_ref)` of a conversation id (the admin route needs it for the turn-slot key).
@@ -1369,9 +1543,18 @@ enum EraseTarget<'a> {
     Id(uuid::Uuid),
 }
 
-enum EraseBy {
+/// Who erases a conversation, which decides the audit row (docs/specs/2026-12-01-v2-data-governance.md 8.5, 12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraseBy {
+    /// The channel adapter's delete (`principal` NULL, `via` `channel:<instance>`).
     Channel,
+    /// An operator (`principal` = the admin, `via` `'admin'`).
     Admin(uuid::Uuid),
+    /// The user erasing their own account (`principal` = the user, `via` `'self'`).
+    SelfErase(uuid::Uuid),
+    /// The retention policy (`principal` NULL, `via` `'retention'`): erases only a conversation that is not held and whose last
+    /// activity is older than `days` days when the row lock is taken.
+    Retention { days: i32 },
 }
 
 async fn erase_core(
@@ -1398,9 +1581,11 @@ async fn erase_core(
             .await
         }
         EraseTarget::Id(id) => {
-            sqlx::query_as(
-                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND id = $2 FOR UPDATE",
-            )
+            // Retention re-checks the hold on the locked row (a row updated while waiting for the lock is re-evaluated).
+            let not_held = if matches!(by, EraseBy::Retention { .. }) { " AND NOT retention_hold" } else { "" };
+            sqlx::query_as(&format!(
+                "SELECT id, conversation_ref FROM conversation WHERE channel_instance_id = $1 AND id = $2{not_held} FOR UPDATE"
+            ))
             .bind(instance)
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -1408,6 +1593,22 @@ async fn erase_core(
         }
     }
     .context("erase: look up conversation")?;
+    // Retention: idleness is checked by a second statement AFTER the lock (own snapshot), so a message committed before the lock was
+    // granted is seen, and a later one blocks on the lock (the `message` FK takes a key share on the conversation row).
+    if let (Some((conv, _)), EraseBy::Retention { days }) = (&found, by) {
+        let idle: bool = sqlx::query_scalar(
+            "SELECT COALESCE((SELECT max(created_at) FROM message WHERE conversation_id = c.id), c.created_at) < now() - $2::int * interval '1 day' \
+             FROM conversation c WHERE c.id = $1",
+        )
+        .bind(conv)
+        .bind(days)
+        .fetch_one(&mut *tx)
+        .await
+        .context("erase: retention idleness re-check")?;
+        if !idle {
+            return Ok(None); // dropping `tx` rolls back; nothing was written
+        }
+    }
     let Some((conv, conversation_ref)) = found else {
         // A ref with no conversation row can still have pending retractions (a retraction that never found its message): remove
         // them and COMMIT (nothing else was written, so the transaction holds only this delete). By id there is no ref to clean.
@@ -1663,6 +1864,12 @@ async fn erase_core(
             format!("channel instance {instance}"),
         ),
         EraseBy::Admin(a) => (Some(a), "admin".to_string(), "admin".to_string()),
+        EraseBy::SelfErase(u) => (Some(u), "self".to_string(), "self-erasure".to_string()),
+        EraseBy::Retention { days } => (
+            None,
+            "retention".to_string(),
+            format!("retention policy (idle > {days} days)"),
+        ),
     };
     sqlx::query(
         "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
