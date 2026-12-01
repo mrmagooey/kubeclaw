@@ -13,6 +13,7 @@
 //! scripts run with `KUBECLAW_QUICKSTART_HOME` set to a temporary directory, so the owner's own state dir (admin password, channel
 //! credential) is never read or reused, and a drop guard runs `down.sh` on every exit path, a panic included, once the test has
 //! started creating the profile.
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -71,7 +72,9 @@ impl Drop for Cleanup {
                 .status();
             match st {
                 Ok(s) if s.success() => {}
-                other => eprintln!("cleanup: down.sh did not succeed ({other:?}); delete the profile yourself: minikube delete -p kubeclaw-quickstart"),
+                other => {
+                    let _ = writeln!(std::io::stderr(), "cleanup: down.sh did not succeed ({other:?}); delete the profile yourself: minikube delete -p kubeclaw-quickstart");
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&self.home);

@@ -61,7 +61,7 @@ feed() { printf '%s\n' "$ADMIN_PASSWORD"; }
 say "seeding the admin account '$ADMIN_USER' (waiting for Postgres, at most ${WAIT_SECS}s)"
 deadline=$(( $(date +%s) + WAIT_SECS ))
 # What sqlx and the OS say while Postgres (or its DNS name) is not there yet.
-TRANSIENT_RE='connection refused|could not connect|connection reset|timed out|timeout|starting up|shutting down|failed to lookup|name or service not known|temporary failure in name resolution|no route to host|network is unreachable|broken pipe|unexpected eof|error communicating with database|not yet accepting|server closed the connection|terminating connection due to administrator command|connection closed|server closed the connection unexpectedly'
+TRANSIENT_RE='connection refused|could not connect|connection reset|timed out|timeout|starting up|shutting down|failed to lookup|name or service not known|temporary failure in name resolution|no route to host|network is unreachable|broken pipe|unexpected eof|error communicating with database|not yet accepting|server closed the connection|terminating connection due to administrator command|connection closed'
 while :; do
   if feed | kubeclaw-store seed --admin-username "$ADMIN_USER" --if-missing --admin-password-stdin >&2 2>"$WORK/seed.err"; then
     cat "$WORK/seed.err" >&2

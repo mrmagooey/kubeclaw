@@ -71,7 +71,10 @@ KR=""   # the throwaway keyring container, while it exists
 cleanup() {
   qs_pf_stop
   # The bootstrap pod's logs hold the channel credential: never leave it behind. Guarded and silent; the exit code is untouched.
-  if [ "$BOOT_POD" = 1 ]; then kcn delete pod qs-bootstrap --ignore-not-found >/dev/null 2>&1 || true; fi
+  # kcn is a shell function, which timeout cannot run: the pinned kubectl call is spelled out. Bounded, so a vanished cluster cannot hang the exit.
+  if [ "$BOOT_POD" = 1 ]; then
+    timeout 30 kubectl --context "$QS_CONTEXT" -n "$QS_NS" delete pod qs-bootstrap --ignore-not-found --request-timeout=15s >/dev/null 2>&1 || true
+  fi
   if [ -n "$KR" ]; then docker rm -f "$KR" >/dev/null 2>&1 || true; fi
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
 }
@@ -209,7 +212,9 @@ else
 fi
 # The decision is persisted: a pending-flag file is written BEFORE the Secret changes and removed only after the broker restart and
 # its rollout succeeded, so a run that dies in between still restarts the broker on the next run (which sees the Secret already
-# matching and would otherwise keep the stale key).
+# matching and would otherwise keep the stale key). Limit: if broker-credentials is deleted BY HAND while the broker runs, the next
+# up.sh recreates it and does not restart the broker; restart it with
+#   kubectl --context kubeclaw-quickstart -n kubeclaw rollout restart deployment/broker
 BROKER_FLAG="$QS_STATE/broker-restart-pending"
 if [ "$MODE" = real ]; then
   qs_log "creating Secret broker-credentials (the API key from the environment)"
@@ -220,8 +225,7 @@ else
   NEW_KEY_B64=""
 fi
 if [ "$BROKER_SECRET_EXISTED" = 1 ] && [ "$OLD_KEY_B64" != "$NEW_KEY_B64" ]; then
-  : >"$BROKER_FLAG"
-  chmod 600 "$BROKER_FLAG"
+  ( umask 077; : >"$BROKER_FLAG" )
 fi
 if [ "$MODE" = real ]; then
   apply_secret broker-credentials --from-file=anthropic-api-key="$TMP/anthropic-api-key"
@@ -326,8 +330,8 @@ OVERRIDES="$(cat <<JSON
 JSON
 )"
 qs_log "running the bootstrap pod (admin account, channel, user)"
-kcn delete pod qs-bootstrap --ignore-not-found >/dev/null
 BOOT_POD=1
+kcn delete pod qs-bootstrap --ignore-not-found >/dev/null
 BOOT_OUT="$TMP/bootstrap.out"
 BOOT_ERR="$TMP/bootstrap.err"
 BOOT_LOGS="$TMP/bootstrap.logs"
@@ -365,6 +369,7 @@ if [ "$BOOT_RC" -ne 0 ]; then
 fi
 grep -v 'try pressing enter' "$BOOT_ERR" >&2 || true
 kcn delete pod qs-bootstrap --ignore-not-found >/dev/null
+BOOT_POD=0
 if [ "$STORED_NEW" = 1 ]; then
   # Skip the kubelet's mount back-off: the pod waited in ContainerCreating for this Secret.
   kcn delete pod -l app=channel-http --ignore-not-found >/dev/null

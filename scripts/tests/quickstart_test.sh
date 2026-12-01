@@ -296,10 +296,12 @@ grep -q '^-p kubeclaw-quickstart delete$' "$STUB/minikube.log"; check "  with mi
 scenario owned2
 echo '{"valid":[{"Name":"kubeclaw-quickstart"}]}' >"$STUB/profiles"; mkdir -p "$KUBECLAW_QUICKSTART_HOME"; printf 'profile=kubeclaw-quickstart\n' >"$KUBECLAW_QUICKSTART_HOME/profile.marker"
 echo secret >"$KUBECLAW_QUICKSTART_HOME/admin-password"
+: >"$KUBECLAW_QUICKSTART_HOME/broker-restart-pending"
 touch "$KUBECLAW_QUICKSTART_HOME/.kubeclaw-quickstart-state"
 bash "$QS/down.sh" >/dev/null 2>&1; rc=$?
 check "down.sh deletes a profile that carries the state-dir marker" "$rc"
 [ -e "$KUBECLAW_QUICKSTART_HOME/admin-password" ] && [ ! -e "$KUBECLAW_QUICKSTART_HOME/profile.marker" ]; check "  keeps the state dir (without the marker)" $?
+[ ! -e "$KUBECLAW_QUICKSTART_HOME/broker-restart-pending" ]; check "  and removes a pending broker-restart flag" $?
 bash "$QS/down.sh" --purge >/dev/null 2>&1; rc=$?
 [ "$rc" = 0 ] && [ ! -e "$KUBECLAW_QUICKSTART_HOME" ]; check "down.sh --purge removes the state dir" $?
 scenario purge-guard
@@ -436,13 +438,14 @@ scenario switch-always
 bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
 check "switch cleanup: demo run succeeds" "$rc"
 grep -q 'delete networkpolicy/quickstart-broker-egress-https --ignore-not-found' "$STUB/kubectl.log"; check "  a demo run deletes the real-mode policy even on a first run" $?
-: >"$STUB/kubectl.log"; touch "$STUB/no_cred"
+echo real >"$STUB/mode_cm"; : >"$STUB/kubectl.log"; touch "$STUB/no_cred"
 ANTHROPIC_API_KEY=k bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"
 grep -q 'delete deployment/fake-llm' "$STUB/kubectl.log"; check "  a real run deletes fake-llm whatever mode the cluster reports" $?
 
 # T: the bootstrap's transient-error regex knows the Postgres restart messages
 TRE="$(sed -n "s/^TRANSIENT_RE='\(.*\)'\$/\1/p" "$QS/quickstart-bootstrap.sh")"
-for msg in 'terminating connection due to administrator command' 'connection closed' 'server closed the connection unexpectedly'; do
+[ -n "$TRE" ]; check "TRANSIENT_RE was extracted from the bootstrap script" $?
+for msg in 'terminating connection due to administrator command' 'connection closed'; do
   printf 'error: %s\n' "$msg" | grep -qiE "$TRE"; check "TRANSIENT_RE matches '$msg'" $?
 done
 printf 'password authentication failed\n' | grep -qiE "$TRE" && bad "TRANSIENT_RE must not match an auth failure" || ok "TRANSIENT_RE does not match an auth failure"

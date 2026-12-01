@@ -46,7 +46,7 @@ if qs_profile_exists; then
   qs_profile_owned || qs_refuse_foreign_profile
   qs_log "deleting the minikube profile $QS_PROFILE"
   mk delete
-  rm -f "$QS_MARKER_FILE" "$QS_MODE_FILE"
+  rm -f "$QS_MARKER_FILE" "$QS_MODE_FILE" "$QS_STATE/broker-restart-pending"
 else
   qs_log "no minikube profile $QS_PROFILE; nothing to delete"
 fi

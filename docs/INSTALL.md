@@ -73,6 +73,8 @@ scripts/quickstart/down.sh --purge       # also delete the state directory
 never an existing project directory. If the state directory is a symlink, purge removes the directory it points to and leaves the
 link behind (dangling).
 
+If you delete the Secret `broker-credentials` by hand while the broker runs, the next `up.sh` recreates it but does not restart the broker; restart it with `kubectl --context kubeclaw-quickstart -n kubeclaw rollout restart deployment/broker`.
+
 **Demo and real mode.** Without `ANTHROPIC_API_KEY`, an in-cluster fake model answers (model id `claude-3-5-sonnet-fake`; it echoes
 your message, for example `echo: hello`). It is not an assistant, and `up.sh` and `status.sh` say so. For a real model:
 `ANTHROPIC_API_KEY=... scripts/quickstart/up.sh --model <model id>`. `--model` is required with a key (there is no default id) and is
