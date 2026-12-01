@@ -9,6 +9,7 @@ use kubeclaw_metrics::{Counter, CounterVec};
 use kubeclaw_store::usage::{self as store, Exhausted, Metric, Period, Source, SubjectKind};
 use sqlx::PgPool;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 static TOKENS: CounterVec = CounterVec::new(
@@ -388,7 +389,8 @@ pub async fn record(pool: &PgPool, settings: &UsageSettings, ctx: &UsageContext,
         output_tokens: i64::from(m.split.output),
         cost_microusd: cost,
     };
-    if let Err(e) = store::record(pool, &row).await {
+    // The app clock, like `check`: both sides of the budget agree on the day however far the database clock is from this host's.
+    if let Err(e) = store::record_at(pool, &row, Some(Utc::now())).await {
         WRITE_FAILURES.inc();
         tracing::error!(error = %format!("{e:#}"), source = ctx.source.as_str(), model = %m.model, "usage ledger write failed; the call is not recorded");
         return;
@@ -411,6 +413,90 @@ pub async fn record(pool: &PgPool, settings: &UsageSettings, ctx: &UsageContext,
 /// Counts a call that ended without a usage block (no ledger row).
 pub fn unmeasured(source: Source) {
     UNMEASURED.inc(&[source.as_str()]);
+}
+
+/// Records ONE model call exactly once however its future ends. The call site feeds `usage` as events arrive (or sets a usage it
+/// measured itself with [`RecordOnDrop::set_measured`]) and ends the call with [`RecordOnDrop::finish`]. When the guard is dropped
+/// first (the future was cancelled, timed out or its client went away) the `Drop` does the same: a measured call is recorded on a
+/// task of the current runtime, and an unmeasured one, or one with no runtime to spawn on, is counted in
+/// `kubeclaw_llm_usage_unmeasured_total`.
+///
+/// The write always runs on its own task, so dropping the future that awaits [`RecordOnDrop::finish`] cannot lose or repeat it.
+pub struct RecordOnDrop {
+    pool: PgPool,
+    settings: Arc<UsageSettings>,
+    ctx: UsageContext,
+    model: String,
+    /// The latest usage the call reported.
+    pub usage: CallUsage,
+    /// A usage the call site measured itself; wins over `usage`.
+    measured: Option<Measured>,
+    done: bool,
+}
+
+impl RecordOnDrop {
+    pub fn new(
+        pool: &PgPool,
+        settings: &Arc<UsageSettings>,
+        ctx: UsageContext,
+        model: &str,
+    ) -> Self {
+        RecordOnDrop {
+            pool: pool.clone(),
+            settings: settings.clone(),
+            ctx,
+            model: model.to_string(),
+            usage: CallUsage::default(),
+            measured: None,
+            done: false,
+        }
+    }
+
+    /// Replaces the measured usage (`None` clears it): for callers that scan the usage out of a response themselves.
+    pub fn set_measured(&mut self, m: Option<Measured>) {
+        self.measured = m;
+    }
+
+    /// The model id the call is recorded under.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn current(&self) -> Option<Measured> {
+        self.measured
+            .clone()
+            .or_else(|| self.usage.finish(&self.model))
+    }
+
+    /// Disarms the guard and starts the record; `None` when nothing was measured (counted unmeasured) or there is no runtime.
+    fn settle(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.done = true;
+        let Some(m) = self.current() else {
+            unmeasured(self.ctx.source);
+            return None;
+        };
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            unmeasured(self.ctx.source);
+            return None;
+        };
+        let (pool, settings, ctx) = (self.pool.clone(), self.settings.clone(), self.ctx.clone());
+        Some(rt.spawn(async move { record(&pool, &settings, &ctx, &m).await }))
+    }
+
+    /// The call ended: record it (or count it unmeasured) and disarm the guard.
+    pub async fn finish(mut self) {
+        if let Some(h) = self.settle() {
+            let _ = h.await;
+        }
+    }
+}
+
+impl Drop for RecordOnDrop {
+    fn drop(&mut self) {
+        if !self.done {
+            self.settle();
+        }
+    }
 }
 
 /// A model call refused because a usage budget is exhausted. Its `Display` is the turn text (spec 7), safe for the wire.
@@ -437,14 +523,9 @@ impl UsageBudgetExceeded {
     fn resets(&self) -> String {
         self.resets_at.to_rfc3339_opts(SecondsFormat::Secs, true)
     }
-    /// The gateway message: `usage_budget_exceeded: usage budget reached (<subject> <period>); resets at <RFC3339 UTC>`.
+    /// The gateway message: `usage_budget_exceeded: ` + the turn text (`usage budget reached (<subject>, <period>); resets at <RFC3339>`).
     pub fn gateway_text(&self) -> String {
-        format!(
-            "usage_budget_exceeded: usage budget reached ({} {}); resets at {}",
-            self.subject(),
-            self.period.as_str(),
-            self.resets()
-        )
+        format!("usage_budget_exceeded: {self}")
     }
     /// Whole seconds from `now` to the reset, at least 1 (`Retry-After`).
     pub fn retry_after_secs(&self, now: DateTime<Utc>) -> u64 {
@@ -624,7 +705,7 @@ mod tests {
             e.to_string(),
             "usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z"
         );
-        assert_eq!(e.gateway_text(), "usage_budget_exceeded: usage budget reached (group eng month); resets at 2026-01-01T00:00:00Z");
+        assert_eq!(e.gateway_text(), "usage_budget_exceeded: usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z");
         let now: DateTime<Utc> = "2025-12-31T23:00:00Z".parse().unwrap();
         assert_eq!(e.retry_after_secs(now), 3600);
         assert_eq!(

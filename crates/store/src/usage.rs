@@ -546,7 +546,8 @@ pub struct ReportFilters {
     pub source: Option<String>,
 }
 
-/// One report row. `key` is a username (the principal id as text when no user row exists, e.g. anonymous), a group name, a channel
+/// One report row. `key` is a username (the principal id as text when the user row is gone, e.g. an erased account; the anonymous
+/// principal is a user row named `anonymous`), a group name, a channel
 /// instance id (`""` for calls without one), a model, a `YYYY-MM-DD` day or a source. Costs are micro-USD over priced calls only.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct ReportRow {
@@ -638,7 +639,7 @@ pub struct CallRow {
     pub id: i64,
     pub created_at: DateTime<Utc>,
     pub principal: Uuid,
-    /// `None` when the principal has no user row (anonymous).
+    /// `None` when the principal has no user row any more (an erased account); the anonymous principal is a user row.
     pub username: Option<String>,
     pub channel_instance_id: Option<String>,
     pub conversation_id: Option<Uuid>,

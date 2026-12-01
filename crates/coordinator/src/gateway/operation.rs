@@ -143,7 +143,7 @@ async fn run<Op: Operation>(
         parsed,
         bytes,
         headers,
-        (permit, ledger),
+        (permit, ledger.map(Ledger::into_guard)),
     )
     .await
 }
@@ -187,15 +187,19 @@ impl Ledger {
         })
     }
 
-    /// Records the call from its read usage, or counts it unmeasured when it carried none.
-    async fn record<Op: Operation>(&self, usage: Op::Usage) {
-        let measured = Op::measured(&usage, &self.model);
-        match measured {
-            Some(m) => {
-                crate::usage::record(&self.state.pool, &self.state.usage, &self.ctx, &m).await
-            }
-            None => crate::usage::unmeasured(self.ctx.source),
-        }
+    /// The guard that records this call exactly once however the request ends (the response ends, the client disconnects and drops
+    /// the handler or the stream): see [`crate::usage::RecordOnDrop`].
+    fn into_guard(self) -> crate::usage::RecordOnDrop {
+        crate::usage::RecordOnDrop::new(&self.state.pool, &self.state.usage, self.ctx, &self.model)
+    }
+}
+
+/// Counts a call that produced no usage when no guard exists for it (a delegation whose `sub` is not a principal id).
+fn miss(rec: Option<crate::usage::RecordOnDrop>) {
+    match rec {
+        // Nothing was measured: the guard counts it unmeasured as it drops.
+        Some(r) => drop(r),
+        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Gateway),
     }
 }
 
@@ -211,7 +215,7 @@ struct StreamGuard<Op: Operation> {
     /// tail), so a slow stream of small reads never rescans it (no O(n^2)).
     searched: usize,
     /// Records the call when the stream ends (`finish`) or, if the caller dropped it first, when this guard drops.
-    ledger: Option<Ledger>,
+    ledger: Option<crate::usage::RecordOnDrop>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -228,15 +232,17 @@ impl<Op: Operation> StreamGuard<Op> {
         }
     }
 
-    fn with_ledger(mut self, ledger: Option<Ledger>) -> Self {
+    fn with_ledger(mut self, ledger: Option<crate::usage::RecordOnDrop>) -> Self {
         self.ledger = ledger;
         self
     }
 
     /// The stream ended (or failed): records the call once, from whatever usage was scanned.
     async fn finish(&mut self) {
-        if let Some(l) = self.ledger.take() {
-            l.record::<Op>(self.usage).await;
+        if let Some(mut l) = self.ledger.take() {
+            let m = Op::measured(&self.usage, l.model());
+            l.set_measured(m);
+            l.finish().await;
         }
     }
 
@@ -271,19 +277,11 @@ impl<Op: Operation> StreamGuard<Op> {
 impl<Op: Operation> Drop for StreamGuard<Op> {
     fn drop(&mut self) {
         Op::log_completed(&self.log, self.usage);
-        // The caller dropped the stream before it ended: what usage was already scanned is still recorded; none is unmeasured.
-        if let Some(l) = self.ledger.take() {
-            match (
-                Op::measured(&self.usage, &l.model),
-                tokio::runtime::Handle::try_current(),
-            ) {
-                (Some(m), Ok(rt)) => {
-                    rt.spawn(async move {
-                        crate::usage::record(&l.state.pool, &l.state.usage, &l.ctx, &m).await
-                    });
-                }
-                _ => crate::usage::unmeasured(l.ctx.source),
-            }
+        // The caller dropped the stream before it ended: what usage was already scanned is still recorded (the guard's drop); none is
+        // unmeasured.
+        if let Some(mut l) = self.ledger.take() {
+            let m = Op::measured(&self.usage, l.model());
+            l.set_measured(m);
         }
     }
 }
@@ -310,7 +308,10 @@ async fn perform<Op: Operation>(
     parsed: Op::Parsed,
     body: bytes::Bytes,
     headers: HeaderMap,
-    (permit, ledger): (tokio::sync::OwnedSemaphorePermit, Option<Ledger>),
+    (permit, ledger): (
+        tokio::sync::OwnedSemaphorePermit,
+        Option<crate::usage::RecordOnDrop>,
+    ),
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
@@ -318,7 +319,7 @@ async fn perform<Op: Operation>(
         Ok(r) => r,
         Err(e) => {
             // An upstream failure produced no usage block.
-            crate::usage::unmeasured(kubeclaw_store::usage::Source::Gateway);
+            miss(ledger);
             return Err(upstream_failure::<Op>(e));
         }
     };
@@ -385,7 +386,7 @@ async fn perform<Op: Operation>(
             // request id still correlates with the upstream's logs; no usage is read.
             log.status = 502;
             Op::log_completed(&log, Op::Usage::default());
-            crate::usage::unmeasured(kubeclaw_store::usage::Source::Gateway);
+            miss(ledger);
             return Err(Op::OVERSIZE);
         }
         collected.extend_from_slice(&chunk);
@@ -396,10 +397,15 @@ async fn perform<Op: Operation>(
         Op::Usage::default()
     };
     Op::log_completed(&log, usage);
-    // A non-2xx upstream answer carries no usage: no row (D22'), counted unmeasured.
-    match &ledger {
-        Some(l) if status.is_success() => l.record::<Op>(usage).await,
-        _ => crate::usage::unmeasured(kubeclaw_store::usage::Source::Gateway),
+    // A non-2xx upstream answer carries no usage: no row (D22'), counted unmeasured. The record runs on its own task, so a client
+    // that disconnects while it is written (dropping this handler) cannot lose it.
+    match ledger {
+        Some(mut l) if status.is_success() => {
+            let m = Op::measured(&usage, l.model());
+            l.set_measured(m);
+            l.finish().await;
+        }
+        other => miss(other),
     }
     drop(permit);
     builder

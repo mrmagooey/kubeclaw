@@ -579,37 +579,39 @@ async fn summarise(
         thinking_budget: None,
     };
     let call = async {
-        let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
-        trail.metrics().begin_call();
-        let mut usage = super::metrics::CallUsage::new(&trail.metrics);
-        let mut text = String::new();
-        let mut limit_cut = false;
-        let mut ledger = crate::usage::CallUsage::default();
-        while let Some(ev) = stream.next().await {
-            match ev? {
-                StreamEvent::TextDelta(d) => text.push_str(&d),
-                StreamEvent::Usage {
-                    input_tokens,
-                    uncached_input_tokens,
-                    cache_creation_tokens,
-                    cache_read_tokens,
-                    output_tokens,
-                } => {
-                    usage.set(input_tokens, output_tokens);
-                    ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+        // The turn's reply summary is a model call of the turn: recorded (never refused: the answer already exists) however it ends
+        // (a mid-stream error, the summary timeout dropping this future) by the guard, then the error propagates.
+        let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &deps.model);
+        let streamed: anyhow::Result<(String, bool)> = async {
+            let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
+            trail.metrics().begin_call();
+            let mut usage = super::metrics::CallUsage::new(&trail.metrics);
+            let mut text = String::new();
+            let mut limit_cut = false;
+            while let Some(ev) = stream.next().await {
+                match ev? {
+                    StreamEvent::TextDelta(d) => text.push_str(&d),
+                    StreamEvent::Usage {
+                        input_tokens,
+                        uncached_input_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                        output_tokens,
+                    } => {
+                        usage.set(input_tokens, output_tokens);
+                        rec.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+                    }
+                    StreamEvent::End { stop_reason } => {
+                        limit_cut = super::is_output_truncation(Some(&stop_reason))
+                    }
+                    _ => {}
                 }
-                StreamEvent::End { stop_reason } => {
-                    limit_cut = super::is_output_truncation(Some(&stop_reason))
-                }
-                _ => {}
             }
+            Ok((text, limit_cut))
         }
-        // The turn's reply summary is a model call of the turn: recorded (never refused: the answer already exists).
-        match ledger.finish(&deps.model) {
-            Some(m) => crate::usage::record(&deps.pool, &deps.usage, &super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &m).await,
-            None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Turn),
-        }
-        anyhow::Ok((text, limit_cut))
+        .await;
+        rec.finish().await;
+        streamed
     };
     let limit = summary_limit(tokio::time::Instant::now(), input.deadline);
     match tokio::time::timeout(limit, call).await {
