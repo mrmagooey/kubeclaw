@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Wire contract (protobuf/gRPC) between the KubeClaw coordinator and channel adapters"
 
 [dependencies]
