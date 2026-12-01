@@ -92,6 +92,16 @@ pub fn turn_uuid(turn_id: &str) -> Option<Uuid> {
     Uuid::parse_str(turn_id).ok()
 }
 
+/// The store link of a turn whose input a store write commits (`resume` record): `None` when `kind` is `None` or the turn id is not a
+/// uuid (a test's `"t1"`), which has no row.
+pub fn turn_link(ctx: &super::TurnContext, kind: Option<TurnKind>) -> Option<kubeclaw_store::turn::TurnLink> {
+    Some(kubeclaw_store::turn::TurnLink {
+        id: turn_uuid(&ctx.turn_id.0)?,
+        kind: kind?,
+        started_via: ctx.started_via.as_deref().map(str::to_string),
+    })
+}
+
 /// Removes U+0000 from a text column value (`conversation_ref`, `source_ref`): Postgres TEXT cannot hold it, the same reason
 /// [`scrub_nul`] cleans the payload. The slot key and the row then agree on the scrubbed form.
 fn scrub_str(s: &str) -> String {
@@ -119,6 +129,7 @@ pub fn inbound_row(
         payload: serde_json::to_value(payload).ok().map(scrub_nul),
         owner,
         lease: LEASE,
+        resume: None,
     }
 }
 
@@ -158,6 +169,7 @@ pub fn running_row(
         payload: None,
         owner,
         lease: LEASE,
+        resume: None,
     }
 }
 

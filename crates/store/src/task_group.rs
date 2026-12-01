@@ -282,6 +282,14 @@ pub async fn end_group(pool: &PgPool, id: uuid::Uuid, status: &str) -> anyhow::R
 use crate::task::{InjectOutcome, OutputFlip};
 use crate::text::{contains_nul, scrub_nul};
 
+/// Whether the group exists with `status = 'delivered'` (safety net of a resumed group follow-up).
+pub async fn is_delivered(pool: &PgPool, group: uuid::Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task_group WHERE id = $1 AND status = 'delivered')")
+        .bind(group)
+        .fetch_one(pool)
+        .await?)
+}
+
 /// The group's delivery (spec 4.6 item 5; Ruling 1: one Tool row per result). ONE transaction:
 /// 1. for each member in order, `inject_result`'s flip plus `group_id = $g` must return a row;
 /// 2. the group flips `open -> delivered` and must affect one row;
@@ -289,6 +297,7 @@ use crate::text::{contains_nul, scrub_nul};
 /// 4. ONE `bind_attachments` of `bind_shas` (distinct, in order) to the assistant row.
 /// Any mismatch drops the transaction (rolled back) and returns `AlreadyHandled`, which has the two meanings of `inject_result`'s,
 /// now for the whole group: nothing is cleared, nothing is bound, no message row exists.
+#[allow(clippy::too_many_arguments)] // the spec adds `turn` to the existing seven
 pub async fn inject_group_results(
     pool: &PgPool,
     group: uuid::Uuid,
@@ -297,6 +306,7 @@ pub async fn inject_group_results(
     bind_shas: &[String],
     assistant_content: &serde_json::Value,
     tool_contents: &[serde_json::Value],
+    turn: Option<crate::turn::TurnLink>,
 ) -> anyhow::Result<InjectOutcome> {
     anyhow::ensure!(!members.is_empty(), "a group injection needs at least one member");
     anyhow::ensure!(tool_contents.len() == members.len(), "one tool row per member");
@@ -380,6 +390,22 @@ pub async fn inject_group_results(
     if !shas.is_empty() {
         let instance = instance.expect("at least one member flipped");
         crate::attachment::bind_attachments(&mut tx, ids[0], &instance, &shas).await?;
+    }
+    // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
+    if let Some(turn) = turn {
+        crate::turn::merge_resume(
+            &mut *tx,
+            turn.id,
+            &crate::turn::ResumePatch {
+                phase: Some(crate::turn::ResumePhase::Input),
+                input_last_id: ids.last().copied(),
+                task_ids: Some(members.iter().map(|(t, _)| t.0).collect()),
+                group_id: Some(group),
+                started_via: turn.started_via,
+                ..Default::default()
+            },
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(InjectOutcome::Injected {

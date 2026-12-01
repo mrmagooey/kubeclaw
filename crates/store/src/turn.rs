@@ -10,6 +10,7 @@
 //! statements take `impl PgExecutor` (a pool or a connection). All functions return the raw `sqlx::Error`.
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{postgres::PgRow, PgConnection, PgExecutor, Row};
 use std::time::Duration;
@@ -64,6 +65,8 @@ pub struct NewTurn {
     pub payload: Option<Value>,
     pub owner: Uuid,
     pub lease: Duration,
+    /// Written by the insert (docs/specs/2026-12-01-v2-turn-resume.md section 6 item 1: a scheduled fire's `pre_input` record).
+    pub resume: Option<ResumeRecord>,
 }
 
 /// A full `turn` row.
@@ -85,10 +88,14 @@ pub struct TurnRow {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub ended_at: Option<DateTime<Utc>>,
+    /// The raw resume record (`None` until written); [`TurnRow::resume_record`] parses it.
+    pub resume: Option<Value>,
+    /// Takeovers for resume so far ([`take_over_for_resume`]).
+    pub resume_count: i32,
 }
 
 const COLUMNS: &str = "id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, state, \
-                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at";
+                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count";
 
 fn decode<T>(col: &str, v: Option<T>) -> Result<T, sqlx::Error> {
     v.ok_or_else(|| sqlx::Error::Decode(format!("turn.{col}: unknown value").into()))
@@ -119,12 +126,168 @@ impl TurnRow {
             created_at: r.try_get("created_at")?,
             started_at: r.try_get("started_at")?,
             ended_at: r.try_get("ended_at")?,
+            resume: r.try_get("resume")?,
+            resume_count: r.try_get("resume_count")?,
         })
+    }
+
+    /// The parsed resume record; `None` when absent, unparsable or of an unknown `v` (all "not resumable").
+    pub fn resume_record(&self) -> Option<ResumeRecord> {
+        self.resume.as_ref().and_then(ResumeRecord::from_value)
     }
 }
 
+/// The resume record's current schema version.
+pub const RESUME_VERSION: u32 = 1;
+
 fn secs(d: Duration) -> f64 {
     d.as_secs_f64()
+}
+
+/// Where a turn's input stood when its process died (docs/specs/2026-12-01-v2-turn-resume.md section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumePhase {
+    /// Nothing committed yet (a scheduled fire's transaction only).
+    PreInput,
+    /// The turn's input is committed (`input_last_id` names its last row).
+    Input,
+}
+
+/// `turn.resume`: ids and origin flags only, never message text or hook output (spec 5). `v` is [`RESUME_VERSION`]; a value that does
+/// not parse, or has another `v`, is "not resumable" ([`ResumeRecord::from_value`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeRecord {
+    pub v: u32,
+    pub phase: ResumePhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub task_ids: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_last_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_kind: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_anon_subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weak_sender: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_via: Option<String>,
+}
+
+/// Removes U+0000 from every string (jsonb cannot hold it), as the inbound payload is scrubbed.
+fn strip_nul(v: &mut Value) {
+    match v {
+        Value::String(s) if s.contains('\0') => *s = s.replace('\0', ""),
+        Value::Array(a) => a.iter_mut().for_each(strip_nul),
+        Value::Object(o) => o.values_mut().for_each(strip_nul),
+        _ => {}
+    }
+}
+
+impl ResumeRecord {
+    /// The `pre_input` record of a scheduled fire (written in the fire transaction).
+    pub fn pre_input(schedule_id: Uuid) -> Self {
+        Self {
+            v: RESUME_VERSION,
+            phase: ResumePhase::PreInput,
+            schedule_id: Some(schedule_id),
+            task_ids: Vec::new(),
+            group_id: None,
+            input_last_id: None,
+            user_message_id: None,
+            direct: None,
+            conversation_kind: None,
+            native_identity: None,
+            native_message_id: None,
+            owner_anon_subject: None,
+            weak_sender: None,
+            started_via: None,
+        }
+    }
+
+    /// The stored JSON (strings NUL-scrubbed).
+    pub fn to_value(&self) -> Value {
+        // A plain data struct always serializes.
+        let mut v = serde_json::to_value(self).unwrap_or(Value::Null);
+        strip_nul(&mut v);
+        v
+    }
+
+    /// Parses a stored value; `None` for a parse failure or a `v` other than [`RESUME_VERSION`].
+    pub fn from_value(v: &Value) -> Option<Self> {
+        serde_json::from_value::<Self>(v.clone()).ok().filter(|r| r.v == RESUME_VERSION)
+    }
+}
+
+/// A partial update merged (`||`) into `turn.resume` by [`merge_resume`]: only the `Some` fields are written.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct ResumePatch {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<ResumePhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schedule_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task_ids: Option<Vec<Uuid>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_last_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_message_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direct: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_kind: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_identity: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native_message_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_anon_subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weak_sender: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_via: Option<String>,
+}
+
+/// The turn whose input a store write commits (the `turn` row to record the resume state on). `kind` selects which fields the write
+/// records: origin fields are copied from the row's payload only for [`TurnKind::Inbound`].
+#[derive(Debug, Clone)]
+pub struct TurnLink {
+    pub id: Uuid,
+    pub kind: TurnKind,
+    /// `TurnContext.started_via`, if the turn has one.
+    pub started_via: Option<String>,
+}
+
+/// Merges `patch` into `turn.resume` (`COALESCE(resume, '{}') || patch`) of a `running` row, in the caller's transaction when `exec` is
+/// a connection in one. `false` when there is no such running row (a turn id with no row, a queued or ended row): nothing changes.
+/// A merge into a NULL record starts it as `{"v": 1}` (the patch must then carry a `phase`, or the record does not parse).
+pub async fn merge_resume(exec: impl PgExecutor<'_>, id: Uuid, patch: &ResumePatch) -> Result<bool, sqlx::Error> {
+    let mut v = serde_json::to_value(patch).unwrap_or(Value::Null);
+    strip_nul(&mut v);
+    Ok(sqlx::query(
+        "UPDATE turn SET resume = COALESCE(resume, jsonb_build_object('v', $3::int)) || $2 WHERE id = $1 AND state = 'running'",
+    )
+    .bind(id)
+    .bind(v)
+    .bind(RESUME_VERSION as i32)
+    .execute(exec)
+    .await?
+    .rows_affected()
+        == 1)
 }
 
 /// What [`admit_inbound_turn`] did.
@@ -146,9 +309,9 @@ async fn insert_row(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO turn (id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, \
-                           state, owner_instance, lease_until, started_at) \
+                           state, owner_instance, lease_until, started_at, resume) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now() + make_interval(secs => $11), \
-                 CASE WHEN $9 = 'running' THEN now() END)",
+                 CASE WHEN $9 = 'running' THEN now() END, $12)",
     )
     .bind(row.id)
     .bind(row.kind.as_str())
@@ -161,6 +324,7 @@ async fn insert_row(
     .bind(state.as_str())
     .bind(row.owner)
     .bind(secs(row.lease))
+    .bind(row.resume.as_ref().map(ResumeRecord::to_value))
     .execute(conn)
     .await?;
     Ok(())
@@ -344,6 +508,48 @@ pub async fn take_over(
     .bind(id)
     .bind(self_owner)
     .bind(secs(lease))
+    .execute(exec)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// Startup recovery (docs/specs/2026-12-01-v2-turn-resume.md section 7): like [`claim_lapsed`] WITHOUT the lease predicate. With one
+/// replica and a Recreate rollout every row of another owner is dead when the new process starts, however fresh its lease. Same order,
+/// locking and caller contract as [`claim_lapsed`]; own rows are never claimed.
+pub async fn claim_all_foreign_unfinished(
+    conn: &mut PgConnection,
+    self_owner: Uuid,
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 \
+         ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
+    ))
+    .bind(self_owner)
+    .bind(limit)
+    .fetch_all(conn)
+    .await?;
+    rows.iter().map(TurnRow::from_row).collect()
+}
+
+/// [`take_over`] for a `running` row that will be resumed: also increments `resume_count`, only while it is below `max_resumes`.
+/// `false` when the row is not `running`, is absent, or has no resume left.
+pub async fn take_over_for_resume(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    self_owner: Uuid,
+    lease: Duration,
+    max_resumes: i32,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3), resume_count = resume_count + 1 \
+         WHERE id = $1 AND state = 'running' AND resume_count < $4",
+    )
+    .bind(id)
+    .bind(self_owner)
+    .bind(secs(lease))
+    .bind(max_resumes)
     .execute(exec)
     .await?
     .rows_affected()

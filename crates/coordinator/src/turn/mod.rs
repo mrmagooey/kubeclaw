@@ -3967,7 +3967,11 @@ async fn persist_user_row(
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
-        durable::turn_uuid(&ctx.turn_id.0),
+        durable::turn_link(ctx, match ctx.kind {
+            TurnKind::Inbound => Some(kubeclaw_store::turn::TurnKind::Inbound),
+            TurnKind::Scheduled => Some(kubeclaw_store::turn::TurnKind::Scheduled),
+            _ => None,
+        }),
     )
     .await;
     if owned_blobs.is_empty() {
@@ -4970,6 +4974,7 @@ async fn persist_followup(
                 &f.member.assistant_content,
                 &f.member.tool_content,
                 flip,
+                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskResult)),
             )
             .await?
         }
@@ -5003,6 +5008,7 @@ async fn persist_followup(
                 &bind_shas,
                 &serde_json::Value::Array(assistant),
                 &tool_rows,
+                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskGroupResult)),
             )
             .await?
         }

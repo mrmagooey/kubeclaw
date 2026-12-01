@@ -740,6 +740,75 @@ async fn a_late_completion_audits_the_system_timeout_and_a_lease_hides_a_started
 }
 
 #[tokio::test]
+async fn inject_result_records_the_resume_state_in_its_transaction_and_nothing_on_already_handled() {
+    use kubeclaw_store::turn::{
+        get, insert_running, NewTurn, ResumePhase, TurnKind, TurnLink,
+    };
+    let w = world().await;
+    let mut conn = w.pool.acquire().await.unwrap();
+    let mut turns = Vec::new();
+    for _ in 0..2 {
+        let id = uuid::Uuid::new_v4();
+        let row = NewTurn {
+            id,
+            kind: TurnKind::TaskResult,
+            channel_instance_id: "chan-1".into(),
+            conversation_ref: "c1".into(),
+            principal_id: w.principal.0,
+            conversation_id: Some(w.conv.0),
+            source_ref: None,
+            payload: None,
+            owner: uuid::Uuid::from_u128(1),
+            lease: std::time::Duration::from_secs(60),
+            resume: None,
+        };
+        insert_running(&mut conn, &row).await.unwrap();
+        turns.push(id);
+    }
+    drop(conn);
+    created(&w, "echo", "inj-resume").await;
+    let row = match task::complete_task(
+        &w.pool,
+        "capability",
+        "echo",
+        "inj-resume",
+        &json!([{"type":"text","text":"result"}]),
+        false,
+        task::ResultFiltered::None,
+    )
+    .await
+    .unwrap()
+    {
+        CompleteOutcome::Completed(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let asst = json!([{"type":"tool_use","id":"toolu_task_r","name":"kubeclaw/task_result","input":{"task_id": row.id.0}}]);
+    let tool = json!([{"type":"tool_result","tool_use_id":"toolu_task_r","content":"framed","is_error":false}]);
+    let link = |id| TurnLink { id, kind: TurnKind::TaskResult, started_via: None };
+    let InjectOutcome::Injected { tool_id, .. } =
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None, Some(link(turns[0])))
+            .await
+            .unwrap()
+    else {
+        panic!("expected Injected")
+    };
+    let rec = get(&w.pool, turns[0]).await.unwrap().unwrap().resume_record().unwrap();
+    assert_eq!(rec.phase, ResumePhase::Input);
+    assert_eq!(
+        (rec.input_last_id, rec.task_ids, rec.group_id, rec.user_message_id),
+        (Some(tool_id), vec![row.id.0], None, None)
+    );
+    // A second injection of the same task is AlreadyHandled: the second turn's record stays unwritten.
+    assert!(matches!(
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None, Some(link(turns[1])))
+            .await
+            .unwrap(),
+        InjectOutcome::AlreadyHandled
+    ));
+    assert!(get(&w.pool, turns[1]).await.unwrap().unwrap().resume.is_none());
+}
+
+#[tokio::test]
 async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     let w = world().await;
     created(&w, "echo", "inj").await;
@@ -761,7 +830,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     assert!(row.result_content.is_some());
     let asst = json!([{"type":"tool_use","id":"toolu_task_x","name":"kubeclaw/task_result","input":{"task_id": row.id.0}}]);
     let tool = json!([{"type":"tool_result","tool_use_id":"toolu_task_x","content":"framed","is_error":false}]);
-    match task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None)
+    match task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None, None)
         .await
         .unwrap()
     {
@@ -792,7 +861,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
     );
     // Exactly once: the second attempt adds nothing.
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None)
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, None, None)
             .await
             .unwrap(),
         InjectOutcome::AlreadyHandled
@@ -815,7 +884,7 @@ async fn inject_result_is_atomic_exactly_once_and_nulls_the_content() {
         .id;
     let wrong = ConversationId(uuid::Uuid::new_v4());
     assert!(matches!(
-        task::inject_result(&w.pool, id2, wrong, &asst, &tool, None)
+        task::inject_result(&w.pool, id2, wrong, &asst, &tool, None, None)
             .await
             .unwrap(),
         InjectOutcome::AlreadyHandled
@@ -1192,7 +1261,7 @@ async fn the_delivery_queue_read_carries_no_result_content_and_the_content_is_lo
     let a = json!([{"type": "tool_use", "id": "t", "name": "n", "input": {}}]);
     let t = json!([{"type": "tool_result", "tool_use_id": "t", "content": "r"}]);
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &a, &t, None)
+        task::inject_result(&w.pool, row.id, w.conv, &a, &t, None, None)
             .await
             .unwrap(),
         InjectOutcome::Injected { .. }

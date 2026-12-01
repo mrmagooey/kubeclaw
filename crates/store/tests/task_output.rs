@@ -698,7 +698,7 @@ async fn the_flip_clears_the_columns_and_binds_the_blob_to_the_assistant_message
     let (row, sha256) = completed_with_output(&w, b"the whole report").await;
     let (asst, tool) = pair();
     let InjectOutcome::Injected { assistant_id, tool_id } =
-        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap()
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true }), None).await.unwrap()
     else { panic!() };
     let (s, n): (Option<String>, Option<i64>) = sqlx::query_as("SELECT output_sha256, output_size FROM task WHERE id = $1")
         .bind(row.id.0)
@@ -723,7 +723,7 @@ async fn the_flip_clears_the_columns_and_binds_the_blob_to_the_assistant_message
     assert_eq!((got.summary.size, got.summary.mime.as_str(), got.bytes.as_slice()), (16, "text/plain", &b"the whole report"[..]));
     // exactly once: the second flip adds nothing
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap(),
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true }), None).await.unwrap(),
         InjectOutcome::AlreadyHandled
     ));
 }
@@ -734,7 +734,7 @@ async fn bind_false_clears_the_columns_and_binds_nothing_and_a_row_without_outpu
     let (row, sha256) = completed_with_output(&w, b"suppressed by a guard").await;
     let (asst, tool) = pair();
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: false })).await.unwrap(),
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: false }), None).await.unwrap(),
         InjectOutcome::Injected { .. }
     ));
     assert_eq!(scalar::<i64>(&w.pool, "SELECT count(*) FROM message_attachment").await, 0, "D15: no binding");
@@ -743,7 +743,7 @@ async fn bind_false_clears_the_columns_and_binds_nothing_and_a_row_without_outpu
     // a row that never had an output flips with None (positive control: the existing behaviour)
     let plain = job(&w, "scan").await;
     complete_job(&w, plain, "scan", json!([{"type":"text","text":"x"}]), false, None).await;
-    assert!(matches!(task::inject_result(&w.pool, plain, w.conv, &asst, &tool, None).await.unwrap(), InjectOutcome::Injected { .. }));
+    assert!(matches!(task::inject_result(&w.pool, plain, w.conv, &asst, &tool, None, None).await.unwrap(), InjectOutcome::Injected { .. }));
 }
 
 #[tokio::test]
@@ -757,7 +757,7 @@ async fn a_flip_with_a_changed_output_is_already_handled_and_leaves_the_row_pend
         ("none, but the row has an output", None),
     ] {
         assert!(
-            matches!(task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, flip).await.unwrap(), InjectOutcome::AlreadyHandled),
+            matches!(task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, flip, None).await.unwrap(), InjectOutcome::AlreadyHandled),
             "{why}"
         );
     }
@@ -768,7 +768,7 @@ async fn a_flip_with_a_changed_output_is_already_handled_and_leaves_the_row_pend
     // the output erased between the follow-up's read and the flip: the expected sha no longer matches
     sqlx::query("UPDATE task SET output_sha256 = NULL, output_size = NULL WHERE id = $1").bind(row.id.0).execute(&w.pool).await.unwrap();
     assert!(matches!(
-        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap(),
+        task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true }), None).await.unwrap(),
         InjectOutcome::AlreadyHandled
     ));
 }
@@ -779,7 +779,7 @@ async fn a_blob_that_vanished_rolls_the_whole_flip_back() {
     let (row, sha256) = completed_with_output(&w, b"report").await;
     let (asst, tool) = pair();
     sqlx::query("DELETE FROM blob").execute(&w.pool).await.unwrap(); // BlobGone cannot happen in production (the orphan sweep exempts it)
-    let err = task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true })).await.unwrap_err();
+    let err = task::inject_result(&w.pool, row.id, w.conv, &asst, &tool, Some(OutputFlip { sha256: &sha256, bind: true }), None).await.unwrap_err();
     assert!(err.downcast_ref::<attachment::BlobGone>().is_some(), "{err:#}");
     let after = task::get_task(&w.pool, row.id).await.unwrap().unwrap();
     assert_eq!(after.delivery, task::DeliveryStatus::Pending, "both or neither: the flip is rolled back");

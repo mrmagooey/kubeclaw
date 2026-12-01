@@ -627,7 +627,7 @@ async fn prepare_fire(
     // crash with all of them, recovery ends the row `interrupted` and the redelivery state stays consistent. A cancel that wins
     // (SkippedCancelled / Missing) wrote nothing, so the transaction is simply dropped (rolled back).
     // The turn id was minted as a uuid above; the parse cannot fail.
-    let turn_row = crate::turn::durable::running_row(
+    let mut turn_row = crate::turn::durable::running_row(
         deps.background.instance_id(),
         kubeclaw_store::turn::TurnKind::Scheduled,
         uuid::Uuid::parse_str(&ctx.turn_id.0)?,
@@ -637,6 +637,8 @@ async fn prepare_fire(
         ctx.conversation.0,
         row.id.0.to_string(),
     );
+    // Spec 6 item 1 (turn resume): the `pre_input` record rides the same insert, so a crash before the prompt is stored is re-runnable.
+    turn_row.resume = Some(kubeclaw_store::turn::ResumeRecord::pre_input(row.id.0));
     let mut tx = deps.pool.begin().await?;
     match kubeclaw_store::schedule::advance_next_fire_at_tx(&mut tx, row.id, &row.trigger, now).await? {
         kubeclaw_store::schedule::ScheduleWrite::Applied => {}
