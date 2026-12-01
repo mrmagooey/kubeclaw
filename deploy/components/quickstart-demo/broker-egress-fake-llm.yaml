@@ -1,0 +1,19 @@
+# Additive to the base's `broker-egress` (NetworkPolicies are unions): the broker may reach the demo model on 8080.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-broker-egress-fake-llm
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: fake-llm
+      ports:
+        - protocol: TCP
+          port: 8080

@@ -1,0 +1,100 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: channel-http
+  labels:
+    app: channel-http
+    kubeclaw.io/workload: "true"
+    kubeclaw.io/tier: "t1"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: channel-http
+  template:
+    metadata:
+      labels:
+        app: channel-http
+        # `workload` selects kubeclaw-workload-egress (broker + restricted DNS); `tier: t1` additionally selects
+        # kubeclaw-workload-t1-egress (coordinator 9000 gRPC and 9001 blobs). Without them the pod would be matched by no
+        # egress policy at all, which means unrestricted egress.
+        kubeclaw.io/workload: "true"
+        kubeclaw.io/tier: "t1"
+    spec:
+      automountServiceAccountToken: false
+      # The workload policy admits DNS only to restricted-dns (10.96.0.53, pinned in deploy/base/restricted-dns.yaml).
+      dnsPolicy: "None"
+      dnsConfig:
+        nameservers: ["10.96.0.53"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        # Secret volume files are root-owned; fsGroup + mode 0440 is what lets uid 65532 read the credential.
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: channel-http
+          image: REGISTRY/channel-http:CHANGEME
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          ports:
+            - name: http
+              containerPort: 8081
+          env:
+            - name: KUBECLAW_COORDINATOR_ADDR
+              value: "http://coordinator.kubeclaw.svc.cluster.local:9000"
+            - name: KUBECLAW_BLOB_BASE_URL
+              value: "http://coordinator.kubeclaw.svc.cluster.local:9001"
+            - name: KUBECLAW_CHANNEL_INSTANCE_ID
+              value: quickstart
+            - name: KUBECLAW_CHANNEL_TYPE
+              value: http
+            - name: KUBECLAW_CHANNEL_CREDENTIAL_FILE
+              value: /var/run/kubeclaw/channel/credential
+            # Non-loopback: the Service and the port-forward reach the pod IP, not 127.0.0.1.
+            - name: KUBECLAW_HTTP_BIND
+              value: "0.0.0.0:8081"
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            - name: channel-credential
+              mountPath: /var/run/kubeclaw/channel
+              readOnly: true
+          readinessProbe:
+            tcpSocket:
+              port: 8081
+            initialDelaySeconds: 2
+            periodSeconds: 3
+          livenessProbe:
+            tcpSocket:
+              port: 8081
+            initialDelaySeconds: 10
+            periodSeconds: 10
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        - name: channel-credential
+          secret:
+            secretName: quickstart-channel-credential
+            defaultMode: 0440
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: channel-http
+  labels:
+    app: channel-http
+spec:
+  type: ClusterIP
+  selector:
+    app: channel-http
+  ports:
+    - name: http
+      port: 8081
+      targetPort: 8081

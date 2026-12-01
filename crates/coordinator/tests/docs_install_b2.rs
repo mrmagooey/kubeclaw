@@ -146,7 +146,7 @@ fn every_service_cidr_literal_in_deploy_is_a_correct_row_of_step_3() {
         "a row names a wrong file:line (or a literal has no row); the table is the left set"
     );
     assert!(
-        step3.contains("**ten places**"),
+        step3.contains("**thirteen places**"),
         "the prose count must match the table"
     );
 }

@@ -1,0 +1,45 @@
+# Quick start, real mode (docs/specs/2026-12-01-v2-selfhost-first-run.md Q6): the Anthropic API through the broker. Use ON TOP
+# of deploy/overlays/quickstart, never together with components/quickstart-demo.
+#
+# The generated kustomization (scripts/quickstart/up.sh) must ALSO set KUBECLAW_MODEL to a model id the operator's account can
+# call: there is deliberately no default id here. The key is the `anthropic-api-key` key of the `broker-credentials` Secret,
+# which up.sh creates from ANTHROPIC_API_KEY; it never appears in a manifest.
+#
+# The catalog string is replaced IN FULL: the base's `kubeclaw-gateway` entry restated for the namespace `kubeclaw`, plus the
+# `anthropic` entry exactly as docs/INSTALL.md section 8 documents it (x-api-key header, https, port 443).
+#
+# Network: `quickstart-broker-egress-https` (beside this file) admits the broker to ANY public address on 443 because a plain
+# NetworkPolicy cannot name a host. The broker's catalog allow-list stays the gate on which hosts it proxies to: only the host
+# of an entry above is ever dialled, and its post-resolution deny-list refuses cluster addresses. Stricter pinning (the
+# resolved addresses of api.anthropic.com, or an FQDN policy where the CNI offers one) is the production path in INSTALL.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - broker-egress-https.yaml
+patches:
+  - target:
+      kind: ConfigMap
+      name: broker-catalog
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: broker-catalog
+      data:
+        catalog.json: |
+          {
+            "entries": [
+              { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+              { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+            ]
+          }
+  - target:
+      kind: ConfigMap
+      name: kubeclaw-quickstart
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: kubeclaw-quickstart
+      data:
+        mode: real

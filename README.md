@@ -74,6 +74,8 @@ produce are in `docs/channel-adapter-guide.md` section 17.
 
 ## Quick start
 
+- **Try it on one machine (minikube, one command):** `scripts/quickstart/up.sh`, then `scripts/quickstart/chat.sh "hello"`; see
+  INSTALL "Quick start on minikube (one command)" (demo mode needs no API key).
 - **Install on a cluster:** `docs/INSTALL.md`. It is an ordered runbook: section 0 (tooling), 1 (build and push images), 2 (image
   refs), 4 to 7 (namespace, Secrets, signing key, `kubectl apply -k deploy/overlays/production`), 8 (populate the catalog), 10 (seed
   the admin account), 12 (register manifests and mint credentials) and 13 (verify). Never apply `deploy/base` on its own.

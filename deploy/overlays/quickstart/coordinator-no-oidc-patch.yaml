@@ -1,0 +1,20 @@
+# Strategic-merge `$patch: delete` on the env entries by name: removes the e2e OIDC values from the coordinator
+# (deploy/base/coordinator.yaml carries the e2e Dex wiring; the production overlay rewrites only the namespace in them).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+        - name: coordinator
+          env:
+            - name: KUBECLAW_OIDC_ISSUER
+              $patch: delete
+            - name: KUBECLAW_OIDC_AUDIENCE
+              $patch: delete
+            - name: KUBECLAW_BROKER_OIDC_JWKS_URL
+              $patch: delete
+            - name: KUBECLAW_ADMIN_OIDC_AUDIENCE
+              $patch: delete

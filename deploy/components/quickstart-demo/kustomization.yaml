@@ -1,0 +1,56 @@
+# Quick start, demo mode (docs/specs/2026-12-01-v2-selfhost-first-run.md Q6): no API key. An in-cluster fake-llm answers the
+# broker's `anthropic` catalog entry, and the model id is the fake's. Use ON TOP of deploy/overlays/quickstart, never together
+# with components/quickstart-real. Replies are the fake's (echo or scripted), NOT a language model: the quick start prints this
+# loudly.
+#
+# The catalog string is replaced IN FULL (a patch cannot merge into a JSON string): the base's `kubeclaw-gateway` entry,
+# restated for the namespace `kubeclaw`, plus `anthropic` -> fake-llm. The demo entry has no credential_ref: it is a plain
+# passthrough to a service that holds nothing worth protecting, so the demo needs no key Secret at all.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - fake-llm.yaml
+  - broker-egress-fake-llm.yaml
+patches:
+  - target:
+      kind: ConfigMap
+      name: broker-catalog
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: broker-catalog
+      data:
+        catalog.json: |
+          {
+            "entries": [
+              { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+              { "id": "anthropic", "host": "fake-llm.kubeclaw.svc.cluster.local", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {} }
+            ]
+          }
+  - target:
+      kind: Deployment
+      name: coordinator
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_MODEL
+                    value: claude-3-5-sonnet-fake
+  - target:
+      kind: ConfigMap
+      name: kubeclaw-quickstart
+    patch: |-
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: kubeclaw-quickstart
+      data:
+        mode: demo
