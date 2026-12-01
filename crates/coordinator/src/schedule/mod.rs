@@ -399,10 +399,9 @@ async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
     let ran = AssertUnwindSafe(run_scheduled(&deps, run))
         .catch_unwind()
         .await;
-    // A failure after the turn row was inserted but before the turn itself ended it leaves the row unfinished (a no-op otherwise).
-    if !matches!(ran, Ok(Ok(_))) {
-        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
-    }
+    // Logged BEFORE the turn row is ended below: the slot was already released during the unwind, so anyone waiting on it
+    // (the panic regression test in tests/origination.rs) must find the log line without racing the database write.
+    let failed = !matches!(ran, Ok(Ok(_)));
     match ran {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::error!(
@@ -418,6 +417,10 @@ async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
              are suppressed until a result is delivered or the schedule is cancelled. \
              This is an operational emergency: investigate the root cause."
         ),
+    }
+    // A failure after the turn row was inserted but before the turn itself ended it leaves the row unfinished (a no-op otherwise).
+    if failed {
+        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }
 
