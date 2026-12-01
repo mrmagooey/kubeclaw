@@ -929,6 +929,10 @@ async fn calls_page_newest_first_with_a_cursor_and_filters() {
         ("limit=501", "invalid_limit"),
         ("cursor=%21", "invalid_cursor"),
         ("from=yesterday", "invalid_timestamp"),
+        (
+            "from=2026-12-02T00:00:00Z&to=2026-12-01T00:00:00Z",
+            "invalid_range",
+        ),
         ("source=cron", "invalid_source"),
     ] {
         let (s, v) = get(&w, &format!("/admin/usage/calls?{q}")).await;

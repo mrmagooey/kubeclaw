@@ -215,10 +215,16 @@ fn a_one_token_user_budget_answers_the_first_turn_then_refuses_the_second() -> R
         "hello again",
         "usage-e2e-turn-2",
     )?;
+    // Verbatim shape (spec section 7): `usage budget reached (user <USER>, day); resets at <RFC 3339 UTC>`.
+    let prefix = format!("usage budget reached (user {USER}, day); resets at ");
+    let refusal = second_text.trim();
     assert!(
-        second_text.contains("usage budget reached"),
+        refusal.starts_with(&prefix),
         "the second turn must be refused once the 1-token budget is spent: {second_text:?}"
     );
+    chrono::DateTime::parse_from_rfc3339(&refusal[prefix.len()..]).unwrap_or_else(|e| {
+        panic!("the refusal must end with an RFC 3339 instant: {second_text:?}: {e}")
+    });
 
     // The budget list shows the budget with spent >= limit.
     let budgets = admin_get(&client, &admin, "/admin/usage/budgets")?;

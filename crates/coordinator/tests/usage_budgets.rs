@@ -313,6 +313,12 @@ async fn an_exhausted_budget_refuses_the_turn_before_its_first_model_call_with_t
     let before = usage::refusals_total(kubeclaw_store::usage::SubjectKind::User, Metric::Tokens);
     turn(&w, "room", "hello").await;
     assert!(llm.requests().is_empty(), "no model call was made");
+    // Refused like a quota refusal: before the user row is persisted.
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM message")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 0, "a refused first turn leaves no message row");
     let end = w.sink.last_end();
     refusal_pattern(
         &end.error.expect("the turn ended with the refusal text"),
@@ -480,6 +486,131 @@ async fn a_broken_budget_read_and_a_broken_ledger_write_never_fail_the_turn() {
     );
 }
 
+/// A provider whose call reports its usage and then never ends (a turn cancelled mid-stream).
+struct StallsAfterUsage;
+
+#[async_trait]
+impl LlmProvider for StallsAfterUsage {
+    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        use futures::StreamExt as _;
+        Ok(Box::pin(
+            futures::stream::iter(vec![Ok(split(40, 0, 0, Some(2)))])
+                .chain(futures::stream::pending()),
+        ))
+    }
+}
+
+/// Polls until the ledger holds `n` rows (the guard's record runs on its own task).
+async fn ledger_len_reaches(pool: &PgPool, n: usize) -> Vec<Ledger> {
+    for _ in 0..100 {
+        let rows = ledger(pool).await;
+        if rows.len() >= n {
+            return rows;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    ledger(pool).await
+}
+
+#[tokio::test]
+async fn a_turn_cancelled_after_its_first_usage_event_still_records_that_call() {
+    let w = world(Arc::new(StallsAfterUsage), PRICES).await;
+    let ctx = turn_ctx(&w.pool, w.alice, CHAN, "room").await;
+    let ran = tokio::time::timeout(
+        Duration::from_millis(1500),
+        run_turn(&w.deps, ctx, Some("hello".to_string()), Vec::new()),
+    )
+    .await;
+    assert!(
+        ran.is_err(),
+        "the stalled turn was cancelled by the timeout"
+    );
+    let rows = ledger_len_reaches(&w.pool, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].source.as_str(), rows[0].input, rows[0].output),
+        ("turn", 40, 2)
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(ledger(&w.pool).await.len(), 1, "recorded exactly once");
+}
+
+fn guard_ctx(principal: Uuid, source: Source) -> usage::UsageContext {
+    usage::UsageContext {
+        principal,
+        channel_instance: None,
+        conversation_id: None,
+        turn_id: None,
+        agent_run_id: None,
+        source,
+        via: None,
+    }
+}
+
+#[tokio::test]
+async fn the_record_guard_records_once_whether_it_finishes_or_is_dropped() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let alice = insert_user(&pool, "alice").await;
+    let st = settings(PRICES);
+    let new = |source| usage::RecordOnDrop::new(&pool, &st, guard_ctx(alice.0, source), MODEL);
+
+    // dropped after a usage event: recorded on a spawned task
+    let mut g = new(Source::Turn);
+    g.usage.set(5, 0, 0, Some(3));
+    drop(g);
+    let rows = ledger_len_reaches(&pool, 1).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (rows[0].input, rows[0].output, rows[0].cost),
+        (5, 3, Some(11))
+    );
+
+    // finished: recorded inline, and the guard's drop adds nothing
+    let mut g = new(Source::Turn);
+    g.usage.set(7, 0, 0, Some(1));
+    g.finish().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        ledger(&pool).await.len(),
+        2,
+        "finish recorded once, drop did not repeat it"
+    );
+
+    // a measured usage set by the caller wins; dropped before finish still records it once
+    let mut g = new(Source::Gateway);
+    g.set_measured(Some(usage::Measured {
+        model: MODEL.into(),
+        split: usage::Split {
+            uncached_input: 2,
+            cache_creation: 0,
+            cache_read: 0,
+            output: 2,
+        },
+    }));
+    drop(g);
+    assert_eq!(ledger_len_reaches(&pool, 3).await.len(), 3);
+
+    // nothing measured: counted unmeasured, no row (Compaction is the source only this test uses with no usage)
+    let before = usage::unmeasured_total(Source::Compaction);
+    drop(new(Source::Compaction));
+    assert_eq!(usage::unmeasured_total(Source::Compaction), before + 1);
+    let before = usage::unmeasured_total(Source::Compaction);
+    new(Source::Compaction).finish().await;
+    assert_eq!(
+        usage::unmeasured_total(Source::Compaction),
+        before + 1,
+        "finish counts it once, drop does not repeat"
+    );
+    assert_eq!(ledger(&pool).await.len(), 3);
+
+    // measured but no runtime to spawn on: counted unmeasured instead of lost silently
+    let mut g = new(Source::Agent);
+    g.usage.set(1, 0, 0, None);
+    let before = usage::unmeasured_total(Source::Agent);
+    std::thread::spawn(move || drop(g)).join().unwrap();
+    assert_eq!(usage::unmeasured_total(Source::Agent), before + 1);
+}
+
 // ------------------------------------------------------------------------------------------------ compaction
 
 /// A summary reply that reports its usage.
@@ -503,13 +634,14 @@ async fn compaction_is_recorded_and_never_refused_by_a_budget() {
     ]));
     let mut w = world(llm.clone(), PRICES).await;
     w.deps.context_window_tokens = 64_000;
-    budget(&w.pool, user("alice"), Metric::Tokens, Period::Day, 60_000).await;
+    budget(&w.pool, user("alice"), Metric::Tokens, Period::Day, 60_500).await;
     turn(&w, "room", "one").await;
     assert!(
         w.sink.last_end().error.is_none(),
         "the budget had room for turn one"
     );
-    // Turn two: the budget is now exhausted. The compaction call still runs (and is recorded); the turn's own call is then refused.
+    // Turn two is admitted (60_000 < 60_500); its compaction call (540 tokens) uses the budget up and is still made and recorded; the
+    // turn's own call is then refused.
     turn(&w, "room", "two").await;
     refusal_pattern(
         &w.sink
@@ -643,6 +775,50 @@ async fn a_subagent_run_is_recorded_with_its_run_id_and_a_refused_run_fails_with
         ledger(&w.pool).await.iter().all(|r| r.source == "turn"),
         "the refused run recorded nothing"
     );
+}
+
+#[tokio::test]
+async fn a_subagent_final_report_call_is_budget_checked_and_skipped_when_refused() {
+    // The run (one iteration allowed) makes a tool-call turn that spends the budget exactly; the report call that would follow is
+    // not made, and the run keeps its own outcome (max_iterations) rather than failing.
+    let mut parent_first = run_agent_call();
+    parent_first.insert(0, StreamEvent::usage(10, None));
+    let llm = Arc::new(Split2 {
+        parent: FakeLlm::scripted(vec![parent_first, answer(1)]),
+        run: Mutex::new(VecDeque::from([
+            tool_turn("t1", 10),
+            vec![
+                StreamEvent::TextDelta("report".into()),
+                split(1, 0, 0, Some(1)),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
+        ])),
+    });
+    let w = world(llm.clone(), PRICES).await;
+    sqlx::query("UPDATE agent_profile SET max_iterations = 1 WHERE name = 'general'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    budget(&w.pool, user("alice"), Metric::Tokens, Period::Day, 20).await;
+    turn(&w, "room", "go").await;
+    let status: String = sqlx::query_scalar("SELECT status FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "max_iterations");
+    assert_eq!(
+        llm.run.lock().unwrap().len(),
+        1,
+        "the report call was never made"
+    );
+    let agent = ledger(&w.pool)
+        .await
+        .into_iter()
+        .filter(|r| r.source == "agent")
+        .count();
+    assert_eq!(agent, 1, "only the run's loop call was recorded");
 }
 
 // ------------------------------------------------------------------------------------------------ gateway
@@ -1002,7 +1178,7 @@ async fn an_exhausted_budget_refuses_every_gateway_operation_with_a_429_and_a_re
         assert_eq!(s, 429, "{path}: {text}");
         let v: Value = serde_json::from_str(&text).unwrap();
         let message = v["error"]["message"].as_str().unwrap().to_string();
-        let prefix = "usage_budget_exceeded: usage budget reached (user u month); resets at ";
+        let prefix = "usage_budget_exceeded: usage budget reached (user u, month); resets at ";
         assert!(message.starts_with(prefix), "{message}");
         let at: chrono::DateTime<chrono::Utc> = message[prefix.len()..].parse().unwrap();
         assert_eq!(
@@ -1071,7 +1247,7 @@ async fn a_channel_budget_applies_to_a_gateway_call_that_carries_the_channel_and
     let (s, text, _) = post(&gw, "/v1/messages", &turn_tok, &msg_body(false)).await;
     assert_eq!(s, 429, "{text}");
     assert!(
-        text.contains("usage budget reached (channel chan day)"),
+        text.contains("usage budget reached (channel chan, day)"),
         "{text}"
     );
     let (s, text, _) = post(&gw, "/v1/messages", &svc_tok, &msg_body(false)).await;
@@ -1112,6 +1288,44 @@ async fn a_broken_budget_read_fails_the_gateway_open_and_a_broken_write_still_se
         200
     );
     assert!(usage::write_failures_total() > writes);
+}
+
+#[tokio::test]
+async fn a_gateway_client_that_disconnects_mid_request_is_counted_unmeasured() {
+    let gw = gateway(PRICES).await;
+    let (_user, tok) = turn_world(&gw).await;
+    Mock::given(matchers::method("POST"))
+        .and(matchers::path(MSG_PATH))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_secs(3))
+                .set_body_raw(MSG_JSON.to_string(), "application/json"),
+        )
+        .mount(&gw.upstream)
+        .await;
+    let before = usage::unmeasured_total(Source::Gateway);
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_millis(300))
+        .build()
+        .unwrap();
+    let r = client
+        .post(format!("http://{}/v1/messages", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&msg_body(false))
+        .send()
+        .await;
+    assert!(
+        r.is_err(),
+        "the client gave up while the upstream was still answering"
+    );
+    // The dropped handler's guard counts the call (the counter is process-wide, so only a lower bound is asserted).
+    for _ in 0..100 {
+        if usage::unmeasured_total(Source::Gateway) > before {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("a dropped gateway request was not counted unmeasured");
 }
 
 // ------------------------------------------------------------------------------------------------ retention
