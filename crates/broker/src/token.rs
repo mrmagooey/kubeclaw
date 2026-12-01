@@ -1470,6 +1470,11 @@ impl VerifyingKeyRing {
     }
 }
 
+/// Golden token constants shared with `tests/token_golden.rs` (extension-SDK spec section 7, wire safety 1).
+#[cfg(test)]
+#[path = "../tests/golden/mod.rs"]
+mod golden_consts;
+
 #[cfg(test)]
 mod tests {
     /// Pinned JWKS vector: RFC 8032 test-vector public keys (the first is also RFC 8037's example key).
@@ -1494,6 +1499,62 @@ mod tests {
     use super::*;
     use crate::catalog::CredentialId;
     use std::time::Duration;
+
+    /// Golden token capture (extension-SDK spec section 7, wire safety 1): fixed seed, header and `exp`, signed directly, so the
+    /// bytes pin the wire format across the SDK move.
+    use super::golden_consts as golden;
+
+    fn golden_full_claims() -> IdentityTokenClaims {
+        IdentityTokenClaims {
+            typ: TYP_IDENTITY.to_string(),
+            aud: golden::GOLDEN_AUDIENCE.to_string(),
+            sub: "11111111-2222-3333-4444-555555555555".to_string(),
+            channel_instance: "signal-main".to_string(),
+            conversation_ref: "conv-1".to_string(),
+            exp: golden::GOLDEN_EXP,
+            channel_verified: Some(true),
+            channel_trust: Some("verified".to_string()),
+            username: Some("alice".to_string()),
+            email: Some(Some("alice@example.test".to_string())),
+            groups: Some(vec![GroupClaim::new("ops", "local")]),
+            conversation_kind: Some("group".to_string()),
+            purpose: Some("task_event".to_string()),
+        }
+    }
+
+    fn golden_probe_claims() -> IdentityTokenClaims {
+        IdentityTokenClaims {
+            typ: TYP_IDENTITY.to_string(),
+            aud: golden::GOLDEN_AUDIENCE.to_string(),
+            sub: PROBE_SUBJECT.to_string(),
+            channel_instance: PROBE_SUBJECT.to_string(),
+            conversation_ref: PROBE_SUBJECT.to_string(),
+            exp: golden::GOLDEN_EXP,
+            channel_verified: None,
+            channel_trust: None,
+            username: None,
+            email: None,
+            groups: None,
+            conversation_kind: None,
+            purpose: Some(PROBE_PURPOSE.to_string()),
+        }
+    }
+
+    #[test]
+    fn golden_tokens_are_byte_stable() {
+        let ring = KeyRing::from_json(golden::GOLDEN_KEYRING_JSON).unwrap();
+        let full = ring.sign(&golden_full_claims()).unwrap();
+        let probe = ring.sign(&golden_probe_claims()).unwrap();
+        let broker = ring
+            .mint_until("w", "p", &[CredentialId("c1".to_string())], golden::GOLDEN_EXP)
+            .unwrap();
+        if std::env::var_os("GOLDEN_PRINT").is_some() {
+            println!("GOLDEN_FULL={full}\nGOLDEN_PROBE={probe}\nGOLDEN_BROKER={broker}");
+        }
+        assert_eq!(full, golden::GOLDEN_FULL);
+        assert_eq!(probe, golden::GOLDEN_PROBE);
+        assert_eq!(broker, golden::GOLDEN_BROKER);
+    }
 
     #[test]
     fn a_freshly_minted_token_verifies_and_carries_the_requested_creds() {
