@@ -55,7 +55,7 @@ SH
 }
 
 make_case() { # $1 = name -> sets C (case dir); builds fixture repo + bare remote
-  C="$T/$1"; mkdir -p "$C/work/scripts" "$C/work/crates/proto" "$C/work/crates/store" "$C/work/conformance/channel"
+  C="$T/$1"; mkdir -p "$C/work/scripts" "$C/work/crates/proto" "$C/work/crates/store" "$C/work/crates/capability-sdk" "$C/work/crates/channel-sdk" "$C/work/conformance/channel" "$C/work/conformance/capability"
   cp "$SCRIPT_DIR/../release.sh" "$C/work/scripts/release.sh"
   (
     cd "$C/work"
@@ -63,6 +63,9 @@ make_case() { # $1 = name -> sets C (case dir); builds fixture repo + bare remot
     printf '[package]\nname = "kubeclaw-proto"\nversion.workspace = true\n' > crates/proto/Cargo.toml
     printf '[package]\npublish = false\nname = "kubeclaw-store"\nversion = "9.9.9"\n' > crates/store/Cargo.toml
     printf '[package]\nname = "kubeclaw-conformance-channel"\nversion.workspace = true\n[dependencies]\nkubeclaw-proto = { path = "../../crates/proto", version = "0.1.0", default-features = false }\n' > conformance/channel/Cargo.toml
+    printf '[package]\nname = "kubeclaw-capability-sdk"\nversion.workspace = true\n' > crates/capability-sdk/Cargo.toml
+    printf '[package]\nname = "kubeclaw-channel-sdk"\nversion.workspace = true\n[dependencies]\nkubeclaw-proto = { path = "../proto", version = "0.1.0", default-features = false }\n' > crates/channel-sdk/Cargo.toml
+    printf '[package]\nname = "kubeclaw-conformance-capability"\nversion.workspace = true\n[dependencies]\nkubeclaw-capability-sdk = { path = "../../crates/capability-sdk", version = "0.1.0", features = ["mint"] }\n' > conformance/capability/Cargo.toml
     printf '# Changelog\n\n## [0.1.0] - 2026-10-14\n\n### Added\n- first "release" with a \\ backslash\n- ctl: \ttab \r cr \001 soh\n\n## [0.0.1]\n- old\n' > CHANGELOG.md
     cp "$SCRIPT_DIR/../../.gitignore" .gitignore   # the REAL ignore file, so dist/ handling is tested
     "$REAL_GIT" init -q -b main . && "$REAL_GIT" config user.email t@t && "$REAL_GIT" config user.name t
@@ -95,6 +98,14 @@ outward; check "dry run issues no tag/push/POST/image push" "$((1 - $?))"   # ou
 [ -s "$C/work/dist/kubeclaw-conformance-capability-v0.1.0-x86_64-linux-musl.sha256" ]; check "dry run writes the capability kit checksum" "$?"
 grep -q 'docker build .*--target conformance-capability' "$C/log"; check "dry run builds the capability kit image target" "$?"
 grep -q 'cargo test .*kubeclaw-conformance-capability' "$C/log"; check "dry run tests the capability kit" "$?"
+grep -q 'cargo test .*kubeclaw-capability-sdk' "$C/log" && grep -q 'cargo test .*kubeclaw-channel-sdk' "$C/log"; check "dry run tests both SDK crates" "$?"
+grep -q 'cargo test .*--all-features' "$C/log"; check "dry run tests with --all-features (the gated SDK code)" "$?"
+echo "$OUT" | grep -q 'packaging check (every publishable crate)'; check "dry run runs the packaging check for every publishable crate" "$?"
+echo "$OUT" | grep -q 'Nothing was tagged, pushed or published'; check "dry run summary says nothing was published" "$?"
+for a in kubeclaw-proto kubeclaw-capability-sdk kubeclaw-channel-sdk kubeclaw-conformance-channel kubeclaw-conformance-capability; do
+  echo "$OUT" | grep -q "$a"; check "dry run summary names $a" "$?"
+done
+echo "$OUT" | grep -q 'tag, push the tag, forgejo release with both kits, images; no registry'; check "dry run summary lists the maintainer steps" "$?"
 [ -s "$C/work/dist/RELEASE_NOTES-v0.1.0.md" ]; check "dry run writes release notes" "$?"
 echo "$OUT" | grep -q -- '--publish'; check "dry run prints the publish command" "$?"
 
@@ -111,6 +122,8 @@ make_case nonetrc; rm "$C/netrc";                                               
 make_case nologin; printf '{}' > "$C/docker/config.json";                          run_release 0.1.0 --publish; expect_abort "no registry login" "docker login"
 make_case badver;  (cd "$C/work" && sed -i 's/^version = "0.1.0"/version = "0.2.0"/' Cargo.toml && "$REAL_GIT" commit -qam bump); run_release 0.1.0; expect_abort "version mismatch (workspace)" "workspace version"
 make_case baddep;  (cd "$C/work" && sed -i 's/version = "0.1.0", default/version = "0.0.9", default/' conformance/channel/Cargo.toml && "$REAL_GIT" commit -qam dep); run_release 0.1.0; expect_abort "version mismatch (path dependency)" "conformance/channel/Cargo.toml"
+make_case badsdk;  (cd "$C/work" && sed -i 's/version = "0.1.0", features/version = "0.0.9", features/' conformance/capability/Cargo.toml && "$REAL_GIT" commit -qam sdkdep); run_release 0.1.0; expect_abort "version mismatch (SDK path dependency)" "conformance/capability/Cargo.toml"
+make_case sdknows; (cd "$C/work" && printf '[package]\nname = "kubeclaw-capability-sdk"\nversion = "0.1.0"\n' > crates/capability-sdk/Cargo.toml && "$REAL_GIT" commit -qam nows); run_release 0.1.0; expect_abort "SDK crate without version.workspace" "crates/capability-sdk/Cargo.toml"
 make_case nolog;   (cd "$C/work" && sed -i 's/## \[0.1.0\]/## [0.1.1]/' CHANGELOG.md && "$REAL_GIT" commit -qam cl);    run_release 0.1.0; expect_abort "no changelog section" "CHANGELOG"
 make_case badarg;                                                                   run_release 0.1 ; expect_abort "malformed VERSION" "X.Y.Z"
 make_case http;   TEST_FORGE_URL=http://forgejo.test run_release 0.1.0; expect_abort "non-https forge URL" "https"
