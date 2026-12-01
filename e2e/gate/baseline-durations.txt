@@ -141,6 +141,7 @@
 0.00 docs_activity_roster 4
 0.00 docs_tool_output_rules 6
 0.00 docs_usage_budgets 3
+0.00 docs_turn_resume 6
 47.56 activity 1
-150.00 restart_recovery 1
+200.00 restart_recovery 2
 20.00 usage_budgets 1

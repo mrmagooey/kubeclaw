@@ -125,11 +125,11 @@ fn process(pool: &PgPool, script: Vec<Vec<StreamEvent>>) -> Proc {
 
 impl Proc {
     fn recovery(&self, max_age_secs: u64) -> Recovery {
-        Recovery {
-            deps: self.deps.clone(),
-            sink: self.sink.clone(),
-            max_age: Duration::from_secs(max_age_secs),
-        }
+        Recovery::new(
+            self.deps.clone(),
+            self.sink.clone(),
+            Duration::from_secs(max_age_secs),
+        )
     }
 
     fn id(&self) -> Uuid {

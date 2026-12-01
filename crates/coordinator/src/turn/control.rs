@@ -781,6 +781,16 @@ impl TurnControl {
         self.admit(key, adm, true, false)
     }
 
+    /// Whether `turn_id` is a turn this scheduler knows (running or queued): the orphan sweep's "live set".
+    pub fn is_live(&self, turn_id: &str) -> bool {
+        self.lock().by_turn.contains_key(turn_id)
+    }
+
+    /// The ids of every turn this scheduler knows (running or queued), for the orphan sweep's listing.
+    pub fn live_ids(&self) -> Vec<String> {
+        self.lock().by_turn.keys().cloned().collect()
+    }
+
     /// Whether a turn holds `key`'s slot right now.
     pub fn key_busy(&self, key: &SlotKey) -> bool {
         self.lock().slots.get(key).is_some_and(|s| s.running.is_some())
@@ -1170,6 +1180,11 @@ impl TurnControl {
         for id in gone {
             inner.by_turn.remove(&id);
         }
+    }
+
+    /// Whether `shutdown` ran: the shutdown flag of docs/specs/2026-12-01-v2-turn-resume.md section 11 (a cut turn's row stays `running`).
+    pub fn is_shut_down(&self) -> bool {
+        self.lock().shut_down
     }
 
     fn is_busy(&self, key: &SlotKey) -> bool {

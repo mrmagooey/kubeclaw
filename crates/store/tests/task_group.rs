@@ -232,7 +232,7 @@ async fn every_refusal_names_the_first_failing_id_with_its_reason_and_writes_not
     // delivered / undeliverable / refused / backing off
     let delivered = pending_job(&w, "scan").await;
     assert!(matches!(
-        task::inject_result(&w.pool, delivered, w.conv, &serde_json::json!([]), &serde_json::json!([]), None).await.unwrap(),
+        task::inject_result(&w.pool, delivered, w.conv, &serde_json::json!([]), &serde_json::json!([]), None, None).await.unwrap(),
         task::InjectOutcome::Injected { .. }
     ));
     let dead = pending_job(&w, "scan").await;
@@ -574,6 +574,69 @@ async fn roles(w: &World) -> Vec<String> {
 }
 
 #[tokio::test]
+async fn inject_group_results_records_the_resume_state_and_nothing_on_already_handled() {
+    use kubeclaw_store::turn::{get, insert_running, NewTurn, ResumePhase, TurnKind, TurnLink};
+    let w = world().await;
+    let mut turns = Vec::new();
+    for _ in 0..2 {
+        let id = uuid::Uuid::new_v4();
+        let row = NewTurn {
+            id,
+            kind: TurnKind::TaskGroupResult,
+            channel_instance_id: "chan-1".into(),
+            conversation_ref: "c1".into(),
+            principal_id: w.principal.0,
+            conversation_id: Some(w.conv.0),
+            source_ref: None,
+            payload: None,
+            owner: uuid::Uuid::from_u128(1),
+            lease: std::time::Duration::from_secs(60),
+            resume: None,
+        };
+        let mut conn = w.pool.acquire().await.unwrap();
+        insert_running(&mut conn, &row).await.unwrap();
+        turns.push(id);
+    }
+    let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await];
+    let g = joined(&w, &ids).await;
+    task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
+    let (asst, tools) = contents(&ids);
+    let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
+    let link = |id| TurnLink { id, kind: TurnKind::TaskGroupResult, started_via: None };
+    let InjectOutcome::Injected { .. } =
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, Some(link(turns[0])))
+            .await
+            .unwrap()
+    else {
+        panic!("expected Injected")
+    };
+    let last: i64 = sqlx::query_scalar("SELECT max(id) FROM message WHERE conversation_id = $1")
+        .bind(w.conv.0)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    let rec = get(&w.pool, turns[0]).await.unwrap().unwrap().resume_record().unwrap();
+    assert_eq!(rec.phase, ResumePhase::Input);
+    assert_eq!(
+        (rec.input_last_id, rec.task_ids, rec.group_id),
+        (Some(last), vec![ids[0].0, ids[1].0], Some(g)),
+        "the last injected row, the members in injection order, the group"
+    );
+    assert!(task_group::is_delivered(&w.pool, g).await.unwrap());
+    assert!(kubeclaw_store::task::all_delivered(&w.pool, &[ids[0].0, ids[1].0]).await.unwrap());
+    assert!(!kubeclaw_store::task::all_delivered(&w.pool, &[ids[0].0, uuid::Uuid::new_v4()]).await.unwrap());
+    assert!(!kubeclaw_store::task::all_delivered(&w.pool, &[]).await.unwrap());
+    // AlreadyHandled writes nothing.
+    assert!(matches!(
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, Some(link(turns[1])))
+            .await
+            .unwrap(),
+        InjectOutcome::AlreadyHandled
+    ));
+    assert!(get(&w.pool, turns[1]).await.unwrap().unwrap().resume.is_none());
+}
+
+#[tokio::test]
 async fn inject_group_results_persists_one_assistant_row_and_one_tool_row_per_member() {
     let w = world().await;
     let ids = [pending_job(&w, "scan").await, pending_job(&w, "scan").await, pending_job(&w, "scan").await];
@@ -582,7 +645,7 @@ async fn inject_group_results_persists_one_assistant_row_and_one_tool_row_per_me
     let (asst, tools) = contents(&ids);
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
     let InjectOutcome::Injected { assistant_id, tool_id } =
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap()
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap()
     else {
         panic!("expected Injected")
     };
@@ -611,7 +674,7 @@ async fn inject_group_results_persists_one_assistant_row_and_one_tool_row_per_me
     assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "delivered");
     // exactly once: the second call adds nothing
     assert_eq!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::AlreadyHandled
     );
     assert_eq!(roles(&w).await.len(), 4);
@@ -632,7 +695,7 @@ async fn one_member_that_cannot_flip_rolls_back_the_whole_group() {
     let (asst, tools) = contents(&ids);
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
     assert_eq!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::AlreadyHandled
     );
     assert!(roles(&w).await.is_empty(), "no message row");
@@ -652,7 +715,7 @@ async fn a_member_of_another_group_or_conversation_never_flips() {
     let (asst, tools) = contents(&[ids[0], stranger]);
     let members = vec![(ids[0], None), (stranger, None)];
     assert_eq!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::AlreadyHandled,
         "an ungrouped row is not this group's member"
     );
@@ -660,14 +723,14 @@ async fn a_member_of_another_group_or_conversation_never_flips() {
     let (asst, tools) = contents(&ids);
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
     assert_eq!(
-        task_group::inject_group_results(&w.pool, g, other, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, other, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::AlreadyHandled,
         "a wrong conversation inserts nothing"
     );
     assert!(roles(&w).await.is_empty());
     // positive control
     assert!(matches!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::Injected { .. }
     ));
 }
@@ -692,7 +755,7 @@ async fn outputs_flip_per_member_and_bind_distinct_blobs_to_the_assistant_row_in
     ];
     let bind = vec![sha_a.clone(), sha_b.clone()];
     let InjectOutcome::Injected { assistant_id, .. } =
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools).await.unwrap()
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools, None).await.unwrap()
     else {
         panic!("expected Injected")
     };
@@ -722,7 +785,7 @@ async fn an_output_that_changed_since_the_read_makes_the_whole_group_already_han
     let members = vec![(a, Some(OutputFlip { sha256: &sha_a, bind: true })), (b, Some(OutputFlip { sha256: &sha_b, bind: true }))];
     let bind = vec![sha_a.clone(), sha_b.clone()];
     assert_eq!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools, None).await.unwrap(),
         InjectOutcome::AlreadyHandled
     );
     assert!(roles(&w).await.is_empty());
@@ -742,7 +805,7 @@ async fn nul_bytes_in_the_framed_text_are_scrubbed_like_inject_result() {
     tools[0][0]["content"] = json!("a\u{0}b");
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
     assert!(matches!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::Injected { .. }
     ));
     let text: String = sqlx::query_scalar("SELECT content->0->>'content' FROM message WHERE role = 'tool' ORDER BY id LIMIT 1")
@@ -770,7 +833,7 @@ async fn duplicate_bind_shas_bind_once_and_a_bind_false_member_still_clears_its_
     ];
     let bind = vec![sha_a.clone(), sha_a.clone()]; // not distinct on purpose: the function de-duplicates
     assert!(matches!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &bind, &asst, &tools, None).await.unwrap(),
         InjectOutcome::Injected { .. }
     ));
     let bound: Vec<(String, i32)> = sqlx::query_as("SELECT sha256, ord FROM message_attachment ORDER BY ord")
@@ -794,14 +857,14 @@ async fn a_missing_blob_rolls_back_the_whole_injection() {
     task_group::mark_ready_groups(&w.pool, 20).await.unwrap();
     let (asst, tools) = contents(&ids);
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
-    let err = task_group::inject_group_results(&w.pool, g, w.conv, &members, &["f".repeat(64)], &asst, &tools).await.unwrap_err();
+    let err = task_group::inject_group_results(&w.pool, g, w.conv, &members, &["f".repeat(64)], &asst, &tools, None).await.unwrap_err();
     assert!(err.downcast_ref::<kubeclaw_store::attachment::BlobGone>().is_some(), "{err:#}");
     assert!(roles(&w).await.is_empty());
     assert_eq!(task::get_task(&w.pool, ids[0]).await.unwrap().unwrap().delivery, task::DeliveryStatus::Pending);
     assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "open");
     // positive control
     assert!(matches!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::Injected { .. }
     ));
 }
@@ -815,21 +878,21 @@ async fn shape_mismatches_and_orphaned_members_are_errors_that_write_nothing() {
     let (asst, tools) = contents(&ids);
     let all: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
     // too few tool rows
-    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &asst, &tools[..2]).await.is_err());
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &asst, &tools[..2], None).await.is_err());
     // assistant row with the wrong number of tool_use blocks
     let (short_asst, _) = contents(&ids[..2]);
-    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &short_asst, &tools).await.is_err());
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &short_asst, &tools, None).await.is_err());
     // no members
-    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &[], &[], &asst, &[]).await.is_err());
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &[], &[], &asst, &[], None).await.is_err());
     // a strict subset leaves a pending member behind
     let (sub_asst, sub_tools) = contents(&ids[..2]);
-    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all[..2], &[], &sub_asst, &sub_tools).await.is_err());
+    assert!(task_group::inject_group_results(&w.pool, g, w.conv, &all[..2], &[], &sub_asst, &sub_tools, None).await.is_err());
     assert!(roles(&w).await.is_empty());
     assert_eq!(task::get_task(&w.pool, ids[0]).await.unwrap().unwrap().delivery, task::DeliveryStatus::Pending);
     assert_eq!(task_group::get_group(&w.pool, g).await.unwrap().unwrap().status, "open");
     // positive control
     assert!(matches!(
-        task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &asst, &tools).await.unwrap(),
+        task_group::inject_group_results(&w.pool, g, w.conv, &all, &[], &asst, &tools, None).await.unwrap(),
         InjectOutcome::Injected { .. }
     ));
 }
@@ -846,7 +909,7 @@ async fn an_erase_holding_the_conversation_lock_cannot_deadlock_the_flip() {
     let (pool, conv) = (w.pool.clone(), w.conv);
     let (asst, tools) = contents(&ids);
     let members: Vec<_> = ids.iter().map(|i| (*i, None)).collect();
-    let flip = tokio::spawn(async move { task_group::inject_group_results(&pool, g, conv, &members, &[], &asst, &tools).await });
+    let flip = tokio::spawn(async move { task_group::inject_group_results(&pool, g, conv, &members, &[], &asst, &tools, None).await });
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     assert!(!flip.is_finished(), "the flip waits for the conversation lock instead of taking task locks first");
     // the erase locks the tasks (what would deadlock if the flip already held them), deletes the conversation and commits
@@ -905,7 +968,7 @@ async fn persist_matching_pending_vs_inject_group_results_on_a_shared_blob_does_
     let (pool, conv, sha) = (w.pool.clone(), w.conv, sha_a.clone());
     let inject = tokio::spawn(async move {
         let members = vec![(a, Some(OutputFlip { sha256: &sha, bind: true })), (b, None)];
-        task_group::inject_group_results(&pool, g, conv, &members, &[sha.clone()], &asst, &tools).await
+        task_group::inject_group_results(&pool, g, conv, &members, &[sha.clone()], &asst, &tools, None).await
     });
     wait_blocked(&w.pool, 1).await;
     assert!(!inject.is_finished(), "precondition: the injection holds the conversation FOR SHARE and waits for the task row");
@@ -961,7 +1024,7 @@ async fn group_injection_rows_are_never_retraction_targets() {
     let (asst, tools) = contents(&ids);
     let members = vec![(a, Some(OutputFlip { sha256: &sha_a, bind: true })), (b, None)];
     let InjectOutcome::Injected { .. } =
-        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[sha_a.clone()], &asst, &tools).await.unwrap()
+        task_group::inject_group_results(&w.pool, g, w.conv, &members, &[sha_a.clone()], &asst, &tools, None).await.unwrap()
     else {
         panic!("expected Injected")
     };

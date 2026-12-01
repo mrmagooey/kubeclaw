@@ -191,6 +191,9 @@ crates/coordinator/src/channel/sink.rs restart_recovery
 crates/coordinator/src/server/* restart_recovery
 crates/store/src/turn.rs restart_recovery
 crates/store/migrations/0091_turn.sql restart_recovery
+crates/coordinator/src/turn/resume.rs restart_recovery
+crates/coordinator/src/turn/resume_decide.rs restart_recovery
+crates/store/migrations/0093_turn_resume.sql restart_recovery
 crates/coordinator/src/usage.rs usage_budgets
 crates/coordinator/src/admin/usage_routes.rs usage_budgets
 crates/store/src/usage.rs usage_budgets

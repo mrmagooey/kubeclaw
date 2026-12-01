@@ -685,3 +685,25 @@ pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<Dec
     .fetch_all(pool)
     .await?)
 }
+
+/// A request of a turn that the restart cancelled (`state = 'cancelled'`, `resolution = 'coordinator_restart'`): what a resumed turn
+/// uses to word its dangling calls (docs/specs/2026-12-01-v2-turn-resume.md 10.3). The table keeps no `tool_use` id, so a call is
+/// matched by `tool` name and `arguments_sha256` (the canonical arguments' hash the prompt was raised with).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartCancelled {
+    pub tool: String,
+    pub arguments_sha256: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The turn's requests cancelled with `coordinator_restart`, oldest first.
+pub async fn restart_cancelled_for_turn(pool: &PgPool, turn_id: &str) -> anyhow::Result<Vec<RestartCancelled>> {
+    let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT tool, arguments_sha256, created_at FROM approval_request \
+         WHERE turn_id = $1 AND state = 'cancelled' AND resolution = 'coordinator_restart' ORDER BY created_at, id",
+    )
+    .bind(turn_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(tool, arguments_sha256, created_at)| RestartCancelled { tool, arguments_sha256, created_at }).collect())
+}

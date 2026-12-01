@@ -38,6 +38,7 @@ fn new_turn(w: &World, owner: Uuid) -> NewTurn {
         payload: Some(json!({"text": "hello"})),
         owner,
         lease: LEASE,
+        resume: None,
     }
 }
 
@@ -577,6 +578,14 @@ fn enums_round_trip() {
     assert!(EndReason::parse("nope").is_none());
 }
 
+fn link(id: Uuid) -> TurnLink {
+    TurnLink {
+        id,
+        kind: TurnKind::Inbound,
+        started_via: None,
+    }
+}
+
 #[tokio::test]
 async fn the_user_row_insert_nulls_the_turn_payload_in_its_own_transaction() {
     use kubeclaw_store::conversation::{
@@ -600,12 +609,12 @@ async fn the_user_row_insert_nulls_the_turn_payload_in_its_own_transaction() {
         retained: &[],
     };
     // A turn id with no row changes nothing; the row's payload is still there.
-    append_user_row_for_turn(&w.pool, new_row(), Some(Uuid::new_v4()))
+    append_user_row_for_turn(&w.pool, new_row(), Some(link(Uuid::new_v4())))
         .await
         .unwrap();
     assert!(get(&w.pool, t.id).await.unwrap().unwrap().payload.is_some());
     // The row's own id: message and null land together.
-    let id = append_user_row_for_turn(&w.pool, new_row(), Some(t.id))
+    let id = append_user_row_for_turn(&w.pool, new_row(), Some(link(t.id)))
         .await
         .unwrap();
     assert!(id > 0);

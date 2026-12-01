@@ -19,7 +19,12 @@ pub(super) async fn run_turn_body(
     // When the turn's deadline drops this body (the summary call ends before it).
     deadline: tokio::time::Instant,
     tap: &ActivityTap,
+    // `Some` for a turn resumed after a coordinator restart (docs/specs/2026-12-01-v2-turn-resume.md 10); `None` is every other turn and
+    // leaves each stage below exactly as it was.
+    resume: Option<&resume::ResumeEntry>,
 ) -> anyhow::Result<TurnOutput> {
+    // The input of a CONTINUED resume is already committed (its rows, hooks aside): the stages that would commit it again are skipped.
+    let continuing = resume.filter(|r| r.continues());
     // `send_start` first, before every other fallible step including the
     // quota check right below -- every channel adapter's own `turn_id ->
     // conversation_ref` binding (e.g. `reference/channel-matrix`'s
@@ -44,7 +49,12 @@ pub(super) async fn run_turn_body(
         .send_start(&ctx.turn_id.0, &ctx.conversation_ref)
         .await?;
 
-    let admitted = admit_input(deps, ctx, &attachments).await?;
+    let charge = match resume {
+        None => Charge::Full,
+        Some(r) if r.continues() => Charge::Load,
+        Some(_) => Charge::NoQuota,
+    };
+    let admitted = admit_input(deps, ctx, &attachments, charge).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
     let AdmittedInput { owned_blobs, names, resolved, pending } = admitted;
     // Named, never `let _ =`: the guard must live to the end of this function (declaration order = drop order).
     let _pending = pending;
@@ -62,9 +72,29 @@ pub(super) async fn run_turn_body(
     .await;
     trail.set_presence(guard);
 
+    // Spec 10.2 / 10.3: the state machine over the rows after the input. A dangling call is closed with the resume texts BEFORE the
+    // generic close below would write its own; a stored final reply is sent again with no model call.
+    let tail = match continuing {
+        Some(r) => {
+            let (tail, rows) = resume::load_tail(deps, ctx, r).await?;
+            resume::close_dangling(deps, ctx, &rows, &tail).await?;
+            if let resume::TailState::Reply { row_id } = tail.state {
+                let reply = rows.iter().find(|m| m.id == row_id).ok_or_else(|| anyhow::anyhow!("the stored reply row vanished"))?;
+                close_orphan_tool_uses(deps, ctx).await;
+                return resume::resend_reply(deps, ctx, reply).await;
+            }
+            Some(tail)
+        }
+        None => None,
+    };
     close_orphan_tool_uses(deps, ctx).await;
 
-    let FollowupSeed { guard_authz, seeded_rich } = inject_task_followups(deps, ctx, trail, injections, &group).await?;
+    // A continued turn's injection is committed already (spec 10.1 step 3): nothing is injected, the guard memo is fresh and the
+    // follow-up's seeded result attachments are lost (10.4).
+    let FollowupSeed { guard_authz, seeded_rich } = match continuing {
+        Some(_) => FollowupSeed { guard_authz: hooks::GuardAuthz::default(), seeded_rich: None },
+        None => inject_task_followups(deps, ctx, trail, injections, &group).await?,
+    };
 
     // Step 6: visible tool list.
     let visible_tools = visible_tool_list_with_agent_models(
@@ -93,13 +123,16 @@ pub(super) async fn run_turn_body(
     // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
     // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
     let HookSeed { native_documents, inbound_documents, mut injected_context, mut hook_links, consumed_shas, retained, retained_log } =
-        run_attachment_hooks(deps, ctx, &owned_blobs, &resolved, &names).await?;
+        run_attachment_hooks(deps, ctx, &owned_blobs, &resolved, &names).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
+    // Spec 10.4: a continued turn re-runs the hooks against the stored input, and any text they ask to retain is discarded (never written).
+    let retained = if continuing.is_some() { Vec::new() } else { retained };
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
-    // or a turn with no user text is never first.
+    // or a turn with no user text is never first. A continued turn asks whether any row precedes its stored input.
     let first_turn = match &user_message {
-        Some(_) if ctx.kind != TurnKind::TaskResult => {
-            kubeclaw_store::conversation::has_no_messages(&deps.pool, ctx.conversation).await?
-        }
+        Some(_) if ctx.kind != TurnKind::TaskResult => match continuing.and_then(|r| r.record.user_message_id) {
+            Some(input) => kubeclaw_store::conversation::has_no_messages_before(&deps.pool, ctx.conversation, input).await?,
+            None => kubeclaw_store::conversation::has_no_messages(&deps.pool, ctx.conversation).await?,
+        },
         _ => false,
     };
     let pre_text = match ctx.kind {
@@ -114,13 +147,16 @@ pub(super) async fn run_turn_body(
             hooks::turn_pre_args(ctx.kind, first_turn),
             pre_text,
         )
-        .await?,
+        .await
+        .map_err(|e| resume::entry_error(continuing.is_some(), e))?,
     );
     injected_context.extend(pre_injected);
     hook_links.extend(pre_links);
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
     let current_message_id = match &user_message {
+        // Spec 10.1 step 5: the stored input row stays the current message; nothing is persisted again.
+        Some(_) if continuing.is_some() => continuing.and_then(|r| r.record.user_message_id),
         Some(text) => {
             let id = persist_user_row(deps, ctx, text, &owned_blobs, &names, &retained).await?;
             // D16: one line per stored item, only now that the row exists; never the text
@@ -159,11 +195,19 @@ pub(super) async fn run_turn_body(
     // Pinned once, before this turn's loop appends anything -- see
     // `splice_prompt`'s doc comment for why injected hook context is
     // spliced at this point rather than the end of a growing tail.
-    let hook_mark = ctxw.messages.last().map(|m| m.id).unwrap_or(0);
+    // A continued turn pins it to the last row of its input, not to the newest row (rows of its own earlier iterations follow it).
+    let hook_mark = match continuing.and_then(|r| r.record.input_last_id) {
+        Some(mark) => mark,
+        None => ctxw.messages.last().map(|m| m.id).unwrap_or(0),
+    };
     // Spec 4.1: the reply guards in scope, snapshotted once before the first delta. `Some` = a covered turn: no chunk is sent and
     // no unvetted model text is persisted until the verdict. An Err (manifest load) fails the turn like the other guard phases.
     let reply_plan = hooks::reply_hooks_in_scope(deps, ctx, &guard_authz).await?;
     let covered = reply_plan.is_some();
+    // Spec 10.1 step 4 / R9: a covered (reply-guard) turn is not resumed.
+    if continuing.is_some() && covered {
+        return Err(resume::refused(resume_decide::Outcome::NotResumable));
+    }
     let mut held_rows = held::HeldRows::default();
     // Docs/specs/2026-11-27-v2-channel-output.md O4: what this turn delivers and reports, resolved once. With the default settings and
     // an adapter that declares nothing this is `narrated` with no tool activity: today's behaviour.
@@ -174,7 +218,11 @@ pub(super) async fn run_turn_body(
     // O6: interim text feeds the summary only when the operator's reply ceiling is `narrated`.
     let keep_interim = out_eff.reply == kubeclaw_store::ReplyLevel::Summary && out_eff.reply_ceiling == kubeclaw_store::ReplyLevel::Narrated;
     let mut interim_texts: Vec<String> = Vec::new();
-    let mut calls_so_far: usize = 0;
+    // Spec 10.2: the counters continue from the rows the crashed run left (A assistant rows, C tool calls).
+    let (first_iteration, mut calls_so_far) = match &tail {
+        Some(t) => (t.assistant_rows as usize, t.tool_calls as usize),
+        None => (0, 0),
+    };
 
     // `kubeclaw_rationale` (docs/specs/2026-11-21-v2-tool-call-rationale.md D5) goes into this request-time COPY only: `visible`'s
     // `input_schema` (args validation, pin digests) is never modified. Schemas that cannot take it are skipped, named once per turn.
@@ -234,7 +282,7 @@ pub(super) async fn run_turn_body(
     };
     let mut final_text = String::new();
     let approvals = approval::TurnApprovals::default(); // outlives the iterations: a refusal holds for the whole turn
-    for iteration in 0..MAX_TURN_ITERATIONS {
+    for iteration in first_iteration..MAX_TURN_ITERATIONS {
         // Tool batches are numbered from 1: the iteration that produced the batch (notice positions, 9.2 of the parallel tool calls spec).
         // This is also the T7 `ThinkingDelta.model_call`: exactly one `complete()` per iteration, and a call without thinking
         // (fallback) still consumes its number.
@@ -439,7 +487,19 @@ struct AdmittedInput {
 
 /// Phases 2-5 of `run_turn_body`: disabled-principal check, quota, attachment ownership, blob inlining and the pending-attachment
 /// registration. Every refusal ends the turn before any model call or presence indicator.
-async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[AttachmentRef]) -> anyhow::Result<AdmittedInput> {
+/// What `admit_input` charges. Only a fresh turn pays everything; a resumed turn's fire or input was charged before the restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Charge {
+    /// Every other turn: usage-budget check and `llm_turn` quota.
+    Full,
+    /// A resumed scheduled `pre_input` turn (spec 10.5): the budget check runs, the quota consume is skipped (the fire charged `schedule_fire`).
+    NoQuota,
+    /// A continued resume (spec 10.1 step 2): load-only. No budget check here (the loop's own check before each model call applies) and
+    /// no quota.
+    Load,
+}
+
+async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[AttachmentRef], charge: Charge) -> anyhow::Result<AdmittedInput> {
     // S3-T4: disabled principal. `authorize()` (`kubeclaw_policy::sql`)
     // already denies every grant for a disabled user, but that alone would
     // just leave the model talking with zero visible tools -- the same
@@ -463,25 +523,29 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
     // `llm_turn` quota unit (the quota check below consumes one). A turn whose first model call would be refused is refused here,
     // before the user row is persisted, a task follow-up is consumed or a hook or the prompt build runs, exactly as a quota refusal
     // is (docs/specs/2026-12-01-v2-usage-budgets.md 5.3). The loop checks again before every model call; a failing read fails open.
-    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+    if charge != Charge::Load {
+        crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+    }
 
     // Step 5: quota.
-    match quota::check_and_consume(
-        &deps.pool,
-        &ctx.principal,
-        Some(&ctx.channel_instance),
-        QuotaKind::LlmTurn,
-    )
-    .await?
-    {
-        QuotaDecision::Allow => {}
-        QuotaDecision::Exceeded { retry_after_secs } => {
-            return Err(QuotaExceeded { retry_after_secs }.into());
+    if charge == Charge::Full {
+        match quota::check_and_consume(
+            &deps.pool,
+            &ctx.principal,
+            Some(&ctx.channel_instance),
+            QuotaKind::LlmTurn,
+        )
+        .await?
+        {
+            QuotaDecision::Allow => {}
+            QuotaDecision::Exceeded { retry_after_secs } => {
+                return Err(QuotaExceeded { retry_after_secs }.into());
+            }
+            // fu-11: a distinct error type, not `QuotaExceeded { retry_after_secs:
+            // u64::MAX }` -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc
+            // comment for why that shape must never reach the wire.
+            QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
         }
-        // fu-11: a distinct error type, not `QuotaExceeded { retry_after_secs:
-        // u64::MAX }` -- see `quota::ANONYMOUS_DENIED_MESSAGE`'s own doc
-        // comment for why that shape must never reach the wire.
-        QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
     }
 
     // A5: every attachment this inbound named must belong to THIS channel

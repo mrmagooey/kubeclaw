@@ -610,7 +610,11 @@ pub async fn append_user_row(pool: &PgPool, row: NewUserRow<'_>) -> anyhow::Resu
 /// [`append_user_row`] for a turn that has a durable `turn` row (docs/specs/2026-11-30-v2-durable-turns.md T12): the row's inbound
 /// payload is nulled in the SAME transaction as the insert, so the text is never kept twice. A `turn_id` with no row (or an already
 /// nulled payload) changes nothing.
-pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn_id: Option<uuid::Uuid>) -> anyhow::Result<i64> {
+///
+/// docs/specs/2026-12-01-v2-turn-resume.md section 6 item 2: in the same transaction the turn's `resume` record gets phase `input`,
+/// `input_last_id` and `user_message_id` (the new row), `started_via`, and for an inbound turn the origin fields copied from the row's
+/// own payload (read `FOR UPDATE` just before it is nulled). A turn id with no `running` row records nothing.
+pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: Option<crate::turn::TurnLink>) -> anyhow::Result<i64> {
     let scrubbed;
     let content = if contains_nul(row.content) {
         let mut owned = row.content.clone();
@@ -664,11 +668,116 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn_i
         tombstone_row(&mut tx, row.instance, conv, id).await?;
         audit_retraction(&mut tx, row.instance, format!("conversation:{conv}"), "message_retracted").await?;
     }
-    if let Some(turn) = turn_id {
-        crate::turn::null_payload(&mut *tx, turn).await.context("append_user_row: null the turn payload")?;
+    if let Some(turn) = turn {
+        let mut patch = crate::turn::ResumePatch {
+            phase: Some(crate::turn::ResumePhase::Input),
+            input_last_id: Some(id),
+            user_message_id: Some(id),
+            started_via: turn.started_via.clone(),
+            ..Default::default()
+        };
+        if turn.kind == crate::turn::TurnKind::Inbound {
+            let payload: Option<serde_json::Value> = sqlx::query_scalar("SELECT payload FROM turn WHERE id = $1 FOR UPDATE")
+                .bind(turn.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("append_user_row: read the turn payload")?
+                .flatten();
+            if let Some(p) = payload {
+                let text = |k: &str| p.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                patch.direct = p.get("direct").and_then(|v| v.as_bool());
+                patch.conversation_kind = p.get("conversation_kind").and_then(|v| v.as_i64()).and_then(|v| i32::try_from(v).ok());
+                patch.native_identity = text("native_identity");
+                patch.native_message_id = text("native_message_id");
+                patch.owner_anon_subject = text("owner_anon_subject");
+                patch.weak_sender = text("weak_sender");
+            }
+        }
+        let recorded = crate::turn::merge_resume(&mut *tx, turn.id, &patch).await.context("append_user_row: record the turn resume state")?;
+        if !recorded {
+            // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
+            tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
+        }
+        crate::turn::null_payload(&mut *tx, turn.id).await.context("append_user_row: null the turn payload")?;
     }
     tx.commit().await.context("append_user_row: commit")?;
     Ok(id)
+}
+
+/// One raw `message` row after a turn's input, for resume (docs/specs/2026-12-01-v2-turn-resume.md 10.2): the row as stored, including
+/// `delivered_summary` (summary reply mode) and whether it was retracted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TailMessage {
+    pub id: i64,
+    pub role: Role,
+    pub content: serde_json::Value,
+    pub delivered_summary: Option<String>,
+    pub retracted: bool,
+    /// When the row was stored (resume pairs a dangling call with the approval rows raised after it).
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The raw `message` rows of `conversation` with `id > after_id`, in id order. Not `load_context`: a compaction summary could hide
+/// them. Tool and assistant rows are never retracted; the flag is for completeness.
+pub async fn messages_after(pool: &PgPool, conversation: ConversationId, after_id: i64) -> anyhow::Result<Vec<TailMessage>> {
+    type Row = (i64, String, serde_json::Value, Option<String>, bool, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, role, content, delivered_summary, retracted_at IS NOT NULL, created_at FROM message \
+         WHERE conversation_id = $1 AND id > $2 ORDER BY id",
+    )
+    .bind(conversation.0)
+    .bind(after_id)
+    .fetch_all(pool)
+    .await?;
+    rows.into_iter()
+        .map(|(id, role, content, delivered_summary, retracted, created_at)| {
+            Ok(TailMessage { id, role: Role::from_db_str(&role)?, content, delivered_summary, retracted, created_at })
+        })
+        .collect()
+}
+
+/// What `message` says about one id of a conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageState {
+    /// No such row in that conversation.
+    Absent,
+    /// The row exists and was tombstoned (`retracted_at` set).
+    Retracted,
+    Present,
+}
+
+/// Whether row `id` of `conversation` exists and whether it was retracted.
+pub async fn message_state(pool: &PgPool, conversation: ConversationId, id: i64) -> anyhow::Result<MessageState> {
+    let r: Option<bool> = sqlx::query_scalar("SELECT retracted_at IS NOT NULL FROM message WHERE conversation_id = $1 AND id = $2")
+        .bind(conversation.0)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(match r {
+        None => MessageState::Absent,
+        Some(true) => MessageState::Retracted,
+        Some(false) => MessageState::Present,
+    })
+}
+
+/// Whether the conversation has a `user` row with an id above `id` (the conversation moved on after a turn's input: spec 8.3).
+pub async fn has_user_row_after(pool: &PgPool, conversation: ConversationId, id: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1 AND role = 'user' AND id > $2)",
+    )
+    .bind(conversation.0)
+    .bind(id)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Whether the conversation has NO message row with an id below `id` (`first_turn` of a resumed turn: no message before its input).
+pub async fn has_no_messages_before(pool: &PgPool, conversation: ConversationId, id: i64) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar("SELECT NOT EXISTS (SELECT 1 FROM message WHERE conversation_id = $1 AND id < $2)")
+        .bind(conversation.0)
+        .bind(id)
+        .fetch_one(pool)
+        .await?)
 }
 
 /// Loads what a turn actually prompts with (spec §3): the latest summary

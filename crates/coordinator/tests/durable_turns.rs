@@ -837,6 +837,7 @@ async fn insert_running(pool: &PgPool, owner: Uuid) -> Uuid {
             payload: None,
             owner,
             lease: Duration::from_secs(60),
+            resume: None,
         },
     )
     .await

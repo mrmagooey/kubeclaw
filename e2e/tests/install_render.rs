@@ -91,7 +91,9 @@ fn production_overlay_mounts_a_pvc_for_postgres_not_an_emptydir() {
     // #103 adds emptyDir scratch volumes (/var/run/postgresql, /tmp) for the read-only root; only the `data` volume matters here.
     let pg = deployment_doc(&rendered, "postgres");
     assert!(
-        pg.contains("- name: data\n        persistentVolumeClaim:\n          claimName: postgres-data"),
+        pg.contains(
+            "- name: data\n        persistentVolumeClaim:\n          claimName: postgres-data"
+        ),
         "postgres's data volume is not the PVC in the production render:\n{pg}"
     );
 }
@@ -858,9 +860,17 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
         );
         // kustomize sorts keys, so the readiness probe's explicit failureThreshold renders ahead of httpGet.
         for (kind, lead, probe_path) in [
-            ("readinessProbe", "failureThreshold: 3\n          ", "/readyz"),
+            (
+                "readinessProbe",
+                "failureThreshold: 3\n          ",
+                "/readyz",
+            ),
             ("livenessProbe", "", "/healthz"),
-            ("startupProbe", "failureThreshold: 60\n          ", "/healthz"),
+            (
+                "startupProbe",
+                "failureThreshold: 60\n          ",
+                "/healthz",
+            ),
         ] {
             assert!(
                 coord.contains(&format!(
@@ -869,7 +879,10 @@ fn coordinator_and_broker_probes_use_the_health_endpoints_not_a_tcp_connect() {
                 "{path}: coordinator {kind} is GET {probe_path} on 9001:\n{coord}"
             );
         }
-        assert!(!coord.contains("grpc:"), "{path}: no grpc probe (k8s minimum stays 1.22)");
+        assert!(
+            !coord.contains("grpc:"),
+            "{path}: no grpc probe (k8s minimum stays 1.22)"
+        );
         let broker = deployment_doc(&rendered, "broker");
         assert!(
             !broker.contains("tcpSocket"),
@@ -1497,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("411. **")),
-        "unexpected risk 411: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs)"
+        !doc.lines().any(|l| l.starts_with("421. **")),
+        "unexpected risk 421: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs)"
     );
 }
 
@@ -1537,7 +1550,8 @@ const POSTGRES_DIGEST: &str =
     "postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea";
 
 #[test]
-fn postgres_is_pinned_by_digest_and_only_the_coordinator_and_postgres_clients_may_ingress_on_5432() {
+fn postgres_is_pinned_by_digest_and_only_the_coordinator_and_postgres_clients_may_ingress_on_5432()
+{
     for path in ["deploy/overlays/production", "e2e/manifests"] {
         let rendered = kustomize(path);
         let pg = deployment_doc(&rendered, "postgres");
@@ -1572,7 +1586,10 @@ fn postgres_is_pinned_by_digest_and_only_the_coordinator_and_postgres_clients_ma
 /// The text of the first `securityContext:` block at `indent` spaces inside `doc` (up to the next line at or below that indent).
 fn security_context_at<'a>(doc: &'a str, indent: usize) -> &'a str {
     let marker = format!("\n{}securityContext:\n", " ".repeat(indent));
-    let start = doc.find(&marker).unwrap_or_else(|| panic!("no securityContext at indent {indent}:\n{doc}")) + 1;
+    let start = doc
+        .find(&marker)
+        .unwrap_or_else(|| panic!("no securityContext at indent {indent}:\n{doc}"))
+        + 1;
     let rest = &doc[start..];
     let body_start = rest.find('\n').unwrap() + 1;
     let end = rest[body_start..]
@@ -1598,13 +1615,27 @@ fn assert_hardened(path: &str, name: &str, doc: &str, run_as: &str) {
         format!("runAsGroup: {run_as}"),
         "type: RuntimeDefault".to_string(),
     ] {
-        assert!(pod.contains(&needle), "{path}: {name} pod securityContext lacks `{needle}`:\n{pod}");
+        assert!(
+            pod.contains(&needle),
+            "{path}: {name} pod securityContext lacks `{needle}`:\n{pod}"
+        );
     }
     let ctr = security_context_at(doc, 8);
-    for needle in ["allowPrivilegeEscalation: false", "readOnlyRootFilesystem: true", "drop:\n", "- ALL"] {
-        assert!(ctr.contains(needle), "{path}: {name} container securityContext lacks `{needle}`:\n{ctr}");
+    for needle in [
+        "allowPrivilegeEscalation: false",
+        "readOnlyRootFilesystem: true",
+        "drop:\n",
+        "- ALL",
+    ] {
+        assert!(
+            ctr.contains(needle),
+            "{path}: {name} container securityContext lacks `{needle}`:\n{ctr}"
+        );
     }
-    assert!(!ctr.contains("readOnlyRootFilesystem: false"), "{path}: {name}");
+    assert!(
+        !ctr.contains("readOnlyRootFilesystem: false"),
+        "{path}: {name}"
+    );
 }
 
 #[test]
@@ -1619,10 +1650,16 @@ fn coordinator_broker_and_postgres_carry_a_container_security_context() {
         assert_hardened(path, "postgres", pg, "70");
         // read-only root needs the writable scratch the processes use.
         for (n, d) in [("coordinator", coord), ("broker", broker), ("postgres", pg)] {
-            assert!(d.contains("mountPath: /tmp"), "{path}: {n} needs a /tmp emptyDir");
+            assert!(
+                d.contains("mountPath: /tmp"),
+                "{path}: {n} needs a /tmp emptyDir"
+            );
         }
         assert!(pg.contains("mountPath: /var/run/postgresql"), "{path}");
-        assert!(pg.contains("fsGroup: 70"), "{path}: postgres PVC must be group-writable");
+        assert!(
+            pg.contains("fsGroup: 70"),
+            "{path}: postgres PVC must be group-writable"
+        );
         assert!(coord.contains("fsGroup: 65532") && broker.contains("fsGroup: 65532"));
     }
 }
@@ -1641,7 +1678,10 @@ fn the_broker_port_is_named_http_because_the_listener_is_plain_http() {
             .find(|d| d.contains("\nkind: Service\n") && top_level_name(d) == "broker")
             .expect("broker Service");
         assert!(svc.contains("name: http\n    port: 8443"), "{path}: {svc}");
-        assert!(!rendered.contains("name: https"), "{path}: no port may still be named https");
+        assert!(
+            !rendered.contains("name: https"),
+            "{path}: no port may still be named https"
+        );
     }
 }
 
@@ -1667,20 +1707,30 @@ fn command_lines<'a>(script: &'a str, prefix: &str) -> Vec<&'a str> {
 fn assert_probe_denials_are_gated(probe: &str) -> Result<(), String> {
     let f = shell_fn(probe, "denied_unlabelled");
     if !f.contains("if reach \"coordinator.$NS.svc.cluster.local\" 9002; then") {
-        return Err(format!("denied_unlabelled is not gated on reaching 9002:\n{f}"));
+        return Err(format!(
+            "denied_unlabelled is not gated on reaching 9002:\n{f}"
+        ));
     }
     let calls = command_lines(probe, "denied_unlabelled denied-unlabelled-");
     for n in ["coordinator-9000", "coordinator-9001", "postgres-5432"] {
-        if !calls.iter().any(|l| l.starts_with(&format!("denied_unlabelled denied-unlabelled-{n} "))) {
+        if !calls
+            .iter()
+            .any(|l| l.starts_with(&format!("denied_unlabelled denied-unlabelled-{n} ")))
+        {
             return Err(format!("no denied_unlabelled call for {n}: {calls:?}"));
         }
     }
     // The T1 Job's postgres denial is gated on the 9002 control (there is no control-postgres-5432 since #104).
     let job_line = command_lines(probe, "denied  postgres-5432");
     if job_line.len() != 1 || !job_line[0].contains("control-coordinator-9002") {
-        return Err(format!("T1 postgres denial is not gated on control-coordinator-9002: {job_line:?}"));
+        return Err(format!(
+            "T1 postgres denial is not gated on control-coordinator-9002: {job_line:?}"
+        ));
     }
-    if probe.lines().any(|l| l.trim_start().starts_with("allowed control-postgres-5432")) {
+    if probe
+        .lines()
+        .any(|l| l.trim_start().starts_with("allowed control-postgres-5432"))
+    {
         return Err("control-postgres-5432 must not exist: postgres-ingress admits only the coordinator and postgres-client pods".into());
     }
     Ok(())
@@ -1692,7 +1742,10 @@ fn the_netpol_probe_proves_labelled_allowed_and_unlabelled_denied_on_9000_9001_a
     assert_mentions(
         "deploy/reference/netpol-probe.yaml",
         &probe,
-        &["allowed coordinator-9000 reach", "allowed coordinator-9001 reach"],
+        &[
+            "allowed coordinator-9000 reach",
+            "allowed coordinator-9001 reach",
+        ],
     );
     assert_probe_denials_are_gated(&probe).unwrap();
     // Positive control for the checker itself: removing the gate (the 9002 reach) must be detected.
@@ -1701,9 +1754,15 @@ fn the_netpol_probe_proves_labelled_allowed_and_unlabelled_denied_on_9000_9001_a
         "if true; then",
         1,
     );
-    assert!(assert_probe_denials_are_gated(&ungated).is_err(), "checker accepted a probe with the gate removed");
+    assert!(
+        assert_probe_denials_are_gated(&ungated).is_err(),
+        "checker accepted a probe with the gate removed"
+    );
     // ... and so must gating the T1 postgres denial on a nonexistent postgres control.
-    let wrong = probe.replace("denied  postgres-5432    control-coordinator-9002", "denied  postgres-5432    control-postgres-5432   ");
+    let wrong = probe.replace(
+        "denied  postgres-5432    control-coordinator-9002",
+        "denied  postgres-5432    control-postgres-5432   ",
+    );
     assert!(assert_probe_denials_are_gated(&wrong).is_err());
 }
 
@@ -1733,7 +1792,9 @@ fn docs_install_documents_the_9000_9001_label_rule_and_the_changelog_records_it(
 // under e2e/target (git-ignored) that composes it over the production overlay, with relative paths as kustomize requires.
 
 fn render_metrics_overlay(name: &str, components: &[&str]) -> String {
-    let dir = repo_root().join("e2e/target").join(format!("render-{name}-{}", std::process::id()));
+    let dir = repo_root()
+        .join("e2e/target")
+        .join(format!("render-{name}-{}", std::process::id()));
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
     let mut k = String::from("resources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
@@ -1768,9 +1829,14 @@ fn assert_metrics_policy_single_peer(rendered: &str) {
 
 fn assert_metrics_policy_for(rendered: &str, policy: &str, app: &str, port: u16) {
     let docs = render_docs(rendered);
-    let np = doc_of(&docs, "NetworkPolicy", policy).unwrap_or_else(|| panic!("{policy} missing: {rendered}"));
+    let np = doc_of(&docs, "NetworkPolicy", policy)
+        .unwrap_or_else(|| panic!("{policy} missing: {rendered}"));
     let v: policy_lines::Policy = policy_lines::parse(np);
-    assert_eq!(np.matches("- from:").count(), 1, "exactly one `- from:` in the policy: {np}");
+    assert_eq!(
+        np.matches("- from:").count(),
+        1,
+        "exactly one `- from:` in the policy: {np}"
+    );
     assert_eq!(v.from_peers, 1, "exactly one from peer: {np}");
     assert!(v.peer_has_both, "the one peer carries both selectors: {np}");
     assert!(np.contains(&format!("app: {app}\n")), "{np}");
@@ -1811,7 +1877,9 @@ mod policy_lines {
             }
         }
         let has = |p: &Vec<&str>, key: &str| {
-            let i = p.iter().position(|l| l.trim_start_matches(['-', ' ']) == key);
+            let i = p
+                .iter()
+                .position(|l| l.trim_start_matches(['-', ' ']) == key);
             i.map(|i| {
                 p[i + 1..]
                     .iter()
@@ -1834,7 +1902,10 @@ fn base_alone_exposes_no_metrics_port() {
     let rendered = kustomize("deploy/overlays/production");
     assert!(!rendered.contains("9004"), "base must not mention 9004");
     assert!(!rendered.contains("9005"), "base must not mention 9005");
-    assert!(!rendered.contains("KUBECLAW_BROKER_METRICS_BIND"), "{rendered}");
+    assert!(
+        !rendered.contains("KUBECLAW_BROKER_METRICS_BIND"),
+        "{rendered}"
+    );
     assert!(!rendered.contains("KUBECLAW_METRICS_BIND"), "{rendered}");
     let docs = render_docs(&rendered);
     assert!(doc_of(&docs, "NetworkPolicy", "coordinator-metrics-ingress").is_none());
@@ -1877,14 +1948,26 @@ fn assert_broker_metrics(rendered: &str) {
     assert_metrics_policy_for(rendered, "broker-metrics-ingress", "broker", 9005);
     let docs = render_docs(rendered);
     let dep = doc_of(&docs, "Deployment", "broker").expect("broker");
-    assert!(dep.contains("- name: KUBECLAW_BROKER_METRICS_BIND\n          value: 0.0.0.0:9005"), "{dep}");
-    assert!(dep.contains("- containerPort: 9005\n          name: metrics\n          protocol: TCP"), "{dep}");
+    assert!(
+        dep.contains("- name: KUBECLAW_BROKER_METRICS_BIND\n          value: 0.0.0.0:9005"),
+        "{dep}"
+    );
+    assert!(
+        dep.contains("- containerPort: 9005\n          name: metrics\n          protocol: TCP"),
+        "{dep}"
+    );
     for p in ["8443", "8444"] {
         assert!(dep.contains(&format!("containerPort: {p}")), "{p}: {dep}");
     }
-    assert!(!dep.contains("9004"), "the broker does not get the coordinator's port: {dep}");
+    assert!(
+        !dep.contains("9004"),
+        "the broker does not get the coordinator's port: {dep}"
+    );
     let ingress = doc_of(&docs, "NetworkPolicy", "broker-ingress").expect("broker-ingress");
-    assert!(!ingress.contains("9005"), "broker-ingress is not patched: {ingress}");
+    assert!(
+        !ingress.contains("9005"),
+        "broker-ingress is not patched: {ingress}"
+    );
     for d in docs.iter().filter(|d| d.contains("9005")) {
         assert!(
             d.contains("name: broker-metrics-ingress\n") || d.contains("name: broker\n"),
@@ -1898,9 +1981,15 @@ fn metrics_component_composes_with_single_namespace_without_touching_its_policy(
     let rendered = render_metrics_overlay("metrics-single-ns", &["metrics", "single-namespace"]);
     assert_metrics_policy_single_peer(&rendered);
     let docs = render_docs(&rendered);
-    assert!(!rendered.contains("\nkind: ClusterRole\n"), "single-namespace still applies");
+    assert!(
+        !rendered.contains("\nkind: ClusterRole\n"),
+        "single-namespace still applies"
+    );
     let coord = doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("coordinator-egress");
-    assert!(!coord.contains("kubeclaw.io/capability-namespace"), "{coord}");
+    assert!(
+        !coord.contains("kubeclaw.io/capability-namespace"),
+        "{coord}"
+    );
     assert_broker_metrics(&rendered);
 }
 
@@ -1908,10 +1997,14 @@ fn metrics_component_composes_with_single_namespace_without_touching_its_policy(
 
 /// Like `render_metrics_overlay`, plus a `namespace:` so the Role and binding are namespaced as they are when an overlay includes the component.
 fn render_warm_overlay(name: &str, components: &[&str]) -> String {
-    let dir = repo_root().join("e2e/target").join(format!("render-{name}-{}", std::process::id()));
+    let dir = repo_root()
+        .join("e2e/target")
+        .join(format!("render-{name}-{}", std::process::id()));
     let _cleanup = RemoveDir(dir.clone());
     std::fs::create_dir_all(&dir).expect("fixture dir");
-    let mut k = String::from("namespace: warm-ns\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
+    let mut k = String::from(
+        "namespace: warm-ns\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n",
+    );
     for c in components {
         k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
     }
@@ -1920,7 +2013,8 @@ fn render_warm_overlay(name: &str, components: &[&str]) -> String {
 }
 
 #[test]
-fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace() {
+fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace(
+) {
     for (name, components) in [
         ("warm", vec!["warm-sandboxes"]),
         ("warm-single-ns", vec!["warm-sandboxes", "single-namespace"]),
@@ -1928,20 +2022,46 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
         let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
         let rendered = render_warm_overlay(name, &components);
         let docs = render_docs(&rendered);
-        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-warm-sandboxes").expect("the warm Role");
+        let role =
+            doc_of(&docs, "Role", "kubeclaw-coordinator-warm-sandboxes").expect("the warm Role");
         assert!(role.contains("namespace: warm-ns"), "{role}");
-        for needle in ["- pods\n", "- pods/exec\n", "- create\n", "- delete\n", "- get"] {
+        for needle in [
+            "- pods\n",
+            "- pods/exec\n",
+            "- create\n",
+            "- delete\n",
+            "- get",
+        ] {
             assert!(role.contains(needle), "role lacks {needle:?}: {role}");
         }
-        assert!(!role.contains("secrets") && !role.contains("'*'") && !role.contains("- '*'"), "{role}");
-        let binding = doc_of(&docs, "RoleBinding", "kubeclaw-coordinator-warm-sandboxes").expect("the warm RoleBinding");
-        assert!(binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"), "{binding}");
+        assert!(
+            !role.contains("secrets") && !role.contains("'*'") && !role.contains("- '*'"),
+            "{role}"
+        );
+        let binding = doc_of(&docs, "RoleBinding", "kubeclaw-coordinator-warm-sandboxes")
+            .expect("the warm RoleBinding");
+        assert!(
+            binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"),
+            "{binding}"
+        );
         // The component adds the Role and the binding and nothing else, and the default render has neither.
-        assert_eq!(rendered.matches("kubeclaw-coordinator-warm-sandboxes").count(), 3, "Role + RoleBinding names and roleRef");
-        assert!(!base.contains("warm-sandboxes"), "a render without the component carries no warm RBAC");
+        assert_eq!(
+            rendered
+                .matches("kubeclaw-coordinator-warm-sandboxes")
+                .count(),
+            3,
+            "Role + RoleBinding names and roleRef"
+        );
+        assert!(
+            !base.contains("warm-sandboxes"),
+            "a render without the component carries no warm RBAC"
+        );
         assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
         if components.contains(&"single-namespace") {
-            assert!(!rendered.contains("\nkind: ClusterRole\n"), "the component must not bring cluster-scoped RBAC");
+            assert!(
+                !rendered.contains("\nkind: ClusterRole\n"),
+                "the component must not bring cluster-scoped RBAC"
+            );
         }
     }
 }
@@ -1949,7 +2069,8 @@ fn warm_sandboxes_component_adds_exactly_one_namespaced_role_and_binding_with_an
 // ---- v2 managed volumes: the opt-in RBAC component (deploy/components/managed-volumes) ----
 
 #[test]
-fn managed_volumes_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace() {
+fn managed_volumes_component_adds_exactly_one_namespaced_role_and_binding_with_and_without_single_namespace(
+) {
     for (name, components) in [
         ("vol", vec!["managed-volumes"]),
         ("vol-single-ns", vec!["managed-volumes", "single-namespace"]),
@@ -1957,21 +2078,55 @@ fn managed_volumes_component_adds_exactly_one_namespaced_role_and_binding_with_a
         let base = render_warm_overlay(&format!("{name}-base"), &components[1..]);
         let rendered = render_warm_overlay(name, &components);
         let docs = render_docs(&rendered);
-        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-managed-volumes").expect("the managed-volumes Role");
+        let role = doc_of(&docs, "Role", "kubeclaw-coordinator-managed-volumes")
+            .expect("the managed-volumes Role");
         assert!(role.contains("namespace: warm-ns"), "{role}");
-        for needle in ["- persistentvolumeclaims\n", "- create\n", "- delete", "- get\n", "- list\n"] {
+        for needle in [
+            "- persistentvolumeclaims\n",
+            "- create\n",
+            "- delete",
+            "- get\n",
+            "- list\n",
+        ] {
             assert!(role.contains(needle), "role lacks {needle:?}: {role}");
         }
-        for forbidden in ["secrets", "pods", "- '*'", "- patch", "- update", "- watch", "persistentvolumes\n"] {
-            assert!(!role.contains(forbidden), "role must not carry {forbidden:?}: {role}");
+        for forbidden in [
+            "secrets",
+            "pods",
+            "- '*'",
+            "- patch",
+            "- update",
+            "- watch",
+            "persistentvolumes\n",
+        ] {
+            assert!(
+                !role.contains(forbidden),
+                "role must not carry {forbidden:?}: {role}"
+            );
         }
-        let binding = doc_of(&docs, "RoleBinding", "kubeclaw-coordinator-managed-volumes").expect("the managed-volumes RoleBinding");
-        assert!(binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"), "{binding}");
-        assert_eq!(rendered.matches("kubeclaw-coordinator-managed-volumes").count(), 3, "Role + RoleBinding names and roleRef");
-        assert!(!base.contains("managed-volumes"), "a render without the component carries no PVC RBAC");
+        let binding = doc_of(&docs, "RoleBinding", "kubeclaw-coordinator-managed-volumes")
+            .expect("the managed-volumes RoleBinding");
+        assert!(
+            binding.contains("name: coordinator\n") && binding.contains("namespace: warm-ns"),
+            "{binding}"
+        );
+        assert_eq!(
+            rendered
+                .matches("kubeclaw-coordinator-managed-volumes")
+                .count(),
+            3,
+            "Role + RoleBinding names and roleRef"
+        );
+        assert!(
+            !base.contains("managed-volumes"),
+            "a render without the component carries no PVC RBAC"
+        );
         assert_eq!(render_docs(&rendered).len(), render_docs(&base).len() + 2);
         if components.contains(&"single-namespace") {
-            assert!(!rendered.contains("\nkind: ClusterRole\n"), "the component must not bring cluster-scoped RBAC");
+            assert!(
+                !rendered.contains("\nkind: ClusterRole\n"),
+                "the component must not bring cluster-scoped RBAC"
+            );
         }
     }
 }
@@ -1998,7 +2153,9 @@ fn render_custom_overlay_with(name: &str, text: &str, extra: &[(&str, &str)]) ->
 }
 
 fn production_plus(name: &str, components: &[&str]) -> String {
-    let mut k = String::from("namespace: pg-ns\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n");
+    let mut k = String::from(
+        "namespace: pg-ns\nresources:\n  - ../../../deploy/overlays/production\ncomponents:\n",
+    );
     for c in components {
         k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
     }
@@ -2008,14 +2165,22 @@ fn production_plus(name: &str, components: &[&str]) -> String {
 /// The `image:` value of the first container in `doc`.
 fn image_of(doc: &str) -> String {
     doc.lines()
-        .find_map(|l| l.trim().strip_prefix("image: ").map(|s| s.trim_start_matches("- ").to_string()))
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("image: ")
+                .map(|s| s.trim_start_matches("- ").to_string())
+        })
         .unwrap_or_else(|| panic!("no image in {doc}"))
 }
 
 #[test]
 fn the_postgres_deployment_is_replaced_by_recreate_in_every_overlay() {
     // One replica on a ReadWriteOnce volume: a surge pod could never start against the same data directory.
-    for overlay in ["deploy/overlays/production", "e2e/manifests", "deploy/overlays/single-namespace"] {
+    for overlay in [
+        "deploy/overlays/production",
+        "e2e/manifests",
+        "deploy/overlays/single-namespace",
+    ] {
         let rendered = kustomize(overlay);
         let doc = deployment_doc(&rendered, "postgres");
         assert!(
@@ -2038,7 +2203,10 @@ fn postgres_backup_is_opt_in_base_and_production_render_none_of_it() {
         let rendered = kustomize(overlay);
         assert!(!rendered.contains("kind: CronJob"), "{overlay}");
         for needle in ["postgres-backup", "postgres-maintenance-egress"] {
-            assert!(!rendered.contains(needle), "{overlay} must not render {needle}");
+            assert!(
+                !rendered.contains(needle),
+                "{overlay} must not render {needle}"
+            );
         }
     }
 }
@@ -2048,10 +2216,17 @@ fn postgres_backup_component_adds_exactly_its_four_objects_with_the_specified_ha
     let plain = production_plus("pgb-base", &[]);
     let rendered = production_plus("pgb", &["postgres-backup"]);
     let docs = render_docs(&rendered);
-    assert_eq!(docs.len(), render_docs(&plain).len() + 4, "exactly four added objects");
+    assert_eq!(
+        docs.len(),
+        render_docs(&plain).len() + 4,
+        "exactly four added objects"
+    );
     for (kind, name) in BACKUP_OBJECTS {
         let d = doc_of(&docs, kind, name).unwrap_or_else(|| panic!("{kind} {name} missing"));
-        assert!(d.contains("\n  namespace: pg-ns"), "{kind} {name} takes the overlay's namespace:\n{d}");
+        assert!(
+            d.contains("\n  namespace: pg-ns"),
+            "{kind} {name} takes the overlay's namespace:\n{d}"
+        );
     }
 
     // The CronJob.
@@ -2087,60 +2262,116 @@ fn postgres_backup_component_adds_exactly_its_four_objects_with_the_specified_ha
     ] {
         assert!(format!("{cj}\n").contains(needle), "CronJob lacks {needle:?}:\n{cj}");
     }
-    assert!(!cj.contains("dnsConfig") && !cj.contains("dnsPolicy"), "the pod must not override DNS:\n{cj}");
-    for var in ["PGPASSWORD", "PGUSER", "PGDATABASE", "PGPORT", "HOME", "BACKUP_DIR", "BACKUP_KEEP"] {
-        assert!(cj.contains(&format!("- name: {var}\n")), "env {var} missing:\n{cj}");
+    assert!(
+        !cj.contains("dnsConfig") && !cj.contains("dnsPolicy"),
+        "the pod must not override DNS:\n{cj}"
+    );
+    for var in [
+        "PGPASSWORD",
+        "PGUSER",
+        "PGDATABASE",
+        "PGPORT",
+        "HOME",
+        "BACKUP_DIR",
+        "BACKUP_KEEP",
+    ] {
+        assert!(
+            cj.contains(&format!("- name: {var}\n")),
+            "env {var} missing:\n{cj}"
+        );
     }
-    for (var, value) in [("HOME", "/tmp"), ("PGUSER", "kubeclaw"), ("PGDATABASE", "kubeclaw"), ("BACKUP_DIR", "/backup")] {
+    for (var, value) in [
+        ("HOME", "/tmp"),
+        ("PGUSER", "kubeclaw"),
+        ("PGDATABASE", "kubeclaw"),
+        ("BACKUP_DIR", "/backup"),
+    ] {
         assert!(
             cj.contains(&format!("- name: {var}\n              value: {value}\n")),
             "env {var} must be {value}:\n{cj}"
         );
     }
     assert!(
-        cj.contains("\n          - emptyDir: {}\n            name: tmp\n") || cj.contains("\n          - name: tmp\n            emptyDir: {}\n"),
+        cj.contains("\n          - emptyDir: {}\n            name: tmp\n")
+            || cj.contains("\n          - name: tmp\n            emptyDir: {}\n"),
         "the /tmp volume must be an emptyDir:\n{cj}"
     );
     // The test-only knobs of backup.sh are never set by a manifest (a stale BACKUP_TIMESTAMP would misorder the dumps).
     // (The scripts ConfigMap legitimately mentions them in its comments.)
     for d in docs.iter().filter(|d| !d.contains("\nkind: ConfigMap\n")) {
         assert!(
-            !d.contains("BACKUP_TIMESTAMP") && !d.contains("BACKUP_TEST_MODE") && !d.contains("RESTORE_SKIP_PRECHECK"),
+            !d.contains("BACKUP_TIMESTAMP")
+                && !d.contains("BACKUP_TEST_MODE")
+                && !d.contains("RESTORE_SKIP_PRECHECK"),
             "no manifest may set the test-only backup variables:\n{d}"
         );
     }
     let restore = read_doc("deploy/reference/postgres-restore-job.yaml");
     assert!(
-        !restore.contains("BACKUP_TIMESTAMP") && !restore.contains("BACKUP_TEST_MODE") && !restore.contains("RESTORE_SKIP_PRECHECK"),
+        !restore.contains("BACKUP_TIMESTAMP")
+            && !restore.contains("BACKUP_TEST_MODE")
+            && !restore.contains("RESTORE_SKIP_PRECHECK"),
         "the restore Job must not set the test-only variables"
     );
-    assert!(!cj.contains("PGHOST"), "PGHOST must stay unset so the script defaults it from POSTGRES_SERVICE_HOST");
-    assert!(cj.contains("key: password\n") && cj.contains("name: postgres-credentials\n"), "{cj}");
+    assert!(
+        !cj.contains("PGHOST"),
+        "PGHOST must stay unset so the script defaults it from POSTGRES_SERVICE_HOST"
+    );
+    assert!(
+        cj.contains("key: password\n") && cj.contains("name: postgres-credentials\n"),
+        "{cj}"
+    );
     // Same image as the database, byte for byte (pg_dump must not be older than the server).
-    assert_eq!(image_of(cj), image_of(deployment_doc(&rendered, "postgres")), "backup image must equal the postgres image");
+    assert_eq!(
+        image_of(cj),
+        image_of(deployment_doc(&rendered, "postgres")),
+        "backup image must equal the postgres image"
+    );
 
     // The scripts ConfigMap: fixed name, both scripts.
     let cm = doc_of(&docs, "ConfigMap", "postgres-backup-scripts").unwrap();
-    assert!(cm.contains("\n  backup.sh: |\n") && cm.contains("\n  restore.sh: |\n"), "{cm}");
-    assert!(top_level_name(cm) == "postgres-backup-scripts", "no hash suffix: {cm}");
+    assert!(
+        cm.contains("\n  backup.sh: |\n") && cm.contains("\n  restore.sh: |\n"),
+        "{cm}"
+    );
+    assert!(
+        top_level_name(cm) == "postgres-backup-scripts",
+        "no hash suffix: {cm}"
+    );
 
     // The claim.
     let pvc = doc_of(&docs, "PersistentVolumeClaim", "postgres-backup").unwrap();
     let pvc = format!("{pvc}\n");
-    assert!(pvc.contains("- ReadWriteOnce\n") && pvc.contains("storage: 20Gi\n"), "{pvc}");
+    assert!(
+        pvc.contains("- ReadWriteOnce\n") && pvc.contains("storage: 20Gi\n"),
+        "{pvc}"
+    );
 
     // The policy: one egress rule, one peer, one port, Egress only.
     let np = doc_of(&docs, "NetworkPolicy", "postgres-maintenance-egress").unwrap();
     assert_eq!(rules(np, "egress").len(), 1, "{np}");
     let rule = &rules(np, "egress")[0];
     assert_eq!(rule.matches("podSelector:").count(), 1, "{rule}");
-    assert_eq!(rule.matches("namespaceSelector").count() + rule.matches("ipBlock").count(), 0, "{rule}");
+    assert_eq!(
+        rule.matches("namespaceSelector").count() + rule.matches("ipBlock").count(),
+        0,
+        "{rule}"
+    );
     assert!(rule.contains("app: postgres\n"), "{rule}");
     assert_eq!(rule.matches("port:").count(), 1, "{rule}");
-    assert!(rule.contains("port: 5432\n") && rule.contains("protocol: TCP\n"), "{rule}");
+    assert!(
+        rule.contains("port: 5432\n") && rule.contains("protocol: TCP\n"),
+        "{rule}"
+    );
     let np = format!("{np}\n");
-    assert!(np.contains("\n  policyTypes:\n  - Egress\n") && !np.contains("- Ingress"), "{np}");
-    assert!(np.contains("kubeclaw.io/postgres-maintenance: \"true\"\n"), "{np}");
+    assert!(
+        np.contains("\n  policyTypes:\n  - Egress\n") && !np.contains("- Ingress"),
+        "{np}"
+    );
+    assert!(
+        np.contains("kubeclaw.io/postgres-maintenance: \"true\"\n"),
+        "{np}"
+    );
 }
 
 #[test]
@@ -2149,12 +2380,22 @@ fn postgres_backup_component_composes_with_single_namespace_and_keeps_its_policy
     let rendered = production_plus("pgb-single-ns", &["postgres-backup", "single-namespace"]);
     let docs = render_docs(&rendered);
     for (kind, name) in BACKUP_OBJECTS {
-        assert!(doc_of(&docs, kind, name).is_some(), "{kind} {name} missing under single-namespace");
+        assert!(
+            doc_of(&docs, kind, name).is_some(),
+            "{kind} {name} missing under single-namespace"
+        );
     }
-    assert!(!rendered.contains("\nkind: ClusterRole\n"), "single-namespace still applies");
+    assert!(
+        !rendered.contains("\nkind: ClusterRole\n"),
+        "single-namespace still applies"
+    );
     assert_eq!(
         doc_of(&docs, "NetworkPolicy", "postgres-maintenance-egress"),
-        doc_of(&render_docs(&alone), "NetworkPolicy", "postgres-maintenance-egress"),
+        doc_of(
+            &render_docs(&alone),
+            "NetworkPolicy",
+            "postgres-maintenance-egress"
+        ),
         "single-namespace must not change the maintenance policy"
     );
 }
@@ -2180,17 +2421,26 @@ fn the_postgres_backup_manifests_keep_their_field_types_under_a_yaml_1_2_parser(
     // The e2e test reads the restore Job with serde_yaml (YAML 1.2) and re-serialises it as JSON for kubectl apply. `0444` is an
     // octal integer only to kubectl (YAML 1.1); serde_yaml makes it a string, and the apiserver rejects that. The manifests
     // therefore write defaultMode in decimal (292 = 0444), which means the same under every parser.
-    for rel in ["deploy/reference/postgres-restore-job.yaml", "deploy/components/postgres-backup/cronjob.yaml"] {
-        let v: serde_json::Value = serde_yaml::from_str(&read_doc(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    for rel in [
+        "deploy/reference/postgres-restore-job.yaml",
+        "deploy/components/postgres-backup/cronjob.yaml",
+    ] {
+        let v: serde_json::Value =
+            serde_yaml::from_str(&read_doc(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
         support::check_k8s_field_types(&v).unwrap_or_else(|e| panic!("{rel}: {e:#}"));
         let mut modes = Vec::new();
         default_modes(&v, &mut modes);
-        assert_eq!(modes, vec![serde_json::json!(292)], "{rel}: the one defaultMode must be the integer 292");
+        assert_eq!(
+            modes,
+            vec![serde_json::json!(292)],
+            "{rel}: the one defaultMode must be the integer 292"
+        );
         // And in the JSON the e2e test sends to kubectl.
         let json = serde_json::to_string(&v).unwrap();
         assert!(json.contains("\"defaultMode\":292"), "{rel}: {json}");
     }
-    let job: serde_json::Value = serde_yaml::from_str(&read_doc("deploy/reference/postgres-restore-job.yaml")).unwrap();
+    let job: serde_json::Value =
+        serde_yaml::from_str(&read_doc("deploy/reference/postgres-restore-job.yaml")).unwrap();
     let pod = &job["spec"]["template"]["spec"];
     assert_eq!(job["spec"]["backoffLimit"], 0);
     assert_eq!(job["spec"]["activeDeadlineSeconds"], 3600);
@@ -2204,7 +2454,9 @@ fn the_postgres_backup_manifests_keep_their_field_types_under_a_yaml_1_2_parser(
         }
     }
     // The checker itself: an unquoted 0444 must be caught, whatever serde_yaml turns it into.
-    let bad: serde_json::Value = serde_yaml::from_str("spec:\n  volumes:\n    - configMap:\n        defaultMode: 0444\n").unwrap();
+    let bad: serde_json::Value =
+        serde_yaml::from_str("spec:\n  volumes:\n    - configMap:\n        defaultMode: 0444\n")
+            .unwrap();
     assert!(
         support::check_k8s_field_types(&bad).is_err(),
         "serde_yaml reads 0444 as {}: the checker must reject it",
@@ -2225,10 +2477,20 @@ fn the_restore_job_reference_matches_the_backup_component() {
     let cdocs = render_docs(&comp);
     let cj = doc_of(&cdocs, "CronJob", "postgres-backup").unwrap();
     let pg_image = image_of(deployment_doc(&kustomize("deploy/base"), "postgres"));
-    assert_eq!(image_of(&rendered), pg_image, "restore image must equal the postgres image");
+    assert_eq!(
+        image_of(&rendered),
+        pg_image,
+        "restore image must equal the postgres image"
+    );
     assert!(job.contains("command: [\"/bin/sh\", \"/scripts/restore.sh\"]"));
-    assert!(rendered.contains("\nkind: Job\n") && rendered.contains("\n  name: postgres-restore\n"), "{rendered}");
-    assert!(!rendered.contains("namespace:") && !rendered.contains("ttlSecondsAfterFinished"), "{rendered}");
+    assert!(
+        rendered.contains("\nkind: Job\n") && rendered.contains("\n  name: postgres-restore\n"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("namespace:") && !rendered.contains("ttlSecondsAfterFinished"),
+        "{rendered}"
+    );
     for needle in [
         "\n  backoffLimit: 0\n",
         "\n  activeDeadlineSeconds: 3600\n",
@@ -2243,7 +2505,10 @@ fn the_restore_job_reference_matches_the_backup_component() {
         "\n        - name: BACKUP_FILE\n          value: CHANGEME\n",
         "        - /bin/sh\n        - /scripts/restore.sh\n",
     ] {
-        assert!(rendered.contains(needle), "restore Job lacks {needle:?}:\n{rendered}");
+        assert!(
+            rendered.contains(needle),
+            "restore Job lacks {needle:?}:\n{rendered}"
+        );
     }
     assert!(!rendered.contains("dnsConfig") && !rendered.contains("dnsPolicy"));
     // Pod hardening is the CronJob's, line for line.
@@ -2256,7 +2521,10 @@ fn the_restore_job_reference_matches_the_backup_component() {
         "allowPrivilegeEscalation: false",
         "readOnlyRootFilesystem: true",
     ] {
-        assert!(cj.contains(field) && rendered.contains(field), "{field} must be on both");
+        assert!(
+            cj.contains(field) && rendered.contains(field),
+            "{field} must be on both"
+        );
     }
 }
 
@@ -2313,20 +2581,47 @@ fn an_external_postgres_overlay_deletes_every_bundled_postgres_object_and_keeps_
         ("NetworkPolicy", "postgres-ingress"),
         ("NetworkPolicy", "postgres-egress"),
     ] {
-        assert!(doc_of(&docs, kind, name).is_none(), "{kind} {name} must be deleted");
+        assert!(
+            doc_of(&docs, kind, name).is_none(),
+            "{kind} {name} must be deleted"
+        );
     }
     for name in ["coordinator", "broker"] {
-        assert!(doc_of(&docs, "Deployment", name).is_some(), "Deployment {name} must remain");
+        assert!(
+            doc_of(&docs, "Deployment", name).is_some(),
+            "Deployment {name} must remain"
+        );
     }
-    assert!(!rendered.contains("claimName: postgres-data"), "no dangling reference to the deleted claim");
+    assert!(
+        !rendered.contains("claimName: postgres-data"),
+        "no dangling reference to the deleted claim"
+    );
     // The coordinator still reads its database URL from the operator's Secret.
-    assert!(rendered.contains("name: postgres-credentials"), "{rendered}");
+    assert!(
+        rendered.contains("name: postgres-credentials"),
+        "{rendered}"
+    );
     // Rule 0 of coordinator-egress now names the server's address, not the bundled pods, and the other rules are untouched.
     let egress = doc_of(&docs, "NetworkPolicy", "coordinator-egress").expect("coordinator-egress");
-    let first_rule = egress.split("  egress:\n").nth(1).expect("egress rules").split("\n  - ").next().unwrap_or("");
-    assert!(first_rule.contains("cidr: 192.0.2.10/32"), "rule 0 must be the ipBlock:\n{egress}");
-    assert!(!first_rule.contains("app: postgres"), "rule 0 must no longer select the bundled pods:\n{egress}");
-    assert!(egress.contains("port: 5432"), "the port stays 5432:\n{egress}");
+    let first_rule = egress
+        .split("  egress:\n")
+        .nth(1)
+        .expect("egress rules")
+        .split("\n  - ")
+        .next()
+        .unwrap_or("");
+    assert!(
+        first_rule.contains("cidr: 192.0.2.10/32"),
+        "rule 0 must be the ipBlock:\n{egress}"
+    );
+    assert!(
+        !first_rule.contains("app: postgres"),
+        "rule 0 must no longer select the bundled pods:\n{egress}"
+    );
+    assert!(
+        egress.contains("port: 5432"),
+        "the port stays 5432:\n{egress}"
+    );
 }
 
 // ---- v2 self-host quick start (docs/specs/2026-12-01-v2-selfhost-first-run.md Q8; deploy/overlays/quickstart) ----
@@ -2375,15 +2670,25 @@ fn quickstart_catalog_json(rendered: &str) -> serde_json::Value {
 }
 
 #[test]
-fn quickstart_overlay_renders_in_both_modes_and_leaves_no_registry_placeholder_once_images_are_set() {
+fn quickstart_overlay_renders_in_both_modes_and_leaves_no_registry_placeholder_once_images_are_set()
+{
     for mode in ["demo", "real"] {
         let bare = quickstart_render(mode, false);
         // Positive control: without the images the placeholders ARE there, so the absence below is not vacuous.
-        assert!(bare.contains("REGISTRY/kubeclaw-broker:CHANGEME"), "{mode}: bare render lacks the broker placeholder");
-        assert!(bare.contains("REGISTRY/channel-http:CHANGEME"), "{mode}: bare render lacks the channel placeholder");
+        assert!(
+            bare.contains("REGISTRY/kubeclaw-broker:CHANGEME"),
+            "{mode}: bare render lacks the broker placeholder"
+        );
+        assert!(
+            bare.contains("REGISTRY/channel-http:CHANGEME"),
+            "{mode}: bare render lacks the channel placeholder"
+        );
         let rendered = quickstart_render(mode, true);
         for needle in ["REGISTRY/", "CHANGEME", ":e2e"] {
-            assert!(!rendered.contains(needle), "{mode}: {needle:?} remains after images are set:\n{rendered}");
+            assert!(
+                !rendered.contains(needle),
+                "{mode}: {needle:?} remains after images are set:\n{rendered}"
+            );
         }
         let docs = render_docs(&rendered);
         let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
@@ -2393,8 +2698,14 @@ fn quickstart_overlay_renders_in_both_modes_and_leaves_no_registry_placeholder_o
             coord.contains("name: KUBECLAW_WORKSPACE_INIT_IMAGE\n          value: kubeclaw-coordinator:qs-test"),
             "{mode}: init image not rewritten:\n{coord}"
         );
-        assert_eq!(image_of(doc_of(&docs, "Deployment", "broker").expect("broker")), "kubeclaw-broker:qs-test");
-        assert_eq!(image_of(doc_of(&docs, "Deployment", "channel-http").expect("channel-http")), "channel-http:qs-test");
+        assert_eq!(
+            image_of(doc_of(&docs, "Deployment", "broker").expect("broker")),
+            "kubeclaw-broker:qs-test"
+        );
+        assert_eq!(
+            image_of(doc_of(&docs, "Deployment", "channel-http").expect("channel-http")),
+            "channel-http:qs-test"
+        );
     }
 }
 
@@ -2402,14 +2713,28 @@ fn quickstart_overlay_renders_in_both_modes_and_leaves_no_registry_placeholder_o
 fn quickstart_overlay_carries_no_e2e_oidc_wiring_and_no_e2e_namespace() {
     for mode in ["demo", "real"] {
         let rendered = quickstart_render(mode, true);
-        for needle in ["OIDC", "dex", "kubeclaw-web", "kubeclaw-admin\"", "kubeclaw-e2e", "kubeclaw.io/e2e", "imagePullPolicy: Never"] {
-            assert!(!rendered.contains(needle), "{mode}: found {needle:?} in the quickstart render");
+        for needle in [
+            "OIDC",
+            "dex",
+            "kubeclaw-web",
+            "kubeclaw-admin\"",
+            "kubeclaw-e2e",
+            "kubeclaw.io/e2e",
+            "imagePullPolicy: Never",
+        ] {
+            assert!(
+                !rendered.contains(needle),
+                "{mode}: found {needle:?} in the quickstart render"
+            );
         }
         // The values the production overlay rewrites for the namespace are still there (only the OIDC trio and the admin audience went).
         let docs = render_docs(&rendered);
         let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
         assert!(coord.contains("name: KUBECLAW_BROKER_ANTHROPIC_BASE_URL\n          value: http://broker.kubeclaw.svc.cluster.local:8443/anthropic"), "{coord}");
-        assert!(coord.contains("name: KUBECLAW_NAMESPACE\n          value: kubeclaw"), "{coord}");
+        assert!(
+            coord.contains("name: KUBECLAW_NAMESPACE\n          value: kubeclaw"),
+            "{coord}"
+        );
     }
 }
 
@@ -2419,7 +2744,10 @@ fn quickstart_marker_configmap_carries_the_label_and_the_mode() {
         let rendered = quickstart_render(mode, true);
         let docs = render_docs(&rendered);
         let marker = doc_of(&docs, "ConfigMap", "kubeclaw-quickstart").expect("marker ConfigMap");
-        assert!(marker.contains("kubeclaw.io/quickstart: \"true\""), "{marker}");
+        assert!(
+            marker.contains("kubeclaw.io/quickstart: \"true\""),
+            "{marker}"
+        );
         assert!(marker.contains(&format!("mode: {mode}\n")), "{marker}");
         assert!(marker.contains("namespace: kubeclaw"), "{marker}");
     }
@@ -2431,45 +2759,101 @@ fn quickstart_channel_http_pod_has_the_t1_labels_env_and_a_0440_credential_mount
     let docs = render_docs(&rendered);
     let dep = doc_of(&docs, "Deployment", "channel-http").expect("channel-http Deployment");
     // Both labels the T1 policies select, on the pod template (the second occurrence is the template's).
-    assert_eq!(dep.matches("kubeclaw.io/workload: \"true\"").count(), 2, "{dep}");
+    assert_eq!(
+        dep.matches("kubeclaw.io/workload: \"true\"").count(),
+        2,
+        "{dep}"
+    );
     assert_eq!(dep.matches("kubeclaw.io/tier: t1").count(), 2, "{dep}");
-    assert!(dep.contains("      labels:\n        app: channel-http\n"), "{dep}");
+    assert!(
+        dep.contains("      labels:\n        app: channel-http\n"),
+        "{dep}"
+    );
     for (k, v) in [
-        ("KUBECLAW_COORDINATOR_ADDR", "http://coordinator.kubeclaw.svc.cluster.local:9000"),
-        ("KUBECLAW_BLOB_BASE_URL", "http://coordinator.kubeclaw.svc.cluster.local:9001"),
+        (
+            "KUBECLAW_COORDINATOR_ADDR",
+            "http://coordinator.kubeclaw.svc.cluster.local:9000",
+        ),
+        (
+            "KUBECLAW_BLOB_BASE_URL",
+            "http://coordinator.kubeclaw.svc.cluster.local:9001",
+        ),
         ("KUBECLAW_CHANNEL_INSTANCE_ID", "quickstart"),
         ("KUBECLAW_CHANNEL_TYPE", "http"),
-        ("KUBECLAW_CHANNEL_CREDENTIAL_FILE", "/var/run/kubeclaw/channel/credential"),
+        (
+            "KUBECLAW_CHANNEL_CREDENTIAL_FILE",
+            "/var/run/kubeclaw/channel/credential",
+        ),
         ("KUBECLAW_HTTP_BIND", "0.0.0.0:8081"),
     ] {
-        assert!(dep.contains(&format!("- name: {k}\n          value: {v}\n")), "{k}={v} missing:\n{dep}");
+        assert!(
+            dep.contains(&format!("- name: {k}\n          value: {v}\n")),
+            "{k}={v} missing:\n{dep}"
+        );
     }
     // Non-root, fsGroup for the Secret, and the Secret mounted 0440 (decimal 288 in rendered YAML), read-only.
-    assert!(dep.contains("fsGroup: 65532") && dep.contains("runAsNonRoot: true"), "{dep}");
-    assert!(dep.contains("secretName: quickstart-channel-credential") && dep.contains("defaultMode: 288"), "{dep}");
+    assert!(
+        dep.contains("fsGroup: 65532") && dep.contains("runAsNonRoot: true"),
+        "{dep}"
+    );
+    assert!(
+        dep.contains("secretName: quickstart-channel-credential")
+            && dep.contains("defaultMode: 288"),
+        "{dep}"
+    );
     assert!(dep.contains("mountPath: /var/run/kubeclaw/channel\n          name: channel-credential\n          readOnly: true"), "{dep}");
-    assert!(dep.contains("dnsPolicy: None") && dep.contains("10.96.0.53"), "{dep}");
+    assert!(
+        dep.contains("dnsPolicy: None") && dep.contains("10.96.0.53"),
+        "{dep}"
+    );
     // A ClusterIP Service in front of it, and no other kind of exposure.
     let svc = doc_of(&docs, "Service", "channel-http").expect("channel-http Service");
-    assert!(svc.contains("type: ClusterIP") && svc.contains("port: 8081"), "{svc}");
-    assert!(!rendered.contains("NodePort") && !rendered.contains("LoadBalancer") && !rendered.contains("kind: Ingress"), "{rendered}");
+    assert!(
+        svc.contains("type: ClusterIP") && svc.contains("port: 8081"),
+        "{svc}"
+    );
+    assert!(
+        !rendered.contains("NodePort")
+            && !rendered.contains("LoadBalancer")
+            && !rendered.contains("kind: Ingress"),
+        "{rendered}"
+    );
 }
 
 #[test]
 fn quickstart_real_mode_egress_policy_excludes_the_cluster_cidrs_and_every_private_range() {
     let rendered = quickstart_render("real", true);
     let docs = render_docs(&rendered);
-    let np = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-https").expect("quickstart-broker-egress-https");
+    let np = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-https")
+        .expect("quickstart-broker-egress-https");
     assert!(np.contains("matchLabels:\n      app: broker"), "{np}");
     assert!(np.contains("cidr: 0.0.0.0/0"), "{np}");
-    assert!(np.contains("- 10.244.0.0/16") && np.contains("- 10.96.0.0/12"), "{np}");
+    assert!(
+        np.contains("- 10.244.0.0/16") && np.contains("- 10.96.0.0/12"),
+        "{np}"
+    );
     // Every non-public range is excepted, not only the cluster's own CIDRs: link-local (cloud metadata), CGNAT and RFC 1918.
-    for range in ["169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
-        assert!(np.contains(&format!("- {range}\n")), "{range} must be excepted:\n{np}");
+    for range in [
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ] {
+        assert!(
+            np.contains(&format!("- {range}\n")),
+            "{range} must be excepted:\n{np}"
+        );
     }
-    let excepts = np.lines().filter(|l| l.trim_start().starts_with("- ") && l.contains('/') && !l.contains("cidr")).count();
+    let excepts = np
+        .lines()
+        .filter(|l| l.trim_start().starts_with("- ") && l.contains('/') && !l.contains("cidr"))
+        .count();
     assert_eq!(excepts, 7, "exactly seven exceptions:\n{np}");
-    assert!(np.contains("port: 443") && np.matches("port:").count() == 1, "only 443:\n{np}");
+    assert!(
+        np.contains("port: 443") && np.matches("port:").count() == 1,
+        "only 443:\n{np}"
+    );
     // The same two literals the base broker pins as its internal ranges.
     let broker = doc_of(&docs, "Deployment", "broker").expect("broker");
     assert!(broker.contains("10.244.0.0/16,10.96.0.0/12"), "{broker}");
@@ -2479,10 +2863,14 @@ fn quickstart_real_mode_egress_policy_excludes_the_cluster_cidrs_and_every_priva
 
 #[test]
 fn quickstart_catalogs_hold_exactly_the_gateway_and_anthropic_entries_and_parse_with_the_broker() {
-    for (mode, host, port) in [("demo", "fake-llm.kubeclaw.svc.cluster.local", 8080u16), ("real", "api.anthropic.com", 443)] {
+    for (mode, host, port) in [
+        ("demo", "fake-llm.kubeclaw.svc.cluster.local", 8080u16),
+        ("real", "api.anthropic.com", 443),
+    ] {
         let rendered = quickstart_render(mode, true);
         let json = quickstart_catalog_json(&rendered);
-        let catalog = Catalog::from_json(&json).unwrap_or_else(|e| panic!("{mode}: catalog rejected by the broker: {e:#}"));
+        let catalog = Catalog::from_json(&json)
+            .unwrap_or_else(|e| panic!("{mode}: catalog rejected by the broker: {e:#}"));
         let mut ids: Vec<&str> = catalog.entries.iter().map(|e| e.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(ids, ["anthropic", "kubeclaw-gateway"], "{mode}");
@@ -2490,19 +2878,28 @@ fn quickstart_catalogs_hold_exactly_the_gateway_and_anthropic_entries_and_parse_
         let anthropic = entries.iter().find(|e| e["id"] == "anthropic").unwrap();
         assert_eq!(anthropic["host"], host, "{mode}");
         assert_eq!(anthropic["port"], port, "{mode}");
-        let gateway = entries.iter().find(|e| e["id"] == "kubeclaw-gateway").unwrap();
+        let gateway = entries
+            .iter()
+            .find(|e| e["id"] == "kubeclaw-gateway")
+            .unwrap();
         assert_eq!(gateway["host"], "coordinator.kubeclaw.svc.cluster.local");
         assert_eq!(gateway["port"], 9003);
         if mode == "real" {
             assert_eq!(anthropic["scheme"], "https");
-            assert_eq!(anthropic["position"], serde_json::json!({"type": "header", "name": "x-api-key"}));
+            assert_eq!(
+                anthropic["position"],
+                serde_json::json!({"type": "header", "name": "x-api-key"})
+            );
             assert_eq!(
                 anthropic["credential_ref"],
                 serde_json::json!({"kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key"})
             );
         } else {
             assert_eq!(anthropic["scheme"], "http");
-            assert!(anthropic.get("credential_ref").is_none(), "the demo entry holds no credential");
+            assert!(
+                anthropic.get("credential_ref").is_none(),
+                "the demo entry holds no credential"
+            );
         }
     }
 }
@@ -2513,22 +2910,59 @@ fn quickstart_fake_llm_exists_only_in_demo_mode_and_the_demo_model_is_the_fakes(
     let docs = render_docs(&demo);
     let llm = doc_of(&docs, "Deployment", "fake-llm").expect("demo fake-llm Deployment");
     assert!(llm.contains("image: fake-llm:qs-test"), "{llm}");
-    assert!(llm.contains("runAsNonRoot: true") && llm.contains("readOnlyRootFilesystem: true"), "{llm}");
-    assert!(!llm.contains("kubeclaw.io/workload"), "an upstream behind the broker is not a workload pod:\n{llm}");
+    assert!(
+        llm.contains("runAsNonRoot: true") && llm.contains("readOnlyRootFilesystem: true"),
+        "{llm}"
+    );
+    assert!(
+        !llm.contains("kubeclaw.io/workload"),
+        "an upstream behind the broker is not a workload pod:\n{llm}"
+    );
     assert!(doc_of(&docs, "Service", "fake-llm").is_some());
-    let egress = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-fake-llm").expect("broker egress to fake-llm");
-    assert!(egress.contains("app: broker") && egress.contains("app: fake-llm") && egress.contains("port: 8080"), "{egress}");
+    let egress = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-fake-llm")
+        .expect("broker egress to fake-llm");
+    assert!(
+        egress.contains("app: broker")
+            && egress.contains("app: fake-llm")
+            && egress.contains("port: 8080"),
+        "{egress}"
+    );
     let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
-    assert!(coord.contains("name: KUBECLAW_MODEL\n          value: claude-3-5-sonnet-fake"), "{coord}");
+    assert!(
+        coord.contains("name: KUBECLAW_MODEL\n          value: claude-3-5-sonnet-fake"),
+        "{coord}"
+    );
     // Only the broker reaches the model, and only on its port.
-    let ingress = doc_of(&docs, "NetworkPolicy", "quickstart-fake-llm-ingress").expect("fake-llm ingress policy");
-    assert!(ingress.contains("- Ingress") && !ingress.contains("- Egress"), "{ingress}");
-    assert!(ingress.contains("podSelector:\n    matchLabels:\n      app: fake-llm"), "{ingress}");
-    assert!(ingress.contains("- podSelector:\n        matchLabels:\n          app: broker") && ingress.matches("podSelector:").count() == 2, "{ingress}");
-    assert!(ingress.contains("port: 8080") && ingress.matches("port:").count() == 1, "{ingress}");
+    let ingress = doc_of(&docs, "NetworkPolicy", "quickstart-fake-llm-ingress")
+        .expect("fake-llm ingress policy");
+    assert!(
+        ingress.contains("- Ingress") && !ingress.contains("- Egress"),
+        "{ingress}"
+    );
+    assert!(
+        ingress.contains("podSelector:\n    matchLabels:\n      app: fake-llm"),
+        "{ingress}"
+    );
+    assert!(
+        ingress.contains("- podSelector:\n        matchLabels:\n          app: broker")
+            && ingress.matches("podSelector:").count() == 2,
+        "{ingress}"
+    );
+    assert!(
+        ingress.contains("port: 8080") && ingress.matches("port:").count() == 1,
+        "{ingress}"
+    );
 
     let real = quickstart_render("real", true);
-    assert!(!real.contains("fake-llm"), "fake-llm must not appear in real mode");
-    let coord = doc_of(&render_docs(&real), "Deployment", "coordinator").map(str::to_string).expect("coordinator");
-    assert!(!coord.contains("claude-3-5-sonnet-fake"), "real mode has no default model id:\n{coord}");
+    assert!(
+        !real.contains("fake-llm"),
+        "fake-llm must not appear in real mode"
+    );
+    let coord = doc_of(&render_docs(&real), "Deployment", "coordinator")
+        .map(str::to_string)
+        .expect("coordinator");
+    assert!(
+        !coord.contains("claude-3-5-sonnet-fake"),
+        "real mode has no default model id:\n{coord}"
+    );
 }

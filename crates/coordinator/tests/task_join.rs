@@ -139,7 +139,7 @@ async fn every_membership_refusal_is_an_error_text_naming_the_id_and_writes_noth
     // delivered
     let done = completed_task(&t.pool, t.alice, "c1", "done", json!([{"type": "text", "text": "r"}]), false).await;
     assert!(matches!(
-        task::inject_result(&t.pool, done.id, t.conv, &json!([]), &json!([]), None).await.unwrap(),
+        task::inject_result(&t.pool, done.id, t.conv, &json!([]), &json!([]), None, None).await.unwrap(),
         task::InjectOutcome::Injected { .. }
     ));
     assert_eq!(

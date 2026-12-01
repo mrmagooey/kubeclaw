@@ -1318,6 +1318,7 @@ pub async fn inject_result(
     assistant_content: &serde_json::Value,
     tool_content: &serde_json::Value,
     output: Option<OutputFlip<'_>>,
+    turn: Option<crate::turn::TurnLink>,
 ) -> anyhow::Result<InjectOutcome> {
     let mut tx = pool.begin().await?;
     // Lock order matches `erase_core` (conversation, then tasks), so a concurrent erase cannot deadlock the message INSERT below.
@@ -1372,11 +1373,39 @@ pub async fn inject_result(
     if let Some(o) = output.filter(|o| o.bind) {
         crate::attachment::bind_attachments(&mut tx, ids[0], &channel_instance_id, &[o.sha256.to_string()]).await?;
     }
+    // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
+    if let Some(turn) = turn {
+        crate::turn::merge_resume(
+            &mut *tx,
+            turn.id,
+            &crate::turn::ResumePatch {
+                phase: Some(crate::turn::ResumePhase::Input),
+                input_last_id: Some(ids[1]),
+                task_ids: Some(vec![id.0]),
+                started_via: turn.started_via,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(InjectOutcome::Injected {
         assistant_id: ids[0],
         tool_id: ids[1],
     })
+}
+
+/// Whether every task of `ids` exists with `delivery_status = 'delivered'` (not `refused`, `undeliverable`, `pending`). `false` for an
+/// empty list or a missing id. Safety net of a resumed follow-up (docs/specs/2026-12-01-v2-turn-resume.md 8.3).
+pub async fn all_delivered(pool: &PgPool, ids: &[uuid::Uuid]) -> anyhow::Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE id = ANY($1) AND delivery_status = 'delivered'")
+        .bind(ids)
+        .fetch_one(pool)
+        .await?;
+    Ok(n == i64::try_from(ids.len())?)
 }
 
 /// Claims the one-shot undeliverable notice (spec §9.6): only the caller whose `UPDATE` matched sends it.

@@ -604,6 +604,49 @@ pub async fn list_conversation_schedules(
     raw.into_iter().map(ScheduleSummary::try_from).collect()
 }
 
+/// What a resumed scheduled turn re-checks (docs/specs/2026-12-01-v2-turn-resume.md 8.3, 9.2, 10.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeView {
+    pub principal: PrincipalId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    /// The CURRENT prompt (a `pre_input` resume re-reads it).
+    pub payload: String,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub failed_reason: Option<String>,
+    pub last_turn_id: Option<String>,
+}
+
+/// The schedule row a resume needs, cancelled or failed rows included; `None` when the schedule does not exist.
+pub async fn resume_view(pool: &PgPool, id: ScheduleId) -> anyhow::Result<Option<ResumeView>> {
+    #[derive(sqlx::FromRow)]
+    struct Raw {
+        principal: uuid::Uuid,
+        channel_instance_id: String,
+        conversation_ref: String,
+        payload: String,
+        cancelled_at: Option<DateTime<Utc>>,
+        failed_reason: Option<String>,
+        last_turn_id: Option<String>,
+    }
+    let r: Option<Raw> = sqlx::query_as(
+        "SELECT principal, channel_instance_id, conversation_ref, payload, cancelled_at, failed_reason, last_turn_id \
+         FROM schedule WHERE id = $1",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(r.map(|r| ResumeView {
+        principal: PrincipalId(r.principal),
+        channel_instance: r.channel_instance_id,
+        conversation_ref: r.conversation_ref,
+        payload: r.payload,
+        cancelled_at: r.cancelled_at,
+        failed_reason: r.failed_reason,
+        last_turn_id: r.last_turn_id,
+    }))
+}
+
 /// Operator view of one schedule by id (cancelled rows included); `None` when unknown.
 pub async fn get_schedule_admin(
     pool: &PgPool,

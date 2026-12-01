@@ -1353,6 +1353,18 @@ async fn group_refused_now(pool: &sqlx::PgPool, instance_id: &str, raw_kind: i32
     refuse_for_group_policy(verification, policy, raw_kind)
 }
 
+/// Turn resume's re-admission check (docs/specs/2026-12-01-v2-turn-resume.md 9.1): the identity-link check of the dequeue gate for the
+/// recorded weak sender. `true` = refuse (a flagged row, or a failed lookup: fail closed).
+pub(crate) async fn resume_owner_needs_relink(pool: &sqlx::PgPool, instance_id: &str, weak_sender: Option<&str>) -> bool {
+    device::owner_needs_relink(pool, instance_id, weak_sender).await
+}
+
+/// Turn resume's re-admission check (spec 9.1): the dequeue gate's group-policy re-check for the recorded conversation kind. `true` =
+/// refuse (a failed read too: fail closed).
+pub(crate) async fn resume_group_refused(pool: &sqlx::PgPool, instance_id: &str, raw_kind: i32) -> bool {
+    group_refused_now(pool, instance_id, raw_kind).await
+}
+
 /// May a CANCEL be honoured on a channel with this verification scheme? Only where a replayed CANCEL is harmless or `control`
 /// is bound to what the scheme authenticates (spec D8, S3). Exhaustive on purpose: a new scheme is a compile error here.
 /// An oidc CANCEL runs the full verifier, so a valid token from a never-seen subject provisions the same zero-grant user a message would.

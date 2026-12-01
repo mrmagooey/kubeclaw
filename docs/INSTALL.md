@@ -2791,10 +2791,47 @@ Be clear about what this install is: **a single-instance deployment that recover
 - **The DNS pods** (`restricted-dns`, `broker-dns`) are single replicas too; while one is down the workloads that use it cannot resolve names.
 
 **What survives a restart.** Everything in the database: users, grants, manifests, conversations, tasks, schedules, approvals, and the durable
-`turn` rows. A queued message is run again after a crash, a running turn is ended `coordinator_restarted` and reported rather than re-run, background
-runs are requeued by lease, and results wait for the adapter to reconnect. The details and the 60 s lease are in "After a restart" under "Operating
-turn control (G5a)" and in "After a restart; leases; run ONE coordinator replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
-**What does not:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
+`turn` rows. A queued message is run again after a crash or restart, background runs are requeued by lease, and results wait for the adapter to
+reconnect. **A turn that was running is continued ("turn resume").** Every turn of every kind (a user's message, a scheduled firing, a task
+follow-up, a task-group follow-up) whose input had been committed when the coordinator died is continued after the restart from its stored
+transcript, under its ORIGINAL turn id: the channel gets a second Start for that id and then the reply, and the user need not send anything again. A
+scheduled firing that crashed before its prompt was stored is run again from scratch. This is a crash or a SIGTERM equally: on SIGTERM the
+coordinator leaves its running rows `running` (and releases their leases) so the next process resumes them, and after a SIGKILL or a node loss the new
+process resumes every row the dead one owned, with no lease to wait out.
+
+- **What is lost.** Tools are never re-run by resume. A tool call that was in flight is closed with an error result that the model reads:
+  "The coordinator restarted while this tool call was in progress; it may or may not have completed. Check before repeating it." (or, for a call that was
+  waiting for approval, "This tool call was waiting for approval when the coordinator restarted; it did not run."), and the model decides what to do next.
+  **A resumed model may therefore repeat a side effect**, and a call reported "may or may not have completed" may have completed. Also lost: the narration
+  before the restart (the reply of a resumed turn carries only the text produced after it), links and images that tools had produced before the restart,
+  a task follow-up's seeded result attachments, and the memory of an approval the user had refused (the model may ask again). Hooks that run per turn
+  (`on_attachment`, `on_turn_pre`) run again against the stored input, so a paid attachment hook is paid for again on each resume.
+- **When a turn is NOT resumed.** It ends `interrupted` with the End error code `coordinator_restarted` ("it may have partly completed; send it again if
+  needed") when: its input had not been committed yet (an inbound message that was still being admitted, a follow-up not yet injected); it is older than
+  `KUBECLAW_TURN_RESUME_MAX_AGE_SECS`; it has already been resumed `KUBECLAW_TURN_MAX_RESUMES` times; a gate refuses it (the principal was deactivated, the
+  identity needs a re-link, group conversations are refused now, the channel instance or the schedule is gone or cancelled, the schedule's occurrence has
+  been superseded by a later firing, a tool-result guard's reply cover applies (a covered turn is never resumed), the conversation moved on with a newer
+  user message, the input message was retracted, or the user had cancelled the turn); or its stored rows do not form a consistent transcript. The reason
+  is in the coordinator log and in `kubeclaw_turn_resumes_total`, not in the End.
+- **Limits.** `KUBECLAW_TURN_MAX_RESUMES` (default `3`, `0..=10`) bounds the resumes of one turn; `0` turns resume off and every running turn ends
+  `interrupted` as before. Set it to `0` when your tools are not idempotent. `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default `3600`, `60..=86400`) bounds how
+  long the coordinator may have been down. The turn's wall-clock deadline (`KUBECLAW_TURN_MAX_SECONDS`) restarts at each resume, so a turn runs at most
+  `KUBECLAW_TURN_MAX_RESUMES + 1` times, each up to that long. A crash loop therefore consumes the resumes and then ends the turn `interrupted`.
+- **Every restart that stops a running turn consumes one resume.** A deploy or rollout that lands while a turn is running is a restart like any other:
+  with the default of 3, the fourth stop ends the turn. Restarting the coordinator repeatedly during a long-running turn can exhaust its resumes.
+- **What gates the rest of startup.** Recovery of running rows happens before the coordinator serves, in two phases. The first (database only) decides
+  every foreign `turn` row and reserves the conversation slots of the resumed ones; the scheduler and the task loops (which deliver task results, run
+  background-run passes and reap Jobs) do not start until it ends, capped at 30 s, so a new firing or delivery cannot take a slot from a row being resumed.
+  The resumed turns then run in the background. Watch `kubeclaw_turn_resumes_total{kind,outcome}` ("Metrics") and the log line `turn resumed after a
+  coordinator restart` (turn id, kind, resume count).
+- **Still a single replica.** Turn resume does not make a second coordinator replica safe: the slots, the live-turn registry, approvals and the
+  scheduler stay per process (risks 111, 169), and there is no misfire policy: a schedule missed while the coordinator was down fires once, late, with
+  the missed occurrences collapsed. A stale owner (a process frozen for longer than its 60 s lease and then waking up) could still write beside its
+  successor (risk 417).
+
+The details and the 60 s lease are in "After a restart" under "Operating turn control (G5a)" and in "After a restart; leases; run ONE coordinator
+replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
+**What does not survive:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
 when a second restart comes before an adapter attaches, and everything in a bundled Postgres whose volume is lost.
 
 ## Keyring rotation
@@ -2899,6 +2936,8 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` | `400` | Days to keep rows of the daily usage rollup `llm_usage_daily`, which usage budgets read. `0` keeps them forever; otherwise `32..=3650` (at least the longest month, so a month's budget is never cut), digits only; `1..=31`, or anything else, aborts startup. | all |
 | `KUBECLAW_MODEL_PRICES` | empty | USD per million tokens by model id, used to cost recorded model calls: `;`-separated entries `<model>=<input>,<output>,<cache_write>,<cache_read>`, each a decimal of at least 0 with up to 6 fractional digits (example: `claude-sonnet-4-5=3,15,3.75,0.30;embed-small=0.02,0,0,0`). A model without an entry is recorded with no cost. A bad entry, a repeated model, a wrong number count or an empty model aborts startup, naming the entry. | all |
 | `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` | `900` | How old a `queued` inbound turn row may be, after a coordinator restart, to be resumed (run through the same credential, re-link and group checks as a message leaving the queue, under its original turn id). Older rows end `expired` with the `coordinator_restarted` End and their dedupe key kept, so the sender sends the message again. `0` never resumes (every queued row expires). Whole seconds `0..=86400`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_TURN_MAX_RESUMES` | `3` | How many times a turn that was `running` when the coordinator stopped (inbound, scheduled, task follow-up) is continued from its stored transcript after a restart, under its own turn id, instead of ending `interrupted`. `0` turns resume off (every running turn ends `interrupted` with the `coordinator_restarted` End, as before); set it when your tools are not idempotent, because a resumed model may repeat a side effect. Every restart that stops a running turn consumes one resume ("High availability and restarts"). Whole number `0..=10`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` | `3600` | A `running` turn whose lease ended more than this long before startup is not resumed (it ends `interrupted` with the `coordinator_restarted` End); after a graceful stop the lease ended at shutdown, after a crash at its last renewal. The turn's wall-clock deadline (`KUBECLAW_TURN_MAX_SECONDS`) restarts at each resume. Whole seconds `60..=86400`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_TICK_SECS` | unset | **Test only.** Sets both the initial delay and the period of the retention loop, in seconds (`1..=3600`, digits only; anything else aborts startup). Unset: the first pass runs 300 s after start and then hourly. Leave it unset in production. | all |
 | `KUBECLAW_TASK_EVENT_TICK_SECS` | `5` | **Test only.** Seconds between the coordinator's `kubeclaw.on_task_complete` delivery passes over the task-event outbox (the retry backoff after a failed delivery is unchanged). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2. | all |
 | `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` | `30` | **Test only.** Base interval, in seconds, of the background capability prober (`initialize` + `tools/list` per capability; the +-20% jitter and the 5 s probe timeout still apply). A shorter value moves health (`degraded` / `unreachable` / `healthy`) and the recorded tool surface faster and dials every capability more often. `1..=300`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 10. | all |
@@ -3478,6 +3517,10 @@ kubeclaw-admin usage budget remove --user alice --metric tokens --period day
 `--max` is the budget's ceiling (the global `--limit` is the row cap of list commands, so the budget's limit has its own name here): a positive integer for `tokens` and a USD decimal with at most 6 fraction digits for `cost-usd`.
 `list`, `show` and `report` print tables by default and the server's JSON with `--json`. A new, lowered or removed budget applies from the next model call; removing a budget keeps the recorded usage.
 
+### Upgrading to turn resume (migration 0093)
+
+Migration `0093` adds two columns to `turn` (`resume`, a JSON record of ids and flags with no message text, and `resume_count`, default 0); the first start after the upgrade is not slower. **Behaviour change:** a turn that is running when the coordinator restarts (this upgrade's own restart included) used to end `coordinator_restarted`; it is now continued under its own turn id, so channel adapters see a second Start for that turn id followed by the reply (channel adapter guide, section 10), and a resumed model may repeat a side effect of a tool. If your tools are not idempotent, set `KUBECLAW_TURN_MAX_RESUMES=0` before upgrading to keep the old behaviour. Rows written before the upgrade carry no resume record, so turns that were running during the upgrade itself end `interrupted` as before. New variables: `KUBECLAW_TURN_MAX_RESUMES` and `KUBECLAW_TURN_RESUME_MAX_AGE_SECS`; new metric `kubeclaw_turn_resumes_total{kind,outcome}`. A rollback to a version before `0093` is a restore, like any migration rollback (see "Upgrading", step 8).
+
 ### Upgrading to usage accounting (migration 0092)
 
 Migration `0092` creates three new, empty tables (`llm_usage`, `llm_usage_daily`, `usage_budget`) and their indexes; it does not touch existing tables, so the first start after the upgrade is not slower. Behaviour after the upgrade:
@@ -3617,48 +3660,57 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   A cron schedule deferred across several occurrences fires once, not once per missed occurrence.
   Cancelling a running scheduled turn does not cancel the schedule (use `kubeclaw-admin schedule cancel`).
 - **Durable turns.** Every turn has a row in the `turn` table (migration `0091_turn.sql`) from the moment it is admitted, so a
-  queued message survives a coordinator crash or restart (see "After a restart" below; risk 169). The queue itself (slots,
-  ordering, caps) is still per process.
+  queued message survives a coordinator crash or restart and a running turn is continued after one (see "After a restart" below and
+  "High availability and restarts"; risks 169 and 411-420). The queue itself (slots, ordering, caps) is still per process.
 - A queued message ends `session_revoked` (no quota, no hooks) if the channel credential that sent it is
   rotated or deleted before it gets its turn; a plain disconnect does not (it still runs, and its reply
   is buffered for redelivery). Rotating a credential therefore discards that session's waiting messages
   (risk 181).
 - **After a restart.** On graceful shutdown (a restart or upgrade) new messages are refused with `turn_error` and queued
   ones end `turn_error` (their dedupe key is released, so the adapter's replay runs them); a RUNNING turn, including a
-  detached scheduled one, is cut when the process exits. During the short gRPC grace period (5 s) an incoming message is
-  already refused with `turn_error`. The next process settles the unfinished `turn` rows whose lease has lapsed and whose owner is
-  another instance BEFORE its gRPC listener serves (after a crash that is after the 60 s lease), and the 30 s `turn_recovery`
-  loop settles such rows later. A row that cannot be settled (a database error on that row alone) is logged by id and retried
+  detached scheduled one, is cut when the process exits, but its row is left `running` (its lease released) so the next process can
+  resume it. During the short gRPC grace period (5 s) an incoming message is already refused with `turn_error`. The next process
+  settles EVERY unfinished `turn` row owned by another instance BEFORE its gRPC listener serves, whether or not its lease has lapsed
+  (a single coordinator replica means any other owner is dead; after a crash there is no 60 s lease to wait out), and the 30 s
+  `turn_recovery` loop settles rows whose lease lapsed later. The scheduler and the task loops start only after that first phase
+  (capped at 30 s). A row that cannot be settled (a database error on that row alone) is logged by id and retried
   each pass without holding up the others:
   - **A queued message survives a crash.** A `queued` inbound row younger than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default
     900 s) is run again under its ORIGINAL turn id, through the same credential, re-link and group checks as a message
     leaving the queue (a rotated credential still ends it `session_revoked`). An older row ends `expired` with a
     `coordinator_restarted` End and its dedupe key kept; the sender sends it again. `0` never resumes.
-  - **A turn that was running is reported, not re-run.** Its row ends `interrupted`, its unanswered tool calls and pending
+  - **A turn that was running is continued.** Only at startup. A `running` row of any kind (inbound, scheduled, task follow-up,
+    task-group follow-up) whose input was committed is taken over (`resume_count` plus one) and its model loop continues from the
+    stored transcript under the SAME turn id: the Start is sent again, the dangling tool calls are closed with the "may or may not have
+    completed" text (or the approval text) of "High availability and restarts", and the loop makes its next model call; if the reply
+    had already been stored but its End not sent, no model call is made and the End is sent. The user message is not stored again, no
+    `llm_turn` quota is charged again, tools are not re-run, and model calls are recorded and budget-checked as normal. The bounds, the
+    refusals and the losses are listed under "High availability and restarts"; the row ends as usual (`completed` and so on). A turn
+    that crashes again resumes again, up to `KUBECLAW_TURN_MAX_RESUMES`.
+  - **A turn that is not continued is reported.** Its row ends `interrupted`, its unanswered tool calls and pending
     approvals are closed, and its channel receives an End with the error code `coordinator_restarted` ("it may have partly
     completed; send it again if needed"). An `acks` instance has the End stored and resent when an adapter attaches. Any
     other instance has it buffered in memory and sent when an adapter next attaches; a SECOND restart before that loses the
     End (best-effort delivery, as for every non-acks End). A turn with no conversation row yet drops the End when no session
-    is live.
-  - **Scheduled firings and task follow-ups are reported, not re-run.** A scheduled turn cut by a crash gets the same
-    `coordinator_restarted` End (its `pending_delivery` redelivery treats it as the turn's End); the occurrence is not run
-    again. A task follow-up cut by a crash gets that End for the old turn id and is never re-run by recovery; the delivery
-    loop redelivers the result by its own lease (a NEW follow-up turn with a new turn id if `inject_result` had not run,
-    nothing if it had).
+    is live. The periodic 30 s pass never resumes: a `running` row it finds lapsed ends `interrupted`.
+  - **Scheduled firings and task follow-ups.** A scheduled turn is resumed like any other (its `pending_delivery` is cleared after
+    its End as for a recovered End); a firing that crashed before its prompt was stored is run again from scratch with the
+    schedule's current prompt, and the occurrence is not lost. A task follow-up whose results had not been injected yet is not
+    resumed: the delivery loop redelivers the result by its own lease as a NEW follow-up turn with a new turn id.
   - **A graceful restart releases the leases.** `serve` ends by setting the lease of this process's unfinished rows to now,
-    so the next process settles them (and sends the `coordinator_restarted` End) at once. After a CRASH (a node loss, a
-    force delete, an OOM kill) the old lease (60 s) must lapse first: a running turn is settled by the first recovery pass
-    after that, within about 90 s of the crash (a 60 s lease plus the 30 s loop), and the adapter should expect that gap.
+    so the next process settles them at once. After a CRASH (a node loss, a force delete, an OOM kill) the rows are claimed at
+    startup regardless of the old lease; only a row that the 30 s loop finds lapsed (one the startup pass did not see) waits for the
+    60 s lease and the next pass.
   - **Replays.** A message whose dedupe key is recorded is answered `duplicate_delivery`: its turn is durable and either runs
     (recovered) or has ended with an End. An adapter may therefore see an End, or a Start and End, for a turn id it never bound
     in this session (channel adapter guide, section 10).
   - **Ordering.** Recovery at startup precedes new messages of the same conversation. A row recovered later by the loop (its
     owner was a different, dead process) has no ordering guarantee against live messages.
-  - **Watch.** `kubeclaw_turns_recovered_total{outcome}` (the outcome counts are not exclusive: a `released` row was `resumed` first, so it counts under both) and `kubeclaw_turn_rows_unfinished` (monitoring section); the loops
+  - **Watch.** `kubeclaw_turns_recovered_total{outcome}` (the outcome counts are not exclusive: a `released` row was `resumed` first, so it counts under both), `kubeclaw_turn_resumes_total{kind,outcome}` and `kubeclaw_turn_rows_unfinished` (monitoring section); the loops
     `turn_lease` and `turn_recovery`. Ended rows are deleted after `KUBECLAW_RETENTION_TURN_DAYS`.
   - **Still ONE coordinator replica.** Durable turns make the queue survive a restart; they do not make a second replica
     safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
-    are per process, and recovery assumes that a lapsed row belongs to a dead process (risk 169).
+    are per process, and recovery assumes that a foreign row belongs to a dead process (risk 169). Turn resume does not change this.
 - Existing installs need no change: adapters that never send `control` behave as before.
 
 ## Operating approvals (operator view)
@@ -3948,8 +4000,9 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
   degraded API therefore slows adoption and deletion but never delays a task delivery. A result completed by the
   reconciler is delivered by the next tick (about 5 s later).
 * **After a restart.** Results wait (with the normal backoff, up to a day) until the channel's adapter has reconnected;
-  nothing is lost (the follow-up turn that was running when the coordinator died is ended `coordinator_restarted` and the
-  delivery loop redelivers its result: see "Durable turns" under turn control). A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
+  nothing is lost (the follow-up turn that was running when the coordinator died is resumed under its own turn id once its results were
+  injected, else the delivery loop redelivers the result as a new follow-up turn; a follow-up that cannot be resumed is ended `coordinator_restarted` and
+  the loop redelivers its result: see "Durable turns" under turn control). A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
   than `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300 s by default; risk 210), so that user hears of it up to that long
   after the restart.
 * **Run one coordinator replica.** The reconciler treats a running task that this process is not supervising as
@@ -4076,6 +4129,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_turn_queue_depth` | gauge | turns queued behind a running turn of their conversation, summed over all conversations (appears once the turn control is up) |
 | `kubeclaw_turns_in_flight` | gauge | turns currently holding a conversation slot (appears with `kubeclaw_turn_queue_depth`) |
 | `kubeclaw_turns_recovered_total{outcome}` | counter | durable turn rows settled by restart recovery (at startup and by the 30 s `turn_recovery` loop); `outcome` `resumed` (a queued inbound turn was run again), `interrupted` (a running turn was ended with the `coordinator_restarted` End), `expired` (a queued turn was too old, or its conversation queue was full, and ended with that End) or `released` (a resumed turn was refused by a dequeue check: credential revoked, re-link needed, group conversations refused) |
+| `kubeclaw_turn_resumes_total{kind,outcome}` | counter | startup decisions on turns that were `running` when the coordinator stopped; `kind` `inbound`, `scheduled`, `task_result` or `task_group_result`; `outcome` `resumed` (taken over and continued), `too_old` or `exhausted` (a bound), `refused` (a re-admission check refused it), `not_resumable` (no usable record), `advanced` (the conversation moved on) or `failed` (a database error); an outcome other than `resumed` ended the turn `interrupted` with the `coordinator_restarted` End; a later refusal at body entry counts again under its own outcome |
 | `kubeclaw_turn_rows_unfinished` | gauge | durable turn rows that are `queued` or `running`, sampled every 15 s by the `outbox_sampler` loop (a stuck or growing value means rows no process owns or finishes) |
 | `kubeclaw_db_pool_max_connections` | gauge | configured maximum of the main Postgres pool (`KUBECLAW_DB_MAX_CONNECTIONS`, default 10) |
 | `kubeclaw_db_pool_connections` | gauge | connections open in the main pool (idle plus in use) |
@@ -4291,7 +4345,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 - **Overlapping processes are safe for agent runs.** A process only renews its own live runs and recovers only lapsed leases, so a second process (a rolling update, a restarted Pod next to a not-yet-gone one) never fails a peer's live run. A run whose lease was lost is fenced: a background run missing from its process's renewed set is cancelled at once, and every write of a run is conditional on its `owner_instance`, so a fenced run changes nothing. A background run whose heartbeats keep failing stops itself at lease minus a sixth of it and writes nothing: its row stays `running` and is recovered (requeued, or failed when not eligible) once the lease lapses. Migration `0076` leaves NULL leases on rows written before it; the base Deployment is `Recreate`, so no old process overlaps the migration and those rows are recovered at once.
 - **At-most-once is not promised.** Fencing stops a run's writes, not the tool calls it already has in flight: a tool call of a fenced or recovered run may still complete, and a task that is not idempotent may have run before the run was marked failed (risk 317).
 - **Foreground runs.** A foreground run lives inside its parent turn and cannot be stopped by the heartbeat; if heartbeats keep failing for longer than the lease it can be recovered as `failed` while it is still running in its turn, and its later writes are fenced (risk 319).
-- **Still ONE coordinator replica.** Leases cover agent runs and the durable `turn` rows (see turn control: a queued message survives a restart, a running turn is ended `coordinator_restarted`), but not the slots. Turns' live state, approvals, admin sessions, background Jobs and the per-turn budget counters are per process, and a cancel on one replica reaches a run on another only through the watcher's next poll (`poll_interval`); a second replica is not supported (risks 111, 203 and 292).
+- **Still ONE coordinator replica.** Leases cover agent runs and the durable `turn` rows (see turn control: a queued message survives a restart, a running turn is resumed from its transcript after a restart), but not the slots. Turns' live state, approvals, admin sessions, background Jobs and the per-turn budget counters are per process, and a cancel on one replica reaches a run on another only through the watcher's next poll (`poll_interval`); a second replica is not supported (risks 111, 203 and 292).
 
 **Run transcripts, resume and compaction.** Migration `0077_agent_run_transcript.sql` adds the table `agent_run_message` and the `agent_run` columns `resume_count`, `compactions`, `resumable`, `execution`, `transcript_summary` and `compacted_through_seq`. Spec `docs/specs/2026-11-24-v2-agent-run-transcripts.md`. Roll every coordinator before the first background run after the upgrade: an older coordinator knows neither the table nor the requeue.
 

@@ -299,6 +299,11 @@ static TURNS_RECOVERED: CounterVec = CounterVec::new(
     "Durable turn rows settled by restart recovery, by outcome (resumed: a queued inbound turn was run again; interrupted: a running turn was ended; expired: a queued turn was too old or over the queue cap; released: a resumed turn failed a dequeue gate).",
     &["outcome"],
 );
+static TURN_RESUMES: CounterVec = CounterVec::new(
+    "kubeclaw_turn_resumes_total",
+    "Startup decisions on turns that were running when the coordinator stopped, by kind (inbound, scheduled, task_result, task_group_result) and outcome (resumed: taken over and continued; too_old, exhausted: bounds; refused: a re-admission gate or net said no; not_resumable: no usable record; advanced: the conversation moved on; failed: a database or entry error).",
+    &["kind", "outcome"],
+);
 static TURN_ROWS_UNFINISHED: Gauge = Gauge::new(
     "kubeclaw_turn_rows_unfinished",
     "Durable turn rows that are queued or running (sampled every 15 s).",
@@ -306,6 +311,23 @@ static TURN_ROWS_UNFINISHED: Gauge = Gauge::new(
 
 /// The closed `outcome` labels of `kubeclaw_turns_recovered_total`.
 pub const RECOVERED_OUTCOMES: &[&str] = &["resumed", "interrupted", "expired", "released"];
+
+/// The closed `kind` labels of `kubeclaw_turn_resumes_total` (the four `TurnKind` strings).
+pub const RESUME_KINDS: &[&str] = &["inbound", "scheduled", "task_result", "task_group_result"];
+/// The closed `outcome` labels of `kubeclaw_turn_resumes_total` (docs/specs/2026-12-01-v2-turn-resume.md section 15).
+pub const RESUME_OUTCOMES: &[&str] =
+    &["resumed", "too_old", "exhausted", "refused", "not_resumable", "advanced", "failed"];
+
+/// Counts one resume decision (`kind` one of [`RESUME_KINDS`], `outcome` one of [`RESUME_OUTCOMES`]).
+pub fn note_resume(kind: &'static str, outcome: &'static str) {
+    debug_assert!(RESUME_KINDS.contains(&kind) && RESUME_OUTCOMES.contains(&outcome));
+    TURN_RESUMES.add(&[kind, outcome], 1);
+}
+
+/// The counter's current value (tests assert deltas: the static is process-global).
+pub fn resumes_total(kind: &str, outcome: &str) -> u64 {
+    TURN_RESUMES.with(&[kind, outcome]).get()
+}
 
 /// Counts `n` recovered rows under `outcome` (one of [`RECOVERED_OUTCOMES`]).
 pub fn note_recovered(outcome: &'static str, n: u64) {
@@ -495,6 +517,12 @@ pub fn render(out: &mut String) {
         TURNS_RECOVERED.with(&[o]);
     }
     TURNS_RECOVERED.render(out);
+    for k in RESUME_KINDS {
+        for o in RESUME_OUTCOMES {
+            TURN_RESUMES.with(&[k, o]);
+        }
+    }
+    TURN_RESUMES.render(out);
     TURN_ROWS_UNFINISHED.render(out);
     TURN_SECONDS.render(out);
     LLM_REQUESTS.render(out);

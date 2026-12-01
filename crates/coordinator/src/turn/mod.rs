@@ -23,6 +23,8 @@ pub mod notice;
 pub mod presence;
 pub mod rationale;
 pub mod recovery;
+pub mod resume;
+pub mod resume_decide;
 pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
@@ -293,6 +295,9 @@ pub struct OutboundRich {
 pub struct TurnOutput {
     pub text: String,
     pub rich: OutboundRich,
+    /// The End of this turn already went out (a resumed turn whose previous process routed it before dying): the body ends the row
+    /// without sending it again (spec 10.2 state 2, errata of 2026-12-01).
+    pub routed: bool,
 }
 
 /// What the final (tool-free) model response of a covered turn hands to the reply phase.
@@ -382,12 +387,14 @@ async fn finish_covered_turn(
     trail.record(assistant_id);
     match (delivered, drop_text) {
         (Some(text), _) => Ok(TurnOutput {
+            routed: false,
             text,
             rich: OutboundRich::default(),
         }),
         // A drop: the model's own text goes out unchanged, or the fixed text when the reply was rich-only. Staged deliveries are never
         // stored and a bound task ref stays bound to the conversation; neither reaches the End.
         (None, Some(fixed)) => Ok(TurnOutput {
+            routed: false,
             text: if fin.final_text.is_empty() { fixed } else { fin.final_text },
             rich: OutboundRich::default(),
         }),
@@ -469,6 +476,7 @@ fn turn_output_after_store(
                 format!("{final_text}\n\n{note}")
             };
             TurnOutput {
+                routed: false,
                 text,
                 rich: OutboundRich {
                     attachments: bound,
@@ -478,6 +486,7 @@ fn turn_output_after_store(
             }
         }
         Ok(rows) => TurnOutput {
+            routed: false,
             text: final_text,
             rich: OutboundRich {
                 attachments: bound
@@ -3967,7 +3976,11 @@ async fn persist_user_row(
             native_message_id: ctx.native_message_id.as_deref(),
             retained,
         },
-        durable::turn_uuid(&ctx.turn_id.0),
+        durable::turn_link(ctx, match ctx.kind {
+            TurnKind::Inbound => Some(kubeclaw_store::turn::TurnKind::Inbound),
+            TurnKind::Scheduled => Some(kubeclaw_store::turn::TurnKind::Scheduled),
+            _ => None,
+        }),
     )
     .await;
     if owned_blobs.is_empty() {
@@ -4218,7 +4231,7 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, user_message, attachments, Vec::new(), None).await
+    run_turn_inner(deps, ctx, user_message, attachments, Vec::new(), None, None).await
 }
 
 /// A background task's follow-up turn (G5b): `run_turn` with NO user message and the task's synthetic
@@ -4229,7 +4242,7 @@ pub async fn run_followup_turn(
     ctx: TurnContext,
     injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, None, Vec::new(), injections, None).await
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, None, None).await
 }
 
 /// What marks a follow-up as a task GROUP's (docs/specs/2026-10-30-v2-task-join.md 4.5, 4.6): the group the members flip with and the
@@ -4249,7 +4262,7 @@ pub async fn run_group_followup_turn(
     group: GroupInjection,
     injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, None, Vec::new(), injections, Some(group)).await
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, Some(group), None).await
 }
 
 /// The `(outcome, refusal reason)` of an ending, for the "turn finished" log and `on_turn_post`.
@@ -4290,6 +4303,9 @@ async fn run_turn_inner(
     attachments: Vec<AttachmentRef>,
     injections: Vec<TaskInjection>,
     group: Option<GroupInjection>,
+    // `Some` for a turn resumed after a coordinator restart (turn resume T3): the body takes its resume entry, and a refusal at entry
+    // comes back as `Err(ResumeRefused)` with nothing sent and the row left to the caller.
+    resume: Option<resume::ResumeEntry>,
 ) -> anyhow::Result<RouteOutcome> {
     // Counts this execution once, whatever way the function is left (outcome `aborted` unless set below: a panic or a dropped future).
     let mut timer = metrics::TurnTimer::start(ctx.kind);
@@ -4315,10 +4331,19 @@ async fn run_turn_inner(
     // D1: a follow-up is one level deeper than the deepest task it delivers (any source, single or group); inbound and scheduled
     // turns are 0. Computed BEFORE the turn goes live so every task or run it creates is stamped with it. A failed read refuses
     // nothing here but counts as the deepest possible, so a chain cannot grow through a database error.
-    let depth = if injections.is_empty() {
+    // A continued follow-up's tasks come from its resume record (its injections were committed before the restart).
+    let chain_ids: Vec<kubeclaw_store::task::TaskId> = if injections.is_empty() {
+        resume
+            .iter()
+            .flat_map(|r| r.record.task_ids.iter().map(|id| kubeclaw_store::task::TaskId(*id)))
+            .collect()
+    } else {
+        injections.iter().map(|i| i.task_id).collect()
+    };
+    let depth = if chain_ids.is_empty() {
         0
     } else {
-        let ids: Vec<_> = injections.iter().map(|i| i.task_id).collect();
+        let ids = chain_ids;
         match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
             Ok(max) => follow_up_depth(max),
             Err(error) => {
@@ -4347,7 +4372,7 @@ async fn run_turn_inner(
 
     // T4: the turn's durable row. `end` below records the reason; a guard dropped without it (a panic) spawns a best-effort `failed`.
     // Created only after the id was accepted as unique (above), so a refused duplicate id never ends the live turn's row.
-    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &ctx.turn_id.0);
+    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &ctx.turn_id.0, &deps.turn_control);
 
     // The activity entry opens once the turn is registered (a turn refused above opens none). A local guard: a panic or any early return
     // below publishes `failed` / `cancelled` through its `Drop`. Its detail and members flags are read once, here.
@@ -4384,6 +4409,7 @@ async fn run_turn_inner(
             group,
             deadline_at,
             &tap,
+            resume.as_ref(),
         );
         tokio::pin!(body);
         let cancelled = async {
@@ -4423,6 +4449,24 @@ async fn run_turn_inner(
             std::panic::resume_unwind(panic)
         }
     };
+    // Turn resume (spec 13): a refusal at the resumed body's entry sends nothing and leaves the row to the caller
+    // (`recovery::end_resume_refused`: row `interrupted`, the coded End, the metric). The live registration and the slot are released
+    // by the caller's return; the typing indicator and the activity entry close here.
+    let step = match step {
+        Step::Finished(Err(e)) if e.downcast_ref::<resume::ResumeRefused>().is_some() => {
+            log_finished("refused", None);
+            timer.set_outcome(metrics::TurnOutcome::Refused);
+            if let Some(a) = activity {
+                a.end(activity::Outcome::Refused);
+            }
+            if let Some(p) = trail.take_presence() {
+                p.finish().await;
+            }
+            row_guard.leave_running();
+            return Err(e);
+        }
+        step => step,
+    };
     // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
     // cancel that was recorded before this call.
     let decision = deps.turn_control.begin_end(&ctx.turn_id.0);
@@ -4460,8 +4504,25 @@ async fn run_turn_inner(
         Ending::Finished(Ok(out)) => {
             // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
             // keep the platform's classification of what failed (spec 4.4, 4.12).
-            let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
-            deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await
+            if out.routed {
+                // A resumed turn whose End the previous process already routed: nothing is sent again (the stored End of an `acks`
+                // instance is resent by the outbox worker); the row ends `completed` below.
+                tracing::info!(turn_id = %ctx.turn_id.0, "turn resume: the End was already routed; not sending it again");
+                Ok(RouteOutcome::Deduped)
+            } else {
+                let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
+                let sent = deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await;
+                // Turn resume 10.2: records that the End reached the End path (delivered, or stored / buffered for the adapter), so a
+                // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
+                if matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
+                    if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
+                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
+                            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
+                        }
+                    }
+                }
+                sent
+            }
         }
         Ending::Finished(Err(e)) => {
             // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
@@ -4481,7 +4542,12 @@ async fn run_turn_inner(
     };
     // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
     // never changes what was sent: a database error is only logged.
-    row_guard.end(row_reason).await;
+    // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process.
+    if row_reason == kubeclaw_store::turn::EndReason::Failed && deps.turn_control.is_shut_down() {
+        row_guard.leave_running();
+    } else {
+        row_guard.end(row_reason).await;
+    }
 
     // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
     // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below
@@ -4970,6 +5036,7 @@ async fn persist_followup(
                 &f.member.assistant_content,
                 &f.member.tool_content,
                 flip,
+                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskResult)),
             )
             .await?
         }
@@ -5003,6 +5070,7 @@ async fn persist_followup(
                 &bind_shas,
                 &serde_json::Value::Array(assistant),
                 &tool_rows,
+                durable::turn_link(ctx, Some(kubeclaw_store::turn::TurnKind::TaskGroupResult)),
             )
             .await?
         }
@@ -6106,6 +6174,7 @@ mod end_path_tests {
         let by = Canceller::Principal(PrincipalId(uuid::Uuid::from_u128(1)));
         let ok = || {
             Step::Finished(Ok(TurnOutput {
+                routed: false,
                 text: "t".into(),
                 rich: OutboundRich::default(),
             }))
@@ -6477,6 +6546,7 @@ mod ending_outcome_tests {
     #[test]
     fn every_ending_maps_to_its_post_outcome() {
         let out = || TurnOutput {
+            routed: false,
             text: String::new(),
             rich: OutboundRich::default(),
         };
