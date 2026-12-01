@@ -616,7 +616,10 @@ async fn a_producer_panic_ends_the_body_with_an_error_and_frees_the_permit() {
             Err(e) => break Err(e),
         }
     };
-    assert!(ended.is_err(), "a panicked producer must not look like a complete export");
+    assert!(
+        ended.is_err(),
+        "a panicked producer must not look like a complete export"
+    );
     // The permit is released (the panicked task dropped it): the principal can open exports again.
     let mut ok = false;
     for _ in 0..50 {
