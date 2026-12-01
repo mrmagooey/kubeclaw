@@ -1457,6 +1457,10 @@ parts refused (`principal has no grant ...`, `channel ceiling does not permit ..
 
 ```bash
 kubeclaw-admin audit authz --user dev-user --verdict deny --resource tool:web_search --since 2026-10-01T00:00:00Z
+
+# Stream the log as NDJSON, oldest first; resume with the last id printed on stderr:
+kubeclaw-admin audit export --since 2026-10-01T00:00:00Z --until 2026-11-01T00:00:00Z > audit.ndjson
+kubeclaw-admin audit export --after-id 12345 >> audit.ndjson
 ```
 
 (`--user`, `--resource` and `--since` are optional filters; omit them to see every recent deny.)
@@ -3162,6 +3166,7 @@ Spec `docs/specs/2026-11-26-v2-managed-volumes.md`; tool author guide section 14
 - **Erasure timing.** Erasing a conversation or user marks the volumes at once; a sweep every 60 s deletes the PVCs and drops the rows (`volumes_pending` in the erase response counts them). The same sweep deletes idle volumes (class `idle_days`), returns volumes whose lease lapsed to `ready` once no labelled pod remains, and deletes orphan `kc-vol-*` PVCs older than 10 minutes that no row, no class claim and no owner reference accounts for. With `KUBECLAW_VOLUMES` off the sweep still deletes erasing volumes and orphans when RBAC allows. A coordinator restart in the middle of a call delays reuse of its volume by the lease plus up to 60 s (risk 372).
 - **Classes.** `kubeclaw-admin volume put --file <class.json>` upserts a class (the file's own `name` is the one that is `PUT`), `kubeclaw-admin volume get <name>` prints one, `kubeclaw-admin volume list` prints every class as a JSON array and `kubeclaw-admin volume delete <name>` removes one; all need `admin:volumes` (`read` for `get` and `list`).
 - **Operating.** `kubeclaw-admin volume instances <class>` lists a class's volumes; `--erase <id>` or `--erase-all` marks them for deletion. A class cannot be deleted while a manifest names it or instances exist.
+- **After a restore.** `kubeclaw-admin volume orphans list` prints the post-restore hold and the orphan PVC candidates; `kubeclaw-admin volume orphans release --expected-orphans <n>` releases the hold once the list was reviewed (`n` must equal the number listed now). While the hold is on, the sweep deletes no orphan PVC and the gauge `kubeclaw_volume_orphan_sweep_held` is 1.
 - **Metrics.** `kubeclaw_volume_created_total{class}`, `kubeclaw_volume_deleted_total{class,reason}` (`idle`, `erased`, `operator`, `orphan`, and `other` for rows that never got a PVC: `unprovisioned`, `create_failed`; an orphan PVC has no known class and counts under `class="unknown"`), `kubeclaw_volume_busy_total{class}` (calls that gave up waiting), `kubeclaw_volume_delete_failures_total{class}` and the gauge `kubeclaw_volume_active`. The gauge is per process (whichever sweep ran last): with several replicas use the maximum across them. A lapsed volume whose pods persist for 10 sweeps in a row is logged once at warn level (`has had pods for many sweeps in a row`); there is no separate metric. A persistently growing `kubeclaw_volume_delete_failures_total` means a PVC the coordinator cannot delete; it stays counted against the quotas.
 - See PROJECT-STATE risks 369-374.
 
@@ -4129,6 +4134,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_volume_busy_total{class}` | counter | calls that gave up waiting for a busy managed volume |
 | `kubeclaw_volume_delete_failures_total{class}` | counter | managed volume PVC deletes of the sweep that failed |
 | `kubeclaw_volume_active` | gauge | live (non-erasing) managed volume rows at the last sweep of this process |
+| `kubeclaw_volume_orphan_sweep_held` | gauge | 1 while orphan PVC deletion is held after a restore (release with `kubeclaw-admin volume orphans release`); alert when 1 for long |
 | `kubeclaw_activity_events_total{outcome}` | counter | activity events, `outcome` `stored` or `no_entry` (see "Operating activity") |
 | `kubeclaw_activity_entries_over_cap_total` | counter | activity entries opened above the entry cap because every entry was live |
 | `kubeclaw_roster_reports_total{outcome}` | counter | conversation roster reports by outcome (see "Operating activity") |

@@ -298,6 +298,32 @@ enum VolumeAction {
     Delete(VolumeNameArgs),
     /// List a class's instances (per-principal or per-conversation volumes), or mark one or all of them for deletion.
     Instances(VolumeInstancesArgs),
+    /// The post-restore hold on orphan PVC deletion (docs/specs/2026-12-01-v2-data-governance.md 9): list the orphan candidates and the hold,
+    /// or release the hold.
+    Orphans(VolumeOrphansArgs),
+}
+
+#[derive(Args)]
+struct VolumeOrphansArgs {
+    #[command(subcommand)]
+    action: VolumeOrphansAction,
+}
+
+#[derive(Subcommand)]
+enum VolumeOrphansAction {
+    /// Print the hold state and the orphan PVC candidates (name, volume id, class, size, age) the sweep would delete once released.
+    List(VolumeListArgs),
+    /// Release the hold after reviewing the list. `--expected-orphans` must equal the number the list shows now, or nothing is released.
+    Release(VolumeOrphansReleaseArgs),
+}
+
+#[derive(Args)]
+struct VolumeOrphansReleaseArgs {
+    /// The orphan count you reviewed (`volume orphans list`).
+    #[arg(long, alias = "expected")]
+    expected_orphans: u64,
+    #[command(flatten)]
+    token: TokenArg,
 }
 
 #[derive(Args)]
@@ -1669,6 +1695,34 @@ enum AuditAction {
         /// RFC3339 timestamp; only rows at or after this instant.
         #[arg(long)]
         since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Stream the authorization audit log as NDJSON on stdout, oldest first (docs/specs/2026-12-01-v2-data-governance.md 7). Rows younger
+    /// than five seconds are left for the next pull: resume with `--after-id <last id>`. Prints `exported <n> rows, last id <id>` on
+    /// stderr when the stream ended cleanly; a broken stream exits non-zero without that line.
+    Export {
+        /// Filter to one principal by username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// "allow" or "deny".
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Exact resource string match.
+        #[arg(long)]
+        resource: Option<String>,
+        /// RFC3339 timestamp; only rows at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only rows with a greater id (the last id of the previous pull).
+        #[arg(long)]
+        after_id: Option<u64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -2786,6 +2840,43 @@ fn rbac_error_message(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// Counts the rows of an NDJSON audit export as it streams past, and remembers the last id (the `--after-id` of the next pull).
+#[derive(Default)]
+struct ExportTally {
+    rows: u64,
+    last_id: Option<i64>,
+    /// The bytes of the line still being received.
+    partial: Vec<u8>,
+}
+
+impl ExportTally {
+    fn feed(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.partial.extend_from_slice(part);
+            if part.last() != Some(&b'\n') {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.partial) {
+                self.rows += 1;
+                self.last_id = v["id"].as_i64().or(self.last_id);
+            }
+            self.partial.clear();
+        }
+    }
+
+    /// No row was left half-received.
+    fn is_complete(&self) -> bool {
+        self.partial.is_empty()
+    }
+
+    fn summary(&self) -> String {
+        match self.last_id {
+            Some(id) => format!("exported {} rows, last id {id}", self.rows),
+            None => format!("exported {} rows, last id -", self.rows),
+        }
+    }
+}
+
 fn read_password_stdin() -> anyhow::Result<String> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
@@ -3083,6 +3174,32 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Volume(VolumeArgs { action }) => match action {
+            VolumeAction::Orphans(VolumeOrphansArgs { action }) => match action {
+                VolumeOrphansAction::List(VolumeListArgs { token: TokenArg { token } }) => {
+                    let resp = client.get(admin_url(&cli.url, &["volumes", "orphans"])?).bearer_auth(&token).send().await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, None));
+                    }
+                    let parsed: serde_json::Value = serde_json::from_str(&response_body).context("parsing the orphan list response")?;
+                    println!("{}", render_manifest_json(&parsed));
+                }
+                VolumeOrphansAction::Release(VolumeOrphansReleaseArgs { expected_orphans, token: TokenArg { token } }) => {
+                    let resp = client
+                        .post(admin_url(&cli.url, &["volumes", "orphans", "release"])?)
+                        .bearer_auth(&token)
+                        .json(&serde_json::json!({ "expected_orphans": expected_orphans }))
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, None));
+                    }
+                    println!("{}", response_body.trim());
+                }
+            },
             VolumeAction::Put(VolumePutArgs { file, token: TokenArg { token } }) => {
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("reading volume class file {}", file.display()))?;
@@ -4423,6 +4540,7 @@ async fn run() -> anyhow::Result<()> {
                 verdict,
                 resource,
                 since,
+                until,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["audit", "authz"])?;
@@ -4440,9 +4558,52 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(s) = &since {
                         q.append_pair("since", s);
                     }
+                    if let Some(u) = &until {
+                        q.append_pair("until", u);
+                    }
                 }
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
+            }
+            AuditAction::Export { user, verdict, resource, since, until, after_id, token: TokenArg { token } } => {
+                let mut url = admin_url(&cli.url, &["audit", "authz", "export"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("user", &user), ("verdict", &verdict), ("resource", &resource), ("since", &since), ("until", &until)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                    if let Some(n) = after_id {
+                        q.append_pair("after_id", &n.to_string());
+                    }
+                }
+                // An export has no overall deadline (it runs as long as the log is long); only connecting is bounded.
+                let mut builder = reqwest::Client::builder().connect_timeout(REQUEST_TIMEOUT);
+                if let Some(path) = &cli.ca_file {
+                    let pem = std::fs::read(path).with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
+                    builder = builder.add_root_certificate(
+                        reqwest::Certificate::from_pem(&pem).with_context(|| format!("{} is not a PEM certificate", path.display()))?,
+                    );
+                }
+                let stream_client = builder.build().context("building the HTTP client")?;
+                let resp = stream_client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let mut tally = ExportTally::default();
+                let mut out = std::io::stdout().lock();
+                let mut body = resp.bytes_stream();
+                while let Some(chunk) = futures::StreamExt::next(&mut body).await {
+                    let chunk = chunk.context("the audit export stream broke; resume with --after-id")?;
+                    tally.feed(&chunk);
+                    std::io::Write::write_all(&mut out, &chunk)?;
+                }
+                std::io::Write::flush(&mut out)?;
+                anyhow::ensure!(tally.is_complete(), "the audit export ended in the middle of a row; resume with --after-id");
+                eprintln!("{}", tally.summary());
             }
         },
         Command::ApiKey(ApiKeyArgs { action }) => match action {
@@ -6947,5 +7108,40 @@ mod tests {
         let out = render_usage_report(&report);
         assert!(out.starts_with("2026-12-01 to 2026-12-02\nUSER"), "{out}");
         assert!(out.contains("alice") && out.contains("$0.01"), "{out}");
+    }
+    #[test]
+    fn audit_export_and_volume_orphans_parse() {
+        let base = ["kubeclaw-admin", "--url", "http://x"];
+        let parse = |tail: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend(tail);
+            Cli::try_parse_from(a).is_ok()
+        };
+        assert!(parse(&["audit", "export", "--token", "t"]));
+        assert!(parse(&[
+            "audit", "export", "--user", "u", "--verdict", "deny", "--resource", "tool:x", "--since", "2026-01-01T00:00:00Z",
+            "--until", "2026-02-01T00:00:00Z", "--after-id", "42", "--token", "t"
+        ]));
+        assert!(!parse(&["audit", "export", "--after-id", "x", "--token", "t"]));
+        assert!(parse(&["audit", "authz", "--until", "2026-02-01T00:00:00Z", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "list", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "release", "--expected-orphans", "3", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "release", "--expected", "0", "--token", "t"]));
+        assert!(!parse(&["volume", "orphans", "release", "--token", "t"]));
+        assert!(!parse(&["volume", "orphans", "release", "--expected-orphans", "-1", "--token", "t"]));
+    }
+
+    #[test]
+    fn export_tally_counts_rows_across_chunk_boundaries_and_detects_a_cut_row() {
+        let mut t = ExportTally::default();
+        t.feed(b"{\"id\":1}\n{\"id\"");
+        assert!(!t.is_complete());
+        t.feed(b":2}\n{\"id\":7}\n");
+        assert!(t.is_complete());
+        assert_eq!(t.summary(), "exported 3 rows, last id 7");
+        assert_eq!(ExportTally::default().summary(), "exported 0 rows, last id -");
+        let mut cut = ExportTally::default();
+        cut.feed(b"{\"id\":1}\n{\"id\":2");
+        assert!(!cut.is_complete());
     }
 }

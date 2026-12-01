@@ -23,6 +23,9 @@ use super::{require_admin_grant, AdminJson, AdminState};
 
 pub const RESOURCE: &str = "admin:volumes";
 
+/// A class cannot be named this: `/admin/volumes/orphans` is the post-restore orphan list route, which wins over `/admin/volumes/:name`.
+pub const RESERVED_NAME: &str = "orphans";
+
 /// The default `idle_days` of a principal or conversation class (V3).
 pub const DEFAULT_IDLE_DAYS: u32 = 30;
 pub const MIN_SIZE_MIB: u64 = 64;
@@ -265,6 +268,9 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
     if !is_class_name(&c.name) {
         return Err(invalid("name", format!("name {:?} must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit", c.name)));
     }
+    if c.name == RESERVED_NAME {
+        return Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")));
+    }
     if !volume::SCOPES.contains(&c.scope.as_str()) {
         return Err(invalid(
             "scope",
@@ -476,6 +482,127 @@ pub async fn delete_volume_route(
             Err(AdminError::internal())
         }
     }
+}
+
+// ---------- orphan PVCs and the post-restore hold (docs/specs/2026-12-01-v2-data-governance.md 9.4) ----------
+
+/// `PUT /admin/volumes/orphans`: the static orphan route shadows `/admin/volumes/:name`, so a PUT of the reserved name lands here
+/// and is answered with the same 400 a body naming it gets.
+#[allow(clippy::result_large_err)]
+pub async fn put_reserved_name_route(_: Authed) -> Result<Response, AdminError> {
+    Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")))
+}
+
+/// `DELETE /admin/volumes/orphans`: a class created under that name before it was reserved must stay deletable.
+#[allow(clippy::result_large_err)]
+pub async fn delete_reserved_name_route(
+    state: State<Arc<AdminState>>,
+    authed: Authed,
+) -> Result<StatusCode, AdminError> {
+    delete_volume_route(state, authed, Path(RESERVED_NAME.to_string())).await
+}
+
+fn volumes_unavailable() -> AdminError {
+    AdminError::conflict(
+        "volumes_unavailable",
+        "this coordinator cannot list or delete PVCs (managed volumes are not available here); the hold is unchanged",
+    )
+}
+
+fn kubernetes_unavailable() -> AdminError {
+    AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "kubernetes_unavailable",
+        "listing the managed volume PVCs failed; try again later (the hold is unchanged)",
+    )
+}
+
+/// The orphan candidates as the sweep sees them (`volume_sweep::orphans`), or the answer to send instead.
+#[allow(clippy::result_large_err)]
+async fn current_orphans(state: &AdminState) -> Result<Vec<crate::jobs::ManagedPvc>, AdminError> {
+    let jobs = match &state.jobs {
+        Some(j) if j.volume_available() => j.clone(),
+        _ => return Err(volumes_unavailable()),
+    };
+    crate::task::volume_sweep::orphans(&state.pool, jobs.as_ref()).await.map_err(|e| {
+        tracing::warn!(error = ?e, "listing the orphan managed volume PVCs failed");
+        kubernetes_unavailable()
+    })
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_hold(state: &AdminState) -> Result<Option<volume::RestoreMarker>, AdminError> {
+    volume::restore_hold(&state.pool).await.map_err(|e| {
+        tracing::error!(error = ?e, "reading the restore hold failed");
+        AdminError::internal()
+    })
+}
+
+/// `GET /admin/volumes/orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
+#[allow(clippy::result_large_err)]
+pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed) -> Result<Json<serde_json::Value>, AdminError> {
+    let hold = read_hold(&state).await?;
+    let orphans = current_orphans(&state).await?;
+    let now = chrono::Utc::now();
+    let items: Vec<_> = orphans
+        .into_iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "volume_id": p.volume_id,
+                "class": p.class,
+                "size": p.size,
+                "created_at": p.created,
+                "age_seconds": (now - p.created).num_seconds().max(0),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "held": hold.is_some(),
+        "restored_at": hold.as_ref().map(|h| h.restored_at),
+        "dump": hold.as_ref().and_then(|h| h.dump.clone()),
+        "orphans": items,
+    })))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseBody {
+    expected_orphans: u64,
+}
+
+/// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `409 volumes_unavailable`,
+/// the listing (`503`: never released blind), `409 orphans_changed`, then the release, one audit row and the gauge.
+#[allow(clippy::result_large_err)]
+pub async fn release_orphans_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    AdminJson(body): AdminJson<ReleaseBody>,
+) -> Result<Response, AdminError> {
+    let no_hold = || AdminError::conflict("no_hold", "no restore hold is on");
+    read_hold(&state).await?.ok_or_else(no_hold)?;
+    let current = current_orphans(&state).await?.len() as u64;
+    if current != body.expected_orphans {
+        let message = format!("expected {} orphan PVC(s) but {current} are listed now; review and retry", body.expected_orphans);
+        return Ok(AdminError::conflict("orphans_changed", message).into_response_with_current(current));
+    }
+    match volume::release_restore_hold(&state.pool, principal).await {
+        Ok(true) => {}
+        Ok(false) => return Err(no_hold()),
+        Err(e) => {
+            tracing::error!(error = ?e, "releasing the restore hold failed");
+            return Err(AdminError::internal());
+        }
+    }
+    crate::turn::volume::set_orphan_sweep_held(false);
+    let reason = format!("restore hold released: expected_orphans={}", body.expected_orphans);
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "volumes:orphans", "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = ?e, "writing the restore hold release audit row failed");
+    }
+    tracing::info!(admin = %principal.0, orphans = current, "restore hold released");
+    Ok(Json(json!({ "released": true, "orphans": current })).into_response())
 }
 
 // ---------- instance routes ----------

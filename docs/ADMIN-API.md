@@ -122,6 +122,9 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `volume_immutable` | `PUT /admin/volumes/:name` | an immutable field changes while instances exist (`field` names it) |
 | `volume_in_use` | `DELETE /admin/volumes/:name` | a tool or sandbox manifest names the class |
 | `volume_has_instances` | `DELETE /admin/volumes/:name` | instance rows still exist |
+| `no_hold` | `POST /admin/volumes/orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
+| `volumes_unavailable` | `POST /admin/volumes/orphans/release`, `GET /admin/volumes/orphans` | this coordinator cannot list or delete PVCs (no RBAC component, no runner); the hold is unchanged |
+| `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now (the body carries `current`) |
 | `external_name` | `PUT /admin/secrets/:name` | the name is an external pointer (also when it became one during the write) |
 | `managed_name` | `POST /admin/secrets` | the name is a managed secret |
 | `backend_read_only` | `PUT /admin/secrets/:name`, `DELETE /admin/secrets/:name` | the secret backend is the read-only `file` backend |
@@ -638,6 +641,22 @@ Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (
 ### DELETE /admin/volumes/:name/instances/:id
 
 Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing), `404` when the class or instance does not exist, `400` for an id that is not a UUID.
+
+### GET /admin/volumes/orphans
+
+Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_seconds"}]}`, oldest first, not paginated. `409` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
+
+### POST /admin/volumes/orphans/release
+
+Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>}`. Releases the hold after the operator reviewed the list. Refusals in order: `409` `no_hold`, `409` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
+
+### PUT /admin/volumes/orphans
+
+Grant `admin:volumes`, admin. Always `400` `invalid_volume`: `orphans` is a reserved class name.
+
+### DELETE /admin/volumes/orphans
+
+Grant `admin:volumes`, admin. Deletes a class that was named `orphans` before the name was reserved (as `DELETE /admin/volumes/:name`).
 
 ## Channel instances
 
@@ -1307,7 +1326,11 @@ the lineage fields `turn_id`, `via` and `agent_run_id`; every key is always pres
 | `agent_run_id` | string or `null` | below |
 | `created_at` | RFC 3339 | when the row was written |
 
-Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource=` (exact match), `since=<RFC 3339>`.
+Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource=` (exact match), `since=<RFC 3339>` (at or after), `until=<RFC 3339>` (before).
+
+### GET /admin/audit/authz/export
+
+Grant `admin:audit`, read. The same rows as `GET /admin/audit/authz` as NDJSON (`application/x-ndjson`, one list item per line), oldest first, streamed in batches of 1000 outside the request timeout. Parameters: `since`, `until`, `user`, `verdict`, `resource` (as above) and `after_id` (a positive integer: only greater ids; resume with the last id received). Rows younger than five seconds are left for the next pull. Errors before the body: `400`, `404` unknown `user`, `429` `export_limit` (at most 8 exports per process, 2 per principal). One audit row (`audit:export`, verb `read`, `via` `admin`) records the filters at the start. A revoked grant or a database error ends the body with a broken (aborted) response.
 
 Rows written for a call made under a subagent run's delegation, including nested gateway `/mcp` calls, refusals, approvals and attachment fetches, carry that run's id as `agent_run_id` (`null` otherwise).
 

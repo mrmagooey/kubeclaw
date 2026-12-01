@@ -40,6 +40,7 @@ pub(crate) struct ListAuditQuery {
     verdict: Option<String>,
     resource: Option<String>,
     since: Option<String>,
+    until: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -79,6 +80,33 @@ impl From<audit::AuditRow> for AuditRowResponse {
     }
 }
 
+/// An RFC3339 query parameter, or a 400 naming it.
+#[allow(clippy::result_large_err)]
+pub(super) fn parse_ts(
+    name: &str,
+    raw: Option<&str>,
+) -> Result<Option<chrono::DateTime<chrono::Utc>>, AdminError> {
+    raw.map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .map(|t| t.map(|dt| dt.with_timezone(&chrono::Utc)))
+        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid `{name}`: {e}")).into())
+}
+
+/// The `user` filter: a username resolved to its id (404 naming `user` when unknown).
+#[allow(clippy::result_large_err)]
+pub(super) async fn resolve_user(
+    state: &AdminState,
+    username: Option<&str>,
+) -> Result<Option<uuid::Uuid>, AdminError> {
+    let Some(username) = username else { return Ok(None) };
+    let id = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
+        .await
+        .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
+    id.map(Some).ok_or_else(|| {
+        AdminError::not_found(format!("no user named `{username}`")).with_field("user")
+    })
+}
+
 /// `GET /admin/audit/authz[?user=&verdict=&resource=&since=&limit=&
 /// cursor=]` (S3-T3). Order: auth, grant, request-shape validation
 /// (`verdict` enum, `limit`/`cursor`, `since` parses as RFC3339 -- all 400 on
@@ -99,26 +127,9 @@ pub async fn list_authz_audit_route(
     let before_id = exactly::<1>(&page.after)?
         .map(|[id]| id.parse::<i64>().map_err(|_| invalid_cursor()))
         .transpose()?;
-    let since = q
-        .since
-        .as_deref()
-        .map(chrono::DateTime::parse_from_rfc3339)
-        .transpose()
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid `since`: {e}")))?
-        .map(|dt| dt.with_timezone(&chrono::Utc));
-
-    let user_id = match &q.user {
-        Some(username) => {
-            let id: Option<uuid::Uuid> =
-                kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
-                    .await
-                    .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-            Some(id.ok_or_else(|| {
-                AdminError::not_found(format!("no user named `{username}`")).with_field("user")
-            })?)
-        }
-        None => None,
-    };
+    let since = parse_ts("since", q.since.as_deref())?;
+    let until = parse_ts("until", q.until.as_deref())?;
+    let user_id = resolve_user(&state, q.user.as_deref()).await?;
 
     let rows = audit::list_authz_audit(
         &state.pool,
@@ -126,7 +137,7 @@ pub async fn list_authz_audit_route(
         q.verdict.as_deref(),
         q.resource.as_deref(),
         since,
-        None,
+        until,
         before_id,
         page.limit + 1,
     )

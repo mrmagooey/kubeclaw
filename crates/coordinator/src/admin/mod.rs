@@ -31,6 +31,7 @@ mod api_key_routes;
 pub mod activity_api;
 pub mod approval_api;
 mod approval_routes;
+pub mod audit_export;
 mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
@@ -404,6 +405,8 @@ pub struct AdminState {
     pub approval_streams: approval_api::ApprovalStreams,
     /// Open `GET /v1/activity/events` streams, capped per process and per principal (counted apart from the approvals streams).
     pub activity_streams: activity_api::ActivityStreams,
+    /// Open `GET /admin/audit/authz/export` streams (8 in total, 2 per principal; counted apart from the event streams).
+    pub audit_export_streams: audit_export::AuditExportStreams,
     /// The conversations a principal is a roster member of, for the activity API's member level (spec 6.1).
     pub member_source: Arc<dyn crate::activity::access::MemberSource>,
     /// How often an approvals stream sends a keepalive and re-checks its credential (spec section 4.5).
@@ -462,6 +465,7 @@ impl AdminState {
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
             activity_streams: activity_api::ActivityStreams::default(),
+            audit_export_streams: audit_export::AuditExportStreams::default(),
             member_source: Arc::new(crate::activity::access::NoMembers),
             approval_keepalive: approval_api::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
@@ -490,6 +494,12 @@ impl AdminState {
     /// Test-only: replaces the activity stream caps (production: 64 per process, 4 per principal).
     pub fn with_activity_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
         self.activity_streams = activity_api::ActivityStreams::with_caps(global, per_principal);
+        self
+    }
+
+    /// Test-only: replaces the audit export caps (production: 8 per process, 2 per principal).
+    pub fn with_audit_export_caps(mut self, global: usize, per_principal: usize) -> Self {
+        self.audit_export_streams = audit_export::AuditExportStreams::with_caps(global, per_principal);
         self
     }
 
@@ -604,7 +614,9 @@ impl AdminState {
 
 /// The long-lived event stream routes, merged outside the request timeout.
 fn stream_routes() -> AdminRoutes {
-    approval_api::stream_routes().merge(activity_api::stream_routes())
+    approval_api::stream_routes()
+        .merge(activity_api::stream_routes())
+        .merge(audit_export::stream_routes())
 }
 
 /// The specs of every route the admin listener serves (needs no state).
@@ -683,6 +695,10 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/tool-output-rules/:name", tool_output_rule_routes::get_rule_route, Access::read("admin:tool_output_rules"))
         .delete("/admin/tool-output-rules/:name", tool_output_rule_routes::delete_rule_route, Access::admin("admin:tool_output_rules"))
         .get("/admin/volumes", volume_routes::list_volumes_route, Access::read("admin:volumes"))
+        .get("/admin/volumes/orphans", volume_routes::list_orphans_route, Access::read("admin:volumes"))
+        .post("/admin/volumes/orphans/release", volume_routes::release_orphans_route, Access::admin("admin:volumes"))
+        .put("/admin/volumes/orphans", volume_routes::put_reserved_name_route, Access::admin("admin:volumes"))
+        .delete("/admin/volumes/orphans", volume_routes::delete_reserved_name_route, Access::admin("admin:volumes"))
         .put("/admin/volumes/:name", volume_routes::put_volume_route, Access::admin("admin:volumes"))
         .get("/admin/volumes/:name", volume_routes::get_volume_route, Access::read("admin:volumes"))
         .delete("/admin/volumes/:name", volume_routes::delete_volume_route, Access::admin("admin:volumes"))
