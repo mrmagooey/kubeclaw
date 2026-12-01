@@ -459,6 +459,12 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
         return Err(PrincipalDisabled.into());
     }
 
+    // The usage budget, BEFORE the quota: both are refusals, but the budget check consumes nothing, so a budget-refused turn costs no
+    // `llm_turn` quota unit (the quota check below consumes one). A turn whose first model call would be refused is refused here,
+    // before the user row is persisted, a task follow-up is consumed or a hook or the prompt build runs, exactly as a quota refusal
+    // is (docs/specs/2026-12-01-v2-usage-budgets.md 5.3). The loop checks again before every model call; a failing read fails open.
+    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+
     // Step 5: quota.
     match quota::check_and_consume(
         &deps.pool,
@@ -775,6 +781,32 @@ async fn consume_model_stream(
     covered: bool,
     narrated: bool,
 ) -> anyhow::Result<StreamedReply> {
+    // The usage budget check before every model call, including the later iterations of a turn: a budget exhausted mid-turn ends the
+    // turn here with the refusal text (docs/specs/2026-12-01-v2-usage-budgets.md 5.3, 6.2). A broken budget read fails open.
+    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+    // One record per call, however it ends: at the end of the stream below (a stream cut after its usage block still spent those
+    // tokens) or, when the turn body is dropped mid-stream (cancel, deadline), by the guard's drop.
+    let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &deps.model);
+    let reply = read_model_stream(deps, ctx, trail, tap, req, batch_no, visible, thinking_frames, call_thinking, covered, narrated, &mut rec.usage).await;
+    rec.finish().await;
+    reply
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_model_stream(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    tap: &ActivityTap,
+    req: CompletionRequest,
+    batch_no: u32,
+    visible: &[tools::VisibleTool],
+    thinking_frames: Option<&channel_output::ThinkingFrames>,
+    call_thinking: Option<u32>,
+    covered: bool,
+    narrated: bool,
+    ledger: &mut crate::usage::CallUsage,
+) -> anyhow::Result<StreamedReply> {
     // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
     let mut model_scope = tap.model_call(batch_no, &deps.model);
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
@@ -836,8 +868,12 @@ async fn consume_model_stream(
             }
             StreamEvent::Usage {
                 input_tokens,
+                uncached_input_tokens,
+                cache_creation_tokens,
+                cache_read_tokens,
                 output_tokens,
             } => {
+                ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
                 // Saturating, not wrapping: `prompt_tokens` is `i32` in
                 // the store (spec T1), and a `u32` input_tokens count
                 // above `i32::MAX` must clamp rather than go negative.

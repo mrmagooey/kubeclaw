@@ -125,6 +125,9 @@ enum Command {
     /// admin:quota. No escalation guard -- a bucket bounds consumption, it
     /// grants no permission.
     Quota(QuotaArgs),
+    /// Model token and cost usage reports and usage budgets (`admin:usage`: `read` for `report`, `calls`, `budget list|show`;
+    /// `admin` for `budget set|remove`). A budget caps a user's, a group's or a channel instance's tokens or cost per UTC day or month.
+    Usage(UsageArgs),
     /// Put, get, list or delete a subagent profile (`admin:agent_profiles`).
     AgentProfile(AgentProfileArgs),
     /// List or show subagent runs (`admin:agent_runs`).
@@ -878,6 +881,197 @@ enum QuotaAction {
         subject: QuotaSubjectArg,
         #[arg(long)]
         kind: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct UsageArgs {
+    #[command(subcommand)]
+    action: UsageAction,
+}
+
+#[derive(Subcommand)]
+enum UsageAction {
+    /// Report usage from the daily rollup (`GET /admin/usage`): tokens, cost and calls per `--group-by` key. `--group-by group`
+    /// counts a user's usage in every group the user is in, so its rows overlap. Defaults: the current UTC month to today, by user.
+    Report {
+        /// First UTC day, YYYY-MM-DD (inclusive).
+        #[arg(long)]
+        from: Option<String>,
+        /// Last UTC day, YYYY-MM-DD (inclusive); the span is at most 400 days.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, value_enum, default_value = "user")]
+        group_by: UsageGroupBy,
+        /// Only this user (username or id).
+        #[arg(long)]
+        user: Option<String>,
+        /// Only users currently in this group.
+        #[arg(long)]
+        group: Option<String>,
+        /// Only this channel instance.
+        #[arg(long)]
+        channel_instance: Option<String>,
+        /// Only this model id.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only this call site: turn, agent, compaction or gateway.
+        #[arg(long)]
+        source: Option<String>,
+        /// Print the server's JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List individual model calls from the ledger (`GET /admin/usage/calls`), newest first. Only the ledger window
+    /// (`KUBECLAW_RETENTION_USAGE_DAYS`) exists. The global `--limit` caps the rows (default 100 here).
+    Calls {
+        /// RFC 3339 timestamp; calls at or after it.
+        #[arg(long)]
+        from: Option<String>,
+        /// RFC 3339 timestamp; calls before it.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        channel_instance: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// turn, agent, compaction or gateway.
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Set, list, show or remove usage budgets.
+    Budget(UsageBudgetArgs),
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsageGroupBy {
+    User,
+    Group,
+    ChannelInstance,
+    Model,
+    Day,
+    Source,
+}
+
+impl UsageGroupBy {
+    fn wire(self) -> &'static str {
+        match self {
+            UsageGroupBy::User => "user",
+            UsageGroupBy::Group => "group",
+            UsageGroupBy::ChannelInstance => "channel_instance",
+            UsageGroupBy::Model => "model",
+            UsageGroupBy::Day => "day",
+            UsageGroupBy::Source => "source",
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsageMetric {
+    Tokens,
+    CostUsd,
+}
+
+impl UsageMetric {
+    fn wire(self) -> &'static str {
+        match self {
+            UsageMetric::Tokens => "tokens",
+            UsageMetric::CostUsd => "cost_usd",
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsagePeriod {
+    Day,
+    Month,
+}
+
+impl UsagePeriod {
+    fn wire(self) -> &'static str {
+        match self {
+            UsagePeriod::Day => "day",
+            UsagePeriod::Month => "month",
+        }
+    }
+}
+
+#[derive(Args)]
+struct UsageBudgetArgs {
+    #[command(subcommand)]
+    action: UsageBudgetAction,
+}
+
+/// Exactly one budget subject.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct UsageSubjectArg {
+    /// A username (the anonymous principal is the user `anonymous`; service principals are `svc:<capability>`).
+    #[arg(long)]
+    user: Option<String>,
+    /// A group name: the budget covers the summed usage of the group's current members.
+    #[arg(long)]
+    group: Option<String>,
+    /// A channel instance id: the budget covers every call made through it.
+    #[arg(long)]
+    channel_instance: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum UsageBudgetAction {
+    /// Create or update a budget. `--max` is a positive integer for `tokens` and a USD decimal with at most 6 fraction digits for
+    /// `cost-usd` (a `cost-usd` budget is refused while a model the deployment can call has no price in `KUBECLAW_MODEL_PRICES`).
+    Set {
+        #[command(flatten)]
+        subject: UsageSubjectArg,
+        #[arg(long, value_enum)]
+        metric: UsageMetric,
+        #[arg(long, value_enum)]
+        period: UsagePeriod,
+        /// The budget's ceiling for the period (named `--max` because `--limit` is the global row cap).
+        #[arg(long)]
+        max: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List every budget with its spend in the current period.
+    List {
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one budget with its spend.
+    Show {
+        #[command(flatten)]
+        subject: UsageSubjectArg,
+        #[arg(long, value_enum)]
+        metric: UsageMetric,
+        #[arg(long, value_enum)]
+        period: UsagePeriod,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a budget; it stops applying from the next model call.
+    Remove {
+        #[command(flatten)]
+        subject: UsageSubjectArg,
+        #[arg(long, value_enum)]
+        metric: UsageMetric,
+        #[arg(long, value_enum)]
+        period: UsagePeriod,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1837,6 +2031,240 @@ fn quota_subject_request(
         body["refill_per_second"] = serde_json::json!(refill_per_second);
     }
     body
+}
+
+/// The `(subject_kind, subject)` path segments of a usage budget URL (`admin_url` percent-encodes each, so `svc:docs` is `svc%3Adocs`).
+fn usage_subject(subject: &UsageSubjectArg) -> (&'static str, String) {
+    match (&subject.user, &subject.group, &subject.channel_instance) {
+        (Some(u), _, _) => ("user", u.clone()),
+        (None, Some(g), _) => ("group", g.clone()),
+        (None, None, Some(c)) => ("channel_instance", c.clone()),
+        // clap's group guarantees exactly one is given.
+        (None, None, None) => ("", String::new()),
+    }
+}
+
+/// The `PUT /admin/usage/budgets` body. The limit is a JSON integer for `tokens` and the decimal string for `cost_usd`.
+fn usage_budget_body(
+    subject: &UsageSubjectArg,
+    metric: UsageMetric,
+    period: UsagePeriod,
+    max: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let (kind, name) = usage_subject(subject);
+    let limit = match metric {
+        UsageMetric::Tokens => serde_json::json!(max.parse::<u64>().map_err(
+            |_| anyhow::anyhow!("a tokens budget needs a positive integer --max, got {max:?}")
+        )?),
+        UsageMetric::CostUsd => serde_json::json!(max),
+    };
+    Ok(serde_json::json!({
+        "subject": { kind: name },
+        "metric": metric.wire(),
+        "period": period.wire(),
+        "limit": limit,
+    }))
+}
+
+/// Strips control characters from server-supplied text (names, models) before it reaches a terminal.
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Left-aligned columns separated by two spaces; the last column is not padded.
+fn render_columns(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            widths[i] = widths[i].max(c.chars().count());
+        }
+    }
+    let line = |cells: Vec<String>| {
+        let last = cells.len() - 1;
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == last {
+                    c.clone()
+                } else {
+                    format!("{c:<w$}", w = widths[i])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    std::iter::once(line(headers.iter().map(|h| h.to_string()).collect()))
+        .chain(rows.iter().map(|r| line(r.clone())))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A budget's subject as the server shows it: `user alice`, `group eng` or `channel c1`.
+fn usage_subject_text(b: &serde_json::Value) -> String {
+    let s = &b["subject"];
+    for (k, label) in [
+        ("user", "user"),
+        ("group", "group"),
+        ("channel_instance", "channel"),
+    ] {
+        if let Some(v) = s[k].as_str() {
+            return format!("{label} {}", clean(v));
+        }
+    }
+    "-".to_string()
+}
+
+/// A budget amount: tokens as an integer, cost as `$<decimal>`.
+fn usage_amount(b: &serde_json::Value, v: &serde_json::Value) -> String {
+    match (b["metric"].as_str(), v.as_str()) {
+        (Some("cost_usd"), Some(d)) => format!("${}", clean(d)),
+        _ => v.to_string(),
+    }
+}
+
+fn usage_budget_row(b: &serde_json::Value) -> Vec<String> {
+    vec![
+        usage_subject_text(b),
+        clean(b["metric"].as_str().unwrap_or("-")),
+        clean(b["period"].as_str().unwrap_or("-")),
+        usage_amount(b, &b["spent"]),
+        usage_amount(b, &b["limit"]),
+        b["unpriced_calls"].to_string(),
+        clean(b["resets_at"].as_str().unwrap_or("-")),
+    ]
+}
+
+const USAGE_BUDGET_HEADERS: [&str; 7] = [
+    "SUBJECT",
+    "METRIC",
+    "PERIOD",
+    "SPENT",
+    "LIMIT",
+    "UNPRICED",
+    "RESETS_AT",
+];
+
+/// A table of budgets (`usage budget list`, `show`, `set`).
+fn render_usage_budgets(items: &[serde_json::Value]) -> String {
+    let rows: Vec<Vec<String>> = items.iter().map(usage_budget_row).collect();
+    render_columns(&USAGE_BUDGET_HEADERS, &rows)
+}
+
+/// The `usage report` table: one row per key, then the range line.
+fn render_usage_report(body: &serde_json::Value) -> String {
+    let rows: Vec<Vec<String>> = body["rows"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            vec![
+                match r["key"].as_str() {
+                    Some("") | None => "-".to_string(),
+                    Some(k) => clean(k),
+                },
+                r["tokens"].to_string(),
+                r["input_tokens"].to_string(),
+                r["cache_creation_tokens"].to_string(),
+                r["cache_read_tokens"].to_string(),
+                r["output_tokens"].to_string(),
+                format!("${}", clean(r["cost_usd"].as_str().unwrap_or("0"))),
+                r["calls"].to_string(),
+                r["unpriced_calls"].to_string(),
+            ]
+        })
+        .collect();
+    let key = clean(body["group_by"].as_str().unwrap_or("key")).to_uppercase();
+    let table = render_columns(
+        &[
+            &key,
+            "TOKENS",
+            "INPUT",
+            "CACHE_WRITE",
+            "CACHE_READ",
+            "OUTPUT",
+            "COST",
+            "CALLS",
+            "UNPRICED",
+        ],
+        &rows,
+    );
+    format!(
+        "{} to {}\n{table}",
+        clean(body["from"].as_str().unwrap_or("?")),
+        clean(body["to"].as_str().unwrap_or("?"))
+    )
+}
+
+/// The `usage calls` table, one row per ledger row.
+fn render_usage_calls(items: &serde_json::Value) -> String {
+    let rows: Vec<Vec<String>> = items
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            let s = |k: &str| clean(c[k].as_str().unwrap_or("-"));
+            vec![
+                s("created_at"),
+                s("user"),
+                s("channel_instance"),
+                s("source"),
+                s("model"),
+                c["input_tokens"].to_string(),
+                c["cache_creation_tokens"].to_string(),
+                c["cache_read_tokens"].to_string(),
+                c["output_tokens"].to_string(),
+                c["cost_usd"]
+                    .as_str()
+                    .map_or("-".to_string(), |d| format!("${}", clean(d))),
+            ]
+        })
+        .collect();
+    render_columns(
+        &[
+            "CREATED_AT",
+            "USER",
+            "CHANNEL",
+            "SOURCE",
+            "MODEL",
+            "INPUT",
+            "CACHE_WRITE",
+            "CACHE_READ",
+            "OUTPUT",
+            "COST",
+        ],
+        &rows,
+    )
+}
+
+/// `GET`s `url` and returns the JSON body.
+async fn get_json(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let resp = client.get(url).bearer_auth(token).send().await?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(rbac_error_message(status, &body));
+    }
+    serde_json::from_str(&body).context("parsing the response")
+}
+
+/// Appends each `Some` filter as a query pair.
+fn with_query(mut url: reqwest::Url, pairs: &[(&str, &Option<String>)]) -> reqwest::Url {
+    {
+        let mut q = url.query_pairs_mut();
+        for (k, v) in pairs {
+            if let Some(v) = v {
+                q.append_pair(k, v);
+            }
+        }
+    }
+    url
 }
 
 /// The largest value `PUT /admin/secrets/:name` accepts (mirrors `admin::secret_routes::MAX_SECRET_VALUE_BYTES`); checked here only
@@ -3483,6 +3911,185 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
             }
+        },
+        Command::Usage(UsageArgs { action }) => match action {
+            UsageAction::Report {
+                from,
+                to,
+                group_by,
+                user,
+                group,
+                channel_instance,
+                model,
+                source,
+                json,
+                token: TokenArg { token },
+            } => {
+                let group_by = Some(group_by.wire().to_string());
+                let url = with_query(
+                    admin_url(&cli.url, &["usage"])?,
+                    &[
+                        ("from", &from),
+                        ("to", &to),
+                        ("group_by", &group_by),
+                        ("user", &user),
+                        ("group", &group),
+                        ("channel_instance", &channel_instance),
+                        ("model", &model),
+                        ("source", &source),
+                    ],
+                );
+                let body = get_json(&client, url, &token).await?;
+                if json {
+                    println!("{}", render_manifest_json(&body));
+                } else {
+                    println!("{}", render_usage_report(&body));
+                }
+            }
+            UsageAction::Calls {
+                from,
+                to,
+                user,
+                channel_instance,
+                model,
+                source,
+                json,
+                token: TokenArg { token },
+            } => {
+                let url = with_query(
+                    admin_url(&cli.url, &["usage", "calls"])?,
+                    &[
+                        ("from", &from),
+                        ("to", &to),
+                        ("user", &user),
+                        ("channel_instance", &channel_instance),
+                        ("model", &model),
+                        ("source", &source),
+                    ],
+                );
+                // The ledger is large: without `--limit` show the newest 100 rather than every page.
+                let all = list_all(
+                    &client,
+                    url,
+                    &token,
+                    Some(cli.limit.unwrap_or(100)),
+                    rbac_error_message,
+                )
+                .await?;
+                if json {
+                    println!("{}", render_manifest_json(&all));
+                } else {
+                    println!("{}", render_usage_calls(&all));
+                }
+            }
+            UsageAction::Budget(UsageBudgetArgs { action }) => match action {
+                UsageBudgetAction::Set {
+                    subject,
+                    metric,
+                    period,
+                    max,
+                    token: TokenArg { token },
+                } => {
+                    let resp = client
+                        .put(admin_url(&cli.url, &["usage", "budgets"])?)
+                        .bearer_auth(&token)
+                        .json(&usage_budget_body(&subject, metric, period, &max)?)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(rbac_error_message(status, &body));
+                    }
+                    let b: serde_json::Value = serde_json::from_str(&body)?;
+                    println!(
+                        "{}\n{}",
+                        if status == reqwest::StatusCode::CREATED {
+                            "created"
+                        } else {
+                            "updated"
+                        },
+                        render_usage_budgets(&[b])
+                    );
+                }
+                UsageBudgetAction::List {
+                    json,
+                    token: TokenArg { token },
+                } => {
+                    let all = list_all(
+                        &client,
+                        admin_url(&cli.url, &["usage", "budgets"])?,
+                        &token,
+                        cli.limit,
+                        rbac_error_message,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", render_manifest_json(&all));
+                    } else {
+                        println!(
+                            "{}",
+                            render_usage_budgets(
+                                all.as_array().map(Vec::as_slice).unwrap_or_default()
+                            )
+                        );
+                    }
+                }
+                UsageBudgetAction::Show {
+                    subject,
+                    metric,
+                    period,
+                    json,
+                    token: TokenArg { token },
+                } => {
+                    let (kind, name) = usage_subject(&subject);
+                    let url = admin_url(
+                        &cli.url,
+                        &[
+                            "usage",
+                            "budgets",
+                            kind,
+                            &name,
+                            metric.wire(),
+                            period.wire(),
+                        ],
+                    )?;
+                    let b = get_json(&client, url, &token).await?;
+                    if json {
+                        println!("{}", render_manifest_json(&b));
+                    } else {
+                        println!("{}", render_usage_budgets(&[b]));
+                    }
+                }
+                UsageBudgetAction::Remove {
+                    subject,
+                    metric,
+                    period,
+                    token: TokenArg { token },
+                } => {
+                    let (kind, name) = usage_subject(&subject);
+                    let resp = client
+                        .delete(admin_url(
+                            &cli.url,
+                            &[
+                                "usage",
+                                "budgets",
+                                kind,
+                                &name,
+                                metric.wire(),
+                                period.wire(),
+                            ],
+                        )?)
+                        .bearer_auth(&token)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        anyhow::bail!(rbac_error_message(status, &body));
+                    }
+                }
+            },
         },
         Command::Secret(SecretArgs { action }) => match action {
             SecretAction::Set {
@@ -6083,5 +6690,168 @@ mod tests {
             _ => panic!("expected registry tools"),
         }
         assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "registry", "tools", "--token", "T"]).is_err(), "the name is required");
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut v = vec!["kubeclaw-admin", "--url", "http://x"];
+        v.extend_from_slice(args);
+        v.extend_from_slice(&["--token", "t"]);
+        Cli::try_parse_from(v)
+    }
+
+    #[test]
+    fn usage_subcommands_parse() {
+        for args in [
+            &["usage", "report"][..],
+            &[
+                "usage",
+                "report",
+                "--group-by",
+                "channel-instance",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-02",
+                "--json",
+            ],
+            &[
+                "usage",
+                "report",
+                "--user",
+                "u",
+                "--group",
+                "g",
+                "--channel-instance",
+                "c",
+                "--model",
+                "m",
+                "--source",
+                "turn",
+            ],
+            &["usage", "calls", "--limit", "5", "--source", "gateway"],
+            &[
+                "usage", "budget", "set", "--group", "eng", "--metric", "cost-usd", "--period",
+                "month", "--max", "25.50",
+            ],
+            &[
+                "usage", "budget", "set", "--user", "alice", "--metric", "tokens", "--period",
+                "day", "--max", "100000",
+            ],
+            &["usage", "budget", "list", "--json"],
+            &[
+                "usage",
+                "budget",
+                "show",
+                "--channel-instance",
+                "c1",
+                "--metric",
+                "tokens",
+                "--period",
+                "day",
+            ],
+            &[
+                "usage", "budget", "remove", "--user", "svc:docs", "--metric", "tokens",
+                "--period", "month",
+            ],
+        ] {
+            assert!(parse(args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn usage_subcommands_reject_bad_shapes() {
+        for args in [
+            &[
+                "usage", "budget", "set", "--metric", "tokens", "--period", "day", "--max", "1",
+            ][..],
+            &[
+                "usage", "budget", "set", "--user", "a", "--group", "g", "--metric", "tokens",
+                "--period", "day", "--max", "1",
+            ],
+            &[
+                "usage", "budget", "set", "--user", "a", "--metric", "bytes", "--period", "day",
+                "--max", "1",
+            ],
+            &[
+                "usage", "budget", "set", "--user", "a", "--metric", "tokens", "--period", "week",
+                "--max", "1",
+            ],
+            &["usage", "report", "--group-by", "channel_instance"],
+            &[
+                "usage", "budget", "remove", "--user", "a", "--metric", "tokens",
+            ],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn usage_budget_body_carries_an_integer_or_a_decimal_string() {
+        let subject = UsageSubjectArg {
+            user: None,
+            group: Some("eng".into()),
+            channel_instance: None,
+        };
+        let b =
+            usage_budget_body(&subject, UsageMetric::CostUsd, UsagePeriod::Month, "25.50").unwrap();
+        assert_eq!(
+            b,
+            serde_json::json!({"subject": {"group": "eng"}, "metric": "cost_usd", "period": "month", "limit": "25.50"})
+        );
+        let b = usage_budget_body(&subject, UsageMetric::Tokens, UsagePeriod::Day, "1000").unwrap();
+        assert_eq!(b["limit"], serde_json::json!(1000));
+        assert!(usage_budget_body(&subject, UsageMetric::Tokens, UsagePeriod::Day, "1.5").is_err());
+    }
+
+    #[test]
+    fn usage_budget_url_segments_are_percent_encoded() {
+        let subject = UsageSubjectArg {
+            user: Some("svc:docs".into()),
+            group: None,
+            channel_instance: None,
+        };
+        let (kind, name) = usage_subject(&subject);
+        let url = admin_url(
+            "http://h:1",
+            &["usage", "budgets", kind, &name, "tokens", "day"],
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://h:1/admin/usage/budgets/user/svc:docs/tokens/day"
+        );
+        let (_, evil) = usage_subject(&UsageSubjectArg {
+            user: Some("a/b".into()),
+            group: None,
+            channel_instance: None,
+        });
+        let url = admin_url(
+            "http://h:1",
+            &["usage", "budgets", "user", &evil, "tokens", "day"],
+        )
+        .unwrap();
+        assert!(url.as_str().ends_with("/user/a%2Fb/tokens/day"), "{url}");
+    }
+
+    #[test]
+    fn usage_tables_show_names_and_clean_control_characters() {
+        let budget = serde_json::json!({
+            "subject": {"group": "en\u{1b}g"}, "metric": "cost_usd", "period": "month",
+            "limit": "25.50", "spent": "1.20", "unpriced_calls": 3, "resets_at": "2027-01-01T00:00:00Z"
+        });
+        let out = render_usage_budgets(&[budget]);
+        assert!(out.starts_with("SUBJECT"), "{out}");
+        assert!(out.contains("group eng"), "{out}");
+        assert!(
+            out.contains("$1.20") && out.contains("$25.50") && out.contains("2027-01-01T00:00:00Z"),
+            "{out}"
+        );
+        assert!(!out.contains('\u{1b}'));
+        let report = serde_json::json!({"from": "2026-12-01", "to": "2026-12-02", "group_by": "user", "rows": [
+            {"key": "alice", "tokens": 10, "input_tokens": 4, "cache_creation_tokens": 1, "cache_read_tokens": 7,
+             "output_tokens": 5, "cost_usd": "0.01", "calls": 2, "unpriced_calls": 0}]});
+        let out = render_usage_report(&report);
+        assert!(out.starts_with("2026-12-01 to 2026-12-02\nUSER"), "{out}");
+        assert!(out.contains("alice") && out.contains("$0.01"), "{out}");
     }
 }

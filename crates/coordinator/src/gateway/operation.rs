@@ -71,6 +71,9 @@ pub(crate) trait Operation: Send + Sync + 'static {
     fn usage_from_body(body: &[u8]) -> Self::Usage;
     /// Usage out of one SSE event block (log line only).
     fn scan_sse_block(block: &str, usage: &mut Self::Usage);
+    /// The usage ledger's view of a read usage (docs/specs/2026-12-01-v2-usage-budgets.md 5.3): `None` = the call carried no usable
+    /// usage block (counted as unmeasured, no row).
+    fn measured(usage: &Self::Usage, model: &str) -> Option<crate::usage::Measured>;
     /// The operation's own tracing target/line.
     fn log_completed(log: &RequestLog, usage: Self::Usage);
 }
@@ -113,7 +116,91 @@ async fn run<Op: Operation>(
     let parsed = Op::validate(&state.config, &bytes)?;
     // Steps 4-9.
     let admitted = admit(state, claims, Op::target(), Some(Op::quota_kind()), false).await?;
-    perform::<Op>(state, &route, admitted, parsed, bytes, headers, permit).await
+    // The usage budget check (after authentication, the model allow-list and admission; before anything goes upstream). A refusal is a
+    // 429 carrying the budget's reset; a failing budget read fails open (`usage::check`).
+    let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
+    if let Some(l) = &ledger {
+        let now = chrono::Utc::now();
+        if let Err(refused) = crate::usage::check(
+            &state.pool,
+            l.ctx.principal,
+            l.ctx.channel_instance.as_deref(),
+            now,
+        )
+        .await
+        {
+            tracing::info!(target: "gateway.usage", sub = %admitted.claims.sub, via = %admitted.via, "gateway request refused: usage budget reached");
+            let reason = Reason::UsageBudgetExceeded {
+                retry_after_secs: refused.retry_after_secs(now),
+            };
+            return Ok(reason.render_with_message(Op::ERROR_SHAPE, &refused.gateway_text()));
+        }
+    }
+    perform::<Op>(
+        state,
+        &route,
+        admitted,
+        parsed,
+        bytes,
+        headers,
+        (permit, ledger.map(Ledger::into_guard)),
+    )
+    .await
+}
+
+/// What records one gateway call in the usage ledger: the state (pool and prices), who and what, and the request's model (the id sent
+/// upstream, which keys the prices).
+struct Ledger {
+    state: Arc<GatewayState>,
+    ctx: crate::usage::UsageContext,
+    model: String,
+}
+
+impl Ledger {
+    /// `None` when the delegation's `sub` is not a principal id (admission already refused such a token).
+    fn of(
+        state: &Arc<GatewayState>,
+        claims: &kubeclaw_broker::DelegationClaims,
+        via: &str,
+        model: &str,
+    ) -> Option<Ledger> {
+        let principal = uuid::Uuid::parse_str(&claims.sub).ok()?;
+        let channel_instance = match claims.mode {
+            DelegationMode::Turn | DelegationMode::Task => claims.channel_instance.clone(),
+            DelegationMode::Service => None,
+        };
+        Some(Ledger {
+            state: state.clone(),
+            ctx: crate::usage::UsageContext {
+                principal,
+                channel_instance,
+                conversation_id: None,
+                turn_id: claims
+                    .turn_id
+                    .as_deref()
+                    .and_then(|t| uuid::Uuid::parse_str(t).ok()),
+                agent_run_id: super::run_of(claims),
+                source: kubeclaw_store::usage::Source::Gateway,
+                via: Some(via.to_string()),
+            },
+            model: model.to_string(),
+        })
+    }
+
+    /// The guard that records this call exactly once however the request ends (the response ends, the client disconnects and drops
+    /// the handler or the stream): see [`crate::usage::RecordOnDrop`].
+    fn into_guard(self) -> crate::usage::RecordOnDrop {
+        crate::usage::RecordOnDrop::new(&self.state.pool, &self.state.usage, self.ctx, &self.model)
+    }
+}
+
+/// Counts a call that produced no usage when no guard exists for it (a delegation whose `sub` is not a principal id).
+fn miss(rec: Option<crate::usage::RecordOnDrop>) {
+    match rec {
+        // Nothing was measured: the guard counts it unmeasured as it drops.
+        Some(r) => drop(r),
+        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Gateway),
+    }
 }
 
 /// Owns what must live exactly as long as a streamed response: the concurrency permit
@@ -127,6 +214,8 @@ struct StreamGuard<Op: Operation> {
     /// Bytes at the front of `buf` already searched for an event terminator (the incomplete
     /// tail), so a slow stream of small reads never rescans it (no O(n^2)).
     searched: usize,
+    /// Records the call when the stream ends (`finish`) or, if the caller dropped it first, when this guard drops.
+    ledger: Option<crate::usage::RecordOnDrop>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -138,7 +227,22 @@ impl<Op: Operation> StreamGuard<Op> {
             buf: String::new(),
             scanning: true,
             searched: 0,
+            ledger: None,
             _permit: permit,
+        }
+    }
+
+    fn with_ledger(mut self, ledger: Option<crate::usage::RecordOnDrop>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// The stream ended (or failed): records the call once, from whatever usage was scanned.
+    async fn finish(&mut self) {
+        if let Some(mut l) = self.ledger.take() {
+            let m = Op::measured(&self.usage, l.model());
+            l.set_measured(m);
+            l.finish().await;
         }
     }
 
@@ -173,6 +277,12 @@ impl<Op: Operation> StreamGuard<Op> {
 impl<Op: Operation> Drop for StreamGuard<Op> {
     fn drop(&mut self) {
         Op::log_completed(&self.log, self.usage);
+        // The caller dropped the stream before it ended: what usage was already scanned is still recorded (the guard's drop); none is
+        // unmeasured.
+        if let Some(mut l) = self.ledger.take() {
+            let m = Op::measured(&self.usage, l.model());
+            l.set_measured(m);
+        }
     }
 }
 
@@ -198,15 +308,21 @@ async fn perform<Op: Operation>(
     parsed: Op::Parsed,
     body: bytes::Bytes,
     headers: HeaderMap,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    (permit, ledger): (
+        tokio::sync::OwnedSemaphorePermit,
+        Option<crate::usage::RecordOnDrop>,
+    ),
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
-    let upstream = state
-        .upstream
-        .forward(route, body, &extra)
-        .await
-        .map_err(upstream_failure::<Op>)?;
+    let upstream = match state.upstream.forward(route, body, &extra).await {
+        Ok(r) => r,
+        Err(e) => {
+            // An upstream failure produced no usage block.
+            miss(ledger);
+            return Err(upstream_failure::<Op>(e));
+        }
+    };
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
     // Pass through exactly content-type, retry-after and the operation's request-id; nothing else.
@@ -235,7 +351,7 @@ async fn perform<Op: Operation>(
     };
 
     if status.is_success() && Op::wants_stream(&parsed) {
-        let mut guard = StreamGuard::<Op>::new(log, permit);
+        let mut guard = StreamGuard::<Op>::new(log, permit).with_ledger(ledger);
         let tee = async_stream::stream! {
             let mut upstream = Box::pin(upstream.bytes_stream());
             while let Some(chunk) = upstream.next().await {
@@ -245,11 +361,14 @@ async fn perform<Op: Operation>(
                         yield Ok::<bytes::Bytes, std::io::Error>(bytes);
                     }
                     Err(e) => {
+                        guard.finish().await;
                         yield Err(std::io::Error::other(e));
-                        break;
+                        return;
                     }
                 }
             }
+            // The upstream ended: the call is recorded once, here, before the caller sees the end of the body.
+            guard.finish().await;
         };
         return builder
             .body(Body::from_stream(tee))
@@ -267,6 +386,7 @@ async fn perform<Op: Operation>(
             // request id still correlates with the upstream's logs; no usage is read.
             log.status = 502;
             Op::log_completed(&log, Op::Usage::default());
+            miss(ledger);
             return Err(Op::OVERSIZE);
         }
         collected.extend_from_slice(&chunk);
@@ -277,6 +397,16 @@ async fn perform<Op: Operation>(
         Op::Usage::default()
     };
     Op::log_completed(&log, usage);
+    // A non-2xx upstream answer carries no usage: no row (D22'), counted unmeasured. The record runs on its own task, so a client
+    // that disconnects while it is written (dropping this handler) cannot lose it.
+    match ledger {
+        Some(mut l) if status.is_success() => {
+            let m = Op::measured(&usage, l.model());
+            l.set_measured(m);
+            l.finish().await;
+        }
+        other => miss(other),
+    }
     drop(permit);
     builder
         .body(Body::from(collected))

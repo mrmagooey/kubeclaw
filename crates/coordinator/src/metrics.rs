@@ -23,6 +23,7 @@ pub fn render_all() -> String {
     crate::db_metrics::render(&mut out);
     crate::outbox_metrics::render(&mut out);
     crate::retention::render(&mut out);
+    crate::usage::render(&mut out);
     crate::turn::metrics::render(&mut out);
     out
 }
@@ -94,6 +95,13 @@ mod tests {
             ("kubeclaw_turn_seconds", "histogram"),
             ("kubeclaw_llm_requests_total", "counter"),
             ("kubeclaw_llm_request_seconds", "histogram"),
+            ("kubeclaw_llm_tokens_total", "counter"),
+            ("kubeclaw_llm_cost_microusd_total", "counter"),
+            ("kubeclaw_llm_calls_total", "counter"),
+            ("kubeclaw_budget_refusals_total", "counter"),
+            ("kubeclaw_usage_write_failures_total", "counter"),
+            ("kubeclaw_budget_check_failures_total", "counter"),
+            ("kubeclaw_llm_usage_unmeasured_total", "counter"),
         ] {
             assert!(text.contains(&format!("# HELP {name} ")), "{name}: {text}");
             assert!(text.contains(&format!("# TYPE {name} {kind}\n")), "{name}: {text}");

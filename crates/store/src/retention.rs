@@ -187,3 +187,21 @@ pub async fn prune_turns_batch(pool: &PgPool, older_than: Duration, limit: i64) 
     tx.commit().await?;
     Ok(r.rows_affected())
 }
+
+/// Deletes up to `limit` `llm_usage` ledger rows created more than `older_than` ago, oldest first (docs/specs/2026-12-01-v2-usage-budgets.md
+/// D23'). Served by `llm_usage_created`.
+pub async fn prune_usage_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
+    let n = crate::usage::delete_ledger_batch(&mut tx, older_than, limit).await?;
+    tx.commit().await?;
+    Ok(n)
+}
+
+/// Deletes up to `limit` `llm_usage_daily` rollup rows whose UTC day is before the UTC date of `now() - older_than`, oldest day
+/// first (the primary key is day-first). The coordinator keeps `older_than` at least 32 days, so a month's budget is never cut.
+pub async fn prune_usage_daily_batch(pool: &PgPool, older_than: Duration, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = begin_batch(pool).await?;
+    let n = crate::usage::delete_daily_batch(&mut tx, older_than, limit).await?;
+    tx.commit().await?;
+    Ok(n)
+}

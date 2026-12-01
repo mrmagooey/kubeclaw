@@ -156,7 +156,7 @@ async fn compaction_after_a_read_attachment_turn_sends_the_summariser_no_media_b
     let (pool, _g, alice) = setup().await;
     upload(&pool, &alice, "room", &sha_of('c'), "application/pdf", "report.pdf", PDF, MIN_CONTEXT_WINDOW_TOKENS).await;
     let usage = |text: &str, n: u32| vec![
-        kubeclaw_coordinator::llm::StreamEvent::Usage { input_tokens: n, output_tokens: None },
+        kubeclaw_coordinator::llm::StreamEvent::usage(n, None),
         kubeclaw_coordinator::llm::StreamEvent::TextDelta(text.to_string()),
         kubeclaw_coordinator::llm::StreamEvent::End { stop_reason: "end_turn".into() },
     ];

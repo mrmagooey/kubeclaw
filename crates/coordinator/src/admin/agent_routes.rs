@@ -187,6 +187,7 @@ pub async fn put_agent_profile_route(
         .map_err(|_| AdminError::internal())?
         .unwrap_or(profile);
     tracing::info!(admin = %principal.0, profile = %name, created = (status == StatusCode::CREATED), "admin agent profile put");
+    state.usage.warn_profile_model(&state.pool, &name, stored.model.as_deref()).await;
     let mut out = profile_view(&stored);
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);

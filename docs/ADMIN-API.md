@@ -36,7 +36,7 @@ Each admin route has one of three access kinds (Public, Authenticated, Grant), d
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
 `admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:conversations`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
-`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:users` and `admin:volumes`
+`admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:usage`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
 
 Mutations that grant access (roles, bindings, group membership, password and identity changes) also refuse an actor
@@ -1298,6 +1298,99 @@ the arguments digest). Only the rows written for a model's call carry it: the ad
 `tool:<name>` or `capability:<cap>/<tool>`) and the approval decision rows (resource `approval:<tool>`). Other rows for the same
 resources, such as the one written when tools are listed for a turn, and every row of a gateway `/mcp` call, a schedule or a task, are `null`, so
 look for a non-null value instead of counting rows.
+
+## Usage and budgets
+
+Model usage accounting and usage budgets (operator guide: [INSTALL.md](INSTALL.md), "Usage accounting and budgets"). Grant `admin:usage`: `read` for every `GET`,
+`admin` for `PUT` and `DELETE`. A usage budget bounds consumption and grants nothing, so there is no escalation guard (like quota buckets). Order of checks on every route: credential
+(`401`), grant (`403`), request shape (`400`), the price guard of a cost budget (`422`), then the subject lookup and the work (`404` for an unknown subject).
+
+**Subjects.** A budget has exactly one subject, written in a body as `{"user": "<username or id>"}`, `{"group": "<name>"}` or `{"channel_instance": "<id>"}` and in a path as
+`:subject_kind` (`user`, `group` or `channel_instance`) and `:subject`, percent-encoded (`svc:docs` may be written `svc%3Adocs`). Responses show names, never bare ids. The anonymous principal is the user
+`anonymous`; a service principal is the user `svc:<capability>`.
+
+**Limits and amounts.** `metric` is `tokens` or `cost_usd`; `period` is `day` or `month` (UTC calendar). A `tokens` limit is a positive JSON integer. A `cost_usd` limit is a JSON **string**
+holding a positive USD decimal with at most 6 fraction digits (`"25.50"`, `"0.000001"`); it is stored exactly, in micro-USD. In responses `limit` and `spent` are integers for `tokens` and decimal
+strings with 2 to 6 fraction digits for `cost_usd`.
+
+### PUT /admin/usage/budgets
+
+Grant `admin:usage`, admin. Creates or updates the budget `(subject, metric, period)`; an update replaces only the limit. Body:
+
+| Field | Meaning |
+| --- | --- |
+| `subject` | exactly one of `user`, `group`, `channel_instance` (above) |
+| `metric` | `tokens` or `cost_usd` |
+| `period` | `day` or `month` |
+| `limit` | an integer (`tokens`) or a decimal string (`cost_usd`), greater than zero |
+
+`201` on create, `200` on update, with the budget as `GET` shows it. `400` for both or neither subject (`invalid_subject`), an unknown metric or period, or a limit of the wrong type, zero, negative,
+with more than 6 fraction digits or too large (`invalid_limit`, `field: "limit"`); `404` for an unknown user, group or channel instance (`field` names which); `422` with code `unpriced_models` for a
+`cost_usd` budget while a model the deployment can call has no price in `KUBECLAW_MODEL_PRICES` (the message lists them: `cost budgets need a price for every model the deployment can call; no price for: <m1>, <m2>`).
+The models checked are `KUBECLAW_MODEL`, every stored agent profile's `model` and every model on the gateway's messages, chat and embeddings lists. The guard is a point-in-time check; a model added later is not
+refused (see INSTALL.md). The change applies from the next model call and is logged by tracing (`admin usage budget set`).
+
+### GET /admin/usage/budgets
+
+Grant `admin:usage`, read. Every budget with its spend in the current period, in the list shape of "Conventions" (`items`, `next_cursor`, `limit`, `cursor`). A budget is:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `subject` | object | `{"user": "alice"}`, `{"group": "eng"}` or `{"channel_instance": "<id>"}` |
+| `metric`, `period` | string | `tokens` or `cost_usd`; `day` or `month` |
+| `limit` | integer or string | the ceiling, in the metric's unit |
+| `spent` | integer or string | usage so far in the current period, same unit as `limit`. `tokens` counts uncached input, cache-creation and output tokens, never cache reads; `cost_usd` counts priced calls only. A group's `spent` is the sum over its current members |
+| `unpriced_calls` | integer | calls in the current period and scope whose model had no price (they add `0` to a cost budget) |
+| `resets_at` | RFC 3339 | the next UTC midnight (`day`) or first of the next UTC month (`month`) |
+
+### GET /admin/usage/budgets/:subject_kind/:subject/:metric/:period
+
+Grant `admin:usage`, read. One budget, in the shape above. `400` for an unknown `subject_kind`, `metric` or `period` (`field` names it); `404` when there is no such budget or the subject does not exist.
+
+### DELETE /admin/usage/budgets/:subject_kind/:subject/:metric/:period
+
+Grant `admin:usage`, admin. No body. `204`; the budget stops applying from the next model call (recorded usage is kept). `400` as for `GET`; `404` when there is no such budget. Logged by tracing (`admin usage budget removed`).
+
+### GET /admin/usage
+
+Grant `admin:usage`, read. The usage report, aggregated from the daily rollup. Query:
+
+| Parameter | Meaning |
+| --- | --- |
+| `from`, `to` | UTC dates `YYYY-MM-DD`, both inclusive; default: the first of the current month to today. `400` for a malformed date (`invalid_date`), `from` after `to` (`invalid_range`), or a span over 400 days (`range_too_long`) |
+| `group_by` | `user` (default), `group`, `channel_instance`, `model`, `day` or `source`; anything else is `400` `invalid_group_by` |
+| `user`, `group`, `channel_instance`, `model`, `source` | filters; `user` is a username or id, `group` keeps users currently in that group, `source` is `turn`, `agent`, `compaction` or `gateway` (`400` `invalid_source` otherwise) |
+
+Response `{"from", "to", "group_by", "rows"}`. A row:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `key` | string | the group key: a username (the user id as text when the account is gone), group name, channel instance id (`""` for calls without one), model, `YYYY-MM-DD` day or source |
+| `tokens` | integer | `input_tokens + cache_creation_tokens + output_tokens` (what a token budget counts) |
+| `input_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `output_tokens` | integer | the four recorded classes (`input_tokens` is uncached input) |
+| `cost_usd` | string | USD decimal over the priced calls only |
+| `calls`, `unpriced_calls` | integer | recorded calls, and how many of them had no price |
+
+Rows are ordered by `key` ascending for `group_by=day`, otherwise by `tokens` descending. `group_by=group` counts a user's usage in every group the user is currently in, so its rows overlap, and users in no group
+add no row. The rollup is kept `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` days.
+
+### GET /admin/usage/calls
+
+Grant `admin:usage`, read. Individual recorded model calls from the ledger, newest first, in the list shape of "Conventions" (`items`, `next_cursor`; `limit` 1 to 500, default 100; the cursor is keyset on the
+creation time and id). Query filters: `from` (inclusive) and `to` (exclusive), RFC 3339 timestamps (`400` `invalid_timestamp`; `from` after `to` is `400` `invalid_range`); `user` (username or id), `channel_instance`, `model`, `source`. A row:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | integer | the ledger row id |
+| `created_at` | RFC 3339 | when the call was recorded (at its end) |
+| `user` | string | the username (the principal id as text when the account is gone) |
+| `channel_instance`, `conversation_id`, `turn_id`, `agent_run_id`, `via` | string or `null` | where the call came from; `via` is the calling capability on a gateway call |
+| `source` | string | `turn`, `agent`, `compaction` or `gateway` |
+| `model` | string | the model id sent upstream |
+| `input_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `output_tokens` | integer | the four recorded classes |
+| `cost_usd` | string or `null` | USD decimal, `null` for an unpriced model |
+
+Only the ledger window exists: rows older than `KUBECLAW_RETENTION_USAGE_DAYS` (default 90) are gone, while `GET /admin/usage` still reads the longer-lived rollup.
 
 ## Blob listener (port 9001)
 

@@ -81,6 +81,12 @@ pub enum Reason {
     OutputTooLarge,
     /// Task output spill: both output permits are taken; `Retry-After: 5` is rendered.
     OutputBusy,
+    /// A usage budget (docs/specs/2026-12-01-v2-usage-budgets.md) is exhausted for the caller; `Retry-After` is the whole seconds to the
+    /// budget's reset. Distinct from `BudgetExceeded` (the nested-call budget). The operation renders it with
+    /// [`Reason::render_with_message`], carrying the subject, period and reset; the fixed text below is only the fallback.
+    UsageBudgetExceeded {
+        retry_after_secs: u64,
+    },
 }
 
 impl Reason {
@@ -271,6 +277,11 @@ impl Reason {
                 "api_error",
                 "output_busy: too many output uploads are in progress; retry after 5 seconds",
             ),
+            Reason::UsageBudgetExceeded { .. } => (
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                "usage_budget_exceeded: a usage budget is exhausted; see retry-after",
+            ),
             Reason::ConcurrencyCap => (
                 S::TOO_MANY_REQUESTS,
                 "rate_limit_error",
@@ -345,6 +356,7 @@ impl Reason {
             BudgetExceeded
             | TaskBudgetExceeded
             | QuotaExceeded { .. }
+            | UsageBudgetExceeded { .. }
             | ExchangeRateLimited { .. }
             | TaskProgressRateLimited { .. }
             | ConcurrencyCap => "rate_limit_error",
@@ -359,7 +371,17 @@ impl Reason {
     }
 
     pub fn render(self, shape: ErrorShape) -> Response {
-        let (status, anthropic_type, message) = self.parts();
+        self.render_message(shape, None)
+    }
+
+    /// [`Reason::render`] with `message` in place of the reason's fixed text (it must start with the reason's code).
+    pub fn render_with_message(self, shape: ErrorShape, message: &str) -> Response {
+        self.render_message(shape, Some(message))
+    }
+
+    fn render_message(self, shape: ErrorShape, custom: Option<&str>) -> Response {
+        let (status, anthropic_type, fixed) = self.parts();
+        let message = custom.unwrap_or(fixed);
         let mut resp = match shape {
             ErrorShape::Anthropic => (
                 status,
@@ -382,6 +404,7 @@ impl Reason {
                 .into_response(),
         };
         if let Reason::QuotaExceeded { retry_after_secs }
+        | Reason::UsageBudgetExceeded { retry_after_secs }
         | Reason::ExchangeRateLimited { retry_after_secs }
         | Reason::TaskProgressRateLimited { retry_after_secs } = self
         {
@@ -499,6 +522,11 @@ mod tests {
             (Reason::TaskNotRunning, S::CONFLICT, "invalid_request_error"),
             (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "request_too_large"),
             (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "api_error"),
+            (
+                Reason::UsageBudgetExceeded { retry_after_secs: 1 },
+                S::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+            ),
             (
                 Reason::TaskBudgetExceeded,
                 S::TOO_MANY_REQUESTS,
@@ -880,6 +908,7 @@ mod tests {
             (Reason::AmbiguousHandle, S::CONFLICT, "invalid_request_error", "ambiguous_handle"),
             (Reason::OutputTooLarge, S::PAYLOAD_TOO_LARGE, "invalid_request_error", "output_too_large"),
             (Reason::OutputBusy, S::SERVICE_UNAVAILABLE, "server_error", "output_busy"),
+            (Reason::UsageBudgetExceeded { retry_after_secs: 60 }, S::TOO_MANY_REQUESTS, "rate_limit_error", "usage_budget_exceeded"),
         ];
         // Exhaustiveness guard: this `match` has no wildcard, so a new `Reason` variant fails to
         // compile here until it is given an index AND a row in the table above.
@@ -928,12 +957,13 @@ mod tests {
             Reason::OutputBusy => 41,
             Reason::ToolNotAllowed => 42,
             Reason::ToolPinUnverified => 43,
+            Reason::UsageBudgetExceeded { .. } => 44,
         };
         let mut covered: Vec<usize> = rows.iter().map(|r| index(&r.0)).collect();
         covered.sort_unstable();
         assert_eq!(
             covered,
-            (0..44).collect::<Vec<_>>(),
+            (0..45).collect::<Vec<_>>(),
             "every Reason has exactly one row"
         );
         for (reason, status, ty, code) in rows {
@@ -945,6 +975,7 @@ mod tests {
                 matches!(
                     reason,
                     Reason::QuotaExceeded { .. }
+                        | Reason::UsageBudgetExceeded { .. }
                         | Reason::ExchangeRateLimited { .. }
                         | Reason::TaskProgressRateLimited { .. }
                         | Reason::OutputBusy
@@ -1048,6 +1079,26 @@ mod tests {
         }
         assert_eq!((Reason::OutputTooLarge.error_type(), Reason::OutputTooLarge.code()), ("request_too_large", "output_too_large"));
         assert_eq!((Reason::OutputBusy.error_type(), Reason::OutputBusy.code()), ("api_error", "output_busy"));
+    }
+
+    #[tokio::test]
+    async fn usage_budget_exceeded_renders_its_message_and_retry_after_in_both_envelopes_and_leaves_the_nested_budget_alone() {
+        let r = Reason::UsageBudgetExceeded { retry_after_secs: 3600 };
+        let text = "usage_budget_exceeded: usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z";
+        for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
+            let resp = r.render_with_message(shape, text);
+            assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(resp.headers().get("retry-after").unwrap(), "3600", "{shape:?}");
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(v["error"]["message"], text, "{shape:?}");
+            assert_eq!(v["error"]["type"], "rate_limit_error");
+            if shape == ErrorShape::OpenAi {
+                assert_eq!(v["error"]["code"], "usage_budget_exceeded");
+            }
+        }
+        assert_eq!(r.code(), "usage_budget_exceeded");
+        assert_eq!(Reason::BudgetExceeded.code(), "nested_budget_exceeded", "the nested-call budget is untouched");
     }
 
     #[tokio::test]

@@ -129,7 +129,9 @@ fn publish(shared: &SharedCounts, state: &RunState, trail: &TurnTrail) {
 
 /// The core text a `failed` run keeps in `result_preview` (D4); every model-derived ending returns `""`.
 pub(crate) fn finish_preview(o: &RunOutcome) -> &str {
-    if o.status == RunStatus::Failed && (o.text == MODEL_FAILED_TEXT || o.text == TOOL_FAILED_TEXT || o.text == ATTACHMENTS_FAILED_TEXT) {
+    if o.status == RunStatus::Failed
+        && (o.text == MODEL_FAILED_TEXT || o.text == TOOL_FAILED_TEXT || o.text == ATTACHMENTS_FAILED_TEXT || o.text.starts_with(crate::usage::REFUSAL_PREFIX))
+    {
         &o.text
     } else {
         ""
@@ -340,6 +342,24 @@ struct RunState {
     has_summary: bool,
     /// P15: set by `drive` when the batch parked; `run_inner` hands it to the caller.
     parked: Option<ParkOutcome>,
+    /// Who the run's model calls are recorded and budget-checked for (docs/specs/2026-12-01-v2-usage-budgets.md 5.3); set once by `run_inner`.
+    usage: Option<crate::usage::UsageContext>,
+}
+
+impl RunState {
+    /// The usage context of one of this run's model calls, with the call site's `source`.
+    fn usage_for(&self, source: kubeclaw_store::usage::Source) -> Option<crate::usage::UsageContext> {
+        self.usage.clone().map(|u| crate::usage::UsageContext { source, ..u })
+    }
+
+    /// The usage budget check for this run's principal and channel instance, from the one source the recording uses (`usage`);
+    /// `Ok` when the run has no usage context. A broken budget read fails open (see `crate::usage::check`).
+    async fn check_budget(&self, pool: &sqlx::PgPool) -> Result<(), crate::usage::UsageBudgetExceeded> {
+        match &self.usage {
+            Some(u) => crate::usage::check(pool, u.principal, u.channel_instance.as_deref(), chrono::Utc::now()).await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,7 +387,8 @@ async fn run_inner(
         .collect();
     // One count per run execution (a background run's resume is another execution), on every exit, incl. a dropped future.
     let mut timer = crate::turn::metrics::TurnTimer::start(inner.kind);
-    let mut state = RunState::default();
+    let usage = crate::usage::UsageContext { agent_run_id: Some(adm.run_id), ..crate::turn::usage_context(inner, kubeclaw_store::usage::Source::Agent) };
+    let mut state = RunState { usage: Some(usage), ..RunState::default() };
     if let Some(bg) = bg.as_deref() {
         // T7: a resumed run continues its counters and its iteration, so `max_iterations` is total and `finish` never writes less.
         state.base = bg.base;
@@ -419,7 +440,21 @@ struct Collected {
 
 /// The run's stream collector: text, tool calls (rationale stripped), the stop reason and the provider's own prompt size. Usage is
 /// folded into the run's totals when the call ends, however it ends.
-async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, mut scope: Option<&mut ModelCallScope>) -> anyhow::Result<Collected> {
+async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, scope: Option<&mut ModelCallScope>, led: Option<crate::usage::UsageContext>) -> anyhow::Result<Collected> {
+    let model = req.model.clone();
+    // One record per call, however it ends: at its end below, or by the guard's drop when the call is cancelled (the run's deadline,
+    // the summariser's timeout); a call with no usage block is counted as unmeasured.
+    let mut rec = led.map(|led| crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, led, &model));
+    let mut scratch = crate::usage::CallUsage::default();
+    let ledger = rec.as_mut().map_or(&mut scratch, |r| &mut r.usage);
+    let out = collect_stream(deps, req, visible, trail, scope, ledger).await;
+    if let Some(rec) = rec {
+        rec.finish().await;
+    }
+    out
+}
+
+async fn collect_stream(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, mut scope: Option<&mut ModelCallScope>, ledger: &mut crate::usage::CallUsage) -> anyhow::Result<Collected> {
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     trail.metrics().begin_call();
     let mut usage = metrics::CallUsage::new(&trail.metrics);
@@ -443,7 +478,8 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
                 }
                 out.stop_reason = Some(stop_reason);
             }
-            StreamEvent::Usage { input_tokens, output_tokens } => {
+            StreamEvent::Usage { input_tokens, uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens } => {
+                ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
                 out.measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
                 usage.set(input_tokens, output_tokens);
                 if let Some(scope) = scope.as_deref_mut() {
@@ -725,9 +761,14 @@ async fn drive(
             }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
+        // The usage budget check before every model call; a refusal fails the run with its reason (a broken budget read fails open).
+        if let Err(refused) = state.check_budget(&deps.pool).await {
+            tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
+            return (RunStatus::Failed, refused.to_string());
+        }
         // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
         let mut model_scope = tap.model_call(u32::try_from(state.iterations).unwrap_or(u32::MAX), &model);
-        let collected = collect(deps, req, visible, trail, Some(&mut model_scope)).await;
+        let collected = collect(deps, req, visible, trail, Some(&mut model_scope), state.usage_for(kubeclaw_store::usage::Source::Agent)).await;
         drop(model_scope);
         publish(shared, state, trail);
         let mut got = match collected {
@@ -879,7 +920,7 @@ async fn compact_run(deps: &TurnDeps, adm: &AgentAdmission, state: &mut RunState
     let req = CompletionRequest { model: model.to_string(), system: Some(context::SUMMARIZE_SYSTEM_PROMPT.to_string()), messages, tools: vec![], max_tokens: context::SUMMARY_MAX_TOKENS, thinking_budget: None };
     // Its own bound: a hung summariser must not eat the run's whole deadline (the report call still runs under it).
     let budget = deadline.saturating_duration_since(tokio::time::Instant::now()).min(summary_timeout());
-    let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail, None)).await;
+    let collected = tokio::time::timeout(budget, collect(deps, req, &[], trail, None, state.usage_for(kubeclaw_store::usage::Source::Compaction))).await;
     publish(shared, state, trail);
     let text = match collected {
         Err(_elapsed) => {
@@ -1300,7 +1341,14 @@ async fn end_with_report(
         }
     };
     let req = CompletionRequest { model: model.to_string(), system: Some(system.to_string()), messages: rendered, tools: vec![], max_tokens: max_out, thinking_budget: None };
-    let collected = collect(deps, req, &[], trail, None).await;
+    // The usage budget check before the report call too: a refusal skips the call and keeps the run's own outcome and last text (this
+    // function never fails the run). A broken budget read fails open.
+    let led = state.usage_for(kubeclaw_store::usage::Source::Agent);
+    if let Err(refused) = state.check_budget(&deps.pool).await {
+        tracing::info!("a subagent run's final report call was refused: {refused}");
+        return (status, state.last_text.clone());
+    }
+    let collected = collect(deps, req, &[], trail, None, led).await;
     publish(shared, state, trail);
     match collected {
         Ok(c) if !c.text.is_empty() => {

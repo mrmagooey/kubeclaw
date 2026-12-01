@@ -37,6 +37,7 @@ pub mod server;
 pub mod supervise;
 pub mod task;
 pub mod turn;
+pub mod usage;
 pub mod workspace_frame;
 
 pub use admin::{router as admin_router, AdminState};

@@ -163,6 +163,7 @@ async fn world(script: Vec<Vec<StreamEvent>>) -> World {
     let jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
     let deps = TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),

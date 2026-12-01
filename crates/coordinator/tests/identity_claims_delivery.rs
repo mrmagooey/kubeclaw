@@ -142,6 +142,7 @@ async fn world(verification: &str) -> World {
 fn deps(w: &World, script: Vec<Vec<StreamEvent>>, max_bytes: usize) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

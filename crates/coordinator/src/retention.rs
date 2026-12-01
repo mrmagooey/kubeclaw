@@ -1,7 +1,7 @@
 //! The `retention` loop (docs/specs/2026-11-29-v2-retention.md T2-T8, T12): one pass deletes aged operational rows class by class in
 //! bounded batches, so lock time and WAL per statement stay small. The pass is [`run_pass`], callable from tests.
 //!
-//! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `blob`. A class whose day setting
+//! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`. A class whose day setting
 //! is 0 is skipped (`blob` has no setting: the orphan sweep always runs). Each class has its own error scope: an error ends that class
 //! for this pass, is recorded in the report and the next class still runs.
 
@@ -16,7 +16,7 @@ use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
 /// The `class` label values, in pass order.
-pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "turn", "blob"];
+pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "turn", "usage", "usage_daily", "blob"];
 
 /// Rows per statement.
 pub const BATCH: i64 = 5000;
@@ -59,6 +59,10 @@ pub struct RetentionSettings {
     pub task_result_days: u32,
     pub agent_run_days: u32,
     pub turn_days: u32,
+    /// The `llm_usage` ledger (`KUBECLAW_RETENTION_USAGE_DAYS`, default 90).
+    pub usage_days: u32,
+    /// The `llm_usage_daily` rollup (`KUBECLAW_RETENTION_USAGE_DAILY_DAYS`, default 400, at least 32 when set).
+    pub usage_daily_days: u32,
 }
 
 impl RetentionSettings {
@@ -69,6 +73,8 @@ impl RetentionSettings {
             task_result_days: c.retention_task_result_days,
             agent_run_days: c.retention_agent_run_days,
             turn_days: c.retention_turn_days,
+            usage_days: c.retention_usage_days,
+            usage_daily_days: c.retention_usage_daily_days,
         }
     }
 }
@@ -177,6 +183,8 @@ pub async fn run_pass_until(pool: &PgPool, settings: &RetentionSettings, opts: P
             "task_result" => settings.task_result_days > 0,
             "agent_run" => settings.agent_run_days > 0,
             "turn" => settings.turn_days > 0,
+            "usage" => settings.usage_days > 0,
+            "usage_daily" => settings.usage_daily_days > 0,
             _ => true,
         };
         let error = if enabled {
@@ -281,6 +289,22 @@ async fn run_class(
                     return Ok(true);
                 }
                 let n = store::prune_turns_batch(pool, days(s.turn_days), batch).await?;
+                p.record(class, n);
+                if counted_done(n, batch) {
+                    break;
+                }
+            }
+        }
+        "usage" | "usage_daily" => {
+            while !cap_reached(p.batches, opts.max_batches) {
+                if p.batches > 0 && before_next_batch(opts, stop).await {
+                    return Ok(true);
+                }
+                let n = if class == "usage" {
+                    store::prune_usage_batch(pool, days(s.usage_days), batch).await?
+                } else {
+                    store::prune_usage_daily_batch(pool, days(s.usage_daily_days), batch).await?
+                };
                 p.record(class, n);
                 if counted_done(n, batch) {
                     break;

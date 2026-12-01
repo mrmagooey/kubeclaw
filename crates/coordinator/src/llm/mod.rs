@@ -91,10 +91,29 @@ pub enum StreamEvent {
     /// the context-window budget measures. `output_tokens` is the completion size when the provider reported it (`message_delta`);
     /// `None` when it did not (a provider that never reports it sends `None`; a count of 0 is a real measurement and is `Some(0)`).
     /// A call may send two `Usage` events: the later one's figures replace the earlier one's for that call.
+    ///
+    /// `uncached_input_tokens`, `cache_creation_tokens` and `cache_read_tokens` are that same prompt size split by billing class
+    /// (usage accounting, docs/specs/2026-12-01-v2-usage-budgets.md 5.1); `input_tokens` is always their sum.
     Usage {
         input_tokens: u32,
+        uncached_input_tokens: u32,
+        cache_creation_tokens: u32,
+        cache_read_tokens: u32,
         output_tokens: Option<u32>,
     },
+}
+
+impl StreamEvent {
+    /// A `Usage` whose whole prompt is uncached input (a provider with no cache fields, and the test fakes).
+    pub fn usage(input_tokens: u32, output_tokens: Option<u32>) -> StreamEvent {
+        StreamEvent::Usage {
+            input_tokens,
+            uncached_input_tokens: input_tokens,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens,
+        }
+    }
 }
 
 pub type CompletionStream =

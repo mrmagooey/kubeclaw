@@ -71,6 +71,7 @@ mod service_token_routes;
 mod task_routes;
 mod tool_surface_routes;
 mod turn_routes;
+mod usage_routes;
 mod user_routes;
 pub(crate) mod validation;
 pub use validation::AgentLimits;
@@ -387,6 +388,9 @@ pub struct AdminState {
     /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when configured: a channel-instance `oidc` override
     /// with this audience is refused at PUT (it would make that channel's tokens admin logins).
     pub admin_oidc_audience: Option<String>,
+    /// The model prices and the deployment's own models (`KUBECLAW_MODEL_PRICES`): the agent profile WARN reads them, and the usage
+    /// budget routes' `PUT` guard (`UsageSettings::unpriced_models`). `Default` (no prices, no models) until `with_usage`.
+    pub usage: Arc<crate::usage::UsageSettings>,
     /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
     pub channel_token_max_ttl_secs: u64,
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
@@ -448,6 +452,7 @@ impl AdminState {
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
             admin_oidc_audience: None,
+            usage: Default::default(),
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
@@ -486,6 +491,12 @@ impl AdminState {
     /// The roster source of the activity API's member level (the default knows no members).
     pub fn with_member_source(mut self, source: Arc<dyn crate::activity::access::MemberSource>) -> Self {
         self.member_source = source;
+        self
+    }
+
+    /// The usage settings (production: the one `main` builds for the turn loop and the gateway).
+    pub fn with_usage(mut self, usage: Arc<crate::usage::UsageSettings>) -> Self {
+        self.usage = usage;
         self
     }
 
@@ -696,6 +707,12 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/quota", quota_routes::list_quota_route, Access::read("admin:quota"))
         .get("/admin/quota/:subject_kind/:subject/:kind", quota_routes::get_quota_route, Access::read("admin:quota"))
         .delete("/admin/quota/:subject_kind/:subject/:kind", quota_routes::delete_quota_route, Access::admin("admin:quota"))
+        .put("/admin/usage/budgets", usage_routes::put_budget_route, Access::admin("admin:usage"))
+        .get("/admin/usage/budgets", usage_routes::list_budgets_route, Access::read("admin:usage"))
+        .get("/admin/usage/budgets/:subject_kind/:subject/:metric/:period", usage_routes::get_budget_route, Access::read("admin:usage"))
+        .delete("/admin/usage/budgets/:subject_kind/:subject/:metric/:period", usage_routes::delete_budget_route, Access::admin("admin:usage"))
+        .get("/admin/usage", usage_routes::report_route, Access::read("admin:usage"))
+        .get("/admin/usage/calls", usage_routes::calls_route, Access::read("admin:usage"))
         .get("/admin/secrets", secret_routes::list_secrets_route, Access::read("admin:secrets"))
         .post("/admin/secrets", secret_routes::register_secret_route, Access::admin("admin:secrets"))
         .get("/admin/secrets/:name", secret_routes::get_secret_route, Access::read("admin:secrets"))

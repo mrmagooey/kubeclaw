@@ -91,10 +91,7 @@ impl OutboundSink for RecordingSink {
 
 fn reply(text: &str, usage: u32) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::Usage {
-            input_tokens: usage,
-            output_tokens: None,
-        },
+        StreamEvent::usage(usage, None),
         StreamEvent::TextDelta(text.to_string()),
         StreamEvent::End {
             stop_reason: "end_turn".into(),
@@ -120,6 +117,7 @@ fn summary(text: &str) -> Vec<StreamEvent> {
 fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

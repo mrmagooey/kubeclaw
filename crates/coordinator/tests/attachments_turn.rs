@@ -221,6 +221,7 @@ fn test_deps_with_window(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -926,6 +927,7 @@ fn workspace_test_deps(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -2643,10 +2645,7 @@ async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
                 },
             ],
             vec![
-                StreamEvent::Usage {
-                    input_tokens: 20_000,
-                    output_tokens: None,
-                },
+                StreamEvent::usage(20_000, None),
                 StreamEvent::ToolCall {
                     id: "c1".into(),
                     name: "echo_tool".into(),
@@ -2657,10 +2656,7 @@ async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
                 },
             ],
             vec![
-                StreamEvent::Usage {
-                    input_tokens: 22_000,
-                    output_tokens: None,
-                },
+                StreamEvent::usage(22_000, None),
                 StreamEvent::TextDelta("done".into()),
                 StreamEvent::End {
                     stop_reason: "end_turn".into(),

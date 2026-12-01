@@ -128,10 +128,7 @@ fn text_turn(t: &str) -> Vec<StreamEvent> {
 fn text_usage(t: &str, input: u32, output: u32) -> Vec<StreamEvent> {
     vec![
         StreamEvent::TextDelta(t.to_string()),
-        StreamEvent::Usage {
-            input_tokens: input,
-            output_tokens: Some(output),
-        },
+        StreamEvent::usage(input, Some(output)),
         StreamEvent::End {
             stop_reason: "end_turn".into(),
         },
@@ -559,10 +556,7 @@ async fn run_ended_carries_counts_and_status() {
                 let mut ev = calls(&[("a1", "plain", json!({}))]);
                 ev.insert(
                     1,
-                    StreamEvent::Usage {
-                        input_tokens: 100,
-                        output_tokens: Some(10),
-                    },
+                    StreamEvent::usage(100, Some(10)),
                 );
                 ev
             },

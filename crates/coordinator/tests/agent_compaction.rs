@@ -136,7 +136,7 @@ fn text(t: &str) -> Turn {
 fn call(id: &str, measured: Option<u32>) -> Turn {
     let mut ev = vec![StreamEvent::ToolCall { id: id.into(), name: "a".into(), arguments: json!({}) }];
     if let Some(m) = measured {
-        ev.push(StreamEvent::Usage { input_tokens: m, output_tokens: Some(5) });
+        ev.push(StreamEvent::usage(m, Some(5)));
     }
     ev.push(StreamEvent::End { stop_reason: "tool_use".into() });
     Turn::Events(ev)
@@ -673,7 +673,7 @@ async fn an_image_of_a_folded_row_is_not_resent() {
     let jobs = HashMap::from([("a".to_string(), result(&img_a)), ("b".to_string(), result(&img_b))]);
     let call_b = Turn::Events(vec![
         StreamEvent::ToolCall { id: "r2".into(), name: "b".into(), arguments: json!({}) },
-        StreamEvent::Usage { input_tokens: 146_000, output_tokens: Some(5) },
+        StreamEvent::usage(146_000, Some(5)),
         StreamEvent::End { stop_reason: "tool_use".into() },
     ]);
     let w = world_with(false, vec![call("r1", None), call_b, text("DONE")], vec![text("SUMMARY-ONE")], jobs).await;

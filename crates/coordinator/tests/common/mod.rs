@@ -186,6 +186,7 @@ pub async fn grant_role(
 pub fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -873,6 +874,7 @@ pub fn rich_deps(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         llm,
         capabilities,
         outbound,

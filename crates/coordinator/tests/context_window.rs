@@ -176,10 +176,7 @@ impl OutboundSink for RecordingSink {
 
 fn reply(text: &str, usage: u32) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::Usage {
-            input_tokens: usage,
-            output_tokens: None,
-        },
+        StreamEvent::usage(usage, None),
         StreamEvent::TextDelta(text.to_string()),
         StreamEvent::End {
             stop_reason: "end_turn".into(),
@@ -213,6 +210,7 @@ fn first_text(req: &CompletionRequest) -> String {
 fn deps_with(pool: &PgPool, llm: Arc<FakeLlm>, outbound: Arc<RecordingSink>) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -545,10 +543,7 @@ async fn compaction_mid_tool_loop_keeps_a_valid_shape() {
 
     let fake = Arc::new(FakeLlm::scripted(vec![
         vec![
-            StreamEvent::Usage {
-                input_tokens: 1_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(1_000, None),
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
                 name: "echo_tool".to_string(),
@@ -559,10 +554,7 @@ async fn compaction_mid_tool_loop_keeps_a_valid_shape() {
             },
         ],
         vec![
-            StreamEvent::Usage {
-                input_tokens: 60_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(60_000, None),
             StreamEvent::ToolCall {
                 id: "c2".to_string(),
                 name: "echo_tool".to_string(),
@@ -679,10 +671,7 @@ async fn a_multi_tool_group_survives_a_cut_intact() {
         // persisted as one assistant row with two tool_use blocks. c1's
         // argument is deliberately huge; see the test's doc comment.
         vec![
-            StreamEvent::Usage {
-                input_tokens: 1_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(1_000, None),
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
                 name: "tool_a".to_string(),
@@ -805,10 +794,7 @@ async fn a_multi_tool_group_is_present_whole_when_never_compacted() {
 
     let fake = Arc::new(FakeLlm::scripted(vec![
         vec![
-            StreamEvent::Usage {
-                input_tokens: 1_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(1_000, None),
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
                 name: "tool_a".to_string(),
@@ -1749,10 +1735,7 @@ async fn compaction_over_an_elided_row_retains_its_id_and_a_control_with_no_elid
     let big_arg = serde_json::json!({"data": "X".repeat(70_000)});
     let fake = Arc::new(FakeLlm::scripted(vec![
         vec![
-            StreamEvent::Usage {
-                input_tokens: 1_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(1_000, None),
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
                 name: "big_tool".to_string(),
@@ -1840,10 +1823,7 @@ async fn an_elided_row_still_in_the_kept_tail_is_not_yet_retained() {
         // Turn 1: a small-usage exchange that puts an oversized tool
         // result into history WITHOUT crossing the compaction threshold.
         vec![
-            StreamEvent::Usage {
-                input_tokens: 100,
-                output_tokens: None,
-            },
+            StreamEvent::usage(100, None),
             StreamEvent::ToolCall {
                 id: "c1".to_string(),
                 name: "big_tool".to_string(),
@@ -1940,10 +1920,7 @@ async fn a_second_compaction_keeps_the_union_of_retained_ids() {
     let fake = Arc::new(FakeLlm::scripted(vec![
         // First compaction, folding big_tool_a's result.
         vec![
-            StreamEvent::Usage {
-                input_tokens: 1_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(1_000, None),
             StreamEvent::ToolCall {
                 id: "ca".to_string(),
                 name: "big_tool_a".to_string(),
@@ -1958,10 +1935,7 @@ async fn a_second_compaction_keeps_the_union_of_retained_ids() {
         reply("mid", 10),
         // Second compaction, folding big_tool_b's result.
         vec![
-            StreamEvent::Usage {
-                input_tokens: 1_000,
-                output_tokens: None,
-            },
+            StreamEvent::usage(1_000, None),
             StreamEvent::ToolCall {
                 id: "cb".to_string(),
                 name: "big_tool_b".to_string(),

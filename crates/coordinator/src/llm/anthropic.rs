@@ -569,7 +569,7 @@ fn decode_sse_event(
                 return Ok(None);
             }
             let input_tokens_value = &usage["input_tokens"];
-            let Some(mut total) = input_tokens_value.as_u64() else {
+            let Some(uncached) = input_tokens_value.as_u64() else {
                 tracing::warn!(
                     field = "input_tokens",
                     value = %input_tokens_value,
@@ -578,13 +578,17 @@ fn decode_sse_event(
                 );
                 return Ok(None);
             };
-            for key in ["cache_creation_input_tokens", "cache_read_input_tokens"] {
+            let mut cache = [0u64; 2];
+            for (slot, key) in cache
+                .iter_mut()
+                .zip(["cache_creation_input_tokens", "cache_read_input_tokens"])
+            {
                 let field = &usage[key];
                 if field.is_null() {
                     continue;
                 }
                 match field.as_u64() {
-                    Some(n) => total += n,
+                    Some(n) => *slot = n,
                     None => {
                         tracing::warn!(
                             field = key,
@@ -596,8 +600,12 @@ fn decode_sse_event(
                     }
                 }
             }
+            let sat = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
             Ok(Some(StreamEvent::Usage {
-                input_tokens: u32::try_from(total).unwrap_or(u32::MAX),
+                input_tokens: sat(uncached.saturating_add(cache[0]).saturating_add(cache[1])),
+                uncached_input_tokens: sat(uncached),
+                cache_creation_tokens: sat(cache[0]),
+                cache_read_tokens: sat(cache[1]),
                 output_tokens: None,
             }))
         }
@@ -633,12 +641,21 @@ fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The input figures `message_start` reported: the summed total plus its billing split.
+#[derive(Clone, Copy)]
+struct InputSplit {
+    total: u32,
+    uncached: u32,
+    cache_creation: u32,
+    cache_read: u32,
+}
+
 /// Per-stream decoder state beside the tool-call accumulator: the input total `message_start` reported, which a later
 /// `message_delta` re-reports with its output count. `None` = no usable usage in the current message.
 #[derive(Default)]
 struct DecodeState {
     open_blocks: HashMap<u64, BlockState>,
-    input_total: Option<u32>,
+    input_total: Option<InputSplit>,
     /// An invalid-JSON tool block seen at `content_block_stop`, not yet resolved: only a `message_delta` whose `stop_reason` is exactly
     /// `max_tokens` discards it (the block was cut); anything else returns it unchanged (spec 5.3).
     pending_tool_error: Option<anyhow::Error>,
@@ -691,14 +708,28 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
     match kind.as_deref() {
         Some("message_start") => {
             st.input_total = match &decoded {
-                Some(StreamEvent::Usage { input_tokens, .. }) => Some(*input_tokens),
+                Some(StreamEvent::Usage {
+                    input_tokens,
+                    uncached_input_tokens,
+                    cache_creation_tokens,
+                    cache_read_tokens,
+                    ..
+                }) => Some(InputSplit {
+                    total: *input_tokens,
+                    uncached: *uncached_input_tokens,
+                    cache_creation: *cache_creation_tokens,
+                    cache_read: *cache_read_tokens,
+                }),
                 _ => None,
             };
         }
         Some("message_delta") => {
             if let (Some(input), Some(n)) = (st.input_total, output) {
                 out.push(StreamEvent::Usage {
-                    input_tokens: input,
+                    input_tokens: input.total,
+                    uncached_input_tokens: input.uncached,
+                    cache_creation_tokens: input.cache_creation,
+                    cache_read_tokens: input.cache_read,
                     output_tokens: Some(n),
                 });
             }
@@ -1341,6 +1372,9 @@ mod tests {
             decode_sse_event(&ev, &mut blocks).unwrap(),
             Some(StreamEvent::Usage {
                 input_tokens: 123,
+                uncached_input_tokens: 100,
+                cache_creation_tokens: 20,
+                cache_read_tokens: 3,
                 output_tokens: None
             })
         );
@@ -1357,10 +1391,7 @@ mod tests {
         );
         assert_eq!(
             decode_sse_event(&ev, &mut blocks).unwrap(),
-            Some(StreamEvent::Usage {
-                input_tokens: 7,
-                output_tokens: None
-            })
+            Some(StreamEvent::usage(7, None))
         );
     }
 
@@ -1405,10 +1436,7 @@ mod tests {
         );
         assert_eq!(
             decode_sse_event(&ev, &mut blocks).unwrap(),
-            Some(StreamEvent::Usage {
-                input_tokens: 100,
-                output_tokens: None
-            })
+            Some(StreamEvent::usage(100, None))
         );
     }
 
@@ -1527,8 +1555,15 @@ mod tests {
         ("message_delta", v)
     }
     fn usage(input: u32, output: Option<u32>) -> StreamEvent {
+        StreamEvent::usage(input, output)
+    }
+    /// A `Usage` with the provider's cache split: `input_tokens` is the sum of the three input classes.
+    fn usage_split(uncached: u32, cache_creation: u32, cache_read: u32, output: Option<u32>) -> StreamEvent {
         StreamEvent::Usage {
-            input_tokens: input,
+            input_tokens: uncached + cache_creation + cache_read,
+            uncached_input_tokens: uncached,
+            cache_creation_tokens: cache_creation,
+            cache_read_tokens: cache_read,
             output_tokens: output,
         }
     }
@@ -1547,7 +1582,7 @@ mod tests {
         .await;
         assert_eq!(
             got,
-            vec![usage(123, None), usage(123, Some(214)), end()],
+            vec![usage_split(100, 20, 3, None), usage_split(100, 20, 3, Some(214)), end()],
             "the message_start output count is a placeholder"
         );
     }
