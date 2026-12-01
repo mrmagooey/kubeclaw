@@ -16,7 +16,37 @@ use tokio::task::JoinHandle;
 
 use crate::frames;
 
-pub use tokio::sync::mpsc::error::{SendError, TrySendError};
+/// The link was dropped, so nothing will ever send the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendError;
+
+impl std::fmt::Display for SendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the coordinator link was dropped")
+    }
+}
+
+impl std::error::Error for SendError {}
+
+/// Why [`LinkSender::try_send`] did not queue the frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrySendError {
+    /// The outbox (256 frames) is full.
+    Full,
+    /// The link was dropped.
+    Closed,
+}
+
+impl std::fmt::Display for TrySendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            TrySendError::Full => "the outbox is full",
+            TrySendError::Closed => "the coordinator link was dropped",
+        })
+    }
+}
+
+impl std::error::Error for TrySendError {}
 
 /// The metadata header carrying the channel credential on every session.
 pub const CREDENTIAL_HEADER: &str = "x-kubeclaw-channel-credential";
@@ -180,18 +210,21 @@ impl LinkSender {
     }
 
     /// Queues `msg`, waiting while the outbox is full. Fails only when the link was dropped.
-    pub async fn send(&self, msg: ChannelMsg) -> Result<(), SendError<ChannelMsg>> {
-        self.tx.send(msg).await
+    pub async fn send(&self, msg: ChannelMsg) -> Result<(), SendError> {
+        self.tx.send(msg).await.map_err(|_| SendError)
     }
 
     /// Queues an `Inbound` frame.
-    pub async fn send_inbound(&self, inbound: Inbound) -> Result<(), SendError<ChannelMsg>> {
+    pub async fn send_inbound(&self, inbound: Inbound) -> Result<(), SendError> {
         self.send(frames::inbound(inbound)).await
     }
 
     /// Queues `msg` without waiting; fails when the outbox is full or the link was dropped.
-    pub fn try_send(&self, msg: ChannelMsg) -> Result<(), TrySendError<ChannelMsg>> {
-        self.tx.try_send(msg)
+    pub fn try_send(&self, msg: ChannelMsg) -> Result<(), TrySendError> {
+        self.tx.try_send(msg).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(_) => TrySendError::Full,
+            mpsc::error::TrySendError::Closed(_) => TrySendError::Closed,
+        })
     }
 }
 
@@ -361,9 +394,9 @@ mod tests {
         })
         .await
         .unwrap();
-        assert!(
-            tx.try_send(frames::inbound(Inbound::default())).is_err(),
-            "full"
+        assert_eq!(
+            tx.try_send(frames::inbound(Inbound::default())),
+            Err(TrySendError::Full)
         );
         assert!(matches!(
             rx.recv().await.unwrap().payload,
