@@ -15,6 +15,7 @@ use crate::task::background::BackgroundJobs;
 pub fn spawn_background_loops(
     wiring: &Wiring,
     shutdown: &Shutdown,
+    gate: crate::turn::durable::Phase1Gate,
 ) -> (Arc<BackgroundJobs>, tokio::task::JoinHandle<()>) {
     let config = &wiring.config;
     let pool = &wiring.pool;
@@ -39,7 +40,8 @@ pub fn spawn_background_loops(
     output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
     tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
     let background_for_shutdown = deps.background.clone();
-    tokio::spawn(crate::schedule::run_scheduler(deps.clone()));
+    // Registered now, runs only once the startup recovery's phase 1 has fired `gate` (turn resume spec 7).
+    tokio::spawn(crate::schedule::run_scheduler(deps.clone(), gate));
 
     // G6c: the background capability prober (one initialize + tools/list per capability per ~30 s, or the test-only
     // KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS; stops on shutdown).

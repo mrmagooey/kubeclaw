@@ -23,6 +23,8 @@ pub mod notice;
 pub mod presence;
 pub mod rationale;
 pub mod recovery;
+pub mod resume;
+pub mod resume_decide;
 pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
@@ -4351,7 +4353,7 @@ async fn run_turn_inner(
 
     // T4: the turn's durable row. `end` below records the reason; a guard dropped without it (a panic) spawns a best-effort `failed`.
     // Created only after the id was accepted as unique (above), so a refused duplicate id never ends the live turn's row.
-    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &ctx.turn_id.0);
+    let mut row_guard = durable::TurnRowGuard::new(&deps.pool, &ctx.turn_id.0, &deps.turn_control);
 
     // The activity entry opens once the turn is registered (a turn refused above opens none). A local guard: a panic or any early return
     // below publishes `failed` / `cancelled` through its `Drop`. Its detail and members flags are read once, here.
@@ -4485,7 +4487,12 @@ async fn run_turn_inner(
     };
     // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
     // never changes what was sent: a database error is only logged.
-    row_guard.end(row_reason).await;
+    // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process.
+    if row_reason == kubeclaw_store::turn::EndReason::Failed && deps.turn_control.is_shut_down() {
+        row_guard.leave_running();
+    } else {
+        row_guard.end(row_reason).await;
+    }
 
     // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
     // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below

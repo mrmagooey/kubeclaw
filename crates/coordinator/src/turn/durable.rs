@@ -94,7 +94,10 @@ pub fn turn_uuid(turn_id: &str) -> Option<Uuid> {
 
 /// The store link of a turn whose input a store write commits (`resume` record): `None` when `kind` is `None` or the turn id is not a
 /// uuid (a test's `"t1"`), which has no row.
-pub fn turn_link(ctx: &super::TurnContext, kind: Option<TurnKind>) -> Option<kubeclaw_store::turn::TurnLink> {
+pub fn turn_link(
+    ctx: &super::TurnContext,
+    kind: Option<TurnKind>,
+) -> Option<kubeclaw_store::turn::TurnLink> {
     Some(kubeclaw_store::turn::TurnLink {
         id: turn_uuid(&ctx.turn_id.0)?,
         kind: kind?,
@@ -215,19 +218,33 @@ pub async fn set_conversation(pool: &PgPool, turn_id: &str, conversation: Uuid) 
 /// guard). A guard dropped without it (a panic, or a dropped future) SPAWNS a best-effort `failed` write: `Drop` never awaits
 /// I/O. If the process is exiting the write may be lost; the row then stays `running` and recovery ends it `interrupted`, which is the
 /// right outcome for a cut turn.
+///
+/// Shutdown flag (docs/specs/2026-12-01-v2-turn-resume.md section 11): once `TurnControl::shutdown` ran, the drop write is skipped, so a turn
+/// cut by the drain keeps its row `running` and the next process resumes it.
 pub struct TurnRowGuard {
     pool: PgPool,
     id: Option<Uuid>,
     turn_id: String,
+    control: std::sync::Arc<super::control::TurnControl>,
 }
 
 impl TurnRowGuard {
-    pub fn new(pool: &PgPool, turn_id: &str) -> Self {
+    pub fn new(
+        pool: &PgPool,
+        turn_id: &str,
+        control: &std::sync::Arc<super::control::TurnControl>,
+    ) -> Self {
         Self {
             pool: pool.clone(),
             id: turn_uuid(turn_id),
             turn_id: turn_id.to_string(),
+            control: control.clone(),
         }
+    }
+
+    /// Disarms the guard without writing: the row stays `running` (the shutdown flag's gate for a failing turn, spec 11 item 2).
+    pub fn leave_running(&mut self) {
+        self.id = None;
     }
 
     /// Ends the row with `reason` and disarms the drop guard.
@@ -241,6 +258,10 @@ impl TurnRowGuard {
 impl Drop for TurnRowGuard {
     fn drop(&mut self) {
         let Some(id) = self.id.take() else { return };
+        // Spec 11 item 1: during the drain a cut turn keeps its row `running` for the next process to resume.
+        if self.control.is_shut_down() {
+            return;
+        }
         let Ok(rt) = tokio::runtime::Handle::try_current() else {
             return;
         };
@@ -251,6 +272,73 @@ impl Drop for TurnRowGuard {
             }
         });
     }
+}
+
+/// The startup recovery's phase-1 gate (docs/specs/2026-12-01-v2-turn-resume.md section 7): cloneable, fires once and stays fired. The
+/// scheduler (and with it `task_tick`) waits on it; [`Phase1Signal`] fires it on EVERY exit of phase 1.
+#[derive(Clone)]
+pub struct Phase1Gate {
+    tx: std::sync::Arc<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Default for Phase1Gate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Phase1Gate {
+    pub fn new() -> Self {
+        Self {
+            tx: std::sync::Arc::new(tokio::sync::watch::channel(false).0),
+        }
+    }
+
+    /// Opens the gate (idempotent).
+    pub fn fire(&self) {
+        self.tx.send_replace(true);
+    }
+
+    pub fn is_fired(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    /// Resolves once the gate has fired (at once if it already has).
+    pub async fn wait(&self) {
+        let mut rx = self.tx.subscribe();
+        // The sender lives in `self`, so the channel cannot close while this future exists.
+        let _ = rx.wait_for(|fired| *fired).await;
+    }
+
+    /// The signal phase 1 holds: dropping it fires the gate.
+    pub fn signal(&self) -> Phase1Signal {
+        Phase1Signal(self.clone())
+    }
+}
+
+/// A clone of the gate whose `Drop` fires it: held by the phase-1 task, so a success, an error return and a panic (unwinding drops it)
+/// all open the gate.
+pub struct Phase1Signal(Phase1Gate);
+
+impl Phase1Signal {
+    pub fn fire(&self) {
+        self.0.fire();
+    }
+}
+
+impl Drop for Phase1Signal {
+    fn drop(&mut self) {
+        self.0.fire();
+    }
+}
+
+/// Waits for `gate` at most `cap`; on the cap fires it itself and returns `false` (`true` when phase 1 fired it in time).
+pub async fn wait_gate_or_fire(gate: &Phase1Gate, cap: Duration) -> bool {
+    if tokio::time::timeout(cap, gate.wait()).await.is_ok() {
+        return true;
+    }
+    gate.fire();
+    false
 }
 
 /// T5: the `turn_lease` loop. Every [`RENEW_EVERY`] it extends the lease of this process's unfinished rows (the first pass runs at
@@ -295,6 +383,51 @@ pub fn spawn_lease_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn the_gate_stays_closed_until_fired_and_a_signal_fires_it_on_drop() {
+        let gate = Phase1Gate::new();
+        assert!(!gate.is_fired());
+        assert!(tokio::time::timeout(Duration::from_millis(30), gate.wait())
+            .await
+            .is_err());
+        drop(gate.signal());
+        assert!(gate.is_fired());
+        gate.wait().await;
+        // A clone sees it too, and firing again is harmless.
+        gate.clone().wait().await;
+        gate.fire();
+    }
+
+    #[tokio::test]
+    async fn the_gate_fires_on_success_error_and_panic_of_the_phase_1_task() {
+        for how in ["success", "error", "panic"] {
+            let gate = Phase1Gate::new();
+            let signal = gate.signal();
+            let task = tokio::spawn(async move {
+                let _signal = signal;
+                match how {
+                    "panic" => panic!("phase 1 panicked"),
+                    "error" => Err::<(), _>(anyhow::anyhow!("boom")),
+                    _ => Ok(()),
+                }
+            });
+            let _ = task.await;
+            tokio::time::timeout(Duration::from_secs(2), gate.wait())
+                .await
+                .unwrap_or_else(|_| panic!("{how}: gate did not fire"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cap_fires_the_gate_itself() {
+        let gate = Phase1Gate::new();
+        assert!(!wait_gate_or_fire(&gate, Duration::from_millis(20)).await);
+        assert!(gate.is_fired());
+        let fired = Phase1Gate::new();
+        fired.fire();
+        assert!(wait_gate_or_fire(&fired, Duration::from_millis(20)).await);
+    }
 
     #[test]
     fn a_non_uuid_turn_id_has_no_row() {

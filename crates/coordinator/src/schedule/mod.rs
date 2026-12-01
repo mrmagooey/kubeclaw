@@ -259,8 +259,16 @@ pub async fn scheduler_tick(deps: &Arc<TurnDeps>) -> PassResult {
 /// Reports to the `scheduler` loop: a pass is a whole tick (the schedule poll and the task tick's awaited steps; its detached warm/volume sweeps are not
 /// included). The wake-up agent pass is NOT reported as a scheduler pass: an `Ok` wake would otherwise move the scheduler's
 /// last-success timestamp while full ticks keep failing. Registered when this is CALLED, not when the future is first polled.
-pub fn run_scheduler(deps: Arc<TurnDeps>) -> impl std::future::Future<Output = ()> + Send + 'static {
+///
+/// `gate` (docs/specs/2026-12-01-v2-turn-resume.md section 7) holds the whole loop back until the startup recovery's phase 1 has settled
+/// and reserved its rows: it is awaited inside the guarded closure BEFORE the first tick, so neither the tick (schedules, `task_tick`:
+/// agent pass, sweep, delivery, reconcile) nor the `wake_notified` path runs earlier. A wake that arrives meanwhile is kept (`Notify` permit).
+pub fn run_scheduler(
+    deps: Arc<TurnDeps>,
+    gate: crate::turn::durable::Phase1Gate,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     crate::supervise::guarded("scheduler", move |handle| async move {
+        gate.wait().await;
         let mut interval = tokio::time::interval(SCHEDULE_POLL_INTERVAL);
         loop {
             tokio::select! {
@@ -419,7 +427,8 @@ async fn run_scheduled_detached(deps: Arc<TurnDeps>, run: ScheduledRun) {
         ),
     }
     // A failure after the turn row was inserted but before the turn itself ended it leaves the row unfinished (a no-op otherwise).
-    if failed {
+    // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
+    if failed && !deps.turn_control.is_shut_down() {
         crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
 }

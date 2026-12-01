@@ -47,6 +47,9 @@ const GRPC_HTTP2_KEEPALIVE_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// RST/FIN ever delivered).
 const GRPC_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// How long `serve` waits for the startup recovery's phase 1 before it fires the scheduler's gate itself and serves.
+const STARTUP_PHASE1_CAP: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// How long the end of `serve` waits for the `turn_lease` loop to stop before releasing the leases anyway.
 const TURN_LEASE_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
@@ -154,32 +157,47 @@ pub async fn serve(
         crate::secrets::chat::SecretChat::new(secret_writer.clone()),
     ));
 
-    // `_turn_lease_loop` resolves once the `turn_lease` loop has stopped on shutdown; recovery's `release_leases` (T9) awaits it.
-    let (background_for_shutdown, turn_lease_loop) = spawn_background_loops(&wiring, &shutdown);
+    // Turn resume spec 7, in this exact order. (1) The gate the scheduler (and with it `task_tick`) waits on.
+    let phase1_gate = crate::turn::durable::Phase1Gate::new();
+    // (2) `turn_lease` and every loop unrelated to turns start now; the scheduler is registered (its loop exists) but holds back until
+    // phase 1 fires the gate. `_turn_lease_loop` resolves once the `turn_lease` loop has stopped on shutdown; recovery's `release_leases`
+    // (T9) awaits it.
+    let (background_for_shutdown, turn_lease_loop) = spawn_background_loops(&wiring, &shutdown, phase1_gate.clone());
     // T15 (docs/specs/2026-11-30-v2-durable-turns.md): restart recovery. Everything it needs exists by now: `build_wiring` installed the
     // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
     // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
     // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
+    // (3) Phase 1 (claim every foreign row, decide, take over, reserve the slots) runs as its own task holding a signal that fires the
+    // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
     let recovery = crate::turn::recovery::Recovery::new(
         deps.clone(),
         wiring.sink.clone(),
         std::time::Duration::from_secs(config.turn_recovery_max_age_secs),
+    )
+    .with_resume(
+        config.turn_max_resumes,
+        std::time::Duration::from_secs(config.turn_resume_max_age_secs),
+        config.startup_claim_all,
     );
-    // Bounded WAIT, never a cancellation: the pass runs as its own task and the listener waits for it at most 30 s. Cancelling it
-    // after its claim transaction committed would leave rows ended with no End routed and resumed rows taken over but never admitted
-    // (nothing re-scans them), so on timeout the pass keeps running in the background and finishes its sends and admissions.
-    let mut startup_pass = {
+    {
         let recovery = recovery.clone();
-        tokio::spawn(async move { crate::turn::recovery::recover_pass(&recovery).await })
-    };
-    match tokio::time::timeout(std::time::Duration::from_secs(30), &mut startup_pass).await {
-        Ok(Ok(Ok(c))) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
-        Ok(Ok(Ok(_))) => {}
-        // Not fatal: the 30 s loop retries, and the lazy heal still covers an orphan `tool_use`.
-        Ok(Ok(Err(e))) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
-        Ok(Err(e)) => tracing::error!(error = %e, "startup turn recovery task ended abnormally; the turn_recovery loop will retry"),
-        Err(_) => tracing::warn!("startup turn recovery still running after 30 s; serving now, it finishes in the background"),
+        let signal = phase1_gate.signal();
+        tokio::spawn(async move {
+            match crate::turn::recovery::recover_startup(&recovery, signal).await {
+                Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
+                Ok(_) => {}
+                // Not fatal: the 30 s loop retries, and the lazy heal still covers an orphan `tool_use`.
+                Err(e) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
+            }
+        });
     }
+    // (4) A bounded WAIT for phase 1, never a cancellation: the task keeps running past the cap and finishes its sends and admissions
+    // (cancelling it after its claim transaction committed would leave rows ended with no End routed and taken-over rows never admitted).
+    // On the cap the gate is fired here so the scheduler and the listeners are not held back by a slow database.
+    if !crate::turn::durable::wait_gate_or_fire(&phase1_gate, STARTUP_PHASE1_CAP).await {
+        tracing::warn!("startup turn recovery phase 1 still running after 30 s; starting the scheduler and serving");
+    }
+    // (5) The periodic loop, then the listeners below.
     let _turn_recovery_loop = crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in
     // `build_wiring`) has its own `SqlPolicyEngine` handle (a thin wrapper over a cloned `PgPool`, cheap to build a second of)

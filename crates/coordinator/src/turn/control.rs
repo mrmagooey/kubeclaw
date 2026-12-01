@@ -1172,6 +1172,11 @@ impl TurnControl {
         }
     }
 
+    /// Whether `shutdown` ran: the shutdown flag of docs/specs/2026-12-01-v2-turn-resume.md section 11 (a cut turn's row stays `running`).
+    pub fn is_shut_down(&self) -> bool {
+        self.lock().shut_down
+    }
+
     fn is_busy(&self, key: &SlotKey) -> bool {
         self.lock().slots.contains_key(key)
     }

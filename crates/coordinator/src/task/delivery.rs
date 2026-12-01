@@ -746,7 +746,8 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
         ),
     }
     // A failure BEFORE the turn started (building the injection) leaves its row unfinished: end it (a no-op once the turn ended it).
-    if failed_early {
+    // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
+    if failed_early && !deps.turn_control.is_shut_down() {
         crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     // The turn failed BEFORE the injection (principal disabled in the gap, a quota race, a build error): the
@@ -992,7 +993,8 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
         ),
     }
     // A failure BEFORE the turn started (building the injections) leaves its row unfinished: end it (a no-op once the turn ended it).
-    if failed_early {
+    // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
+    if failed_early && !deps.turn_control.is_shut_down() {
         crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     match task_group::get_group(&deps.pool, gid).await {

@@ -291,11 +291,7 @@ async fn startup_recovery_runs_before_serving_and_shutdown_releases_the_turn_lea
             ..common::test_deps(pool.clone())
         });
         assert_ne!(deps.background.instance_id(), instance);
-        Recovery {
-            deps,
-            sink,
-            max_age: Duration::from_secs(900),
-        }
+        Recovery::new(deps, sink, Duration::from_secs(900))
     };
     let counts = recover_pass(&next).await.unwrap();
     assert_eq!(counts.interrupted, 1, "{counts:?}");
