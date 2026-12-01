@@ -139,6 +139,7 @@ Plus a follow-up that shaped the whole security design:
 ### Current numbers
 
 - **Self-host first run (`docs/specs/2026-12-01-v2-selfhost-first-run.md`, branch `feat/selfhost-first-run`):** no migration and no proto change (highest migration unchanged); no new numbered risk. New: five scripts under `scripts/quickstart/`, `deploy/overlays/quickstart` plus three components, an `operator` image target, three tests (above). INSTALL step 5's `database-url` example corrected to the fully qualified Postgres Service name.
+- **Usage accounting and budgets (`docs/specs/2026-12-01-v2-usage-budgets.md`, branch `feat/usage-budgets`):** highest migration `0092` (`llm_usage`, `llm_usage_daily`, `usage_budget`); highest accepted risk 409 (next is 410); admin resource list gains `admin:usage`; new variables `KUBECLAW_MODEL_PRICES` and the retention days of the classes `usage` (default 90) and `usage_daily` (default 400). Tests: e2e `usage_budgets`, coordinator `usage_budgets.rs` and `usage_admin.rs`, store `tests/usage.rs`.
 - **Tool output defences (`docs/specs/2026-11-29-v2-tool-output-rules.md`, branch `feat/tool-output-rules`, merged to `main` at `48d7fe46`):** highest migration `0088` (`tool_output_rule`, `task.result_filtered`); highest accepted risk 404 (next is 405); highest admin resource list gains `admin:tool_output_rules`.
 - **Architectural-review programme, phase 1 (cycles 1-8; merged to `programme/arch-review` on 2026-11-29 and 2026-11-30, NOT merged to `main`):**
   highest migration `0091` (`0089` outbox give-up index, `0090` retention, `0091` `turn`); no proto change (the End code
@@ -1683,7 +1684,8 @@ against a real Conduit homeserver:
      regardless of size; `max_tokens_cap` and the body cap bound a single
      call's cost, and a named human with no `llm_call` bucket is
      unrestricted by the existing missing-bucket rule (bounded only by the
-     per-turn budget and `llm_turn`).
+     per-turn budget and `llm_turn`). Token and cost usage budgets now exist
+     separately (risks 405-409); quotas still count calls.
 116. **Service tokens are bearer credentials until rotated or expired.**
      Anyone holding one can act as `svc:<cap>` within that principal's
      grants and buckets for up to 90 days; mitigations are rotate-on-demand,
@@ -2455,6 +2457,11 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 402. **The foreground cap is a coordinator-side ceiling under the kubelet's.** A cap above the kubelet `containerLogMaxSize` (default 10 MiB) cannot be enforced for logs the kubelet already rotated; the background path keeps its own fixed 8 MiB cap and does not follow `KUBECLAW_TOOL_OUTPUT_MAX_BYTES`; tools whose output legitimately exceeded the cap now fail.
 403. **Matcher values are stored and shown in plaintext.** A literal rule may be a secret; any reader of `admin:tool_output_rules` (and `admin:*`) and the database sees it. Audit rows carry rule names, never matcher values or matched text; metrics carry no rule names (the hit counter is labelled by action only, and per-rule hits are read through the authenticated admin API); logs carry no matcher values.
 404. **Fail-closed means availability cost.** A scan overrun, an expansion past the growth bound or an uncompilable stored rule withholds results; a slow rule set can withhold large results until fixed; replicas converge within 5 s of a write.
+405. **A usage budget can be overshot by the calls in flight.** The check runs before a model call and the spend is recorded after it, so a user with N concurrent model calls can pass the limit by up to N calls' worth (one model call per in-flight call; spec D29). One call in a turn is not stopped midway.
+406. **A budget read error fails open; a ledger write error undercounts.** A failed check lets the call through (logged, counted in `kubeclaw_budget_check_failures_total`); a failed ledger write loses that call's usage (`kubeclaw_usage_write_failures_total`).
+407. **Unpriced models and unmeasured calls are invisible to cost budgets.** A model without a price in `KUBECLAW_MODEL_PRICES` adds 0 to a cost budget (reported as `unpriced_calls`; the `PUT` guard is point-in-time); calls whose response has no usage block, gateway streams dropped midway and upstream errors are unrecorded.
+408. **Group totals and channel scope move.** A group's spend is the sum over its current members (membership changes and erasure move it; one user counts in every group it is in); a channel instance re-created under the same id inherits the old period's spend until retention clears it.
+409. **No self-service usage view, static prices, UTC periods.** A user cannot read their own usage or budget (no tool; admin only); prices are static env with no re-pricing of history; periods are UTC day or month; cost rounds half-up to micro-USD per call; no per-model budgets or invoices.
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 
