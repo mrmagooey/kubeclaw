@@ -11,7 +11,7 @@ use axum::{
     Router,
 };
 use futures_util::TryStreamExt;
-use kubeclaw_broker::VerifyingKeyRing;
+use kubeclaw_capability_sdk::VerifyingKeyRing;
 use std::{
     path::PathBuf,
     sync::Arc,
@@ -170,8 +170,8 @@ fn fenced_purpose_call(purpose: Option<&str>, body: &[u8]) -> bool {
         return false;
     }
     let allowed: &[&str] = match purpose {
-        kubeclaw_broker::LIFECYCLE_PURPOSE => &LIFECYCLE_HOOKS,
-        kubeclaw_broker::TASK_EVENT_PURPOSE => &TASK_COMPLETE_HOOKS,
+        kubeclaw_capability_sdk::LIFECYCLE_PURPOSE => &LIFECYCLE_HOOKS,
+        kubeclaw_capability_sdk::TASK_EVENT_PURPOSE => &TASK_COMPLETE_HOOKS,
         _ => &[],
     };
     let refused = |m: &serde_json::Value| {
@@ -284,7 +284,7 @@ pub async fn serve(cfg: ProxyConfig) -> anyhow::Result<()> {
 mod tests {
     use super::*;
     use axum::body::Bytes;
-    use kubeclaw_broker::KeyRing;
+    use kubeclaw_capability_sdk::KeyRing;
     use std::future::IntoFuture;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -555,7 +555,7 @@ mod tests {
         let h = harness(&broker.uri(), &format!("{}/mcp", up.uri()), true, true).await;
         let ttl = Duration::from_secs(60);
         let purposed = |p: &str| {
-            ring.mint_identity_with_purpose("00000000-0000-4000-8000-000000000001", "c", "", AUD, &kubeclaw_broker::PrincipalClaims::default(), Some(p), ttl).unwrap()
+            ring.mint_identity_with_purpose("00000000-0000-4000-8000-000000000001", "c", "", AUD, &kubeclaw_capability_sdk::PrincipalClaims::default(), Some(p), ttl).unwrap()
         };
         let task = purposed("task_event");
         let other = purposed("other");

@@ -16,7 +16,7 @@ name = "fake-upstream-mcp"
 path = "src/bin/fake-upstream-mcp.rs"
 
 [dependencies]
-kubeclaw-broker = { path = "../../crates/broker" }
+kubeclaw-capability-sdk = { path = "../../crates/capability-sdk" }
 axum = "0.7"
 http = "1"
 tokio = { version = "1", features = ["full"] }
@@ -29,5 +29,6 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+kubeclaw-capability-sdk = { path = "../../crates/capability-sdk", features = ["mint"] }
 wiremock = "0.6"
 tempfile = "3"
