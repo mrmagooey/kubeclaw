@@ -1072,3 +1072,61 @@ async fn erase_removes_the_users_direct_conversations_found_by_sender_and_keeps_
         assert_eq!(exists(c).await, 1, "{name} stays");
     }
 }
+
+#[tokio::test]
+async fn a_direct_conversation_that_gains_another_sender_while_waiting_for_its_slot_is_not_erased() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim-t", "correct-horse-battery-316").await;
+    let other = seed_local_user(&pool, "other-t", "correct-horse-battery-317").await;
+    for (who, subject) in [(victim, "V1"), (other, "O1")] {
+        sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c1', $1, $2)")
+            .bind(subject)
+            .bind(who.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let c = conv(&pool, "d-toctou", None).await;
+    kubeclaw_store::conversation::record_kind(&pool, kubeclaw_store::conversation::ConversationId(c), 1)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO message (conversation_id, role, content, native_identity) VALUES ($1, 'user', '\"hi\"'::jsonb, 'V1')")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let turns = Arc::new(TurnControl::default());
+    let Entered::Running(held) = turns.enter(
+        SlotKey::new("c1", "d-toctou"),
+        Admission {
+            turn_id: "t-held".into(),
+            owner: Owner::new(PrincipalId(Uuid::new_v4()), ""),
+            idempotency_key: None,
+        },
+    ) else {
+        panic!("running")
+    };
+    let addr = spawn_admin(pool.clone(), turns, Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    set_status(&pool, "victim-t", "disabled").await;
+    let req = {
+        let client = client.clone();
+        let token = token.clone();
+        tokio::spawn(async move { erase(&client, addr, &token, "victim-t").await })
+    };
+    // The erase listed the conversation and now waits for its slot; another person writes in it, then the slot frees.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    sqlx::query("INSERT INTO message (conversation_id, role, content, native_identity) VALUES ($1, 'user', '\"hello\"'::jsonb, 'O1')")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(held);
+    let r = req.await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["conversations_erased"], 0, "{body}");
+    assert_eq!(n(&pool, "SELECT count(*) FROM conversation WHERE id = $1", c).await, 1);
+}

@@ -179,6 +179,14 @@ pub async fn erase_principal(
         else {
             return Err(EraseError::ConversationBusy);
         };
+        // The list was computed before the slot wait: re-check under the slot (errata E12).
+        if !kubeclaw_store::conversation::still_erasable(pool, target_uuid, id, also)
+            .await
+            .map_err(internal)?
+        {
+            tracing::warn!(conversation = %id, "principal erase: conversation no longer erasable after the slot wait; skipped");
+            continue;
+        }
         if let Some(c) = kubeclaw_store::conversation::erase_by_id_as(pool, id, actor.erase_by())
             .await
             .map_err(internal)?

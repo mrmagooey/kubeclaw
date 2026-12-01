@@ -509,6 +509,12 @@ impl AdminState {
         self
     }
 
+    /// Test-only: the audit export producer panics before batch `n` (0 = before the first); the body must end with an error.
+    pub fn with_audit_export_panic_before_batch(mut self, n: usize) -> Self {
+        self.audit_export_streams = self.audit_export_streams.with_panic_before_batch(n);
+        self
+    }
+
     /// The roster source of the activity API's member level (the default knows no members).
     pub fn with_member_source(mut self, source: Arc<dyn crate::activity::access::MemberSource>) -> Self {
         self.member_source = source;

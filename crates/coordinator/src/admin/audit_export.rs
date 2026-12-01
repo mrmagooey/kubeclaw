@@ -60,6 +60,8 @@ struct Inner {
     global_cap: usize,
     per_principal_cap: usize,
     send_timeout: Duration,
+    /// Test hook: the producer panics before this batch index (0 = before the first).
+    panic_after_batches: Option<usize>,
     open: Mutex<(usize, HashMap<Uuid, usize>)>,
 }
 
@@ -81,6 +83,22 @@ impl AuditExportStreams {
                 global_cap: global,
                 per_principal_cap: per_principal,
                 send_timeout,
+                panic_after_batches: None,
+                open: Mutex::new((0, HashMap::new())),
+            }),
+        }
+    }
+
+    /// Test hook: a copy whose producer panics before batch `n` (0 = before the first).
+    #[doc(hidden)]
+    pub fn with_panic_before_batch(&self, n: usize) -> Self {
+        let i = &self.inner;
+        Self {
+            inner: Arc::new(Inner {
+                global_cap: i.global_cap,
+                per_principal_cap: i.per_principal_cap,
+                send_timeout: i.send_timeout,
+                panic_after_batches: Some(n),
                 open: Mutex::new((0, HashMap::new())),
             }),
         }
@@ -266,6 +284,17 @@ async fn send(
     }
 }
 
+/// Sets the abort flag when dropped during a panic, so the body ends with an error rather than a clean (truncated) end (errata E15).
+struct PanicGuard(Arc<AtomicBool>);
+
+impl Drop for PanicGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The export's producer: one batch at a time, each its own pool query, the grant and the active status re-checked before each. Holds
 /// the permit until it returns (done, error, client gone or stalled).
 #[allow(clippy::too_many_arguments)]
@@ -280,9 +309,16 @@ async fn produce(
     send_timeout: Duration,
 ) {
     let _permit = permit;
+    // A panic in this task drops the channel sender like a clean end would; the guard marks it aborted so the body ends with an error.
+    let _panic_guard = PanicGuard(aborted.clone());
     let admin = principal.0;
     let mut cursor = after_id;
+    let mut batches = 0usize;
     loop {
+        if state.audit_export_streams.inner.panic_after_batches == Some(batches) {
+            panic!("audit export test hook: producer panic");
+        }
+        batches += 1;
         match state.policy.effective_grants(principal).await {
             Ok(g) if g.allows(Verb::Read, RESOURCE) => {}
             Ok(_) => {

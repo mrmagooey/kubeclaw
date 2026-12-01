@@ -599,3 +599,33 @@ async fn a_client_that_never_reads_is_cut_off_and_its_permit_freed() {
     };
     assert!(ended.is_err(), "the cut-off body ends with an error");
 }
+
+#[tokio::test]
+async fn a_producer_panic_ends_the_body_with_an_error_and_frees_the_permit() {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    // The producer panics before its second batch: the first batch is sent, then the body must end with an error, never cleanly.
+    let w = world_with(pool, g, |s| s.with_audit_export_panic_before_batch(1)).await;
+    seed(&w.pool, None, "seed:panic", "allow", 2500, 10, 2).await;
+    let (_, token) = w.users["r1"].clone();
+    let mut body = export(&w, &token, "?resource=seed:panic").await;
+    assert_eq!(body.status(), 200);
+    let ended = loop {
+        match body.chunk().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(ended.is_err(), "a panicked producer must not look like a complete export");
+    // The permit is released (the panicked task dropped it): the principal can open exports again.
+    let mut ok = false;
+    for _ in 0..50 {
+        let r = export(&w, &token, "?resource=seed:none").await;
+        if r.status() == 200 {
+            ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ok, "the permit was freed");
+}

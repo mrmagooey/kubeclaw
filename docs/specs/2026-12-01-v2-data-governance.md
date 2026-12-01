@@ -288,7 +288,7 @@ row `self-erase requested` (`via` `'self'`), outcome `requested`, and the reply 
    `erase_principal(&EraseDeps{..}, user, EraseActor::SelfErase(user))`. Success: INFO (counts only) and outcome `erased`. Failure or a
    panic: ERROR log, `kubeclaw_self_erase_total{outcome="failed"}`; the account stays disabled and part-erased until the operator runs
    `kubeclaw-admin user erase <username>` (idempotent). A restart between the reply and the erase has the same remedy (risk 425).
-6. Later messages from the identity are refused as a disabled user (the existing `identity_invalid` refusal).
+6. Later messages from the identity are refused (errata E14: the identity rows are deleted, so the sender is anonymous and gets `turn_error` "not permitted: this identity has no access on this channel", not `identity_invalid`).
 
 ### 8.5 The shared erase function (`crates/coordinator/src/principal_erase.rs`)
 
@@ -530,3 +530,24 @@ the process can touch PVCs (it used to reset the gauge to 0 when `volume_availab
 **E11. Test-only fixes (A1, A2, D6).** The e2e disable audit row has `via` NULL (the status route passes none); the export start row's `via`
 is `admin`. A refused self-erase is an error reply with empty text; e2e asserts `error_code` / `error_message`. The sweep-hold e2e skips with a
 message when the newest restore marker is already an unreleased hold.
+
+**E12. Re-check under the slot (F2).** `principal_erase` re-checks each conversation after it holds its slot
+(`conversation::still_erasable(pool, principal, id, also)`, the same rule as the list) and skips it with a warning when it dropped out
+(another sender wrote in it, or it flipped to a group, while the erase waited for the slot).
+
+**E13. Erasable list driven from the identities, migration 0095 (F1).** `erasable_conversation_ids` finds candidates from the principal's
+`channel:<instance>` identities through the new partial index `message_user_sender_idx ON message (native_identity) WHERE role = 'user' AND
+native_identity IS NOT NULL` (migration `0095`, plain `CREATE INDEX`: migrations run in a transaction) and applies the "no other non-empty
+sender" exclusion only to them; the query runs with `SET LOCAL statement_timeout = '60s'`. Results are unchanged. Migration `0094` is
+untouched (it is already applied on clusters; a changed checksum would crash-loop the coordinator).
+
+**E14. Later messages after a self-erase (e2e).** The identity rows are deleted, so a later message resolves to the anonymous principal,
+which has no access on the channel: the reply is `turn_error` "not permitted: this identity has no access on this channel", not
+`identity_invalid`. The e2e accepts either refusal code and requires no model reply. INSTALL and 8.x step 6 say so.
+
+**E15. A panicking export producer (F6).** A drop guard in the audit export producer sets the abort flag when the task panics, so the body
+ends with an error instead of a clean (truncated) end; covered by a test hook (`with_audit_export_panic_before_batch`).
+
+**E16. Messages without a sender (F3, documented).** A user message without a recorded sender neither includes nor excludes a conversation,
+so a direct conversation where another person wrote without a recorded sender could be erased with the target's (rare; adapters that set the
+sender avoid it). Stated in ADMIN-API and INSTALL.
