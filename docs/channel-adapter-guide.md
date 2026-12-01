@@ -53,6 +53,7 @@ users tool access.
 - **Credentials pasted in chat (`/secret`): read section 14.** Send `conversation_kind` DIRECT only for a genuine 1:1
   conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
   quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
+- **Self-erasure (`/forget-me`, `ERASE ME`): read section 14.** When the operator enables it, the coordinator consumes both whole messages in a DIRECT conversation before the model; keep them unmodified (no quote or reply fallback in front) and show its replies.
 - **Retractions: read section 3.** Send `MessageRetracted` with the same `native_message_id` you sent on the Inbound, never reuse ids, and tell users that a retraction is
   best effort.
 
@@ -1400,6 +1401,8 @@ too because an End may be the only frame that carries it (the Start can fall out
 
 The flag is the reliable signal for your own stored copy. Redact stays live and best effort for the platform's visible
 message; the two are independent, so do both.
+
+**`/forget-me` and `ERASE ME` (self-erasure).** When the operator enables `KUBECLAW_SELF_ERASE`, the coordinator also consumes two more whole-message commands before the model: `/forget-me` (or `/forget-me@<botname>`), then `ERASE ME` within two minutes, and only in a DIRECT conversation. The same rules apply: set `conversation_kind` DIRECT only for a genuine 1:1 conversation and strip reply fallbacks and quotes (the command must be the whole message; any other words make it ordinary text). Both messages are consumed like a link code: never a turn, never in the history, not logged as text, and a duplicate delivery gets the duplicate-delivery reply. The coordinator answers each with an ordinary reply (the confirmation prompt, then "Your account is being erased. Messages you send from now on are refused.") or a `self_erase_refused` `Error` whose text it authors; show that text to the user. There is nothing to redact (neither message carries a secret) and no `inbound_consumed_secret` flag. After the confirmation every later message from the identity is refused as `identity_invalid`, because the account is a disabled tombstone. On `none` and `adapter_attested` channels the account is the one linked to the sender identity you assert, so a user can erase their account only through an identity you vouch for (INSTALL, "Erasing a person").
 
 **Retraction versus `Redact`.** `Redact` removes the platform's visible copy of a message KubeClaw itself consumed (a `/secret`). A retraction (section 3) tells KubeClaw that
 the user took a message back, and tombstones KubeClaw's stored copy of it, found by its `native_message_id`. They answer different questions; neither replaces the other.
