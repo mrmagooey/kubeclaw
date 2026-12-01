@@ -422,3 +422,10 @@ is needed because the held step is the tool. Full e2e tier (a migration changed)
 DT T7 (running rows always end `interrupted`), T10 ("the firing is still not re-run") and T11 ("NEVER re-runs them") are narrowed: a row
 with a valid resume record and within bounds resumes; everything else keeps DT behaviour. DT T9 and T15 (release leases, recovery before the
 listener) stand; startup recovery now claims every foreign row (R5) and gates the scheduler.
+
+## Amendment (coordinator, before implementation)
+
+- **No `turn.resumed` activity event.** R10's best-effort event, the `EventBody::TurnResumed` variant (section 10.1 step 1) and the
+  ADMIN-API / activity-spec event-table change (section 17) are dropped: a new event kind widens a documented table consumed by the
+  separate approval UI for a best-effort signal. A resumed turn is visible through the re-emitted Start, an INFO log line
+  `turn resumed after a coordinator restart` (turn id, kind, resume_count) and `kubeclaw_turn_resumes_total{outcome="resumed"}`.
