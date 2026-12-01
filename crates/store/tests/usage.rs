@@ -990,7 +990,20 @@ async fn budget_check_plan_uses_the_principal_and_channel_indexes() {
     )
     .await
     .unwrap();
+    // Bulk-seed other principals and channels so the planner has a reason to prefer the secondary indexes over the primary key.
+    sqlx::query(
+        "INSERT INTO llm_usage_daily (day, principal, channel_key, model, source, calls, input_tokens) \
+         SELECT DATE '2026-11-01' + (d % 30), gen_random_uuid(), 'other-' || (g % 50), 'm', 'turn', 1, 1 \
+         FROM generate_series(1, 400) g, generate_series(0, 9) d",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let mut tx = pool.begin().await.unwrap();
+    sqlx::query("ANALYZE llm_usage_daily")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     sqlx::query("SET LOCAL enable_seqscan = off")
         .execute(&mut *tx)
         .await
@@ -1017,5 +1030,13 @@ async fn budget_check_plan_uses_the_principal_and_channel_indexes() {
             .iter()
             .any(|l| l.contains("channel_key = b.channel_instance_id")),
         "channel branch must probe the rollup by channel_key:\n{plan}"
+    );
+    assert!(
+        plan.contains("llm_usage_daily_channel_day"),
+        "channel branch must use the partial index llm_usage_daily_channel_day:\n{plan}"
+    );
+    assert!(
+        plan.contains("llm_usage_daily_principal_day"),
+        "user branch must use llm_usage_daily_principal_day:\n{plan}"
     );
 }

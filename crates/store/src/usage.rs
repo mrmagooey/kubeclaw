@@ -375,7 +375,7 @@ CROSS JOIN LATERAL (
         UNION ALL
         SELECT x.input_tokens, x.cache_creation_tokens, x.output_tokens, x.cost_microusd, x.unpriced_calls
         FROM llm_usage_daily x
-        WHERE b.subject_kind = 'channel_instance' AND x.channel_key = b.channel_instance_id
+        WHERE b.subject_kind = 'channel_instance' AND x.channel_key = b.channel_instance_id AND x.channel_key <> ''
           AND x.day >= (CASE b.period WHEN 'day' THEN $1::date ELSE $1::date - (extract(day FROM $1::date)::int - 1) END)
           AND x.day <= $1::date
     ) d
