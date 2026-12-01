@@ -34,7 +34,7 @@ Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 
 - [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command)
 - Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
-- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
+- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
 - Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
 
 ## Quick start
@@ -2015,6 +2015,8 @@ queues) are a different matter: a retention loop and a handful of fixed pruners 
 | `result_content` of tasks whose delivery ended `undeliverable` or `refused` (the row and `result_preview` stay) | N days after the task ended | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (`1..=3650`) | `0`: kept forever |
 | Finished `agent_run` rows (every terminal status) | N days after the run ended | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (`1..=3650`) | `0`: kept forever |
 | Ended `turn` rows (the durable record of each turn; `queued` and `running` rows are never deleted) | N days after the turn ended | `KUBECLAW_RETENTION_TURN_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
+| `llm_usage` rows (the per-call usage ledger) | older than N days (oldest first) | `KUBECLAW_RETENTION_USAGE_DAYS` (`1..=3650`, `0` keeps) | **90 days** |
+| `llm_usage_daily` rows (the daily usage rollup that usage budgets and `GET /admin/usage` read) | the UTC day is older than N days | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (`32..=3650`, `0` keeps; `1..=31` aborts startup) | **400 days** |
 | Blobs no message references | older than 1 hour; in every retention pass and on each blob upload | fixed | 1 hour |
 | Decided `approval_request` rows | 30 days after the decision (hourly) | fixed | 30 days |
 | `channel_outbound` rows that are `failed` or `expired` | 7 days after they ended; a pending row expires after 7 days | fixed | 7 days |
@@ -2045,8 +2047,8 @@ after they finish; set `KUBECLAW_RETENTION_OUTBOX_DAYS=0` to keep them.
 
 ### How the retention loop works
 
-The `retention` loop starts with the coordinator: its first pass runs 5 minutes after start and it repeats hourly. A pass handles seven
-classes in turn (`audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `blob`) and each class is independent:
+The `retention` loop starts with the coordinator: its first pass runs 5 minutes after start and it repeats hourly. A pass handles nine
+classes in turn (`audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`) and each class is independent:
 a failure in one is logged and makes the pass `failed`, and the others still run. A class whose setting keeps data does nothing.
 Each class deletes in batches of 5000 rows and at most 20 batches per pass, so a pass removes at most about **100,000 rows per class per hour**.
 A large backlog, for example when you first enable audit retention on an old install, drains over many hours rather than in one pass.
@@ -2445,7 +2447,7 @@ The general order for every upgrade; features that have their own upgrade notes 
 4. **Re-run `deploy/reference/admin-bootstrap.sh <your overlay>` as a cluster admin** if you installed without cluster-admin (step 4) and the new version changes a Namespace or RBAC object; the deployer's apply is refused until you do.
 5. **Apply through your overlay**, with the new image refs: `kubectl apply -k <your overlay>` (the production overlay or one built on it; never `deploy/base` on its own, which carries the e2e cluster's values).
 6. **The coordinator restarts and migrates.** Its Deployment uses `Recreate`: the old pod stops before the new one starts, so expect a gap. The new pod applies the pending migrations at startup, before any listener binds; the `startupProbe` allows 5 minutes (60 probes, 5 s apart) for that. Watch `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m` and `kubectl -n kubeclaw logs deploy/coordinator`. If the Postgres pod template changed in the same release, the database restarts too, and the coordinator is unready until it answers.
-7. **Verify:** `/readyz` is `200 ok`; an admin call works; then the feature-specific steps in the sections the release notes name (for example "Upgrading to capability composition (migration 0025)", "Upgrade notes: verifier ordering, admin OIDC and the startup probe", the "Existing-install checklist (secret backends)", the migration notes in "Retention").
+7. **Verify:** `/readyz` is `200 ok`; an admin call works; then the feature-specific steps in the sections the release notes name (for example "Upgrading to capability composition (migration 0025)", "Upgrade notes: verifier ordering, admin OIDC and the startup probe", the "Existing-install checklist (secret backends)", the migration notes in "Retention" and in "Usage accounting and budgets").
 8. **Rollback.** A **binary** rollback alone does not work once new migrations have run: the store refuses migrations it does not know, so an older coordinator does not start (`VersionMissing`). To go back: scale the coordinator to 0, restore the pre-upgrade dump ("Restore": the restore is exact, so it also removes the objects of the newer migrations and needs no emptying first; the script tests restore a migration-90 database to a migration-85 dump and migrate forward again), set the recorded images in your overlay, apply, and start the coordinator. Managed volumes created since the dump are deleted by the sweep unless you act first (step 4 of "Restore"). A **configuration** rollback (for example the secret backend) that does not touch migrations needs no database change; the feature sections say which is which. Mind "After a restore: other state": a rollback is a restore.
 
 ## Upgrading to capability composition (migration 0025)
@@ -3023,6 +3025,7 @@ described, with the grant it needs (`kubeclaw-admin <group> --help` lists the ve
 | `role`, `binding`, `group` | `admin:roles`, `admin:groups` | step 11, "Give a channel's users tool access" |
 | `registry`, `capability`, `channel-token`, `channel-instance` | `admin:tools`, `admin:capabilities`, `admin:channels`, `admin:channel_tokens`, `admin:channel_instances` | step 12 |
 | `quota` | `admin:quota` | "Operating quota buckets" |
+| `usage` | `admin:usage` | "Usage accounting and budgets" |
 | `schedule`, `turn`, `task`, `approval`, `conversation`, `audit` | `admin:schedules`, `admin:turns`, `admin:tasks`, `admin:approvals`, `admin:conversations`, `admin:audit` | "Operating schedules", "Operating turn control", "Operating approvals", "Operating background tasks", "Retention" |
 | `agent-profile`, `agent-run` | `admin:agent_profiles`, `admin:agent_runs` | "Operating subagents" |
 | `sandbox`, `volume`, `tool-output-rule` | `admin:sandboxes`, `admin:volumes`, `admin:tool_output_rules` | "Operating sandboxes", "Managed volumes", "Tool output defences" |
@@ -3358,6 +3361,132 @@ kubeclaw-admin quota delete --user <username> --kind llm_turn
 `agent_run`. A new bucket starts full; an update that lowers `--capacity` clamps the current tokens down to it. **Deleting a bucket is not symmetric:** for a named
 user the kind becomes **unrestricted** again (a missing bucket is opt-in), but for `--user anonymous` it becomes **denied** again unless a `--channel-instance` bucket for that kind also exists: the anonymous principal is
 denied only when neither its own bucket nor the channel-instance bucket exists (a channel-instance bucket alone also admits anonymous senders).
+
+## Usage accounting and budgets
+
+KubeClaw records the tokens (and, with prices, the cost) of every model call, reports them, and can refuse model calls once a **usage budget** is used up. This is separate from quota buckets
+(below). Design: `docs/specs/2026-12-01-v2-usage-budgets.md`; the routes are in `ADMIN-API.md` "Usage and budgets". Everything here needs the grant `admin:usage` (`read` for reports and listing,
+`admin` for changing budgets); there is no escalation guard, because a budget bounds consumption and grants nothing.
+
+### What is recorded, and when
+
+The coordinator records one row per model call, **at the end of the call**, from the usage block the provider returned: uncached input tokens, cache-creation tokens, cache-read tokens and output tokens,
+with the model id sent upstream, the principal, the channel instance (when the call has one), the conversation, turn or subagent run, and where it came from (`source`):
+
+- `turn`: the model calls of an ordinary turn, including the later iterations after tool calls and the turn's reply summary for channel output;
+- `agent`: the model calls of a subagent run (the profile's `model`, or the coordinator model);
+- `compaction`: the summarising call that compacts a long conversation;
+- `gateway`: calls made through the workload gateway by a capability or tool (messages, chat completions, embeddings), with `via` naming the calling capability.
+
+A call that ends without a usage block (an upstream error, a stream the client dropped before the final usage event) leaves **no row**; it is counted in `kubeclaw_llm_usage_unmeasured_total{source}` only,
+so its cost is invisible. A failed ledger write is logged and counted (`kubeclaw_usage_write_failures_total`) and the call carries on, so accounting can undercount but never fails a call. Each call writes the per-call ledger row and adds to a daily rollup in
+one transaction. The ledger holds the individual calls (`kubeclaw-admin usage calls`); the rollup is per UTC day, principal, channel, model and source and feeds `kubeclaw-admin usage report` and every budget check.
+
+### Prices
+
+Cost is computed at write time from `KUBECLAW_MODEL_PRICES` (USD per million tokens, keyed by model id; see the environment reference) and stored with the row. Example, in the coordinator's environment:
+
+```
+KUBECLAW_MODEL_PRICES="claude-sonnet-4-5=3,15,3.75,0.30;claude-haiku-4-5=1,5,1.25,0.10;embed-small=0.02,0,0,0"
+```
+
+The four numbers are the input, output, cache-write and cache-read prices. A model with no entry is **unpriced**: its calls are recorded with no cost and counted as `unpriced_calls`. A malformed value aborts startup, naming the entry. Prices apply
+to calls recorded after the change; stored costs are never recalculated. Token budgets and token reports need no prices.
+
+### Token and cost metrics
+
+A budget counts either `tokens` or `cost_usd`.
+
+- `tokens` is **uncached input + cache-creation + output** tokens. Cache reads are **excluded** from token budgets (they are cheap and large); reports show `cache_read_tokens` separately.
+- `cost_usd` is the summed priced cost. Unpriced calls add 0 and are shown beside the spend as `unpriced_calls`.
+
+### Budgets: subjects, periods and which apply
+
+A budget is `(subject, metric, period, limit)` with one subject: a **user** (a username), a **group** (a name) or a **channel instance** (an id). `period` is `day` or `month` in **UTC**; the period containing now is
+current, and the budget shows `resets_at` (the next UTC midnight, or the first of the next UTC month). There is one budget per (subject, metric, period); `set` again updates its limit.
+
+Before a model call, every budget that applies must have room (`spent < limit`); the first exhausted one refuses the call. Which budgets apply to a call:
+
+- the **user** budgets of the calling principal; the anonymous principal is a user row named `anonymous` (budget it with `--user anonymous`; it is in no group), and a capability's service principal is the user `svc:<capability>` (in no group);
+- the budgets of every **group** the principal currently belongs to; a group's spend is the summed spend of its **current members** in the period, so adding or removing a member moves that member's period history in or out;
+- **channel instance** budgets only when the call has a channel instance (a turn, a subagent run, or a gateway call whose delegation carries one); a call without one is subject to user and group budgets only.
+
+A user's spend counts in every group the user is in, so `usage report --group-by group` rows overlap. Erasing a user (`user erase`) deletes that user's ledger and rollup rows and user budgets, so group totals shrink accordingly; deleting a group or channel instance deletes its budgets.
+A channel instance that is deleted and created again under the **same id** inherits the old period's spend (the rollup keeps no link to the instance row) until retention removes it.
+
+### Enforcement
+
+The check runs **before** each model call, reading the rollup with one query (no cache, so a changed budget applies from the next call):
+
+- every model call of a turn, including the second and later calls of one turn (a turn that exhausts its budget ends at the next check, its terminal message being the refusal text);
+- every model call of a subagent run (the run ends `failed` with the refusal text as its reason);
+- every gateway call: messages, chat and embeddings, buffered and streamed.
+
+**Compaction is never refused** (a refusal would leave a conversation unable to shrink), and the turn's reply summary for channel output is never refused (the answer already exists); both are recorded. Refusal texts:
+
+- turn: `usage budget reached (<subject>, <period>); resets at <RFC 3339 UTC>`, where `<subject>` is `user <username>`, `group <name>` or `channel <id>`, for example `usage budget reached (group eng, month); resets at 2027-01-01T00:00:00Z`;
+- gateway: HTTP 429, error type `rate_limit_error`, message `usage_budget_exceeded: usage budget reached (<subject> <period>); resets at <RFC 3339 UTC>`, and a `Retry-After` header with the whole seconds to the reset (at least 1).
+
+Limits to plan around:
+
+- **Overshoot.** There are no reservations: a budget can be exceeded by at most one model call per concurrent in-flight model call (turns, subagent runs and gateway requests running at the same moment).
+- **Fail open.** If the budget read itself fails, the call goes ahead (turns and gateway alike), with a log line and `kubeclaw_budget_check_failures_total`; a database outage cannot turn into refused calls here.
+- **Invisible spend.** Calls without a usage block are not recorded, and an unpriced model's cost is not counted by a cost budget.
+- **No self-service.** A user cannot read their own spend yet; the refusal text names the subject and when it resets.
+
+### Unpriced models
+
+A cost budget counts only priced calls, so it is only meaningful when every model the deployment can call has a price. Three layers keep that visible:
+
+- `PUT /admin/usage/budgets` (`usage budget set --metric cost-usd`) is refused with `422 unpriced_models` while any model in this set has no price: `KUBECLAW_MODEL`, the `model` of every stored agent profile and every model on the gateway's messages, chat and embeddings allow-lists. The message lists them: `cost budgets need a price for every model the deployment can call; no price for: <m1>, <m2>`. The check is a point in time;
+- when a cost budget exists, the coordinator logs a WARN at startup listing the unpriced models, and a WARN when an agent profile is created or updated with an unpriced model (the profile is not refused);
+- `unpriced_calls` is shown beside every budget's `spent` and in every report row.
+
+### Retention and the calls window
+
+The ledger (`llm_usage`) is kept `KUBECLAW_RETENTION_USAGE_DAYS` days (default 90) and the rollup (`llm_usage_daily`) `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` days (default 400, at least 32 so a month budget is never cut; `0` keeps either forever); see "Retention".
+`usage calls` can therefore only look back as far as the ledger window, while `usage report` reaches back as far as the rollup (a report spans at most 400 days). Raising the ledger retention grows the database by roughly one row per model call.
+
+### Quotas versus usage budgets
+
+A quota bucket (`kubeclaw-admin quota set`, "Operating quota buckets") limits the **rate of calls** with a refilling token bucket and knows nothing of tokens or cost. A usage budget limits the **tokens or cost** used in a
+calendar period and does not refill within it. They are independent and both apply. Order at the gateway: the `llm_call` (or `embedding_call`) quota is charged at admission, then the usage budget is checked, so **a gateway call refused
+for a usage budget still costs one `llm_call` quota unit**.
+
+### Operating budgets
+
+```bash
+# who spent what this month (default: the current UTC month, by user); add --json for the server's JSON
+kubeclaw-admin usage report
+kubeclaw-admin usage report --from 2026-12-01 --to 2026-12-07 --group-by model
+kubeclaw-admin usage report --group-by group --source gateway
+kubeclaw-admin usage report --group-by day --user alice
+
+# individual calls, newest first (the ledger window; at most 100 rows unless the global --limit says otherwise)
+kubeclaw-admin usage calls --user alice --source turn --limit 20
+kubeclaw-admin usage calls --channel-instance <id> --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z
+
+# budgets: --user, --group or --channel-instance; --metric tokens|cost-usd; --period day|month
+kubeclaw-admin usage budget set --user alice --metric tokens --period day --max 200000
+kubeclaw-admin usage budget set --group eng --metric cost-usd --period month --max 250.00
+kubeclaw-admin usage budget set --user anonymous --metric tokens --period day --max 50000
+kubeclaw-admin usage budget list                       # every budget with spent, unpriced calls and reset time
+kubeclaw-admin usage budget show --group eng --metric cost-usd --period month
+kubeclaw-admin usage budget remove --user alice --metric tokens --period day
+```
+
+`--max` is the budget's ceiling (the global `--limit` is the row cap of list commands, so the budget's limit has its own name here): a positive integer for `tokens` and a USD decimal with at most 6 fraction digits for `cost-usd`.
+`list`, `show` and `report` print tables by default and the server's JSON with `--json`. A new, lowered or removed budget applies from the next model call; removing a budget keeps the recorded usage.
+
+### Upgrading to usage accounting (migration 0092)
+
+Migration `0092` creates three new, empty tables (`llm_usage`, `llm_usage_daily`, `usage_budget`) and their indexes; it does not touch existing tables, so the first start after the upgrade is not slower. Behaviour after the upgrade:
+
+- recording starts at the upgrade; there is no history before it, so a new budget starts counting from zero;
+- with `KUBECLAW_MODEL_PRICES` unset every call is unpriced (tokens are recorded, cost is not), and cost budgets cannot be set until every model the deployment can call has a price;
+- nothing is refused until you create a budget; quotas are unchanged;
+- retention starts pruning the two new classes by their defaults (90 and 400 days); set `KUBECLAW_RETENTION_USAGE_DAYS=0` and `KUBECLAW_RETENTION_USAGE_DAILY_DAYS=0` to keep everything. The new metrics are in "Metrics".
+- a rollback to a version before `0092` is a restore, like any migration rollback (see "Upgrading", step 8).
 
 ## Operating schedules (migration 0027)
 
@@ -4850,6 +4979,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:tool_output_rules` | tool output rules (`tool-output-rule ls`, `get`, `put`, `delete`); a rule's matcher value may itself be a secret, and a reader of the grant sees it |
 | `admin:tools` | tool registry entries |
 | `admin:turns` | listing and cancelling running/queued turns |
+| `admin:usage` | model usage reports and usage budgets (`usage report`, `calls`, `budget list`, `show` need `read`; `budget set`, `remove` need `admin`) |
 | `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
 | `admin:volumes` | managed volume classes and their instances (`volume put`, `get`, `list`, `delete`, `instances`); also needed, besides `admin:tools` or `admin:sandboxes`, to register or update a tool or sandbox so that it names a volume class it did not name before |
 
