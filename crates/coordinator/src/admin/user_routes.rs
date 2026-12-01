@@ -380,9 +380,6 @@ pub async fn erase_user_route(
     Authed { principal, .. }: Authed,
     Path(username): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    use crate::turn::control::{Canceller, SlotKey};
-    use kubeclaw_store::principal_erase::{erase_principal_rows, PrincipalEraseError};
-
     let row: Option<(uuid::Uuid, String, String)> =
         kubeclaw_store::rbac::user_id_status_kind_by_username(&state.pool, &username)
             .await
@@ -433,151 +430,45 @@ pub async fn erase_user_route(
         )
         .with_field("username"));
     }
-    let target_id = PrincipalId(target);
-
-    // Stop in-flight work: running and queued turns on every slot; running tasks through the admin task-cancel path
-    // (the row flip; the background-Job reaper then deletes the Kubernetes Job of every cancelled job row).
-    let by = Canceller::Admin(principal);
-    state.turns.cancel_principal(target_id, by.clone());
-    let running: Vec<uuid::Uuid> =
-        kubeclaw_store::task::running_task_ids_of_principal(&state.pool, target)
-            .await
-            .map_err(erase_internal)?;
-    for id in running {
-        let id = kubeclaw_store::task::TaskId(id);
-        let outcome = kubeclaw_store::task::admin_cancel_task(&state.pool, id, principal)
-            .await
-            .map_err(erase_internal)?;
-        if matches!(outcome, kubeclaw_store::task::CancelTaskOutcome::Cancelled) {
-            if let Ok(Some(task_row)) = kubeclaw_store::task::get_task(&state.pool, id).await {
-                crate::task::audit_task(
-                    &state.pool,
-                    &task_row,
-                    "allow",
-                    &format!("task cancelled by admin {} (principal erase)", principal.0),
-                )
-                .await;
-            }
-        }
-    }
-
-    // Owned conversations: the #50 erase, one transaction each, behind the slot-acquire loop.
-    let mut conversations_erased = 0u64;
-    for id in kubeclaw_store::conversation::owned_conversation_ids(&state.pool, target)
-        .await
-        .map_err(erase_internal)?
+    let deps = crate::principal_erase::EraseDeps {
+        pool: state.pool.clone(),
+        turns: state.turns.clone(),
+        jobs: state.jobs.clone(),
+        secret_writer: state.secret_writer.clone(),
+        busy_wait: state.conversation_busy_wait,
+    };
+    // The shared erase (spec 2026-12-01 data governance 8.5): everything after the guards above.
+    let report = match crate::principal_erase::erase_principal(
+        &deps,
+        PrincipalId(target),
+        crate::principal_erase::EraseActor::Admin(principal),
+    )
+    .await
     {
-        let Some((instance, conv_ref)) =
-            kubeclaw_store::conversation::conversation_slot(&state.pool, id)
-                .await
-                .map_err(erase_internal)?
-        else {
-            continue;
-        };
-        let key = SlotKey::new(&instance, &conv_ref);
-        let Some(_slot) = crate::channel::delete::acquire_slot(
-            &state.turns,
-            &key,
-            by.clone(),
-            state.conversation_busy_wait,
-            crate::channel::delete::BUSY_POLL,
-        )
-        .await
-        else {
+        Ok(r) => r,
+        Err(crate::principal_erase::EraseError::ConversationBusy) => {
             return Err(AdminError::conflict(
                 "conversation_busy",
                 "an owned conversation is busy; re-run the erase",
             )
-            .with_field("username"));
-        };
-        if let Some(c) = kubeclaw_store::conversation::erase_by_id(&state.pool, id, principal)
-            .await
-            .map_err(erase_internal)?
-        {
-            crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
-            if let Some(jobs) = &state.jobs {
-                crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
-                crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
-            }
-            conversations_erased += 1;
+            .with_field("username"))
         }
-    }
-
-    // Per-user services and secret values (no FK): through the lifecycle, backend value first, then the rows.
-    let deps = crate::secrets::lifecycle::LifecycleDeps {
-        pool: state.pool.clone(),
-        writer: state.secret_writer.clone(),
-    };
-    let services: Vec<uuid::Uuid> =
-        kubeclaw_store::service::service_ids_owned_by(&state.pool, target)
-            .await
-            .map_err(erase_internal)?;
-    let mut services_removed = 0u64;
-    for sid in services {
-        match crate::secrets::lifecycle::delete_service(&deps, sid).await {
-            Ok(()) => services_removed += 1,
-            Err(crate::secrets::lifecycle::LifecycleError::NotFound) => {}
-            Err(e) => return Err(erase_internal(e)),
-        }
-    }
-    // Any remaining per-user key (a template's per-user value, an orphan): backend value first, metadata after, so a
-    // backend failure keeps the metadata row and a re-run finds the key again.
-    let strays: Vec<String> =
-        kubeclaw_store::secret_meta::keys_owned_by(&state.pool, target)
-            .await
-            .map_err(erase_internal)?;
-    let mut secrets_removed = 0u64;
-    for key in strays {
-        match state.secret_writer.delete(Some(target), &key).await {
-            Ok(()) | Err(crate::secrets::writer::SecretWriteError::ReadOnlyBackend) => {}
-            Err(e) => return Err(erase_internal(e)),
-        }
-        kubeclaw_store::secret_meta::delete_secret_meta(&state.pool, Some(target), &key)
-            .await
-            .map_err(erase_internal)?;
-        secrets_removed += 1;
-    }
-
-    // The transactional rest (tasks, schedules, keys, quota, memberships, bindings, labels).
-    let c = match erase_principal_rows(&state.pool, target, principal, "admin").await {
-        Ok(c) => c,
-        Err(PrincipalEraseError::NotDisabled) => {
+        Err(crate::principal_erase::EraseError::NotDisabled) => {
             return Err(AdminError::conflict(
                 "user_not_disabled",
                 "the user was re-enabled during the erase",
             )
             .with_field("username"))
         }
-        Err(PrincipalEraseError::NotFound) => {
+        Err(crate::principal_erase::EraseError::NotFound) => {
             return Err(
                 AdminError::not_found(format!("no user named `{username}`")).with_field("username")
             )
         }
-        Err(PrincipalEraseError::Protected) => return Err(not_allowed()),
-        Err(PrincipalEraseError::Db(e)) => return Err(erase_internal(e)),
+        Err(crate::principal_erase::EraseError::Protected) => return Err(not_allowed()),
+        Err(crate::principal_erase::EraseError::Internal(e)) => return Err(erase_internal(e)),
     };
-    crate::turn::approval_row::announce_erased_approvals(&state.pool, &state.turns, &c.cancelled_approvals).await;
-    if let Some(jobs) = &state.jobs {
-        crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
-        crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
-    }
-    // One audit row per accepted request: the store reports `audited` when it wrote one.
-    if !c.audited {
-        kubeclaw_store::audit::insert_audit(
-            &state.pool,
-            principal.0,
-            "admin",
-            &format!("user:{target}"),
-            "allow",
-            &format!(
-                "principal erase requested: nothing left in the store (conversations_erased={conversations_erased} \
-                 services_removed={services_removed} secrets_removed={secrets_removed})"
-            ),
-            Some("admin"),
-        )
-        .await
-        .map_err(erase_internal)?;
-    }
+    let crate::principal_erase::EraseReport { conversations_erased, services_removed, secrets_removed, counts: c } = report;
     tracing::info!(
         admin = %principal.0, kind = "user", action = "erase", target = %target,
         conversations_erased, services_removed, secrets_removed,

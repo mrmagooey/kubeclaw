@@ -1,0 +1,249 @@
+//! The shared principal erase (docs/specs/2026-12-01-v2-data-governance.md 8.5): the body `POST /admin/users/:username/erase` used to
+//! hold inline, now also run by user self-erasure (`self_erase`). It does NOT disable the user and does NOT check guards: each caller
+//! owns its own (the admin route: 404, self, anonymous/non-human, dominance, disabled-first 409; self-erasure: its eligibility checks and
+//! the disable step). Resumable and idempotent: every step finds nothing on a re-run.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use kubeclaw_store::principal_erase::{erase_principal_rows, PrincipalEraseCounts, PrincipalEraseError};
+use kubeclaw_store::PrincipalId;
+use sqlx::PgPool;
+
+use crate::jobs::JobRunner;
+use crate::secrets::writer::SecretWriter;
+use crate::turn::control::{Canceller, SlotKey, TurnControl};
+
+/// What the erase needs. Built from `AdminState` by the admin route and from `TurnDeps` plus the secret writer by the channel service.
+pub struct EraseDeps {
+    pub pool: PgPool,
+    pub turns: Arc<TurnControl>,
+    pub jobs: Option<Arc<dyn JobRunner>>,
+    pub secret_writer: Arc<dyn SecretWriter>,
+    /// How long to wait for an owned conversation's turn slot before failing with [`EraseError::ConversationBusy`].
+    pub busy_wait: Duration,
+}
+
+/// Who erases: an operator, or the user themself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EraseActor {
+    Admin(PrincipalId),
+    SelfErase(PrincipalId),
+}
+
+impl EraseActor {
+    /// The audit `via` of every row this erase writes.
+    pub fn via(&self) -> &'static str {
+        match self {
+            EraseActor::Admin(_) => "admin",
+            EraseActor::SelfErase(_) => "self",
+        }
+    }
+
+    pub fn principal(&self) -> PrincipalId {
+        match self {
+            EraseActor::Admin(p) | EraseActor::SelfErase(p) => *p,
+        }
+    }
+
+    fn canceller(&self) -> Canceller {
+        match self {
+            EraseActor::Admin(p) => Canceller::Admin(*p),
+            EraseActor::SelfErase(p) => Canceller::Principal(*p),
+        }
+    }
+
+    fn erase_by(&self) -> kubeclaw_store::conversation::EraseBy {
+        use kubeclaw_store::conversation::EraseBy;
+        match self {
+            EraseActor::Admin(p) => EraseBy::Admin(p.0),
+            EraseActor::SelfErase(p) => EraseBy::SelfErase(p.0),
+        }
+    }
+
+    /// The task audit text; the admin text is the one the route always wrote.
+    fn task_cancel_text(&self) -> String {
+        match self {
+            EraseActor::Admin(p) => format!("task cancelled by admin {} (principal erase)", p.0),
+            EraseActor::SelfErase(p) => format!("task cancelled by user {} (self erase)", p.0),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum EraseError {
+    /// An owned conversation's turn slot stayed busy for `busy_wait`; re-run the erase.
+    ConversationBusy,
+    /// The user was re-enabled during the erase.
+    NotDisabled,
+    NotFound,
+    /// The anonymous principal or a service principal.
+    Protected,
+    Internal(anyhow::Error),
+}
+
+impl std::fmt::Display for EraseError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EraseError::ConversationBusy => f.write_str("an owned conversation is busy"),
+            EraseError::NotDisabled => f.write_str("the user was re-enabled during the erase"),
+            EraseError::NotFound => f.write_str("no such user"),
+            EraseError::Protected => f.write_str("the principal cannot be erased"),
+            EraseError::Internal(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<anyhow::Error> for EraseError {
+    fn from(e: anyhow::Error) -> Self {
+        EraseError::Internal(e)
+    }
+}
+
+/// What one erase did (the admin route's JSON and the self-erase INFO line are built from it).
+#[derive(Debug, Clone)]
+pub struct EraseReport {
+    pub conversations_erased: u64,
+    pub services_removed: u64,
+    pub secrets_removed: u64,
+    pub counts: PrincipalEraseCounts,
+}
+
+fn internal(e: impl Into<anyhow::Error>) -> EraseError {
+    EraseError::Internal(e.into())
+}
+
+/// Erases the data held for `target` (a disabled human user): cancels the user's turns and running tasks, erases each owned
+/// conversation behind its turn slot, removes per-user services and secret values through the secret lifecycle, runs the transactional
+/// rest (`erase_principal_rows`, audited with the actor's `via`), then the post-commit announcements and warm-pod and PVC deletes.
+/// The one audit row per call: the store writes it when it erased something, otherwise this function does.
+pub async fn erase_principal(
+    deps: &EraseDeps,
+    target: PrincipalId,
+    actor: EraseActor,
+) -> Result<EraseReport, EraseError> {
+    let pool = &deps.pool;
+    let target_uuid = target.0;
+    let actor_id = actor.principal();
+
+    // Stop in-flight work: running and queued turns on every slot; running tasks through the task-cancel path
+    // (the row flip; the background-Job reaper then deletes the Kubernetes Job of every cancelled job row).
+    let by = actor.canceller();
+    deps.turns.cancel_principal(target, by.clone());
+    let running: Vec<uuid::Uuid> = kubeclaw_store::task::running_task_ids_of_principal(pool, target_uuid)
+        .await
+        .map_err(internal)?;
+    for id in running {
+        let id = kubeclaw_store::task::TaskId(id);
+        let outcome = kubeclaw_store::task::cancel_task_as(pool, id, actor_id, actor.via())
+            .await
+            .map_err(internal)?;
+        if matches!(outcome, kubeclaw_store::task::CancelTaskOutcome::Cancelled) {
+            if let Ok(Some(task_row)) = kubeclaw_store::task::get_task(pool, id).await {
+                crate::task::audit_task(pool, &task_row, "allow", &actor.task_cancel_text()).await;
+            }
+        }
+    }
+
+    // Owned conversations: the #50 erase, one transaction each, behind the slot-acquire loop.
+    let mut conversations_erased = 0u64;
+    for id in kubeclaw_store::conversation::owned_conversation_ids(pool, target_uuid)
+        .await
+        .map_err(internal)?
+    {
+        let Some((instance, conv_ref)) = kubeclaw_store::conversation::conversation_slot(pool, id)
+            .await
+            .map_err(internal)?
+        else {
+            continue;
+        };
+        let key = SlotKey::new(&instance, &conv_ref);
+        let Some(_slot) = crate::channel::delete::acquire_slot(
+            &deps.turns,
+            &key,
+            by.clone(),
+            deps.busy_wait,
+            crate::channel::delete::BUSY_POLL,
+        )
+        .await
+        else {
+            return Err(EraseError::ConversationBusy);
+        };
+        if let Some(c) = kubeclaw_store::conversation::erase_by_id_as(pool, id, actor.erase_by())
+            .await
+            .map_err(internal)?
+        {
+            crate::turn::approval_row::announce_erased_approvals(pool, &deps.turns, &c.cancelled_approvals).await;
+            if let Some(jobs) = &deps.jobs {
+                crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
+                crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
+            }
+            conversations_erased += 1;
+        }
+    }
+
+    // Per-user services and secret values (no FK): through the lifecycle, backend value first, then the rows.
+    let lifecycle = crate::secrets::lifecycle::LifecycleDeps {
+        pool: pool.clone(),
+        writer: deps.secret_writer.clone(),
+    };
+    let services: Vec<uuid::Uuid> = kubeclaw_store::service::service_ids_owned_by(pool, target_uuid)
+        .await
+        .map_err(internal)?;
+    let mut services_removed = 0u64;
+    for sid in services {
+        match crate::secrets::lifecycle::delete_service(&lifecycle, sid).await {
+            Ok(()) => services_removed += 1,
+            Err(crate::secrets::lifecycle::LifecycleError::NotFound) => {}
+            Err(e) => return Err(internal(anyhow::anyhow!("{e:?}"))),
+        }
+    }
+    // Any remaining per-user key (a template's per-user value, an orphan): backend value first, metadata after, so a
+    // backend failure keeps the metadata row and a re-run finds the key again.
+    let strays: Vec<String> = kubeclaw_store::secret_meta::keys_owned_by(pool, target_uuid)
+        .await
+        .map_err(internal)?;
+    let mut secrets_removed = 0u64;
+    for key in strays {
+        match deps.secret_writer.delete(Some(target_uuid), &key).await {
+            Ok(()) | Err(crate::secrets::writer::SecretWriteError::ReadOnlyBackend) => {}
+            Err(e) => return Err(internal(anyhow::anyhow!("{e:?}"))),
+        }
+        kubeclaw_store::secret_meta::delete_secret_meta(pool, Some(target_uuid), &key)
+            .await
+            .map_err(internal)?;
+        secrets_removed += 1;
+    }
+
+    // The transactional rest (tasks, schedules, keys, quota, memberships, bindings, labels).
+    let c = match erase_principal_rows(pool, target_uuid, actor_id, actor.via()).await {
+        Ok(c) => c,
+        Err(PrincipalEraseError::NotDisabled) => return Err(EraseError::NotDisabled),
+        Err(PrincipalEraseError::NotFound) => return Err(EraseError::NotFound),
+        Err(PrincipalEraseError::Protected) => return Err(EraseError::Protected),
+        Err(PrincipalEraseError::Db(e)) => return Err(EraseError::Internal(e)),
+    };
+    crate::turn::approval_row::announce_erased_approvals(pool, &deps.turns, &c.cancelled_approvals).await;
+    if let Some(jobs) = &deps.jobs {
+        crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
+        crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
+    }
+    // One audit row per accepted request: the store reports `audited` when it wrote one.
+    if !c.audited {
+        kubeclaw_store::audit::insert_audit(
+            pool,
+            actor_id.0,
+            "admin",
+            &format!("user:{target_uuid}"),
+            "allow",
+            &format!(
+                "principal erase requested: nothing left in the store (conversations_erased={conversations_erased} \
+                 services_removed={services_removed} secrets_removed={secrets_removed})"
+            ),
+            Some(actor.via()),
+        )
+        .await
+        .map_err(internal)?;
+    }
+    Ok(EraseReport { conversations_erased, services_removed, secrets_removed, counts: c })
+}
