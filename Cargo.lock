@@ -2098,7 +2098,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "clap",
- "kubeclaw-broker",
+ "kubeclaw-capability-sdk",
  "kubeclaw-coordinator",
  "kubeclaw-proto",
  "reqwest",
