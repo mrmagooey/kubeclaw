@@ -222,6 +222,7 @@ fn test_deps_with_window(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

@@ -615,6 +615,8 @@ pub struct TurnDeps {
     /// Spec 5.1: the static catalog, the boundary policy and the broker origin that service resolution needs. `Default` (empty
     /// catalog, no policy, no origin) in tests that use no services: every service-bearing dispatch then fails closed.
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
+    /// The model prices usage is costed with (`KUBECLAW_MODEL_PRICES`). `Default` (no prices) in tests that do not cost usage.
+    pub usage: Arc<crate::usage::UsageSettings>,
 }
 
 /// C13: whether a stored blob is inline-size. Large is a property of the ROW (`size > MAX_ATTACHMENT_BYTES`), not of the current setting:
@@ -3870,11 +3872,31 @@ async fn compact(
     };
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     let mut text = String::new();
+    // Compaction is recorded in the usage ledger and never refused by a usage budget (docs/specs/2026-12-01-v2-usage-budgets.md 5.3).
+    let mut ledger = crate::usage::CallUsage::default();
+    let mut streamed: anyhow::Result<()> = Ok(());
     while let Some(ev) = stream.next().await {
-        if let StreamEvent::TextDelta(d) = ev? {
-            text.push_str(&d);
+        match ev {
+            Ok(StreamEvent::TextDelta(d)) => text.push_str(&d),
+            Ok(StreamEvent::Usage {
+                uncached_input_tokens,
+                cache_creation_tokens,
+                cache_read_tokens,
+                output_tokens,
+                ..
+            }) => ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens),
+            Ok(_) => {}
+            Err(e) => {
+                streamed = Err(e);
+                break;
+            }
         }
     }
+    match ledger.finish(&deps.model) {
+        Some(measured) => crate::usage::record(&deps.pool, &deps.usage, &usage_context(ctx, kubeclaw_store::usage::Source::Compaction), &measured).await,
+        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Compaction),
+    }
+    streamed?;
     anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
     let covers_through = ctxw.messages[cut - 1].id;
 
@@ -4038,9 +4060,24 @@ fn delivery_trigger(user_message: &Option<String>, ctxw: &LoadedContext) -> Stri
     }
 }
 
+/// The usage-ledger context of a model call made for turn `ctx` (docs/specs/2026-12-01-v2-usage-budgets.md 5.2): its principal, channel
+/// instance, conversation and turn id.
+pub(crate) fn usage_context(ctx: &TurnContext, source: kubeclaw_store::usage::Source) -> crate::usage::UsageContext {
+    crate::usage::UsageContext {
+        principal: ctx.principal.0,
+        channel_instance: Some(ctx.channel_instance.clone()),
+        conversation_id: Some(ctx.conversation.0),
+        turn_id: uuid::Uuid::parse_str(&ctx.turn_id.0).ok(),
+        agent_run_id: None,
+        source,
+        via: None,
+    }
+}
+
 /// A turn the policy layer declined to run (quota, anonymous, disabled principal), as opposed to one that broke.
 fn is_refusal(err: &anyhow::Error) -> bool {
     err.downcast_ref::<QuotaExceeded>().is_some()
+        || err.downcast_ref::<crate::usage::UsageBudgetExceeded>().is_some()
         || err.downcast_ref::<AnonymousQuotaDenied>().is_some()
         || err.downcast_ref::<PrincipalDisabled>().is_some()
         || err.downcast_ref::<hooks::GuardDenied>().is_some()
@@ -4093,6 +4130,9 @@ fn refusal_reason(err: &anyhow::Error) -> Option<&'static str> {
 fn wire_error_text(err: &anyhow::Error) -> String {
     if let Some(q) = err.downcast_ref::<QuotaExceeded>() {
         q.to_string()
+    } else if let Some(b) = err.downcast_ref::<crate::usage::UsageBudgetExceeded>() {
+        // Usage budget (docs/specs/2026-12-01-v2-usage-budgets.md 7): names the subject and the reset, nothing internal.
+        b.to_string()
     } else if let Some(h) = err.downcast_ref::<hooks::HookFailed>() {
         // #146: a fail-closed hook opted in to a user-visible message. Already sanitised and capped; the wire code
         // stays `turn_error`. Third-party text: adapters must render it as plain text.
@@ -5514,6 +5554,7 @@ mod claims_site_tests {
     fn deps(pool: &sqlx::PgPool, ring: &KeyRing) -> TurnDeps {
         TurnDeps {
             services: Default::default(),
+            usage: Default::default(),
             background: Arc::new(crate::task::background::BackgroundJobs::new(
                 crate::config::BackgroundConfig::default(),
             )),

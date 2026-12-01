@@ -69,6 +69,9 @@ pub(crate) const MAX_BUFFERED_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub(crate) struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    /// `cache_creation_input_tokens` / `cache_read_input_tokens` (absent = 0 when the call is recorded); the log line ignores them.
+    pub cache_creation_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
 }
 
 /// Reads usage out of one SSE event block for the LOG LINE only.
@@ -89,6 +92,8 @@ pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
         Some("message_start") => {
             if let Some(n) = v["message"]["usage"]["input_tokens"].as_u64() {
                 usage.input_tokens = Some(n);
+                usage.cache_creation_tokens = v["message"]["usage"]["cache_creation_input_tokens"].as_u64();
+                usage.cache_read_tokens = v["message"]["usage"]["cache_read_input_tokens"].as_u64();
             }
         }
         Some("message_delta") => {
@@ -107,7 +112,23 @@ pub(crate) fn usage_from_message_json(body: &[u8]) -> Usage {
     Usage {
         input_tokens: v["usage"]["input_tokens"].as_u64(),
         output_tokens: v["usage"]["output_tokens"].as_u64(),
+        cache_creation_tokens: v["usage"]["cache_creation_input_tokens"].as_u64(),
+        cache_read_tokens: v["usage"]["cache_read_input_tokens"].as_u64(),
     }
+}
+
+/// The ledger's view: `input_tokens` is required (the provider always sends it), the rest default to 0.
+fn measured_from(usage: &Usage, model: &str) -> Option<crate::usage::Measured> {
+    let sat = |n: u64| u32::try_from(n).unwrap_or(u32::MAX);
+    Some(crate::usage::Measured {
+        model: model.to_string(),
+        split: crate::usage::Split {
+            uncached_input: sat(usage.input_tokens?),
+            cache_creation: sat(usage.cache_creation_tokens.unwrap_or(0)),
+            cache_read: sat(usage.cache_read_tokens.unwrap_or(0)),
+            output: sat(usage.output_tokens.unwrap_or(0)),
+        },
+    })
 }
 
 /// `POST /v1/messages` as a gateway operation
@@ -163,6 +184,9 @@ impl Operation for Messages {
     fn scan_sse_block(block: &str, usage: &mut Usage) {
         scan_sse_block(block, usage)
     }
+    fn measured(usage: &Usage, model: &str) -> Option<crate::usage::Measured> {
+        measured_from(usage, model)
+    }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
         // String fields use Display (`%`) so they print unquoted.
@@ -198,9 +222,10 @@ mod tests {
             u,
             Usage {
                 input_tokens: Some(12),
-                output_tokens: None
+                cache_read_tokens: Some(5),
+                ..Default::default()
             },
-            "raw input_tokens; cache fields are not summed here"
+            "raw input_tokens; cache fields are kept apart, never summed"
         );
         scan_sse_block("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":4}}\n\n", &mut u);
         scan_sse_block("event: message_delta\ndata: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":9}}\n\n", &mut u);
@@ -224,14 +249,15 @@ mod tests {
             usage_from_message_json(br#"{"usage":{"input_tokens":7,"output_tokens":3}}"#),
             Usage {
                 input_tokens: Some(7),
-                output_tokens: Some(3)
+                output_tokens: Some(3),
+                ..Default::default()
             }
         );
         assert_eq!(
             usage_from_message_json(br#"{"usage":{"input_tokens":7}}"#),
             Usage {
                 input_tokens: Some(7),
-                output_tokens: None
+                ..Default::default()
             }
         );
         for none in [

@@ -339,6 +339,14 @@ impl Operation for Embeddings {
         usage_from_embeddings_json(body)
     }
     fn scan_sse_block(_block: &str, _usage: &mut Usage) {}
+    fn measured(usage: &Usage, model: &str) -> Option<crate::usage::Measured> {
+        // Input tokens only (the output is 0): `prompt_tokens`, else the `total_tokens` of a response that reports only that.
+        let n = usage.prompt_tokens.or(usage.total_tokens)?;
+        Some(crate::usage::Measured {
+            model: model.to_string(),
+            split: crate::usage::Split { uncached_input: u32::try_from(n).unwrap_or(u32::MAX), ..Default::default() },
+        })
+    }
     fn log_completed(log: &RequestLog, usage: Usage) {
         // `Option<u64>` records nothing when `None`: absent usage is omitted, never 0.
         tracing::info!(

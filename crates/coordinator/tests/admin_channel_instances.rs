@@ -229,6 +229,7 @@ async fn spawn_channel_grpc(
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),

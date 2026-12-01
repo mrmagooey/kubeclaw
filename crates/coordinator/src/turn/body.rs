@@ -775,6 +775,34 @@ async fn consume_model_stream(
     covered: bool,
     narrated: bool,
 ) -> anyhow::Result<StreamedReply> {
+    // The usage budget check before every model call, including the later iterations of a turn: a budget exhausted mid-turn ends the
+    // turn here with the refusal text (docs/specs/2026-12-01-v2-usage-budgets.md 5.3, 6.2). A broken budget read fails open.
+    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+    let mut usage = crate::usage::CallUsage::default();
+    let reply = read_model_stream(deps, ctx, trail, tap, req, batch_no, visible, thinking_frames, call_thinking, covered, narrated, &mut usage).await;
+    // One record per call, at its end, however the stream ended (a stream cut after its usage block still spent those tokens).
+    match usage.finish(&deps.model) {
+        Some(measured) => crate::usage::record(&deps.pool, &deps.usage, &super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &measured).await,
+        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Turn),
+    }
+    reply
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_model_stream(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    trail: &TurnTrail,
+    tap: &ActivityTap,
+    req: CompletionRequest,
+    batch_no: u32,
+    visible: &[tools::VisibleTool],
+    thinking_frames: Option<&channel_output::ThinkingFrames>,
+    call_thinking: Option<u32>,
+    covered: bool,
+    narrated: bool,
+    ledger: &mut crate::usage::CallUsage,
+) -> anyhow::Result<StreamedReply> {
     // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
     let mut model_scope = tap.model_call(batch_no, &deps.model);
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
@@ -836,8 +864,12 @@ async fn consume_model_stream(
             }
             StreamEvent::Usage {
                 input_tokens,
+                uncached_input_tokens,
+                cache_creation_tokens,
+                cache_read_tokens,
                 output_tokens,
             } => {
+                ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
                 // Saturating, not wrapping: `prompt_tokens` is `i32` in
                 // the store (spec T1), and a `u32` input_tokens count
                 // above `i32::MAX` must clamp rather than go negative.

@@ -426,8 +426,15 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     });
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let jobs_for_admin = jobs.clone();
+    let usage = Arc::new(crate::usage::UsageSettings::new(
+        config.model_prices.clone(),
+        &coordinator_model,
+        &config.gateway.clone().with_default_model(&coordinator_model),
+    ));
+    usage.warn_unpriced_at_startup(&pool).await;
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
+        usage: usage.clone(),
         background: Arc::new(BackgroundJobs::new(config.background.clone()).with_output_rules(output_rules.clone())),
         pool: pool.clone(),
         policy: policy.clone(),
@@ -475,6 +482,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_health(health.clone())
         .with_catalog(Arc::new(catalog.clone()))
         .with_services(service_ctx.clone())
+        .with_usage(usage.clone())
         .with_pending_attachments(pending_attachments.clone())
         .with_large_reads(large_reads.clone())
         .with_task_output_max_bytes(config.background.task_output_max_bytes)
@@ -529,7 +537,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         })
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
-        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone())),
+        .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))
+        .with_usage(usage.clone()),
     );
 
     // The attachment blob upload server (spec A3) -- a third listener,

@@ -190,6 +190,15 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_RETENTION_TURN_DAYS` (default 30; 0 = keep forever; else `1..=3650`): ended `turn` rows older than this are deleted
     /// (docs/specs/2026-11-30-v2-durable-turns.md T12).
     pub retention_turn_days: u32,
+    /// `KUBECLAW_RETENTION_USAGE_DAYS` (default 90; 0 = keep forever; else `1..=3650`): `llm_usage` ledger rows older than this are deleted
+    /// (docs/specs/2026-12-01-v2-usage-budgets.md D23').
+    pub retention_usage_days: u32,
+    /// `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (default 400; 0 = keep forever; else `32..=3650`, so a whole month's budget is never cut):
+    /// `llm_usage_daily` rollup rows older than this are deleted.
+    pub retention_usage_daily_days: u32,
+    /// `KUBECLAW_MODEL_PRICES` (unset or empty = no prices): USD per million tokens by model id, parsed strictly
+    /// (`crate::usage::ModelPrices::parse`). A model without a price is recorded with a NULL cost.
+    pub model_prices: crate::usage::ModelPrices,
     /// `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default 900; `0..=86400`; `0` = never resume): a queued inbound turn row found after a
     /// coordinator restart is resumed only when it was admitted within this many seconds, else it ends `expired`
     /// (docs/specs/2026-11-30-v2-durable-turns.md T6).
@@ -337,6 +346,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_task_result_days", &self.retention_task_result_days)
             .field("retention_agent_run_days", &self.retention_agent_run_days)
             .field("retention_turn_days", &self.retention_turn_days)
+            .field("retention_usage_days", &self.retention_usage_days)
+            .field("retention_usage_daily_days", &self.retention_usage_daily_days)
+            .field("model_prices", &self.model_prices)
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
@@ -553,6 +565,9 @@ impl CoordinatorConfig {
         let retention_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", std::env::var_os("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
         let retention_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", std::env::var_os("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
         let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", std::env::var_os("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
+        let retention_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", std::env::var_os("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
+        let retention_usage_daily_days = parse_retention_usage_daily_days(std::env::var_os("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
+        let model_prices = parse_model_prices(std::env::var_os("KUBECLAW_MODEL_PRICES").as_deref())?;
         let turn_recovery_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", std::env::var_os("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS").as_deref(), 900, 0, 86400)?;
         let retention_tick_secs = parse_retention_tick(std::env::var_os("KUBECLAW_RETENTION_TICK_SECS").as_deref())?;
         let task_event_tick_secs =
@@ -700,6 +715,9 @@ impl CoordinatorConfig {
             retention_task_result_days,
             retention_agent_run_days,
             retention_turn_days,
+            retention_usage_days,
+            retention_usage_daily_days,
+            model_prices,
             turn_recovery_max_age_secs,
             retention_tick_secs,
             task_event_tick_secs,
@@ -997,6 +1015,31 @@ pub fn parse_retention_days(var: &str, raw: Option<&std::ffi::OsStr>, default: u
         return Err(bad());
     }
     Ok(n)
+}
+
+/// Minimum `KUBECLAW_RETENTION_USAGE_DAILY_DAYS`: the longest month, so a month's budget is never cut.
+pub const MIN_RETENTION_USAGE_DAILY_DAYS: u32 = 32;
+
+/// Parses `KUBECLAW_RETENTION_USAGE_DAILY_DAYS`: unset or empty = 400; `0` keeps forever; else digits in `32..=3650`. A value in `1..=31` is
+/// a startup error naming the floor.
+pub fn parse_retention_usage_daily_days(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    const VAR: &str = "KUBECLAW_RETENTION_USAGE_DAILY_DAYS";
+    if let Some(s) = raw.and_then(|r| r.to_str()) {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n @ 1..=31) = s.parse::<u32>() {
+                anyhow::bail!("{VAR} must be at least {MIN_RETENTION_USAGE_DAILY_DAYS} (the longest month); got {n}");
+            }
+        }
+    }
+    parse_retention_days(VAR, raw, 400, MIN_RETENTION_USAGE_DAILY_DAYS, 3650)
+}
+
+/// Parses `KUBECLAW_MODEL_PRICES` (docs/specs/2026-12-01-v2-usage-budgets.md 5.1): unset or empty = no prices; anything malformed is a
+/// startup error naming the entry.
+pub fn parse_model_prices(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<crate::usage::ModelPrices> {
+    let Some(raw) = raw else { return Ok(Default::default()) };
+    let s = raw.to_str().ok_or_else(|| anyhow::anyhow!("KUBECLAW_MODEL_PRICES is not valid UTF-8"))?;
+    crate::usage::ModelPrices::parse(s).map_err(|e| anyhow::anyhow!(e))
 }
 
 /// Parses `KUBECLAW_RETENTION_TICK_SECS` (test-only): unset or empty = `None`; otherwise whole seconds in `1..=3600`.
@@ -1365,6 +1408,9 @@ mod tests {
         "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
         "KUBECLAW_AGENT_MAX_RUN_DEPTH",
         "KUBECLAW_MODEL_CONTEXT_WINDOWS",
+        "KUBECLAW_MODEL_PRICES",
+        "KUBECLAW_RETENTION_USAGE_DAYS",
+        "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
@@ -1711,6 +1757,9 @@ mod tests {
             retention_task_result_days: 0,
             retention_agent_run_days: 0,
             retention_turn_days: 30,
+            retention_usage_days: 90,
+            retention_usage_daily_days: 400,
+            model_prices: Default::default(),
             turn_recovery_max_age_secs: 900,
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
@@ -1783,13 +1832,15 @@ mod tests {
             ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", "33"),
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", "44"),
             ("KUBECLAW_RETENTION_TURN_DAYS", "55"),
+            ("KUBECLAW_RETENTION_USAGE_DAYS", "66"),
+            ("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "77"),
         ] {
             std::env::set_var(var, v);
         }
         let c = CoordinatorConfig::from_env().unwrap();
         let s = crate::retention::RetentionSettings::from_config(&c);
         // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
-        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55 });
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77 });
         clear_all();
     }
 
@@ -2498,6 +2549,53 @@ mod tests {
         }
         let e = p("KUBECLAW_RETENTION_AUDIT_DAYS", Some("3"), 0, 7, 3650).unwrap_err().to_string();
         assert!(e.contains("KUBECLAW_RETENTION_AUDIT_DAYS"), "{e}");
+    }
+
+    #[test]
+    fn usage_retention_defaults_bounds_and_the_daily_floor() {
+        use std::ffi::OsStr;
+        let l = |s: Option<&str>| parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", s.map(OsStr::new), 90, 1, 3650);
+        assert_eq!((l(None).unwrap(), l(Some("")).unwrap(), l(Some("0")).unwrap(), l(Some("3650")).unwrap()), (90, 90, 0, 3650));
+        assert!(l(Some("3651")).is_err());
+        let d = |s: Option<&str>| parse_retention_usage_daily_days(s.map(OsStr::new));
+        assert_eq!((d(None).unwrap(), d(Some("")).unwrap(), d(Some("0")).unwrap(), d(Some("32")).unwrap(), d(Some("3650")).unwrap()), (400, 400, 0, 32, 3650));
+        for below in ["1", "31"] {
+            let e = d(Some(below)).unwrap_err().to_string();
+            assert_eq!(e, format!("KUBECLAW_RETENTION_USAGE_DAILY_DAYS must be at least 32 (the longest month); got {below}"));
+        }
+        for bad in ["3651", "abc", "-1", "1.5"] {
+            assert!(d(Some(bad)).unwrap_err().to_string().contains("KUBECLAW_RETENTION_USAGE_DAILY_DAYS"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn model_prices_unset_or_empty_is_none_and_a_bad_entry_is_a_startup_error() {
+        use std::ffi::OsStr;
+        assert!(parse_model_prices(None).unwrap().is_empty());
+        assert!(parse_model_prices(Some(OsStr::new(""))).unwrap().is_empty());
+        assert!(!parse_model_prices(Some(OsStr::new("m=1,2,3,4"))).unwrap().is_empty());
+        let e = parse_model_prices(Some(OsStr::new("m=1,2,3,4;bad=1"))).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_MODEL_PRICES entry \"bad=1\""), "{e}");
+    }
+
+    #[test]
+    fn usage_settings_reach_the_config_and_a_bad_value_aborts_from_env() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!((c.retention_usage_days, c.retention_usage_daily_days, c.model_prices.is_empty()), (90, 400, true));
+        std::env::set_var("KUBECLAW_MODEL_PRICES", "m=3,15,3.75,0.30");
+        std::env::set_var("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "31");
+        let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(e.contains("at least 32"), "{e}");
+        std::env::set_var("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "32");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert!(c.model_prices.is_priced("m"));
+        std::env::set_var("KUBECLAW_MODEL_PRICES", "m=1,2");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("entry \"m=1,2\""));
+        clear_all();
     }
 
     #[test]

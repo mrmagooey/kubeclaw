@@ -481,7 +481,7 @@ async fn spent(pool: &PgPool) -> (i64, i64, i32, i32, i32) {
 
 #[tokio::test]
 async fn watcher_stopped_run_records_its_usage() {
-    let first: Vec<StreamEvent> = vec![StreamEvent::Usage { input_tokens: 100, output_tokens: Some(10) }]
+    let first: Vec<StreamEvent> = vec![StreamEvent::usage(100, Some(10))]
         .into_iter()
         .chain(tool_call("r1", "http_get", json!({})))
         .collect();

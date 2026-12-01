@@ -387,6 +387,9 @@ pub struct AdminState {
     /// `KUBECLAW_ADMIN_OIDC_AUDIENCE`, when configured: a channel-instance `oidc` override
     /// with this audience is refused at PUT (it would make that channel's tokens admin logins).
     pub admin_oidc_audience: Option<String>,
+    /// The model prices and the deployment's own models (`KUBECLAW_MODEL_PRICES`): the agent profile WARN reads them, and the usage
+    /// budget routes' `PUT` guard (`UsageSettings::unpriced_models`). `Default` (no prices, no models) until `with_usage`.
+    pub usage: Arc<crate::usage::UsageSettings>,
     /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
     pub channel_token_max_ttl_secs: u64,
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
@@ -448,6 +451,7 @@ impl AdminState {
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
             secrets: Arc::new(crate::secrets::SecretsConfig::default()),
             admin_oidc_audience: None,
+            usage: Default::default(),
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
@@ -486,6 +490,12 @@ impl AdminState {
     /// The roster source of the activity API's member level (the default knows no members).
     pub fn with_member_source(mut self, source: Arc<dyn crate::activity::access::MemberSource>) -> Self {
         self.member_source = source;
+        self
+    }
+
+    /// The usage settings (production: the one `main` builds for the turn loop and the gateway).
+    pub fn with_usage(mut self, usage: Arc<crate::usage::UsageSettings>) -> Self {
+        self.usage = usage;
         self
     }
 

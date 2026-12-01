@@ -193,10 +193,7 @@ fn finish_facts(v: &TurnView, id: &str) -> (bool, Option<String>, Option<Refused
 }
 
 fn usage(i: u32, o: u32) -> StreamEvent {
-    StreamEvent::Usage {
-        input_tokens: i,
-        output_tokens: Some(o),
-    }
+    StreamEvent::usage(i, Some(o))
 }
 
 async fn seed_guard(w: &W, name: &str, hook: &str) {

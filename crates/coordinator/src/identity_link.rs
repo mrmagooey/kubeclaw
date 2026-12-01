@@ -572,6 +572,7 @@ mod tests {
         use std::sync::Arc;
         TurnDeps {
             services: Default::default(),
+            usage: Default::default(),
             background: Arc::new(crate::task::background::BackgroundJobs::new(
                 crate::config::BackgroundConfig::default(),
             )),

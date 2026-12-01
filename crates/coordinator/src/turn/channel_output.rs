@@ -584,18 +584,30 @@ async fn summarise(
         let mut usage = super::metrics::CallUsage::new(&trail.metrics);
         let mut text = String::new();
         let mut limit_cut = false;
+        let mut ledger = crate::usage::CallUsage::default();
         while let Some(ev) = stream.next().await {
             match ev? {
                 StreamEvent::TextDelta(d) => text.push_str(&d),
                 StreamEvent::Usage {
                     input_tokens,
+                    uncached_input_tokens,
+                    cache_creation_tokens,
+                    cache_read_tokens,
                     output_tokens,
-                } => usage.set(input_tokens, output_tokens),
+                } => {
+                    usage.set(input_tokens, output_tokens);
+                    ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+                }
                 StreamEvent::End { stop_reason } => {
                     limit_cut = super::is_output_truncation(Some(&stop_reason))
                 }
                 _ => {}
             }
+        }
+        // The turn's reply summary is a model call of the turn: recorded (never refused: the answer already exists).
+        match ledger.finish(&deps.model) {
+            Some(m) => crate::usage::record(&deps.pool, &deps.usage, &super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &m).await,
+            None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Turn),
         }
         anyhow::Ok((text, limit_cut))
     };

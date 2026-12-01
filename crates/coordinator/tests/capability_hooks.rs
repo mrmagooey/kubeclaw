@@ -179,6 +179,7 @@ impl OutboundSink for NoopSink {
 fn test_deps(pool: PgPool, capabilities: Arc<FakeCapability>, keyring: KeyRing) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1025,10 +1026,7 @@ mod turn_pre_args {
 
     fn reply() -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Usage {
-                input_tokens: 10,
-                output_tokens: None,
-            },
+            StreamEvent::usage(10, None),
             StreamEvent::TextDelta("ok".to_string()),
             StreamEvent::End {
                 stop_reason: "end_turn".into(),
@@ -1264,10 +1262,7 @@ mod turn_post_args {
 
     fn reply() -> Vec<StreamEvent> {
         vec![
-            StreamEvent::Usage {
-                input_tokens: 10,
-                output_tokens: None,
-            },
+            StreamEvent::usage(10, None),
             StreamEvent::TextDelta("ok".to_string()),
             StreamEvent::End {
                 stop_reason: "end_turn".into(),

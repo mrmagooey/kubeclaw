@@ -1523,10 +1523,7 @@ async fn hostile_delimiters_in_the_trigger_and_a_result_cannot_close_a_summary_s
 
 #[tokio::test]
 async fn the_summary_call_counts_in_the_turns_model_calls_and_usage() {
-    let usage = |i, o| StreamEvent::Usage {
-        input_tokens: i,
-        output_tokens: Some(o),
-    };
+    let usage = |i, o| StreamEvent::usage(i, Some(o));
     let w = world(
         vec![
             vec![
