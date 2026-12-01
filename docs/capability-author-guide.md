@@ -434,7 +434,7 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   the signature against that key, that it has not expired (no clock-skew
   leeway), that its type claim marks it an identity token, and that `aud`
   equals your own registered capability name
-  (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
+  (`VerifyingKeyRing::verify_identity`, `crates/capability-sdk/src/verify.rs`).
 - **Claims you get:** `sub` (the charged principal's UUID; that principal's username is the
   user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
@@ -476,7 +476,7 @@ Use this to check your verifier. This key pair exists only in this guide. It is 
 your verifier must load keys only from the broker's `/keys`. In your own unit tests you may load this key pair directly; do not ship any
 code path in your capability that accepts it. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
 (2100-01-01) so the vector stays valid. Verifying the token with the public key and the audience `echo` must succeed;
-any other audience must fail. A broker unit test (`crates/broker/src/token.rs`) checks this vector and the claim table
+any other audience must fail. A capability SDK test (`crates/capability-sdk/tests/identity.rs`) checks this vector and the claim table
 above against the code, so neither can drift unnoticed.
 
 ```text

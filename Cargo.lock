@@ -1914,6 +1914,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kubeclaw-broker",
+ "kubeclaw-capability-sdk",
  "kubeclaw-metrics",
  "kubeclaw-proto",
  "kubeclaw-test-support",
@@ -1934,6 +1935,26 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.9",
  "zeroize",
+]
+
+[[package]]
+name = "kubeclaw-capability-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "jsonwebtoken",
+ "kubeclaw-proto",
+ "rand 0.8.8",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

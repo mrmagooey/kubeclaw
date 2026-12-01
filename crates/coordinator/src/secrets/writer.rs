@@ -438,7 +438,7 @@ mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::token::{BROKER_INTERNAL_AUDIENCE, TYP_SECRET_ADMIN};
+    use kubeclaw_broker::token::{SecretAdminVerify, BROKER_INTERNAL_AUDIENCE, TYP_SECRET_ADMIN};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 

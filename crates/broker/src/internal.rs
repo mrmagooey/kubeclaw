@@ -27,7 +27,7 @@ use crate::secrets::{
     SecretStore, StoredSecret, CODE_BACKEND_READ_ONLY, CODE_SECRET_STORE_UNAVAILABLE,
 };
 use crate::service_policy::is_dns_name;
-use crate::token::{secret_admin_op_hash, KeyRing, VerifyingKeyRing};
+use crate::token::{secret_admin_op_hash, KeyRing, SecretAdminVerify, VerifyingKeyRing};
 
 /// Header carrying the secret-admin token (not the 8443 `x-kubeclaw-token`).
 pub const INTERNAL_TOKEN_HEADER: &str = "x-kubeclaw-internal-token";
