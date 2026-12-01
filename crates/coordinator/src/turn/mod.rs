@@ -4224,7 +4224,7 @@ pub async fn run_turn(
     user_message: Option<String>,
     attachments: Vec<AttachmentRef>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, user_message, attachments, Vec::new(), None).await
+    run_turn_inner(deps, ctx, user_message, attachments, Vec::new(), None, None).await
 }
 
 /// A background task's follow-up turn (G5b): `run_turn` with NO user message and the task's synthetic
@@ -4235,7 +4235,7 @@ pub async fn run_followup_turn(
     ctx: TurnContext,
     injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, None, Vec::new(), injections, None).await
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, None, None).await
 }
 
 /// What marks a follow-up as a task GROUP's (docs/specs/2026-10-30-v2-task-join.md 4.5, 4.6): the group the members flip with and the
@@ -4255,7 +4255,7 @@ pub async fn run_group_followup_turn(
     group: GroupInjection,
     injections: Vec<TaskInjection>,
 ) -> anyhow::Result<RouteOutcome> {
-    run_turn_inner(deps, ctx, None, Vec::new(), injections, Some(group)).await
+    run_turn_inner(deps, ctx, None, Vec::new(), injections, Some(group), None).await
 }
 
 /// The `(outcome, refusal reason)` of an ending, for the "turn finished" log and `on_turn_post`.
@@ -4296,6 +4296,9 @@ async fn run_turn_inner(
     attachments: Vec<AttachmentRef>,
     injections: Vec<TaskInjection>,
     group: Option<GroupInjection>,
+    // `Some` for a turn resumed after a coordinator restart (turn resume T3): the body takes its resume entry, and a refusal at entry
+    // comes back as `Err(ResumeRefused)` with nothing sent and the row left to the caller.
+    resume: Option<resume::ResumeEntry>,
 ) -> anyhow::Result<RouteOutcome> {
     // Counts this execution once, whatever way the function is left (outcome `aborted` unless set below: a panic or a dropped future).
     let mut timer = metrics::TurnTimer::start(ctx.kind);
@@ -4321,10 +4324,19 @@ async fn run_turn_inner(
     // D1: a follow-up is one level deeper than the deepest task it delivers (any source, single or group); inbound and scheduled
     // turns are 0. Computed BEFORE the turn goes live so every task or run it creates is stamped with it. A failed read refuses
     // nothing here but counts as the deepest possible, so a chain cannot grow through a database error.
-    let depth = if injections.is_empty() {
+    // A continued follow-up's tasks come from its resume record (its injections were committed before the restart).
+    let chain_ids: Vec<kubeclaw_store::task::TaskId> = if injections.is_empty() {
+        resume
+            .iter()
+            .flat_map(|r| r.record.task_ids.iter().map(|id| kubeclaw_store::task::TaskId(*id)))
+            .collect()
+    } else {
+        injections.iter().map(|i| i.task_id).collect()
+    };
+    let depth = if chain_ids.is_empty() {
         0
     } else {
-        let ids: Vec<_> = injections.iter().map(|i| i.task_id).collect();
+        let ids = chain_ids;
         match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
             Ok(max) => follow_up_depth(max),
             Err(error) => {
@@ -4390,6 +4402,7 @@ async fn run_turn_inner(
             group,
             deadline_at,
             &tap,
+            resume.as_ref(),
         );
         tokio::pin!(body);
         let cancelled = async {
@@ -4428,6 +4441,24 @@ async fn run_turn_inner(
             }
             std::panic::resume_unwind(panic)
         }
+    };
+    // Turn resume (spec 13): a refusal at the resumed body's entry sends nothing and leaves the row to the caller
+    // (`recovery::end_resume_refused`: row `interrupted`, the coded End, the metric). The live registration and the slot are released
+    // by the caller's return; the typing indicator and the activity entry close here.
+    let step = match step {
+        Step::Finished(Err(e)) if e.downcast_ref::<resume::ResumeRefused>().is_some() => {
+            log_finished("refused", None);
+            timer.set_outcome(metrics::TurnOutcome::Refused);
+            if let Some(a) = activity {
+                a.end(activity::Outcome::Refused);
+            }
+            if let Some(p) = trail.take_presence() {
+                p.finish().await;
+            }
+            row_guard.leave_running();
+            return Err(e);
+        }
+        step => step,
     };
     // One point decides cancel-vs-completion (spec R7): marks the turn ending and reports a
     // cancel that was recorded before this call.

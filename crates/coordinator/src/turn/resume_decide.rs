@@ -3,7 +3,7 @@
 //! [`decide`] runs the checks of 8.2 in their exact order, reading the facts it needs through a [`FactSource`] only when the checks
 //! before it passed (so a row refused early costs no query and writes no audit row). The production source is [`DbFacts`]; the unit table
 //! uses a fake. The "covered turn" check of 10.1 (reply hooks in scope) needs the resumed body's own machinery and is evaluated THERE
-//! (turn resume T3), not here.
+//! (`resume.rs` and `body.rs`), not here.
 
 use std::time::Duration;
 
