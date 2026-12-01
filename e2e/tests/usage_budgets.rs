@@ -217,7 +217,17 @@ fn a_one_token_user_budget_answers_the_first_turn_then_refuses_the_second() -> R
     )?;
     // Verbatim shape (spec section 7): `usage budget reached (user <USER>, day); resets at <RFC 3339 UTC>`.
     let prefix = format!("usage budget reached (user {USER}, day); resets at ");
-    let refusal = second_text.trim();
+    // The channel-http adapter renders the failed turn's End error as `Error { code: "turn_error", message: "<refusal>" }`; accept that
+    // shape (take the message) as well as the bare refusal text.
+    let trimmed = second_text.trim();
+    let refusal: &str = if trimmed.starts_with("Error { code:") {
+        trimmed
+            .split_once("message: \"")
+            .and_then(|(_, rest)| rest.rsplit_once('"'))
+            .map_or(trimmed, |(message, _)| message)
+    } else {
+        trimmed
+    };
     assert!(
         refusal.starts_with(&prefix),
         "the second turn must be refused once the 1-token budget is spent: {second_text:?}"
