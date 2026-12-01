@@ -372,7 +372,6 @@ async fn authorization_and_validation() {
     for (q, code) in [
         ("?since=yesterday", 400),
         ("?until=2026-13-45", 400),
-        ("?after_id=0", 400),
         ("?after_id=-3", 400),
         ("?after_id=abc", 400),
         ("?verdict=maybe", 400),
@@ -505,4 +504,98 @@ async fn a_revoked_grant_ends_the_body_with_an_error() {
         "the body is aborted, never a silently short success (read {bytes} bytes)"
     );
     assert!(bytes < 60_000 * 300, "{bytes}");
+}
+
+#[tokio::test]
+async fn after_id_zero_means_from_the_start_and_the_start_row_caps_the_filter_text() {
+    let w = world().await;
+    let want = seed(&w.pool, None, "seed:zero", "allow", 3, 0, 2).await;
+    let rows = lines(export(&w, &w.admin, "?resource=seed:zero&after_id=0").await).await;
+    assert_eq!(ids(&rows), want, "0 is the same as no after_id");
+    let r = export(&w, &w.admin, "?after_id=-1").await;
+    assert_eq!(r.status(), 400);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], "invalid_after_id");
+
+    // A long filter is stored cut to 200 characters (and control characters replaced).
+    let long = "r".repeat(900);
+    let r = export(&w, &w.admin, &format!("?resource={long}")).await;
+    assert_eq!(lines(r).await.len(), 0);
+    let reason: String = sqlx::query_scalar(
+        "SELECT reason FROM authz_audit WHERE resource = 'audit:export' AND reason LIKE '%rrrr%' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert!(
+        reason.ends_with(&format!("resource={}", "r".repeat(200))),
+        "{reason}"
+    );
+    assert!(reason.len() < 400, "{}", reason.len());
+}
+
+#[tokio::test]
+async fn a_principal_disabled_mid_export_ends_the_body_with_an_error() {
+    let w = world().await;
+    seed(&w.pool, None, "seed:dis", "allow", 60_000, 300, 2).await;
+    let (id, token) = w.users["r1"].clone();
+    let r = export(&w, &token, "?resource=seed:dis").await;
+    assert_eq!(r.status(), 200);
+    // The grant stays; only the account is disabled before the body is read.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let mut body = r;
+    let mut bytes = 0usize;
+    let ended = loop {
+        match body.chunk().await {
+            Ok(Some(c)) => bytes += c.len(),
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(
+        ended.is_err(),
+        "aborted, never a silently short success (read {bytes} bytes)"
+    );
+    assert!(bytes < 60_000 * 300, "{bytes}");
+}
+
+#[tokio::test]
+async fn a_client_that_never_reads_is_cut_off_and_its_permit_freed() {
+    let (pool, g) = kubeclaw_test_support::fresh_db().await;
+    let w = world_with(pool, g, |s| {
+        s.with_audit_export_limits(8, 1, Duration::from_millis(300))
+    })
+    .await;
+    seed(&w.pool, None, "seed:stall", "allow", 60_000, 300, 2).await;
+    let (_, token) = w.users["r1"].clone();
+    let stalled = export(&w, &token, "?resource=seed:stall").await;
+    assert_eq!(stalled.status(), 200);
+    // One export per principal: while the stalled one holds its permit a second is refused; once it is cut off the permit frees.
+    let mut freed = false;
+    for _ in 0..100 {
+        let r = export(&w, &token, "?resource=seed:none").await;
+        if r.status() == 200 {
+            freed = true;
+            break;
+        }
+        assert_eq!(r.status(), 429);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        freed,
+        "the stalled export released its permit after the send timeout"
+    );
+    // Reading the stalled body now ends with an error: a truncated export never looks complete.
+    let mut body = stalled;
+    let ended = loop {
+        match body.chunk().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    assert!(ended.is_err(), "the cut-off body ends with an error");
 }

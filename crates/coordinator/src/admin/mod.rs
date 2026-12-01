@@ -503,6 +503,12 @@ impl AdminState {
         self
     }
 
+    /// Test-only: the audit export caps and the time a batch may wait for a client that is not reading (production: 60 s).
+    pub fn with_audit_export_limits(mut self, global: usize, per_principal: usize, send_timeout: Duration) -> Self {
+        self.audit_export_streams = audit_export::AuditExportStreams::with_limits(global, per_principal, send_timeout);
+        self
+    }
+
     /// The roster source of the activity API's member level (the default knows no members).
     pub fn with_member_source(mut self, source: Arc<dyn crate::activity::access::MemberSource>) -> Self {
         self.member_source = source;

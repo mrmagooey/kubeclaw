@@ -1,11 +1,16 @@
 //! `GET /admin/audit/authz/export` (docs/specs/2026-12-01-v2-data-governance.md section 7): the audit rows as NDJSON, oldest first, in
 //! keyset batches. Each batch is its own pool query (no connection is held while a slow client reads), the batch cutoff keeps rows
-//! younger than five seconds out so a puller that resumes with `after_id = last id received` skips nothing, and the grant is re-checked
-//! before each batch. The route is merged outside the request timeout and counted by [`AuditExportStreams`] (8 in total, 2 per
-//! principal).
+//! younger than five seconds out so a puller that resumes with `after_id = last id received` skips nothing (best effort: the cutoff is
+//! on the row's transaction-start `created_at`, so a transaction that inserted an audit row and commits more than five seconds
+//! later can be skipped by an incremental pull; errata E6), and the grant and the principal's active status are re-checked before
+//! each batch. Batches are produced by a task into a bounded channel with a send timeout, so a client that stops reading cannot hold
+//! a permit forever (errata E7). The route is merged outside the request timeout and counted by [`AuditExportStreams`] (8 in total,
+//! 2 per principal).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::State;
@@ -29,6 +34,10 @@ pub const MAX_EXPORTS: usize = 8;
 pub const MAX_EXPORTS_PER_PRINCIPAL: usize = 2;
 /// Rows per batch.
 const BATCH: i64 = 1000;
+/// How long a produced batch may wait for a client that is not reading before the export is aborted.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Longest filter text copied into the start audit row, per filter.
+const MAX_FILTER_CHARS: usize = 200;
 /// The grant a caller needs, checked at the start and before every batch.
 const RESOURCE: &str = "admin:audit";
 
@@ -50,6 +59,7 @@ pub struct AuditExportStreams {
 struct Inner {
     global_cap: usize,
     per_principal_cap: usize,
+    send_timeout: Duration,
     open: Mutex<(usize, HashMap<Uuid, usize>)>,
 }
 
@@ -61,10 +71,16 @@ impl Default for AuditExportStreams {
 
 impl AuditExportStreams {
     pub fn with_caps(global: usize, per_principal: usize) -> Self {
+        Self::with_limits(global, per_principal, SEND_TIMEOUT)
+    }
+
+    /// [`Self::with_caps`] and the send timeout (tests shorten it; production: [`SEND_TIMEOUT`]).
+    pub fn with_limits(global: usize, per_principal: usize, send_timeout: Duration) -> Self {
         Self {
             inner: Arc::new(Inner {
                 global_cap: global,
                 per_principal_cap: per_principal,
+                send_timeout,
                 open: Mutex::new((0, HashMap::new())),
             }),
         }
@@ -115,8 +131,12 @@ pub(crate) struct ExportQuery {
     after_id: Option<String>,
 }
 
-fn dash(v: Option<&str>) -> &str {
-    v.unwrap_or("-")
+/// A filter as written in the start audit row: control characters replaced, at most [`MAX_FILTER_CHARS`] characters, `-` when absent.
+fn dash(v: Option<&str>) -> String {
+    v.map_or_else(
+        || "-".to_string(),
+        |s| audit::scrub_audit_text(s, MAX_FILTER_CHARS),
+    )
 }
 
 /// Order: auth and grant (the access table), query shape (400), `user` (404), the cap (429 `export_limit`), the start audit row, then
@@ -134,9 +154,13 @@ async fn export_route(
     let until = parse_ts("until", q.until.as_deref())?;
     let after_id = match q.after_id.as_deref() {
         None => 0,
-        Some(raw) => raw.parse::<i64>().ok().filter(|n| *n > 0).ok_or_else(|| {
-            AdminError::bad_request("invalid_after_id", "after_id must be a positive integer")
-                .with_field("after_id")
+        // 0 means "from the start" (errata E8); negative and non-numeric values are refused.
+        Some(raw) => raw.parse::<i64>().ok().filter(|n| *n >= 0).ok_or_else(|| {
+            AdminError::bad_request(
+                "invalid_after_id",
+                "after_id must be a non-negative integer",
+            )
+            .with_field("after_id")
         })?,
     };
     let user = resolve_user(&state, q.user.as_deref()).await?;
@@ -180,42 +204,32 @@ async fn export_route(
         since,
         until,
     };
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(1);
+    let aborted = Arc::new(AtomicBool::new(false));
+    let send_timeout = state.audit_export_streams.inner.send_timeout;
+    tokio::spawn(produce(
+        state.clone(),
+        principal,
+        filters,
+        after_id,
+        permit,
+        tx,
+        aborted.clone(),
+        send_timeout,
+    ));
+    // The body: the channel's items; a channel that closed because the producer gave up on a stalled client ends with an error, never
+    // a clean end (a truncated export must not look complete).
     let stream = async_stream::stream! {
-        let _permit = permit;
-        let mut cursor = after_id;
         loop {
-            match state.policy.effective_grants(principal).await {
-                Ok(g) if g.allows(Verb::Read, RESOURCE) => {}
-                Ok(_) => {
-                    tracing::warn!(admin = %principal.0, "audit export ended: the grant was revoked");
-                    yield Err(std::io::Error::other("the admin:audit grant was revoked"));
-                    return;
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "audit export grant lookup failed");
-                    yield Err(std::io::Error::other("grant lookup failed"));
+            match rx.recv().await {
+                Some(item) => yield item,
+                None => {
+                    if aborted.load(Ordering::SeqCst) {
+                        yield Err(std::io::Error::other("export aborted: the client stopped reading"));
+                    }
                     return;
                 }
             }
-            let rows = match audit::export_batch(&state.pool, &filters, cursor, BATCH).await {
-                Ok(rows) => rows,
-                Err(e) => {
-                    tracing::error!(error = %e, "audit export batch failed; the body is aborted");
-                    yield Err(std::io::Error::other("export batch failed"));
-                    return;
-                }
-            };
-            let Some(last) = rows.last().map(|r| r.id) else { return };
-            let mut buf = Vec::with_capacity(rows.len() * 256);
-            for row in rows {
-                if serde_json::to_writer(&mut buf, &AuditRowResponse::from(row)).is_err() {
-                    yield Err(std::io::Error::other("encoding failed"));
-                    return;
-                }
-                buf.push(b'\n');
-            }
-            cursor = last;
-            yield Ok::<_, std::io::Error>(bytes::Bytes::from(buf));
         }
     };
     let mut resp = Response::new(Body::from_stream(stream));
@@ -230,4 +244,143 @@ async fn export_route(
         HeaderValue::from_static("nosniff"),
     );
     Ok(resp)
+}
+
+/// Sends one item; `false` when the export must stop (the client went away, or did not read for `timeout`: then `aborted` is set).
+async fn send(
+    tx: &tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    item: Result<bytes::Bytes, std::io::Error>,
+    timeout: Duration,
+    aborted: &AtomicBool,
+    admin: Uuid,
+) -> bool {
+    use tokio::sync::mpsc::error::SendTimeoutError;
+    match tx.send_timeout(item, timeout).await {
+        Ok(()) => true,
+        Err(SendTimeoutError::Timeout(_)) => {
+            tracing::warn!(admin = %admin, "audit export aborted: the client did not read for {timeout:?}");
+            aborted.store(true, Ordering::SeqCst);
+            false
+        }
+        Err(SendTimeoutError::Closed(_)) => false,
+    }
+}
+
+/// The export's producer: one batch at a time, each its own pool query, the grant and the active status re-checked before each. Holds
+/// the permit until it returns (done, error, client gone or stalled).
+#[allow(clippy::too_many_arguments)]
+async fn produce(
+    state: Arc<AdminState>,
+    principal: PrincipalId,
+    filters: ExportFilters,
+    after_id: i64,
+    permit: ExportPermit,
+    tx: tokio::sync::mpsc::Sender<Result<bytes::Bytes, std::io::Error>>,
+    aborted: Arc<AtomicBool>,
+    send_timeout: Duration,
+) {
+    let _permit = permit;
+    let admin = principal.0;
+    let mut cursor = after_id;
+    loop {
+        match state.policy.effective_grants(principal).await {
+            Ok(g) if g.allows(Verb::Read, RESOURCE) => {}
+            Ok(_) => {
+                tracing::warn!(admin = %admin, "audit export ended: the grant was revoked");
+                send(
+                    &tx,
+                    Err(std::io::Error::other("the admin:audit grant was revoked")),
+                    send_timeout,
+                    &aborted,
+                    admin,
+                )
+                .await;
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "audit export grant lookup failed");
+                send(
+                    &tx,
+                    Err(std::io::Error::other("grant lookup failed")),
+                    send_timeout,
+                    &aborted,
+                    admin,
+                )
+                .await;
+                return;
+            }
+        }
+        match kubeclaw_store::rbac::user_active_status(&state.pool, &admin.to_string()).await {
+            Ok(Some(true)) => {}
+            Ok(_) => {
+                tracing::warn!(admin = %admin, "audit export ended: the principal is no longer active");
+                send(
+                    &tx,
+                    Err(std::io::Error::other("the principal is no longer active")),
+                    send_timeout,
+                    &aborted,
+                    admin,
+                )
+                .await;
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "audit export status lookup failed");
+                send(
+                    &tx,
+                    Err(std::io::Error::other("status lookup failed")),
+                    send_timeout,
+                    &aborted,
+                    admin,
+                )
+                .await;
+                return;
+            }
+        }
+        let rows = match audit::export_batch(&state.pool, &filters, cursor, BATCH).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::error!(error = %e, "audit export batch failed; the body is aborted");
+                send(
+                    &tx,
+                    Err(std::io::Error::other("export batch failed")),
+                    send_timeout,
+                    &aborted,
+                    admin,
+                )
+                .await;
+                return;
+            }
+        };
+        let Some(last) = rows.last().map(|r| r.id) else {
+            return;
+        };
+        let mut buf = Vec::with_capacity(rows.len() * 256);
+        for row in rows {
+            if serde_json::to_writer(&mut buf, &AuditRowResponse::from(row)).is_err() {
+                send(
+                    &tx,
+                    Err(std::io::Error::other("encoding failed")),
+                    send_timeout,
+                    &aborted,
+                    admin,
+                )
+                .await;
+                return;
+            }
+            buf.push(b'\n');
+        }
+        cursor = last;
+        if !send(
+            &tx,
+            Ok(bytes::Bytes::from(buf)),
+            send_timeout,
+            &aborted,
+            admin,
+        )
+        .await
+        {
+            return;
+        }
+    }
 }
