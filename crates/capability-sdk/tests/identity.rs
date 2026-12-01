@@ -167,12 +167,28 @@ fn identity_token_conversation_kind_roundtrips_and_is_absent_when_not_declared()
         assert_eq!(c.conversation_kind.as_deref(), Some(kind));
     }
     // Positive control above; now: not declared = not serialised at all, and reads back None.
-    let without = PrincipalClaims { channel_verified: Some(true), ..Default::default() };
+    let without = PrincipalClaims {
+        channel_verified: Some(true),
+        ..Default::default()
+    };
     let tok = ring
-        .mint_identity_with("p", "chan", "conv", "echo", &without, Duration::from_secs(60))
+        .mint_identity_with(
+            "p",
+            "chan",
+            "conv",
+            "echo",
+            &without,
+            Duration::from_secs(60),
+        )
         .unwrap();
     assert!(payload_json(&tok).get("conversation_kind").is_none());
-    assert_eq!(ring.verifying_only().verify_identity(&tok, "echo").unwrap().conversation_kind, None);
+    assert_eq!(
+        ring.verifying_only()
+            .verify_identity(&tok, "echo")
+            .unwrap()
+            .conversation_kind,
+        None
+    );
 }
 
 #[test]
@@ -183,9 +199,16 @@ fn names_lists_conversation_kind_after_groups() {
         conversation_kind: Some("group".into()),
         ..Default::default()
     };
-    assert_eq!(c.names(), vec!["channel_verified", "groups", "conversation_kind"]);
     assert_eq!(
-        PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() }.names(),
+        c.names(),
+        vec!["channel_verified", "groups", "conversation_kind"]
+    );
+    assert_eq!(
+        PrincipalClaims {
+            conversation_kind: Some("direct".into()),
+            ..Default::default()
+        }
+        .names(),
         vec!["conversation_kind"]
     );
 }
@@ -592,7 +615,9 @@ fn a_task_event_identity_carries_the_principal_the_purpose_and_an_empty_conversa
     assert_ne!(TASK_EVENT_PURPOSE, LIFECYCLE_PURPOSE);
     assert_ne!(TASK_EVENT_PURPOSE, PROBE_PURPOSE);
     assert!(
-        ring.verifying_only().verify_identity(&tok, "other").is_err(),
+        ring.verifying_only()
+            .verify_identity(&tok, "other")
+            .is_err(),
         "no cross-capability replay"
     );
     let exp = payload_json(&tok)["exp"].as_i64().unwrap();
@@ -600,7 +625,11 @@ fn a_task_event_identity_carries_the_principal_the_purpose_and_an_empty_conversa
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_secs() as i64;
-    assert!((exp - now - 60).abs() <= 2, "exp is now + the ttl: {}", exp - now);
+    assert!(
+        (exp - now - 60).abs() <= 2,
+        "exp is now + the ttl: {}",
+        exp - now
+    );
 }
 
 #[test]
@@ -621,7 +650,10 @@ fn a_purposeless_mint_is_byte_for_byte_the_old_mint_and_carries_no_purpose_membe
         payload_json(&none).get("purpose").is_none(),
         "ordinary tokens carry no purpose"
     );
-    let c = ring.verifying_only().verify_identity(&none, "docs").unwrap();
+    let c = ring
+        .verifying_only()
+        .verify_identity(&none, "docs")
+        .unwrap();
     assert_eq!(c.purpose, None);
     // control: the old entry point still yields the same shape
     let old = ring
@@ -797,8 +829,7 @@ fn the_guides_claim_table_lists_exactly_the_serialized_identity_claims() {
     assert!(all.len() > required.len());
 
     let doc = documented_claims();
-    let doc_all: std::collections::BTreeSet<String> =
-        doc.iter().map(|(n, _)| n.clone()).collect();
+    let doc_all: std::collections::BTreeSet<String> = doc.iter().map(|(n, _)| n.clone()).collect();
     let doc_required: std::collections::BTreeSet<String> = doc
         .iter()
         .filter(|(_, r)| *r)
@@ -833,10 +864,9 @@ fn the_guides_pinned_vector_verifies_and_is_reproducible() {
         "the documented public key is not the documented seed's"
     );
 
-    let ring: VerifyingKeyRing = serde_json::from_value(
-        serde_json::json!({ "verifying_keys": { kid.clone(): public } }),
-    )
-    .unwrap();
+    let ring: VerifyingKeyRing =
+        serde_json::from_value(serde_json::json!({ "verifying_keys": { kid.clone(): public } }))
+            .unwrap();
     let verified = ring
         .verify_identity(&token, "echo")
         .expect("the documented token must verify");
