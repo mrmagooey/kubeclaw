@@ -2048,6 +2048,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "kubeclaw-channel-sdk"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "kubeclaw-proto",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tracing",
+]
+
+[[package]]
 name = "kubeclaw-channel-web"
 version = "0.1.0"
 dependencies = [

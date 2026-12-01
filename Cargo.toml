@@ -7,6 +7,7 @@ members = [
     "crates/metrics",
     "crates/broker",
     "crates/capability-sdk",
+    "crates/channel-sdk",
     "crates/coordinator",
     "crates/exec",
     "crates/test-support",
