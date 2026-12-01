@@ -152,6 +152,48 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             ));
         }
     }
+    // Data governance 8.1: `/forget-me` (every scheme) and, while a pending row exists for this conversation, `ERASE ME` (direct only) are
+    // consumed on the effective text BEFORE `/approve` and the model; the text is never copied into the Admit.
+    if control == Control::None {
+        let effective: &str = verified
+            .signed_webhook
+            .as_ref()
+            .map_or(inbound.text.as_str(), |c| c.text.as_str());
+        let direct = device::conversation_is_direct(inbound.conversation_kind);
+        let attempt = || {
+            crate::self_erase::SelfEraseAttempt::new(
+                verified.principal,
+                verified.weak_sender.clone(),
+                verified.weak,
+                direct,
+                idem.clone(),
+            )
+        };
+        let confirm_shape = direct && crate::self_erase::is_confirmation(effective);
+        if crate::self_erase::parse_request(effective) || confirm_shape {
+            // A disabled (or erased) user is not intercepted: the message takes the ordinary path and is refused like any other of theirs.
+            let active = matches!(
+                kubeclaw_store::rbac::user_active_status(&deps.pool, &verified.principal.0.to_string()).await,
+                Ok(Some(true))
+            );
+            if active {
+                if !confirm_shape {
+                    return Admit::SelfEraseRequest(attempt());
+                }
+                if kubeclaw_store::self_erase::pending(
+                    &deps.pool,
+                    verified.principal.0,
+                    instance_id,
+                    &inbound.conversation_ref,
+                )
+                .await
+                .unwrap_or(false)
+                {
+                    return Admit::SelfEraseConfirm(attempt());
+                }
+            }
+        }
+    }
     // Spec 3.5/4.5: `/approve` and `/deny` on the same effective text as `/secret`; not DM-only (the owner match binds it).
     if control == Control::None {
         let effective: &str = verified

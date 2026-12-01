@@ -119,6 +119,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
     /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
     pub parked_approval_notices: bool,
+    /// `KUBECLAW_SELF_ERASE` (`true|false`, default `false`, docs/specs/2026-12-01-v2-data-governance.md 10): enables `/forget-me`, the channel command
+    /// with which a user erases their own account data.
+    pub self_erase: bool,
     /// `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (`true|false`, default `false`, A3): whether the notice shows the canonical arguments and
     /// accepts `/approve CODE`.
     pub approval_notice_arguments: bool,
@@ -341,6 +344,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("tool_output_max_bytes", &self.tool_output_max_bytes)
             .field("tool_output_scan_budget", &self.tool_output_scan_budget)
             .field("parked_approval_notices", &self.parked_approval_notices)
+            .field("self_erase", &self.self_erase)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
             .field("sandbox_warm", &self.sandbox_warm)
@@ -625,6 +629,7 @@ impl CoordinatorConfig {
         let tool_output_max_bytes = parse_tool_output_max_bytes(std::env::var_os("KUBECLAW_TOOL_OUTPUT_MAX_BYTES").as_deref())?;
         let tool_output_scan_budget =
             parse_tool_output_scan_budget(std::env::var_os("KUBECLAW_TOOL_OUTPUT_SCAN_BUDGET_MS").as_deref())?;
+        let self_erase = parse_true_false("KUBECLAW_SELF_ERASE", std::env::var_os("KUBECLAW_SELF_ERASE").as_deref(), false)?;
         let parked_approval_notices =
             parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
@@ -710,6 +715,7 @@ impl CoordinatorConfig {
             tool_output_max_bytes,
             tool_output_scan_budget,
             parked_approval_notices,
+            self_erase,
             approval_notice_arguments,
             sandbox_exec,
             sandbox_warm,
@@ -1415,6 +1421,7 @@ mod tests {
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
         "KUBECLAW_PARKED_APPROVAL_NOTICES",
+        "KUBECLAW_SELF_ERASE",
         "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS",
         "KUBECLAW_SANDBOX_EXEC",
         "KUBECLAW_SANDBOX_WARM",
@@ -1759,6 +1766,7 @@ mod tests {
             tool_output_max_bytes: DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             tool_output_scan_budget: DEFAULT_TOOL_OUTPUT_SCAN_BUDGET,
             parked_approval_notices: true,
+            self_erase: false,
             approval_notice_arguments: false,
             sandbox_exec: false,
             sandbox_warm: false,
@@ -2814,6 +2822,7 @@ mod tests {
         }
         let c = CoordinatorConfig::from_env().unwrap();
         assert!(c.parked_approval_notices && !c.approval_notice_arguments && c.approval_ui_url.is_none() && !c.sandbox_exec, "defaults");
+        assert!(!c.self_erase, "KUBECLAW_SELF_ERASE defaults to false");
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "true");
         assert!(CoordinatorConfig::from_env().unwrap().sandbox_exec);
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "yes");
@@ -2884,6 +2893,11 @@ mod tests {
         for var in ["KUBECLAW_VOLUME_PER_PRINCIPAL", "KUBECLAW_VOLUME_TOTAL", "KUBECLAW_VOLUME_MAX_MIB", "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB"] {
             std::env::remove_var(var);
         }
+        std::env::set_var("KUBECLAW_SELF_ERASE", "true");
+        assert!(CoordinatorConfig::from_env().unwrap().self_erase);
+        std::env::set_var("KUBECLAW_SELF_ERASE", "yes");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SELF_ERASE"));
+        std::env::remove_var("KUBECLAW_SELF_ERASE");
         std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");
         std::env::set_var("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "true");
         std::env::set_var("KUBECLAW_APPROVAL_UI_URL", "https://ui.example.com/x");

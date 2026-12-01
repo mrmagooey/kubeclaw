@@ -27,6 +27,7 @@ pub mod net;
 pub mod output_rules;
 pub mod principal_claims;
 pub mod principal_erase;
+pub mod self_erase;
 pub mod quota;
 pub mod outbox_metrics;
 pub mod retention;

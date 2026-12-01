@@ -284,6 +284,15 @@ pub const IDENTITY_NEEDS_RELINK_MESSAGE: &str =
 pub const CANCEL_ACK_TEXT: &str = "cancelled";
 /// Every refused `/secret` command ends with this code (spec 5.2); the text is coordinator-authored and never contains the value.
 pub const SECRET_REFUSED_CODE: &str = "secret_refused";
+/// Every refused `/forget-me` or `ERASE ME` ends with this code (data governance 8.2); the text is one of the fixed `self_erase` refusals.
+pub const SELF_ERASE_REFUSED_CODE: &str = "self_erase_refused";
+
+/// The in-chat commands a session may run beyond the model: `/secret` storage and `/forget-me` self-erasure.
+#[derive(Clone)]
+struct ChatCommands {
+    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    self_erase: Option<Arc<crate::self_erase::SelfErase>>,
+}
 
 pub struct ChannelServiceImpl {
     registry: Arc<ConnectionRegistry>,
@@ -291,6 +300,8 @@ pub struct ChannelServiceImpl {
     sink: Arc<RegistryOutboundSink>,
     /// `None` = `/secret` is still intercepted (P1) but answers "not configured".
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    /// `None` = `/forget-me` is still intercepted but refused as not enabled.
+    self_erase: Option<Arc<crate::self_erase::SelfErase>>,
     delete_busy_wait: std::time::Duration,
 }
 
@@ -314,6 +325,7 @@ impl ChannelServiceImpl {
             deps,
             sink,
             secret_chat: None,
+            self_erase: None,
             delete_busy_wait: delete::DEFAULT_BUSY_WAIT,
         }
     }
@@ -327,6 +339,12 @@ impl ChannelServiceImpl {
     /// Enables `/secret` storage (spec 5.2). Without it the command is consumed and refused.
     pub fn with_secret_chat(mut self, chat: Arc<crate::secrets::chat::SecretChat>) -> Self {
         self.secret_chat = Some(chat);
+        self
+    }
+
+    /// Wires user self-erasure (`KUBECLAW_SELF_ERASE`, data governance part C). Without it `/forget-me` is consumed and refused as disabled.
+    pub fn with_self_erase(mut self, cfg: crate::self_erase::SelfErase) -> Self {
+        self.self_erase = Some(Arc::new(cfg));
         self
     }
 }
@@ -353,7 +371,7 @@ impl ChannelService for ChannelServiceImpl {
             credential,
             inbound,
             tx,
-            self.secret_chat.clone(),
+            ChatCommands { secret_chat: self.secret_chat.clone(), self_erase: self.self_erase.clone() },
         ));
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -394,7 +412,7 @@ async fn handle_connection(
     credential: String,
     inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
-    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    chat: ChatCommands,
 ) {
     if let Err(panic) = AssertUnwindSafe(handle_connection_body(
         registry,
@@ -403,7 +421,7 @@ async fn handle_connection(
         credential,
         inbound,
         tx,
-        secret_chat,
+        chat,
     ))
     .catch_unwind()
     .await
@@ -620,8 +638,9 @@ async fn handle_connection_body(
     credential: String,
     mut inbound: Streaming<ChannelMsg>,
     tx: mpsc::Sender<Result<CoordinatorMsg, Status>>,
-    secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    chat: ChatCommands,
 ) {
+    let ChatCommands { secret_chat, self_erase } = chat;
     let (instance_id, cancel, verified_hash, session_id) = match inbound.next().await {
         Some(Ok(ChannelMsg {
             payload: Some(ChannelPayload::Register(register)),
@@ -839,6 +858,7 @@ async fn handle_connection_body(
                                     instance_id: instance_id.clone(),
                                     verified_hash: verified_hash.clone(),
                                     secret_chat: secret_chat.clone(),
+                                    self_erase: self_erase.clone(),
                                     session_id,
                                     admitted: inflight.register(),
                                 },
@@ -950,6 +970,7 @@ struct Origin {
     instance_id: String,
     verified_hash: String,
     secret_chat: Option<Arc<crate::secrets::chat::SecretChat>>,
+    self_erase: Option<Arc<crate::self_erase::SelfErase>>,
     /// The registry session this Inbound arrived on; its turn's replies are pinned to it (S6, #54).
     session_id: registry::SessionId,
     /// #171: released once this Inbound's Start or refusal End has been sent (or on drop).
@@ -1210,6 +1231,10 @@ enum Admit {
     },
     /// A `/secret` command (spec 5.2): consumed here, never a turn, never in the transcript, never logged.
     Secret(crate::secrets::chat::SecretAttempt),
+    /// `/forget-me` (data governance 8.1): consumed here like a link code, never a turn, never in history, never logged.
+    SelfEraseRequest(crate::self_erase::SelfEraseAttempt),
+    /// `ERASE ME` while an unexpired pending row exists for this conversation.
+    SelfEraseConfirm(crate::self_erase::SelfEraseAttempt),
     Message(Accepted),
 }
 
@@ -1848,6 +1873,7 @@ async fn handle_inbound_body(
         instance_id,
         verified_hash,
         secret_chat,
+        self_erase,
         session_id: _,
         mut admitted,
     } = origin;
@@ -2113,6 +2139,62 @@ async fn handle_inbound_body(
                     )
                     .await
                 }
+            }
+            return;
+        }
+        admit @ (Admit::SelfEraseRequest(_) | Admit::SelfEraseConfirm(_)) => {
+            let (confirm, attempt) = match admit {
+                Admit::SelfEraseRequest(a) => (false, a),
+                Admit::SelfEraseConfirm(a) => (true, a),
+                _ => unreachable!(),
+            };
+            // Sequenced, after record_seen on the message's own key (a duplicate delivery gets Start + End `duplicate_delivery`).
+            match record_seen(&deps, &instance_id, &attempt.idem).await {
+                Seen::Duplicate => {
+                    respond_duplicate(&sink, &instance_id, &turn_id, &conversation_ref, &bound).await;
+                    return;
+                }
+                Seen::Failed => {
+                    respond(
+                        &sink,
+                        &instance_id,
+                        &turn_id,
+                        &conversation_ref,
+                        &bound,
+                        Reply::Error {
+                            code: IDENTITY_UNAVAILABLE_CODE,
+                            message: IDENTITY_UNAVAILABLE_MESSAGE,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                Seen::Proceed => {}
+            }
+            use crate::self_erase::{Confirmation, SelfEraseReply};
+            let (reply, job) = if confirm {
+                match crate::self_erase::handle_confirm(&deps, self_erase.as_deref(), &instance_id, &conversation_ref, &attempt).await {
+                    Confirmation::Reply(r) => (r, None),
+                    Confirmation::Erase(job) => (SelfEraseReply::Ack(crate::self_erase::ERASING), Some(job)),
+                }
+            } else {
+                (
+                    crate::self_erase::handle_request(&deps, self_erase.as_deref(), &instance_id, &conversation_ref, &attempt).await,
+                    None,
+                )
+            };
+            let wire = match &reply {
+                SelfEraseReply::Ack(t) => Reply::Ack(t),
+                SelfEraseReply::Refused(t) => Reply::Error { code: SELF_ERASE_REFUSED_CODE, message: t },
+                SelfEraseReply::Unavailable => Reply::Error {
+                    code: IDENTITY_UNAVAILABLE_CODE,
+                    message: IDENTITY_UNAVAILABLE_MESSAGE,
+                },
+            };
+            // The route is resolved from the identity the erase scrubs, so the final reply is delivered BEFORE any data is touched.
+            respond(&sink, &instance_id, &turn_id, &conversation_ref, &bound, wire).await;
+            if let Some(job) = job {
+                job.start().await;
             }
             return;
         }
@@ -2804,6 +2886,11 @@ pub fn run_link_code_pruner(pool: sqlx::PgPool) -> impl std::future::Future<Outp
                 if let Err(e) = crate::identity_link::sweep_lapsed(&pool).await {
                     sweep_failed = true;
                     tracing::error!(error = %e, "link_code lapse sweep failed");
+                }
+                // The pending `/forget-me` confirmations (data governance 5): expired rows are dead weight (`pending` and `consume` ignore them).
+                if let Err(e) = kubeclaw_store::self_erase::prune(&pool).await {
+                    sweep_failed = true;
+                    tracing::error!(error = %e, "self_erase_request prune failed");
                 }
                 kubeclaw_store::link_code::prune(&pool).await
             })

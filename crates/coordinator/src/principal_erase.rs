@@ -6,7 +6,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use kubeclaw_store::principal_erase::{erase_principal_rows, PrincipalEraseCounts, PrincipalEraseError};
+use kubeclaw_store::principal_erase::{
+    erase_principal_rows, PrincipalEraseCounts, PrincipalEraseError,
+};
 use kubeclaw_store::PrincipalId;
 use sqlx::PgPool;
 
@@ -130,9 +132,10 @@ pub async fn erase_principal(
     // (the row flip; the background-Job reaper then deletes the Kubernetes Job of every cancelled job row).
     let by = actor.canceller();
     deps.turns.cancel_principal(target, by.clone());
-    let running: Vec<uuid::Uuid> = kubeclaw_store::task::running_task_ids_of_principal(pool, target_uuid)
-        .await
-        .map_err(internal)?;
+    let running: Vec<uuid::Uuid> =
+        kubeclaw_store::task::running_task_ids_of_principal(pool, target_uuid)
+            .await
+            .map_err(internal)?;
     for id in running {
         let id = kubeclaw_store::task::TaskId(id);
         let outcome = kubeclaw_store::task::cancel_task_as(pool, id, actor_id, actor.via())
@@ -173,7 +176,12 @@ pub async fn erase_principal(
             .await
             .map_err(internal)?
         {
-            crate::turn::approval_row::announce_erased_approvals(pool, &deps.turns, &c.cancelled_approvals).await;
+            crate::turn::approval_row::announce_erased_approvals(
+                pool,
+                &deps.turns,
+                &c.cancelled_approvals,
+            )
+            .await;
             if let Some(jobs) = &deps.jobs {
                 crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
                 crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
@@ -187,9 +195,10 @@ pub async fn erase_principal(
         pool: pool.clone(),
         writer: deps.secret_writer.clone(),
     };
-    let services: Vec<uuid::Uuid> = kubeclaw_store::service::service_ids_owned_by(pool, target_uuid)
-        .await
-        .map_err(internal)?;
+    let services: Vec<uuid::Uuid> =
+        kubeclaw_store::service::service_ids_owned_by(pool, target_uuid)
+            .await
+            .map_err(internal)?;
     let mut services_removed = 0u64;
     for sid in services {
         match crate::secrets::lifecycle::delete_service(&lifecycle, sid).await {
@@ -223,7 +232,8 @@ pub async fn erase_principal(
         Err(PrincipalEraseError::Protected) => return Err(EraseError::Protected),
         Err(PrincipalEraseError::Db(e)) => return Err(EraseError::Internal(e)),
     };
-    crate::turn::approval_row::announce_erased_approvals(pool, &deps.turns, &c.cancelled_approvals).await;
+    crate::turn::approval_row::announce_erased_approvals(pool, &deps.turns, &c.cancelled_approvals)
+        .await;
     if let Some(jobs) = &deps.jobs {
         crate::turn::warm::delete_pods(jobs.as_ref(), &c.warm_pods).await;
         crate::turn::volume::delete_pvcs(jobs.as_ref(), &c.volumes_pending).await;
@@ -245,5 +255,10 @@ pub async fn erase_principal(
         .await
         .map_err(internal)?;
     }
-    Ok(EraseReport { conversations_erased, services_removed, secrets_removed, counts: c })
+    Ok(EraseReport {
+        conversations_erased,
+        services_removed,
+        secrets_removed,
+        counts: c,
+    })
 }
