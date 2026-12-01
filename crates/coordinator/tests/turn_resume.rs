@@ -1371,11 +1371,32 @@ async fn a_stored_final_reply_whose_end_was_already_routed_is_not_sent_again_and
             ("assistant", json!([{"type": "text", "text": text}])),
         ]
     };
-    // Case 1: `end_routed_at` is set (a recovery pass handed the End to the End path before it died).
+    // Case 1: the End was routed by the real path: a first resume sends the stored reply (the End path records `end_routed_at`), then
+    // the row is put back to `running` as if the process died before its end write landed.
     let (routed, _) = seed_inbound(&w, "c-routed", json!("do the thing"), &tail("answer 1")).await;
-    assert!(turn_store::set_end_routed(&w.pool, routed.id)
-        .await
-        .unwrap());
+    w.startup(3).await;
+    let first = until_ended(&w.pool, routed.id).await;
+    assert_eq!(first.end_reason, Some(EndReason::Completed), "{first:?}");
+    assert!(
+        first.end_routed_at.is_some(),
+        "the live End records it: {first:?}"
+    );
+    assert_eq!(
+        w.until_end().await.last(),
+        Some(&Frame::End {
+            turn: routed.id.to_string(),
+            text: "answer 1".into(),
+            code: String::new()
+        })
+    );
+    sqlx::query(
+        "UPDATE turn SET state = 'running', end_reason = NULL, ended_at = NULL WHERE id = $1",
+    )
+    .bind(routed.id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    abandon(&w.pool, routed.id, Uuid::new_v4()).await;
     // Case 2: the End is stored for an `acks` instance (pending, failed or expired), so the resend worker owns it.
     let (stored, _) = seed_inbound(&w, "c-stored", json!("do the thing"), &tail("answer 2")).await;
     kubeclaw_store::channel_outbound::enqueue(

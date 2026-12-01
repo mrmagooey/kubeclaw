@@ -4511,7 +4511,17 @@ async fn run_turn_inner(
                 Ok(RouteOutcome::Deduped)
             } else {
                 let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
-                deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await
+                let sent = deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await;
+                // Turn resume 10.2: records that the End reached the End path (delivered, or stored / buffered for the adapter), so a
+                // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
+                if matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
+                    if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
+                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
+                            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
+                        }
+                    }
+                }
+                sent
             }
         }
         Ending::Finished(Err(e)) => {
