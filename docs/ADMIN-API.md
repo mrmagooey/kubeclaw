@@ -69,13 +69,15 @@ parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
 | 409 | `conflict` and the specific codes in [409 conflict codes](#409-conflict-codes) | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
+| 429 | `export_limit` | `GET /admin/audit/authz/export` while 8 exports are open in the process or 2 for the caller (see [GET /admin/audit/authz/export](#get-adminauditauthzexport)) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
+| 503 | `kubernetes_unavailable` | `GET /admin/volumes/orphans` and `POST /admin/volumes/orphans/release`: the PVC listing failed (a release never goes ahead on a failed listing) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
 A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
@@ -122,6 +124,10 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `volume_immutable` | `PUT /admin/volumes/:name` | an immutable field changes while instances exist (`field` names it) |
 | `volume_in_use` | `DELETE /admin/volumes/:name` | a tool or sandbox manifest names the class |
 | `volume_has_instances` | `DELETE /admin/volumes/:name` | instance rows still exist |
+| `no_hold` | `POST /admin/volumes/orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
+| `volumes_unavailable` | `POST /admin/volumes/orphans/release`, `GET /admin/volumes/orphans` | this coordinator cannot list or delete PVCs (no RBAC component, no runner); the hold is unchanged |
+| `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
+| `hold_changed` | `POST /admin/volumes/orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
 | `external_name` | `PUT /admin/secrets/:name` | the name is an external pointer (also when it became one during the write) |
 | `managed_name` | `POST /admin/secrets` | the name is a managed secret |
 | `backend_read_only` | `PUT /admin/secrets/:name`, `DELETE /admin/secrets/:name` | the secret backend is the read-only `file` backend |
@@ -262,10 +268,12 @@ Grant `admin:users` Admin. No body. `pending` to `active` only (the only way a p
 
 Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** (a pending user must be rejected first: `disable`, then erase) and keeps the user row as a disabled
 tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
-user's running and queued turns and running tasks, erases each conversation the user owns (the `DeleteConversation` erase), deletes
+user's running and queued turns and running tasks, erases each conversation the user owns and each **direct** conversation only the user wrote in (the `DeleteConversation` erase; see below), deletes
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
 and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
-Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
+Retained: audit rows, messages in group and shared conversations, identity rows, the username and task shells (see INSTALL, "Retention").
+
+Which conversations: those with `owner_principal` = the user (set only for `oidc_jwt` non-group conversations), and every conversation recorded as direct (`kind` 1; a conversation ever seen as a group, and one whose kind is unknown, is not) that holds at least one user message whose recorded sender is one of the user's linked identities on the conversation's own channel and no user message from any other non-empty sender. `message.native_identity` is written on every inbound user row, so this works for the `adapter_attested` and `none` channels, whose conversations have no owner (data governance spec, errata E1). A user's self-erase also erases the conversation the request was made in. Conversations that fail the test (a group, or a direct conversation another person also wrote in) stay, with only the sender label scrubbed. A user message without a recorded sender neither includes nor excludes a conversation, so a direct conversation where another person wrote without a recorded sender could be erased with the target's (rare; adapters that set the sender avoid it).
 Tombstones are permanent and usernames are not reusable: there is no user delete, and the retained row is what makes a re-login refuse. A harness that creates users (an e2e suite, say) should give each one a unique username or reset its own database. Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
 
 `200` with the counts:
@@ -330,14 +338,14 @@ visible to admins only.
 ### GET /admin/conversations
 
 Read. Query: `instance` (channel instance id), `owner` (a username, or the literal `none`), `ref` (exact `conversation_ref`), plus
-the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at}`, where `owner` is a username or `null`.
+the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at, retention_hold}`, where `owner` is a username or `null` and `retention_hold` is a boolean.
 `owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
 user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
 `kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
 
 ### GET /admin/conversations/:id
 
-Read. Returns one `{id, instance, ref, owner, created_at}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
+Read. Returns one `{id, instance, ref, owner, created_at, retention_hold}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
 not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.
 
 ### DELETE /admin/conversations/:id
@@ -354,6 +362,24 @@ Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** 
 `422 owner_not_allowed` if the target is the anonymous principal, a service principal, or any user that is not active (disabled, or
 an erased tombstone), and `422 owner_not_allowed` (field `id`) if the conversation's channel instance does not verify with
 `oidc_jwt`: ownership never binds elsewhere, where it would lock out every sender in the room. `kubeclaw-admin conversation set-owner <id> <username>`.
+
+### PUT /admin/conversations/:id/hold
+
+Admin (`admin:conversations`). Body `{"hold": true}` or `{"hold": false}` (any other key is refused); `200` `{"id", "retention_hold"}`. A held
+conversation is never erased by conversation retention; manual erase, `DeleteConversation` and user erase ignore the hold. Idempotent: only a
+change writes an audit row (resource `conversation:<id>`, verb `admin`, `via` `admin`, reason `retention_hold false -> true`).
+`400 invalid_id` (field `id`) for an id that is not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation hold <id>` and
+`kubeclaw-admin conversation unhold <id>`.
+
+### GET /admin/retention/conversations/preview
+
+Read (`admin:conversations`). Query `days` (`1..=3650`: a hypothetical uniform age for every conversation in scope, per-instance overrides
+ignored; absent: the effective policy per instance, its `conversation_retention_days` else `KUBECLAW_RETENTION_CONVERSATION_DAYS`) and
+`channel_instance` (narrows the scope). Returns `{days, channel_instance, total, held, would_delete, oldest_last_activity,
+newest_last_activity, upper_bound}`: `total` counts the conversations idle past the cutoff including held ones, `would_delete` is `total - held`
+and an upper bound (the pass also skips busy conversations, open approvals, running tasks and agent runs), the two timestamps range over the
+`would_delete` conversations (`null` when there are none). `400 invalid_query` for a bad `days` or an unknown parameter; `404 not_found` (field
+`channel_instance`) for an unknown instance. `kubeclaw-admin retention conversations [--days N] [--channel-instance ID]`.
 
 ## API keys
 
@@ -621,6 +647,22 @@ Grant `admin:volumes`, admin. Marks every live instance of the class `erasing` (
 
 Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (also when it is already erasing), `404` when the class or instance does not exist, `400` for an id that is not a UUID.
 
+### GET /admin/volumes/orphans
+
+Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_seconds"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `409` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
+
+### POST /admin/volumes/orphans/release
+
+Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `409` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
+
+### PUT /admin/volumes/orphans
+
+Grant `admin:volumes`, admin. Always `400` `invalid_volume`: `orphans` is a reserved class name.
+
+### DELETE /admin/volumes/orphans
+
+Grant `admin:volumes`, admin. Deletes a class that was named `orphans` before the name was reserved (as `DELETE /admin/volumes/:name`).
+
 ## Channel instances
 
 Grant `admin:channel_instances`.
@@ -629,7 +671,7 @@ Grant `admin:channel_instances`.
 
 Read. A page of instances (by `id`), each the object `GET /admin/channel-instances/:id` returns: `id`, `type`, `config`,
 `group_policy` (`dm_only` or `members`) and `output` (every key filled in) are always present; `ceiling_role`,
-`verification_credential`, `verification_namespace`, `oidc` and `system_prompt` are present when set and omitted when
+`verification_credential`, `verification_namespace`, `oidc`, `conversation_retention_days` and `system_prompt` are present when set and omitted when
 unset (operator configuration, not a secret). The adapter credential is never part of it.
 
 ### PUT /admin/channel-instances/:id
@@ -648,10 +690,11 @@ listed is refused with `400`):
 | `system_prompt` | string | no | see below |
 | `group_policy` | `dm_only` (default) or `members` | no | `members` admits group conversations and is `400 group_policy_not_applicable` (field `group_policy`) unless the type's verification is `adapter_attested`; a change is audited as an `admin` row on `channel_instance:<id>:group_policy`; `members` carries the warning `group_policy is members: in group conversations each sender's tool output is visible to every member of the group` |
 | `output` | object | no | see below |
+| `conversation_retention_days` | integer `0..=3650` | no | the instance's conversation retention override: idle days after which conversations are erased, `0` keeps them, absent means the deployment default (`KUBECLAW_RETENTION_CONVERSATION_DAYS`); a change is audited as an `admin` row on `channel_instance:<id>:conversation_retention`; a `PUT` that omits it clears a stored value (and warns) |
 
 An optional `system_prompt` (the operator system prompt for the instance's turns) is at most 32768 UTF-8 bytes, not
 whitespace-only, no NUL, otherwise `400` naming `system_prompt`. A `PUT` is a full replace, so a `PUT` without `system_prompt` clears it,
-and so does every other optional field (`config`, `ceiling_role`, `verification_*`, `oidc`, `group_policy`, `output`) that a `PUT` leaves out: it is cleared or reset to its default, not kept. `201` on create, with a one-time `credential` (the adapter's
+and so does every other optional field (`config`, `ceiling_role`, `verification_*`, `oidc`, `group_policy`, `output`, `conversation_retention_days`) that a `PUT` leaves out: it is cleared or reset to its default, not kept. `201` on create, with a one-time `credential` (the adapter's
 bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
 `id` that differs from the URL, or a body that fails the schema. `409 conflict` for a type change and for a signing secret another instance already uses (see [409 conflict codes](#409-conflict-codes)). A channel type whose
 verification scheme this coordinator has no verifier for (`oidc_jwt` without the OIDC settings and without an
@@ -1283,12 +1326,16 @@ the lineage fields `turn_id`, `via` and `agent_run_id`; every key is always pres
 | `user_id`, `username` | string or `null` | the acting principal; both `null` for a row with no principal (a failed `POST /authenticate`, a system event); `username` is also `null` once the user is gone |
 | `resource`, `verb`, `verdict`, `reason` | string | what was asked (`verb` is `invoke`, `read` or `admin`), `allow` or `deny`, and why |
 | `turn_id` | string or `null` | the turn the row belongs to; set only on the rows written inside a turn's own flow: approval decisions (`approval:<tool>`), sandbox first-use pre-approvals, guard outcomes (`guard:<capability>`), hook notices (`notice:<capability>`) and turn cancels (`turn:<id>`). `null` on every other row, the ordinary authorization rows included |
-| `via` | string or `null` | where the decision came from, never from request input; `null` for a plain turn, a scheduler refusal and a system event. Values: `admin` (an operator's mutation through this API), `admin_login` (a registration row written while an operator signs in with OIDC), `lifecycle` and `task_event` (coordinator workers), `tool_output_rules` (a tool-output rule applied to a result, verb `invoke`), `api` (a decision on `/v1/approvals`), `admin:<principal uuid>` (an operator's decision on an approval), `channel:<instance>` (anything done through that channel instance: an approval decision, an identity, key, link, `/secret` or service-grant event, a registration, a guard outcome of a turn, a hook notice (`notice:<capability>` rows), a channel-token renewal by the instance), `capability:<name>` (a call made under that capability's delegation, a gateway refusal, a capability-credential read, or a task call by a capability other than a tool or subagent), `tool:<name>` (a tool Job's task call), `agent:<profile>` (a subagent run's task call), `workload:<namespace>/<serviceaccount>` (a verified workload token exchange, allow or deny; a refusal before the ServiceAccount is verified has no `via`) and `gateway:<via>` (a guard outcome on the workload gateway's `/mcp`, where `<via>` is the delegation's own `via`, one of the `capability:`, `tool:` or `agent:` forms) |
+| `via` | string or `null` | where the decision came from, never from request input; `null` for a plain turn, a scheduler refusal and a system event. Values: `admin` (an operator's mutation through this API), `admin_login` (a registration row written while an operator signs in with OIDC), `lifecycle` and `task_event` (coordinator workers), `tool_output_rules` (a tool-output rule applied to a result, verb `invoke`), `api` (a decision on `/v1/approvals`), `retention` (a conversation erased by the conversation retention policy), `self` (a user's own `/forget-me` flow: the request, the refusal, the confirmation and the erase it runs), `admin:<principal uuid>` (an operator's decision on an approval), `channel:<instance>` (anything done through that channel instance: an approval decision, an identity, key, link, `/secret` or service-grant event, a registration, a guard outcome of a turn, a hook notice (`notice:<capability>` rows), a channel-token renewal by the instance), `capability:<name>` (a call made under that capability's delegation, a gateway refusal, a capability-credential read, or a task call by a capability other than a tool or subagent), `tool:<name>` (a tool Job's task call), `agent:<profile>` (a subagent run's task call), `workload:<namespace>/<serviceaccount>` (a verified workload token exchange, allow or deny; a refusal before the ServiceAccount is verified has no `via`) and `gateway:<via>` (a guard outcome on the workload gateway's `/mcp`, where `<via>` is the delegation's own `via`, one of the `capability:`, `tool:` or `agent:` forms) |
 | `rationale` | string or `null` | below |
 | `agent_run_id` | string or `null` | below |
 | `created_at` | RFC 3339 | when the row was written |
 
-Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource=` (exact match), `since=<RFC 3339>`.
+Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource=` (exact match), `since=<RFC 3339>` (at or after), `until=<RFC 3339>` (before).
+
+### GET /admin/audit/authz/export
+
+Grant `admin:audit`, read. The same rows as `GET /admin/audit/authz` as NDJSON (`application/x-ndjson`, one list item per line), oldest first, streamed in batches of 1000 outside the request timeout. Parameters: `since`, `until`, `user`, `verdict`, `resource` (as above) and `after_id` (a non-negative integer: only greater ids, `0` is the same as omitting it; resume with the last id received; a negative or non-numeric value is `400 invalid_after_id`). Rows younger than five seconds are left for the next pull. The cutoff is best effort: it is taken from the smallest id written in the last five seconds by transaction start time, so a transaction that inserted an audit row and commits more than five seconds later (a long transaction) can be skipped by an incremental pull that passed its id, and rows removed by audit retention between pulls are gone (INSTALL, "Audit export"). Errors before the body: `400`, `404` unknown `user`, `429` `export_limit` (at most 8 exports per process, 2 per principal). One audit row (`audit:export`, verb `read`, `via` `admin`) records the filters at the start. Before each batch the grant and the caller's active status are re-checked, and a revoked grant, a disabled caller or a database error ends the body with a broken (aborted) response. Batches are produced into a bounded buffer: a client that does not read for 60 seconds is cut off (the response is aborted and the export's slot is freed), so a stalled client cannot hold one of the 8 slots. The filter text in the start audit row is cut to 200 characters per filter.
 
 Rows written for a call made under a subagent run's delegation, including nested gateway `/mcp` calls, refusals, approvals and attachment fetches, carry that run's id as `agent_run_id` (`null` otherwise).
 

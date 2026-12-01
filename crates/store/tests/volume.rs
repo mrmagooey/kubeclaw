@@ -1310,7 +1310,7 @@ async fn the_real_erases_report_volumes_pending() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let c = erase_principal_rows(&w.pool, w.user, PrincipalId(admin))
+    let c = erase_principal_rows(&w.pool, w.user, PrincipalId(admin), "admin")
         .await
         .unwrap();
     let mut got = c.volumes_pending.clone();
@@ -1327,7 +1327,7 @@ async fn the_real_erases_report_volumes_pending() {
         "erasing"
     );
     // a re-run: nothing erased, the rows are still pending, no audit row
-    let again = erase_principal_rows(&w.pool, w.user, PrincipalId(admin))
+    let again = erase_principal_rows(&w.pool, w.user, PrincipalId(admin), "admin")
         .await
         .unwrap();
     assert_eq!(again.volumes_pending.len(), 2);
@@ -1408,7 +1408,7 @@ async fn a_create_racing_a_principal_erase_leaves_no_live_row() {
             )
             .await
         });
-        erase_principal_rows(&w.pool, user, PrincipalId(admin))
+        erase_principal_rows(&w.pool, user, PrincipalId(admin), "admin")
             .await
             .unwrap();
         let res = creator.await.unwrap();
@@ -1423,7 +1423,7 @@ async fn a_create_racing_a_principal_erase_leaves_no_live_row() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let c = erase_principal_rows(&w.pool, user, PrincipalId(admin))
+    let c = erase_principal_rows(&w.pool, user, PrincipalId(admin), "admin")
         .await
         .unwrap();
     assert_eq!(c.volumes_pending, [r.pvc_name.clone()]);

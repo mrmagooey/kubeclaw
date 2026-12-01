@@ -152,6 +152,60 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
             ));
         }
     }
+    // Data governance 8.1: `/forget-me` (every scheme) and, while a pending row exists for this conversation, `ERASE ME` (direct only) are
+    // consumed on the effective text BEFORE `/approve` and the model; the text is never copied into the Admit.
+    if control == Control::None {
+        let effective: &str = verified
+            .signed_webhook
+            .as_ref()
+            .map_or(inbound.text.as_str(), |c| c.text.as_str());
+        let direct = device::conversation_is_direct(inbound.conversation_kind);
+        let attempt = || {
+            crate::self_erase::SelfEraseAttempt::new(
+                verified.principal,
+                verified.weak_sender.clone(),
+                verified.weak,
+                direct,
+                idem.clone(),
+            )
+        };
+        // Direct conversations only (spec 8.1, errata E2): in a group neither text is a command, it is an ordinary message.
+        let request_shape = direct && crate::self_erase::parse_request(effective);
+        let confirm_shape = direct && crate::self_erase::is_confirmation(effective);
+        if request_shape || confirm_shape {
+            // A disabled (or erased) user is not intercepted: the message takes the ordinary path and is refused like any other of theirs.
+            // A failed lookup is NOT "not active" (errata E2): the command never falls through to the model on a database error.
+            let active = kubeclaw_store::rbac::user_active_status(&deps.pool, &verified.principal.0.to_string()).await;
+            let may_intercept = match &active {
+                Ok(Some(true)) | Err(_) => true,
+                Ok(_) => false,
+            };
+            if may_intercept {
+                if request_shape {
+                    // On an error the handler's own eligibility reads decide, and map a database failure to identity_unavailable.
+                    return Admit::SelfEraseRequest(attempt());
+                }
+                match kubeclaw_store::self_erase::pending(
+                    &deps.pool,
+                    verified.principal.0,
+                    instance_id,
+                    &inbound.conversation_ref,
+                )
+                .await
+                {
+                    Ok(true) => return Admit::SelfEraseConfirm(attempt()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!(error = %e, "reading the self-erase pending row failed");
+                        return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
+                    }
+                }
+                if let Err(e) = &active {
+                    tracing::error!(error = %e, "reading the user's status for a self-erase confirmation failed");
+                }
+            }
+        }
+    }
     // Spec 3.5/4.5: `/approve` and `/deny` on the same effective text as `/secret`; not DM-only (the owner match binds it).
     if control == Control::None {
         let effective: &str = verified

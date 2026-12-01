@@ -407,6 +407,7 @@ fn pvc(id: Uuid, age_minutes: i64, owned: bool) -> FakePvc {
         created: chrono::Utc::now() - chrono::Duration::minutes(age_minutes),
         owned,
         deleting: false,
+        size: Some("512Mi".into()),
     }
 }
 

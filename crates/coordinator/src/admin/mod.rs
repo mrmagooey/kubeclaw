@@ -31,6 +31,7 @@ mod api_key_routes;
 pub mod activity_api;
 pub mod approval_api;
 mod approval_routes;
+pub mod audit_export;
 mod audit_routes;
 mod binding_routes;
 pub mod catalog_drift;
@@ -52,6 +53,7 @@ pub mod pagination;
 mod quota_routes;
 mod registration_routes;
 mod registry_routes;
+mod retention_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
 #[doc(hidden)]
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
@@ -360,6 +362,9 @@ pub struct AdminState {
     pub request_timeout: Duration,
     /// How long `DELETE /admin/conversations/:id` waits for the conversation's turn slot (test hook below).
     pub conversation_busy_wait: Duration,
+    /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (0 = keep): the deployment default the retention preview applies to instances without an
+    /// override (docs/specs/2026-12-01-v2-data-governance.md 6.5, 10).
+    pub conversation_retention_days: u32,
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub background_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
@@ -400,6 +405,8 @@ pub struct AdminState {
     pub approval_streams: approval_api::ApprovalStreams,
     /// Open `GET /v1/activity/events` streams, capped per process and per principal (counted apart from the approvals streams).
     pub activity_streams: activity_api::ActivityStreams,
+    /// Open `GET /admin/audit/authz/export` streams (8 in total, 2 per principal; counted apart from the event streams).
+    pub audit_export_streams: audit_export::AuditExportStreams,
     /// The conversations a principal is a roster member of, for the activity API's member level (spec 6.1).
     pub member_source: Arc<dyn crate::activity::access::MemberSource>,
     /// How often an approvals stream sends a keepalive and re-checks its credential (spec section 4.5).
@@ -444,6 +451,7 @@ impl AdminState {
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             volume_max_mib: crate::config::DEFAULT_VOLUME_MAX_MIB,
+            conversation_retention_days: 0,
             jobs: None,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
@@ -457,6 +465,7 @@ impl AdminState {
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
             activity_streams: activity_api::ActivityStreams::default(),
+            audit_export_streams: audit_export::AuditExportStreams::default(),
             member_source: Arc::new(crate::activity::access::NoMembers),
             approval_keepalive: approval_api::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
@@ -485,6 +494,24 @@ impl AdminState {
     /// Test-only: replaces the activity stream caps (production: 64 per process, 4 per principal).
     pub fn with_activity_stream_caps(mut self, global: usize, per_principal: usize) -> Self {
         self.activity_streams = activity_api::ActivityStreams::with_caps(global, per_principal);
+        self
+    }
+
+    /// Test-only: replaces the audit export caps (production: 8 per process, 2 per principal).
+    pub fn with_audit_export_caps(mut self, global: usize, per_principal: usize) -> Self {
+        self.audit_export_streams = audit_export::AuditExportStreams::with_caps(global, per_principal);
+        self
+    }
+
+    /// Test-only: the audit export caps and the time a batch may wait for a client that is not reading (production: 60 s).
+    pub fn with_audit_export_limits(mut self, global: usize, per_principal: usize, send_timeout: Duration) -> Self {
+        self.audit_export_streams = audit_export::AuditExportStreams::with_limits(global, per_principal, send_timeout);
+        self
+    }
+
+    /// Test-only: the audit export producer panics before batch `n` (0 = before the first); the body must end with an error.
+    pub fn with_audit_export_panic_before_batch(mut self, n: usize) -> Self {
+        self.audit_export_streams = self.audit_export_streams.with_panic_before_batch(n);
         self
     }
 
@@ -584,6 +611,12 @@ impl AdminState {
         self
     }
 
+    /// The deployment's `KUBECLAW_RETENTION_CONVERSATION_DAYS` for the retention preview.
+    pub fn with_conversation_retention_days(mut self, days: u32) -> Self {
+        self.conversation_retention_days = days;
+        self
+    }
+
     /// Test-only override of the conversation-delete slot wait.
     pub fn with_conversation_busy_wait(mut self, d: Duration) -> Self {
         self.conversation_busy_wait = d;
@@ -593,7 +626,9 @@ impl AdminState {
 
 /// The long-lived event stream routes, merged outside the request timeout.
 fn stream_routes() -> AdminRoutes {
-    approval_api::stream_routes().merge(activity_api::stream_routes())
+    approval_api::stream_routes()
+        .merge(activity_api::stream_routes())
+        .merge(audit_export::stream_routes())
 }
 
 /// The specs of every route the admin listener serves (needs no state).
@@ -672,6 +707,10 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/tool-output-rules/:name", tool_output_rule_routes::get_rule_route, Access::read("admin:tool_output_rules"))
         .delete("/admin/tool-output-rules/:name", tool_output_rule_routes::delete_rule_route, Access::admin("admin:tool_output_rules"))
         .get("/admin/volumes", volume_routes::list_volumes_route, Access::read("admin:volumes"))
+        .get("/admin/volumes/orphans", volume_routes::list_orphans_route, Access::read("admin:volumes"))
+        .post("/admin/volumes/orphans/release", volume_routes::release_orphans_route, Access::admin("admin:volumes"))
+        .put("/admin/volumes/orphans", volume_routes::put_reserved_name_route, Access::admin("admin:volumes"))
+        .delete("/admin/volumes/orphans", volume_routes::delete_reserved_name_route, Access::admin("admin:volumes"))
         .put("/admin/volumes/:name", volume_routes::put_volume_route, Access::admin("admin:volumes"))
         .get("/admin/volumes/:name", volume_routes::get_volume_route, Access::read("admin:volumes"))
         .delete("/admin/volumes/:name", volume_routes::delete_volume_route, Access::admin("admin:volumes"))
@@ -732,6 +771,8 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/conversations/:id", conversation_routes::get_conversation_route, Access::read("admin:conversations"))
         .delete("/admin/conversations/:id", conversation_routes::delete_conversation_route, Access::admin("admin:conversations"))
         .put("/admin/conversations/:id/owner", conversation_routes::set_conversation_owner_route, Access::admin("admin:conversations"))
+        .put("/admin/conversations/:id/hold", conversation_routes::set_conversation_hold_route, Access::admin("admin:conversations"))
+        .get("/admin/retention/conversations/preview", retention_routes::preview_conversations_route, Access::read("admin:conversations"))
         .get("/admin/agent-profiles", agent_routes::list_agent_profiles_route, Access::read("admin:agent_profiles"))
         .put("/admin/agent-profiles/:name", agent_routes::put_agent_profile_route, Access::admin("admin:agent_profiles"))
         .get("/admin/agent-profiles/:name", agent_routes::get_agent_profile_route, Access::read("admin:agent_profiles"))

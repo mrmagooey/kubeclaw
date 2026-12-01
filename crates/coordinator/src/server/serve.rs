@@ -155,7 +155,11 @@ pub async fn serve(
     // Spec 5.2: users store keys by chatting. The command is consumed regardless (P1); this enables storing.
     let service = ChannelServiceImpl::new(wiring.registry.clone(), deps.clone(), wiring.sink.clone()).with_secret_chat(Arc::new(
         crate::secrets::chat::SecretChat::new(secret_writer.clone()),
-    ));
+    ))
+    .with_self_erase(crate::self_erase::SelfErase {
+        writer: secret_writer.clone(),
+        enabled: config.self_erase,
+    });
 
     // Turn resume spec 7, in this exact order. (1) The gate the scheduler (and with it `task_tick`) waits on.
     let phase1_gate = crate::turn::durable::Phase1Gate::new();

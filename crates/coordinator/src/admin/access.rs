@@ -441,6 +441,7 @@ mod tests {
             ("mod.rs", ".merge(approval_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
+            ("mod.rs", ".merge(audit_export::stream_routes())", 1),
             ("mod.rs", ".merge(streams)", 1),
             ("mod.rs", ".merge(crate::net::healthz_router())", 1),
             ("mod.rs", ".route_layer(layer())", 2),

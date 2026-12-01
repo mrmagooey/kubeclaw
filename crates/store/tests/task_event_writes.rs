@@ -243,7 +243,7 @@ async fn no_cancel_path_writes_an_event_and_a_completion_afterwards_still_does()
     // 6 principal erase cancels running tasks
     mk(&w.pool, carol, "capability", "echo", "c-erase", "c1").await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(carol.0).execute(&w.pool).await.unwrap();
-    let c = erase_principal_rows(&w.pool, carol.0, admin).await.unwrap();
+    let c = erase_principal_rows(&w.pool, carol.0, admin, "admin").await.unwrap();
     assert_eq!(c.tasks_cancelled, 1);
     // 7 conversation delete trigger / erase
     mk(&w.pool, dave, "capability", "echo", "c-conv", "c2").await;
@@ -272,7 +272,7 @@ async fn principal_erase_deletes_the_undelivered_events_and_keeps_delivered_ones
     }
     sqlx::query("UPDATE task_event_outbox SET delivered_at = now(), result_text = NULL WHERE task_id = $1").bind(a1.0).execute(&w.pool).await.unwrap();
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.alice.0).execute(&w.pool).await.unwrap();
-    let c = erase_principal_rows(&w.pool, w.alice.0, admin).await.unwrap();
+    let c = erase_principal_rows(&w.pool, w.alice.0, admin, "admin").await.unwrap();
     assert_eq!(c.task_events_removed, 1, "only alice's undelivered row");
     let left = outbox(&w.pool).await;
     let mut left_tasks: Vec<Uuid> = left.iter().map(|r| r.1).collect();
@@ -284,7 +284,7 @@ async fn principal_erase_deletes_the_undelivered_events_and_keeps_delivered_ones
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task_event_outbox WHERE principal = $1 AND result_text IS NOT NULL").bind(w.alice.0).fetch_one(&w.pool).await.unwrap();
     assert_eq!(n, 0);
     // idempotent re-run
-    let again = erase_principal_rows(&w.pool, w.alice.0, admin).await.unwrap();
+    let again = erase_principal_rows(&w.pool, w.alice.0, admin, "admin").await.unwrap();
     assert_eq!(again.task_events_removed, 0);
 }
 

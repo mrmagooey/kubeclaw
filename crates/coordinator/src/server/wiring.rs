@@ -522,6 +522,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)
         .with_volume_max_mib(config.volume_max_mib)
+        .with_conversation_retention_days(config.retention_conversation_days)
         .with_member_source(Arc::new(crate::activity::roster::RosterMembers::new(
             pool.clone(),
             config.roster_max_age,

@@ -125,6 +125,21 @@ fn the_table_has_no_duplicates_and_includes_the_v1_routes() {
     assert_eq!(public[0].path, "/authenticate");
 }
 
+/// The audit export and the post-restore orphan routes (docs/specs/2026-12-01-v2-data-governance.md 7.1, 9.4) are in the table with their grants.
+#[test]
+fn the_data_governance_routes_carry_their_grants() {
+    use kubeclaw_policy::Verb;
+    let table = route_table();
+    for (m, p, resource, verb) in [
+        ("GET", "/admin/audit/authz/export", "admin:audit", Verb::Read),
+        ("GET", "/admin/volumes/orphans", "admin:volumes", Verb::Read),
+        ("POST", "/admin/volumes/orphans/release", "admin:volumes", Verb::Admin),
+    ] {
+        let s = table.iter().find(|s| s.method.as_str() == m && s.path == p).unwrap_or_else(|| panic!("table lacks {m} {p}"));
+        assert_eq!(s.access, Access::Grant { resource, verb }, "{m} {p}");
+    }
+}
+
 #[tokio::test]
 async fn every_non_public_route_answers_401_without_credentials() {
     let w = world().await;

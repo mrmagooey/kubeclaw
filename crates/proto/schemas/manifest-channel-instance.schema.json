@@ -23,6 +23,7 @@
     "verification_namespace": { "type": "string", "minLength": 1 },
     "system_prompt": { "type": "string", "minLength": 1 },
     "group_policy": { "type": "string", "enum": ["dm_only", "members"] },
+    "conversation_retention_days": { "type": "integer", "minimum": 0, "maximum": 3650 },
     "output": {
       "type": "object",
       "additionalProperties": false,

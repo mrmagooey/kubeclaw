@@ -43,7 +43,7 @@ async fn every_filter_alone_and_combined_keeps_its_semantics() {
             .bind(p).bind(res).bind(verdict).bind(t0 + Duration::hours(i))
             .execute(&pool).await.unwrap();
     }
-    let all = list_authz_audit(&pool, None, None, None, None, None, 100).await.unwrap();
+    let all = list_authz_audit(&pool, None, None, None, None, None, None, 100).await.unwrap();
     assert_eq!(all.len(), 12);
     assert!(all.windows(2).all(|w| w[0].id > w[1].id), "newest first");
     assert_eq!(all[0].principal_username.is_some(), true);
@@ -54,43 +54,43 @@ async fn every_filter_alone_and_combined_keeps_its_semantics() {
         all.iter().filter(|r| f(r)).map(|r| r.id).collect()
     };
 
-    let r = list_authz_audit(&pool, Some(u1), None, None, None, None, 100).await.unwrap();
+    let r = list_authz_audit(&pool, Some(u1), None, None, None, None, None, 100).await.unwrap();
     assert_eq!(ids(&r), want(&|x| x.principal == Some(u1)));
     assert_eq!(r.len(), 6);
-    let r = list_authz_audit(&pool, None, Some("deny"), None, None, None, 100).await.unwrap();
+    let r = list_authz_audit(&pool, None, Some("deny"), None, None, None, None, 100).await.unwrap();
     assert_eq!(ids(&r), want(&|x| x.verdict == "deny"));
     assert_eq!(r.len(), 6);
-    let r = list_authz_audit(&pool, None, None, Some("res:a"), None, None, 100).await.unwrap();
+    let r = list_authz_audit(&pool, None, None, Some("res:a"), None, None, None, 100).await.unwrap();
     assert_eq!(ids(&r), want(&|x| x.resource == "res:a"));
     assert_eq!(r.len(), 4);
     let since = t0 + Duration::hours(5);
-    let r = list_authz_audit(&pool, None, None, None, Some(since), None, 100).await.unwrap();
+    let r = list_authz_audit(&pool, None, None, None, Some(since), None, None, 100).await.unwrap();
     assert_eq!(ids(&r), want(&|x| x.created_at >= since));
     assert_eq!(r.len(), 7, "since is inclusive");
     let mid = all[5].id;
-    let r = list_authz_audit(&pool, None, None, None, None, Some(mid), 100).await.unwrap();
+    let r = list_authz_audit(&pool, None, None, None, None, None, Some(mid), 100).await.unwrap();
     assert_eq!(ids(&r), want(&|x| x.id < mid));
     assert_eq!(r.len(), 6, "before_id is exclusive");
 
-    let r = list_authz_audit(&pool, Some(u1), Some("deny"), Some("res:b"), Some(since), Some(mid), 100)
+    let r = list_authz_audit(&pool, Some(u1), Some("deny"), Some("res:b"), Some(since), None, Some(mid), 100)
         .await.unwrap();
     assert_eq!(
         ids(&r),
         want(&|x| x.principal == Some(u1) && x.verdict == "deny" && x.resource == "res:b" && x.created_at >= since && x.id < mid)
     );
-    let r = list_authz_audit(&pool, None, Some("allow"), Some("res:a"), None, None, 100).await.unwrap();
+    let r = list_authz_audit(&pool, None, Some("allow"), Some("res:a"), None, None, None, 100).await.unwrap();
     assert_eq!(ids(&r), want(&|x| x.verdict == "allow" && x.resource == "res:a"));
 
-    let r = list_authz_audit(&pool, None, None, None, None, None, 3).await.unwrap();
+    let r = list_authz_audit(&pool, None, None, None, None, None, None, 3).await.unwrap();
     assert_eq!(ids(&r), ids(&all[..3]), "limit honoured");
 
     // Keyset paging: two pages == one big page, no overlap.
-    let p1 = list_authz_audit(&pool, None, None, None, None, None, 5).await.unwrap();
-    let p2 = list_authz_audit(&pool, None, None, None, None, p1.last().map(|r| r.id), 5).await.unwrap();
+    let p1 = list_authz_audit(&pool, None, None, None, None, None, None, 5).await.unwrap();
+    let p2 = list_authz_audit(&pool, None, None, None, None, None, p1.last().map(|r| r.id), 5).await.unwrap();
     let both: Vec<i64> = ids(&p1).into_iter().chain(ids(&p2)).collect();
     assert_eq!(both, ids(&all[..10]));
     // A value that looks like SQL is bound, not interpolated.
-    let r = list_authz_audit(&pool, None, None, Some("x' OR 'a'='a"), None, None, 100).await.unwrap();
+    let r = list_authz_audit(&pool, None, None, Some("x' OR 'a'='a"), None, None, None, 100).await.unwrap();
     assert!(r.is_empty());
 }
 
@@ -119,7 +119,7 @@ async fn a_generic_plan_for_the_resource_filter_uses_the_index_but_the_old_shape
         .bind(p).execute(&pool).await.unwrap();
     pool.execute("ANALYZE authz_audit").await.unwrap();
 
-    let sql = build_list_authz_audit(None, None, Some("rare"), None, None, 50)
+    let sql = build_list_authz_audit(None, None, Some("rare"), None, None, None, 50)
         .sql()
         .to_string();
     let plan = generic_plan(&pool, &sql, "'rare', 50").await;

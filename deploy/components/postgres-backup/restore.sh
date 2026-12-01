@@ -23,6 +23,10 @@
 # Signals: busybox ash defers a trap until the foreground command returns, so psql runs in the BACKGROUND and the script waits
 # for it. On TERM/INT (activeDeadlineSeconds, pod deletion) the trap kills psql; the server rolls the open transaction back when
 # the connection drops, so the database is unchanged; the script then exits non-zero.
+# Restore marker: after pg_restore succeeded and before COMMIT, the same transaction creates `kubeclaw_restore` if the dump has no such
+# table (a dump older than migration 0094) and inserts one row (restored_at = clock_timestamp(), dump = the file name). A dump that
+# already holds marker rows keeps them; the new row has the greatest id, so the coordinator's orphan-PVC sweep stays held until an
+# operator releases it (`kubeclaw-admin volume orphans release`). Never auto-released; old released_at values are never trusted.
 # Test only (BACKUP_TEST_MODE=1 AND RESTORE_SKIP_PRECHECK=1; the manifests set neither): skip the pre-transaction archive check,
 # so tests can prove the in-transaction check on its own.
 set -eu
@@ -107,6 +111,24 @@ rc=0
     'ALTER SCHEMA public OWNER TO pg_database_owner;' 'GRANT USAGE ON SCHEMA public TO PUBLIC;' \
     "COMMENT ON SCHEMA public IS 'standard public schema';"
   if pg_restore --no-owner -f - "$path"; then
+    # The restore marker (docs/specs/2026-12-01-v2-data-governance.md 9.1): the coordinator holds orphan-PVC deletion while the newest
+    # kubeclaw_restore row is unreleased. The table exists in a dump of a coordinator at migration 0094 or later; for an older dump it
+    # is created here. The statement between the BEGIN/END comments equals migration 0094's (crates/store/tests/restore_marker_ddl.rs).
+    # The dump file name reaches SQL only as the psql variable `dump` (-v), quoted by psql.
+    # pg_restore's output ends with an empty search_path, so the unqualified DDL below needs it set (it is the statement the migration runs).
+    cat <<'SQL'
+SET search_path = public;
+-- BEGIN kubeclaw_restore
+CREATE TABLE IF NOT EXISTS kubeclaw_restore (
+  id          BIGSERIAL PRIMARY KEY,
+  restored_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+  dump        TEXT,
+  released_at TIMESTAMPTZ,
+  released_by UUID
+);
+-- END kubeclaw_restore
+INSERT INTO kubeclaw_restore (restored_at, dump) VALUES (clock_timestamp(), :'dump');
+SQL
     # Checked inside the transaction, before COMMIT: the restored database must be a KubeClaw one.
     printf '%s\n' 'DO $$ BEGIN' \
       "  IF to_regclass('public._sqlx_migrations') IS NULL THEN RAISE EXCEPTION 'the archive did not create public._sqlx_migrations; not a KubeClaw dump'; END IF;" \
@@ -117,7 +139,7 @@ rc=0
     echo "restore: ERROR: pg_restore could not render $file; the transaction is rolled back" >&2
     printf '%s\n' "DO \$\$ BEGIN RAISE EXCEPTION 'pg_restore failed'; END \$\$;"
   fi
-} | psql --no-psqlrc --no-password --set ON_ERROR_STOP=1 --quiet --dbname "$PGDATABASE" > "$out" &
+} | psql --no-psqlrc --no-password --set ON_ERROR_STOP=1 --quiet -v dump="$file" --dbname "$PGDATABASE" > "$out" &
 child=$!
 wait "$child" || rc=$?
 child=

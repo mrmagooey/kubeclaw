@@ -42,6 +42,8 @@ struct Body<'a> {
     required_verb: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     state: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current: Option<u64>,
 }
 
 impl AdminError {
@@ -186,8 +188,14 @@ impl std::fmt::Display for AdminError {
     }
 }
 
-impl IntoResponse for AdminError {
-    fn into_response(self) -> Response {
+impl AdminError {
+    /// The response with a `current` count added to the body (`409 orphans_changed`). A count is not a member of the error itself: the
+    /// error is returned by value in every handler, and its size is ratcheted.
+    pub fn into_response_with_current(self, current: u64) -> Response {
+        self.respond(Some(current))
+    }
+
+    fn respond(self, current: Option<u64>) -> Response {
         let body = Body {
             code: &self.code,
             message: &self.message,
@@ -195,8 +203,15 @@ impl IntoResponse for AdminError {
             required_permission: self.required_permission.as_deref(),
             required_verb: self.required_verb.as_deref(),
             state: self.state.as_deref(),
+            current,
         };
         (self.status, Json(body)).into_response()
+    }
+}
+
+impl IntoResponse for AdminError {
+    fn into_response(self) -> Response {
+        self.respond(None)
     }
 }
 

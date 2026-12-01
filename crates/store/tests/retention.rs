@@ -311,7 +311,7 @@ async fn erase_paths_do_not_set_result_pruned_at() {
     let a = result_task(&w, "t-b", "refused", 40).await;
     let admin = insert_user(&w.pool, "admin", None, "active").await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.user).execute(&w.pool).await.unwrap();
-    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.user, PrincipalId(admin)).await.unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.user, PrincipalId(admin), "admin").await.unwrap();
     assert_eq!(pruned(&w.pool, a).await, (true, false), "principal erase nulls the result without result_pruned_at");
 }
 

@@ -914,7 +914,7 @@ async fn erase_removes_usage_and_user_budgets_and_keeps_the_tombstone() {
     )
     .await
     .unwrap();
-    let c = erase_principal_rows(&pool, victim, PrincipalId(other))
+    let c = erase_principal_rows(&pool, victim, PrincipalId(other), "admin")
         .await
         .unwrap();
     assert_eq!(
@@ -940,7 +940,7 @@ async fn erase_removes_usage_and_user_budgets_and_keeps_the_tombstone() {
         n(r#"SELECT count(*) FROM "user" WHERE username = 'victim' AND status = 'disabled'"#).await,
         1
     );
-    let again = erase_principal_rows(&pool, victim, PrincipalId(other))
+    let again = erase_principal_rows(&pool, victim, PrincipalId(other), "admin")
         .await
         .unwrap();
     assert_eq!(again.usage_rows_removed, 0);

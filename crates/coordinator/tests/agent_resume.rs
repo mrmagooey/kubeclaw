@@ -709,7 +709,7 @@ async fn erasing_the_principal_during_a_live_run_ends_it_fenced() {
     let (jobs_before, completed_before) = (w.a_jobs.received().len(), run_metrics::runs_total("general", "background", "completed"));
     let admin = insert_user(&w.pool, "root").await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.principal.0).execute(&w.pool).await.unwrap();
-    let counts = kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.principal.0, admin).await.unwrap();
+    let counts = kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.principal.0, admin, "admin").await.unwrap();
     assert_eq!(counts.agent_runs_removed, 1);
     gate.notify_one();
     assert_erased_run_wrote_nothing(&w, task, jobs_before, completed_before).await;

@@ -1,0 +1,78 @@
+//! The pending confirmation of a user's self-erasure (docs/specs/2026-12-01-v2-data-governance.md 5, 8.1, 8.3, 8.4): one row per
+//! `(principal, channel instance, conversation_ref)`, created by `/forget-me`, consumed by the confirmation. Holds no content.
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// How long a `/forget-me` stays confirmable.
+pub const CONFIRM_WINDOW_SECS: i64 = 120;
+
+/// Creates the pending row, or refreshes it (a second request restarts the window): `expires_at = now() + ttl_secs`.
+pub async fn upsert(
+    pool: &PgPool,
+    principal: Uuid,
+    instance: &str,
+    conversation_ref: &str,
+    ttl_secs: i64,
+) -> anyhow::Result<()> {
+    sqlx::query(
+        "INSERT INTO self_erase_request (principal, channel_instance_id, conversation_ref, created_at, expires_at) \
+         VALUES ($1, $2, $3, now(), now() + make_interval(secs => $4)) \
+         ON CONFLICT (principal, channel_instance_id, conversation_ref) \
+         DO UPDATE SET created_at = now(), expires_at = now() + make_interval(secs => $4)",
+    )
+    .bind(principal)
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(ttl_secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Whether an UNEXPIRED row exists (the database clock). Does not consume it.
+pub async fn pending(
+    pool: &PgPool,
+    principal: Uuid,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM self_erase_request \
+                        WHERE principal = $1 AND channel_instance_id = $2 AND conversation_ref = $3 AND expires_at > now())",
+    )
+    .bind(principal)
+    .bind(instance)
+    .bind(conversation_ref)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Single use: deletes the unexpired row and returns true; false when there is none (never created, already used, or expired).
+pub async fn consume(
+    pool: &PgPool,
+    principal: Uuid,
+    instance: &str,
+    conversation_ref: &str,
+) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "DELETE FROM self_erase_request WHERE principal = $1 AND channel_instance_id = $2 AND conversation_ref = $3 AND expires_at > now()",
+    )
+    .bind(principal)
+    .bind(instance)
+    .bind(conversation_ref)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n > 0)
+}
+
+/// Deletes expired rows (the hourly pruner); returns how many.
+pub async fn prune(pool: &PgPool) -> anyhow::Result<u64> {
+    Ok(
+        sqlx::query("DELETE FROM self_erase_request WHERE expires_at <= now()")
+            .execute(pool)
+            .await?
+            .rows_affected(),
+    )
+}

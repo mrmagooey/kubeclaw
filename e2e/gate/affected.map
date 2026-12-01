@@ -121,7 +121,7 @@ crates/coordinator/src/turn/warm.rs warm_sandboxes
 crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
 crates/store/src/warm_sandbox.rs warm_sandboxes
 deploy/components/managed-volumes/* managed_volumes install_render
-deploy/components/postgres-backup/* postgres_backup install_render
+deploy/components/postgres-backup/* postgres_backup install_render sweep_hold
 deploy/reference/postgres-restore-job.yaml postgres_backup install_render
 deploy/base/postgres.yaml postgres_backup install_render
 crates/store/src/volume.rs managed_volumes
@@ -198,3 +198,21 @@ crates/coordinator/src/usage.rs usage_budgets
 crates/coordinator/src/admin/usage_routes.rs usage_budgets
 crates/store/src/usage.rs usage_budgets
 crates/store/migrations/0092_usage.sql usage_budgets
+# docs/specs/2026-12-01-v2-data-governance.md: conversation retention, audit export, self-erasure, post-restore sweep hold.
+crates/store/migrations/0094_data_governance.sql @full
+crates/coordinator/src/self_erase.rs self_erase
+crates/coordinator/src/principal_erase.rs self_erase principal_lifecycle user_disable
+crates/store/src/self_erase.rs self_erase
+crates/store/src/principal_erase.rs self_erase principal_lifecycle user_disable
+crates/coordinator/src/channel/inbound_prep.rs self_erase
+crates/coordinator/src/channel/mod.rs self_erase
+crates/coordinator/src/admin/audit_export.rs audit_export
+crates/coordinator/src/admin/audit_routes.rs audit_export audit_admin
+crates/store/src/audit.rs audit_export audit_admin
+crates/store/src/volume.rs sweep_hold
+crates/coordinator/src/admin/volume_routes.rs sweep_hold
+crates/coordinator/src/task/volume_sweep.rs sweep_hold
+crates/coordinator/src/turn/volume.rs sweep_hold
+crates/coordinator/src/retention.rs self_erase
+crates/store/src/retention.rs self_erase
+crates/store/src/conversation.rs self_erase

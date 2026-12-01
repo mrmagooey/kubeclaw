@@ -119,6 +119,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
     /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
     pub parked_approval_notices: bool,
+    /// `KUBECLAW_SELF_ERASE` (`true|false`, default `false`, docs/specs/2026-12-01-v2-data-governance.md 10): enables `/forget-me`, the channel command
+    /// with which a user erases their own account data.
+    pub self_erase: bool,
     /// `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (`true|false`, default `false`, A3): whether the notice shows the canonical arguments and
     /// accepts `/approve CODE`.
     pub approval_notice_arguments: bool,
@@ -196,6 +199,10 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (default 400; 0 = keep forever; else `32..=3650`, so a whole month's budget is never cut):
     /// `llm_usage_daily` rollup rows older than this are deleted.
     pub retention_usage_daily_days: u32,
+    /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (default 0 = keep; else `1..=3650`): the deployment default idle age after which a
+    /// conversation is erased as a whole; a channel instance's `conversation_retention_days` overrides it
+    /// (docs/specs/2026-12-01-v2-data-governance.md D4).
+    pub retention_conversation_days: u32,
     /// `KUBECLAW_MODEL_PRICES` (unset or empty = no prices): USD per million tokens by model id, parsed strictly
     /// (`crate::usage::ModelPrices::parse`). A model without a price is recorded with a NULL cost.
     pub model_prices: crate::usage::ModelPrices,
@@ -337,6 +344,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("tool_output_max_bytes", &self.tool_output_max_bytes)
             .field("tool_output_scan_budget", &self.tool_output_scan_budget)
             .field("parked_approval_notices", &self.parked_approval_notices)
+            .field("self_erase", &self.self_erase)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
             .field("sandbox_warm", &self.sandbox_warm)
@@ -359,6 +367,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_turn_days", &self.retention_turn_days)
             .field("retention_usage_days", &self.retention_usage_days)
             .field("retention_usage_daily_days", &self.retention_usage_daily_days)
+            .field("retention_conversation_days", &self.retention_conversation_days)
             .field("model_prices", &self.model_prices)
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("turn_max_resumes", &self.turn_max_resumes)
@@ -581,6 +590,7 @@ impl CoordinatorConfig {
         let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", std::env::var_os("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
         let retention_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", std::env::var_os("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
         let retention_usage_daily_days = parse_retention_usage_daily_days(std::env::var_os("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
+        let retention_conversation_days = parse_retention_days("KUBECLAW_RETENTION_CONVERSATION_DAYS", std::env::var_os("KUBECLAW_RETENTION_CONVERSATION_DAYS").as_deref(), 0, 1, 3650)?;
         let model_prices = parse_model_prices(std::env::var_os("KUBECLAW_MODEL_PRICES").as_deref())?;
         let turn_recovery_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", std::env::var_os("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS").as_deref(), 900, 0, 86400)?;
         let turn_max_resumes = parse_bounded_seconds("KUBECLAW_TURN_MAX_RESUMES", std::env::var_os("KUBECLAW_TURN_MAX_RESUMES").as_deref(), 3, 0, 10)? as u32;
@@ -619,6 +629,7 @@ impl CoordinatorConfig {
         let tool_output_max_bytes = parse_tool_output_max_bytes(std::env::var_os("KUBECLAW_TOOL_OUTPUT_MAX_BYTES").as_deref())?;
         let tool_output_scan_budget =
             parse_tool_output_scan_budget(std::env::var_os("KUBECLAW_TOOL_OUTPUT_SCAN_BUDGET_MS").as_deref())?;
+        let self_erase = parse_true_false("KUBECLAW_SELF_ERASE", std::env::var_os("KUBECLAW_SELF_ERASE").as_deref(), false)?;
         let parked_approval_notices =
             parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
@@ -704,6 +715,7 @@ impl CoordinatorConfig {
             tool_output_max_bytes,
             tool_output_scan_budget,
             parked_approval_notices,
+            self_erase,
             approval_notice_arguments,
             sandbox_exec,
             sandbox_warm,
@@ -733,6 +745,7 @@ impl CoordinatorConfig {
             retention_turn_days,
             retention_usage_days,
             retention_usage_daily_days,
+            retention_conversation_days,
             model_prices,
             turn_recovery_max_age_secs,
             turn_max_resumes,
@@ -1408,6 +1421,7 @@ mod tests {
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
         "KUBECLAW_PARKED_APPROVAL_NOTICES",
+        "KUBECLAW_SELF_ERASE",
         "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS",
         "KUBECLAW_SANDBOX_EXEC",
         "KUBECLAW_SANDBOX_WARM",
@@ -1430,6 +1444,7 @@ mod tests {
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
+        "KUBECLAW_RETENTION_CONVERSATION_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
@@ -1751,6 +1766,7 @@ mod tests {
             tool_output_max_bytes: DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             tool_output_scan_budget: DEFAULT_TOOL_OUTPUT_SCAN_BUDGET,
             parked_approval_notices: true,
+            self_erase: false,
             approval_notice_arguments: false,
             sandbox_exec: false,
             sandbox_warm: false,
@@ -1780,6 +1796,7 @@ mod tests {
             retention_turn_days: 30,
             retention_usage_days: 90,
             retention_usage_daily_days: 400,
+            retention_conversation_days: 0,
             model_prices: Default::default(),
             turn_recovery_max_age_secs: 900,
             turn_max_resumes: 3,
@@ -1858,13 +1875,14 @@ mod tests {
             ("KUBECLAW_RETENTION_TURN_DAYS", "55"),
             ("KUBECLAW_RETENTION_USAGE_DAYS", "66"),
             ("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "77"),
+            ("KUBECLAW_RETENTION_CONVERSATION_DAYS", "88"),
         ] {
             std::env::set_var(var, v);
         }
         let c = CoordinatorConfig::from_env().unwrap();
         let s = crate::retention::RetentionSettings::from_config(&c);
         // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
-        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77 });
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88 });
         clear_all();
     }
 
@@ -2560,6 +2578,7 @@ mod tests {
             ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
+            ("KUBECLAW_RETENTION_CONVERSATION_DAYS", 0, 1, 3650),
         ] {
             assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
             assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");
@@ -2803,6 +2822,7 @@ mod tests {
         }
         let c = CoordinatorConfig::from_env().unwrap();
         assert!(c.parked_approval_notices && !c.approval_notice_arguments && c.approval_ui_url.is_none() && !c.sandbox_exec, "defaults");
+        assert!(!c.self_erase, "KUBECLAW_SELF_ERASE defaults to false");
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "true");
         assert!(CoordinatorConfig::from_env().unwrap().sandbox_exec);
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "yes");
@@ -2873,6 +2893,11 @@ mod tests {
         for var in ["KUBECLAW_VOLUME_PER_PRINCIPAL", "KUBECLAW_VOLUME_TOTAL", "KUBECLAW_VOLUME_MAX_MIB", "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB"] {
             std::env::remove_var(var);
         }
+        std::env::set_var("KUBECLAW_SELF_ERASE", "true");
+        assert!(CoordinatorConfig::from_env().unwrap().self_erase);
+        std::env::set_var("KUBECLAW_SELF_ERASE", "yes");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SELF_ERASE"));
+        std::env::remove_var("KUBECLAW_SELF_ERASE");
         std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");
         std::env::set_var("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "true");
         std::env::set_var("KUBECLAW_APPROVAL_UI_URL", "https://ui.example.com/x");

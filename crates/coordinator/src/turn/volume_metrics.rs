@@ -9,6 +9,7 @@ static DELETED: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeM
 static BUSY: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static DELETE_FAILURES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static ACTIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ORPHAN_SWEEP_HELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The `reason` label values of `kubeclaw_volume_deleted_total`; anything else (`unprovisioned`, `create_failed`) counts as `other`.
 const DELETE_REASONS: [&str; 4] = ["idle", "erased", "operator", "orphan"];
@@ -56,6 +57,15 @@ pub fn record_delete_failure(class: &str) {
 /// `kubeclaw_volume_active`: the live (non-erasing) rows the last sweep saw.
 pub fn set_active(n: u64) {
     ACTIVE.store(n, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// `kubeclaw_volume_orphan_sweep_held`: 1 while sweep step (d) is held after a restore (spec 9.3), else 0.
+pub fn set_orphan_sweep_held(held: bool) {
+    ORPHAN_SWEEP_HELD.store(u64::from(held), std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn orphan_sweep_held() -> bool {
+    ORPHAN_SWEEP_HELD.load(std::sync::atomic::Ordering::SeqCst) == 1
 }
 
 pub fn created(class: &str) -> u64 {
@@ -145,5 +155,15 @@ pub fn render() -> String {
         "gauge",
     );
     out.push_str(&format!("kubeclaw_volume_active {}\n", active()));
+    family(
+        &mut out,
+        "kubeclaw_volume_orphan_sweep_held",
+        "1 while orphan PVC deletion is held after a restore (release it with kubeclaw-admin volume orphans release), else 0.",
+        "gauge",
+    );
+    out.push_str(&format!(
+        "kubeclaw_volume_orphan_sweep_held {}\n",
+        u64::from(orphan_sweep_held())
+    ));
     out
 }

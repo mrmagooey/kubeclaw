@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
-use kubeclaw_store::conversation::{self, OwnerFilter, SetOwner};
+use kubeclaw_store::conversation::{self, OwnerFilter, SetHold, SetOwner};
 use serde::Deserialize;
 
 use super::error::AdminError;
@@ -94,6 +94,7 @@ fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Valu
         "ref": r.conversation_ref,
         "owner": r.owner_username,
         "created_at": r.created_at.to_rfc3339(),
+        "retention_hold": r.retention_hold,
     })
 }
 
@@ -142,6 +143,33 @@ pub async fn delete_conversation_route(
             Ok(StatusCode::NO_CONTENT)
         }
         None => Err(not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetHoldBody {
+    hold: bool,
+}
+
+/// `PUT /admin/conversations/:id/hold` `{"hold": bool}` (docs/specs/2026-12-01-v2-data-governance.md 6.4): sets the retention hold.
+/// Idempotent; one audit row per change (written by the store in the same transaction).
+#[allow(clippy::result_large_err)]
+pub async fn set_conversation_hold_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    Path(id): Path<String>,
+    AdminJson(body): AdminJson<SetHoldBody>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let id = parse_id(&id)?;
+    match conversation::set_hold(&state.pool, id, body.hold, principal).await.map_err(internal)? {
+        SetHold::NotFound => Err(AdminError::not_found(format!("no conversation `{id}`")).with_field("id")),
+        outcome => {
+            if outcome == SetHold::Changed {
+                tracing::info!(admin = %principal.0, conversation_id = %id, hold = body.hold, "admin conversation retention hold changed");
+            }
+            Ok(Json(serde_json::json!({ "id": id.to_string(), "retention_hold": body.hold })))
+        }
     }
 }
 

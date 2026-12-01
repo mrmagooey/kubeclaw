@@ -23,6 +23,7 @@ async fn a_gateway_refusal_is_a_deny_row_with_via_and_is_listable() {
         Some("llm:messages"),
         None,
         None,
+        None,
         10,
     )
     .await
@@ -35,7 +36,7 @@ async fn a_gateway_refusal_is_a_deny_row_with_via_and_is_listable() {
     // Positive control: a plain pre-existing-style row lists with via = None.
     sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) VALUES ($1, 'invoke', 'tool:x', 'allow', 'r')")
         .bind(id).execute(&pool).await.unwrap();
-    let plain = list_authz_audit(&pool, Some(id), Some("allow"), None, None, None, 10)
+    let plain = list_authz_audit(&pool, Some(id), Some("allow"), None, None, None, None, 10)
         .await
         .unwrap();
     assert_eq!(plain[0].via, None);

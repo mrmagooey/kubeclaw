@@ -411,6 +411,19 @@ fn accepts_a_channel_instance_system_prompt_and_rejects_an_empty_or_non_string_o
     assert!(validate(SchemaKind::ManifestChannelInstance, &non_string).is_err());
 }
 
+/// Data governance spec 6.1: `conversation_retention_days` is an optional integer in `0..=3650`.
+#[test]
+fn accepts_a_channel_instance_conversation_retention_days_in_range_only() {
+    for n in [0, 1, 3650] {
+        let ok = json!({"id":"http-r","type":"http","conversation_retention_days":n});
+        assert!(validate(SchemaKind::ManifestChannelInstance, &ok).is_ok(), "{n}");
+    }
+    for bad in [json!(-1), json!(3651), json!("30"), json!(1.5), json!(null)] {
+        let v = json!({"id":"http-r","type":"http","conversation_retention_days":bad});
+        assert!(validate(SchemaKind::ManifestChannelInstance, &v).is_err(), "{bad}");
+    }
+}
+
 /// `group_policy` is an optional enum of `dm_only` | `members`.
 #[test]
 fn channel_instance_group_policy_accepts_only_the_two_values() {

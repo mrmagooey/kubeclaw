@@ -178,6 +178,31 @@ enum Command {
     Approval(ApprovalArgs),
     /// List, erase or bind conversations (#51/#52). Requires admin:conversations.
     Conversation(ConversationArgs),
+    /// Preview what conversation retention would erase. Requires `read admin:conversations`.
+    Retention(RetentionArgs),
+}
+
+#[derive(Args)]
+struct RetentionArgs {
+    #[command(subcommand)]
+    action: RetentionAction,
+}
+
+#[derive(Subcommand)]
+enum RetentionAction {
+    /// Count the conversations idle past their retention age (an upper bound of what the next pass erases) and print the JSON:
+    /// `total`, `held`, `would_delete`, `oldest_last_activity`, `newest_last_activity`. Without `--days` the effective policy
+    /// applies (per-instance override, else `KUBECLAW_RETENTION_CONVERSATION_DAYS`); with it, a uniform hypothetical age.
+    Conversations {
+        /// Hypothetical idle age in days for every conversation in scope (`1..=3650`), ignoring per-instance overrides.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Only this channel instance.
+        #[arg(long)]
+        channel_instance: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -273,6 +298,35 @@ enum VolumeAction {
     Delete(VolumeNameArgs),
     /// List a class's instances (per-principal or per-conversation volumes), or mark one or all of them for deletion.
     Instances(VolumeInstancesArgs),
+    /// The post-restore hold on orphan PVC deletion (docs/specs/2026-12-01-v2-data-governance.md 9): list the orphan candidates and the hold,
+    /// or release the hold.
+    Orphans(VolumeOrphansArgs),
+}
+
+#[derive(Args)]
+struct VolumeOrphansArgs {
+    #[command(subcommand)]
+    action: VolumeOrphansAction,
+}
+
+#[derive(Subcommand)]
+enum VolumeOrphansAction {
+    /// Print the hold state and the orphan PVC candidates (name, volume id, class, size, age) the sweep would delete once released.
+    List(VolumeListArgs),
+    /// Release the hold after reviewing the list. `--expected-orphans` must equal the number the list shows now, or nothing is released.
+    Release(VolumeOrphansReleaseArgs),
+}
+
+#[derive(Args)]
+struct VolumeOrphansReleaseArgs {
+    /// The orphan count you reviewed (`volume orphans list`).
+    #[arg(long, alias = "expected")]
+    expected_orphans: u64,
+    /// Optional: the `names_sha256` the list printed. When given, nothing is released unless the current orphan names hash to it.
+    #[arg(long)]
+    expected_names_sha256: Option<String>,
+    #[command(flatten)]
+    token: TokenArg,
 }
 
 #[derive(Args)]
@@ -1546,6 +1600,18 @@ enum ConversationAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Exempt a conversation from retention erasure (idempotent). Requires `admin admin:conversations`.
+    Hold {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a conversation's retention hold (idempotent). Requires `admin admin:conversations`.
+    Unhold {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 /// The `conversation ls` query string (no leading `?`); `--unowned` is `owner=none`.
@@ -1576,7 +1642,8 @@ fn conversation_ls_query(
     parts.join("&")
 }
 
-/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`.
+/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`, plus a final `held` column when the conversation
+/// is exempt from retention.
 fn render_conversation_rows(items: &serde_json::Value) -> String {
     // Adapter-supplied text: drop control characters (same scheme as `server_error`) so it cannot
     // break the columns or inject terminal escapes.
@@ -1594,12 +1661,13 @@ fn render_conversation_rows(items: &serde_json::Value) -> String {
         .iter()
         .map(|c| {
             format!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}{}",
                 field(c, "id"),
                 field(c, "instance"),
                 field(c, "ref"),
                 field(c, "owner"),
-                field(c, "created_at")
+                field(c, "created_at"),
+                if c["retention_hold"].as_bool() == Some(true) { "\theld" } else { "" }
             )
         })
         .collect::<Vec<_>>()
@@ -1630,6 +1698,34 @@ enum AuditAction {
         /// RFC3339 timestamp; only rows at or after this instant.
         #[arg(long)]
         since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Stream the authorization audit log as NDJSON on stdout, oldest first (docs/specs/2026-12-01-v2-data-governance.md 7). Rows younger
+    /// than five seconds are left for the next pull: resume with `--after-id <last id>`. Prints `exported <n> rows, last id <id>` on
+    /// stderr when the stream ended cleanly; a broken stream exits non-zero without that line.
+    Export {
+        /// Filter to one principal by username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// "allow" or "deny".
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Exact resource string match.
+        #[arg(long)]
+        resource: Option<String>,
+        /// RFC3339 timestamp; only rows at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only rows with a greater id (the last id of the previous pull).
+        #[arg(long)]
+        after_id: Option<u64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -2747,6 +2843,43 @@ fn rbac_error_message(status: reqwest::StatusCode, body: &str) -> String {
     }
 }
 
+/// Counts the rows of an NDJSON audit export as it streams past, and remembers the last id (the `--after-id` of the next pull).
+#[derive(Default)]
+struct ExportTally {
+    rows: u64,
+    last_id: Option<i64>,
+    /// The bytes of the line still being received.
+    partial: Vec<u8>,
+}
+
+impl ExportTally {
+    fn feed(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.partial.extend_from_slice(part);
+            if part.last() != Some(&b'\n') {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.partial) {
+                self.rows += 1;
+                self.last_id = v["id"].as_i64().or(self.last_id);
+            }
+            self.partial.clear();
+        }
+    }
+
+    /// No row was left half-received.
+    fn is_complete(&self) -> bool {
+        self.partial.is_empty()
+    }
+
+    fn summary(&self) -> String {
+        match self.last_id {
+            Some(id) => format!("exported {} rows, last id {id}", self.rows),
+            None => format!("exported {} rows, last id -", self.rows),
+        }
+    }
+}
+
 fn read_password_stdin() -> anyhow::Result<String> {
     let mut buf = String::new();
     std::io::stdin().read_to_string(&mut buf)?;
@@ -3044,6 +3177,36 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Volume(VolumeArgs { action }) => match action {
+            VolumeAction::Orphans(VolumeOrphansArgs { action }) => match action {
+                VolumeOrphansAction::List(VolumeListArgs { token: TokenArg { token } }) => {
+                    let resp = client.get(admin_url(&cli.url, &["volumes", "orphans"])?).bearer_auth(&token).send().await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, None));
+                    }
+                    let parsed: serde_json::Value = serde_json::from_str(&response_body).context("parsing the orphan list response")?;
+                    println!("{}", render_manifest_json(&parsed));
+                }
+                VolumeOrphansAction::Release(VolumeOrphansReleaseArgs { expected_orphans, expected_names_sha256, token: TokenArg { token } }) => {
+                    let mut release_body = serde_json::json!({ "expected_orphans": expected_orphans });
+                    if let Some(h) = expected_names_sha256 {
+                        release_body["expected_names_sha256"] = serde_json::Value::String(h);
+                    }
+                    let resp = client
+                        .post(admin_url(&cli.url, &["volumes", "orphans", "release"])?)
+                        .bearer_auth(&token)
+                        .json(&release_body)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, None));
+                    }
+                    println!("{}", response_body.trim());
+                }
+            },
             VolumeAction::Put(VolumePutArgs { file, token: TokenArg { token } }) => {
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("reading volume class file {}", file.display()))?;
@@ -4384,6 +4547,7 @@ async fn run() -> anyhow::Result<()> {
                 verdict,
                 resource,
                 since,
+                until,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["audit", "authz"])?;
@@ -4401,9 +4565,52 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(s) = &since {
                         q.append_pair("since", s);
                     }
+                    if let Some(u) = &until {
+                        q.append_pair("until", u);
+                    }
                 }
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
+            }
+            AuditAction::Export { user, verdict, resource, since, until, after_id, token: TokenArg { token } } => {
+                let mut url = admin_url(&cli.url, &["audit", "authz", "export"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("user", &user), ("verdict", &verdict), ("resource", &resource), ("since", &since), ("until", &until)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                    if let Some(n) = after_id {
+                        q.append_pair("after_id", &n.to_string());
+                    }
+                }
+                // An export has no overall deadline (it runs as long as the log is long); only connecting is bounded.
+                let mut builder = reqwest::Client::builder().connect_timeout(REQUEST_TIMEOUT);
+                if let Some(path) = &cli.ca_file {
+                    let pem = std::fs::read(path).with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
+                    builder = builder.add_root_certificate(
+                        reqwest::Certificate::from_pem(&pem).with_context(|| format!("{} is not a PEM certificate", path.display()))?,
+                    );
+                }
+                let stream_client = builder.build().context("building the HTTP client")?;
+                let resp = stream_client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let mut tally = ExportTally::default();
+                let mut out = std::io::stdout().lock();
+                let mut body = resp.bytes_stream();
+                while let Some(chunk) = futures::StreamExt::next(&mut body).await {
+                    let chunk = chunk.context("the audit export stream broke; resume with --after-id")?;
+                    tally.feed(&chunk);
+                    std::io::Write::write_all(&mut out, &chunk)?;
+                }
+                std::io::Write::flush(&mut out)?;
+                anyhow::ensure!(tally.is_complete(), "the audit export ended in the middle of a row; resume with --after-id");
+                eprintln!("{}", tally.summary());
             }
         },
         Command::ApiKey(ApiKeyArgs { action }) => match action {
@@ -4782,9 +4989,39 @@ async fn run() -> anyhow::Result<()> {
                 }
                 println!("conversation {id} is now owned by {username}");
             }
+            ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, true, &token).await?,
+            ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, false, &token).await?,
+        },
+        Command::Retention(RetentionArgs { action }) => match action {
+            RetentionAction::Conversations { days, channel_instance, token: TokenArg { token } } => {
+                let days = days.map(|d| d.to_string());
+                let url = with_query(
+                    admin_url(&cli.url, &["retention", "conversations", "preview"])?,
+                    &[("days", &days), ("channel_instance", &channel_instance)],
+                );
+                let body = get_json(&client, url, &token).await?;
+                println!("{}", render_manifest_json(&body));
+            }
         },
     }
 
+    Ok(())
+}
+
+/// `conversation hold|unhold`: `PUT /admin/conversations/:id/hold`.
+async fn set_hold(client: &reqwest::Client, base: &str, id: &str, hold: bool, token: &str) -> anyhow::Result<()> {
+    let resp = client
+        .put(admin_url(base, &["conversations", id, "hold"])?)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "hold": hold }))
+        .send()
+        .await?;
+    let st = resp.status();
+    if !st.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(rbac_error_message(st, &body));
+    }
+    println!("conversation {id} retention hold: {}", if hold { "on" } else { "off" });
     Ok(())
 }
 
@@ -6243,6 +6480,31 @@ mod tests {
     }
 
     #[test]
+    fn conversation_rows_mark_a_held_conversation() {
+        let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":true},
+                                       {"id":"j","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":false}]);
+        assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt\theld\nj\tweb\tr\t-\tt");
+    }
+
+    #[test]
+    fn conversation_hold_unhold_and_retention_conversations_parse() {
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        let ok = |a: &[&str]| {
+            let mut v = vec!["kubeclaw-admin", "--url", "http://x"];
+            v.extend(a);
+            v.extend(["--token", "t"]);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["conversation", "hold", id]) && ok(&["conversation", "unhold", id]));
+        assert!(!ok(&["conversation", "hold"]));
+        assert!(ok(&["retention", "conversations"]));
+        assert!(ok(&["retention", "conversations", "--days", "30", "--channel-instance", "web"]));
+        assert!(!ok(&["retention", "conversations", "--days", "abc"]));
+        assert!(!ok(&["retention", "conversations", "--days", "-1"]));
+        assert!(!ok(&["retention"]));
+    }
+
+    #[test]
     fn conversation_rows_strip_control_characters_from_adapter_text() {
         let items = serde_json::json!([{"id":"i","instance":"web","ref":"a\tb\nc\u{1b}[31mx","owner":"o\r","created_at":"t"}]);
         let out = render_conversation_rows(&items);
@@ -6853,5 +7115,40 @@ mod tests {
         let out = render_usage_report(&report);
         assert!(out.starts_with("2026-12-01 to 2026-12-02\nUSER"), "{out}");
         assert!(out.contains("alice") && out.contains("$0.01"), "{out}");
+    }
+    #[test]
+    fn audit_export_and_volume_orphans_parse() {
+        let base = ["kubeclaw-admin", "--url", "http://x"];
+        let parse = |tail: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend(tail);
+            Cli::try_parse_from(a).is_ok()
+        };
+        assert!(parse(&["audit", "export", "--token", "t"]));
+        assert!(parse(&[
+            "audit", "export", "--user", "u", "--verdict", "deny", "--resource", "tool:x", "--since", "2026-01-01T00:00:00Z",
+            "--until", "2026-02-01T00:00:00Z", "--after-id", "42", "--token", "t"
+        ]));
+        assert!(!parse(&["audit", "export", "--after-id", "x", "--token", "t"]));
+        assert!(parse(&["audit", "authz", "--until", "2026-02-01T00:00:00Z", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "list", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "release", "--expected-orphans", "3", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "release", "--expected", "0", "--token", "t"]));
+        assert!(!parse(&["volume", "orphans", "release", "--token", "t"]));
+        assert!(!parse(&["volume", "orphans", "release", "--expected-orphans", "-1", "--token", "t"]));
+    }
+
+    #[test]
+    fn export_tally_counts_rows_across_chunk_boundaries_and_detects_a_cut_row() {
+        let mut t = ExportTally::default();
+        t.feed(b"{\"id\":1}\n{\"id\"");
+        assert!(!t.is_complete());
+        t.feed(b":2}\n{\"id\":7}\n");
+        assert!(t.is_complete());
+        assert_eq!(t.summary(), "exported 3 rows, last id 7");
+        assert_eq!(ExportTally::default().summary(), "exported 0 rows, last id -");
+        let mut cut = ExportTally::default();
+        cut.feed(b"{\"id\":1}\n{\"id\":2");
+        assert!(!cut.is_complete());
     }
 }
