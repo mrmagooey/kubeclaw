@@ -1004,7 +1004,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
   | `duplicate_delivery` | this message is a replay of one already handled (a replay the coordinator dropped, or a queued message that turned out to be one) | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
-  | `coordinator_restarted` | the coordinator restarted while this turn was running (it may have partly completed: tools may have run) or while the message was queued for longer than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, so it was not run; the message is user-safe ("send it again if needed"). Not retried by the coordinator | yes |
+  | `coordinator_restarted` | the coordinator restarted while this turn was running and the turn could not be resumed (too old, resumes exhausted, a re-admission check refused it, a covered turn, resume disabled with `KUBECLAW_TURN_MAX_RESUMES=0`, or a resumed turn refused at entry; it may have partly completed: tools may have run), or while the message was queued for longer than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` so it was not run; the message is user-safe ("send it again if needed"). A turn that CAN be resumed is not ended with this code: it is continued under its own `turn_id` (section 10, "After a coordinator restart"). Not retried by the coordinator | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
   | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
@@ -1152,7 +1152,7 @@ messages with the same keys: a message that had not been admitted runs (at-least
 whose key was recorded is answered `duplicate_delivery` (at-most-once per key). Since durable turns (migration `0091`) a recorded key
 has a durable turn behind it, written in the same transaction: a QUEUED message survives a coordinator crash and runs after the restart
 (within `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, default 900 s; an older one ends with `coordinator_restarted` and its key stays recorded, so
-the user sends it again), and a turn that was RUNNING when the coordinator died ends with `coordinator_restarted` instead of never ending.
+the user sends it again), and a turn that was RUNNING when the coordinator died is RESUMED under its original turn id (turn resume, docs/specs/2026-12-01-v2-turn-resume.md; INSTALL, "High availability and restarts") and ends normally; only a turn that cannot be resumed ends with `coordinator_restarted`, instead of never ending.
 The End is for the original turn id (see the next list). A recovered handler panic after a key is
 recorded still leaves the key recorded. On a graceful stop (you half-close the stream) the coordinator waits up to 10 s for your in-flight inbound messages to be
 admitted (their Start or refusal End sent) before it detaches the session; the session stays live meanwhile. How a
@@ -1168,20 +1168,33 @@ replay looks on the wire depends on where the message was, but it is never silen
   next queued message starts.
 - **After a coordinator restart, ids you never bound can arrive.** The coordinator settles its durable turn rows before it serves: an End
   (or a Start and End) can arrive for a `turn_id` that is not bound in the current session, because your session died with the old
-  process: `coordinator_restarted` for a turn that was running, a normal reply for a queued message that was run again, or an End for a
-  schedule or task follow-up that was cut. Treat it like any unsolicited End of its `conversation_ref` (accept an End without its Start,
+  process: the reply of a turn that was running and was resumed, `coordinator_restarted` for a turn that was running and could not be resumed, a normal reply for a queued message that was run again, or an End for a
+  schedule or task follow-up. Treat it like any unsolicited End of its `conversation_ref` (accept an End without its Start,
   section 7; with `acks`, render it as an unsolicited end, as the strict-binding rule says); never fail on it. A queued message that was
   run again keeps its ORIGINAL `turn_id`, so a SECOND Start for a `turn_id` is possible (a Start you saw before the crash and the
   recovered turn's Start): bind it to the same message, do not treat it as a new one. Its Start carries the original `native_message_id` but
   an EMPTY `idempotency_key` (the coordinator keeps only a hash of the key), so correlate by `turn_id` and `native_message_id`. Without
   `acks`, an End for the interrupted turn is buffered in coordinator memory until a session attaches; a second restart before that loses it.
+- **A resumed turn re-emits its Start.** A turn that was running when the coordinator died, and whose input had been committed, is
+  continued from its stored transcript under the SAME `turn_id`: the coordinator sends a Start again (with the original
+  `native_message_id` and an empty `idempotency_key` for a user's message; scheduled and follow-up turns carry no meta), then Chunks and the
+  End. A second Start for a `turn_id` that already rendered Chunks (before your adapter or the coordinator went down) means the turn
+  restarted: reset that turn's render (discard the partial text, start a new message or edit the old one from the start) and render the
+  new Chunks and End. The End's text is only the part produced AFTER the restart: the narration before the crash is not repeated, and tool
+  attachments and links the tools produced before it are not re-attached. Push-style channels (a chat room, Signal) therefore show the
+  reply with no resend by the user. A request/response adapter whose client request ended with the old process receives the End
+  unsolicited, as for any recovered turn (it has no waiting request to answer, so route it by `conversation_ref`): "the user need
+  not send it again" holds only for push-style channels. A turn that cannot be resumed still ends `coordinator_restarted` (a user-safe
+  "send it again if needed" End); a turn can be resumed more than once (`KUBECLAW_TURN_MAX_RESUMES`, default 3), so the Start may
+  repeat.
 
 A message the user explicitly cancelled while queued is recorded and will not run again. A message
 refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued
 message whose session credential was revoked ends `session_revoked` and is not recorded either.
 
 **Deadline.** A turn is limited to `KUBECLAW_TURN_MAX_SECONDS` (default 3600), measured from when
-it starts running (queue time excluded); it then ends with `turn_timed_out`. Work that needs
+it starts running (queue time excluded); it then ends with `turn_timed_out`. After a coordinator restart the deadline restarts at each resume, so a turn
+runs at most `KUBECLAW_TURN_MAX_RESUMES + 1` times (default 4), each up to the limit; a resumed turn's `turn_timed_out` is measured against its current run. Work that needs
 hours is not a turn. The operator sets the limit (INSTALL, "Operating turn control (G5a)"); it applies
 to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to its budget more (10 s by default, up to 120 s per capability).
 

@@ -3,6 +3,12 @@
 Status: approved r3 (auto-develop; coherent at round 3; r1 and r2 concerns applied). Cycle 8 of the 2026-11-29 architectural-review programme (integration branch
 `programme/arch-review`).
 
+> **Superseded in part by `docs/specs/2026-12-01-v2-turn-resume.md`.** T7 (a `running` row always ends `interrupted`), T10 ("the firing is
+> still not re-run") and T11 ("NEVER re-runs them") are narrowed there: a running row with a valid resume record and within bounds is
+> continued under its own turn id after a restart; every other row keeps the behaviour below. Startup recovery now claims every foreign
+> row regardless of its lease, and the scheduler waits for it (T9 and T15 otherwise stand). Statements below that running turns are
+> "never resumed" or "not re-run" describe the behaviour before that spec.
+
 ## 1. Request
 
 User, verbatim: "Deliver all the architectural fixes using auto-develop, then fix all the docs, then sequentially fix the
