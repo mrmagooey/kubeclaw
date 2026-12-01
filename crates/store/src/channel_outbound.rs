@@ -67,6 +67,22 @@ pub async fn enqueue(
     })
 }
 
+/// Whether `(instance, turn_id)` has a `channel_outbound` row in any state: the turn's End was stored (an acked End is deleted, so a
+/// `false` does not prove it was never sent).
+pub async fn exists_for_turn(
+    db: impl PgExecutor<'_>,
+    instance: &str,
+    turn_id: &str,
+) -> anyhow::Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM channel_outbound WHERE channel_instance_id = $1 AND turn_id = $2)",
+    )
+    .bind(instance)
+    .bind(turn_id)
+    .fetch_one(db)
+    .await?)
+}
+
 /// The instance's pending rows in `id` order.
 pub async fn pending_for_instance(
     db: impl PgExecutor<'_>,

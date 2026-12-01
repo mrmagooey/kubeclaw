@@ -172,6 +172,17 @@ pub(super) fn dangling_texts(
         .collect()
 }
 
+/// The cancelled approval rows created at or after `since` (the dangling assistant row's `created_at`).
+pub(super) fn cancelled_since(
+    cancelled: Vec<kubeclaw_store::approval_request::RestartCancelled>,
+    since: chrono::DateTime<chrono::Utc>,
+) -> Vec<kubeclaw_store::approval_request::RestartCancelled> {
+    cancelled
+        .into_iter()
+        .filter(|c| c.created_at >= since)
+        .collect()
+}
+
 /// Closes the turn's own dangling calls (state 3) with the verbatim texts of spec 10.3, one `INSERT .. WHERE NOT EXISTS` each, BEFORE
 /// the body's generic `close_orphan_tool_uses` would write its own text. A failed read or write is `failed`: a `tool_use` left open
 /// would wedge the conversation.
@@ -200,9 +211,14 @@ pub(super) async fn close_dangling(
         kubeclaw_store::approval_request::restart_cancelled_for_turn(&deps.pool, &ctx.turn_id.0)
             .await
             .map_err(|e| fail(&e))?;
-    let inputs: std::collections::HashMap<String, serde_json::Value> = rows
-        .iter()
-        .find(|r| r.id == *assistant_row_id)
+    let assistant = rows.iter().find(|r| r.id == *assistant_row_id);
+    // Only approval rows raised after the dangling assistant row can belong to its calls: a row cancelled by an EARLIER restart of the
+    // same turn (a turn resumed more than once) must not make a later identical call "did not run".
+    let cancelled = match assistant {
+        Some(a) => cancelled_since(cancelled, a.created_at),
+        None => cancelled,
+    };
+    let inputs: std::collections::HashMap<String, serde_json::Value> = assistant
         .and_then(|r| r.content.as_array())
         .into_iter()
         .flatten()
@@ -224,13 +240,51 @@ pub(super) async fn close_dangling(
     Ok(())
 }
 
+/// Whether the End of the turn was already handed to the End path by an earlier process: `turn.end_routed_at` is set, or an `acks`
+/// instance has a stored `channel_outbound` row for it (pending, failed or expired: an acked row is deleted, so a delivered-and-acked End
+/// is not seen). A failed read counts as "not routed" (a possible duplicate is better than a lost End).
+async fn end_already_routed(deps: &TurnDeps, ctx: &super::TurnContext) -> bool {
+    if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
+        match kubeclaw_store::turn::get(&deps.pool, id).await {
+            Ok(Some(row)) if row.end_routed_at.is_some() => return true,
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "turn resume: reading end_routed_at failed; assuming the End was not routed")
+            }
+        }
+    }
+    match kubeclaw_store::channel_outbound::exists_for_turn(
+        &deps.pool,
+        &ctx.channel_instance,
+        &ctx.turn_id.0,
+    )
+    .await
+    {
+        Ok(found) => found,
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "turn resume: reading the stored End failed; assuming it was not routed");
+            false
+        }
+    }
+}
+
 /// State 2 (spec 10.2): the final assistant row was stored, only the End may be missing. No model call: the output of the normal
-/// finishing path with the row's text (in summary reply mode the stored `delivered_summary` when set). A covered turn is refused.
+/// finishing path with the row's text (in summary reply mode the stored `delivered_summary` when set). A covered turn is refused. When
+/// the End was already routed (see [`end_already_routed`]) nothing is sent again: the output is marked `routed` and the body only ends
+/// the row `completed`. The window left: a non-`acks` instance's End that was sent live and lost with the process, and an acked End of
+/// an `acks` instance whose row end write did not land, are indistinguishable from a missing End and are sent once more.
 pub(super) async fn resend_reply(
     deps: &TurnDeps,
     ctx: &super::TurnContext,
     reply: &TailMessage,
 ) -> anyhow::Result<super::TurnOutput> {
+    if end_already_routed(deps, ctx).await {
+        return Ok(super::TurnOutput {
+            text: String::new(),
+            rich: Default::default(),
+            routed: true,
+        });
+    }
     let authz = super::hooks::GuardAuthz::default();
     let plan = super::hooks::reply_hooks_in_scope(deps, ctx, &authz)
         .await
@@ -566,6 +620,7 @@ mod tests {
             content: json!(blocks),
             delivered_summary: None,
             retracted: false,
+            created_at: chrono::Utc::now(),
         }
     }
 
@@ -576,6 +631,7 @@ mod tests {
             content: json!([{"type": "tool_result", "tool_use_id": tool_use_id, "content": "ok"}]),
             delivered_summary: None,
             retracted: false,
+            created_at: chrono::Utc::now(),
         }
     }
 
@@ -586,6 +642,7 @@ mod tests {
             content: json!([{"type": "text", "text": "hi"}]),
             delivered_summary: None,
             retracted: false,
+            created_at: chrono::Utc::now(),
         }
     }
 
@@ -797,7 +854,31 @@ mod tests {
             content: json!([]),
             delivered_summary: None,
             retracted: false,
+            created_at: chrono::Utc::now(),
         };
         assert!(classify_tail(&[assistant(11, &[("a", "t1")]), bad]).is_none());
+    }
+
+    #[test]
+    fn a_cancelled_row_from_before_the_dangling_assistant_row_is_left_out() {
+        let a = json!({"path": "/a"});
+        let call_row_at = chrono::Utc::now();
+        let mut earlier = cancelled("fs", &a);
+        earlier.created_at = call_row_at - chrono::Duration::seconds(30);
+        let mut later = cancelled("fs", &a);
+        later.created_at = call_row_at + chrono::Duration::seconds(1);
+        let missing = vec![("c1".to_string(), "fs".to_string())];
+        let inputs = std::collections::HashMap::from([("c1".to_string(), a.clone())]);
+        // The row of an earlier restart does not make the later identical call "did not run".
+        let kept = cancelled_since(vec![earlier.clone()], call_row_at);
+        assert!(kept.is_empty());
+        assert_eq!(dangling_texts(&missing, &inputs, &kept)[0].1, DANGLING_TEXT);
+        // A row raised after the assistant row still matches, and the earlier one beside it is not consumed in its place.
+        let kept = cancelled_since(vec![earlier, later], call_row_at);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(
+            dangling_texts(&missing, &inputs, &kept)[0].1,
+            APPROVAL_DANGLING_TEXT
+        );
     }
 }

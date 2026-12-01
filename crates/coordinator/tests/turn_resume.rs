@@ -310,8 +310,17 @@ async fn seed_inbound(
 }
 
 async fn seed_inbound_row(w: &W, conv_ref: &str, conv: ConversationId, input: i64) -> Seed {
+    seed_inbound_row_with_id(w, Uuid::new_v4(), conv_ref, conv, input).await
+}
+
+async fn seed_inbound_row_with_id(
+    w: &W,
+    id: Uuid,
+    conv_ref: &str,
+    conv: ConversationId,
+    input: i64,
+) -> Seed {
     let pool = &w.pool;
-    let id = Uuid::new_v4();
     let dead = Uuid::new_v4();
     let payload = InboundTurnPayload {
         owner_principal: w.alice.0,
@@ -1343,4 +1352,119 @@ async fn the_slot_is_held_for_the_whole_resumed_turn_and_released_after_it() {
     rx.recv().await.expect("the resumed turn reached the model");
     assert!(w.deps.turn_control.key_busy(&SlotKey::new(CHAN, "c-slot")));
     assert_eq!(row(&w.pool, s.id).await.state, TurnState::Running);
+}
+
+// ---------- errata 2026-12-01: resend skip, approval created_at ----------
+
+#[tokio::test]
+async fn a_stored_final_reply_whose_end_was_already_routed_is_not_sent_again_and_the_row_ends_completed(
+) {
+    let _m = METRICS.lock().await;
+    let mut w = world(vec![]).await;
+    let tail = |text: &str| {
+        vec![
+            (
+                "assistant",
+                assistant_calls("", &[("tu-1", "ping", json!({}))]),
+            ),
+            ("tool", tool_row("tu-1", "pong")),
+            ("assistant", json!([{"type": "text", "text": text}])),
+        ]
+    };
+    // Case 1: `end_routed_at` is set (a recovery pass handed the End to the End path before it died).
+    let (routed, _) = seed_inbound(&w, "c-routed", json!("do the thing"), &tail("answer 1")).await;
+    assert!(turn_store::set_end_routed(&w.pool, routed.id)
+        .await
+        .unwrap());
+    // Case 2: the End is stored for an `acks` instance (pending, failed or expired), so the resend worker owns it.
+    let (stored, _) = seed_inbound(&w, "c-stored", json!("do the thing"), &tail("answer 2")).await;
+    kubeclaw_store::channel_outbound::enqueue(
+        &w.pool,
+        CHAN,
+        &stored.id.to_string(),
+        "c-stored",
+        b"frame",
+    )
+    .await
+    .unwrap();
+    // Case 3: nothing says the End went out: it is sent, exactly as before.
+    let (open, _) = seed_inbound(&w, "c-open", json!("do the thing"), &tail("answer 3")).await;
+    w.startup(3).await;
+    for id in [routed.id, stored.id, open.id] {
+        let r = until_ended(&w.pool, id).await;
+        assert_eq!(r.end_reason, Some(EndReason::Completed), "{r:?}");
+    }
+    // Every End the adapter got: only the open turn's.
+    let mut ends = Vec::new();
+    while let Ok(m) = w.rx.try_recv() {
+        if let Some(Payload::OutboundEnd(e)) = m.expect("stream error").payload {
+            ends.push((e.turn_id, e.text));
+        }
+    }
+    assert_eq!(ends, vec![(open.id.to_string(), "answer 3".to_string())]);
+    assert!(w.llm.requests().is_empty());
+    assert_eq!(messages(&w.pool, routed.conv).await.len(), 4);
+}
+
+#[tokio::test]
+async fn a_cancelled_approval_row_of_an_earlier_restart_does_not_make_a_later_identical_call_did_not_run(
+) {
+    let _m = METRICS.lock().await;
+    let mut w = world(vec![text_turn("understood")]).await;
+    let args = json!({"path": "/etc/hosts"});
+    let turn = Uuid::new_v4();
+    // The row cancelled by an EARLIER restart of this turn: created before the dangling assistant row below.
+    let request = Uuid::new_v4();
+    kubeclaw_store::approval_request::insert(
+        &w.pool,
+        &kubeclaw_store::approval_request::NewApproval {
+            id: request,
+            principal: w.alice.0,
+            turn_id: turn.to_string(),
+            channel_instance: CHAN.into(),
+            conversation_ref: "c-stale".into(),
+            tool: "ping".into(),
+            source: json!({}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: kubeclaw_coordinator::turn::approval::arguments_sha256(
+                &kubeclaw_coordinator::turn::approval::canonical_args(&args),
+            ),
+            rationale: None,
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(kubeclaw_store::approval_request::resolve_row(
+        &w.pool,
+        request,
+        "cancelled",
+        "coordinator_restart"
+    )
+    .await
+    .unwrap());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let conv = kubeclaw_store::conversation::load_or_create_conversation(&w.pool, CHAN, "c-stale")
+        .await
+        .unwrap();
+    let input = append(&w.pool, conv, "user", json!("do the thing")).await;
+    // The identical call, stored later and never run (no approval row of its own).
+    append(
+        &w.pool,
+        conv,
+        "assistant",
+        assistant_calls("", &[("tu-late", "ping", args.clone())]),
+    )
+    .await;
+    let seed = seed_inbound_row_with_id(&w, turn, "c-stale", conv, input).await;
+    w.startup(3).await;
+    let frames = w.until_end().await;
+    assert_reply(&frames, seed.id, "understood");
+    let reqs = w.llm.requests();
+    assert_eq!(
+        common::result_text(&reqs[0], "tu-late"),
+        DANGLING_TEXT,
+        "the earlier restart's cancelled row is not this call's"
+    );
 }

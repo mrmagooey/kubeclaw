@@ -295,6 +295,9 @@ pub struct OutboundRich {
 pub struct TurnOutput {
     pub text: String,
     pub rich: OutboundRich,
+    /// The End of this turn already went out (a resumed turn whose previous process routed it before dying): the body ends the row
+    /// without sending it again (spec 10.2 state 2, errata of 2026-12-01).
+    pub routed: bool,
 }
 
 /// What the final (tool-free) model response of a covered turn hands to the reply phase.
@@ -384,12 +387,14 @@ async fn finish_covered_turn(
     trail.record(assistant_id);
     match (delivered, drop_text) {
         (Some(text), _) => Ok(TurnOutput {
+            routed: false,
             text,
             rich: OutboundRich::default(),
         }),
         // A drop: the model's own text goes out unchanged, or the fixed text when the reply was rich-only. Staged deliveries are never
         // stored and a bound task ref stays bound to the conversation; neither reaches the End.
         (None, Some(fixed)) => Ok(TurnOutput {
+            routed: false,
             text: if fin.final_text.is_empty() { fixed } else { fin.final_text },
             rich: OutboundRich::default(),
         }),
@@ -471,6 +476,7 @@ fn turn_output_after_store(
                 format!("{final_text}\n\n{note}")
             };
             TurnOutput {
+                routed: false,
                 text,
                 rich: OutboundRich {
                     attachments: bound,
@@ -480,6 +486,7 @@ fn turn_output_after_store(
             }
         }
         Ok(rows) => TurnOutput {
+            routed: false,
             text: final_text,
             rich: OutboundRich {
                 attachments: bound
@@ -4497,8 +4504,15 @@ async fn run_turn_inner(
         Ending::Finished(Ok(out)) => {
             // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
             // keep the platform's classification of what failed (spec 4.4, 4.12).
-            let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
-            deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await
+            if out.routed {
+                // A resumed turn whose End the previous process already routed: nothing is sent again (the stored End of an `acks`
+                // instance is resent by the outbox worker); the row ends `completed` below.
+                tracing::info!(turn_id = %ctx.turn_id.0, "turn resume: the End was already routed; not sending it again");
+                Ok(RouteOutcome::Deduped)
+            } else {
+                let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
+                deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await
+            }
         }
         Ending::Finished(Err(e)) => {
             // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
@@ -6150,6 +6164,7 @@ mod end_path_tests {
         let by = Canceller::Principal(PrincipalId(uuid::Uuid::from_u128(1)));
         let ok = || {
             Step::Finished(Ok(TurnOutput {
+                routed: false,
                 text: "t".into(),
                 rich: OutboundRich::default(),
             }))
@@ -6521,6 +6536,7 @@ mod ending_outcome_tests {
     #[test]
     fn every_ending_maps_to_its_post_outcome() {
         let out = || TurnOutput {
+            routed: false,
             text: String::new(),
             rich: OutboundRich::default(),
         };

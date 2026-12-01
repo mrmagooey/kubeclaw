@@ -693,7 +693,11 @@ pub async fn append_user_row_for_turn(pool: &PgPool, row: NewUserRow<'_>, turn: 
                 patch.weak_sender = text("weak_sender");
             }
         }
-        crate::turn::merge_resume(&mut *tx, turn.id, &patch).await.context("append_user_row: record the turn resume state")?;
+        let recorded = crate::turn::merge_resume(&mut *tx, turn.id, &patch).await.context("append_user_row: record the turn resume state")?;
+        if !recorded {
+            // No `running` row: the turn runs without a durable record and cannot be resumed after a restart.
+            tracing::warn!(turn_id = %turn.id, "append_user_row: no running turn row to record the resume state on; the turn is not resumable");
+        }
         crate::turn::null_payload(&mut *tx, turn.id).await.context("append_user_row: null the turn payload")?;
     }
     tx.commit().await.context("append_user_row: commit")?;
@@ -709,13 +713,16 @@ pub struct TailMessage {
     pub content: serde_json::Value,
     pub delivered_summary: Option<String>,
     pub retracted: bool,
+    /// When the row was stored (resume pairs a dangling call with the approval rows raised after it).
+    pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
 /// The raw `message` rows of `conversation` with `id > after_id`, in id order. Not `load_context`: a compaction summary could hide
 /// them. Tool and assistant rows are never retracted; the flag is for completeness.
 pub async fn messages_after(pool: &PgPool, conversation: ConversationId, after_id: i64) -> anyhow::Result<Vec<TailMessage>> {
-    let rows: Vec<(i64, String, serde_json::Value, Option<String>, bool)> = sqlx::query_as(
-        "SELECT id, role, content, delivered_summary, retracted_at IS NOT NULL FROM message \
+    type Row = (i64, String, serde_json::Value, Option<String>, bool, chrono::DateTime<chrono::Utc>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, role, content, delivered_summary, retracted_at IS NOT NULL, created_at FROM message \
          WHERE conversation_id = $1 AND id > $2 ORDER BY id",
     )
     .bind(conversation.0)
@@ -723,8 +730,8 @@ pub async fn messages_after(pool: &PgPool, conversation: ConversationId, after_i
     .fetch_all(pool)
     .await?;
     rows.into_iter()
-        .map(|(id, role, content, delivered_summary, retracted)| {
-            Ok(TailMessage { id, role: Role::from_db_str(&role)?, content, delivered_summary, retracted })
+        .map(|(id, role, content, delivered_summary, retracted, created_at)| {
+            Ok(TailMessage { id, role: Role::from_db_str(&role)?, content, delivered_summary, retracted, created_at })
         })
         .collect()
 }

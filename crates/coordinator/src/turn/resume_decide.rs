@@ -95,8 +95,12 @@ fn record_fits(kind: TurnKind, rec: &ResumeRecord) -> bool {
         // `pre_input` exists for a scheduled fire only.
         (TurnKind::Scheduled, ResumePhase::PreInput) => rec.schedule_id.is_some(),
         (_, ResumePhase::PreInput) => false,
+        // An inbound record always carries the conversation kind (`InboundTurnPayload::conversation_kind` is not optional and is copied in
+        // the user-row transaction): a record without it is damaged, and the group gate must not read the missing kind as a direct chat.
         (TurnKind::Inbound, ResumePhase::Input) => {
-            rec.input_last_id.is_some() && rec.user_message_id.is_some()
+            rec.input_last_id.is_some()
+                && rec.user_message_id.is_some()
+                && rec.conversation_kind.is_some()
         }
         (TurnKind::Scheduled, ResumePhase::Input) => {
             rec.schedule_id.is_some()
@@ -314,7 +318,11 @@ impl FactSource for DbFacts<'_> {
         Ok(crate::channel::resume_group_refused(
             self.pool(),
             &self.row.channel_instance_id,
-            rec.conversation_kind.unwrap_or(0),
+            // `record_fits` already refused an inbound record without a kind; a missing one here fails closed (refused).
+            match rec.conversation_kind {
+                Some(kind) => kind,
+                None => return Ok(true),
+            },
         )
         .await)
     }
@@ -503,6 +511,7 @@ mod tests {
             TurnKind::Inbound => {
                 r.schedule_id = None;
                 r.user_message_id = Some(10);
+                r.conversation_kind = Some(0);
             }
             TurnKind::Scheduled => r.user_message_id = Some(10),
             TurnKind::TaskResult => {
@@ -646,6 +655,19 @@ mod tests {
         assert!(
             fake.reads.lock().unwrap().is_empty(),
             "structural checks read nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_inbound_record_without_a_conversation_kind_is_not_resumable() {
+        let mut rec = input_record(TurnKind::Inbound);
+        rec.conversation_kind = None;
+        let r = row(TurnKind::Inbound, Some(&rec));
+        assert_eq!(
+            decide(&r, &cfg(), Utc::now(), &Fake::ok())
+                .await
+                .unwrap_err(),
+            Outcome::NotResumable
         );
     }
 
