@@ -203,6 +203,17 @@ pub struct CoordinatorConfig {
     /// coordinator restart is resumed only when it was admitted within this many seconds, else it ends `expired`
     /// (docs/specs/2026-11-30-v2-durable-turns.md T6).
     pub turn_recovery_max_age_secs: u64,
+    /// `KUBECLAW_TURN_MAX_RESUMES` (default 3; `0..=10`; `0` = today's behaviour: every `running` row found at startup ends
+    /// `interrupted`): how many times one turn is continued from its durable transcript after a coordinator restart
+    /// (docs/specs/2026-12-01-v2-turn-resume.md R16).
+    pub turn_max_resumes: u32,
+    /// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default 3600; `60..=86400`): a `running` row whose `lease_until` is older than this at
+    /// startup is not resumed (`interrupted`).
+    pub turn_resume_max_age_secs: u64,
+    /// Test hook (no environment variable; default `true`): the startup recovery claims EVERY unfinished row of another owner whatever
+    /// its lease (spec 7). Tests that run two `Wiring`s on one database set it `false`, so `serve` keeps the lapsed-only claim.
+    #[doc(hidden)]
+    pub startup_claim_all: bool,
     /// `KUBECLAW_RETENTION_TICK_SECS` (test-only; `1..=3600`): both the initial delay and the period of the retention loop. `None`:
     /// 300 s initial delay, 3600 s period (T7).
     pub retention_tick_secs: Option<u64>,
@@ -350,6 +361,9 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_usage_daily_days", &self.retention_usage_daily_days)
             .field("model_prices", &self.model_prices)
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
+            .field("turn_max_resumes", &self.turn_max_resumes)
+            .field("turn_resume_max_age_secs", &self.turn_resume_max_age_secs)
+            .field("startup_claim_all", &self.startup_claim_all)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
@@ -569,6 +583,8 @@ impl CoordinatorConfig {
         let retention_usage_daily_days = parse_retention_usage_daily_days(std::env::var_os("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
         let model_prices = parse_model_prices(std::env::var_os("KUBECLAW_MODEL_PRICES").as_deref())?;
         let turn_recovery_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", std::env::var_os("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS").as_deref(), 900, 0, 86400)?;
+        let turn_max_resumes = parse_bounded_seconds("KUBECLAW_TURN_MAX_RESUMES", std::env::var_os("KUBECLAW_TURN_MAX_RESUMES").as_deref(), 3, 0, 10)? as u32;
+        let turn_resume_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RESUME_MAX_AGE_SECS", std::env::var_os("KUBECLAW_TURN_RESUME_MAX_AGE_SECS").as_deref(), 3600, 60, 86400)?;
         let retention_tick_secs = parse_retention_tick(std::env::var_os("KUBECLAW_RETENTION_TICK_SECS").as_deref())?;
         let task_event_tick_secs =
             parse_task_event_tick(std::env::var_os("KUBECLAW_TASK_EVENT_TICK_SECS").as_deref())?;
@@ -719,6 +735,9 @@ impl CoordinatorConfig {
             retention_usage_daily_days,
             model_prices,
             turn_recovery_max_age_secs,
+            turn_max_resumes,
+            turn_resume_max_age_secs,
+            startup_claim_all: true,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1457,6 +1476,8 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_AGENT_RUN_LEASE_SECONDS",
         "KUBECLAW_AGENT_RUN_MAX_RESUMES",
+        "KUBECLAW_TURN_MAX_RESUMES",
+        "KUBECLAW_TURN_RESUME_MAX_AGE_SECS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
         "KUBECLAW_TOOL_SHM_MAX_MIB",
         "KUBECLAW_TASK_OUTPUT_MAX_BYTES",
@@ -1761,6 +1782,9 @@ mod tests {
             retention_usage_daily_days: 400,
             model_prices: Default::default(),
             turn_recovery_max_age_secs: 900,
+            turn_max_resumes: 3,
+            turn_resume_max_age_secs: 3600,
+            startup_claim_all: true,
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
@@ -2613,6 +2637,36 @@ mod tests {
             std::env::set_var("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", bad);
             let e = CoordinatorConfig::from_env().unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS"), "{bad:?}: {e}");
+        }
+        clear_all();
+    }
+
+    #[test]
+    fn turn_resume_variables_default_and_reject_out_of_range() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs, c.startup_claim_all), (3, 3600, true));
+        for (v, want) in [("0", 0), ("10", 10), ("1", 1)] {
+            std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", v);
+            assert_eq!(CoordinatorConfig::from_env().unwrap().turn_max_resumes, want);
+        }
+        for bad in ["11", "-1", "abc", "", "1.5"] {
+            std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", bad);
+            let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TURN_MAX_RESUMES"), "{bad:?}: {e}");
+        }
+        std::env::remove_var("KUBECLAW_TURN_MAX_RESUMES");
+        for (v, want) in [("60", 60), ("86400", 86400), ("100", 100)] {
+            std::env::set_var("KUBECLAW_TURN_RESUME_MAX_AGE_SECS", v);
+            assert_eq!(CoordinatorConfig::from_env().unwrap().turn_resume_max_age_secs, want);
+        }
+        for bad in ["59", "0", "86401", "-1", "abc", "", "1.5"] {
+            std::env::set_var("KUBECLAW_TURN_RESUME_MAX_AGE_SECS", bad);
+            let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TURN_RESUME_MAX_AGE_SECS"), "{bad:?}: {e}");
         }
         clear_all();
     }
