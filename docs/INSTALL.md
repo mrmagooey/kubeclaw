@@ -224,8 +224,12 @@ RBAC. That file's header lists exactly what the deployer can and cannot do. Use 
 ```bash
 kubectl create secret generic postgres-credentials -n kubeclaw \
   --from-literal=password="$(openssl rand -base64 32)" \
-  --from-literal=database-url="postgres://kubeclaw:<same-password>@postgres:5432/kubeclaw"
+  --from-literal=database-url="postgres://kubeclaw:<same-password>@postgres.kubeclaw.svc.cluster.local:5432/kubeclaw"
 ```
+
+Use the fully qualified Service name (with your namespace if you renamed it): the coordinator's pod DNS is pinned to the
+restricted resolver (`dnsConfig` with no search domains), so a bare `postgres` host never resolves and the coordinator exits
+with "failed to lookup address information".
 
 `broker-credentials` is a **single** Secret object — the broker's
 `FileSecretStore` reads `<KUBECLAW_SECRETS_DIR>/<credential_ref.name>/

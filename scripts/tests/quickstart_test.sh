@@ -172,7 +172,7 @@ for d in postgres broker coordinator channel-http; do grep -q "rollout status de
 grep -q 'daemonset/cilium' "$STUB/kubectl.log" && grep -q ' ssh ' "$STUB/minikube.log"; check "Cilium is awaited and the kernel-compat probe runs through minikube ssh" $?
 for k in password database-url; do [ -f "$STUB/secret-postgres-credentials-$k" ]; check "  postgres-credentials has the key $k" $?; done
 PGPW="$(cat "$STUB/secret-postgres-credentials-password")"
-[ "$(cat "$STUB/secret-postgres-credentials-database-url")" = "postgres://kubeclaw:$PGPW@postgres:5432/kubeclaw" ]; check "  database-url is built from the same password" $?
+[ "$(cat "$STUB/secret-postgres-credentials-database-url")" = "postgres://kubeclaw:$PGPW@postgres.kubeclaw.svc.cluster.local:5432/kubeclaw" ]; check "  database-url is built from the same password and the fully qualified Service name (the pinned DNS has no search domains)" $?
 [ -f "$STUB/secret-broker-signing-key-keyring.json" ] && [ -s "$STUB/secret-broker-signing-key-keyring.json" ]; check "  broker-signing-key has the key keyring.json" $?
 grep -qx broker-credentials "$STUB/secrets" && [ ! -e "$STUB/secret-broker-credentials-anthropic-api-key" ]; check "  demo mode makes an empty broker-credentials Secret" $?
 grep -q 'demo' "$STUB/out" && grep -q 'chat.sh' "$STUB/out" && grep -q 'status.sh' "$STUB/out"; check "up.sh prints the mode, how to chat and the status command" $?

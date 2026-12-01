@@ -159,7 +159,7 @@ else
   qs_log "creating Secret postgres-credentials"
   pg_pw="$(qs_rand_hex 24)"
   printf '%s' "$pg_pw" >"$TMP/pg-password"
-  printf 'postgres://kubeclaw:%s@postgres:5432/kubeclaw' "$pg_pw" >"$TMP/pg-url"
+  printf 'postgres://kubeclaw:%s@postgres.%s.svc.cluster.local:5432/kubeclaw' "$pg_pw" "$QS_NS" >"$TMP/pg-url"
   unset pg_pw
   apply_secret postgres-credentials --from-file=password="$TMP/pg-password" --from-file=database-url="$TMP/pg-url"
   rm -f "$TMP/pg-password" "$TMP/pg-url"
