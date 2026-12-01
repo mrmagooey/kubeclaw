@@ -2,10 +2,10 @@
 //! is a random instance id: its rows are seeded through the store, and a second process identity (a `TurnDeps` with its own
 //! `BackgroundJobs` instance id, registry and sink) runs `recover_startup` on the same database.
 //!
-//! Until turn resume T3 supplies the resumed body, `turn::resume::run_resumed` is a stub that ends a taken-over row `interrupted`
-//! (metric `failed`); the one test that depends on that is named `..._through_the_t3_stub` and is replaced by T3. Every other test
-//! checks what T2 itself guarantees: the takeover (owner, `resume_count`), the slot reserved before the gate fires, the labels of the
-//! rows that are not resumed, the gating and the shutdown flag.
+//! The resumed body itself (turn resume T3) is covered in `turn_resume.rs`; here a taken-over row only has to reach it. These tests check
+//! what T2 guarantees: the takeover (owner, `resume_count`), the slot reserved before the gate fires, the labels of the rows that are not
+//! resumed, the gating and the shutdown flag. A resumable row whose model script is empty now ends `failed` instead of `interrupted`,
+//! which these tests do not depend on.
 //!
 //! The metric counters are process-global: every test that runs a startup pass holds `METRICS` for its whole run and waits for its rows to
 //! settle, so its deltas are its own.
@@ -973,28 +973,41 @@ async fn a_resumable_row_whose_key_is_held_ends_interrupted_refused_and_leaves_n
     );
 }
 
-/// REPLACED BY turn resume T3 (the real resumed body): until then a taken-over row ends `interrupted` through the stub, with its coded End
-/// and the label `failed`.
+/// The takeover hands the row to the resumed body (turn resume T3): the model is called, the turn ends `completed` under its own id with
+/// its ordinary End, and nothing counts as a body-entry `failed`. (The body's own cells are in `turn_resume.rs`.)
 #[tokio::test]
-async fn a_taken_over_row_ends_interrupted_through_the_t3_stub() {
+async fn a_taken_over_row_runs_the_resumed_body_and_completes_under_its_own_id() {
     let _m = METRICS.lock().await;
     let (pool, _g) = test_pool().await;
     insert_instance(&pool, "chan-stub", "none").await;
     let user = insert_active_user(&pool).await;
     let id = seed_plain_inbound(&pool, "chan-stub", "c1", user).await;
-    let p = process(&pool);
-    let failed = resumes_total("inbound", "failed");
+    let llm = Arc::new(FakeLlm::scripted(vec![vec![
+        StreamEvent::TextDelta("resumed reply".into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]]));
+    let p = process_with_llm(&pool, llm.clone());
+    let (failed, resumed) = (
+        resumes_total("inbound", "failed"),
+        resumes_total("inbound", "resumed"),
+    );
     p.startup(3).await;
-    let r = until_row(&pool, id, "ended with its End routed", |r| {
-        r.state == TurnState::Ended && r.end_routed_at.is_some()
-    })
-    .await;
+    let r = until_ended(&pool, id).await;
     assert_eq!(
         (r.end_reason, r.resume_count),
-        (Some(EndReason::Interrupted), 1),
+        (Some(EndReason::Completed), 1),
         "{r:?}"
     );
-    assert_eq!(resumes_total("inbound", "failed"), failed + 1);
+    assert_eq!(r.owner_instance, p.id());
+    assert_eq!(
+        llm.requests().len(),
+        1,
+        "the resumed turn made its model call"
+    );
+    assert_eq!(resumes_total("inbound", "failed"), failed);
+    assert_eq!(resumes_total("inbound", "resumed"), resumed + 1);
 }
 
 // ---------- gating ----------
