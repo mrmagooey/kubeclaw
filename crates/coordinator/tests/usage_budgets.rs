@@ -325,7 +325,11 @@ async fn an_exhausted_budget_refuses_the_turn_before_its_first_model_call_with_t
     let before = usage::refusals_total(kubeclaw_store::usage::SubjectKind::User, Metric::Tokens);
     turn(&w, "room", "hello").await;
     assert!(llm.requests().is_empty(), "no model call was made");
-    assert_eq!(llm_turn_tokens(&w.pool, w.alice.0).await, 5.0, "a budget-refused turn costs no llm_turn quota unit");
+    assert_eq!(
+        llm_turn_tokens(&w.pool, w.alice.0).await,
+        5.0,
+        "a budget-refused turn costs no llm_turn quota unit"
+    );
     // Refused like a quota refusal: before the user row is persisted.
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM message")
         .fetch_one(&w.pool)
@@ -356,7 +360,11 @@ async fn an_exhausted_budget_refuses_the_turn_before_its_first_model_call_with_t
         "{:?}",
         w2.sink.last_end()
     );
-    assert_eq!(llm_turn_tokens(&w2.pool, w2.alice.0).await, 4.0, "an admitted turn consumes one unit");
+    assert_eq!(
+        llm_turn_tokens(&w2.pool, w2.alice.0).await,
+        4.0,
+        "an admitted turn consumes one unit"
+    );
 }
 
 async fn llm_turn_tokens(pool: &PgPool, principal: Uuid) -> f64 {
@@ -827,13 +835,15 @@ impl LlmProvider for RunStallsAfterUsage {
         }
         use futures::StreamExt as _;
         Ok(Box::pin(
-            futures::stream::iter(vec![Ok(split(30, 0, 0, Some(4)))]).chain(futures::stream::pending()),
+            futures::stream::iter(vec![Ok(split(30, 0, 0, Some(4)))])
+                .chain(futures::stream::pending()),
         ))
     }
 }
 
 #[tokio::test]
-async fn a_subagent_run_cancelled_by_its_deadline_after_a_usage_event_records_exactly_one_agent_row() {
+async fn a_subagent_run_cancelled_by_its_deadline_after_a_usage_event_records_exactly_one_agent_row(
+) {
     let llm = Arc::new(RunStallsAfterUsage {
         parent: FakeLlm::scripted(vec![run_agent_call(), answer(1)]),
     });
