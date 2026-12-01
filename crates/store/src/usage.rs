@@ -359,13 +359,26 @@ CROSS JOIN LATERAL (
     SELECT COALESCE(SUM(CASE b.metric WHEN 'tokens' THEN (d.input_tokens + d.cache_creation_tokens + d.output_tokens)
                                       ELSE d.cost_microusd END), 0)::bigint AS spent,
            COALESCE(SUM(d.unpriced_calls), 0)::bigint AS unpriced
-    FROM llm_usage_daily d
-    WHERE d.day >= (CASE b.period WHEN 'day' THEN $1::date ELSE $1::date - (extract(day FROM $1::date)::int - 1) END)
-      AND d.day <= $1::date
-      AND CASE b.subject_kind
-            WHEN 'user'  THEN d.principal = b.user_id
-            WHEN 'group' THEN d.principal IN (SELECT gm.user_id FROM group_member gm WHERE gm.group_id = b.group_id)
-            ELSE d.channel_key = b.channel_instance_id END
+    FROM (
+        SELECT x.input_tokens, x.cache_creation_tokens, x.output_tokens, x.cost_microusd, x.unpriced_calls
+        FROM llm_usage_daily x
+        WHERE b.subject_kind = 'user' AND x.principal = b.user_id
+          AND x.day >= (CASE b.period WHEN 'day' THEN $1::date ELSE $1::date - (extract(day FROM $1::date)::int - 1) END)
+          AND x.day <= $1::date
+        UNION ALL
+        SELECT x.input_tokens, x.cache_creation_tokens, x.output_tokens, x.cost_microusd, x.unpriced_calls
+        FROM llm_usage_daily x
+        WHERE b.subject_kind = 'group'
+          AND x.principal IN (SELECT gm.user_id FROM group_member gm WHERE gm.group_id = b.group_id)
+          AND x.day >= (CASE b.period WHEN 'day' THEN $1::date ELSE $1::date - (extract(day FROM $1::date)::int - 1) END)
+          AND x.day <= $1::date
+        UNION ALL
+        SELECT x.input_tokens, x.cache_creation_tokens, x.output_tokens, x.cost_microusd, x.unpriced_calls
+        FROM llm_usage_daily x
+        WHERE b.subject_kind = 'channel_instance' AND x.channel_key = b.channel_instance_id
+          AND x.day >= (CASE b.period WHEN 'day' THEN $1::date ELSE $1::date - (extract(day FROM $1::date)::int - 1) END)
+          AND x.day <= $1::date
+    ) d
 ) s
 "#;
 
@@ -449,25 +462,32 @@ pub struct Exhausted {
     pub resets_at: DateTime<Utc>,
 }
 
-/// The budget check: ONE query over the user's budgets, the budgets of every group the principal currently belongs to and (when
-/// `channel_instance` is set) that channel instance's budgets, against the rollup for the UTC day and month containing `now`.
-/// Returns the first exhausted (`spent >= limit`) budget in the order user, group, channel; day before month; then group name.
-pub async fn check_budgets(
-    pool: &PgPool,
-    principal: Uuid,
-    channel_instance: Option<&str>,
-    now: DateTime<Utc>,
-) -> anyhow::Result<Option<Exhausted>> {
-    let sql = format!(
+/// The SQL of [`check_budgets`] (`$1` date, `$2` principal, `$3` channel instance); exposed for the plan test.
+#[doc(hidden)]
+pub fn check_budgets_sql() -> String {
+    format!(
         "{BUDGET_SPEND_SQL} \
          WHERE (b.user_id = $2 \
                 OR b.group_id IN (SELECT gm.group_id FROM group_member gm WHERE gm.user_id = $2) \
                 OR ($3::text IS NOT NULL AND b.channel_instance_id = $3)) \
            AND s.spent >= b.limit_value \
          ORDER BY CASE b.subject_kind WHEN 'user' THEN 0 WHEN 'group' THEN 1 ELSE 2 END, \
-                  CASE b.period WHEN 'day' THEN 0 ELSE 1 END, g.name \
+                  CASE b.period WHEN 'day' THEN 0 ELSE 1 END, g.name, b.metric, b.id \
          LIMIT 1"
-    );
+    )
+}
+
+/// The budget check: ONE query over the user's budgets, the budgets of every group the principal currently belongs to and (when
+/// `channel_instance` is set) that channel instance's budgets, against the rollup for the UTC day and month containing `now`.
+/// Returns the first exhausted (`spent >= limit`) budget in the order user, group, channel; day before month; then group name,
+/// metric, id (deterministic).
+pub async fn check_budgets(
+    pool: &PgPool,
+    principal: Uuid,
+    channel_instance: Option<&str>,
+    now: DateTime<Utc>,
+) -> anyhow::Result<Option<Exhausted>> {
+    let sql = check_budgets_sql();
     let row = sqlx::query(&sql)
         .bind(now.date_naive())
         .bind(principal)

@@ -945,3 +945,77 @@ async fn erase_removes_usage_and_user_budgets_and_keeps_the_tombstone() {
         .unwrap();
     assert_eq!(again.usage_rows_removed, 0);
 }
+
+/// The budget check must reach `llm_usage_daily` through its principal/channel indexes, not scan every principal's rollup rows.
+/// Seqscans are disabled for the plan so the tiny seeded table cannot hide a non-indexable predicate. (At this size the channel
+/// probe may use the day-first primary key with `channel_key` as an index condition; either is an indexed predicate.)
+#[tokio::test]
+async fn budget_check_plan_uses_the_principal_and_channel_indexes() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let u = insert_user(&pool, "alice", None, "active").await;
+    insert_channel(&pool, "c1", "none").await;
+    add_member(&pool, u, "eng", "manual").await;
+    let t = at(2026, 12, 5, 9);
+    record_at(
+        &pool,
+        &row(u, Some("c1"), "m", Source::Turn, [1, 0, 0, 1], Some(1)),
+        Some(t),
+    )
+    .await
+    .unwrap();
+    put_budget(
+        &pool,
+        &BudgetSubject::User("alice".into()),
+        Metric::Tokens,
+        Period::Day,
+        1_000,
+    )
+    .await
+    .unwrap();
+    put_budget(
+        &pool,
+        &BudgetSubject::Group("eng".into()),
+        Metric::Tokens,
+        Period::Day,
+        1_000,
+    )
+    .await
+    .unwrap();
+    put_budget(
+        &pool,
+        &BudgetSubject::ChannelInstance("c1".into()),
+        Metric::Tokens,
+        Period::Day,
+        1_000,
+    )
+    .await
+    .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar(&format!("EXPLAIN {}", check_budgets_sql()))
+        .bind(t.date_naive())
+        .bind(u)
+        .bind(Some("c1"))
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    let plan = plan.join("\n");
+    // The point is that the subject predicates are index conditions (not a Filter over every principal's rows); the group branch
+    // joins through group_member and its shape depends on statistics, so only the user and channel branches are pinned.
+    let index_conds: Vec<&str> = plan.lines().filter(|l| l.contains("Index Cond")).collect();
+    assert!(
+        index_conds
+            .iter()
+            .any(|l| l.contains("principal = b.user_id")),
+        "user branch must probe the rollup by principal:\n{plan}"
+    );
+    assert!(
+        index_conds
+            .iter()
+            .any(|l| l.contains("channel_key = b.channel_instance_id")),
+        "channel branch must probe the rollup by channel_key:\n{plan}"
+    );
+}
