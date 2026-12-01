@@ -146,6 +146,7 @@
 200.00 restart_recovery 2
 20.00 usage_budgets 1
 0.00 docs_data_governance 6
+0.00 docs_ecosystem 7
 40.00 self_erase 2
 40.00 audit_export 2
 10.00 sweep_hold 1

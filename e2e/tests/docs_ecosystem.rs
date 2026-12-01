@@ -1,0 +1,283 @@
+//! Docs gate for the extension ecosystem (spec `docs/specs/2026-12-01-v2-extension-sdk.md` section 14 item 5): the README ecosystem
+//! table parses, the JOSE recipe of capability guide 5b is pinned verbatim and relies only on JWKS fields the code serves, the
+//! versioning policy and the `rev =` to `tag =` section exist, the scenario row and the changelog headings are in place, and risks
+//! 429-433 are recorded. No cluster: string presence in the shipped docs.
+mod support_docs;
+use support_docs::{assert_mentions, normalise, read_norm, read_raw};
+
+/// The rows (cells, trimmed) of the first markdown table that follows `heading` in `doc`.
+fn table_after(doc: &str, heading: &str) -> Vec<Vec<String>> {
+    let at = doc
+        .find(heading)
+        .unwrap_or_else(|| panic!("no heading {heading:?}"));
+    doc[at..]
+        .lines()
+        .skip(1)
+        .skip_while(|l| !l.starts_with('|'))
+        .take_while(|l| l.starts_with('|'))
+        .map(|l| {
+            l.trim()
+                .trim_matches('|')
+                .split('|')
+                .map(|c| c.trim().to_string())
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn the_readme_ecosystem_table_parses_and_every_row_has_a_pin_and_a_status() {
+    let readme = read_raw("README.md");
+    let rows = table_after(&readme, "## Ecosystem and compatibility");
+    assert_eq!(
+        rows[0],
+        [
+            "Repository",
+            "Purpose",
+            "Remote",
+            "Core pin",
+            "Contract and status"
+        ],
+        "the header row of the ecosystem table changed"
+    );
+    assert!(
+        rows[1]
+            .iter()
+            .all(|c| c.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')),
+        "no separator row"
+    );
+    let body = &rows[2..];
+    assert!(
+        body.len() >= 7,
+        "the ecosystem table lost rows: {}",
+        body.len()
+    );
+    for row in body {
+        assert_eq!(
+            row.len(),
+            5,
+            "a row of the ecosystem table has {} cells: {row:?}",
+            row.len()
+        );
+        assert!(
+            row.iter().all(|c| !c.is_empty()),
+            "a row has an empty cell: {row:?}"
+        );
+        let remote = &row[2];
+        assert!(
+            remote.starts_with("https://") || remote.starts_with("local only"),
+            "the remote of {} is neither an https URL nor `local only`: {remote}",
+            row[0]
+        );
+    }
+    let norm = normalise(&readme);
+    assert_mentions(
+        "README.md",
+        &norm,
+        &[
+            "no satellite below has been migrated to them yet",
+            "| `crates/capability-sdk` |",
+            "| `crates/channel-sdk` |",
+            "| `CHANGELOG.md` | Changes to the published artifacts: contract, harnesses, SDKs |",
+        ],
+    );
+}
+
+#[test]
+fn the_versioning_policy_is_in_the_guide_and_the_readme() {
+    let guide = read_norm("docs/channel-adapter-guide.md");
+    assert_mentions(
+        "docs/channel-adapter-guide.md",
+        &guide,
+        &[
+            "**State today: no release has been tagged.**",
+            "The first release, `0.1.0`, is prepared:",
+            "Tagging and publishing it (`scripts/release.sh 0.1.0 --publish`) is the maintainer's act and has not happened.",
+            "**Pin a commit with `rev = \"<sha>\"` until it does**; from then on pin the tag.",
+            "One tag `vX.Y.Z` is the version of every published artifact: `kubeclaw-proto`",
+            "the two SDK crates (`kubeclaw-capability-sdk`, `kubeclaw-channel-sdk`) and the two conformance harnesses.",
+            "Nothing is published to crates.io: consume a tag with `git = ..., tag = \"vX.Y.Z\"`.",
+            "**SDK crates**: a removed or changed public Rust item (type, function, field, trait, feature name, or an MSRV raise); items marked `#[doc(hidden)]` are not public API.",
+            "the tool and manifest contracts have no harness coverage that guarantees it, so read `CHANGELOG.md` before upgrading.",
+            "adapters and capabilities must ignore unknown fields, frames, `oneof` variants, claims and enum values.",
+            "### Moving from `rev =` to `tag =`",
+            "Replace `rev = \"<sha>\"` by `tag = \"v0.1.0\"` in every `kubeclaw-*` git dependency.",
+            "Move a hand-rolled `VerifyingKeyRing` copy or `jsonwebtoken` verification onto `kubeclaw-capability-sdk`",
+            "**The channel SDK.** The channel SDK (`kubeclaw-channel-sdk`) runs the coordinator link; `reference/channel-webhook` and `reference/channel-device` use it",
+        ],
+    );
+    let readme = read_norm("README.md");
+    assert_mentions(
+        "README.md",
+        &readme,
+        &[
+            "**Versioning.** One tag versions every published artifact: `kubeclaw-proto`, `kubeclaw-capability-sdk`, `kubeclaw-channel-sdk` and the two conformance harnesses.",
+            "`0.1.0` is prepared (`CHANGELOG.md` `[0.1.0]`, `scripts/release.sh 0.1.0` dry run); tagging it is the maintainer's act.",
+            "how to move from `rev =` to `tag =` are in `docs/channel-adapter-guide.md` section 17.",
+        ],
+    );
+}
+
+const JOSE_BLOCK: &str = r#"import { createRemoteJWKSet, jwtVerify } from "jose";
+const jwks = createRemoteJWKSet(new URL(`${process.env.KUBECLAW_BROKER_URL}/keys.jwks`));
+export async function verifyIdentity(token: string, capabilityName: string) {
+  const { payload } = await jwtVerify(token, jwks, { audience: capabilityName, algorithms: ["EdDSA"], clockTolerance: 0 });
+  if (payload.typ !== "identity") throw new Error("not an identity token");
+  return payload; // sub, channel_instance, conversation_ref, purpose, ... (the claims table above)
+}"#;
+
+#[test]
+fn the_jose_recipe_is_pinned_verbatim_and_relies_only_on_served_jwks_fields() {
+    let guide = read_norm("docs/capability-author-guide.md");
+    assert_mentions(
+        "docs/capability-author-guide.md",
+        &guide,
+        &[
+            "### Verifying with a stock JOSE library (TypeScript)",
+            &normalise(JOSE_BLOCK),
+            "The remote set refetches on an unknown `kid` (jose's cooldown applies)",
+            "A tool Job passes `tool:<name>` as the audience",
+            "A `purpose` claim must be fenced by the caller",
+            "`KeyClient::verify_with_refresh` (feature `fetch`)",
+            "The `mint` feature is a signing key ring for tests and the conformance harness; an author does not need it",
+        ],
+    );
+    // The recipe verifies EdDSA tokens against a JWK Set: the fields jose reads (`kty`, `crv`, `kid`, `x`) must be the ones the
+    // broker really serves, in its own test and in the SDK's pinned vector.
+    let proxy = read_raw("crates/broker/src/proxy.rs");
+    let at = proxy
+        .find("fn keys_jwks_serves_the_same_ring_as_keys_including_after_rotation")
+        .expect("the broker's JWKS test moved: update this pin");
+    let test = &proxy[at..proxy.len().min(at + 4000)];
+    for field in ["\"kid\"", "\"x\"", "\"crv\"", "\"kty\""] {
+        assert!(
+            test.contains(&format!("jwk[{field}]")),
+            "the broker's JWKS test no longer reads {field}"
+        );
+    }
+    let vector = read_raw("crates/capability-sdk/tests/identity.rs");
+    for needle in [
+        "\"kty\":\"OKP\"",
+        "\"crv\":\"Ed25519\"",
+        "\"kid\":\"k1\"",
+        "\"x\":\"",
+        "\"alg\":\"EdDSA\"",
+    ] {
+        assert!(
+            vector.contains(needle),
+            "the SDK's JWKS vector lacks {needle}"
+        );
+    }
+}
+
+#[test]
+fn the_capability_guides_point_at_the_sdk() {
+    assert_mentions(
+        "docs/capability-server-guide.md",
+        &read_norm("docs/capability-server-guide.md"),
+        &[
+            "**Use the SDK.** A Rust author depends on `kubeclaw-capability-sdk` with `features = [\"fetch\"]`",
+            "A TypeScript author verifies against `GET {broker_url}/keys.jwks` with the stock `jose` block",
+        ],
+    );
+    assert_mentions(
+        "docs/capability-author-guide.md",
+        &read_norm("docs/capability-author-guide.md"),
+        &[
+            "The crate depends on `kubeclaw-capability-sdk` (feature `mint`), not on the broker",
+            "`VerifyingKeyRing::verify_lifecycle` is that fence for the lifecycle hooks",
+            "`LifecycleArgs`",
+        ],
+    );
+}
+
+#[test]
+fn the_scenario_row_stays_partial_with_one_remaining_item() {
+    let doc = read_norm("docs/scenario-gaps.md");
+    assert_mentions(
+        "docs/scenario-gaps.md",
+        &doc,
+        &[
+            "| Extension ecosystem (release tags, SDK) | partial |",
+            "`kubeclaw-capability-sdk` (identity claims and verification, hook types, optional key fetcher and minting ring) and `kubeclaw-channel-sdk` (`ChannelLink`) exist and are used by the ported reference vehicles",
+            "one versioning policy covers proto, both SDKs and both harnesses (guide section 17)",
+            "Remaining: **tag and publish v0.1.0** (the maintainer's release act, `scripts/release.sh 0.1.0 --publish`).",
+        ],
+    );
+}
+
+#[test]
+fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
+    let log = read_raw("CHANGELOG.md");
+    let unreleased = log.find("## [Unreleased]").expect("[Unreleased]");
+    let release = log.find("## [0.1.0]").expect("[0.1.0]");
+    let consumers = log
+        .find("### Consumers: contract, harnesses, SDKs")
+        .expect("### Consumers");
+    let operator = log
+        .find("### Operator changes")
+        .expect("### Operator changes");
+    assert!(
+        unreleased < release && release < consumers && consumers < operator,
+        "CHANGELOG headings out of order"
+    );
+    let heading = log.lines().find(|l| l.starts_with("## [0.1.0]")).unwrap();
+    assert_eq!(
+        heading, "## [0.1.0] - unreleased",
+        "the maintainer sets the date at tag time"
+    );
+    let stub = &log[unreleased..release];
+    assert!(
+        stub.lines().count() < 10,
+        "[Unreleased] must stay a short stub until the next change"
+    );
+    assert_mentions(
+        "CHANGELOG.md",
+        &normalise(&log[release..operator]),
+        &[
+            "`kubeclaw-capability-sdk` (`crates/capability-sdk`)",
+            "`kubeclaw-channel-sdk` (`crates/channel-sdk`)",
+            "Additive: thinking",
+            "Additive: channel output",
+        ],
+    );
+}
+
+#[test]
+fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
+    let doc = read_norm("docs/PROJECT-STATE.md");
+    let plain = doc.replace("**", "");
+    for (n, title) in [
+        (
+            429,
+            "The capability SDK exposes `anyhow::Result` and a `jsonwebtoken` 9 type.",
+        ),
+        (
+            430,
+            "The hook types are validated against the proto schemas and by round trip only.",
+        ),
+        (
+            431,
+            "The channel SDK has no jitter and no ack, redelivery or attach machinery.",
+        ),
+        (432, "Nothing is published."),
+        (
+            433,
+            "Tool and manifest JSON contracts have no harness coverage.",
+        ),
+    ] {
+        assert!(
+            plain.contains(&format!("{n}. {title}")),
+            "docs/PROJECT-STATE.md lacks risk {n}: {title}"
+        );
+    }
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &doc,
+        &[
+            "| **Extension SDK** |",
+            "the maintainer runs `scripts/release.sh 0.1.0 --publish`",
+            "| Token minting/verification | `crates/broker/src/token.rs` (broker tokens, the `KeyRing` newtype), `crates/capability-sdk`",
+        ],
+    );
+}
