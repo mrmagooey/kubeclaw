@@ -23,7 +23,7 @@ The naming rule: "usage budget" (bare "budget" already means hook `budget_secs`,
 | D2 | Capture in the coordinator at its model-call sites (the broker only proxies and never parses usage). |
 | D3 | Record uncached input, cache creation, cache read and output tokens separately; `StreamEvent::Usage` gains the split and keeps its summed `input_tokens` for current consumers. |
 | D4 | Per-call ledger `llm_usage` plus daily rollup `llm_usage_daily`, written in one transaction. |
-| D5' | Ledger `principal UUID NOT NULL` with no FK (the anonymous principal is not a `user` row); `channel_instance_id` and `conversation_id` no FK (a row outlives a deleted conversation or channel); `turn_id`, `agent_run_id` plain nullable ids. |
+| D5' | Ledger `principal UUID NOT NULL` with no FK (a ledger row outlives an erased or deleted principal; retention bounds it); `channel_instance_id` and `conversation_id` no FK (a row outlives a deleted conversation or channel); `turn_id`, `agent_run_id` plain nullable ids. |
 | D6' | Rollup key `(day, principal, channel_key, model, source)`, `channel_key` = channel instance id or `''`; no FK. One store function `record`: ledger INSERT and rollup `ON CONFLICT DO UPDATE SET col = llm_usage_daily.col + EXCLUDED.col` in one transaction. |
 | D7' | Prices from `KUBECLAW_MODEL_PRICES`, parsed strictly at startup; cost computed at write time and stored. Prices are keyed by the model id actually sent upstream: `deps.model` (turns, compaction), `profile.model` or `deps.model` (subagents), the request body's `model` (gateway). |
 | D8' | Unpriced model: cost NULL, counted in `unpriced_calls`. Point-in-time guard on `PUT` of a `cost_usd` budget (section 6.3); startup WARN; WARN on agent profile create/update (no refusal there); `unpriced_calls` beside `spent`. |
@@ -45,7 +45,7 @@ The naming rule: "usage budget" (bare "budget" already means hook `budget_secs`,
 | D24' | `principal_erase` deletes the principal's ledger rows, rollup rows and user budgets in its transaction; `PrincipalEraseCounts.usage_rows_removed`. Group totals shrink accordingly. Deleting a group or channel instance removes its budgets by FK cascade. |
 | D25 | Quotas unchanged. |
 | D26' | Three test levels (section 12). |
-| D27 | Applicable budgets: user budgets of the principal; budgets of every group the principal currently belongs to; channel-instance budgets only when the call has a channel instance (a turn, a subagent run, or a gateway call whose delegation carries `channel_instance`), otherwise only user and group budgets. Group spend = summed spend of the group's current members in the period (membership changes move a member's period history in or out). `svc:<cap>` principals are `user` rows in no group. The anonymous principal has no `user` row, so no user budget can be set for it (FK); it is recorded and subject to channel budgets. |
+| D27 | Applicable budgets: user budgets of the principal; budgets of every group the principal currently belongs to; channel-instance budgets only when the call has a channel instance (a turn, a subagent run, or a gateway call whose delegation carries `channel_instance`), otherwise only user and group budgets. Group spend = summed spend of the group's current members in the period (membership changes move a member's period history in or out). `svc:<cap>` principals are `user` rows in no group. The anonymous principal is a `user` row named `anonymous` (migration 0010), so a user budget on `anonymous` caps all anonymous use; it is in no group, and channel budgets apply as usual. (Corrected during T1: the r2 log assumed it had no row.) |
 | D28 | `usage_budget` table (section 4). |
 | D29 | Overshoot: a budget can be exceeded by at most one model call per concurrent in-flight model call (turns, subagent runs, gateway requests). |
 
@@ -79,7 +79,7 @@ Review notes settled here: (1) the D8' guard is point-in-time (6.3); (2) channel
 CREATE TABLE llm_usage (
     id                    BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     created_at            TIMESTAMPTZ NOT NULL DEFAULT now(),
-    principal             UUID        NOT NULL,                 -- no FK: anonymous is not a user row
+    principal             UUID        NOT NULL,                 -- no FK: a ledger row outlives its principal
     channel_instance_id   TEXT        NULL,                     -- no FK
     conversation_id       UUID        NULL,                     -- no FK
     turn_id               UUID        NULL,
