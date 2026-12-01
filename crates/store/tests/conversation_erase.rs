@@ -857,3 +857,35 @@ async fn erasable_conversation_ids_covers_the_principals_direct_conversations_on
         assert!(!ids.contains(&c), "{r}: a group or a shared conversation is not added by the request");
     }
 }
+
+#[tokio::test]
+async fn still_erasable_follows_the_same_rule_and_the_sender_index_exists() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let alice = user_with_identity(&pool, "alice", "c1", "alice-n").await;
+    let conv = conv_with_senders(&pool, "c1", "d-alice", Some(1), &[Some("alice-n")]).await;
+    assert!(kubeclaw_store::conversation::still_erasable(&pool, alice, conv, None).await.unwrap());
+    // Another sender speaks after the list was computed: no longer erasable.
+    kubeclaw_store::conversation::append_message_from(
+        &pool,
+        kubeclaw_store::conversation::ConversationId(conv),
+        "user",
+        &serde_json::json!("hi"),
+        None,
+        Some("bob-n"),
+    )
+    .await
+    .unwrap();
+    assert!(!kubeclaw_store::conversation::still_erasable(&pool, alice, conv, None).await.unwrap());
+    // A flip to group also drops it.
+    let conv2 = conv_with_senders(&pool, "c1", "d2", Some(1), &[Some("alice-n")]).await;
+    assert!(kubeclaw_store::conversation::still_erasable(&pool, alice, conv2, None).await.unwrap());
+    kubeclaw_store::conversation::record_kind(&pool, kubeclaw_store::conversation::ConversationId(conv2), 2).await.unwrap();
+    assert!(!kubeclaw_store::conversation::still_erasable(&pool, alice, conv2, None).await.unwrap());
+    // Migration 0095's index is present.
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_indexes WHERE indexname = 'message_user_sender_idx'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+}

@@ -1563,13 +1563,25 @@ pub async fn erasable_conversation_ids(
     also: Option<(&str, &str)>,
 ) -> anyhow::Result<Vec<uuid::Uuid>> {
     let (also_instance, also_ref) = also.unzip();
-    sqlx::query_scalar(
-        r#"SELECT c.id FROM conversation c
+    // Driven from the principal's identities (errata E13): the candidates are the conversations holding a user message whose sender is
+    // one of the principal's subjects, found through `message_user_sender_idx` (migration 0095), not a scan of every direct
+    // conversation. The "no other non-empty sender" exclusion then runs only for those candidates (and the `also` conversation).
+    let mut tx = pool.begin().await.context("erasable_conversation_ids: begin")?;
+    sqlx::query("SET LOCAL statement_timeout = '60s'")
+        .execute(&mut *tx)
+        .await
+        .context("erasable_conversation_ids: statement_timeout")?;
+    let ids = sqlx::query_scalar(
+        r#"WITH cand AS (
+               SELECT DISTINCT c.id
+               FROM identity i
+               JOIN message m ON m.native_identity = i.subject AND m.role = 'user'
+               JOIN conversation c ON c.id = m.conversation_id AND i.provider = 'channel:' || c.channel_instance_id
+               WHERE i.user_id = $1 AND i.provider LIKE 'channel:%' AND c.kind = 1
+           )
+           SELECT c.id FROM conversation c
            WHERE c.owner_principal = $1
-              OR (c.kind = 1
-                  AND EXISTS (SELECT 1 FROM message m JOIN identity i
-                                ON i.provider = 'channel:' || c.channel_instance_id AND i.subject = m.native_identity
-                              WHERE m.conversation_id = c.id AND m.role = 'user' AND i.user_id = $1)
+              OR (c.id IN (SELECT id FROM cand)
                   AND NOT EXISTS (SELECT 1 FROM message m
                                   WHERE m.conversation_id = c.id AND m.role = 'user'
                                     AND m.native_identity IS NOT NULL AND m.native_identity <> ''
@@ -1588,9 +1600,52 @@ pub async fn erasable_conversation_ids(
     .bind(principal)
     .bind(also_instance)
     .bind(also_ref)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await
-    .context("erasable_conversation_ids")
+    .context("erasable_conversation_ids")?;
+    tx.commit().await.context("erasable_conversation_ids: commit")?;
+    Ok(ids)
+}
+
+/// Whether `conversation_id` is STILL erasable for `principal` (the same rule as [`erasable_conversation_ids`], for one conversation):
+/// re-checked by a principal erase after it holds the conversation's slot, because the list was computed earlier and a conversation can
+/// gain another sender's message or flip to a group in between (errata E12).
+pub async fn still_erasable(
+    pool: &PgPool,
+    principal: uuid::Uuid,
+    conversation_id: uuid::Uuid,
+    also: Option<(&str, &str)>,
+) -> anyhow::Result<bool> {
+    let (also_instance, also_ref) = also.unzip();
+    sqlx::query_scalar(
+        r#"SELECT EXISTS (SELECT 1 FROM conversation c
+           WHERE c.id = $4
+             AND (c.owner_principal = $1
+              OR (c.kind = 1
+                  AND EXISTS (SELECT 1 FROM message m JOIN identity i
+                                ON i.provider = 'channel:' || c.channel_instance_id AND i.subject = m.native_identity
+                              WHERE m.conversation_id = c.id AND m.role = 'user' AND i.user_id = $1)
+                  AND NOT EXISTS (SELECT 1 FROM message m
+                                  WHERE m.conversation_id = c.id AND m.role = 'user'
+                                    AND m.native_identity IS NOT NULL AND m.native_identity <> ''
+                                    AND NOT EXISTS (SELECT 1 FROM identity i
+                                                    WHERE i.provider = 'channel:' || c.channel_instance_id
+                                                      AND i.subject = m.native_identity AND i.user_id = $1)))
+              OR (c.channel_instance_id = $2 AND c.conversation_ref = $3 AND c.kind IS DISTINCT FROM 2
+                  AND NOT EXISTS (SELECT 1 FROM message m
+                                  WHERE m.conversation_id = c.id AND m.role = 'user'
+                                    AND m.native_identity IS NOT NULL AND m.native_identity <> ''
+                                    AND NOT EXISTS (SELECT 1 FROM identity i
+                                                    WHERE i.provider = 'channel:' || c.channel_instance_id
+                                                      AND i.subject = m.native_identity AND i.user_id = $1)))))"#,
+    )
+    .bind(principal)
+    .bind(also_instance)
+    .bind(also_ref)
+    .bind(conversation_id)
+    .fetch_one(pool)
+    .await
+    .context("still_erasable")
 }
 
 #[derive(Clone, Copy)]
