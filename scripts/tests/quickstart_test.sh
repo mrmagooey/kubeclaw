@@ -82,7 +82,12 @@ cat >"$STUBS/curl" <<'EOF'
 echo "$*" >>"$STUB/curl.log"
 case "$*" in
   *readyz*) printf '200' ;;
-  *) cat >"$STUB/curl.stdin"; printf 'event: typing\ndata: {"typing":true}\n\ndata: {"delta":"hel"}\n\ndata: {"done":true,"text":"reply: hello back"}\n\n' ;;
+  *) cat >"$STUB/curl.stdin"
+     if [ -f "$STUB/curl.turn-error" ]; then
+       printf 'data: {"done":true,"text":"Error { code: \\"turn_error\\", message: \\"boom\\" }"}\n\n'
+     else
+       printf 'event: typing\ndata: {"typing":true}\n\ndata: {"delta":"hel"}\n\ndata: {"done":true,"text":"reply: hello back"}\n\n'
+     fi ;;
 esac
 EOF
 chmod +x "$STUBS"/*
@@ -160,6 +165,20 @@ grep -Eq '^  - \.\./' "$K" && ! grep -Eq '^  - /' "$K"; check "the generated kus
 [ -s "$STUB/applied.yaml" ] && ! grep -q 'REGISTRY/' "$STUB/applied.yaml" && grep -q "image: kubeclaw-qs/coordinator:$TAG" "$STUB/applied.yaml"; check "kubectl kustomize renders it: no REGISTRY/ placeholder, the coordinator image is ours" $?
 grep -q "KUBECLAW_WORKSPACE_INIT_IMAGE" -A1 "$STUB/applied.yaml" && grep -A1 'KUBECLAW_WORKSPACE_INIT_IMAGE' "$STUB/applied.yaml" | grep -q "value: kubeclaw-qs/coordinator:$TAG"; check "the workspace-init image is replaced with the coordinator image" $?
 grep -q 'name: fake-llm' "$STUB/applied.yaml" && ! grep -q 'KUBECLAW_OIDC_ISSUER' "$STUB/applied.yaml"; check "the render has fake-llm and no OIDC wiring" $?
+python3 -I - "$STUB/applied.yaml" <<'PY'; check "every namespaced object renders into namespace kubeclaw (the mode component's too)" $?
+import sys, re
+cluster_scoped = {"Namespace", "ClusterRole", "ClusterRoleBinding", "CustomResourceDefinition"}
+bad = []
+for doc in open(sys.argv[1]).read().split("\n---\n"):
+    kind = re.search(r"^kind: (\S+)", doc, re.M)
+    name = re.search(r"^  name: (\S+)", doc, re.M)
+    if not kind or kind.group(1) in cluster_scoped:
+        continue
+    if not re.search(r"^  namespace: kubeclaw$", doc, re.M):
+        bad.append(f"{kind.group(1)}/{name.group(1) if name else '?'}")
+if bad:
+    print("    not in kubeclaw:", ", ".join(bad)); sys.exit(1)
+PY
 grep -q 'delete pod qs-bootstrap' "$STUB/kubectl.log" && grep -q -- 'run qs-bootstrap --rm -i --restart=Never' "$STUB/kubectl.log"; check "the bootstrap pod is run with kubectl run --rm -i --restart=Never" $?
 grep -q 'kubeclaw.io/postgres-client=true,kubeclaw.io/admin-client=true' "$STUB/kubectl.log"; check "  with the postgres-client and admin-client labels" $?
 OV="$(grep -o -- '--overrides=.*' "$STUB/kubectl.log" | head -1 | sed 's/^--overrides=//')"
@@ -281,6 +300,10 @@ python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["user"]
 sleep 0.3; for p in $(cat "$STUB/pf.pids"); do ! kill -0 "$p" 2>/dev/null; done; check "chat.sh kills its port-forward on exit" $?
 all_lines_match "$STUB/kubectl.log" '^--context kubeclaw-quickstart '; check "  chat.sh's kubectl calls are pinned to the context" $?
 : >"$STUB/pf.pids"
+touch "$STUB/curl.turn-error"
+bash "$QS/chat.sh" 'hi' >"$STUB/out" 2>"$STUB/err"; rc=$?
+rm -f "$STUB/curl.turn-error"
+[ "$rc" = 1 ] && [ ! -s "$STUB/out" ] && grep -q 'the turn failed' "$STUB/err"; check "chat.sh exits 1 and prints to stderr when the turn failed" $?
 printf 'first\n\nsecond\nexit\n' | bash "$QS/chat.sh" >"$STUB/out" 2>/dev/null; rc=$?
 [ "$rc" = 0 ] && [ "$(grep -c '^reply: hello back$' "$STUB/out")" = 2 ]; check "chat.sh with no argument loops over lines (two messages, empty line skipped, exit ends)" $?
 sleep 0.3; for p in $(cat "$STUB/pf.pids"); do ! kill -0 "$p" 2>/dev/null; done; check "  the interactive loop also kills its port-forward" $?

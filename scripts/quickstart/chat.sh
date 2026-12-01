@@ -51,6 +51,10 @@ for line in sys.stdin:
 if text is None:
     sys.stderr.write("chat.sh: the reply stream ended without a final message\n")
     sys.exit(1)
+# reference/channel-http renders the End error of a failed turn into the final text as `Error { code: "...", message: "..." }`.
+if text.startswith("Error { code:"):
+    sys.stderr.write("chat.sh: the turn failed: " + text + "\n")
+    sys.exit(1)
 print(text)
 '
 }

@@ -216,6 +216,9 @@ relpath() { # relpath TARGET FROM: kustomize rejects an absolute directory in re
 OVERLAY_REL="$(relpath "$QS_REPO_ROOT/deploy/overlays/quickstart" "$KDIR")"
 COMP_REL="$(relpath "$QS_REPO_ROOT/deploy/components/quickstart-$MODE" "$KDIR")"
 {
+  # namespace: the overlay's own `namespace:` does not reach what the mode COMPONENT adds at this level (found by the first
+  # real run: fake-llm landed in `default`), so it is set here too.
+  printf 'namespace: %s\n' "$QS_NS"
   printf 'resources:\n  - %s\ncomponents:\n  - %s\n' "$OVERLAY_REL" "$COMP_REL"
   printf 'images:\n'
   printf '  - {name: REGISTRY/kubeclaw-broker, newName: %s/broker, newTag: %s}\n' "$QS_IMAGE_PREFIX" "$TAG"
