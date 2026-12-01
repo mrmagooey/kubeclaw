@@ -1685,7 +1685,7 @@ against a real Conduit homeserver:
      call's cost, and a named human with no `llm_call` bucket is
      unrestricted by the existing missing-bucket rule (bounded only by the
      per-turn budget and `llm_turn`). Token and cost usage budgets now exist
-     separately (risks 405-409); quotas still count calls.
+     separately (risks 405-410); quotas still count calls.
 116. **Service tokens are bearer credentials until rotated or expired.**
      Anyone holding one can act as `svc:<cap>` within that principal's
      grants and buckets for up to 90 days; mitigations are rotate-on-demand,
@@ -2462,6 +2462,7 @@ Accepted residuals of the fixes and docs of that round. Do not rediscover these 
 407. **Unpriced models and unmeasured calls are invisible to cost budgets.** A model without a price in `KUBECLAW_MODEL_PRICES` adds 0 to a cost budget (reported as `unpriced_calls`; the `PUT` guard is point-in-time); calls whose response has no usage block, gateway streams dropped midway and upstream errors are unrecorded.
 408. **Group totals and channel scope move.** A group's spend is the sum over its current members (membership changes and erasure move it; one user counts in every group it is in); a channel instance re-created under the same id inherits the old period's spend until retention clears it.
 409. **No self-service usage view, static prices, UTC periods.** A user cannot read their own usage or budget (no tool; admin only); prices are static env with no re-pricing of history; periods are UTC day or month; cost rounds half-up to micro-USD per call; no per-model budgets or invoices.
+410. **Usage writes spawned during runtime shutdown can be lost uncounted.** A model call cancelled or dropped records its usage on a spawned task (the drop guard); if the runtime is shutting down, that task may never run, and the call is neither in the ledger nor in `kubeclaw_llm_usage_unmeasured_total` (a drop with no runtime at all is counted). Spend can therefore be undercounted by the calls cut off at a coordinator stop.
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 

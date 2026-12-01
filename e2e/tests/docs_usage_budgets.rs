@@ -1,10 +1,10 @@
-//! Docs gate for usage accounting and budgets (risks 405-409, scenario-gaps row, changelog). No cluster: string presence in the
+//! Docs gate for usage accounting and budgets (risks 405-410, scenario-gaps row, changelog). No cluster: string presence in the
 //! shipped docs, whitespace-normalised.
 mod support_docs;
 use support_docs::{assert_mentions, read_norm};
 
 #[test]
-fn project_state_has_risks_405_to_409() {
+fn project_state_has_risks_405_to_410() {
     let doc = read_norm("docs/PROJECT-STATE.md");
     let plain = doc.replace("**", "");
     for (n, title) in [
@@ -24,6 +24,10 @@ fn project_state_has_risks_405_to_409() {
         (
             409,
             "No self-service usage view, static prices, UTC periods.",
+        ),
+        (
+            410,
+            "Usage writes spawned during runtime shutdown can be lost uncounted.",
         ),
     ] {
         assert!(

@@ -8,7 +8,7 @@ document means the document and a pinned fact have parted: fix the document, or,
 - `e2e/tests/docs_*.rs`: prose and structure pins, one file per feature, each a no-cluster file listed in
   `e2e/gate/no-cluster.txt`. They share `e2e/tests/support_docs/mod.rs` (`read_norm`, `assert_mentions`, `assert_absent`,
   `assert_heading`, `assert_table_row`), which is itself tested by `e2e/tests/docs_support_selftest.rs`. Example: `docs_usage_budgets.rs`
-  pins the usage budgets docs (PROJECT-STATE risks 405-409, the scenario-gaps row, the changelog entry).
+  pins the usage budgets docs (PROJECT-STATE risks 405-410, the scenario-gaps row, the changelog entry).
 - `crates/coordinator/tests/docs_*.rs`: derived checks (`docs_env_reference.rs`, `docs_admin_api.rs`, `docs_derived.rs`,
   `docs_install_b2.rs`, and the per-feature files `docs_capability_credentials.rs`, `docs_capability_health.rs`,
   `docs_device_identity.rs`, `docs_registration_policy.rs`, `docs_workload_identity.rs`).
