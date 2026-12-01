@@ -13,7 +13,7 @@ pub struct Database {
     pub readiness: crate::readiness::Readiness,
 }
 
-/// Connects, migrates, starts the pool and outbox samplers, retention and the readiness checker, and
+/// Connects, migrates, starts the pool and outbox samplers and the readiness checker, and
 /// sweeps stale pending approvals.
 pub async fn open_database(config: &CoordinatorConfig) -> anyhow::Result<Database> {
     let pool = PgPoolOptions::new()
@@ -26,11 +26,6 @@ pub async fn open_database(config: &CoordinatorConfig) -> anyhow::Result<Databas
         .context("running database migrations")?;
     crate::db_metrics::set_pool(&pool);
     crate::outbox_metrics::spawn_sampler(pool.clone(), crate::outbox_metrics::SAMPLE_INTERVAL);
-    crate::retention::spawn(
-        pool.clone(),
-        crate::retention::RetentionSettings::from_config(config),
-        config.retention_tick_secs,
-    );
     // Spec V3: the dedicated readiness checker (own one-connection pool, outside the main pool's limit) starts before any listener
     // serves; `/readyz` on the blob listener reads its state.
     let readiness = crate::readiness::Readiness::new(crate::readiness::CHECK_INTERVAL);

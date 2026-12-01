@@ -196,6 +196,10 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (default 400; 0 = keep forever; else `32..=3650`, so a whole month's budget is never cut):
     /// `llm_usage_daily` rollup rows older than this are deleted.
     pub retention_usage_daily_days: u32,
+    /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (default 0 = keep; else `1..=3650`): the deployment default idle age after which a
+    /// conversation is erased as a whole; a channel instance's `conversation_retention_days` overrides it
+    /// (docs/specs/2026-12-01-v2-data-governance.md D4).
+    pub retention_conversation_days: u32,
     /// `KUBECLAW_MODEL_PRICES` (unset or empty = no prices): USD per million tokens by model id, parsed strictly
     /// (`crate::usage::ModelPrices::parse`). A model without a price is recorded with a NULL cost.
     pub model_prices: crate::usage::ModelPrices,
@@ -359,6 +363,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("retention_turn_days", &self.retention_turn_days)
             .field("retention_usage_days", &self.retention_usage_days)
             .field("retention_usage_daily_days", &self.retention_usage_daily_days)
+            .field("retention_conversation_days", &self.retention_conversation_days)
             .field("model_prices", &self.model_prices)
             .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
             .field("turn_max_resumes", &self.turn_max_resumes)
@@ -581,6 +586,7 @@ impl CoordinatorConfig {
         let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", std::env::var_os("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
         let retention_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", std::env::var_os("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
         let retention_usage_daily_days = parse_retention_usage_daily_days(std::env::var_os("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
+        let retention_conversation_days = parse_retention_days("KUBECLAW_RETENTION_CONVERSATION_DAYS", std::env::var_os("KUBECLAW_RETENTION_CONVERSATION_DAYS").as_deref(), 0, 1, 3650)?;
         let model_prices = parse_model_prices(std::env::var_os("KUBECLAW_MODEL_PRICES").as_deref())?;
         let turn_recovery_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", std::env::var_os("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS").as_deref(), 900, 0, 86400)?;
         let turn_max_resumes = parse_bounded_seconds("KUBECLAW_TURN_MAX_RESUMES", std::env::var_os("KUBECLAW_TURN_MAX_RESUMES").as_deref(), 3, 0, 10)? as u32;
@@ -733,6 +739,7 @@ impl CoordinatorConfig {
             retention_turn_days,
             retention_usage_days,
             retention_usage_daily_days,
+            retention_conversation_days,
             model_prices,
             turn_recovery_max_age_secs,
             turn_max_resumes,
@@ -1430,6 +1437,7 @@ mod tests {
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
+        "KUBECLAW_RETENTION_CONVERSATION_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
@@ -1780,6 +1788,7 @@ mod tests {
             retention_turn_days: 30,
             retention_usage_days: 90,
             retention_usage_daily_days: 400,
+            retention_conversation_days: 0,
             model_prices: Default::default(),
             turn_recovery_max_age_secs: 900,
             turn_max_resumes: 3,
@@ -1858,13 +1867,14 @@ mod tests {
             ("KUBECLAW_RETENTION_TURN_DAYS", "55"),
             ("KUBECLAW_RETENTION_USAGE_DAYS", "66"),
             ("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "77"),
+            ("KUBECLAW_RETENTION_CONVERSATION_DAYS", "88"),
         ] {
             std::env::set_var(var, v);
         }
         let c = CoordinatorConfig::from_env().unwrap();
         let s = crate::retention::RetentionSettings::from_config(&c);
         // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
-        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77 });
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88 });
         clear_all();
     }
 
@@ -2560,6 +2570,7 @@ mod tests {
             ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
             ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
+            ("KUBECLAW_RETENTION_CONVERSATION_DAYS", 0, 1, 3650),
         ] {
             assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
             assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");

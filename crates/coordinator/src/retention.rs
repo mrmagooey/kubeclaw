@@ -4,19 +4,33 @@
 //! Classes, in order: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`. A class whose day setting
 //! is 0 is skipped (`blob` has no setting: the orphan sweep always runs). Each class has its own error scope: an error ends that class
 //! for this pass, is recorded in the report and the next class still runs.
+//!
+//! After the store classes the loop runs the coordinator-side conversation step ([`run_conversation_pass`], docs/specs/2026-12-01-v2-data-governance.md
+//! 6.3): idle conversations are erased whole through the conversation erase, never cancelling a running turn. It is not one of
+//! [`CLASSES`] (those are the store classes [`run_pass_until`] iterates); its metric series is [`CONVERSATION_CLASS`].
 
 use crate::config::CoordinatorConfig;
 use crate::supervise::{self, FailureEpisode, PassResult, Transition};
 use futures::FutureExt;
+use crate::turn::control::{Admission, Owner, SlotKey};
+use crate::turn::TurnDeps;
 use kubeclaw_metrics::CounterVec;
+use kubeclaw_store::conversation::{self, EraseBy, Scope};
 use kubeclaw_store::retention as store;
 use sqlx::PgPool;
 use std::collections::BTreeMap;
 use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// The `class` label values, in pass order.
 pub const CLASSES: &[&str] = &["audit", "lifecycle_outbox", "task_event_outbox", "task_result", "agent_run", "turn", "usage", "usage_daily", "blob"];
+
+/// The `class` label value of the conversation step (its series is created at 0 with the store classes').
+pub const CONVERSATION_CLASS: &str = "conversation";
+/// Conversations per candidate query, and queries per pass (500 conversations per pass).
+pub const CONVERSATION_BATCH: i64 = 50;
+pub const CONVERSATION_MAX_BATCHES: u32 = 10;
 
 /// Rows per statement.
 pub const BATCH: i64 = 5000;
@@ -39,6 +53,7 @@ pub fn init_metrics() {
     for c in CLASSES {
         DELETED.with(&[c]);
     }
+    DELETED.with(&[CONVERSATION_CLASS]);
 }
 
 /// The counter's current value for `class` (tests assert deltas: the static is process-global).
@@ -63,6 +78,9 @@ pub struct RetentionSettings {
     pub usage_days: u32,
     /// The `llm_usage_daily` rollup (`KUBECLAW_RETENTION_USAGE_DAILY_DAYS`, default 400, at least 32 when set).
     pub usage_daily_days: u32,
+    /// `KUBECLAW_RETENTION_CONVERSATION_DAYS`: the deployment default idle age of a conversation (0 = keep). Used only by the
+    /// coordinator-side conversation step ([`run_conversation_pass`]), never by [`run_pass_until`]'s store classes.
+    pub conversation_days: u32,
 }
 
 impl RetentionSettings {
@@ -75,6 +93,7 @@ impl RetentionSettings {
             turn_days: c.retention_turn_days,
             usage_days: c.retention_usage_days,
             usage_daily_days: c.retention_usage_daily_days,
+            conversation_days: c.retention_conversation_days,
         }
     }
 }
@@ -320,8 +339,172 @@ async fn run_class(
     Ok(false)
 }
 
-/// Starts the `retention` loop: the first pass after `tick` (or 5 minutes), then one every `tick` (or hour).
-pub fn spawn(pool: PgPool, settings: RetentionSettings, tick: Option<u64>) -> tokio::task::JoinHandle<()> {
+/// Batch size and cap of the conversation step.
+#[derive(Debug, Clone, Copy)]
+pub struct ConversationOptions {
+    pub batch: i64,
+    pub max_batches: u32,
+}
+
+impl ConversationOptions {
+    pub const PRODUCTION: Self = Self { batch: CONVERSATION_BATCH, max_batches: CONVERSATION_MAX_BATCHES };
+}
+
+/// What one conversation step did. Counts and ids only (content-free).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConversationReport {
+    /// Candidates looked at.
+    pub examined: u64,
+    pub erased: u64,
+    /// Skipped: a turn is running or queued on the conversation (the step never cancels).
+    pub busy: u64,
+    /// Skipped: a pending approval, a running task or a non-terminal agent run.
+    pub open_work: u64,
+    /// Skipped: the erase found it held or active again once locked.
+    pub changed: u64,
+    /// The open-work check or the erase failed; logged at WARN, the next candidate ran.
+    pub failed: u64,
+    /// Up to [`MAX_LISTED`] skipped conversations with their reason, for the second INFO line.
+    pub skipped: Vec<(uuid::Uuid, &'static str)>,
+    /// The step stopped early because the process is shutting down.
+    pub stopped: bool,
+    /// The candidate query failed: the step ended there (conversations already erased stay counted).
+    pub error: Option<String>,
+}
+
+/// Skipped conversation ids listed in the second INFO line.
+const MAX_LISTED: usize = 20;
+
+impl ConversationReport {
+    fn skip(&mut self, id: uuid::Uuid, reason: &'static str) {
+        match reason {
+            "busy" => self.busy += 1,
+            "open_work" => self.open_work += 1,
+            "changed" => self.changed += 1,
+            _ => self.failed += 1,
+        }
+        if self.skipped.len() < MAX_LISTED {
+            self.skipped.push((id, reason));
+        }
+    }
+
+    /// The per-pass INFO lines (spec 6.3). `held_skipped` is always 0: held conversations are filtered by the candidate query.
+    fn log(&self) {
+        tracing::info!(
+            "conversation retention: examined={} erased={} held_skipped=0 busy={} open_work={} changed={} failed={}",
+            self.examined, self.erased, self.busy, self.open_work, self.changed, self.failed
+        );
+        if !self.skipped.is_empty() {
+            let list: Vec<String> = self.skipped.iter().map(|(id, why)| format!("{id}={why}")).collect();
+            tracing::info!("conversation retention skipped: {}", list.join(" "));
+        }
+    }
+}
+
+/// The effective retention days of `instance` now (its override, else `default`), cached for the pass.
+async fn instance_days(pool: &PgPool, cache: &mut BTreeMap<String, i32>, instance: &str, default: i32) -> anyhow::Result<i32> {
+    if let Some(d) = cache.get(instance) {
+        return Ok(*d);
+    }
+    let days = kubeclaw_store::registry::get_channel_instance(pool, instance)
+        .await?
+        .and_then(|i| i.conversation_retention_days)
+        .unwrap_or(default);
+    cache.insert(instance.to_string(), days);
+    Ok(days)
+}
+
+/// One conversation retention step (spec 6.3). Candidates are the idle, not held conversations of the effective policy
+/// (`default_days` plus each instance's override; 0 = keep), oldest first, in keyset batches. For each: stop on `stop()`; take the
+/// conversation's turn slot with a NON-cancelling `try_start` (`None` = busy, skipped); with the slot held skip a conversation with open
+/// work; erase it through `erase_by_id_as(Retention)` (which re-checks hold and idleness under the row lock) and run the same
+/// post-commit steps as the admin and channel deletes. Never cancels a turn. Per-conversation failures are counted and the next one runs.
+pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts: ConversationOptions, stop: &(dyn Fn() -> bool + Sync)) -> ConversationReport {
+    let mut r = ConversationReport::default();
+    let default = i32::try_from(default_days).unwrap_or(i32::MAX);
+    let mut after = None;
+    let mut days_by_instance: BTreeMap<String, i32> = BTreeMap::new();
+    for _ in 0..opts.max_batches {
+        let batch = match conversation::idle_candidates(&deps.pool, default, Scope::Policy(None), after, opts.batch).await {
+            Ok(b) => b,
+            Err(e) => {
+                r.error = Some(format!("{e:#}"));
+                break;
+            }
+        };
+        let Some(last) = batch.last() else { break };
+        after = Some((last.last_activity, last.id));
+        let full = batch.len() as i64 >= opts.batch;
+        for c in batch {
+            if stop() {
+                r.stopped = true;
+                return r;
+            }
+            r.examined += 1;
+            let key = SlotKey::new(&c.instance, &c.conversation_ref);
+            let admission = Admission {
+                turn_id: format!("retention-{}", uuid::Uuid::new_v4()),
+                owner: Owner::new(kubeclaw_store::PrincipalId(kubeclaw_store::ANONYMOUS_PRINCIPAL), ""),
+                idempotency_key: None,
+            };
+            let Some(_slot) = deps.turn_control.try_start(key, admission) else {
+                r.skip(c.id, "busy");
+                continue;
+            };
+            match conversation::has_open_work(&deps.pool, c.id).await {
+                Ok(false) => {}
+                Ok(true) => {
+                    r.skip(c.id, "open_work");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(conversation_id = %c.id, error = %format!("{e:#}"), "conversation retention: open-work check failed; skipped");
+                    r.skip(c.id, "error");
+                    continue;
+                }
+            }
+            // The effective days of this conversation, for the audit reason: its instance's override, else the default.
+            let days = match instance_days(&deps.pool, &mut days_by_instance, &c.instance, default).await {
+                // Keep (0) now: the override changed since selection; the next pass decides.
+                Ok(0) => {
+                    r.skip(c.id, "changed");
+                    continue;
+                }
+                Ok(d) => d,
+                Err(e) => {
+                    tracing::warn!(conversation_id = %c.id, error = %format!("{e:#}"), "conversation retention: policy read failed; skipped");
+                    r.skip(c.id, "error");
+                    continue;
+                }
+            };
+            match conversation::erase_by_id_as(&deps.pool, c.id, EraseBy::Retention { days }).await {
+                Ok(Some(e)) => {
+                    crate::turn::approval_row::announce_erased_approvals(&deps.pool, &deps.turn_control, &e.cancelled_approvals).await;
+                    crate::turn::warm::delete_pods(deps.jobs.as_ref(), &e.warm_pods).await;
+                    crate::turn::volume::delete_pvcs(deps.jobs.as_ref(), &e.volumes_pending).await;
+                    deps.turn_control.activity().notify_roster_changed(e.conversation_id);
+                    DELETED.add(&[CONVERSATION_CLASS], 1);
+                    r.erased += 1;
+                }
+                Ok(None) => r.skip(c.id, "changed"),
+                Err(e) => {
+                    tracing::warn!(conversation_id = %c.id, error = %format!("{e:#}"), "conversation retention: erase failed; the next candidate runs");
+                    r.skip(c.id, "error");
+                }
+            }
+            // `_slot` drops here, after the commit: a message that queued meanwhile creates a fresh conversation.
+        }
+        if !full {
+            break;
+        }
+    }
+    r
+}
+
+/// Starts the `retention` loop: the first pass after `tick` (or 5 minutes), then one every `tick` (or hour). A pass is the store
+/// classes, then the conversation step (own error scope, same panic guard). Started by `server::loops::spawn_background_loops`, where
+/// the turn dependencies the conversation step needs exist.
+pub fn spawn(deps: Arc<TurnDeps>, settings: RetentionSettings, tick: Option<u64>) -> tokio::task::JoinHandle<()> {
     init_metrics();
     let (initial, period) = match tick {
         Some(t) => (Duration::from_secs(t), Duration::from_secs(t)),
@@ -334,7 +517,7 @@ pub fn spawn(pool: PgPool, settings: RetentionSettings, tick: Option<u64>) -> to
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             interval.tick().await;
-            let report = match AssertUnwindSafe(run_pass(&pool, &settings)).catch_unwind().await {
+            let report = match AssertUnwindSafe(run_pass(&deps.pool, &settings)).catch_unwind().await {
                 Ok(r) => r,
                 Err(panic) => {
                     handle.pass(PassResult::Panicked);
@@ -357,7 +540,30 @@ pub fn spawn(pool: PgPool, settings: RetentionSettings, tick: Option<u64>) -> to
             if report.stopped {
                 tracing::info!("retention pass stopped early: shutting down");
             }
-            handle.pass(if report.failed() { PassResult::Failed } else { PassResult::Ok });
+            let mut failed = report.failed();
+            if !report.stopped {
+                match AssertUnwindSafe(run_conversation_pass(&deps, settings.conversation_days, ConversationOptions::PRODUCTION, &supervise::is_shutting_down)).catch_unwind().await {
+                    Ok(cr) => {
+                        let errored = cr.error.is_some();
+                        let t = episodes.entry(CONVERSATION_CLASS).or_default().observe(errored);
+                        match t {
+                            Transition::Failed => tracing::warn!(class = CONVERSATION_CLASS, error = cr.error.as_deref().unwrap_or(""), "retention class failed; it will retry next pass"),
+                            Transition::Recovered => tracing::info!(class = CONVERSATION_CLASS, "retention class recovered"),
+                            Transition::Unchanged => {}
+                        }
+                        cr.log();
+                        if cr.stopped {
+                            tracing::info!("conversation retention stopped early: shutting down");
+                        }
+                        failed |= errored;
+                    }
+                    Err(panic) => {
+                        tracing::error!(panic = %crate::panic_message(&*panic), "conversation retention panicked; continuing");
+                        failed = true;
+                    }
+                }
+            }
+            handle.pass(if failed { PassResult::Failed } else { PassResult::Ok });
         }
     })
 }

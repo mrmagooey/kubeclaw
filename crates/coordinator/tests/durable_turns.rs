@@ -881,6 +881,7 @@ async fn the_turn_retention_class_deletes_old_ended_rows_only() {
         turn_days: 0,
         usage_days: 0,
         usage_daily_days: 0,
+        conversation_days: 0,
     };
     let r = run_pass_with(&pool, &none, 100, 5).await;
     assert_eq!(r.deleted("turn"), 0, "0 keeps");

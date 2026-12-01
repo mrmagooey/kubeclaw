@@ -34,6 +34,9 @@ pub fn spawn_background_loops(
     );
     // T5: keeps this process's unfinished `turn` rows leased (every 20 s, 60 s lease); stops on the shutdown signal.
     let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone());
+    // Hourly retention: the store classes, then the conversation step (needs the turn dependencies, so it starts here, not with the
+    // database; the first pass is 5 minutes after start).
+    crate::retention::spawn(deps.clone(), crate::retention::RetentionSettings::from_config(config), config.retention_tick_secs);
     // The activity hub's retention sweep (docs/specs/2026-11-27-v2-activity.md section 4.2); stops with the hub.
     turn_control.activity().spawn_sweeper();
     // Picks up rule edits made through another replica or directly in the database.
