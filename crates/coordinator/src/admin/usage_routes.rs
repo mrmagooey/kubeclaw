@@ -6,6 +6,9 @@
 //! the store call (404 for an unknown subject). Like quota buckets, usage budgets bound consumption and grant no permission, so there
 //! is no escalation guard.
 
+// `AdminError` is the admin surface's one error type (as in the other route modules, which the clippy baseline counts).
+#![allow(clippy::result_large_err)]
+
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
