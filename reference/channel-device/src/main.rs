@@ -14,17 +14,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tonic::metadata::MetadataValue;
-use tonic::Request;
 
+use kubeclaw_channel_sdk::{Backoff, ChannelLink, LinkConfig, LinkSender};
 use kubeclaw_proto::channel::{
-    channel_msg, channel_service_client::ChannelServiceClient, coordinator_msg, ChannelMsg,
-    Control, ConversationKind, CoordinatorMsg, Features, IdentityEvent, IdentityEventKind, Inbound,
-    MessageRetracted, Register,
+    channel_msg, coordinator_msg, ChannelMsg, Control, ConversationKind, CoordinatorMsg, Features,
+    IdentityEvent, IdentityEventKind, Inbound, MessageRetracted, Register,
 };
 
-const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 /// Declared in `Register` and enforced here (413), as the conformance suite requires.
 const MAX_MESSAGE_BYTES: u32 = 65_536;
 const REPLY_RING: usize = 256;
@@ -275,7 +271,7 @@ fn dispatch(msg: CoordinatorMsg, replies: &Mutex<Replies>) {
 // ---------- HTTP control surface ----------
 
 struct AppState {
-    outbox: mpsc::Sender<ChannelMsg>,
+    outbox: LinkSender,
     replies: Arc<Mutex<Replies>>,
     seen: Mutex<HashSet<String>>,
 }
@@ -382,109 +378,6 @@ async fn get_replies(
     Json(serde_json::json!({"replies": replies.after(q.after), "last_seq": replies.next_seq}))
 }
 
-// ---------- the coordinator link (reconnects forever; a vehicle needs no smarter backoff) ----------
-
-type SharedOutboxRx = Arc<tokio::sync::Mutex<mpsc::Receiver<ChannelMsg>>>;
-
-/// Client-side liveness settings for the coordinator link (guide section 3).
-/// The coordinator never closes a healthy idle stream itself; a half-open path
-/// (NAT drop, killed route) is only ever detected by these client pings.
-struct LinkTuning {
-    keep_alive_interval: Duration,
-    keep_alive_timeout: Duration,
-    keep_alive_while_idle: bool,
-    tcp_keepalive: Duration,
-    connect_timeout: Duration,
-}
-
-const LINK_TUNING: LinkTuning = LinkTuning {
-    keep_alive_interval: Duration::from_secs(15),
-    keep_alive_timeout: Duration::from_secs(10),
-    keep_alive_while_idle: true,
-    tcp_keepalive: Duration::from_secs(60),
-    connect_timeout: Duration::from_secs(10),
-};
-
-/// The ONLY place a coordinator endpoint is built.
-fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
-    Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
-        .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
-        .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
-        .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
-        .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
-        .connect_timeout(LINK_TUNING.connect_timeout))
-}
-
-#[cfg(test)]
-mod link_tuning_tests {
-    use super::*;
-
-    #[test]
-    fn tuning_values_are_the_documented_ones() {
-        assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
-        assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
-        assert!(LINK_TUNING.keep_alive_while_idle);
-        assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
-        assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
-    }
-
-    #[test]
-    fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
-        assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
-        assert!(coordinator_endpoint("not a uri").is_err());
-    }
-}
-
-async fn connect_once(
-    cfg: &Config,
-    outbox_rx: SharedOutboxRx,
-    replies: Arc<Mutex<Replies>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let credential = std::fs::read_to_string(&cfg.credential_file)?
-        .trim()
-        .to_string();
-    let channel = coordinator_endpoint(&cfg.coordinator_addr)?
-        .connect()
-        .await?;
-    let mut client = ChannelServiceClient::new(channel);
-    let register = cfg.register();
-    let outbound = async_stream::stream! {
-        // Register MUST be the first message on every (re)connect.
-        yield ChannelMsg { payload: Some(channel_msg::Payload::Register(register)) };
-        let mut rx = outbox_rx.lock().await;
-        while let Some(m) = rx.recv().await {
-            yield m;
-        }
-    };
-    let mut req = Request::new(outbound);
-    req.metadata_mut()
-        .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
-    let mut inbound = client.session(req).await?.into_inner();
-    while let Some(msg) = inbound.message().await? {
-        dispatch(msg, &replies);
-    }
-    Ok(())
-}
-
-async fn run_channel_link(
-    cfg: Config,
-    outbox_rx: mpsc::Receiver<ChannelMsg>,
-    replies: Arc<Mutex<Replies>>,
-) {
-    let outbox_rx: SharedOutboxRx = Arc::new(tokio::sync::Mutex::new(outbox_rx));
-    let mut backoff = Duration::from_millis(500);
-    loop {
-        match connect_once(&cfg, outbox_rx.clone(), replies.clone()).await {
-            Ok(()) => backoff = Duration::from_millis(500),
-            Err(e) => {
-                tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
-                backoff = (backoff * 2).min(Duration::from_secs(5));
-            }
-        }
-        tokio::time::sleep(backoff).await;
-    }
-}
-
 #[tokio::main]
 async fn main() {
     {
@@ -498,9 +391,20 @@ async fn main() {
     }
     tracing_subscriber::fmt::init();
     let cfg = Config::from_env();
-    let (outbox_tx, outbox_rx) = mpsc::channel::<ChannelMsg>(256);
     let replies = Arc::new(Mutex::new(Replies::default()));
-    tokio::spawn(run_channel_link(cfg.clone(), outbox_rx, replies.clone()));
+    // Reconnects forever: 500 ms, 1 s, ... up to 5 s between attempts; a clean server close starts over from 500 ms.
+    let link_cfg = LinkConfig::new(
+        cfg.coordinator_addr.clone(),
+        cfg.credential_file.clone(),
+        cfg.register(),
+    )
+    .backoff(Backoff::new(Duration::from_secs(5)).reset_on_clean_close());
+    let (link, outbox_tx) = ChannelLink::new(link_cfg);
+    let link_replies = replies.clone();
+    link.spawn(move |msg| {
+        dispatch(msg, &link_replies);
+        std::future::ready(())
+    });
     let app = build_router(Arc::new(AppState {
         outbox: outbox_tx,
         replies,
@@ -657,7 +561,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_router_dedupes_on_message_id_unless_redeliver_and_rejects_oversize() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = LinkSender::channel(8);
         let app = build_router(Arc::new(AppState {
             outbox: tx,
             replies: Arc::new(Mutex::new(Replies::default())),
@@ -733,7 +637,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_retract_route_sends_the_frame_on_the_outbox() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = LinkSender::channel(8);
         let app = build_router(Arc::new(AppState {
             outbox: tx,
             replies: Arc::new(Mutex::new(Replies::default())),
