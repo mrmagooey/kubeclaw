@@ -82,6 +82,13 @@ patches:
         value:
           name: KUBECLAW_VOLUMES
           value: "true"
+      # docs/specs/2026-12-01-v2-data-governance.md C: `/forget-me` + `ERASE ME` in a direct conversation. Opt-in and triggered only by that exact
+      # message; no test but e2e/tests/self_erase.rs sends it, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_SELF_ERASE
+          value: "true"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
