@@ -241,8 +241,8 @@ a broken stream exits non-zero without that line.
 New module `crates/coordinator/src/self_erase.rs` (parser, texts, handler). After the `/secret` interception and before `/approve`, on
 EVERY scheme, with `control == None`, on the effective text (the verified body text for `signed_webhook`):
 
-- `/forget-me`: the whole trimmed message equals `/forget-me` or `/forget-me@<botname>` (ASCII case-insensitive; the bot-name rule of
-  `parse_secret_command`). Anything else (extra words) is ordinary text. -> `Admit::SelfEraseRequest(SelfEraseAttempt)`.
+- `/forget-me` (direct conversations only, errata E2): the whole trimmed message equals `/forget-me` or `/forget-me@<botname>` (ASCII case-insensitive; the bot-name rule of
+  `parse_secret_command`). Anything else (extra words) is ordinary text, and so is `/forget-me` in a group conversation. -> `Admit::SelfEraseRequest(SelfEraseAttempt)`.
 - `ERASE ME`: the trimmed message equals `erase me` (ASCII case-insensitive), the conversation is direct, and
   `self_erase::pending(pool, principal, instance, conversation_ref)` finds an unexpired row. -> `Admit::SelfEraseConfirm(SelfEraseAttempt)`.
   Without a pending row it is ordinary text.
@@ -255,7 +255,7 @@ delivery gets Start + End `duplicate_delivery`), never a turn, never in history,
 
 | # | Check | Refusal text (verbatim) |
 |---|---|---|
-| 1 | not a direct conversation | `Send /forget-me in a direct conversation with me.` |
+| 1 | not a direct conversation (defensive since errata E2: a group `/forget-me` is not intercepted, so this row is not reached from a channel) | `Send /forget-me in a direct conversation with me.` |
 | 2 | `KUBECLAW_SELF_ERASE` false | `Self-erasure is not enabled on this deployment. Ask an operator to erase your account.` |
 | 3 | principal anonymous, not `kind = 'human'`, or (scheme weak and `weak_sender` None) | `Your identity on this channel is not verified well enough to erase your account here. Ask an operator.` |
 | 4 | the principal's effective grants (`policy.effective_grants`) include any grant whose resource starts with `admin:` (`admin:*` included; T3 adds a `PermissionSet` helper if the field is private) | `Accounts with administrator access cannot be erased this way. Ask another operator.` |
@@ -470,3 +470,63 @@ conversation with a perpetually open approval never ages.
 
 Nothing in earlier specs is replaced. RET's "conversation data is never pruned" gains the policy of Part A; the INSTALL backup warning
 about the orphan sweep (restore step 4) is replaced by the hold.
+
+## 17. Errata (post-implementation review, 2026-12-01)
+
+Each entry is a behaviour change from the text above, made on branch `feat/data-governance` after the first review.
+
+**E1. Principal erase reaches the principal's direct conversations (A3).** `owned_conversation_ids` returned only `owner_principal = target`,
+which is set only for `oidc_jwt` non-group conversations, so on `adapter_attested` and `none` channels (the device and Signal vehicles) the
+"your direct conversations (every message in them)" promise of the request prompt was not kept. The shared `erase_principal` (admin erase
+and self-erase alike) now erases the set `store::conversation::erasable_conversation_ids(pool, principal, also)`: every conversation with
+`owner_principal = principal`, plus every conversation recorded as DIRECT (`conversation.kind = 1`; monotone, a conversation ever seen as a
+group is 2 and unknown `NULL` reads as group) that has at least one user message whose `native_identity` is one of the principal's
+`identity` subjects for provider `channel:<the conversation's instance>` and NO user message from any other non-empty `native_identity`.
+For self-erase `also` adds the conversation the request was made in (`EraseDeps.request_conversation`) unless it is a group or another sender
+spoke in it. Why this signal: `conversation_member` rows are written only for groups (`replace_roster` requires `kind = 2`), `turn` rows are
+pruned after 30 days (`turn_days`), and `owner_principal` is empty here; `message.native_identity` is written on every inbound user row and
+lives and dies with the conversation. Known limit: the identity rows are removed by the transactional rest of the erase, after the
+conversations; a re-run after that point finds no direct conversation by sender (the first run erased them). Admin erase now also erases
+such conversations: the admin user-erase text changes ("Which conversations" in ADMIN-API; INSTALL "Erasing a person").
+
+**E2. `/forget-me` only in direct conversations; database errors never reach the model (D7, B1).** `/forget-me`, `/forget-me@<bot>` and
+`ERASE ME` are intercepted only when the conversation is direct; in a group they are ordinary messages (they reach the model, write no audit
+row and count nothing). A failed `user_active_status` lookup no longer reads as "not active": `/forget-me` returns the `SelfEraseRequest`
+admit (the handler's own reads then answer `identity_unavailable` on a database failure); `ERASE ME` whose pending-row read fails is refused
+with `identity_unavailable` instead of falling through to the model. The not-direct refusal text stays as a defensive check.
+
+**E3. Self-erase failure is audited (D4).** A self-erase that fails to disable the account, returns an error or panics writes one audit row
+with reason `self-erase failed` (`via` `self`, verdict `deny`, the user as principal) besides the ERROR log and the `failed` counter. Recovery:
+`kubeclaw-admin user erase <username>`.
+
+**E4. Retention days are decided under the row lock (C1).** `EraseBy::Retention` carries the deployment default (`default_days`), not the days.
+Inside `erase_core`, after the conversation is locked, the effective days are `COALESCE(channel_instance.conversation_retention_days,
+default_days)`; a value of 0 or less returns `Ok(None)` (kept); the idleness re-check and the audit reason (`idle > N days`) use that value. The
+coordinator's per-pass `instance_days` cache is gone.
+
+**E5. Candidate query bound (D2).** `idle_candidates` runs under `SET LOCAL statement_timeout = 60000`; a timeout is an error of that pass.
+Each pass erases at most 500 conversations (10 batches of 50), so a large first backlog drains over several passes.
+
+**E6. Audit export prefix is best effort (D1).** The cutoff is computed from the smallest id whose transaction-start `created_at` falls in
+the last 5 seconds. A transaction that inserted an audit row and commits more than 5 seconds later can be skipped by an incremental pull that
+passed its id. Documented in ADMIN-API and INSTALL; risk 423.
+
+**E7. Export aborts a stalled client and a disabled caller (C2, C3).** Batches are produced by a task into a channel of capacity 1; a send
+that waits 60 seconds (`SEND_TIMEOUT`, test hook `AdminState::with_audit_export_limits`) aborts the export: the permit is freed and the
+response ends with an error, never a clean end. Before each batch the caller must also be active (`user_active_status == Some(true)`) besides
+holding the grant; otherwise the body is aborted.
+
+**E8. `after_id` accepts 0 and the start row is capped (D8).** `after_id=0` means from the start; negative and non-numeric values are still
+`400 invalid_after_id`. Each filter copied into the `audit export started` row is control-scrubbed and cut to 200 characters.
+
+**E9. Release guard (D3).** `release_restore_hold(pool, actor, marker_id)` updates only the marker id the route read, and only while it is the
+newest and unreleased (`409 hold_changed` when a newer marker replaced it, `409 no_hold` when released meanwhile). `GET /admin/volumes/orphans`
+adds `names_sha256` (hex SHA-256 of the sorted names joined by newlines); `POST .../release` takes the optional `expected_names_sha256`, checked
+(case-insensitively) after the count with `409 orphans_changed`; the CLI has `--expected-names-sha256`.
+
+**E10. The held gauge follows the table (D5).** The sweep reads the restore hold and sets `kubeclaw_volume_orphan_sweep_held` whether or not
+the process can touch PVCs (it used to reset the gauge to 0 when `volume_available()` was false); a failed read still counts as held.
+
+**E11. Test-only fixes (A1, A2, D6).** The e2e disable audit row has `via` NULL (the status route passes none); the export start row's `via`
+is `admin`. A refused self-erase is an error reply with empty text; e2e asserts `error_code` / `error_message`. The sweep-hold e2e skips with a
+message when the newest restore marker is already an unreleased hold.

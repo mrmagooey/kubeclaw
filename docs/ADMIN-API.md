@@ -69,13 +69,15 @@ parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
 | 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
 | 404 | `not_found` | no such resource |
 | 409 | `conflict` and the specific codes in [409 conflict codes](#409-conflict-codes) | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
+| 429 | `export_limit` | `GET /admin/audit/authz/export` while 8 exports are open in the process or 2 for the caller (see [GET /admin/audit/authz/export](#get-adminauditauthzexport)) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
+| 503 | `kubernetes_unavailable` | `GET /admin/volumes/orphans` and `POST /admin/volumes/orphans/release`: the PVC listing failed (a release never goes ahead on a failed listing) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
 A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
@@ -124,7 +126,8 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `volume_has_instances` | `DELETE /admin/volumes/:name` | instance rows still exist |
 | `no_hold` | `POST /admin/volumes/orphans/release` | no restore hold is on (nothing was ever held, or the newest hold is already released) |
 | `volumes_unavailable` | `POST /admin/volumes/orphans/release`, `GET /admin/volumes/orphans` | this coordinator cannot list or delete PVCs (no RBAC component, no runner); the hold is unchanged |
-| `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now (the body carries `current`) |
+| `orphans_changed` | `POST /admin/volumes/orphans/release` | `expected_orphans` differs from the number of orphan PVCs listed now, or `expected_names_sha256` is given and differs from the hash of the names listed now (the body carries `current`) |
+| `hold_changed` | `POST /admin/volumes/orphans/release` | a newer restore marker replaced the hold the release read; list the orphans again |
 | `external_name` | `PUT /admin/secrets/:name` | the name is an external pointer (also when it became one during the write) |
 | `managed_name` | `POST /admin/secrets` | the name is a managed secret |
 | `backend_read_only` | `PUT /admin/secrets/:name`, `DELETE /admin/secrets/:name` | the secret backend is the read-only `file` backend |
@@ -265,10 +268,12 @@ Grant `admin:users` Admin. No body. `pending` to `active` only (the only way a p
 
 Grant `admin:users` Admin. No body. Erases the data held for a user who is **already disabled** (a pending user must be rejected first: `disable`, then erase) and keeps the user row as a disabled
 tombstone (email and password hash cleared; identity rows kept so a re-login is refused, never re-provisioned). It cancels the
-user's running and queued turns and running tasks, erases each conversation the user owns (the `DeleteConversation` erase), deletes
+user's running and queued turns and running tasks, erases each conversation the user owns and each **direct** conversation only the user wrote in (the `DeleteConversation` erase; see below), deletes
 the user's schedules, API keys, link codes, quota buckets, group memberships, role bindings, per-user services and secret metadata
 and secret values, scrubs task content (rows kept), and nulls `message.native_identity` labels matching the user's identities.
-Retained: audit rows, shared-room and no-owner messages, identity rows, the username and task shells (see INSTALL, "Retention").
+Retained: audit rows, messages in group and shared conversations, identity rows, the username and task shells (see INSTALL, "Retention").
+
+Which conversations: those with `owner_principal` = the user (set only for `oidc_jwt` non-group conversations), and every conversation recorded as direct (`kind` 1; a conversation ever seen as a group, and one whose kind is unknown, is not) that holds at least one user message whose recorded sender is one of the user's linked identities on the conversation's own channel and no user message from any other non-empty sender. `message.native_identity` is written on every inbound user row, so this works for the `adapter_attested` and `none` channels, whose conversations have no owner (data governance spec, errata E1). A user's self-erase also erases the conversation the request was made in. Conversations that fail the test (a group, or a direct conversation another person also wrote in) stay, with only the sender label scrubbed.
 Tombstones are permanent and usernames are not reusable: there is no user delete, and the retained row is what makes a re-login refuse. A harness that creates users (an e2e suite, say) should give each one a unique username or reset its own database. Idempotent and re-runnable. Exactly one `authz_audit` row is written per accepted request. The first complete erase is announced to capabilities declaring `kubeclaw/on_principal_erased` (capability author guide section 5m).
 
 `200` with the counts:
@@ -644,11 +649,11 @@ Grant `admin:volumes`, admin. Marks one instance `erasing` (`operator`). `204` (
 
 ### GET /admin/volumes/orphans
 
-Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_seconds"}]}`, oldest first, not paginated. `409` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
+Grant `admin:volumes`, read. The post-restore hold on orphan PVC deletion and the orphan candidates, read with the predicate the sweep uses: `{"held": bool, "restored_at": <RFC 3339>|null, "dump": <string>|null, "orphans": [{"name", "volume_id", "class", "size", "created_at", "age_seconds"}], "names_sha256": <hex>}`, oldest first, not paginated. `names_sha256` is the hex SHA-256 of the orphan PVC names, sorted and joined by newlines (the empty list hashes the empty string). `409` `volumes_unavailable` when the coordinator cannot touch PVCs, `503` `kubernetes_unavailable` when the PVC listing fails. The static path wins over `GET /admin/volumes/:name`: `orphans` is a reserved class name.
 
 ### POST /admin/volumes/orphans/release
 
-Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>}`. Releases the hold after the operator reviewed the list. Refusals in order: `409` `no_hold`, `409` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
+Grant `admin:volumes`, admin. Body `{"expected_orphans": <non-negative integer>, "expected_names_sha256": <hex, optional>}`. Releases the hold after the operator reviewed the list: when `expected_names_sha256` is given it must equal the list's `names_sha256` (the reviewed SET, not only its size; `kubeclaw-admin volume orphans release --expected-names-sha256 <hex>`). Only the marker read at the start is released, and only while it is still the newest and unreleased. Refusals in order: `409` `no_hold`, `409` `volumes_unavailable`, `503` `kubernetes_unavailable` (a failed listing never releases), `409` `orphans_changed` (`{"current": n}`; the count or the names hash differs), `409` `hold_changed` (a newer restore marker appeared meanwhile) or `409` `no_hold` (released meanwhile). `200` `{"released": true, "orphans": n}`; one audit row (`volumes:orphans`, `via` `admin`).
 
 ### PUT /admin/volumes/orphans
 
@@ -1330,7 +1335,7 @@ Filters: `user=<username>` (`404` when unknown), `verdict=allow|deny`, `resource
 
 ### GET /admin/audit/authz/export
 
-Grant `admin:audit`, read. The same rows as `GET /admin/audit/authz` as NDJSON (`application/x-ndjson`, one list item per line), oldest first, streamed in batches of 1000 outside the request timeout. Parameters: `since`, `until`, `user`, `verdict`, `resource` (as above) and `after_id` (a positive integer: only greater ids; resume with the last id received). Rows younger than five seconds are left for the next pull. A transaction that commits an older id more than five seconds after a newer row can still be missed by the pull that passed it, and rows removed by audit retention between pulls are gone (INSTALL, "Audit export"). Errors before the body: `400`, `404` unknown `user`, `429` `export_limit` (at most 8 exports per process, 2 per principal). One audit row (`audit:export`, verb `read`, `via` `admin`) records the filters at the start. A revoked grant or a database error ends the body with a broken (aborted) response.
+Grant `admin:audit`, read. The same rows as `GET /admin/audit/authz` as NDJSON (`application/x-ndjson`, one list item per line), oldest first, streamed in batches of 1000 outside the request timeout. Parameters: `since`, `until`, `user`, `verdict`, `resource` (as above) and `after_id` (a non-negative integer: only greater ids, `0` is the same as omitting it; resume with the last id received; a negative or non-numeric value is `400 invalid_after_id`). Rows younger than five seconds are left for the next pull. The cutoff is best effort: it is taken from the smallest id written in the last five seconds by transaction start time, so a transaction that inserted an audit row and commits more than five seconds later (a long transaction) can be skipped by an incremental pull that passed its id, and rows removed by audit retention between pulls are gone (INSTALL, "Audit export"). Errors before the body: `400`, `404` unknown `user`, `429` `export_limit` (at most 8 exports per process, 2 per principal). One audit row (`audit:export`, verb `read`, `via` `admin`) records the filters at the start. Before each batch the grant and the caller's active status are re-checked, and a revoked grant, a disabled caller or a database error ends the body with a broken (aborted) response. Batches are produced into a bounded buffer: a client that does not read for 60 seconds is cut off (the response is aborted and the export's slot is freed), so a stalled client cannot hold one of the 8 slots. The filter text in the start audit row is cut to 200 characters per filter.
 
 Rows written for a call made under a subagent run's delegation, including nested gateway `/mcp` calls, refusals, approvals and attachment fetches, carry that run's id as `agent_run_id` (`null` otherwise).
 
