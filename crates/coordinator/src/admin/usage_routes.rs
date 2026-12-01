@@ -514,6 +514,11 @@ pub async fn calls_route(
         .transpose()?;
     let from = q.from.as_deref().map(|s| parse_ts("from", s)).transpose()?;
     let to = q.to.as_deref().map(|s| parse_ts("to", s)).transpose()?;
+    if let (Some(f), Some(t)) = (from, to) {
+        if f > t {
+            return Err(bad("invalid_range", "`from` is after `to`", "from"));
+        }
+    }
     parse_source_filter(q.source.as_deref())?;
     let filters = store::CallsFilters {
         from,

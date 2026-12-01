@@ -478,6 +478,11 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
         QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
     }
 
+    // The usage budget, right after the quota: a turn whose first model call would be refused is refused here, before the user
+    // row is persisted, a task follow-up is consumed or a hook or the prompt build runs, exactly as a quota refusal is
+    // (docs/specs/2026-12-01-v2-usage-budgets.md 5.3). The loop checks again before every model call; a failing read fails open.
+    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+
     // A5: every attachment this inbound named must belong to THIS channel
     // instance. `AttachmentRef.uri` is `blob:sha256:<hex>` (A3); anything
     // else, or any sha256 this instance never uploaded, fails the whole
@@ -778,13 +783,11 @@ async fn consume_model_stream(
     // The usage budget check before every model call, including the later iterations of a turn: a budget exhausted mid-turn ends the
     // turn here with the refusal text (docs/specs/2026-12-01-v2-usage-budgets.md 5.3, 6.2). A broken budget read fails open.
     crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
-    let mut usage = crate::usage::CallUsage::default();
-    let reply = read_model_stream(deps, ctx, trail, tap, req, batch_no, visible, thinking_frames, call_thinking, covered, narrated, &mut usage).await;
-    // One record per call, at its end, however the stream ended (a stream cut after its usage block still spent those tokens).
-    match usage.finish(&deps.model) {
-        Some(measured) => crate::usage::record(&deps.pool, &deps.usage, &super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &measured).await,
-        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Turn),
-    }
+    // One record per call, however it ends: at the end of the stream below (a stream cut after its usage block still spent those
+    // tokens) or, when the turn body is dropped mid-stream (cancel, deadline), by the guard's drop.
+    let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &deps.model);
+    let reply = read_model_stream(deps, ctx, trail, tap, req, batch_no, visible, thinking_frames, call_thinking, covered, narrated, &mut rec.usage).await;
+    rec.finish().await;
     reply
 }
 

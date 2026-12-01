@@ -433,14 +433,14 @@ struct Collected {
 /// folded into the run's totals when the call ends, however it ends.
 async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, scope: Option<&mut ModelCallScope>, led: Option<crate::usage::UsageContext>) -> anyhow::Result<Collected> {
     let model = req.model.clone();
-    let mut ledger = crate::usage::CallUsage::default();
-    let out = collect_stream(deps, req, visible, trail, scope, &mut ledger).await;
-    // One record per call, at its end, however the stream ended; a call with no usage block is counted as unmeasured.
-    if let Some(led) = led {
-        match ledger.finish(&model) {
-            Some(measured) => crate::usage::record(&deps.pool, &deps.usage, &led, &measured).await,
-            None => crate::usage::unmeasured(led.source),
-        }
+    // One record per call, however it ends: at its end below, or by the guard's drop when the call is cancelled (the run's deadline,
+    // the summariser's timeout); a call with no usage block is counted as unmeasured.
+    let mut rec = led.map(|led| crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, led, &model));
+    let mut scratch = crate::usage::CallUsage::default();
+    let ledger = rec.as_mut().map_or(&mut scratch, |r| &mut r.usage);
+    let out = collect_stream(deps, req, visible, trail, scope, ledger).await;
+    if let Some(rec) = rec {
+        rec.finish().await;
     }
     out
 }
@@ -752,12 +752,12 @@ async fn drive(
             }
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
-        // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
         // The usage budget check before every model call; a refusal fails the run with its reason (a broken budget read fails open).
         if let Err(refused) = crate::usage::check(&deps.pool, inner.principal.0, Some(&inner.channel_instance), chrono::Utc::now()).await {
             tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
             return (RunStatus::Failed, refused.to_string());
         }
+        // The model call's activity scope: `model.started` before the call, `model.finished` when it drops, however the call ends.
         let mut model_scope = tap.model_call(u32::try_from(state.iterations).unwrap_or(u32::MAX), &model);
         let collected = collect(deps, req, visible, trail, Some(&mut model_scope), state.usage_for(kubeclaw_store::usage::Source::Agent)).await;
         drop(model_scope);
@@ -1332,7 +1332,16 @@ async fn end_with_report(
         }
     };
     let req = CompletionRequest { model: model.to_string(), system: Some(system.to_string()), messages: rendered, tools: vec![], max_tokens: max_out, thinking_budget: None };
-    let collected = collect(deps, req, &[], trail, None, state.usage_for(kubeclaw_store::usage::Source::Agent)).await;
+    // The usage budget check before the report call too: a refusal skips the call and keeps the run's own outcome and last text (this
+    // function never fails the run). A broken budget read fails open.
+    let led = state.usage_for(kubeclaw_store::usage::Source::Agent);
+    if let Some(led) = &led {
+        if let Err(refused) = crate::usage::check(&deps.pool, led.principal, led.channel_instance.as_deref(), chrono::Utc::now()).await {
+            tracing::info!("a subagent run's final report call was refused: {refused}");
+            return (status, state.last_text.clone());
+        }
+    }
+    let collected = collect(deps, req, &[], trail, None, led).await;
     publish(shared, state, trail);
     match collected {
         Ok(c) if !c.text.is_empty() => {

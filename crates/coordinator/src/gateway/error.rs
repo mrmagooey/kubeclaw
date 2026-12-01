@@ -1084,7 +1084,7 @@ mod tests {
     #[tokio::test]
     async fn usage_budget_exceeded_renders_its_message_and_retry_after_in_both_envelopes_and_leaves_the_nested_budget_alone() {
         let r = Reason::UsageBudgetExceeded { retry_after_secs: 3600 };
-        let text = "usage_budget_exceeded: usage budget reached (group eng month); resets at 2026-01-01T00:00:00Z";
+        let text = "usage_budget_exceeded: usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z";
         for shape in [ErrorShape::Anthropic, ErrorShape::OpenAi] {
             let resp = r.render_with_message(shape, text);
             assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
