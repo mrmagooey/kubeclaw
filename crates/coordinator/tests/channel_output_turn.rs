@@ -160,6 +160,8 @@ struct Opts {
     post_metadata: bool,
     /// `KUBECLAW_THINKING_BUDGET_TOKENS` for the turn.
     thinking: Option<u32>,
+    /// The LAST scripted call yields its events and then a stream error.
+    error_last: bool,
 }
 impl Default for Opts {
     fn default() -> Self {
@@ -176,6 +178,7 @@ impl Default for Opts {
             max_turn: None,
             post_metadata: false,
             thinking: None,
+            error_last: false,
         }
     }
 }
@@ -282,7 +285,11 @@ async fn world(script: Vec<Vec<StreamEvent>>, o: Opts) -> W {
     let (_tok, session) =
         registry.attach_session(CHAN.to_string(), o.declared, tx, "h".to_string());
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
-    let llm = Arc::new(FakeLlm::scripted(script));
+    let llm = Arc::new(if o.error_last {
+        FakeLlm::scripted_ending_in_error(script)
+    } else {
+        FakeLlm::scripted(script)
+    });
     let provider: Arc<dyn kubeclaw_coordinator::LlmProvider> = match o.hang_after {
         Some(n) => Arc::new(HangAfter {
             inner: llm.clone(),
@@ -739,6 +746,41 @@ async fn a_failed_summary_falls_back_to_the_final_text_when_the_ceiling_allows_i
         summaries(&w).await.last().unwrap().as_deref(),
         Some(REPLY_SUMMARY_UNAVAILABLE_NOTE)
     );
+}
+
+#[tokio::test]
+async fn a_summary_stream_that_errors_after_its_usage_event_still_records_that_call() {
+    let mut w = world(
+        vec![
+            one("INTERIM ", "c1", "reg", json!({})),
+            say("the final answer"),
+            // the summary call: reports its usage, then the stream breaks
+            vec![
+                StreamEvent::TextDelta("partial".into()),
+                StreamEvent::usage(10, Some(3)),
+            ],
+        ],
+        Opts {
+            error_last: true,
+            ..declares(SUMMARY, 0)
+        },
+    )
+    .await;
+    run(&w).await;
+    let seen = drain(&mut w);
+    assert_eq!(seen.end.text, "the final answer", "the failed summary fell back");
+    let mut rows: Vec<(String, i64, i64)> = Vec::new();
+    for _ in 0..100 {
+        rows = sqlx::query_as("SELECT source, input_tokens, output_tokens FROM llm_usage")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows, vec![("turn".to_string(), 10, 3)], "the summary call is recorded once, as a turn call");
 }
 
 #[tokio::test]

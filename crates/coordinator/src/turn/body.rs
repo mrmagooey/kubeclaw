@@ -459,6 +459,12 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
         return Err(PrincipalDisabled.into());
     }
 
+    // The usage budget, BEFORE the quota: both are refusals, but the budget check consumes nothing, so a budget-refused turn costs no
+    // `llm_turn` quota unit (the quota check below consumes one). A turn whose first model call would be refused is refused here,
+    // before the user row is persisted, a task follow-up is consumed or a hook or the prompt build runs, exactly as a quota refusal
+    // is (docs/specs/2026-12-01-v2-usage-budgets.md 5.3). The loop checks again before every model call; a failing read fails open.
+    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
+
     // Step 5: quota.
     match quota::check_and_consume(
         &deps.pool,
@@ -477,11 +483,6 @@ async fn admit_input(deps: &TurnDeps, ctx: &TurnContext, attachments: &[Attachme
         // comment for why that shape must never reach the wire.
         QuotaDecision::AnonymousDenied => return Err(AnonymousQuotaDenied.into()),
     }
-
-    // The usage budget, right after the quota: a turn whose first model call would be refused is refused here, before the user
-    // row is persisted, a task follow-up is consumed or a hook or the prompt build runs, exactly as a quota refusal is
-    // (docs/specs/2026-12-01-v2-usage-budgets.md 5.3). The loop checks again before every model call; a failing read fails open.
-    crate::usage::check(&deps.pool, ctx.principal.0, Some(&ctx.channel_instance), chrono::Utc::now()).await?;
 
     // A5: every attachment this inbound named must belong to THIS channel
     // instance. `AttachmentRef.uri` is `blob:sha256:<hex>` (A3); anything

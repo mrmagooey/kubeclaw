@@ -27,6 +27,11 @@ use std::time::Duration;
 use uuid::Uuid;
 use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
+/// The unmeasured and refusal counters are process-global: every test that can bump them (a turn, a subagent run, a compaction, a
+/// gateway call or a record guard) holds this lock for its whole run (`world`, `gateway` and the guard test take it), so a test
+/// that reads a counter sees exactly its own bumps.
+static COUNTERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const CHAN: &str = "chan-a";
 const MODEL: &str = "test-model";
 /// input 1, output 2, cache write 0.5, cache read 0.1 micro-USD per token.
@@ -176,6 +181,7 @@ fn user(name: &str) -> BudgetSubject {
 // ------------------------------------------------------------------------------------------------ turns
 
 struct W {
+    _counters: tokio::sync::MutexGuard<'static, ()>,
     pool: PgPool,
     _g: kubeclaw_test_support::Guard,
     deps: TurnDeps,
@@ -184,6 +190,7 @@ struct W {
 }
 
 async fn world(llm: Arc<dyn LlmProvider>, prices: &str) -> W {
+    let counters = COUNTERS.lock().await;
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     insert_channel(&pool, CHAN).await;
@@ -205,6 +212,7 @@ async fn world(llm: Arc<dyn LlmProvider>, prices: &str) -> W {
     ))];
     deps.usage = settings(prices);
     W {
+        _counters: counters,
         pool,
         _g: g,
         deps,
@@ -301,7 +309,7 @@ async fn a_call_without_a_usage_block_writes_no_row_and_counts_unmeasured() {
     let before = usage::unmeasured_total(Source::Turn);
     turn(&w, "room", "hello").await;
     assert!(ledger(&w.pool).await.is_empty());
-    assert!(usage::unmeasured_total(Source::Turn) > before);
+    assert_eq!(usage::unmeasured_total(Source::Turn), before + 1);
 }
 
 #[tokio::test]
@@ -310,9 +318,14 @@ async fn an_exhausted_budget_refuses_the_turn_before_its_first_model_call_with_t
     let w = world(llm.clone(), PRICES).await;
     budget(&w.pool, user("alice"), Metric::Tokens, Period::Day, 10).await;
     spend(&w.pool, w.alice.0, None, 10).await;
+    // A quota bucket that never refills: the refused turn must not consume a unit from it (the budget check runs before the quota).
+    kubeclaw_store::quota::ensure_principal_bucket(&w.pool, w.alice.0, "llm_turn", 5.0, 0.0)
+        .await
+        .unwrap();
     let before = usage::refusals_total(kubeclaw_store::usage::SubjectKind::User, Metric::Tokens);
     turn(&w, "room", "hello").await;
     assert!(llm.requests().is_empty(), "no model call was made");
+    assert_eq!(llm_turn_tokens(&w.pool, w.alice.0).await, 5.0, "a budget-refused turn costs no llm_turn quota unit");
     // Refused like a quota refusal: before the user row is persisted.
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM message")
         .fetch_one(&w.pool)
@@ -325,19 +338,35 @@ async fn an_exhausted_budget_refuses_the_turn_before_its_first_model_call_with_t
         "user alice",
         "day",
     );
-    assert!(
-        usage::refusals_total(kubeclaw_store::usage::SubjectKind::User, Metric::Tokens) > before
+    assert_eq!(
+        usage::refusals_total(kubeclaw_store::usage::SubjectKind::User, Metric::Tokens),
+        before + 1
     );
     // control: one token less spent and the same turn runs and is recorded
+    drop(w); // the COUNTERS lock is held by the world
     let w2 = world(Arc::new(FakeLlm::scripted(vec![answer(1)])), PRICES).await;
     budget(&w2.pool, user("alice"), Metric::Tokens, Period::Day, 10).await;
     spend(&w2.pool, w2.alice.0, None, 9).await;
+    kubeclaw_store::quota::ensure_principal_bucket(&w2.pool, w2.alice.0, "llm_turn", 5.0, 0.0)
+        .await
+        .unwrap();
     turn(&w2, "room", "hello").await;
     assert!(
         w2.sink.last_end().error.is_none(),
         "{:?}",
         w2.sink.last_end()
     );
+    assert_eq!(llm_turn_tokens(&w2.pool, w2.alice.0).await, 4.0, "an admitted turn consumes one unit");
+}
+
+async fn llm_turn_tokens(pool: &PgPool, principal: Uuid) -> f64 {
+    sqlx::query_scalar(
+        "SELECT tokens::float8 FROM quota_bucket WHERE principal = $1 AND kind = 'llm_turn' AND channel_instance_id IS NULL",
+    )
+    .bind(principal)
+    .fetch_one(pool)
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
@@ -407,6 +436,7 @@ async fn a_group_budget_sums_the_current_members_and_leaves_non_members_alone() 
     );
     assert!(llm.requests().is_empty());
     // control: a member's spend only counts for the groups it belongs to
+    drop(w); // the COUNTERS lock is held by the world
     let w2 = world(Arc::new(FakeLlm::scripted(vec![answer(1)])), PRICES).await;
     let carol = insert_user(&w2.pool, "carol").await;
     group_with(&w2.pool, "eng", &[carol]).await;
@@ -442,6 +472,7 @@ async fn a_channel_budget_refuses_a_turn_on_that_channel_only() {
         "day",
     );
     // control: a budget on another channel instance does not apply
+    drop(w); // the COUNTERS lock is held by the world
     let w2 = world(Arc::new(FakeLlm::scripted(vec![answer(1)])), PRICES).await;
     insert_channel(&w2.pool, "chan-b").await;
     budget(
@@ -549,6 +580,7 @@ fn guard_ctx(principal: Uuid, source: Source) -> usage::UsageContext {
 
 #[tokio::test]
 async fn the_record_guard_records_once_whether_it_finishes_or_is_dropped() {
+    let _counters = COUNTERS.lock().await;
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     let st = settings(PRICES);
@@ -761,6 +793,7 @@ async fn a_subagent_run_is_recorded_with_its_run_id_and_a_refused_run_fails_with
         parent: FakeLlm::scripted(vec![parent_first, answer(1)]),
         run: Mutex::new(VecDeque::new()),
     });
+    drop(w); // the COUNTERS lock is held by the world
     let w = world(llm, PRICES).await;
     budget(&w.pool, user("alice"), Metric::Tokens, Period::Day, 10).await;
     turn(&w, "room", "go").await;
@@ -774,6 +807,73 @@ async fn a_subagent_run_is_recorded_with_its_run_id_and_a_refused_run_fails_with
     assert!(
         ledger(&w.pool).await.iter().all(|r| r.source == "turn"),
         "the refused run recorded nothing"
+    );
+}
+
+/// Parent requests are scripted; a subagent run's call reports its usage and then never ends (a run cut off by its deadline).
+struct RunStallsAfterUsage {
+    parent: FakeLlm,
+}
+
+#[async_trait]
+impl LlmProvider for RunStallsAfterUsage {
+    async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        if !req
+            .system
+            .as_deref()
+            .is_some_and(|s| s.starts_with(SYSTEM_PREFIX))
+        {
+            return self.parent.complete(req).await;
+        }
+        use futures::StreamExt as _;
+        Ok(Box::pin(
+            futures::stream::iter(vec![Ok(split(30, 0, 0, Some(4)))]).chain(futures::stream::pending()),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_subagent_run_cancelled_by_its_deadline_after_a_usage_event_records_exactly_one_agent_row() {
+    let llm = Arc::new(RunStallsAfterUsage {
+        parent: FakeLlm::scripted(vec![run_agent_call(), answer(1)]),
+    });
+    let w = world(llm, PRICES).await;
+    // A 1 s run deadline: the stored profile floor is 10 s (a CHECK), so the test drops it; the run budget clamps to 1..=600 s.
+    sqlx::query("ALTER TABLE agent_profile DROP CONSTRAINT agent_profile_timeout_seconds_check")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE agent_profile SET timeout_seconds = 1 WHERE name = 'general'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    turn(&w, "room", "go").await;
+    let status: String = sqlx::query_scalar("SELECT status FROM agent_run")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(status, "timed_out", "the run was cut off by its deadline");
+    let rows = {
+        // the guard's record runs on its own task once the run's future is dropped
+        let mut rows = ledger(&w.pool).await;
+        for _ in 0..100 {
+            if rows.iter().any(|r| r.source == "agent") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            rows = ledger(&w.pool).await;
+        }
+        rows
+    };
+    let agent: Vec<&Ledger> = rows.iter().filter(|r| r.source == "agent").collect();
+    assert_eq!(agent.len(), 1, "{rows:?}");
+    assert_eq!((agent[0].input, agent[0].output), (30, 4));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let again = ledger(&w.pool).await;
+    assert_eq!(
+        again.iter().filter(|r| r.source == "agent").count(),
+        1,
+        "recorded exactly once: {again:?}"
     );
 }
 
@@ -827,6 +927,7 @@ const CHAT_MODEL: &str = "test-chat";
 const EMB_MODEL: &str = "test-embed";
 
 struct Gw {
+    _counters: tokio::sync::MutexGuard<'static, ()>,
     addr: std::net::SocketAddr,
     pool: PgPool,
     ring: KeyRing,
@@ -859,6 +960,7 @@ fn gw_cfg() -> GatewayConfig {
 }
 
 async fn gateway(prices: &str) -> Gw {
+    let counters = COUNTERS.lock().await;
     let upstream = MockServer::start().await;
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let ring = KeyRing::generate("k1");
@@ -878,6 +980,7 @@ async fn gateway(prices: &str) -> Gw {
     let app = router(Arc::new(state));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     Gw {
+        _counters: counters,
         addr,
         pool,
         ring,
@@ -1136,15 +1239,16 @@ async fn a_gateway_stream_without_a_usage_block_and_an_upstream_error_write_no_r
         200
     );
     let after_stream = usage::unmeasured_total(Source::Gateway);
-    assert!(after_stream > before, "the stream ended without usage");
+    assert_eq!(after_stream, before + 1, "the stream ended without usage");
     assert_eq!(
         post(&gw, "/v1/chat/completions", &tok, &chat_body(false))
             .await
             .0,
         529
     );
-    assert!(
-        usage::unmeasured_total(Source::Gateway) > after_stream,
+    assert_eq!(
+        usage::unmeasured_total(Source::Gateway),
+        after_stream + 1,
         "an upstream error carries no usage"
     );
     assert!(ledger(&gw.pool).await.is_empty());
@@ -1318,9 +1422,11 @@ async fn a_gateway_client_that_disconnects_mid_request_is_counted_unmeasured() {
         r.is_err(),
         "the client gave up while the upstream was still answering"
     );
-    // The dropped handler's guard counts the call (the counter is process-wide, so only a lower bound is asserted).
+    // The dropped handler's guard counts the call, exactly once (the COUNTERS lock keeps other tests' bumps out).
     for _ in 0..100 {
         if usage::unmeasured_total(Source::Gateway) > before {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(usage::unmeasured_total(Source::Gateway), before + 1);
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

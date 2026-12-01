@@ -351,6 +351,15 @@ impl RunState {
     fn usage_for(&self, source: kubeclaw_store::usage::Source) -> Option<crate::usage::UsageContext> {
         self.usage.clone().map(|u| crate::usage::UsageContext { source, ..u })
     }
+
+    /// The usage budget check for this run's principal and channel instance, from the one source the recording uses (`usage`);
+    /// `Ok` when the run has no usage context. A broken budget read fails open (see `crate::usage::check`).
+    async fn check_budget(&self, pool: &sqlx::PgPool) -> Result<(), crate::usage::UsageBudgetExceeded> {
+        match &self.usage {
+            Some(u) => crate::usage::check(pool, u.principal, u.channel_instance.as_deref(), chrono::Utc::now()).await,
+            None => Ok(()),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -753,7 +762,7 @@ async fn drive(
         }
         let req = CompletionRequest { model: model.clone(), system: Some(system.clone()), messages: rendered, tools: tool_defs.clone(), max_tokens: max_out, thinking_budget: call_budget };
         // The usage budget check before every model call; a refusal fails the run with its reason (a broken budget read fails open).
-        if let Err(refused) = crate::usage::check(&deps.pool, inner.principal.0, Some(&inner.channel_instance), chrono::Utc::now()).await {
+        if let Err(refused) = state.check_budget(&deps.pool).await {
             tracing::info!(run = %adm.run_id, "a subagent run's model call was refused: {refused}");
             return (RunStatus::Failed, refused.to_string());
         }
@@ -1335,11 +1344,9 @@ async fn end_with_report(
     // The usage budget check before the report call too: a refusal skips the call and keeps the run's own outcome and last text (this
     // function never fails the run). A broken budget read fails open.
     let led = state.usage_for(kubeclaw_store::usage::Source::Agent);
-    if let Some(led) = &led {
-        if let Err(refused) = crate::usage::check(&deps.pool, led.principal, led.channel_instance.as_deref(), chrono::Utc::now()).await {
-            tracing::info!("a subagent run's final report call was refused: {refused}");
-            return (status, state.last_text.clone());
-        }
+    if let Err(refused) = state.check_budget(&deps.pool).await {
+        tracing::info!("a subagent run's final report call was refused: {refused}");
+        return (status, state.last_text.clone());
     }
     let collected = collect(deps, req, &[], trail, None, led).await;
     publish(shared, state, trail);

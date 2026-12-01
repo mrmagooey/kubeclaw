@@ -367,13 +367,16 @@ answered, the second refused with the verbatim text, `/admin/usage` shows the sp
 - The CLI flag for a budget limit is `--max` (the global `--limit` is the page size and clashed).
 - The channel reply summary is recorded as source `turn` and is never refused (the answer already exists); compaction is recorded and never refused.
 - A subagent run's final report call IS budget-checked: a refusal skips the call and the run keeps its own outcome and last text.
-- The first-iteration check runs in `admit_input` right after the quota check, so a refused first turn persists no user row and consumes no
-  task follow-up; the loop still checks before every model call.
+- The first-iteration check runs in `admit_input` after the disabled-principal check and BEFORE the quota check (the budget check consumes
+  nothing), so a budget-refused turn persists no user row, consumes no task follow-up and costs no `llm_turn` quota unit; the loop still
+  checks before every model call.
 - `GET /admin/usage/budgets` is paged: `{items, next_cursor}`; an unknown `source` filter is `400 invalid_source`.
 - The refusal texts are unified on the comma form: the gateway message is `usage_budget_exceeded: ` + the turn text (section 7).
 - Usage is recorded exactly once however a call ends: a drop guard (`usage::RecordOnDrop`) records on a spawned task when the future is
   cancelled, times out or the gateway client disconnects; nothing measured, or no runtime, counts `kubeclaw_llm_usage_unmeasured_total`.
   Recording uses the coordinator clock (`record_at`), like the check. The check query is a `UNION ALL` of one indexable branch per subject
   kind and orders ties by `metric, id`.
+- Residual risk 410: a usage write spawned by the drop guard while the runtime is shutting down can be lost uncounted (neither in the ledger
+  nor in the unmeasured counter); spend can be undercounted by the calls cut off at a coordinator stop.
 - Migration `0092`'s comment on `llm_usage.principal` ("anonymous is not a user row") is wrong: the anonymous principal IS a user row
   (migration 0010; D27). The `.sql` is not edited (an applied migration's checksum must not change); the column has no foreign key either way.
