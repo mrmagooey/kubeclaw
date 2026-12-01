@@ -71,6 +71,7 @@ mod service_token_routes;
 mod task_routes;
 mod tool_surface_routes;
 mod turn_routes;
+mod usage_routes;
 mod user_routes;
 pub(crate) mod validation;
 pub use validation::AgentLimits;
@@ -706,6 +707,12 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/quota", quota_routes::list_quota_route, Access::read("admin:quota"))
         .get("/admin/quota/:subject_kind/:subject/:kind", quota_routes::get_quota_route, Access::read("admin:quota"))
         .delete("/admin/quota/:subject_kind/:subject/:kind", quota_routes::delete_quota_route, Access::admin("admin:quota"))
+        .put("/admin/usage/budgets", usage_routes::put_budget_route, Access::admin("admin:usage"))
+        .get("/admin/usage/budgets", usage_routes::list_budgets_route, Access::read("admin:usage"))
+        .get("/admin/usage/budgets/:subject_kind/:subject/:metric/:period", usage_routes::get_budget_route, Access::read("admin:usage"))
+        .delete("/admin/usage/budgets/:subject_kind/:subject/:metric/:period", usage_routes::delete_budget_route, Access::admin("admin:usage"))
+        .get("/admin/usage", usage_routes::report_route, Access::read("admin:usage"))
+        .get("/admin/usage/calls", usage_routes::calls_route, Access::read("admin:usage"))
         .get("/admin/secrets", secret_routes::list_secrets_route, Access::read("admin:secrets"))
         .post("/admin/secrets", secret_routes::register_secret_route, Access::admin("admin:secrets"))
         .get("/admin/secrets/:name", secret_routes::get_secret_route, Access::read("admin:secrets"))

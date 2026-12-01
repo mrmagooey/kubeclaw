@@ -28,6 +28,7 @@ pub const ADMIN_RESOURCES: &[&str] = &[
     "tool_output_rules",
     "tools",
     "turns",
+    "usage",
     "users",
     "volumes",
 ];
