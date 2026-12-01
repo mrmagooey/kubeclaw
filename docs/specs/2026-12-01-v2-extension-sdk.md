@@ -393,6 +393,13 @@ new tag; the table row's "Core pin" becomes the tag.
   `fetch` and `mint` code compiles there). The SDK crate's own gated tests are run in isolation by `cargo test -p kubeclaw-capability-sdk
   --all-features`, added to the `test-core` job as a second `run` line.
 
+**Erratum (plan T4, run with cargo 1.98.1).** The multi-package `cargo package -p kubeclaw-proto -p kubeclaw-capability-sdk -p kubeclaw-channel-sdk
+-p kubeclaw-conformance-channel -p kubeclaw-conformance-capability --allow-dirty` resolves the packaged set against its local overlay and verifies all
+five, and the path-only `kubeclaw-coordinator` dev-dependency of the capability harness is accepted (stripped from the packaged manifest). No fallback
+was needed: `check-packaging.sh` contains only the multi-package path. The consumers resolve the unpacked crates through a per-consumer
+`[patch.crates-io]` (the unpacked SDK manifests name `kubeclaw-proto`/`kubeclaw-capability-sdk` by version only). `kubeclaw-proto` and
+`kubeclaw-conformance-channel` gained `rust-version.workspace = true`.
+
 ## 12. CHANGELOG restructure
 
 The header paragraph becomes: "All notable changes to the published KubeClaw artifacts (`kubeclaw-proto`, `kubeclaw-capability-sdk`,
