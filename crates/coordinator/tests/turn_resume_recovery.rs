@@ -1,0 +1,1388 @@
+//! Turn resume, recovery layer (docs/specs/2026-12-01-v2-turn-resume.md sections 7 to 9, 11, 12; plan task T2). Real Postgres. A "dead owner"
+//! is a random instance id: its rows are seeded through the store, and a second process identity (a `TurnDeps` with its own
+//! `BackgroundJobs` instance id, registry and sink) runs `recover_startup` on the same database.
+//!
+//! Until turn resume T3 supplies the resumed body, `turn::resume::run_resumed` is a stub that ends a taken-over row `interrupted`
+//! (metric `failed`); the one test that depends on that is named `..._through_the_t3_stub` and is replaced by T3. Every other test
+//! checks what T2 itself guarantees: the takeover (owner, `resume_count`), the slot reserved before the gate fires, the labels of the
+//! rows that are not resumed, the gating and the shutdown flag.
+//!
+//! The metric counters are process-global: every test that runs a startup pass holds `METRICS` for its whole run and waits for its rows to
+//! settle, so its deltas are its own.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kubeclaw_coordinator::llm::{
+    CompletionRequest, CompletionStream, FakeLlm, LlmProvider, StreamEvent,
+};
+use kubeclaw_coordinator::turn::control::SlotKey;
+use kubeclaw_coordinator::turn::durable::{
+    inbound_row, running_row, InboundTurnPayload, Phase1Gate, TurnRowGuard,
+};
+use kubeclaw_coordinator::turn::metrics::resumes_total;
+use kubeclaw_coordinator::turn::recovery::{
+    recover_pass, recover_startup, Recovery, RecoveryCounts,
+};
+use kubeclaw_coordinator::turn::TurnDeps;
+use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, RegistryOutboundSink};
+use kubeclaw_store::conversation::{claim_or_load, Claimed, ConversationId};
+use kubeclaw_store::turn::{
+    self as turn_store, EndReason, ResumePatch, ResumePhase, ResumeRecord, TurnKind, TurnRow,
+    TurnState,
+};
+use serde_json::json;
+use sqlx::PgPool;
+use uuid::Uuid;
+
+static METRICS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+const CRED: &str = "cred";
+
+async fn test_pool() -> (PgPool, kubeclaw_test_support::Guard) {
+    kubeclaw_test_support::fresh_db().await
+}
+
+// ---------- fixtures ----------
+
+async fn insert_instance(pool: &PgPool, id: &str, verification: &str) {
+    let ty = format!("{id}-type");
+    sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features) \
+         VALUES ($1, $2, 'brokered', $3, '{}'::jsonb)",
+    )
+    .bind(&ty)
+    .bind(format!("registry.example/chan@sha256:{}", "0".repeat(64)))
+    .bind(verification)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3)")
+        .bind(id)
+        .bind(&ty)
+        .bind(kubeclaw_store::registry::hash_credential(CRED))
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn insert_active_user(pool: &PgPool) -> Uuid {
+    let user_id = Uuid::new_v4();
+    sqlx::query(r#"INSERT INTO "user" (id, username, status) VALUES ($1, $2, 'active')"#)
+        .bind(user_id)
+        .bind(format!("user-{user_id}"))
+        .execute(pool)
+        .await
+        .unwrap();
+    user_id
+}
+
+async fn conversation_of(
+    pool: &PgPool,
+    instance: &str,
+    conv_ref: &str,
+    user: Uuid,
+) -> ConversationId {
+    match claim_or_load(pool, instance, conv_ref, user, true)
+        .await
+        .unwrap()
+    {
+        Claimed::Owned(row) => row.id,
+        other => panic!("{other:?}"),
+    }
+}
+
+struct Proc {
+    pool: PgPool,
+    deps: Arc<TurnDeps>,
+    registry: Arc<ConnectionRegistry>,
+    sink: Arc<RegistryOutboundSink>,
+}
+
+fn process_with_llm(pool: &PgPool, llm: Arc<dyn LlmProvider>) -> Proc {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+    sink.set_pool(pool.clone());
+    let deps = Arc::new(TurnDeps {
+        outbound: sink.clone(),
+        llm,
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        ..common::test_deps(pool.clone())
+    });
+    Proc {
+        pool: pool.clone(),
+        deps,
+        registry,
+        sink,
+    }
+}
+
+fn process(pool: &PgPool) -> Proc {
+    process_with_llm(pool, Arc::new(FakeLlm::scripted(vec![])))
+}
+
+impl Proc {
+    fn recovery(&self, max_resumes: u32, resume_max_age_secs: u64, claim_all: bool) -> Recovery {
+        Recovery::new(
+            self.deps.clone(),
+            self.sink.clone(),
+            Duration::from_secs(900),
+        )
+        .with_resume(
+            max_resumes,
+            Duration::from_secs(resume_max_age_secs),
+            claim_all,
+        )
+    }
+
+    fn id(&self) -> Uuid {
+        self.deps.background.instance_id()
+    }
+
+    /// Runs the startup pass to the end of its phase 1 + 2 (the call returns when both have been started).
+    async fn startup(&self, max_resumes: u32) -> RecoveryCounts {
+        let gate = Phase1Gate::new();
+        recover_startup(&self.recovery(max_resumes, 3600, true), gate.signal())
+            .await
+            .unwrap()
+    }
+}
+
+/// Makes the row look abandoned by `owner`: its lease ends `lease_in_secs` from now (negative = lapsed).
+async fn abandon(pool: &PgPool, id: Uuid, owner: Uuid, lease_in_secs: i64) {
+    sqlx::query("UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3::float8) WHERE id = $1")
+        .bind(id)
+        .bind(owner)
+        .bind(lease_in_secs as f64)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn row(pool: &PgPool, id: Uuid) -> TurnRow {
+    turn_store::get(pool, id)
+        .await
+        .unwrap()
+        .expect("row exists")
+}
+
+async fn until_row(pool: &PgPool, id: Uuid, what: &str, ok: impl Fn(&TurnRow) -> bool) -> TurnRow {
+    let mut last = None;
+    for _ in 0..500 {
+        let r = row(pool, id).await;
+        if ok(&r) {
+            return r;
+        }
+        last = Some(r);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("turn row {id} never reached: {what}; last: {last:?}");
+}
+
+async fn until_ended(pool: &PgPool, id: Uuid) -> TurnRow {
+    until_row(pool, id, "ended", |r| r.state == TurnState::Ended).await
+}
+
+async fn user_message(pool: &PgPool, conv: ConversationId, text: &str) -> i64 {
+    kubeclaw_store::conversation::append_message(
+        pool,
+        conv,
+        "user",
+        &json!([{"type": "text", "text": text}]),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+fn inbound_patch(input: i64, weak_sender: Option<&str>, kind: i32) -> ResumePatch {
+    ResumePatch {
+        phase: Some(ResumePhase::Input),
+        input_last_id: Some(input),
+        user_message_id: Some(input),
+        direct: Some(false),
+        conversation_kind: Some(kind),
+        native_identity: Some("alice-native".into()),
+        weak_sender: weak_sender.map(str::to_string),
+        ..Default::default()
+    }
+}
+
+/// A `running` inbound row of a dead owner whose input is committed: the user row exists, the payload is gone, the record is written.
+async fn seed_inbound(
+    pool: &PgPool,
+    instance: &str,
+    conv_ref: &str,
+    user: Uuid,
+    patch_for: impl FnOnce(i64) -> ResumePatch,
+) -> (Uuid, ConversationId, i64) {
+    let conv = conversation_of(pool, instance, conv_ref, user).await;
+    let input = user_message(pool, conv, "do the thing").await;
+    let id = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    let payload = InboundTurnPayload {
+        owner_principal: user,
+        owner_anon_subject: None,
+        principal: user,
+        idem: None,
+        text: "gone".into(),
+        attachments: vec![],
+        weak_sender: None,
+        direct: false,
+        native_identity: "alice-native".into(),
+        conversation_kind: 0,
+        native_message_id: "native-1".into(),
+        claim: true,
+        verified_hash: "h".into(),
+    };
+    let new = inbound_row(dead, id, instance, conv_ref, user, &payload);
+    let mut tx = pool.begin().await.unwrap();
+    turn_store::admit_inbound_turn(&mut tx, instance, None, &new, true)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    turn_store::null_payload(pool, id).await.unwrap();
+    turn_store::set_conversation_id(pool, id, conv.0)
+        .await
+        .unwrap();
+    assert!(turn_store::merge_resume(pool, id, &patch_for(input))
+        .await
+        .unwrap());
+    abandon(pool, id, dead, -10).await;
+    (id, conv, input)
+}
+
+/// A plain resumable inbound row on a fresh conversation of `instance`.
+async fn seed_plain_inbound(pool: &PgPool, instance: &str, conv_ref: &str, user: Uuid) -> Uuid {
+    seed_inbound(pool, instance, conv_ref, user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_running_row(
+    pool: &PgPool,
+    kind: TurnKind,
+    instance: &str,
+    conv_ref: &str,
+    user: Uuid,
+    conv: ConversationId,
+    source_ref: String,
+    record: Option<ResumeRecord>,
+) -> Uuid {
+    let id = Uuid::new_v4();
+    let dead = Uuid::new_v4();
+    let mut new = running_row(dead, kind, id, instance, conv_ref, user, conv.0, source_ref);
+    new.resume = record;
+    let mut conn = pool.acquire().await.unwrap();
+    turn_store::insert_running(&mut conn, &new).await.unwrap();
+    drop(conn);
+    abandon(pool, id, dead, -10).await;
+    id
+}
+
+/// What a row must look like after a takeover, whatever T3's body then did with it.
+async fn assert_taken_over(p: &Proc, id: Uuid) {
+    let r = row(&p.pool, id).await;
+    assert_eq!(r.resume_count, 1, "{r:?}");
+    assert_eq!(r.owner_instance, p.id(), "{r:?}");
+}
+
+async fn assert_interrupted_not_resumed(p: &Proc, id: Uuid) {
+    let r = until_ended(&p.pool, id).await;
+    // `resume_count` is unchanged by a row that is not taken over (a row seeded as exhausted keeps its 3).
+    assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
+    assert!(r.resume_count == 0 || r.resume_count == 3, "{r:?}");
+    assert_ne!(
+        r.owner_instance,
+        p.id(),
+        "a row that is not resumed keeps its dead owner: {r:?}"
+    );
+}
+
+/// A schedule fixture (principal, instance, schedule) plus the conversation, due now.
+async fn schedule_world(
+    pool: &PgPool,
+) -> (
+    kubeclaw_store::PrincipalId,
+    String,
+    kubeclaw_store::schedule::ScheduleId,
+    ConversationId,
+) {
+    let (principal, channel, schedule) = common::due_schedule_fixture(pool).await;
+    let conv = kubeclaw_store::conversation::load_conversation(pool, &channel, common::WATCH_CONV)
+        .await
+        .unwrap()
+        .unwrap();
+    (principal, channel, schedule, conv)
+}
+
+async fn set_last_turn(pool: &PgPool, schedule: kubeclaw_store::schedule::ScheduleId, turn: Uuid) {
+    sqlx::query("UPDATE schedule SET last_turn_id = $2, pending_delivery = true WHERE id = $1")
+        .bind(schedule.0)
+        .bind(turn.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+// ---------- startup claim ----------
+
+#[tokio::test]
+async fn startup_claims_foreign_rows_whatever_their_lease_unless_the_test_field_says_lapsed_only() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-claim", "none").await;
+    let user = insert_active_user(&pool).await;
+    // No resume record: today's `interrupted`. One lapsed, one with a fresh lease (a "live-looking" owner of a previous process).
+    let lapsed = seed_plain_inbound(&pool, "chan-claim", "c-lapsed", user).await;
+    let fresh = seed_plain_inbound(&pool, "chan-claim", "c-fresh", user).await;
+    sqlx::query("UPDATE turn SET resume = NULL WHERE id = ANY($1)")
+        .bind(vec![lapsed, fresh])
+        .execute(&pool)
+        .await
+        .unwrap();
+    abandon(&pool, fresh, Uuid::new_v4(), 50).await;
+    let p = process(&pool);
+    // An unfinished row this process owns is never claimed, whatever its lease.
+    let own = seed_plain_inbound(&pool, "chan-claim", "c-own", user).await;
+    abandon(&pool, own, p.id(), -30).await;
+
+    // The test field: lapsed-only.
+    let gate = Phase1Gate::new();
+    let counts = recover_startup(&p.recovery(3, 3600, false), gate.signal())
+        .await
+        .unwrap();
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    assert_eq!(
+        until_ended(&pool, lapsed).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+    assert_eq!(
+        row(&pool, fresh).await.state,
+        TurnState::Running,
+        "a live-looking owner's row is left alone"
+    );
+    assert_eq!(row(&pool, own).await.state, TurnState::Running);
+
+    // The production setting: claim all.
+    let gate = Phase1Gate::new();
+    let counts = recover_startup(&p.recovery(3, 3600, true), gate.signal())
+        .await
+        .unwrap();
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    assert_eq!(
+        until_ended(&pool, fresh).await.end_reason,
+        Some(EndReason::Interrupted)
+    );
+    assert_eq!(
+        row(&pool, own).await.state,
+        TurnState::Running,
+        "own rows are never claimed"
+    );
+}
+
+#[tokio::test]
+async fn the_periodic_pass_is_lapsed_only_and_never_resumes() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-per", "none").await;
+    let user = insert_active_user(&pool).await;
+    let resumable = seed_plain_inbound(&pool, "chan-per", "c1", user).await;
+    let fresh = seed_plain_inbound(&pool, "chan-per", "c2", user).await;
+    abandon(&pool, fresh, Uuid::new_v4(), 50).await;
+    let p = process(&pool);
+    let before: Vec<u64> = ["resumed", "refused", "not_resumable", "exhausted", "failed"]
+        .map(|o| resumes_total("inbound", o))
+        .to_vec();
+    let counts = recover_pass(
+        &Recovery::new(p.deps.clone(), p.sink.clone(), Duration::from_secs(900)).with_resume(
+            3,
+            Duration::from_secs(3600),
+            true,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    // A valid record, and still not resumed: today's `interrupted`, no resume label.
+    assert_interrupted_not_resumed(&p, resumable).await;
+    assert_eq!(
+        row(&pool, fresh).await.state,
+        TurnState::Running,
+        "the periodic pass keeps its lapsed-only claim"
+    );
+    let after: Vec<u64> = ["resumed", "refused", "not_resumable", "exhausted", "failed"]
+        .map(|o| resumes_total("inbound", o))
+        .to_vec();
+    assert_eq!(before, after, "the periodic pass writes no resume label");
+}
+
+// ---------- decisions ----------
+
+#[tokio::test]
+async fn max_resumes_zero_is_exactly_todays_pass() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-zero", "none").await;
+    let user = insert_active_user(&pool).await;
+    let (id, conv, _) = seed_inbound(&pool, "chan-zero", "c1", user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await;
+    // An unanswered tool_use after the input: today's pass heals it.
+    kubeclaw_store::conversation::append_message(
+        &pool,
+        conv,
+        "assistant",
+        &json!([{"type": "tool_use", "id": "tu-1", "name": "mail__send", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let p = process(&pool);
+    let (exhausted, resumed) = (
+        resumes_total("inbound", "exhausted"),
+        resumes_total("inbound", "resumed"),
+    );
+    let counts = p.startup(0).await;
+    assert_eq!(
+        counts,
+        RecoveryCounts {
+            resumed: 0,
+            interrupted: 1,
+            expired: 0
+        }
+    );
+    let r = until_ended(&pool, id).await;
+    assert_eq!(
+        (r.end_reason, r.resume_count, r.end_routed_at.is_some()),
+        (Some(EndReason::Interrupted), 0, true),
+        "{r:?}"
+    );
+    let tools: Vec<serde_json::Value> = sqlx::query_scalar(
+        "SELECT content FROM message WHERE conversation_id = $1 AND role = 'tool'",
+    )
+    .bind(conv.0)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(tools.len(), 1, "the heal still ran: {tools:?}");
+    assert_eq!(resumes_total("inbound", "exhausted"), exhausted + 1);
+    assert_eq!(resumes_total("inbound", "resumed"), resumed);
+}
+
+#[tokio::test]
+async fn rows_that_cannot_be_resumed_end_interrupted_with_their_label() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-lbl", "none").await;
+    let user = insert_active_user(&pool).await;
+    let p = process(&pool);
+
+    // not_resumable: no record (the inbound crash before the input commit).
+    let none = seed_plain_inbound(&pool, "chan-lbl", "c-none", user).await;
+    sqlx::query("UPDATE turn SET resume = NULL WHERE id = $1")
+        .bind(none)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // too_old: the lease ended longer ago than the age bound.
+    let old = seed_plain_inbound(&pool, "chan-lbl", "c-old", user).await;
+    abandon(&pool, old, Uuid::new_v4(), -4000).await;
+    // exhausted: the count reached the bound.
+    let spent = seed_plain_inbound(&pool, "chan-lbl", "c-spent", user).await;
+    sqlx::query("UPDATE turn SET resume_count = 3 WHERE id = $1")
+        .bind(spent)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // advanced: a user row after the input.
+    let (advanced, aconv, _) = seed_inbound(&pool, "chan-lbl", "c-adv", user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await;
+    user_message(&pool, aconv, "a newer message").await;
+    // not_resumable: the input row was retracted.
+    let (retracted, rconv, rinput) = seed_inbound(&pool, "chan-lbl", "c-ret", user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await;
+    sqlx::query("UPDATE message SET retracted_at = now(), content = '[]'::jsonb WHERE id = $1")
+        .bind(rinput)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = rconv;
+    // not_resumable: the rows after the input are inconsistent (a tool row first).
+    let (inconsistent, iconv, _) = seed_inbound(&pool, "chan-lbl", "c-inc", user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await;
+    kubeclaw_store::conversation::append_message(
+        &pool,
+        iconv,
+        "tool",
+        &json!([{"type": "tool_result", "tool_use_id": "nope", "content": "x", "is_error": false}]),
+        None,
+    )
+    .await
+    .unwrap();
+    // refused: a recorded user cancel.
+    let cancelled = seed_plain_inbound(&pool, "chan-lbl", "c-can", user).await;
+    sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason) VALUES ($1, 'invoke', $2, 'allow', 'turn cancelled by principal')")
+        .bind(user)
+        .bind(format!("turn:{cancelled}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    // refused: the principal was deactivated during the downtime.
+    let other_user = insert_active_user(&pool).await;
+    let deactivated = seed_plain_inbound(&pool, "chan-lbl", "c-off", other_user).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(other_user)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // refused: the sender's identity needs a re-link.
+    let (relink, _, _) = seed_inbound(&pool, "chan-lbl", "c-rel", user, |i| {
+        inbound_patch(i, Some("weak-1"), 0)
+    })
+    .await;
+    sqlx::query("INSERT INTO identity (provider, subject, user_id, needs_relink) VALUES ('channel:chan-lbl', 'weak-1', $1, true)")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let labels = [
+        "not_resumable",
+        "too_old",
+        "exhausted",
+        "advanced",
+        "refused",
+        "resumed",
+        "failed",
+    ];
+    let before: Vec<u64> = labels.map(|l| resumes_total("inbound", l)).to_vec();
+    let counts = p.startup(3).await;
+    assert_eq!(counts.interrupted, 9, "{counts:?}");
+    for id in [
+        none,
+        old,
+        spent,
+        advanced,
+        retracted,
+        inconsistent,
+        cancelled,
+        deactivated,
+        relink,
+    ] {
+        assert_interrupted_not_resumed(&p, id).await;
+    }
+    let delta: Vec<u64> = labels
+        .map(|l| resumes_total("inbound", l))
+        .iter()
+        .zip(&before)
+        .map(|(a, b)| a - b)
+        .collect();
+    // not_resumable: none, retracted, inconsistent; too_old 1; exhausted 1; advanced 1; refused: cancelled, deactivated, relink.
+    assert_eq!(delta, vec![3, 1, 1, 1, 3, 0, 0], "{labels:?}");
+    for id in [
+        none,
+        old,
+        spent,
+        advanced,
+        retracted,
+        inconsistent,
+        cancelled,
+        deactivated,
+        relink,
+    ] {
+        assert!(
+            row(&pool, id).await.end_routed_at.is_some(),
+            "the End was sent for {id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_group_conversation_refused_under_the_current_policy_is_not_resumed() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    // adapter_attested: only DIRECT (or GROUP under the members policy) passes; kind 0 (unspecified) is refused.
+    insert_instance(&pool, "chan-grp", "adapter_attested").await;
+    let user = insert_active_user(&pool).await;
+    let refused = seed_plain_inbound(&pool, "chan-grp", "c-refused", user).await;
+    let direct = kubeclaw_proto::channel::ConversationKind::Direct as i32;
+    let (allowed, _, _) = seed_inbound(&pool, "chan-grp", "c-direct", user, |i| {
+        inbound_patch(i, None, direct)
+    })
+    .await;
+    let p = process(&pool);
+    let (refused_before, resumed_before) = (
+        resumes_total("inbound", "refused"),
+        resumes_total("inbound", "resumed"),
+    );
+    p.startup(3).await;
+    assert_interrupted_not_resumed(&p, refused).await;
+    let r = until_ended(&pool, allowed).await;
+    assert_eq!(
+        r.resume_count, 1,
+        "a DIRECT conversation passes the gate: {r:?}"
+    );
+    assert_eq!(resumes_total("inbound", "refused"), refused_before + 1);
+    assert_eq!(resumes_total("inbound", "resumed"), resumed_before + 1);
+}
+
+#[tokio::test]
+async fn scheduled_rows_are_gated_by_the_schedule_and_its_last_turn() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    let p = process(&pool);
+    // Healthy `pre_input`: resumed from scratch.
+    let (user, channel, schedule, conv) = schedule_world(&pool).await;
+    let pre = seed_running_row(
+        &pool,
+        TurnKind::Scheduled,
+        &channel,
+        common::WATCH_CONV,
+        user.0,
+        conv,
+        schedule.0.to_string(),
+        Some(ResumeRecord::pre_input(schedule.0)),
+    )
+    .await;
+    set_last_turn(&pool, schedule, pre).await;
+    // `input` phase: the user row is committed.
+    let (user2, channel2, schedule2, conv2) = schedule_world(&pool).await;
+    let input = seed_running_row(
+        &pool,
+        TurnKind::Scheduled,
+        &channel2,
+        common::WATCH_CONV,
+        user2.0,
+        conv2,
+        schedule2.0.to_string(),
+        Some(ResumeRecord::pre_input(schedule2.0)),
+    )
+    .await;
+    set_last_turn(&pool, schedule2, input).await;
+    let mid = user_message(&pool, conv2, "check the fare").await;
+    assert!(turn_store::merge_resume(
+        &pool,
+        input,
+        &ResumePatch {
+            phase: Some(ResumePhase::Input),
+            input_last_id: Some(mid),
+            user_message_id: Some(mid),
+            ..Default::default()
+        }
+    )
+    .await
+    .unwrap());
+    // Cancelled schedule.
+    let (u3, c3, s3, v3) = schedule_world(&pool).await;
+    let cancelled = seed_running_row(
+        &pool,
+        TurnKind::Scheduled,
+        &c3,
+        common::WATCH_CONV,
+        u3.0,
+        v3,
+        s3.0.to_string(),
+        Some(ResumeRecord::pre_input(s3.0)),
+    )
+    .await;
+    set_last_turn(&pool, s3, cancelled).await;
+    sqlx::query("UPDATE schedule SET cancelled_at = now(), cancelled_by = 'test' WHERE id = $1")
+        .bind(s3.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Failed schedule.
+    let (u4, c4, s4, v4) = schedule_world(&pool).await;
+    let failed = seed_running_row(
+        &pool,
+        TurnKind::Scheduled,
+        &c4,
+        common::WATCH_CONV,
+        u4.0,
+        v4,
+        s4.0.to_string(),
+        Some(ResumeRecord::pre_input(s4.0)),
+    )
+    .await;
+    set_last_turn(&pool, s4, failed).await;
+    sqlx::query("UPDATE schedule SET failed_reason = 'denied' WHERE id = $1")
+        .bind(s4.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // A later fire: last_turn_id names another turn.
+    let (u5, c5, s5, v5) = schedule_world(&pool).await;
+    let stale = seed_running_row(
+        &pool,
+        TurnKind::Scheduled,
+        &c5,
+        common::WATCH_CONV,
+        u5.0,
+        v5,
+        s5.0.to_string(),
+        Some(ResumeRecord::pre_input(s5.0)),
+    )
+    .await;
+    set_last_turn(&pool, s5, Uuid::new_v4()).await;
+    // Authorization revoked.
+    let (u6, c6, s6, v6) = schedule_world(&pool).await;
+    let revoked = seed_running_row(
+        &pool,
+        TurnKind::Scheduled,
+        &c6,
+        common::WATCH_CONV,
+        u6.0,
+        v6,
+        s6.0.to_string(),
+        Some(ResumeRecord::pre_input(s6.0)),
+    )
+    .await;
+    set_last_turn(&pool, s6, revoked).await;
+    sqlx::query("DELETE FROM role_permission WHERE resource = $1")
+        .bind(common::schedule_resource(s6))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let (resumed, refused) = (
+        resumes_total("scheduled", "resumed"),
+        resumes_total("scheduled", "refused"),
+    );
+    let schedules_before: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM schedule WHERE next_fire_at <= now()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    p.startup(3).await;
+    for id in [pre, input] {
+        until_ended(&pool, id).await;
+        assert_taken_over(&p, id).await;
+    }
+    for id in [cancelled, failed, stale, revoked] {
+        assert_interrupted_not_resumed(&p, id).await;
+    }
+    assert_eq!(resumes_total("scheduled", "resumed"), resumed + 2);
+    assert_eq!(resumes_total("scheduled", "refused"), refused + 4);
+    // The resume decision writes no schedule state: nothing advanced, no failure recorded by it.
+    let schedules_after: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM schedule WHERE next_fire_at <= now()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(schedules_before, schedules_after);
+    let still_unfailed: Option<String> =
+        sqlx::query_scalar("SELECT failed_reason FROM schedule WHERE id = $1")
+            .bind(s6.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        still_unfailed, None,
+        "a deny refuses the resume only; the next fire marks the schedule failed"
+    );
+}
+
+#[tokio::test]
+async fn a_follow_up_resumes_only_while_its_task_is_delivered() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    let t = common::task_world(&pool, json!({"tasks": true}), true).await;
+    let p = process(&pool);
+    let mut seeded = Vec::new();
+    for (name, status) in [
+        ("ok", "delivered"),
+        ("refused", "refused"),
+        ("pending", "pending"),
+    ] {
+        // One conversation per row: each row holds its own slot.
+        let task = common::completed_task(
+            &pool,
+            t.principal,
+            name,
+            name,
+            json!([{"type": "text", "text": "done"}]),
+            false,
+        )
+        .await;
+        sqlx::query("UPDATE task SET delivery_status = $2 WHERE id = $1")
+            .bind(task.id.0)
+            .bind(status)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let conv = kubeclaw_store::conversation::load_conversation(&pool, "chan-1", name)
+            .await
+            .unwrap()
+            .unwrap();
+        let mid = kubeclaw_store::conversation::append_message(
+            &pool,
+            conv,
+            "tool",
+            &json!([{"type": "tool_result", "tool_use_id": name, "content": "x"}]),
+            None,
+        )
+        .await
+        .unwrap();
+        let id = seed_running_row(
+            &pool,
+            TurnKind::TaskResult,
+            "chan-1",
+            name,
+            t.principal.0,
+            conv,
+            task.id.0.to_string(),
+            None,
+        )
+        .await;
+        assert!(turn_store::merge_resume(
+            &pool,
+            id,
+            &ResumePatch {
+                phase: Some(ResumePhase::Input),
+                input_last_id: Some(mid),
+                task_ids: Some(vec![task.id.0]),
+                ..Default::default()
+            }
+        )
+        .await
+        .unwrap());
+        seeded.push((name, id));
+    }
+    let (resumed, refused) = (
+        resumes_total("task_result", "resumed"),
+        resumes_total("task_result", "refused"),
+    );
+    p.startup(3).await;
+    for (name, id) in &seeded {
+        let r = until_ended(&pool, *id).await;
+        assert_eq!(
+            r.resume_count,
+            u8::from(*name == "ok") as i32,
+            "{name}: {r:?}"
+        );
+    }
+    assert_eq!(resumes_total("task_result", "resumed"), resumed + 1);
+    assert_eq!(resumes_total("task_result", "refused"), refused + 2);
+}
+
+#[tokio::test]
+async fn an_inbound_row_is_taken_over_with_its_slot_reserved_before_the_gate_fires() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-slot", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-slot", "c1", user).await;
+    let p = process(&pool);
+    let key = SlotKey::new("chan-slot", "c1");
+    let resumed = resumes_total("inbound", "resumed");
+
+    let gate = Phase1Gate::new();
+    // The watcher is woken by the gate firing, before the detached run (spawned after it) is first polled (current-thread runtime).
+    let watcher = {
+        let (gate, control, key) = (gate.clone(), p.deps.turn_control.clone(), key.clone());
+        tokio::spawn(async move {
+            gate.wait().await;
+            control.key_busy(&key)
+        })
+    };
+    recover_startup(&p.recovery(3, 3600, true), gate.signal())
+        .await
+        .unwrap();
+    assert!(
+        watcher.await.unwrap(),
+        "the resumed row's slot is reserved when the gate fires"
+    );
+    until_ended(&pool, id).await;
+    assert_taken_over(&p, id).await;
+    assert_eq!(resumes_total("inbound", "resumed"), resumed + 1);
+}
+
+#[tokio::test]
+async fn a_resumable_row_whose_key_is_held_ends_interrupted_refused_and_leaves_no_queue_entry() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-busy", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-busy", "c1", user).await;
+    let p = process(&pool);
+    // Something already runs on the key (as if a live turn beat recovery to it).
+    let key = SlotKey::new("chan-busy", "c1");
+    let held = p
+        .deps
+        .turn_control
+        .try_start(
+            key.clone(),
+            kubeclaw_coordinator::turn::control::Admission {
+                turn_id: Uuid::new_v4().to_string(),
+                owner: kubeclaw_coordinator::turn::control::Owner::new(
+                    kubeclaw_store::PrincipalId(user),
+                    "",
+                ),
+                idempotency_key: None,
+            },
+        )
+        .expect("idle key");
+    let (resumed, refused) = (
+        resumes_total("inbound", "resumed"),
+        resumes_total("inbound", "refused"),
+    );
+    p.startup(3).await;
+    let r = until_ended(&pool, id).await;
+    assert_eq!(
+        (r.end_reason, r.resume_count, r.end_routed_at.is_some()),
+        (Some(EndReason::Interrupted), 1, true),
+        "{r:?}"
+    );
+    assert_eq!(
+        resumes_total("inbound", "resumed"),
+        resumed + 1,
+        "the takeover counts"
+    );
+    assert_eq!(resumes_total("inbound", "refused"), refused + 1);
+    drop(held);
+    assert!(
+        p.deps
+            .turn_control
+            .try_start(
+                key,
+                kubeclaw_coordinator::turn::control::Admission {
+                    turn_id: Uuid::new_v4().to_string(),
+                    owner: kubeclaw_coordinator::turn::control::Owner::new(
+                        kubeclaw_store::PrincipalId(user),
+                        ""
+                    ),
+                    idempotency_key: None,
+                }
+            )
+            .is_some(),
+        "no phantom waiter holds the key"
+    );
+}
+
+/// REPLACED BY turn resume T3 (the real resumed body): until then a taken-over row ends `interrupted` through the stub, with its coded End
+/// and the label `failed`.
+#[tokio::test]
+async fn a_taken_over_row_ends_interrupted_through_the_t3_stub() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-stub", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-stub", "c1", user).await;
+    let p = process(&pool);
+    let failed = resumes_total("inbound", "failed");
+    p.startup(3).await;
+    let r = until_row(&pool, id, "ended with its End routed", |r| {
+        r.state == TurnState::Ended && r.end_routed_at.is_some()
+    })
+    .await;
+    assert_eq!(
+        (r.end_reason, r.resume_count),
+        (Some(EndReason::Interrupted), 1),
+        "{r:?}"
+    );
+    assert_eq!(resumes_total("inbound", "failed"), failed + 1);
+}
+
+// ---------- gating ----------
+
+#[tokio::test]
+async fn the_scheduler_waits_for_the_gate_and_runs_after_a_phase_1_error_or_the_cap() {
+    let (pool, _g) = test_pool().await;
+    let deps = Arc::new(common::test_deps(pool.clone()));
+    let (_principal, _channel, schedule) = common::due_schedule_fixture(&pool).await;
+    let fired = |pool: PgPool| async move {
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT last_turn_id FROM schedule WHERE id = $1")
+                .bind(schedule.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        last.is_some()
+    };
+
+    let gate = Phase1Gate::new();
+    // Registered when CALLED: the loop is in the registry before anything polls the future.
+    let scheduler = kubeclaw_coordinator::schedule::run_scheduler(deps.clone(), gate.clone());
+    let mut text = String::new();
+    kubeclaw_coordinator::supervise::render(&mut text);
+    assert!(
+        text.contains("kubeclaw_loop_running{loop=\"scheduler\"}"),
+        "{text}"
+    );
+    let handle = tokio::spawn(scheduler);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !fired(pool.clone()).await,
+        "no scheduler tick before phase 1 ends"
+    );
+
+    // Phase 1 fails (its task returns an error / panics): the signal still opens the gate.
+    let signal = gate.signal();
+    let phase1 = tokio::spawn(async move {
+        let _signal = signal;
+        Err::<(), anyhow::Error>(anyhow::anyhow!("claim failed"))
+    });
+    let _ = phase1.await;
+    let mut ticked = false;
+    for _ in 0..200 {
+        if fired(pool.clone()).await {
+            ticked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ticked, "the scheduler ticks after a phase 1 error");
+    handle.abort();
+
+    // The 30 s cap (shortened): `serve` fires the gate itself.
+    let (_p2, _c2, schedule2) = common::due_schedule_fixture(&pool).await;
+    let gate = Phase1Gate::new();
+    let handle = tokio::spawn(kubeclaw_coordinator::schedule::run_scheduler(
+        deps.clone(),
+        gate.clone(),
+    ));
+    assert!(
+        !kubeclaw_coordinator::turn::durable::wait_gate_or_fire(&gate, Duration::from_millis(200))
+            .await
+    );
+    let mut ticked = false;
+    for _ in 0..200 {
+        let last: Option<String> =
+            sqlx::query_scalar("SELECT last_turn_id FROM schedule WHERE id = $1")
+                .bind(schedule2.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if last.is_some() {
+            ticked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ticked, "the scheduler ticks after the cap");
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_failing_phase_1_still_fires_the_gate() {
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let healthy = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    let broken = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&url)
+        .await
+        .unwrap();
+    // Recovery's own pool is closed: its claim transaction cannot begin.
+    let p = process(&broken);
+    broken.close().await;
+    let _ = healthy;
+    let gate = Phase1Gate::new();
+    let r = recover_startup(&p.recovery(3, 3600, true), gate.signal()).await;
+    assert!(r.is_err(), "{r:?}");
+    assert!(gate.is_fired(), "an error return fires the gate");
+}
+
+// ---------- shutdown flag ----------
+
+/// An LLM that announces the call, waits for a permit and then fails.
+struct FailingLlm {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: Arc<tokio::sync::Semaphore>,
+}
+
+#[async_trait::async_trait]
+impl LlmProvider for FailingLlm {
+    async fn complete(&self, _req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+        let _ = self.started.send(());
+        self.release.acquire().await.expect("open").forget();
+        anyhow::bail!("provider down")
+    }
+}
+
+fn failing_llm() -> (
+    Arc<FailingLlm>,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Semaphore>,
+) {
+    let (started, rx) = tokio::sync::mpsc::unbounded_channel();
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    (
+        Arc::new(FailingLlm {
+            started,
+            release: release.clone(),
+        }),
+        rx,
+        release,
+    )
+}
+
+#[tokio::test]
+async fn the_row_guard_drop_write_is_skipped_during_the_drain() {
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-guard", "none").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-guard", "c1", user).await;
+    let control = Arc::new(kubeclaw_coordinator::turn::control::TurnControl::new(
+        Duration::from_secs(60),
+    ));
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let id = seed_running_row(
+            &pool,
+            TurnKind::Scheduled,
+            "chan-guard",
+            "c1",
+            user,
+            conv,
+            Uuid::new_v4().to_string(),
+            None,
+        )
+        .await;
+        abandon(&pool, id, Uuid::new_v4(), 50).await;
+        ids.push(id);
+    }
+    // Not draining: the abnormal drop ends the row `failed`.
+    drop(TurnRowGuard::new(&pool, &ids[0].to_string(), &control));
+    until_row(&pool, ids[0], "failed", |r| {
+        r.end_reason == Some(EndReason::Failed)
+    })
+    .await;
+    // Draining: the row stays `running`.
+    control.shutdown();
+    drop(TurnRowGuard::new(&pool, &ids[1].to_string(), &control));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(row(&pool, ids[1]).await.state, TurnState::Running);
+}
+
+/// Runs one turn of `kind` whose provider fails after `shutdown` was (or was not) called, and returns its row.
+async fn failing_scheduled_turn(draining: bool) -> TurnRow {
+    use kubeclaw_coordinator::schedule::{fire_due_schedules, FireOutcome};
+    let (pool, _g) = test_pool().await;
+    let (llm, mut started, release) = failing_llm();
+    let p = process_with_llm(&pool, llm);
+    let (_principal, channel, schedule) = common::due_schedule_fixture(&pool).await;
+    let results = fire_due_schedules(&p.deps, chrono::Utc::now() + chrono::Duration::seconds(1))
+        .await
+        .unwrap();
+    assert_eq!(results, vec![(schedule, FireOutcome::Ran)]);
+    started.recv().await.expect("the turn reached the provider");
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM turn WHERE kind = 'scheduled'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    if draining {
+        p.deps.turn_control.shutdown();
+    }
+    release.add_permits(1);
+    p.deps
+        .turn_control
+        .wait_idle(&SlotKey::new(&channel, common::WATCH_CONV))
+        .await;
+    if draining {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    } else {
+        return until_ended(&pool, id).await;
+    }
+    row(&pool, id).await
+}
+
+#[tokio::test]
+async fn a_failing_scheduled_turn_ends_failed_but_stays_running_during_the_drain() {
+    let r = failing_scheduled_turn(false).await;
+    assert_eq!(
+        (r.state, r.end_reason),
+        (TurnState::Ended, Some(EndReason::Failed)),
+        "{r:?}"
+    );
+    let r = failing_scheduled_turn(true).await;
+    assert_eq!(
+        r.state,
+        TurnState::Running,
+        "the failed write is skipped while draining: {r:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_failing_follow_up_stays_running_during_the_drain_and_a_normal_completion_still_ends_completed(
+) {
+    use kubeclaw_coordinator::task::task_tick;
+    let (pool, _g) = test_pool().await;
+    let t = common::task_world(&pool, json!({"tasks": true}), true).await;
+    common::completed_task(
+        &pool,
+        t.principal,
+        "c1",
+        "scan-1",
+        json!([{"type": "text", "text": "done"}]),
+        false,
+    )
+    .await;
+    let (llm, mut started, release) = failing_llm();
+    let sink = Arc::new(common::RecordingSink::default());
+    let deps = Arc::new(common::rich_deps(
+        pool.clone(),
+        llm,
+        Arc::new(kubeclaw_coordinator::FakeCapability::new(
+            vec![],
+            HashMap::new(),
+        )),
+        sink,
+    ));
+    task_tick(&deps).await;
+    started
+        .recv()
+        .await
+        .expect("the follow-up reached the provider");
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM turn WHERE kind = 'task_result'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    deps.turn_control.shutdown();
+    release.add_permits(1);
+    deps.turn_control
+        .wait_idle(&SlotKey::new("chan-1", "c1"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        row(&pool, id).await.state,
+        TurnState::Running,
+        "the follow-up's failed write is skipped while draining"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_that_fails_during_the_drain_keeps_its_row_running_and_one_that_completes_ends_completed(
+) {
+    let (pool, _g) = test_pool().await;
+    let (principal, channel, _schedule) = common::due_schedule_fixture(&pool).await;
+    for draining in [false, true] {
+        let (llm, mut started, release) = failing_llm();
+        let p = process_with_llm(&pool, llm);
+        let ctx = common::turn_ctx(&pool, principal, &channel, &format!("direct-{draining}")).await;
+        let id = Uuid::parse_str(&ctx.turn_id.0).unwrap();
+        let mut new = running_row(
+            p.id(),
+            TurnKind::Inbound,
+            id,
+            &channel,
+            &ctx.conversation_ref,
+            principal.0,
+            ctx.conversation.0,
+            "x".into(),
+        );
+        new.source_ref = None;
+        let mut conn = pool.acquire().await.unwrap();
+        turn_store::insert_running(&mut conn, &new).await.unwrap();
+        drop(conn);
+        let deps = p.deps.clone();
+        let run = tokio::spawn(async move {
+            kubeclaw_coordinator::turn::run_turn(&deps, ctx, Some("hello".into()), vec![]).await
+        });
+        started.recv().await.expect("the turn reached the provider");
+        if draining {
+            p.deps.turn_control.shutdown();
+        }
+        release.add_permits(1);
+        let _ = run.await.unwrap();
+        if draining {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert_eq!(
+                row(&pool, id).await.state,
+                TurnState::Running,
+                "Finished(Err) skips the row write while draining"
+            );
+        } else {
+            assert_eq!(
+                until_ended(&pool, id).await.end_reason,
+                Some(EndReason::Failed)
+            );
+        }
+    }
+    // A normal completion during the drain still ends `completed` (the flag gates failure writes only).
+    let p = process_with_llm(
+        &pool,
+        Arc::new(FakeLlm::scripted(vec![vec![
+            StreamEvent::TextDelta("fine".into()),
+            StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            },
+        ]])),
+    );
+    let ctx = common::turn_ctx(&pool, principal, &channel, "direct-complete").await;
+    let id = Uuid::parse_str(&ctx.turn_id.0).unwrap();
+    let mut new = running_row(
+        p.id(),
+        TurnKind::Inbound,
+        id,
+        &channel,
+        &ctx.conversation_ref,
+        principal.0,
+        ctx.conversation.0,
+        "x".into(),
+    );
+    new.source_ref = None;
+    let mut conn = pool.acquire().await.unwrap();
+    turn_store::insert_running(&mut conn, &new).await.unwrap();
+    drop(conn);
+    p.deps.turn_control.shutdown();
+    kubeclaw_coordinator::turn::run_turn(&p.deps, ctx, Some("hello".into()), vec![])
+        .await
+        .unwrap();
+    assert_eq!(
+        until_ended(&pool, id).await.end_reason,
+        Some(EndReason::Completed)
+    );
+}
+
+// ---------- pending_delivery helper ----------
+
+#[tokio::test]
+async fn settle_scheduled_pending_clears_on_delivery_or_for_a_non_acks_instance_only() {
+    use kubeclaw_coordinator::turn::recovery::settle_scheduled_pending;
+    use kubeclaw_coordinator::RouteOutcome;
+    let (pool, _g) = test_pool().await;
+    let p = process(&pool);
+    for (acks, outcome, cleared) in [
+        (true, RouteOutcome::Delivered, true),
+        (true, RouteOutcome::Buffered, false),
+        (false, RouteOutcome::Buffered, true),
+        (false, RouteOutcome::Delivered, true),
+    ] {
+        let (_principal, channel, schedule) = common::due_schedule_fixture(&pool).await;
+        p.registry.set_instance_acks(&channel, acks);
+        let turn = Uuid::new_v4().to_string();
+        sqlx::query("UPDATE schedule SET last_turn_id = $2, pending_delivery = true WHERE id = $1")
+            .bind(schedule.0)
+            .bind(&turn)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let label = format!("{outcome:?}");
+        settle_scheduled_pending(&p.deps, &p.sink, &turn, &channel, outcome).await;
+        let pending: bool =
+            sqlx::query_scalar("SELECT pending_delivery FROM schedule WHERE id = $1")
+                .bind(schedule.0)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, !cleared, "acks={acks} outcome={label}");
+    }
+}
