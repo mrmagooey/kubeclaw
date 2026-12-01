@@ -242,6 +242,7 @@ against `crates/proto/schemas/manifest-channel-instance.schema.json` (no other k
 | `verification_namespace` | string | required when the type is `signed_webhook` | none | The value that `verification_config.identity.namespace_pointer` must resolve to (for example a Slack team id), and the prefix of the principal's wire subject. |
 | `system_prompt` | string, non-blank | no | none (the install-wide prompt applies) | The system prompt for turns on this instance, at most 32768 UTF-8 bytes, no NUL (INSTALL, "Operator system prompt"). |
 | `group_policy` | `dm_only` or `members` | no | `dm_only` | `members` is accepted only for `adapter_attested` types (else 400 `group_policy_not_applicable`); section 13 "Groups". |
+| `conversation_retention_days` | integer `0..=3650` | no | none (`KUBECLAW_RETENTION_CONVERSATION_DAYS` applies) | Idle days after which the coordinator erases this instance's conversations whole; `0` keeps them (INSTALL, "Retention"). |
 | `output` | object | no | every default below | Caps what adapters may receive (INSTALL, "Operating channel output"; sections 6b and 6c). `null` means absent; unknown keys are refused. |
 | `output.reply_max` | `narrated`, `final`, `summary` | no | `narrated` | Most of a turn's text the instance may deliver. |
 | `output.reply_default` | same enum | no | `reply_max` | What an adapter that declares nothing gets; more exposing than `reply_max` is a 400. |

@@ -52,6 +52,7 @@ pub mod pagination;
 mod quota_routes;
 mod registration_routes;
 mod registry_routes;
+mod retention_routes;
 /// Re-exported so the admin CLI tests pin its 409 handling to the real message.
 #[doc(hidden)]
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
@@ -360,6 +361,9 @@ pub struct AdminState {
     pub request_timeout: Duration,
     /// How long `DELETE /admin/conversations/:id` waits for the conversation's turn slot (test hook below).
     pub conversation_busy_wait: Duration,
+    /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (0 = keep): the deployment default the retention preview applies to instances without an
+    /// override (docs/specs/2026-12-01-v2-data-governance.md 6.5, 10).
+    pub conversation_retention_days: u32,
     /// The operator ceiling `put_tool_route` warns against (`KUBECLAW_BACKGROUND_JOB_MAX_SECONDS`).
     pub background_max_seconds: u64,
     /// The operator ceiling `put_tool_route` warns `scratch_mib` against (`KUBECLAW_TOOL_SCRATCH_MAX_MIB`).
@@ -444,6 +448,7 @@ impl AdminState {
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             volume_max_mib: crate::config::DEFAULT_VOLUME_MAX_MIB,
+            conversation_retention_days: 0,
             jobs: None,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
@@ -581,6 +586,12 @@ impl AdminState {
     /// keeps `DEFAULT_REQUEST_TIMEOUT`.
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
         self.request_timeout = request_timeout;
+        self
+    }
+
+    /// The deployment's `KUBECLAW_RETENTION_CONVERSATION_DAYS` for the retention preview.
+    pub fn with_conversation_retention_days(mut self, days: u32) -> Self {
+        self.conversation_retention_days = days;
         self
     }
 
@@ -732,6 +743,8 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/conversations/:id", conversation_routes::get_conversation_route, Access::read("admin:conversations"))
         .delete("/admin/conversations/:id", conversation_routes::delete_conversation_route, Access::admin("admin:conversations"))
         .put("/admin/conversations/:id/owner", conversation_routes::set_conversation_owner_route, Access::admin("admin:conversations"))
+        .put("/admin/conversations/:id/hold", conversation_routes::set_conversation_hold_route, Access::admin("admin:conversations"))
+        .get("/admin/retention/conversations/preview", retention_routes::preview_conversations_route, Access::read("admin:conversations"))
         .get("/admin/agent-profiles", agent_routes::list_agent_profiles_route, Access::read("admin:agent_profiles"))
         .put("/admin/agent-profiles/:name", agent_routes::put_agent_profile_route, Access::admin("admin:agent_profiles"))
         .get("/admin/agent-profiles/:name", agent_routes::get_agent_profile_route, Access::read("admin:agent_profiles"))

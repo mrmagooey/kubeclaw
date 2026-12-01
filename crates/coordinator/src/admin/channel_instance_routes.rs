@@ -31,6 +31,8 @@ const MEMBERS_WARNING: &str = "group_policy is members: in group conversations e
 
 const OUTPUT_RESET_WARNING: &str = "output was omitted: the stored output settings were reset to the defaults (narrated replies, no tool activity)";
 
+const RETENTION_RESET_WARNING: &str = "conversation_retention_days was omitted: the stored per-instance override was cleared and the deployment default (KUBECLAW_RETENTION_CONVERSATION_DAYS) applies";
+
 const OUTPUT_DETAIL_GROUPS_WARNING: &str = "output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group";
 
 /// Warned when `output.activity_members` is on but the instance cannot accept a conversation roster.
@@ -159,15 +161,17 @@ type PutBody = (
     Option<String>,
     Option<GroupPolicy>,
     OutputSettings,
+    Option<i32>,
 );
 
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
-    // `"output": null` means absent.
+    // `"output": null` and `"conversation_retention_days": null` mean absent.
     let stripped;
-    let body = if body.get("output").is_some_and(serde_json::Value::is_null) {
+    let is_null = |k: &str| body.get(k).is_some_and(serde_json::Value::is_null);
+    let body = if is_null("output") || is_null("conversation_retention_days") {
         let mut b = body.clone();
         if let Some(o) = b.as_object_mut() {
-            o.remove("output");
+            o.retain(|k, v| !(v.is_null() && (k == "output" || k == "conversation_retention_days")));
         }
         stripped = b;
         &stripped
@@ -210,6 +214,8 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         None => OutputSettings::default(),
         Some(v) => OutputSettings::from_request(v).map_err(|e| format!("output: {e}"))?,
     };
+    // Schema-checked integer in `0..=3650`; absent = NULL = the deployment default (a PUT replaces the whole instance, as for every other field).
+    let conversation_retention_days = body["conversation_retention_days"].as_i64().and_then(|n| i32::try_from(n).ok());
     Ok((
         type_,
         config,
@@ -220,6 +226,7 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         system_prompt,
         group_policy,
         output,
+        conversation_retention_days,
     ))
 }
 
@@ -272,6 +279,22 @@ async fn audit_group_policy(
     .await
     {
         tracing::error!(error = %e, resource = %resource, "writing an admin group_policy audit row failed");
+    }
+}
+
+/// One audit row when a PUT changes an instance's `conversation_retention_days` (`verb = 'admin'`, resource
+/// `channel_instance:<id>:conversation_retention`, reason `old -> new` with `default` for NULL). A failed audit write is logged but
+/// does not undo the already applied write.
+async fn audit_conversation_retention(state: &AdminState, admin: PrincipalId, id: &str, old: Option<i32>, new: Option<i32>) {
+    let show = |d: Option<i32>| d.map_or_else(|| "default".to_string(), |n| n.to_string());
+    let (old_s, new_s) = (show(old), show(new));
+    tracing::info!(admin = %admin.0, kind = "channel_instance", name = %id, old = %old_s, new = %new_s, "admin channel instance conversation retention changed");
+    let resource = format!("channel_instance:{id}:conversation_retention");
+    let reason = format!("conversation_retention_days: {old_s} -> {new_s}");
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, admin.0, "admin", &resource, "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = %e, resource = %resource, "writing an admin conversation retention audit row failed");
     }
 }
 
@@ -427,6 +450,7 @@ pub async fn put_channel_instance_route(
         system_prompt,
         group_policy,
         output,
+        conversation_retention_days,
     ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
@@ -513,7 +537,7 @@ pub async fn put_channel_instance_route(
         system_prompt.as_deref(),
         new_policy,
         &output,
-        None, // T2 (data governance) wires the request field `conversation_retention_days`
+        conversation_retention_days,
     )
     .await
     {
@@ -523,6 +547,9 @@ pub async fn put_channel_instance_route(
             }
             if new_policy != GroupPolicy::DmOnly {
                 audit_group_policy(&state, principal, &id, GroupPolicy::DmOnly, new_policy).await;
+            }
+            if conversation_retention_days.is_some() {
+                audit_conversation_retention(&state, principal, &id, None, conversation_retention_days).await;
             }
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
@@ -539,17 +566,23 @@ pub async fn put_channel_instance_route(
         Ok(ChannelInstancePutOutcome::Updated {
             previous_group_policy,
             previous_output,
-            ..
+            previous_conversation_retention_days,
         }) => {
             // A PUT is a full replace: omitting `output` resets non-default stored settings to the (most exposing) defaults.
             let omitted = body.get("output").is_none_or(serde_json::Value::is_null);
-            let reset_warning: Vec<&str> =
+            let mut reset_warning: Vec<&str> =
                 if omitted && previous_output != OutputSettings::default() { vec![OUTPUT_RESET_WARNING] } else { vec![] };
+            if conversation_retention_days.is_none() && previous_conversation_retention_days.is_some() {
+                reset_warning.push(RETENTION_RESET_WARNING);
+            }
             if output != previous_output {
                 audit_output(&state, principal, &id, &previous_output, &output).await;
             }
             if new_policy != previous_group_policy {
                 audit_group_policy(&state, principal, &id, previous_group_policy, new_policy).await;
+            }
+            if conversation_retention_days != previous_conversation_retention_days {
+                audit_conversation_retention(&state, principal, &id, previous_conversation_retention_days, conversation_retention_days).await;
             }
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",

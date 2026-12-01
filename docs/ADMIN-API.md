@@ -330,14 +330,14 @@ visible to admins only.
 ### GET /admin/conversations
 
 Read. Query: `instance` (channel instance id), `owner` (a username, or the literal `none`), `ref` (exact `conversation_ref`), plus
-the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at}`, where `owner` is a username or `null`.
+the usual `limit` and `cursor`. Returns a page of `{id, instance, ref, owner, created_at, retention_hold}`, where `owner` is a username or `null` and `retention_hold` is a boolean.
 `owner=none` lists conversations with **no** owner (legacy ones, and those created on schemes other than `oidc_jwt`); consequently a
 user literally named `none` cannot be filtered by username. An unknown `owner` username returns an empty page, not an error.
 `kubeclaw-admin conversation ls [--instance ID] [--owner USER | --unowned] [--ref REF]`.
 
 ### GET /admin/conversations/:id
 
-Read. Returns one `{id, instance, ref, owner, created_at}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
+Read. Returns one `{id, instance, ref, owner, created_at, retention_hold}`, the same row the list shows. `400 invalid_id` (field `id`) if the id is
 not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation get <id>`.
 
 ### DELETE /admin/conversations/:id
@@ -354,6 +354,24 @@ Admin. Body `{"username": "alice"}`. Binds a conversation that has **no owner** 
 `422 owner_not_allowed` if the target is the anonymous principal, a service principal, or any user that is not active (disabled, or
 an erased tombstone), and `422 owner_not_allowed` (field `id`) if the conversation's channel instance does not verify with
 `oidc_jwt`: ownership never binds elsewhere, where it would lock out every sender in the room. `kubeclaw-admin conversation set-owner <id> <username>`.
+
+### PUT /admin/conversations/:id/hold
+
+Admin (`admin:conversations`). Body `{"hold": true}` or `{"hold": false}` (any other key is refused); `200` `{"id", "retention_hold"}`. A held
+conversation is never erased by conversation retention; manual erase, `DeleteConversation` and user erase ignore the hold. Idempotent: only a
+change writes an audit row (resource `conversation:<id>`, verb `admin`, `via` `admin`, reason `retention_hold false -> true`).
+`400 invalid_id` (field `id`) for an id that is not a UUID; `404 not_found` for an unknown id. `kubeclaw-admin conversation hold <id>` and
+`kubeclaw-admin conversation unhold <id>`.
+
+### GET /admin/retention/conversations/preview
+
+Read (`admin:conversations`). Query `days` (`1..=3650`: a hypothetical uniform age for every conversation in scope, per-instance overrides
+ignored; absent: the effective policy per instance, its `conversation_retention_days` else `KUBECLAW_RETENTION_CONVERSATION_DAYS`) and
+`channel_instance` (narrows the scope). Returns `{days, channel_instance, total, held, would_delete, oldest_last_activity,
+newest_last_activity, upper_bound}`: `total` counts the conversations idle past the cutoff including held ones, `would_delete` is `total - held`
+and an upper bound (the pass also skips busy conversations, open approvals, running tasks and agent runs), the two timestamps range over the
+`would_delete` conversations (`null` when there are none). `400 invalid_query` for a bad `days` or an unknown parameter; `404 not_found` (field
+`channel_instance`) for an unknown instance. `kubeclaw-admin retention conversations [--days N] [--channel-instance ID]`.
 
 ## API keys
 
@@ -629,7 +647,7 @@ Grant `admin:channel_instances`.
 
 Read. A page of instances (by `id`), each the object `GET /admin/channel-instances/:id` returns: `id`, `type`, `config`,
 `group_policy` (`dm_only` or `members`) and `output` (every key filled in) are always present; `ceiling_role`,
-`verification_credential`, `verification_namespace`, `oidc` and `system_prompt` are present when set and omitted when
+`verification_credential`, `verification_namespace`, `oidc`, `conversation_retention_days` and `system_prompt` are present when set and omitted when
 unset (operator configuration, not a secret). The adapter credential is never part of it.
 
 ### PUT /admin/channel-instances/:id
@@ -648,10 +666,11 @@ listed is refused with `400`):
 | `system_prompt` | string | no | see below |
 | `group_policy` | `dm_only` (default) or `members` | no | `members` admits group conversations and is `400 group_policy_not_applicable` (field `group_policy`) unless the type's verification is `adapter_attested`; a change is audited as an `admin` row on `channel_instance:<id>:group_policy`; `members` carries the warning `group_policy is members: in group conversations each sender's tool output is visible to every member of the group` |
 | `output` | object | no | see below |
+| `conversation_retention_days` | integer `0..=3650` | no | the instance's conversation retention override: idle days after which conversations are erased, `0` keeps them, absent means the deployment default (`KUBECLAW_RETENTION_CONVERSATION_DAYS`); a change is audited as an `admin` row on `channel_instance:<id>:conversation_retention`; a `PUT` that omits it clears a stored value (and warns) |
 
 An optional `system_prompt` (the operator system prompt for the instance's turns) is at most 32768 UTF-8 bytes, not
 whitespace-only, no NUL, otherwise `400` naming `system_prompt`. A `PUT` is a full replace, so a `PUT` without `system_prompt` clears it,
-and so does every other optional field (`config`, `ceiling_role`, `verification_*`, `oidc`, `group_policy`, `output`) that a `PUT` leaves out: it is cleared or reset to its default, not kept. `201` on create, with a one-time `credential` (the adapter's
+and so does every other optional field (`config`, `ceiling_role`, `verification_*`, `oidc`, `group_policy`, `output`, `conversation_retention_days`) that a `PUT` leaves out: it is cleared or reset to its default, not kept. `201` on create, with a one-time `credential` (the adapter's
 bearer secret; stored only as a hash and never shown again); `200` on update. `400` for an unknown `type`, a body
 `id` that differs from the URL, or a body that fails the schema. `409 conflict` for a type change and for a signing secret another instance already uses (see [409 conflict codes](#409-conflict-codes)). A channel type whose
 verification scheme this coordinator has no verifier for (`oidc_jwt` without the OIDC settings and without an

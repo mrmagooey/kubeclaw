@@ -2000,8 +2000,8 @@ done
 
 ## Retention
 
-Nothing prunes conversation data by age. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
-are kept **indefinitely** (PROJECT-STATE risk 33) until an adapter erases the conversation with `ChannelService.DeleteConversation`
+Conversation data is kept **indefinitely** (PROJECT-STATE risk 33) unless you set a conversation retention age (below): transcripts (messages),
+summaries, attachment links and the attachment blobs they reference stay until an adapter erases the conversation with `ChannelService.DeleteConversation`
 (see the channel adapter guide, "Deleting a conversation"), an operator erases it (below), or you delete the channel instance.
 Operational rows (the audit log, finished outbox rows, retained task results, finished agent runs, orphaned blobs and a set of short-lived
 queues) are a different matter: a retention loop and a handful of fixed pruners remove them, as described next.
@@ -2017,6 +2017,7 @@ queues) are a different matter: a retention loop and a handful of fixed pruners 
 | Ended `turn` rows (the durable record of each turn; `queued` and `running` rows are never deleted) | N days after the turn ended | `KUBECLAW_RETENTION_TURN_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
 | `llm_usage` rows (the per-call usage ledger) | older than N days (oldest first) | `KUBECLAW_RETENTION_USAGE_DAYS` (`1..=3650`, `0` keeps) | **90 days** |
 | `llm_usage_daily` rows (the daily usage rollup that usage budgets and `GET /admin/usage` read) | the UTC day is older than N days | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (`32..=3650`, `0` keeps; `1..=31` aborts startup) | **400 days** |
+| Whole conversations (messages, summaries, attachment links, derived task text) | idle longer than N days (no message newer than the cutoff); never one with a running turn, an open approval, a running task, a running agent run or a hold | `KUBECLAW_RETENTION_CONVERSATION_DAYS` (`1..=3650`, `0` keeps) and, per channel instance, `conversation_retention_days` in the instance file | **0 (keep)** |
 | Blobs no message references | older than 1 hour; in every retention pass and on each blob upload | fixed | 1 hour |
 | Decided `approval_request` rows | 30 days after the decision (hourly) | fixed | 30 days |
 | `channel_outbound` rows that are `failed` or `expired` | 7 days after they ended; a pending row expires after 7 days | fixed | 7 days |
@@ -2036,14 +2037,25 @@ after they finish; set `KUBECLAW_RETENTION_OUTBOX_DAYS=0` to keep them.
 
 ### What is never pruned
 
-- **Conversation data**: messages, summaries, attachment links and the blobs they reference, until the conversation is deleted or the
-  user is erased (PROJECT-STATE risk 33 stays open; age-based deletion of conversations is a data-governance decision this release does not take).
+- **Conversation data**, unless a conversation retention age is set (below): messages, summaries, attachment links and the blobs they reference stay until the conversation is deleted or the
+  user is erased. An always-active conversation is never aged (there is no message-level pruning), a held conversation is never erased by retention (PROJECT-STATE risk 33 stays open).
 - **Task rows.** Only a large result can be cleared (below); the row stays because its `(capability, external_id)` key must never be reused.
 - **`authz_audit`**, unless `KUBECLAW_RETENTION_AUDIT_DAYS` is set.
 - **Agent-run rows**, unless `KUBECLAW_RETENTION_AGENT_RUN_DAYS` is set.
 - **The raw result of an `undeliverable` or `refused` task**, unless `KUBECLAW_RETENTION_TASK_RESULT_DAYS` is set. Each can hold up to 16 MiB,
   and nothing else removes it before the user is deleted. Set it (for example `30`) on any install that runs background tasks: it caps the
   growth from tasks that could not be delivered, while an admin still sees the row, its status and the preview, and `result_pruned_at` says when the result was cleared.
+
+### Conversation retention
+
+`KUBECLAW_RETENTION_CONVERSATION_DAYS` (default `0`, keep) is the deployment default idle age; a channel instance overrides it with
+`conversation_retention_days` in its `channel-instance put` file (`0` keeps that instance's conversations, absent means the default; a `put` that omits it clears a stored value). After the store classes the hourly pass erases idle conversations whole through the
+conversation erase (the audit row has `via` `retention`), oldest first, 50 per batch and at most 10 batches (500 conversations) per pass. It never cancels a running turn: a conversation with a running or queued turn,
+an open approval, a running task or a running agent run is skipped and reconsidered next hour. An idle shared or group conversation is deleted for every member (ownership is ignored). The pass logs
+`conversation retention: examined=.. erased=.. busy=.. open_work=.. changed=.. failed=..`; the count is `kubeclaw_retention_deleted_total{class="conversation"}`.
+
+Exempt a conversation with `kubeclaw-admin conversation hold <id>` (and lift it with `kubeclaw-admin conversation unhold <id>`); a held conversation is shown as `held` by `kubeclaw-admin conversation ls`. Before enabling, count what would go with
+`kubeclaw-admin retention conversations [--days N] [--channel-instance ID]` (`GET /admin/retention/conversations/preview`): `total`, `held` and `would_delete`, an upper bound.
 
 ### How the retention loop works
 
@@ -2931,6 +2943,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_RETENTION_OUTBOX_DAYS` | `30` | Days to keep finished (delivered or given-up) rows of the lifecycle and task-event outboxes; pending rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. This is the one retention default that deletes rows on upgrade: finished rows older than 30 days go on the first passes, and the gauge `kubeclaw_outbox_gave_up` falls as dead letters age out (alert on `kubeclaw_outbox_gave_up_total`). | all |
 | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` | `0` | Days after which the retained `result_content` of an undeliverable or refused task is cleared (the task row and its preview stay, and `result_pruned_at` is set). `0` or unset keeps results forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` | `0` | Days after which a finished agent run (any terminal status) is deleted. `0` or unset keeps them forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_CONVERSATION_DAYS` | `0` | Idle days after which a whole conversation is erased by the retention loop; a channel instance's `conversation_retention_days` overrides it. `0` keeps conversations; otherwise `1..=3650`, digits only; anything else aborts startup. See "Conversation retention". | all |
 | `KUBECLAW_RETENTION_TURN_DAYS` | `30` | Days to keep ended `turn` rows (the durable per-turn record; a turn's inbound text is never kept there past its user message row). Unfinished rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_USAGE_DAYS` | `90` | Days to keep rows of the usage ledger `llm_usage` (one row per recorded model call). `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` | `400` | Days to keep rows of the daily usage rollup `llm_usage_daily`, which usage budgets read. `0` keeps them forever; otherwise `32..=3650` (at least the longest month, so a month's budget is never cut), digits only; `1..=31`, or anything else, aborts startup. | all |
@@ -4142,7 +4155,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
 | `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
 | `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `lifecycle` and `task_event`; never falls |
-| `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob` |
+| `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`, `conversation` (whole conversations) |
 | `kubeclaw_llm_tokens_total{source,class,model}` | counter | model tokens recorded in the usage ledger by call site (`turn`, `agent`, `compaction`, `gateway`), class (`input` is uncached input, `cache_creation`, `cache_read`, `output`) and model |
 | `kubeclaw_llm_cost_microusd_total{source,model}` | counter | priced cost recorded in the usage ledger, in micro-USD; calls of an unpriced model add nothing |
 | `kubeclaw_llm_calls_total{source,model,priced}` | counter | model calls recorded in the usage ledger; `priced` is `false` when the model has no price in `KUBECLAW_MODEL_PRICES` |

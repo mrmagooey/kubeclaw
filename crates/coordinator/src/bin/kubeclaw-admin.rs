@@ -178,6 +178,31 @@ enum Command {
     Approval(ApprovalArgs),
     /// List, erase or bind conversations (#51/#52). Requires admin:conversations.
     Conversation(ConversationArgs),
+    /// Preview what conversation retention would erase. Requires `read admin:conversations`.
+    Retention(RetentionArgs),
+}
+
+#[derive(Args)]
+struct RetentionArgs {
+    #[command(subcommand)]
+    action: RetentionAction,
+}
+
+#[derive(Subcommand)]
+enum RetentionAction {
+    /// Count the conversations idle past their retention age (an upper bound of what the next pass erases) and print the JSON:
+    /// `total`, `held`, `would_delete`, `oldest_last_activity`, `newest_last_activity`. Without `--days` the effective policy
+    /// applies (per-instance override, else `KUBECLAW_RETENTION_CONVERSATION_DAYS`); with it, a uniform hypothetical age.
+    Conversations {
+        /// Hypothetical idle age in days for every conversation in scope (`1..=3650`), ignoring per-instance overrides.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Only this channel instance.
+        #[arg(long)]
+        channel_instance: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -1546,6 +1571,18 @@ enum ConversationAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Exempt a conversation from retention erasure (idempotent). Requires `admin admin:conversations`.
+    Hold {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a conversation's retention hold (idempotent). Requires `admin admin:conversations`.
+    Unhold {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 /// The `conversation ls` query string (no leading `?`); `--unowned` is `owner=none`.
@@ -1576,7 +1613,8 @@ fn conversation_ls_query(
     parts.join("&")
 }
 
-/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`.
+/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`, plus a final `held` column when the conversation
+/// is exempt from retention.
 fn render_conversation_rows(items: &serde_json::Value) -> String {
     // Adapter-supplied text: drop control characters (same scheme as `server_error`) so it cannot
     // break the columns or inject terminal escapes.
@@ -1594,12 +1632,13 @@ fn render_conversation_rows(items: &serde_json::Value) -> String {
         .iter()
         .map(|c| {
             format!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}{}",
                 field(c, "id"),
                 field(c, "instance"),
                 field(c, "ref"),
                 field(c, "owner"),
-                field(c, "created_at")
+                field(c, "created_at"),
+                if c["retention_hold"].as_bool() == Some(true) { "\theld" } else { "" }
             )
         })
         .collect::<Vec<_>>()
@@ -4782,9 +4821,39 @@ async fn run() -> anyhow::Result<()> {
                 }
                 println!("conversation {id} is now owned by {username}");
             }
+            ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, true, &token).await?,
+            ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, false, &token).await?,
+        },
+        Command::Retention(RetentionArgs { action }) => match action {
+            RetentionAction::Conversations { days, channel_instance, token: TokenArg { token } } => {
+                let days = days.map(|d| d.to_string());
+                let url = with_query(
+                    admin_url(&cli.url, &["retention", "conversations", "preview"])?,
+                    &[("days", &days), ("channel_instance", &channel_instance)],
+                );
+                let body = get_json(&client, url, &token).await?;
+                println!("{}", render_manifest_json(&body));
+            }
         },
     }
 
+    Ok(())
+}
+
+/// `conversation hold|unhold`: `PUT /admin/conversations/:id/hold`.
+async fn set_hold(client: &reqwest::Client, base: &str, id: &str, hold: bool, token: &str) -> anyhow::Result<()> {
+    let resp = client
+        .put(admin_url(base, &["conversations", id, "hold"])?)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "hold": hold }))
+        .send()
+        .await?;
+    let st = resp.status();
+    if !st.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(rbac_error_message(st, &body));
+    }
+    println!("conversation {id} retention hold: {}", if hold { "on" } else { "off" });
     Ok(())
 }
 
@@ -6240,6 +6309,31 @@ mod tests {
     fn conversation_rows_render_dash_for_a_missing_owner() {
         let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t"}]);
         assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt");
+    }
+
+    #[test]
+    fn conversation_rows_mark_a_held_conversation() {
+        let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":true},
+                                       {"id":"j","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":false}]);
+        assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt\theld\nj\tweb\tr\t-\tt");
+    }
+
+    #[test]
+    fn conversation_hold_unhold_and_retention_conversations_parse() {
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        let ok = |a: &[&str]| {
+            let mut v = vec!["kubeclaw-admin", "--url", "http://x"];
+            v.extend(a);
+            v.extend(["--token", "t"]);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["conversation", "hold", id]) && ok(&["conversation", "unhold", id]));
+        assert!(!ok(&["conversation", "hold"]));
+        assert!(ok(&["retention", "conversations"]));
+        assert!(ok(&["retention", "conversations", "--days", "30", "--channel-instance", "web"]));
+        assert!(!ok(&["retention", "conversations", "--days", "abc"]));
+        assert!(!ok(&["retention", "conversations", "--days", "-1"]));
+        assert!(!ok(&["retention"]));
     }
 
     #[test]
