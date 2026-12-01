@@ -322,6 +322,9 @@ struct VolumeOrphansReleaseArgs {
     /// The orphan count you reviewed (`volume orphans list`).
     #[arg(long, alias = "expected")]
     expected_orphans: u64,
+    /// Optional: the `names_sha256` the list printed. When given, nothing is released unless the current orphan names hash to it.
+    #[arg(long)]
+    expected_names_sha256: Option<String>,
     #[command(flatten)]
     token: TokenArg,
 }
@@ -3185,11 +3188,15 @@ async fn run() -> anyhow::Result<()> {
                     let parsed: serde_json::Value = serde_json::from_str(&response_body).context("parsing the orphan list response")?;
                     println!("{}", render_manifest_json(&parsed));
                 }
-                VolumeOrphansAction::Release(VolumeOrphansReleaseArgs { expected_orphans, token: TokenArg { token } }) => {
+                VolumeOrphansAction::Release(VolumeOrphansReleaseArgs { expected_orphans, expected_names_sha256, token: TokenArg { token } }) => {
+                    let mut release_body = serde_json::json!({ "expected_orphans": expected_orphans });
+                    if let Some(h) = expected_names_sha256 {
+                        release_body["expected_names_sha256"] = serde_json::Value::String(h);
+                    }
                     let resp = client
                         .post(admin_url(&cli.url, &["volumes", "orphans", "release"])?)
                         .bearer_auth(&token)
-                        .json(&serde_json::json!({ "expected_orphans": expected_orphans }))
+                        .json(&release_body)
                         .send()
                         .await?;
                     let status = resp.status();

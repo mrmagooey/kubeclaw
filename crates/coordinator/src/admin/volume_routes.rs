@@ -543,6 +543,7 @@ async fn read_hold(state: &AdminState) -> Result<Option<volume::RestoreMarker>, 
 pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed) -> Result<Json<serde_json::Value>, AdminError> {
     let hold = read_hold(&state).await?;
     let orphans = current_orphans(&state).await?;
+    let names: Vec<String> = orphans.iter().map(|p| p.name.clone()).collect();
     let now = chrono::Utc::now();
     let items: Vec<_> = orphans
         .into_iter()
@@ -562,17 +563,31 @@ pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed)
         "restored_at": hold.as_ref().map(|h| h.restored_at),
         "dump": hold.as_ref().and_then(|h| h.dump.clone()),
         "orphans": items,
+        "names_sha256": names_sha256(&names),
     })))
+}
+
+/// The hex SHA-256 of the sorted orphan PVC names joined by `\n` (the optional second guard of a release: the reviewed SET, not just its size).
+pub(crate) fn names_sha256<S: AsRef<str>>(names: &[S]) -> String {
+    use sha2::Digest;
+    let mut sorted: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    sorted.sort_unstable();
+    format!("{:x}", sha2::Sha256::digest(sorted.join("\n").as_bytes()))
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReleaseBody {
     expected_orphans: u64,
+    /// Optional: the `names_sha256` of the list that was reviewed; when present it must equal the current one.
+    #[serde(default)]
+    expected_names_sha256: Option<String>,
 }
 
 /// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `409 volumes_unavailable`,
-/// the listing (`503`: never released blind), `409 orphans_changed`, then the release, one audit row and the gauge.
+/// the listing (`503`: never released blind), `409 orphans_changed` (the count, and the names hash when one was given), then the release
+/// of the marker read at the start only (`409 hold_changed` when a newer restore marker replaced it meanwhile, `409 no_hold` when it was
+/// released meanwhile), one audit row and the gauge.
 #[allow(clippy::result_large_err)]
 pub async fn release_orphans_route(
     State(state): State<Arc<AdminState>>,
@@ -580,15 +595,29 @@ pub async fn release_orphans_route(
     AdminJson(body): AdminJson<ReleaseBody>,
 ) -> Result<Response, AdminError> {
     let no_hold = || AdminError::conflict("no_hold", "no restore hold is on");
-    read_hold(&state).await?.ok_or_else(no_hold)?;
-    let current = current_orphans(&state).await?.len() as u64;
+    let marker = read_hold(&state).await?.ok_or_else(no_hold)?;
+    let orphans = current_orphans(&state).await?;
+    let current = orphans.len() as u64;
+    let names: Vec<String> = orphans.iter().map(|p| p.name.clone()).collect();
     if current != body.expected_orphans {
         let message = format!("expected {} orphan PVC(s) but {current} are listed now; review and retry", body.expected_orphans);
         return Ok(AdminError::conflict("orphans_changed", message).into_response_with_current(current));
     }
-    match volume::release_restore_hold(&state.pool, principal).await {
+    if let Some(expected) = &body.expected_names_sha256 {
+        if !expected.eq_ignore_ascii_case(&names_sha256(&names)) {
+            let message = format!("the {current} listed orphan PVC(s) are not the ones you reviewed (their names differ); review and retry");
+            return Ok(AdminError::conflict("orphans_changed", message).into_response_with_current(current));
+        }
+    }
+    match volume::release_restore_hold(&state.pool, principal, marker.id).await {
         Ok(true) => {}
-        Ok(false) => return Err(no_hold()),
+        Ok(false) => {
+            // The marker read above is no longer the newest unreleased one: say which.
+            return Err(match read_hold(&state).await? {
+                Some(_) => AdminError::conflict("hold_changed", "a newer restore marker replaced the hold you reviewed; list the orphans again"),
+                None => no_hold(),
+            });
+        }
         Err(e) => {
             tracing::error!(error = ?e, "releasing the restore hold failed");
             return Err(AdminError::internal());

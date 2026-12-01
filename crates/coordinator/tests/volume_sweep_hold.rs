@@ -123,11 +123,15 @@ async fn get(w: &W, path: &str, token: Option<&str>) -> (u16, Value) {
 }
 
 async fn release(w: &W, token: &str, expected: i64) -> (u16, Value) {
+    release_with(w, token, json!({ "expected_orphans": expected })).await
+}
+
+async fn release_with(w: &W, token: &str, body: Value) -> (u16, Value) {
     let r = w
         .http
         .post(format!("http://{}/admin/volumes/orphans/release", w.addr))
         .bearer_auth(token)
-        .json(&json!({ "expected_orphans": expected }))
+        .json(&body)
         .send()
         .await
         .unwrap();
@@ -257,15 +261,107 @@ async fn a_hold_read_error_holds_the_sweep() {
 }
 
 #[tokio::test]
-async fn the_gauge_is_zero_when_the_runner_cannot_touch_pvcs() {
+async fn the_gauge_still_reports_the_hold_when_the_runner_cannot_touch_pvcs() {
     let _s = SERIAL.lock().await;
     let w = world().await;
     hold(&w).await;
     sweep_once(&w.deps).await.unwrap();
     assert!(gauge_text().contains("kubeclaw_volume_orphan_sweep_held 1\n"));
+    // Without Kubernetes access the hold is still read: the gauge stays 1 (errata E10), nothing is deleted.
+    w.jobs.set_volume_available(false);
+    sweep_once(&w.deps).await.unwrap();
+    assert!(gauge_text().contains("kubeclaw_volume_orphan_sweep_held 1\n"));
+    // Released: the unavailable runner now reports 0, still read from the table.
+    w.jobs.set_volume_available(true);
+    assert_eq!(release(&w, &w.admin, 0).await.0, 200);
     w.jobs.set_volume_available(false);
     sweep_once(&w.deps).await.unwrap();
     assert!(gauge_text().contains("kubeclaw_volume_orphan_sweep_held 0\n"));
+    // A hold read that fails reads as held there too.
+    sqlx::query("ALTER TABLE kubeclaw_restore RENAME TO kubeclaw_restore_gone")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sweep_once(&w.deps).await.unwrap();
+    assert!(gauge_text().contains("kubeclaw_volume_orphan_sweep_held 1\n"));
+}
+
+#[tokio::test]
+async fn release_checks_the_names_hash_and_releases_only_the_marker_it_read() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    w.jobs.insert_pvc(&name(1), pvc(vid(1), 60, "scratch"));
+    w.jobs.insert_pvc(&name(2), pvc(vid(2), 60, "scratch"));
+    hold(&w).await;
+    let (s, list) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    assert_eq!(s, 200);
+    // The hash is of the sorted names joined by newlines.
+    let mut names = [name(1), name(2)];
+    names.sort();
+    let want = {
+        use sha2::Digest;
+        format!("{:x}", sha2::Sha256::digest(names.join("\n").as_bytes()))
+    };
+    assert_eq!(list["names_sha256"], want.as_str(), "{list}");
+
+    // A right count with another set of names (one orphan replaced by a different one): refused, nothing released.
+    kubeclaw_coordinator::jobs::JobRunner::volume_delete(w.jobs.as_ref(), &name(2))
+        .await
+        .unwrap();
+    w.jobs.insert_pvc(&name(3), pvc(vid(3), 60, "scratch"));
+    let (s, b) = release_with(
+        &w,
+        &w.admin,
+        json!({ "expected_orphans": 2, "expected_names_sha256": want }),
+    )
+    .await;
+    assert_eq!(
+        (s, b["code"].as_str()),
+        (409, Some("orphans_changed")),
+        "{b}"
+    );
+    assert!(vol::restore_hold(&w.pool).await.unwrap().is_some());
+    // A bad hash and the right set: the right one releases (and is case-insensitive).
+    let (_, list) = get(&w, "/admin/volumes/orphans", Some(&w.admin)).await;
+    let now_hash = list["names_sha256"].as_str().unwrap().to_uppercase();
+    let (s, _) = release_with(
+        &w,
+        &w.admin,
+        json!({ "expected_orphans": 2, "expected_names_sha256": "0".repeat(64) }),
+    )
+    .await;
+    assert_eq!(s, 409);
+    let (s, b) = release_with(
+        &w,
+        &w.admin,
+        json!({ "expected_orphans": 2, "expected_names_sha256": now_hash }),
+    )
+    .await;
+    assert_eq!(s, 200, "{b}");
+    assert!(vol::restore_hold(&w.pool).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_newer_restore_marker_is_not_released_by_a_release_that_read_the_older_one() {
+    let _s = SERIAL.lock().await;
+    let w = world().await;
+    hold(&w).await;
+    let read = vol::restore_hold(&w.pool).await.unwrap().unwrap();
+    // A second restore lands after the route read its marker; the store call for the first id releases nothing.
+    hold(&w).await;
+    assert!(
+        !vol::release_restore_hold(&w.pool, kubeclaw_store::PrincipalId(w.admin_id), read.id)
+            .await
+            .unwrap()
+    );
+    let still = vol::restore_hold(&w.pool)
+        .await
+        .unwrap()
+        .expect("the newer hold stands");
+    assert!(still.id > read.id);
+    // The route (which reads the newest itself) releases exactly that one.
+    assert_eq!(release(&w, &w.admin, 0).await.0, 200);
+    assert!(vol::restore_hold(&w.pool).await.unwrap().is_none());
 }
 
 #[tokio::test]

@@ -257,22 +257,23 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
         .await;
     }
 
-    // (d) Orphans, unless held after a restore (spec 9.3). A hold read that fails counts as held: the step fails closed.
-    if k8s_ok {
-        let held = match store::restore_hold(pool).await {
-            Ok(None) => false,
-            Ok(Some(_)) => true,
-            Err(e) => {
-                tracing::warn!(error = ?e, "reading the restore hold failed; orphan PVC deletion is held this sweep");
-                true
-            }
-        };
-        volume::set_orphan_sweep_held(held);
-        if held {
-            warn_held();
+    // (d) Orphans, unless held after a restore (spec 9.3). A hold read that fails counts as held: the step fails closed. The hold is
+    // read and the gauge set whether or not this process may touch PVCs (errata E10): a process without Kubernetes access still
+    // reports an active hold, never a reset to 0.
+    let held = match store::restore_hold(pool).await {
+        Ok(None) => false,
+        Ok(Some(_)) => true,
+        Err(e) => {
+            tracing::warn!(error = ?e, "reading the restore hold failed; orphan PVC deletion is held this sweep");
+            true
         }
-        if !held {
-            bounded("orphans", async {
+    };
+    volume::set_orphan_sweep_held(held);
+    if held {
+        warn_held();
+    }
+    if k8s_ok && !held {
+        bounded("orphans", async {
             let candidates = match orphans(pool, jobs).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -312,9 +313,6 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
                 .await;
             })
             .await;
-        }
-    } else {
-        volume::set_orphan_sweep_held(false);
     }
 
     // The gauge again, best effort: the steps above moved rows.

@@ -896,14 +896,16 @@ pub async fn newest_restore_marker(pool: &PgPool) -> anyhow::Result<Option<Resto
     .await?)
 }
 
-/// Releases the hold: stamps `released_at` and `released_by` on the newest row if it is still unreleased. `false` = nothing was held
-/// (empty table, or the newest row already released): the caller answers `409 no_hold`.
-pub async fn release_restore_hold(pool: &PgPool, actor: crate::PrincipalId) -> anyhow::Result<bool> {
+/// Releases the hold the caller READ (`marker_id`, from [`restore_hold`]): stamps `released_at` and `released_by` on that row only if it
+/// is still the newest (greatest id) and still unreleased. `false` = that marker no longer holds (released meanwhile, or a newer
+/// restore added a newer marker that the caller has not reviewed): the caller answers `409`.
+pub async fn release_restore_hold(pool: &PgPool, actor: crate::PrincipalId, marker_id: i64) -> anyhow::Result<bool> {
     let n = sqlx::query(
         "UPDATE kubeclaw_restore SET released_at = now(), released_by = $1 \
-         WHERE id = (SELECT max(id) FROM kubeclaw_restore) AND released_at IS NULL",
+         WHERE id = $2 AND id = (SELECT max(id) FROM kubeclaw_restore) AND released_at IS NULL",
     )
     .bind(actor.0)
+    .bind(marker_id)
     .execute(pool)
     .await?
     .rows_affected();

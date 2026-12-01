@@ -449,10 +449,12 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
     set_hold(&pool, held, true, PrincipalId(admin))
         .await
         .unwrap();
-    assert!(erase_by_id_as(&pool, held, EraseBy::Retention { days: 30 })
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        erase_by_id_as(&pool, held, EraseBy::Retention { days: 30 })
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(count(&pool, "SELECT count(*) FROM message").await, 1);
     assert!(audit_of(&pool, held)
         .await
@@ -487,12 +489,14 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
             .unwrap()
             .is_none()
     );
-    assert!(
-        erase_by_id_as(&pool, Uuid::new_v4(), EraseBy::Retention { days: 30 })
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(erase_by_id_as(
+        &pool,
+        Uuid::new_v4(),
+        EraseBy::Retention { days: 30 }
+    )
+    .await
+    .unwrap()
+    .is_none());
     // Channel is not addressable by id.
     assert!(erase_by_id_as(&pool, young, EraseBy::Channel)
         .await
@@ -1032,7 +1036,7 @@ async fn restore_hold_follows_the_newest_row_only() {
     // none = not held; releasing nothing reports false
     assert!(restore_hold(&pool).await.unwrap().is_none());
     assert!(newest_restore_marker(&pool).await.unwrap().is_none());
-    assert!(!release_restore_hold(&pool, PrincipalId(admin))
+    assert!(!release_restore_hold(&pool, PrincipalId(admin), 1)
         .await
         .unwrap());
 
@@ -1045,7 +1049,7 @@ async fn restore_hold_follows_the_newest_row_only() {
         restore_hold(&pool).await.unwrap().is_none(),
         "a released newest row holds nothing, whatever older rows say"
     );
-    assert!(!release_restore_hold(&pool, PrincipalId(admin))
+    assert!(!release_restore_hold(&pool, PrincipalId(admin), 2)
         .await
         .unwrap());
 
@@ -1066,7 +1070,22 @@ async fn restore_hold_follows_the_newest_row_only() {
         restore_hold(&pool).await.unwrap().unwrap().dump.as_deref(),
         Some("kubeclaw-2.dump")
     );
-    assert!(release_restore_hold(&pool, PrincipalId(admin))
+    // The caller read marker 3 (kubeclaw-1) and a newer restore (4) landed since: releasing 3 must not release the newer hold.
+    assert!(
+        !release_restore_hold(&pool, PrincipalId(admin), 3)
+            .await
+            .unwrap(),
+        "3 is no longer the newest"
+    );
+    assert!(
+        restore_hold(&pool).await.unwrap().is_some(),
+        "the newer hold is untouched"
+    );
+    // Only the id that was read is released; an older unreleased row (1) cannot be released through it either.
+    assert!(!release_restore_hold(&pool, PrincipalId(admin), 1)
+        .await
+        .unwrap());
+    assert!(release_restore_hold(&pool, PrincipalId(admin), 4)
         .await
         .unwrap());
     assert!(
@@ -1079,7 +1098,7 @@ async fn restore_hold_follows_the_newest_row_only() {
         (Some(admin), true)
     );
     assert!(
-        !release_restore_hold(&pool, PrincipalId(admin))
+        !release_restore_hold(&pool, PrincipalId(admin), 4)
             .await
             .unwrap(),
         "already released: nothing held"
@@ -1101,7 +1120,7 @@ async fn a_restore_hold_read_error_is_surfaced_so_callers_fail_closed() {
         .unwrap();
     assert!(restore_hold(&pool).await.is_err());
     assert!(newest_restore_marker(&pool).await.is_err());
-    assert!(release_restore_hold(&pool, PrincipalId(Uuid::new_v4()))
+    assert!(release_restore_hold(&pool, PrincipalId(Uuid::new_v4()), 1)
         .await
         .is_err());
 }
