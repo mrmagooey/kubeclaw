@@ -182,6 +182,10 @@ fn the_e2e_overlay_enables_self_erase_and_the_restore_script_documents_the_marke
     assert_mentions(
         "deploy/components/postgres-backup/restore.sh",
         &read_norm("deploy/components/postgres-backup/restore.sh"),
-        &["-- BEGIN kubeclaw_restore", "-- END kubeclaw_restore", "INSERT INTO kubeclaw_restore"],
+        &[
+            "-- BEGIN kubeclaw_restore",
+            "-- END kubeclaw_restore",
+            "INSERT INTO kubeclaw_restore",
+        ],
     );
 }
