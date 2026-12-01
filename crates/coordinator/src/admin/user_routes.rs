@@ -436,6 +436,7 @@ pub async fn erase_user_route(
         jobs: state.jobs.clone(),
         secret_writer: state.secret_writer.clone(),
         busy_wait: state.conversation_busy_wait,
+        request_conversation: None,
     };
     // The shared erase (spec 2026-12-01 data governance 8.5): everything after the guards above.
     let report = match crate::principal_erase::erase_principal(

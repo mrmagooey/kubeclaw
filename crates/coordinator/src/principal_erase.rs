@@ -24,6 +24,9 @@ pub struct EraseDeps {
     pub secret_writer: Arc<dyn SecretWriter>,
     /// How long to wait for an owned conversation's turn slot before failing with [`EraseError::ConversationBusy`].
     pub busy_wait: Duration,
+    /// Self-erase only: the `(instance, conversation_ref)` the request was made in; erased with the direct conversations
+    /// (`conversation::erasable_conversation_ids`). `None` for the admin erase.
+    pub request_conversation: Option<(String, String)>,
 }
 
 /// Who erases: an operator, or the user themself.
@@ -148,9 +151,13 @@ pub async fn erase_principal(
         }
     }
 
-    // Owned conversations: the #50 erase, one transaction each, behind the slot-acquire loop.
+    // Owned conversations and the principal's own direct conversations: the #50 erase, one transaction each, behind the slot-acquire loop.
     let mut conversations_erased = 0u64;
-    for id in kubeclaw_store::conversation::owned_conversation_ids(pool, target_uuid)
+    let also = deps
+        .request_conversation
+        .as_ref()
+        .map(|(i, r)| (i.as_str(), r.as_str()));
+    for id in kubeclaw_store::conversation::erasable_conversation_ids(pool, target_uuid, also)
         .await
         .map_err(internal)?
     {

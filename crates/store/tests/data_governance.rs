@@ -430,7 +430,7 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
     let admin = insert_user(&pool, "root", None, "active").await;
 
     let idle = aged(&pool, "dev", "idle", 40, true).await;
-    let counts = erase_by_id_as(&pool, idle, EraseBy::Retention { days: 30 })
+    let counts = erase_by_id_as(&pool, idle, EraseBy::Retention { default_days: 30 })
         .await
         .unwrap()
         .expect("idle conversation is erased");
@@ -450,7 +450,7 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
         .await
         .unwrap();
     assert!(
-        erase_by_id_as(&pool, held, EraseBy::Retention { days: 30 })
+        erase_by_id_as(&pool, held, EraseBy::Retention { default_days: 30 })
             .await
             .unwrap()
             .is_none()
@@ -470,7 +470,7 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
     let active = aged(&pool, "dev", "active", 40, true).await;
     add_message(&pool, active, Utc::now()).await;
     assert!(
-        erase_by_id_as(&pool, active, EraseBy::Retention { days: 30 })
+        erase_by_id_as(&pool, active, EraseBy::Retention { default_days: 30 })
             .await
             .unwrap()
             .is_none()
@@ -484,7 +484,7 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
     // Younger than the stated days (policy changed since selection): Ok(None); an unknown id: Ok(None).
     let young = aged(&pool, "dev", "young", 5, true).await;
     assert!(
-        erase_by_id_as(&pool, young, EraseBy::Retention { days: 30 })
+        erase_by_id_as(&pool, young, EraseBy::Retention { default_days: 30 })
             .await
             .unwrap()
             .is_none()
@@ -492,7 +492,7 @@ async fn retention_erase_audits_principal_null_via_retention_and_rechecks_hold_a
     assert!(erase_by_id_as(
         &pool,
         Uuid::new_v4(),
-        EraseBy::Retention { days: 30 }
+        EraseBy::Retention { default_days: 30 }
     )
     .await
     .unwrap()
@@ -1210,5 +1210,64 @@ async fn put_and_get_channel_instance_carry_conversation_retention_days() {
             .unwrap()[0]
             .conversation_retention_days,
         None
+    );
+}
+
+#[tokio::test]
+async fn retention_erase_uses_the_locked_effective_days_not_the_selection_time_ones() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "dev", "none").await;
+    // The override was set to 0 (keep) after selection: not erased, whatever default the caller carries.
+    let kept = aged(&pool, "dev", "kept", 40, true).await;
+    sqlx::query("UPDATE channel_instance SET conversation_retention_days = 0 WHERE id = 'dev'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        erase_by_id_as(&pool, kept, EraseBy::Retention { default_days: 30 })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(count(&pool, "SELECT count(*) FROM conversation").await, 1);
+    // A default of 0 with no override is keep as well.
+    sqlx::query("UPDATE channel_instance SET conversation_retention_days = NULL WHERE id = 'dev'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        erase_by_id_as(&pool, kept, EraseBy::Retention { default_days: 0 })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    // An override longer than the age keeps it; a shorter one erases it and the audit reason names the override's days.
+    sqlx::query("UPDATE channel_instance SET conversation_retention_days = 90 WHERE id = 'dev'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        erase_by_id_as(&pool, kept, EraseBy::Retention { default_days: 30 })
+            .await
+            .unwrap()
+            .is_none()
+    );
+    sqlx::query("UPDATE channel_instance SET conversation_retention_days = 20 WHERE id = 'dev'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        erase_by_id_as(&pool, kept, EraseBy::Retention { default_days: 90 })
+            .await
+            .unwrap()
+            .is_some()
+    );
+    let rows = audit_of(&pool, kept).await;
+    assert!(
+        rows[0]
+            .2
+            .starts_with("conversation erased by retention policy (idle > 20 days)"),
+        "{}",
+        rows[0].2
     );
 }

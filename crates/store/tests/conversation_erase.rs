@@ -758,3 +758,102 @@ async fn insert_user(pool: &PgPool, name: &str) -> Uuid {
         .await
         .unwrap()
 }
+
+// ---- erasable_conversation_ids (data governance errata E1) ----
+
+async fn user_with_identity(pool: &PgPool, name: &str, instance: &str, subject: &str) -> Uuid {
+    let id: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status) VALUES ($1,'active') RETURNING id"#)
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, $2, $3)")
+        .bind(format!("channel:{instance}"))
+        .bind(subject)
+        .bind(id)
+        .execute(pool)
+        .await
+        .unwrap();
+    id
+}
+
+/// A conversation of `kind` (raw adapter kind: 1 direct, 2 group) with one user message per entry of `senders`.
+async fn conv_with_senders(pool: &PgPool, instance: &str, conv_ref: &str, kind: Option<i32>, senders: &[Option<&str>]) -> Uuid {
+    let conv = load_or_create_conversation(pool, instance, conv_ref).await.unwrap();
+    if let Some(k) = kind {
+        kubeclaw_store::conversation::record_kind(pool, conv, k).await.unwrap();
+    }
+    for s in senders {
+        kubeclaw_store::conversation::append_message_from(pool, conv, "user", &serde_json::json!("hi"), None, *s)
+            .await
+            .unwrap();
+        append_message(pool, conv, "assistant", &serde_json::json!("reply"), None).await.unwrap();
+    }
+    conv.0
+}
+
+#[tokio::test]
+async fn erasable_conversation_ids_covers_the_principals_direct_conversations_only() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    insert_channel(&pool, "c2").await;
+    let alice = user_with_identity(&pool, "alice", "c1", "alice-n").await;
+    // A second identity of alice's on another instance.
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c2', 'alice-n2', $1)")
+        .bind(alice)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _bob = user_with_identity(&pool, "bob", "c1", "bob-n").await;
+
+    let only_alice = conv_with_senders(&pool, "c1", "d-alice", Some(1), &[Some("alice-n"), Some("alice-n")]).await;
+    let on_c2 = conv_with_senders(&pool, "c2", "d-alice-c2", Some(1), &[Some("alice-n2")]).await;
+    let shared_direct = conv_with_senders(&pool, "c1", "d-both", Some(1), &[Some("alice-n"), Some("bob-n")]).await;
+    let stranger_direct = conv_with_senders(&pool, "c1", "d-stranger", Some(1), &[Some("alice-n"), Some("nobody-n")]).await;
+    let group = conv_with_senders(&pool, "c1", "g1", Some(2), &[Some("alice-n")]).await;
+    let unknown_kind = conv_with_senders(&pool, "c1", "u1", None, &[Some("alice-n")]).await;
+    let bobs = conv_with_senders(&pool, "c1", "d-bob", Some(1), &[Some("bob-n")]).await;
+    // Later seen as a group: kind 2 for good, so it is excluded even though only alice spoke.
+    let flipped = conv_with_senders(&pool, "c1", "flip", Some(1), &[Some("alice-n")]).await;
+    kubeclaw_store::conversation::record_kind(&pool, kubeclaw_store::conversation::ConversationId(flipped), 2)
+        .await
+        .unwrap();
+    // The identity of the same subject on another instance does not count: alice-n on c2 is nobody's.
+    let wrong_instance = conv_with_senders(&pool, "c2", "d-wrong", Some(1), &[Some("alice-n")]).await;
+    // Owned (oidc) conversations stay included, even with another sender.
+    let owned = conv_with_senders(&pool, "c1", "owned", None, &[Some("bob-n")]).await;
+    sqlx::query("UPDATE conversation SET owner_principal = $1 WHERE id = $2")
+        .bind(alice)
+        .bind(owned)
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Messages without a sender (scheduled or task results) neither qualify nor disqualify.
+    let with_system = conv_with_senders(&pool, "c1", "d-sys", Some(1), &[Some("alice-n"), None, Some("")]).await;
+    let only_system = conv_with_senders(&pool, "c1", "d-onlysys", Some(1), &[None]).await;
+
+    let ids = kubeclaw_store::conversation::erasable_conversation_ids(&pool, alice, None).await.unwrap();
+    let got: std::collections::HashSet<Uuid> = ids.iter().copied().collect();
+    let want: std::collections::HashSet<Uuid> = [only_alice, on_c2, owned, with_system].into_iter().collect();
+    assert_eq!(got, want, "ids={ids:?}");
+    for (name, c) in [
+        ("shared direct", shared_direct),
+        ("stranger direct", stranger_direct),
+        ("group", group),
+        ("unknown kind", unknown_kind),
+        ("bob's", bobs),
+        ("flipped to group", flipped),
+        ("wrong instance", wrong_instance),
+        ("no sender", only_system),
+    ] {
+        assert!(!got.contains(&c), "{name} must not be erased");
+    }
+
+    // The conversation a self-erase request was made in is added when it is not a group and nobody else spoke in it.
+    let ids = kubeclaw_store::conversation::erasable_conversation_ids(&pool, alice, Some(("c1", "d-onlysys"))).await.unwrap();
+    assert!(ids.contains(&only_system));
+    for (r, c) in [("g1", group), ("d-both", shared_direct), ("flip", flipped)] {
+        let ids = kubeclaw_store::conversation::erasable_conversation_ids(&pool, alice, Some(("c1", r))).await.unwrap();
+        assert!(!ids.contains(&c), "{r}: a group or a shared conversation is not added by the request");
+    }
+}

@@ -401,19 +401,6 @@ impl ConversationReport {
     }
 }
 
-/// The effective retention days of `instance` now (its override, else `default`), cached for the pass.
-async fn instance_days(pool: &PgPool, cache: &mut BTreeMap<String, i32>, instance: &str, default: i32) -> anyhow::Result<i32> {
-    if let Some(d) = cache.get(instance) {
-        return Ok(*d);
-    }
-    let days = kubeclaw_store::registry::get_channel_instance(pool, instance)
-        .await?
-        .and_then(|i| i.conversation_retention_days)
-        .unwrap_or(default);
-    cache.insert(instance.to_string(), days);
-    Ok(days)
-}
-
 /// One conversation retention step (spec 6.3). Candidates are the idle, not held conversations of the effective policy
 /// (`default_days` plus each instance's override; 0 = keep), oldest first, in keyset batches. For each: stop on `stop()`; take the
 /// conversation's turn slot with a NON-cancelling `try_start` (`None` = busy, skipped); with the slot held skip a conversation with open
@@ -423,7 +410,6 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
     let mut r = ConversationReport::default();
     let default = i32::try_from(default_days).unwrap_or(i32::MAX);
     let mut after = None;
-    let mut days_by_instance: BTreeMap<String, i32> = BTreeMap::new();
     for _ in 0..opts.max_batches {
         let batch = match conversation::idle_candidates(&deps.pool, default, Scope::Policy(None), after, opts.batch).await {
             Ok(b) => b,
@@ -463,21 +449,8 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
                     continue;
                 }
             }
-            // The effective days of this conversation, for the audit reason: its instance's override, else the default.
-            let days = match instance_days(&deps.pool, &mut days_by_instance, &c.instance, default).await {
-                // Keep (0) now: the override changed since selection; the next pass decides.
-                Ok(0) => {
-                    r.skip(c.id, "changed");
-                    continue;
-                }
-                Ok(d) => d,
-                Err(e) => {
-                    tracing::warn!(conversation_id = %c.id, error = %format!("{e:#}"), "conversation retention: policy read failed; skipped");
-                    r.skip(c.id, "error");
-                    continue;
-                }
-            };
-            match conversation::erase_by_id_as(&deps.pool, c.id, EraseBy::Retention { days }).await {
+            // The locked erase transaction reads the effective days itself (override else the default) and re-checks them.
+            match conversation::erase_by_id_as(&deps.pool, c.id, EraseBy::Retention { default_days: default }).await {
                 Ok(Some(e)) => {
                     crate::turn::approval_row::announce_erased_approvals(&deps.pool, &deps.turn_control, &e.cancelled_approvals).await;
                     crate::turn::warm::delete_pods(deps.jobs.as_ref(), &e.warm_pods).await;

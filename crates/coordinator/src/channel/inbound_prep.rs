@@ -169,27 +169,39 @@ async fn prepare(deps: &TurnDeps, instance_id: &str, inbound: &Inbound) -> Admit
                 idem.clone(),
             )
         };
+        // Direct conversations only (spec 8.1, errata E2): in a group neither text is a command, it is an ordinary message.
+        let request_shape = direct && crate::self_erase::parse_request(effective);
         let confirm_shape = direct && crate::self_erase::is_confirmation(effective);
-        if crate::self_erase::parse_request(effective) || confirm_shape {
+        if request_shape || confirm_shape {
             // A disabled (or erased) user is not intercepted: the message takes the ordinary path and is refused like any other of theirs.
-            let active = matches!(
-                kubeclaw_store::rbac::user_active_status(&deps.pool, &verified.principal.0.to_string()).await,
-                Ok(Some(true))
-            );
-            if active {
-                if !confirm_shape {
+            // A failed lookup is NOT "not active" (errata E2): the command never falls through to the model on a database error.
+            let active = kubeclaw_store::rbac::user_active_status(&deps.pool, &verified.principal.0.to_string()).await;
+            let may_intercept = match &active {
+                Ok(Some(true)) | Err(_) => true,
+                Ok(_) => false,
+            };
+            if may_intercept {
+                if request_shape {
+                    // On an error the handler's own eligibility reads decide, and map a database failure to identity_unavailable.
                     return Admit::SelfEraseRequest(attempt());
                 }
-                if kubeclaw_store::self_erase::pending(
+                match kubeclaw_store::self_erase::pending(
                     &deps.pool,
                     verified.principal.0,
                     instance_id,
                     &inbound.conversation_ref,
                 )
                 .await
-                .unwrap_or(false)
                 {
-                    return Admit::SelfEraseConfirm(attempt());
+                    Ok(true) => return Admit::SelfEraseConfirm(attempt()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        tracing::error!(error = %e, "reading the self-erase pending row failed");
+                        return Admit::refuse(IDENTITY_UNAVAILABLE_CODE, IDENTITY_UNAVAILABLE_MESSAGE);
+                    }
+                }
+                if let Err(e) = &active {
+                    tracing::error!(error = %e, "reading the user's status for a self-erase confirmation failed");
                 }
             }
         }

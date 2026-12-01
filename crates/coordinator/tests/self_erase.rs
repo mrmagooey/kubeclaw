@@ -363,13 +363,173 @@ async fn disabled_by_default_is_refused_with_the_disabled_text_and_nothing_is_re
 }
 
 #[tokio::test]
-async fn a_group_conversation_is_refused() {
+async fn forget_me_in_a_group_conversation_is_not_intercepted_and_triggers_nothing() {
     let mut h = H::start(Wiring::Enabled).await;
-    let e = h
-        .say_in(ConversationKind::Group, "g1", "k1", "/forget-me")
-        .await;
-    refused(&e, self_erase::REFUSED_NOT_DIRECT);
+    let before = (self_erase::total("requested"), self_erase::total("refused"));
+    for (i, text) in ["/forget-me", "/forget-me@otherbot", "/FORGET-ME"]
+        .into_iter()
+        .enumerate()
+    {
+        let e = h
+            .say_in(ConversationKind::Group, "g1", &format!("k{i}"), text)
+            .await;
+        assert_eq!(
+            reply(&e),
+            "model-reply",
+            "{text}: an ordinary message, answered by the model"
+        );
+        assert_ne!(code(&e).as_deref(), Some("self_erase_refused"));
+    }
     assert!(!h.pending("g1").await);
+    assert_eq!(
+        before,
+        (self_erase::total("requested"), self_erase::total("refused"))
+    );
+    assert!(h.audit_rows().await.is_empty(), "nothing audited");
+    assert_eq!(h.status().await, ("active".to_string(), false));
+}
+
+#[tokio::test]
+async fn a_direct_forget_me_with_a_broken_pending_lookup_never_reaches_the_model() {
+    let mut h = H::start(Wiring::Enabled).await;
+    // `/forget-me` first (the pending table still works), then break the lookup the confirmation needs.
+    let e = h.say(NATIVE, "c1", "k1", "/forget-me").await;
+    assert_eq!(e.text, self_erase::REQUEST_PROMPT);
+    sqlx::query("ALTER TABLE self_erase_request RENAME TO self_erase_request_gone")
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let e = h.say(NATIVE, "c1", "k2", "ERASE ME").await;
+    assert_eq!(
+        code(&e).as_deref(),
+        Some("identity_unavailable"),
+        "{}",
+        reply(&e)
+    );
+    // The request path with the same broken table: the handler maps the failure, the model is not asked.
+    let e = h.say(NATIVE, "c1", "k3", "/forget-me").await;
+    assert_eq!(
+        code(&e).as_deref(),
+        Some("identity_unavailable"),
+        "{}",
+        reply(&e)
+    );
+    let stored = h.stored_contents().await.join("\n").to_lowercase();
+    assert!(
+        !stored.contains("erase me") && !stored.contains("forget-me"),
+        "{stored}"
+    );
+    assert_eq!(h.status().await, ("active".to_string(), false));
+}
+
+#[tokio::test]
+async fn eligibility_refuses_a_service_principal_and_a_weak_sender_less_attempt_distinctly() {
+    let h = H::start(Wiring::Enabled).await;
+    let deps = common::test_deps(h.pool.clone());
+    let cfg = SelfErase {
+        writer: h.writer.clone(),
+        enabled: true,
+    };
+    let attempt = |p: Uuid, weak: bool, sender: Option<&str>| self_erase::SelfEraseAttempt {
+        principal: PrincipalId(p),
+        weak_sender: sender.map(str::to_string),
+        weak,
+        direct: true,
+        idem: None,
+    };
+    let unverified = |r: Result<Result<(), self_erase::Refusal>, anyhow::Error>| match r.unwrap() {
+        Err(r) => r,
+        Ok(()) => panic!("expected a refusal"),
+    };
+
+    // A service principal is not human, whatever the scheme.
+    let svc: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status, kind) VALUES ('svc:bot', 'active', 'service') RETURNING id"#,
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    let r =
+        unverified(self_erase::eligibility(&deps, Some(&cfg), &attempt(svc, false, None)).await);
+    assert_eq!(
+        (r.check, r.text),
+        (
+            "identity not verified well enough",
+            self_erase::REFUSED_UNVERIFIED
+        )
+    );
+
+    // A human on a weak scheme without a verified sender: refused, with the same text but its own path (a human is not anonymous).
+    let r =
+        unverified(self_erase::eligibility(&deps, Some(&cfg), &attempt(h.alice, true, None)).await);
+    assert_eq!(r.text, self_erase::REFUSED_UNVERIFIED);
+    // The anonymous principal is refused too, and the same human with a sender passes, so the weak_sender rule is what refused alice.
+    let r = unverified(
+        self_erase::eligibility(
+            &deps,
+            Some(&cfg),
+            &attempt(kubeclaw_store::ANONYMOUS_PRINCIPAL, true, Some("x")),
+        )
+        .await,
+    );
+    assert_eq!(r.text, self_erase::REFUSED_UNVERIFIED);
+    assert!(
+        self_erase::eligibility(&deps, Some(&cfg), &attempt(h.alice, true, Some(NATIVE)))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    // A strong scheme (not weak) needs no sender.
+    assert!(
+        self_erase::eligibility(&deps, Some(&cfg), &attempt(h.alice, false, None))
+            .await
+            .unwrap()
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn self_erase_erases_the_direct_conversation_without_an_owner_and_leaves_others() {
+    let mut h = H::start(Wiring::Enabled).await;
+    // alice's direct conversation (no owner_principal: a device vehicle), a second direct one, a group she spoke in, and bob's direct.
+    h.say(NATIVE, "d1", "k0", "hello there").await;
+    h.say(NATIVE, "d2", "k1", "hello again").await;
+    h.say_in(ConversationKind::Group, "g1", "k2", "in the group")
+        .await;
+    let bob: Uuid = sqlx::query_scalar(
+        r#"INSERT INTO "user" (username, status) VALUES ('bob', 'active') RETURNING id"#,
+    )
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ($1, 'bob-native', $2)")
+        .bind(format!("channel:{}", h.instance))
+        .bind(bob)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    kubeclaw_test_support::fixtures::grant_role(&h.pool, "user", &bob.to_string(), "tool:*").await;
+    h.say("bob-native", "b1", "k3", "bob here").await;
+    assert_eq!(
+        h.count("SELECT count(*) FROM conversation WHERE owner_principal = $1")
+            .await,
+        0,
+        "no owner on this vehicle"
+    );
+    h.say(NATIVE, "d1", "k4", "/forget-me").await;
+    let e = h.say(NATIVE, "d1", "k5", "ERASE ME").await;
+    assert_eq!(e.text, self_erase::ERASING);
+    h.wait_erased().await;
+    let left: Vec<String> = sqlx::query_scalar("SELECT conversation_ref FROM conversation WHERE channel_instance_id = $1 ORDER BY conversation_ref")
+        .bind(&h.instance)
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        left,
+        vec!["b1".to_string(), "g1".to_string()],
+        "d1 and d2 erased; the group and bob's direct stay"
+    );
 }
 
 #[tokio::test]
@@ -620,6 +780,12 @@ async fn a_failed_erase_counts_failed_and_the_admin_erase_finishes_it() {
         "disabled, not erased"
     );
 
+    // Operators can find the incomplete erase: an audit row `self-erase failed`, via self, principal = the user.
+    let failed_rows: i64 = h
+        .count("SELECT count(*) FROM authz_audit WHERE principal = $1 AND via = 'self' AND reason = 'self-erase failed' AND resource LIKE 'user:%'")
+        .await;
+    assert_eq!(failed_rows, 1);
+
     // The operator's erase (the shared function, admin actor) completes it.
     h.writer.fail_delete.store(false, Ordering::SeqCst);
     let operator: Uuid = sqlx::query_scalar(
@@ -634,6 +800,7 @@ async fn a_failed_erase_counts_failed_and_the_admin_erase_finishes_it() {
         jobs: None,
         secret_writer: h.writer.clone(),
         busy_wait: Duration::from_secs(1),
+        request_conversation: None,
     };
     let r = erase_principal(
         &deps,

@@ -144,13 +144,14 @@ pub enum SelfEraseReply {
 }
 
 /// A refused check: its audit reason and its text.
-struct Refusal {
-    check: &'static str,
-    text: &'static str,
+#[derive(Debug, PartialEq, Eq)]
+pub struct Refusal {
+    pub check: &'static str,
+    pub text: &'static str,
 }
 
-/// The first failing check of spec 8.2.
-async fn eligibility(
+/// The first failing check of spec 8.2 (public so the tests can call it with principals a channel cannot carry).
+pub async fn eligibility(
     deps: &TurnDeps,
     cfg: Option<&SelfErase>,
     a: &SelfEraseAttempt,
@@ -186,12 +187,16 @@ async fn eligibility(
     Ok(Ok(()))
 }
 
-async fn audit(deps: &TurnDeps, user: Uuid, verdict: &str, reason: &str) {
+/// The audit reason of a self-erase that did not finish (disable failed, erase failed or panicked): operators find incomplete erases
+/// with it and finish them with `user erase` (idempotent).
+pub const FAILED_REASON: &str = "self-erase failed";
+
+async fn audit(pool: &sqlx::PgPool, user: Uuid, verdict: &str, reason: &str) {
     if user == ANONYMOUS_PRINCIPAL {
         return;
     }
     if let Err(e) = kubeclaw_store::audit::insert_audit(
-        &deps.pool,
+        pool,
         user,
         "admin",
         &format!("user:{user}"),
@@ -215,7 +220,7 @@ async fn check(
         Ok(Ok(())) => Ok(()),
         Ok(Err(r)) => {
             audit(
-                deps,
+                &deps.pool,
                 a.principal.0,
                 "deny",
                 &format!("self-erase refused: {}", r.check),
@@ -255,7 +260,7 @@ pub async fn handle_request(
         tracing::error!(error = %e, "recording a self-erase request failed");
         return SelfEraseReply::Unavailable;
     }
-    audit(deps, user, "allow", "self-erase requested").await;
+    audit(&deps.pool, user, "allow", "self-erase requested").await;
     count("requested");
     SelfEraseReply::Ack(REQUEST_PROMPT)
 }
@@ -316,6 +321,7 @@ pub async fn handle_confirm(
             jobs: Some(deps.jobs.clone()),
             secret_writer: cfg.writer.clone(),
             busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
+            request_conversation: Some((instance_id.to_string(), conversation_ref.to_string())),
         },
         pool: deps.pool.clone(),
         user: a.principal,
@@ -353,6 +359,7 @@ impl EraseJob {
             Ok(Some(O::Changed | O::Unchanged | O::Rejected | O::Erased)) => {}
             other => {
                 count("failed");
+                audit(&pool, user.0, "deny", FAILED_REASON).await;
                 tracing::error!(
                     principal = %user.0, outcome = ?other.as_ref().map(|o| o.is_some()),
                     "self-erase: disabling the account failed; the operator must run `user erase`"
@@ -375,6 +382,7 @@ impl EraseJob {
                 }
                 Ok(Err(e)) => {
                     count("failed");
+                    audit(&pool, user.0, "deny", FAILED_REASON).await;
                     tracing::error!(
                         principal = %user.0, error = %e,
                         "self-erase failed; the account stays disabled and part-erased until an operator runs `user erase`"
@@ -382,6 +390,7 @@ impl EraseJob {
                 }
                 Err(panic) => {
                     count("failed");
+                    audit(&pool, user.0, "deny", FAILED_REASON).await;
                     tracing::error!(
                         principal = %user.0, panic = %crate::panic_message(&*panic),
                         "PANIC in self-erase; the account stays disabled and part-erased until an operator runs `user erase`"
