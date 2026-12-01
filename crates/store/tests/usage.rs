@@ -688,10 +688,8 @@ async fn reports_by_every_group_by_and_filters() {
     let keys = |rows: &[ReportRow]| rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
 
     let r = report(&pool, from, to, GroupBy::User, &f).await.unwrap();
-    assert_eq!(
-        keys(&r),
-        ["alice", "bob", ANONYMOUS_PRINCIPAL.to_string().as_str()]
-    );
+    // the anonymous principal is a seeded user row (migration 0010), so it reports as "anonymous"
+    assert_eq!(keys(&r), ["alice", "anonymous", "bob"]);
     let alice = &r[0];
     assert_eq!(
         (
