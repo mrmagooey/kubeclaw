@@ -32,14 +32,14 @@ Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 
 ## Contents
 
-- [Quick start](#quick-start)
+- [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command)
 - Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
 - Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
 - Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
 
 ## Quick start
 
-The shortest path to a working install, each line pointing at the section that has the commands and the reasons. Do not skip a
+For a trial on one machine there is a one-command path: [Quick start on minikube (one command)](#quick-start-on-minikube-one-command). The shortest path to a working install on your own cluster, each line pointing at the section that has the commands and the reasons. Do not skip a
 step because it looks optional here.
 
 1. Have a cluster, `kubectl` with a kustomize that supports `replacements:`, and a registry ([0](#0-tooling)). Postgres: the bundled image (16), or your own 15 or newer.
@@ -50,6 +50,74 @@ step because it looks optional here.
 6. `kubectl apply -k <your overlay>`, then wait for the five Deployments ([7](#7-apply)).
 7. Seed the admin account ([10](#10-seed-the-admin-account-mandatory-no-default--spec-8)), register your channel and mint its credential ([12](#12-register-manifests-and-mint-credentials)), and run the checks ([13](#13-verify)).
 8. Before you rely on it: [Sizing](#sizing), [High availability and restarts](#high-availability-and-restarts), a [backup](#backup-and-restore), and [network exposure](#network-exposure-and-listener-tls).
+
+## Quick start on minikube (one command)
+
+For a trial on one machine: `scripts/quickstart/up.sh` builds the images from your checkout, creates a private minikube profile, installs
+KubeClaw on it, seeds the admin account, registers a chat channel and a user, and tells you how to chat. It is an additional path:
+the production path below (sections 0 to 13) is unchanged. Design: `docs/specs/2026-12-01-v2-selfhost-first-run.md`.
+
+**Prerequisites.** docker with buildx, minikube, kubectl 1.27 or newer (kustomize with `replacements:`), git, and a host that can give the
+profile 4 CPU and 8 GB (the defaults; `--cpus` and `--memory` change them for a new profile). No sudo.
+
+```bash
+scripts/quickstart/up.sh                 # build, install, bootstrap (demo mode)
+scripts/quickstart/chat.sh "hello"       # one message, prints the reply; with no argument it reads lines interactively
+scripts/quickstart/status.sh             # Deployments, mode, coordinator /readyz (--show-admin-password prints the admin password)
+scripts/quickstart/down.sh               # delete the minikube profile; keeps ~/.kubeclaw-quickstart
+scripts/quickstart/down.sh --purge       # also delete the state directory
+```
+
+**Demo and real mode.** Without `ANTHROPIC_API_KEY`, an in-cluster fake model answers (model id `claude-3-5-sonnet-fake`; it echoes
+your message, for example `echo: hello`). It is not an assistant, and `up.sh` and `status.sh` say so. For a real model:
+`ANTHROPIC_API_KEY=... scripts/quickstart/up.sh --model <model id>`. `--model` is required with a key (there is no default id) and is
+refused without one. Real mode adds the `anthropic` catalog entry for `api.anthropic.com` and a plain NetworkPolicy that lets the
+broker reach any address on port 443 except the cluster's pod and Service CIDRs; the broker's catalog allow-list remains the gate on
+which hosts are proxied. The key is written only into the `broker-credentials` Secret. `KUBECLAW_QUICKSTART_CARGO_PROFILE=e2e`
+builds with the e2e cargo profile (it compiles faster and shares that build cache; the default is `release`).
+
+**What it creates.**
+
+- The minikube profile `kubeclaw-quickstart` (docker driver, Cilium) and, inside it, the namespace `kubeclaw` with the production overlay
+  plus the quick start components (`deploy/overlays/quickstart`). Any other existing profile or cluster is never touched; a profile of
+  that name that the quick start did not create is refused.
+- Five images, built from source and loaded into the profile: `kubeclaw-qs/{broker,coordinator,operator,fake-llm,channel-http}:qs-<hash>`.
+  The tag hashes your commit, your uncommitted tracked changes and untracked files, so a code change rolls the pods.
+- The state directory `~/.kubeclaw-quickstart` (mode 0700): `admin-password` (random, 0600), `channel-credential` (0600), `mode`,
+  `profile.marker` and the generated `kustomize/` directory. The Postgres password and the broker keyring live only in cluster Secrets.
+- A user `me`, linked to the channel instance `quickstart` of the unverified `http` channel type, and the role `qs-chat`.
+
+**Timings** (measured on the development host, 4 CPU / 8 GB profile). The first cold run, release profile, empty docker build cache,
+took about 19 minutes before it reached the rollout wait; the image builds dominate. A re-run with cached images, after
+`down.sh --purge`, took 174 s from a deleted profile. Plan for 30 minutes on a smaller host.
+
+**Exposure.** In-cluster only the coordinator may reach the adapter (the stock T1 ingress), and the operator reaches it through
+`kubectl port-forward` bound to 127.0.0.1 while `chat.sh` runs; any process of any user on that host can post as `me` through the
+forwarded port during that time, so the quick start is for a single-user host. The channel type is `verification: none`; the
+forward is the only way in.
+
+**`me` holds no grants.** The role `qs-chat` is bound to `me` and is empty: `me` can hold a conversation and no tool is available.
+To give `me` tools, log in to the admin API (`status.sh --show-admin-password` prints the password; the admin listener is the
+coordinator's port 9002, reach it with `kubectl --context kubeclaw-quickstart -n kubeclaw port-forward deploy/coordinator 9002`)
+and follow "Give a channel's users tool access" with `kubeclaw-admin role put qs-chat --file ...`.
+
+**What it does not do.** No Helm chart and no published images (you build from the checkout); no other cluster (no `--context`), no
+registry, no non-default Service CIDR; no browser UI (kc-http-channel's local mode is the next step; it runs against this
+coordinator like any adapter); not a production install: read sections 0 to 13 and "Network exposure and listener TLS" before one.
+
+**Troubleshooting.**
+
+- `up.sh` is idempotent; if a step failed, fix the cause and run it again. The bootstrap pod re-runs harmlessly and a second run prints
+  no new channel credential.
+- Cilium needs the conntrack kernel module on the minikube node. `up.sh` runs `e2e/cilium-kernel-compat.sh` through `minikube ssh`
+  (the Cilium kernel shim) when the node needs it; it needs no host sudo. If pods stay `Pending` or the network policies do not take
+  effect, read the shim's output in the `up.sh` log.
+- A foreign profile is refused: a minikube profile named `kubeclaw-quickstart` exists that has neither the state-dir marker nor the
+  cluster ConfigMap `kubeclaw-quickstart`. The scripts leave it alone; rename or delete it yourself if it is yours to delete.
+- `chat.sh` exits non-zero when the turn fails; `status.sh` shows which Deployment is down. The admin password in
+  `~/.kubeclaw-quickstart/admin-password` must match the database: after losing only one of them, `down.sh --purge` and `up.sh` again.
+- Some hosts' pod DNS has no search domains: the quick start's `database-url` uses the fully qualified
+  `postgres.kubeclaw.svc.cluster.local`, as step 5 does.
 
 ## 0. Tooling
 

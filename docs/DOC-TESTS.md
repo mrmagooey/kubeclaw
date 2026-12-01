@@ -79,6 +79,13 @@ CARGO_BUILD_JOBS=6 scripts/test.sh -p kubeclaw-coordinator --test docs_derived -
 
 The same command is the `docs` job of `.github/workflows/ci.yml`.
 
+The quick start (INSTALL "Quick start on minikube (one command)") has three tests: `scripts/tests/quickstart_test.sh` (stubbed
+minikube, kubectl and docker; runs in `scripts/ci.sh docs`), `scripts/tests/quickstart_bootstrap_test.sh` (docker; builds the musl
+images, so manual) and `e2e/tests/quickstart.rs` (manual: `#[ignore]` and skipped unless `KUBECLAW_E2E_QUICKSTART=1`; it drives the scripts on
+its own `kubeclaw-quickstart` profile; listed in `e2e/gate/no-cluster.txt` only so the gate bookkeeping holds, and the gate never runs it).
+Run it by hand after a change under `scripts/quickstart/**` or `deploy/**/quickstart*`:
+`cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture`.
+
 `install_render` is cluster-free: its one test that needs an API server (`production_overlay_passes_a_server_side_dry_run`) lives in
 `install_e2e.rs`. `scripts/ci.sh docs` runs the cluster-free set with an empty kubeconfig and a context that does not exist, so a
 test that reaches for a cluster fails loudly.

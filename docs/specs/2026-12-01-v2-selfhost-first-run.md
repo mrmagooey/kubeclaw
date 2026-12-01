@@ -142,5 +142,20 @@ Binding notes from the round-2 review:
   creation is recoverable.
 - **Kernel shim.** `KUBECLAW_E2E_PROFILE=kubeclaw-quickstart e2e/cilium-kernel-compat.sh` runs after Cilium is ready (it probes the node
   through `minikube ssh` and is a no-op when the kernel has the CT target; no host sudo).
-- **Not measured yet:** first-build time and idle footprint (T3, with the real run).
+- **Not measured:** the idle footprint.
+
+### T3 results (real run, e2e, docs)
+
+- **Timings** (coordinator session, release profile, profile 4 CPU / 8 GB default): the first cold `up.sh` with an empty docker build
+  cache for these targets spent about 19 minutes before reaching the rollout wait (the image builds dominate); a re-run with cached images
+  completed in 174 s from a deleted profile (`down.sh --purge`, then `up.sh`).
+- **First real chat** in demo mode answered `echo: hello from the quick start`.
+- **Bugs found by the real run, both fixed:** (1) `46b01d17`: `database-url` needs the fully qualified Postgres Service name, because
+  the coordinator pod's DNS has no search domains; INSTALL step 5 had the same bug and was corrected. (2) `eb2edb91`: the mode
+  component's objects landed in `default` because the overlay's namespace did not reach the component, and `chat.sh` exited 0 on a
+  failed turn.
+- **e2e** `e2e/tests/quickstart.rs`: `#[ignore]` and env-gated (`KUBECLAW_E2E_QUICKSTART=1`), no cluster client of its own, never the
+  `kubeclaw-e2e` profile; refuses to run when a `kubeclaw-quickstart` profile exists (it deletes it at the end). Listed in
+  `e2e/gate/no-cluster.txt` for the bookkeeping tests only (the gate runs 0 tests from it).
+
 
