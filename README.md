@@ -24,9 +24,11 @@ yet (see [Versioning](#versioning)).
 | `crates/store` (bin `kubeclaw-store`) | Postgres access and migrations (all production SQL lives here); `kubeclaw-store seed` bootstraps the first admin |
 | `crates/policy`, `crates/metrics` | Authorization and quota policy; Prometheus metrics |
 | `crates/proto` | `kubeclaw-proto`: the channel wire contract (`channel.proto`, package `kubeclaw.channel.v1`) and the JSON schemas for manifests |
+| `crates/capability-sdk` | `kubeclaw-capability-sdk`: identity-token verification, the typed hook arguments and results, an optional key fetcher (`fetch`) and an optional minting key ring (`mint`) for capability authors |
+| `crates/channel-sdk` | `kubeclaw-channel-sdk`: `ChannelLink`, the adapter's coordinator link (connect, register, reconnect); used by `reference/channel-webhook` and `channel-device` |
 | `crates/exec` | `kubeclaw-exec`, the static command-template executor used by exec-style tools |
 | `crates/test-support` | Dev-only Postgres test fixtures |
-| `conformance/channel`, `conformance/capability`, `conformance/tool` | Conformance harnesses for channel adapters, capabilities and tools |
+| `conformance/channel`, `conformance/capability`, `conformance/tool` | Conformance harnesses for channel adapters, capabilities (built on the capability SDK) and tools |
 | `reference/channel-*` | Reference channel adapters: `http`, `web`, `matrix`, `irc`, `webhook`, `local`, `device` |
 | `reference/capability-*` | Reference capabilities: `echo`, `summarise`, `external`, `auth-proxy` |
 | `reference/tool-*`, `echo-args`, `tcp-echo`, `fake-llm` | Reference tools, a TCP echo target and a fake model for tests |
@@ -38,7 +40,9 @@ yet (see [Versioning](#versioning)).
 
 Every satellite is a separate repository on the same forge. "Pin" is the core revision the repository builds or tests against;
 "current" compares it with this checkout. The channel contract is `kubeclaw.channel.v1`; the `kubeclaw-proto` crate in this
-repository declares version `0.1.0` and no tag exists yet.
+repository declares version `0.1.0` and no tag exists yet. The SDK crates in this repository (`kubeclaw-capability-sdk`,
+`kubeclaw-channel-sdk`) are the supported way to build a Rust adapter or capability; no satellite below has been migrated to
+them yet (they keep their own link and verification code and pin a commit).
 
 | Repository | Purpose | Remote | Core pin | Contract and status |
 |---|---|---|---|---|
@@ -50,10 +54,11 @@ repository declares version `0.1.0` and no tag exists yet.
 | `kc-approval-ui` | Web UI for approving or denying one's own pending tool calls, plus activity and tools pages | https://forge.example/kc-approval-ui.git | none in code; README says core `main` at or after `41f3d5ba` (structured approvals, an ancestor of this checkout) | Talks to the admin API, not the channel contract |
 | `kubeclaw-local` | Scripts for a local minikube install (core, rag, kc-web in local mode) | local only (not a git repository) | none: builds from the core checkout at `~/work/kubeclaw-core` (`lib.sh`) | Operator tooling, not versioned |
 
-**Versioning.** No release has been tagged: the tags that exist (`credential-istio-complete`, `credential-migration-complete`,
-`split-baseline`) are milestone markers. `CHANGELOG.md` has `[Unreleased]` and a planned `[0.1.0]` section. Until the first
-release, satellites pin a commit; the policy, the tag scheme (`vX.Y.Z`) and what `scripts/release.sh X.Y.Z --publish` will
-produce are in `docs/channel-adapter-guide.md` section 17.
+**Versioning.** One tag versions every published artifact: `kubeclaw-proto`, `kubeclaw-capability-sdk`, `kubeclaw-channel-sdk` and the two
+conformance harnesses. No release has been tagged yet: the tags that exist (`credential-istio-complete`, `credential-migration-complete`,
+`split-baseline`) are milestone markers. `0.1.0` is prepared (`CHANGELOG.md` `[0.1.0]`, `scripts/release.sh 0.1.0` dry run); tagging it is
+the maintainer's act. Until then, satellites pin a commit; the policy, what counts as a breaking change per artifact, the tag scheme
+(`vX.Y.Z`) and how to move from `rev =` to `tag =` are in `docs/channel-adapter-guide.md` section 17.
 
 ## Documentation map
 
@@ -70,7 +75,7 @@ produce are in `docs/channel-adapter-guide.md` section 17.
 | `docs/PROJECT-STATE.md` | What is built, what is not, accepted risks, how the project works |
 | `docs/DOC-TESTS.md` | How the documentation is tested |
 | `docs/specs/`, `docs/plans/` | Design specs and implementation plans (the specs are the binding design record) |
-| `CHANGELOG.md` | Changes to the channel contract and the conformance harnesses |
+| `CHANGELOG.md` | Changes to the published artifacts: contract, harnesses, SDKs |
 
 ## Quick start
 

@@ -2887,7 +2887,7 @@ when a second restart comes before an adapter attaches, and everything in a bund
 ## Keyring rotation
 
 The keyring (`broker-signing-key`, file `keyring.json`) holds one active Ed25519 signing key and the public keys of every key still trusted, each under a
-`kid` (`KeyRingFile`, `crates/broker/src/token.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
+`kid` (`KeyRingFile`, `crates/capability-sdk/src/keyring.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
 `kid`; the active key signs new tokens. The coordinator and the broker each **load the file once at startup** (`KeyRing::load`); there is no reload, so a changed
 Secret takes effect only when both are restarted.
 

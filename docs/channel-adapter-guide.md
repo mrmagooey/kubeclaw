@@ -1573,13 +1573,10 @@ and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `p
 published to crates.io.
 
 **State today: no release has been tagged.** The repository has no `v0.1.0` tag (the tags it has, `credential-istio-complete`,
-`credential-migration-complete` and `split-baseline`, are internal milestone markers, not releases), no release has been published on
-the forge, and the harness binaries and the container images named below do not exist yet. The proto crate declares version `0.1.0`
-(`version.workspace` in `crates/proto/Cargo.toml`, from the workspace `Cargo.toml`); `CHANGELOG.md` records the changes under
-"Unreleased" and the planned first release under `[0.1.0]`. **Pin a commit with `rev = "<sha>"` today.** The tag scheme this policy
-describes takes effect at the first release: the maintainer runs `scripts/release.sh 0.1.0 --publish`, which creates the annotated tag
-`v0.1.0` (`v` plus the `X.Y.Z` given to the script), publishes the static harness binaries and pushes the container images
-`kubeclaw-conformance-channel:0.1.0` and `kubeclaw-conformance-capability:0.1.0`. From then on pin a tag. Two ways to consume it:
+`credential-migration-complete` and `split-baseline`, are internal milestone markers, not releases). The first release, `0.1.0`, is prepared:
+`CHANGELOG.md` has its `[0.1.0]` section, every published crate carries version `0.1.0`, and `scripts/release.sh 0.1.0` (a dry run) packages
+and builds everything. Tagging and publishing it (`scripts/release.sh 0.1.0 --publish`) is the maintainer's act and has not happened. **Pin a
+commit with `rev = "<sha>"` until it does**; from then on pin the tag. Two ways to consume the contract:
 
 **A. Git dependency on `crates/proto`** (Rust adapters; the repository is public at `https://github.com/mrmagooey/kubeclaw.git`, and a fork or mirror substitutes its own URL):
 
@@ -1612,11 +1609,37 @@ fails with a `401` from yours, set that option and report it.
 toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
 it when you move to a newer tag, and read the diff and `CHANGELOG.md`.
 
-**Compatibility (the policy for tagged releases).** The tag `vX.Y.Z` is the version of both the proto and the harness. While the version is `0.x`, additive wire changes (new
-fields, messages, rpcs, enum values) ship as a patch release (`0.1.y`). Anything that breaks an existing adapter bumps the minor and is listed
-under "Changed" in `CHANGELOG.md`: a removed or renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the
-previous release's checks. A coordinator built from tag `vX.Y.Z` accepts adapters built against any `v0.Y.*` with the same minor. Optional behaviour is
-negotiated through `Register.features`; adapters must ignore unknown fields, frames, `oneof` variants and enum values.
+**Compatibility (the policy for tagged releases).** One tag `vX.Y.Z` is the version of every published artifact: `kubeclaw-proto` (the
+channel protocol and the JSON Schemas), the two SDK crates (`kubeclaw-capability-sdk`, `kubeclaw-channel-sdk`) and the two conformance
+harnesses. Nothing is published to crates.io: consume a tag with `git = ..., tag = "vX.Y.Z"`. While the version is `0.x`, an additive change
+ships as a patch release (`0.1.y`); anything that breaks an existing consumer bumps the minor and is listed under "Changed" in
+`CHANGELOG.md`. What "breaking" means depends on the artifact. **Wire protocol** (`channel.proto`, `Register.features`): a removed or
+renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the previous release's checks. **SDK crates**:
+a removed or changed public Rust item (type, function, field, trait, feature name, or an MSRV raise); items marked `#[doc(hidden)]` are
+not public API. **Capability and tool contracts** (identity-token claims, hook argument and result schemas, manifest schemas): the same
+rule applies on a best-effort basis, and no further. The token claims and the hooks are covered by the capability harness and the SDK's
+schema tests; the tool and manifest contracts have no harness coverage that guarantees it, so read `CHANGELOG.md` before upgrading. A
+coordinator built from tag `vX.Y.Z` accepts adapters and capabilities built against any `v0.Y.*` with the same minor. Optional behaviour is
+negotiated through `Register.features`; adapters and capabilities must ignore unknown fields, frames, `oneof` variants, claims and enum
+values.
+
+**The channel SDK.** A Rust adapter that needs only the coordinator link (connect, `Register` first, credential re-read on every attempt,
+reconnect with backoff, an outbox that survives reconnects) depends on `kubeclaw-channel-sdk` from the same repository and tag instead of
+copying the link code (`ChannelLink`; see section 18 and `crates/channel-sdk/README.md`). It has no acknowledgement, redelivery or attach
+machinery, and no jitter.
+
+### Moving from `rev =` to `tag =`
+
+When `v0.1.0` is published, a satellite repository moves in one change:
+
+1. Replace `rev = "<sha>"` by `tag = "v0.1.0"` in every `kubeclaw-*` git dependency. All of them come from the same repository and the same
+   tag, because one tag versions them together; Cargo resolves each crate by package name inside the workspace.
+2. Drop `default-features = false` only if you want the schema validators.
+3. Move a hand-rolled `VerifyingKeyRing` copy or `jsonwebtoken` verification onto `kubeclaw-capability-sdk` (core features), and a
+   hand-rolled coordinator link onto `kubeclaw-channel-sdk`.
+4. Replace `cargo install --rev` of the harness by `--tag`, or use the released binary.
+5. Run the harness against the new tag.
+6. In the README ecosystem table, the row's "Core pin" becomes the tag.
 
 **Running the conformance harness.** Three ways, all the same program (`kubeclaw-conformance-channel`, a fake coordinator on the address you give):
 
@@ -1661,7 +1684,7 @@ work with your adapter unchanged.
 | Name | Meaning | Required | Read by |
 |---|---|---|---|
 | `KUBECLAW_COORDINATOR_ADDR` | gRPC address of the coordinator's channel listener, e.g. `http://coordinator:9000` (plaintext unless the operator enabled listener TLS; see INSTALL "Network exposure and listener TLS") | yes | all |
-| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and as `x-kubeclaw-channel-instance` | yes | all |
+| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and, by adapters that call the blob or history endpoints, as `x-kubeclaw-channel-instance` (the channel SDK sends the credential header always and this header only when configured) | yes | all |
 | `KUBECLAW_CHANNEL_CREDENTIAL_FILE` | path to a file holding the session credential (mounted from a Secret; re-read on every connection attempt, so a rotation needs no rebuild) | yes | all |
 | `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
 | `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
@@ -1674,6 +1697,11 @@ work with your adapter unchanged.
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 
 The adapter-specific variables (`KUBECLAW_IRC_*`, `MATRIX_*`, `KUBECLAW_OIDC_*`, ...) are documented in each adapter's `main.rs`.
+
+**The channel SDK.** The channel SDK (`kubeclaw-channel-sdk`) runs the coordinator link; `reference/channel-webhook` and
+`reference/channel-device` use it and are the examples; the other vehicles are hand-rolled. The SDK always sends the credential header
+(`x-kubeclaw-channel-credential`, the file re-read on every attempt) and sends the instance header (`x-kubeclaw-channel-instance`) only
+when `LinkConfig::instance_header` is set; the two ported vehicles do not set it.
 
 **The `KUBECLAW_HTTP_BOUND=` line.** Once its HTTP listener is bound and before it serves, an adapter prints one line to stdout:
 `KUBECLAW_HTTP_BOUND=127.0.0.1:41873` (the real address). With `KUBECLAW_HTTP_BIND=127.0.0.1:0` the port is chosen by the OS, and this line is
