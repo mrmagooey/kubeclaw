@@ -695,3 +695,80 @@ async fn deleting_the_conversation_cascades_the_turn_row_and_its_record() {
         .unwrap();
     assert!(get(&w.pool, t.id).await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn the_claims_can_leave_out_rows_and_release_for_reclaim_parks_a_row_for_claim_lapsed() {
+    let w = world().await;
+    let (a, b, mine) = (
+        new_turn(&w, OTHER, TurnKind::TaskResult),
+        new_turn(&w, OTHER, TurnKind::TaskResult),
+        new_turn(&w, ME, TurnKind::TaskResult),
+    );
+    for t in [&a, &b, &mine] {
+        insert_running_row(&w, t).await;
+    }
+    // The excluding forms skip the listed rows, in both claims.
+    let mut tx = w.pool.begin().await.unwrap();
+    let got = claim_all_foreign_unfinished_excluding(&mut tx, ME, 10, &[a.id])
+        .await
+        .unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![b.id]);
+    tx.rollback().await.unwrap();
+    release_leases(&w.pool, OTHER).await.unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    let got = claim_lapsed_excluding(&mut tx, ME, 10, &[b.id])
+        .await
+        .unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![a.id]);
+    tx.rollback().await.unwrap();
+
+    // Own rows are never claimed; parking one makes it claimable, and only by its holder.
+    let mut tx = w.pool.begin().await.unwrap();
+    assert!(!claim_lapsed(&mut tx, ME, 10)
+        .await
+        .unwrap()
+        .iter()
+        .any(|r| r.id == mine.id));
+    tx.rollback().await.unwrap();
+    assert!(!release_for_reclaim(&w.pool, mine.id, OTHER).await.unwrap());
+    assert!(release_for_reclaim(&w.pool, mine.id, ME).await.unwrap());
+    let parked = get(&w.pool, mine.id).await.unwrap().unwrap();
+    assert_eq!(parked.owner_instance, NIL_OWNER);
+    // Renewals of the former owner no longer touch it.
+    renew_leases(&w.pool, ME, LEASE).await.unwrap();
+    let mut tx = w.pool.begin().await.unwrap();
+    let got = claim_lapsed(&mut tx, ME, 10).await.unwrap();
+    assert!(got.iter().any(|r| r.id == mine.id), "{got:?}");
+    tx.rollback().await.unwrap();
+    // An ended row is not parked.
+    end(&w.pool, a.id, EndReason::Completed).await.unwrap();
+    assert!(!release_for_reclaim(&w.pool, a.id, OTHER).await.unwrap());
+}
+
+#[tokio::test]
+async fn list_running_owned_older_than_returns_only_old_running_rows_of_the_owner() {
+    let w = world().await;
+    let (old, young, other, queued) = (
+        new_turn(&w, ME, TurnKind::TaskResult),
+        new_turn(&w, ME, TurnKind::TaskResult),
+        new_turn(&w, OTHER, TurnKind::TaskResult),
+        new_turn(&w, ME, TurnKind::Inbound),
+    );
+    for t in [&old, &young, &other] {
+        insert_running_row(&w, t).await;
+    }
+    let mut tx = w.pool.begin().await.unwrap();
+    admit_inbound_turn(&mut tx, "c1", None, &queued, false)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = ANY($1)")
+        .bind(vec![old.id, other.id])
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let got = list_running_owned_older_than(&w.pool, ME, LEASE, 10)
+        .await
+        .unwrap();
+    assert_eq!(got.iter().map(|r| r.id).collect::<Vec<_>>(), vec![old.id]);
+}

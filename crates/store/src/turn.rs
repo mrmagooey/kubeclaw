@@ -289,7 +289,7 @@ pub async fn merge_resume(
     )
     .bind(id)
     .bind(v)
-    .bind(RESUME_VERSION as i32)
+    .bind(i32::try_from(RESUME_VERSION).unwrap_or(i32::MAX))
     .execute(exec)
     .await?
     .rows_affected()
@@ -489,12 +489,24 @@ pub async fn claim_lapsed(
     self_owner: Uuid,
     limit: i64,
 ) -> Result<Vec<TurnRow>, sqlx::Error> {
+    claim_lapsed_excluding(conn, self_owner, limit, &[]).await
+}
+
+/// [`claim_lapsed`] that leaves out the rows in `exclude` (a batching caller's rows that failed in an earlier batch and must not be
+/// returned again within the same pass).
+pub async fn claim_lapsed_excluding(
+    conn: &mut PgConnection,
+    self_owner: Uuid,
+    limit: i64,
+    exclude: &[Uuid],
+) -> Result<Vec<TurnRow>, sqlx::Error> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND lease_until < now() AND owner_instance <> $1 \
+        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND lease_until < now() AND owner_instance <> $1 AND id <> ALL($3) \
          ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
     ))
     .bind(self_owner)
     .bind(limit)
+    .bind(exclude)
     .fetch_all(conn)
     .await?;
     rows.iter().map(TurnRow::from_row).collect()
@@ -528,12 +540,23 @@ pub async fn claim_all_foreign_unfinished(
     self_owner: Uuid,
     limit: i64,
 ) -> Result<Vec<TurnRow>, sqlx::Error> {
+    claim_all_foreign_unfinished_excluding(conn, self_owner, limit, &[]).await
+}
+
+/// [`claim_all_foreign_unfinished`] that leaves out the rows in `exclude` (see [`claim_lapsed_excluding`]).
+pub async fn claim_all_foreign_unfinished_excluding(
+    conn: &mut PgConnection,
+    self_owner: Uuid,
+    limit: i64,
+    exclude: &[Uuid],
+) -> Result<Vec<TurnRow>, sqlx::Error> {
     let rows = sqlx::query(&format!(
-        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 \
+        "SELECT {COLUMNS} FROM turn WHERE state <> 'ended' AND owner_instance <> $1 AND id <> ALL($3) \
          ORDER BY created_at, id LIMIT $2 FOR UPDATE SKIP LOCKED"
     ))
     .bind(self_owner)
     .bind(limit)
+    .bind(exclude)
     .fetch_all(conn)
     .await?;
     rows.iter().map(TurnRow::from_row).collect()
@@ -560,6 +583,49 @@ pub async fn take_over_for_resume(
     .await?
     .rows_affected()
         == 1)
+}
+
+/// The owner a row is parked under by [`release_for_reclaim`]: no process has the nil instance id, so only a claimer takes the row.
+pub const NIL_OWNER: Uuid = Uuid::nil();
+
+/// Best-effort repair for a row this process took over but could not settle or start: gives it to [`NIL_OWNER`] with a lapsed lease, so the
+/// periodic pass's `claim_lapsed` finds it (renewals of `owner` no longer touch it) and settles it. Only a row `owner` still holds
+/// and that is unfinished; `false` otherwise.
+pub async fn release_for_reclaim(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    owner: Uuid,
+) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE turn SET owner_instance = $3, lease_until = now() WHERE id = $1 AND owner_instance = $2 AND state <> 'ended'",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(NIL_OWNER)
+    .execute(exec)
+    .await?
+    .rows_affected()
+        == 1)
+}
+
+/// The `running` rows `owner` holds that started more than `older_than` ago, oldest first (the orphan sweep's candidates: the caller
+/// drops the ones a live turn still holds).
+pub async fn list_running_owned_older_than(
+    exec: impl PgExecutor<'_>,
+    owner: Uuid,
+    older_than: Duration,
+    limit: i64,
+) -> Result<Vec<TurnRow>, sqlx::Error> {
+    let rows = sqlx::query(&format!(
+        "SELECT {COLUMNS} FROM turn WHERE state = 'running' AND owner_instance = $1 \
+         AND started_at < now() - make_interval(secs => $2) ORDER BY created_at, id LIMIT $3"
+    ))
+    .bind(owner)
+    .bind(secs(older_than))
+    .bind(limit)
+    .fetch_all(exec)
+    .await?;
+    rows.iter().map(TurnRow::from_row).collect()
 }
 
 /// Marks the End of a recovered or drained row as handed to the End path. `false` when already marked or absent.
