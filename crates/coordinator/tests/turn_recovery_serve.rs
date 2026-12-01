@@ -198,14 +198,26 @@ async fn startup_recovery_runs_before_serving_and_shutdown_releases_the_turn_lea
     .to_owned();
     let grpc = bound.grpc.unwrap();
 
-    // 1. Startup recovery settled the dead owner's row before the gRPC listener served; its End waits for the adapter.
+    // 1. Startup recovery's phase 1 settled the dead owner's row before the gRPC listener served; its End is sent by phase 2, which runs
+    //    in the background (turn resume spec 7), so the End path taking it (`end_routed_at`) is awaited, not assumed.
     let r = turn_store::get(&pool, dead_turn).await.unwrap().unwrap();
     assert_eq!(
         (r.state, r.end_reason),
         (TurnState::Ended, Some(EndReason::Interrupted)),
         "{r:?}"
     );
-    assert!(r.end_routed_at.is_some(), "{r:?}");
+    until(
+        "the End of the dead owner's row was handed to the End path",
+        || async {
+            turn_store::get(&pool, dead_turn)
+                .await
+                .unwrap()
+                .unwrap()
+                .end_routed_at
+                .is_some()
+        },
+    )
+    .await;
     let (tx, mut stream) = connect(grpc, "chan-s").await;
     let end = tokio::time::timeout(WAIT, async {
         loop {
