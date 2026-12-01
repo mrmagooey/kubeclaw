@@ -579,7 +579,11 @@ fn enums_round_trip() {
 }
 
 fn link(id: Uuid) -> TurnLink {
-    TurnLink { id, kind: TurnKind::Inbound, started_via: None }
+    TurnLink {
+        id,
+        kind: TurnKind::Inbound,
+        started_via: None,
+    }
 }
 
 #[tokio::test]

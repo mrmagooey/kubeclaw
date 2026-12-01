@@ -227,7 +227,9 @@ impl ResumeRecord {
 
     /// Parses a stored value; `None` for a parse failure or a `v` other than [`RESUME_VERSION`].
     pub fn from_value(v: &Value) -> Option<Self> {
-        serde_json::from_value::<Self>(v.clone()).ok().filter(|r| r.v == RESUME_VERSION)
+        serde_json::from_value::<Self>(v.clone())
+            .ok()
+            .filter(|r| r.v == RESUME_VERSION)
     }
 }
 
@@ -275,7 +277,11 @@ pub struct TurnLink {
 /// Merges `patch` into `turn.resume` (`COALESCE(resume, '{}') || patch`) of a `running` row, in the caller's transaction when `exec` is
 /// a connection in one. `false` when there is no such running row (a turn id with no row, a queued or ended row): nothing changes.
 /// A merge into a NULL record starts it as `{"v": 1}` (the patch must then carry a `phase`, or the record does not parse).
-pub async fn merge_resume(exec: impl PgExecutor<'_>, id: Uuid, patch: &ResumePatch) -> Result<bool, sqlx::Error> {
+pub async fn merge_resume(
+    exec: impl PgExecutor<'_>,
+    id: Uuid,
+    patch: &ResumePatch,
+) -> Result<bool, sqlx::Error> {
     let mut v = serde_json::to_value(patch).unwrap_or(Value::Null);
     strip_nul(&mut v);
     Ok(sqlx::query(
