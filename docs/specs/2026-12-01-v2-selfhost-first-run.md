@@ -159,3 +159,39 @@ Binding notes from the round-2 review:
   `e2e/gate/no-cluster.txt` for the bookkeeping tests only (the gate runs 0 tests from it).
 
 
+
+### Review fixes
+
+Findings of the spec review and the quality review, fixed on `feat/selfhost-first-run` (each with a stub or render test):
+
+- **A. Ownership fails closed.** `qs_profile_exists` no longer swallows a failed `minikube profile list`; the scripts die with minikube's message.
+- **B. Mode switch.** When the mode differs from the cluster's marker (or the state file), `up.sh` deletes the previous mode's objects by name,
+  pinned context, before the apply: demo to real removes `fake-llm`, its Service and its three NetworkPolicies; real to demo removes
+  `quickstart-broker-egress-https`. (Refusing and pointing at `down.sh` was the alternative; deleting keeps the data.)
+- **C. Demo warning.** `up.sh` ends a demo run with a separate `WARNING: DEMO MODE` line on stderr.
+- **D. `--purge` guard.** `qs_state_init` writes `.kubeclaw-quickstart-state`; `down.sh --purge` canonicalises the path, refuses `/`, `$HOME`,
+  any parent of `$HOME` and a directory without the sentinel, and decides before it deletes the profile. State dirs from before the sentinel
+  existed are refused (delete them by hand).
+- **E. Credential loss.** The bootstrap prints `CHANNEL_CREDENTIAL=` the moment the instance is minted and validated, before the user,
+  identity and binding steps. `up.sh` runs the pod without `--rm`, parses the credential (attach output, else `kubectl logs qs-bootstrap` when
+  the pod exists), stores it (state file and Secret) before it looks at the exit status, then deletes the pod. The docker test injects a failure
+  after the mint and checks the line is on stdout.
+- **F. `secret_exists`** treats only NotFound as absent; any other error dies.
+- **G. Bootstrap `present()`** returns 1 only for the admin API's not-found (kubeclaw-admin exits 1 for every failure, so stderr is read:
+  `not found: ...` or `404 Not Found`); anything else dies, so an existing role is never re-put. Tested with stub `kubeclaw-admin`/`kubeclaw-store` on the host.
+- **H. `status.sh`** uses a non-fatal port-forward (`qs_port_forward_try`), keeps its stderr and still prints the report (exit 1).
+- **I, Q. `chat.sh`** has no `--fail-with-body`: it appends `-w '\n%{http_code}'` and shows status and body on non-2xx; the message text reaches python on stdin.
+- **J. Prerequisites:** the require message is generic, `up.sh` requires python3 where `relpath` falls back to it, INSTALL lists curl and python3.
+- **K. Real-mode egress** excepts `169.254.0.0/16`, `100.64.0.0/10`, `10.0.0.0/8`, `172.16.0.0/12` and `192.168.0.0/16` as well; the pod and Service
+  CIDR literals stay explicit (INSTALL step 3 rows moved to lines 27 and 28; the count stays thirteen).
+- **L.** `quickstart-fake-llm-ingress`: only `app: broker` on 8080.
+- **M.** `KUBECLAW_MODEL` is quoted in the generated YAML (`--model true` stays a string).
+- **N.** The e2e test runs the scripts with a temporary `KUBECLAW_QUICKSTART_HOME` and `timeout -k 30`, with a drop guard that runs `down.sh` once it has started creating the profile.
+- **O, S.** The unit test tracks stub PIDs instead of `pkill -f`, polls (bounded) instead of `sleep 0.3`, and avoids GNU `stat -c`.
+- **P.** `up.sh` traps HUP; its exit cleanup removes the `qs-keyring-$$` container and the tmp dir.
+- **R.** `git diff --no-ext-diff --no-color HEAD`; a failed `git rev-parse` is fatal; the kustomize probe dir is removed on every exit; the bootstrap
+  initialises `ADMIN_PASSWORD=` before `read`; the seed retry loop retries connection errors only and stops with the message on any other.
+- **T.** When `broker-credentials` changes on a re-run (a new key, or demo and real swapped), `up.sh` runs `rollout restart deployment/broker` after the apply.
+- **U.** INSTALL troubleshooting states that a lost state dir with a surviving cluster cannot be recovered by the quick start (`down.sh --purge`,
+  then `up.sh`); a reset command for the admin password and channel credential is a follow-up, not built.
+- **Skipped (quality 20):** no `requests`/`limits` on the quick start's pods; this matches the base manifests.

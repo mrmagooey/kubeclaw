@@ -9,8 +9,11 @@
 //! ```
 //!
 //! `KUBECLAW_QUICKSTART_CARGO_PROFILE` (for example `e2e`, to reuse the e2e build cache) is passed through when set. An existing
-//! `kubeclaw-quickstart` profile of the owner is DELETED by the last step, so the test refuses to start when one exists.
-use std::path::PathBuf;
+//! `kubeclaw-quickstart` profile of the owner is DELETED by the last step, so the test refuses to start when one exists. The
+//! scripts run with `KUBECLAW_QUICKSTART_HOME` set to a temporary directory, so the owner's own state dir (admin password, channel
+//! credential) is never read or reused, and a drop guard runs `down.sh` on every exit path, a panic included, once the test has
+//! started creating the profile.
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn repo_root() -> PathBuf {
@@ -20,14 +23,17 @@ fn repo_root() -> PathBuf {
         .expect("repo root")
 }
 
-/// Runs a quick start script under `timeout`, demo mode; returns (exit code, stdout, stderr).
-fn run(script: &str, args: &[&str], limit_secs: u32) -> (i32, String, String) {
+/// Runs a quick start script under `timeout -k 30`, demo mode, with its own state dir; returns (exit code, stdout, stderr).
+fn run(home: &Path, script: &str, args: &[&str], limit_secs: u32) -> (i32, String, String) {
     let path = repo_root().join("scripts/quickstart").join(script);
     let out = Command::new("timeout")
+        .arg("-k")
+        .arg("30")
         .arg(limit_secs.to_string())
         .arg(path)
         .args(args)
         .env_remove("ANTHROPIC_API_KEY")
+        .env("KUBECLAW_QUICKSTART_HOME", home)
         .current_dir(repo_root())
         .output()
         .unwrap_or_else(|e| panic!("running {script}: {e}"));
@@ -42,6 +48,25 @@ fn run(script: &str, args: &[&str], limit_secs: u32) -> (i32, String, String) {
     (out.status.code().unwrap_or(-1), o, e)
 }
 
+/// Removes what this test created, whatever way it ends. `created` is set only once the test is about to run `up.sh`, after the
+/// refusal check proved there was no profile, so a profile that was not ours is never deleted here.
+struct Cleanup {
+    home: PathBuf,
+    created: bool,
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if self.created {
+            let (rc, o, e) = run(&self.home, "down.sh", &[], 1800);
+            if rc != 0 {
+                eprintln!("cleanup: down.sh exited {rc}; delete the profile yourself: minikube delete -p kubeclaw-quickstart\n{o}{e}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
 #[test]
 #[ignore = "manual: builds five images and creates a minikube profile; run with KUBECLAW_E2E_QUICKSTART=1 --ignored"]
 fn quick_start_up_chat_status_rerun_down() {
@@ -49,14 +74,21 @@ fn quick_start_up_chat_status_rerun_down() {
         eprintln!("skipped: set KUBECLAW_E2E_QUICKSTART=1 (this test builds five images and creates the minikube profile kubeclaw-quickstart)");
         return;
     }
+    let home = std::env::temp_dir().join(format!("kc-quickstart-e2e-{}", std::process::id()));
+    std::fs::create_dir_all(&home).expect("temp state dir");
+    let mut guard = Cleanup {
+        home: home.clone(),
+        created: false,
+    };
     // status.sh exits 1 with "no minikube profile" when none exists; anything else means a profile is there.
-    let (rc, _, err) = run("status.sh", &[], 300);
+    let (rc, _, err) = run(&home, "status.sh", &[], 300);
     assert!(
         rc == 1 && err.contains("no minikube profile"),
         "refusing to run: a kubeclaw-quickstart profile already exists (this test deletes it); run scripts/quickstart/down.sh first"
     );
 
-    let (rc, o, e) = run("up.sh", &[], 3 * 3600);
+    guard.created = true;
+    let (rc, o, e) = run(&home, "up.sh", &[], 3 * 3600);
     assert_eq!(rc, 0, "up.sh failed:\n{o}{e}");
     let up1 = format!("{o}{e}");
     assert!(
@@ -64,11 +96,11 @@ fn quick_start_up_chat_status_rerun_down() {
         "the first up.sh stores the channel credential:\n{up1}"
     );
 
-    let (rc, o, e) = run("status.sh", &[], 600);
+    let (rc, o, e) = run(&home, "status.sh", &[], 600);
     assert_eq!(rc, 0, "status.sh failed:\n{o}{e}");
     assert!(o.contains("demo"), "status.sh output must say demo:\n{o}");
 
-    let (rc, o, e) = run("chat.sh", &["hello"], 900);
+    let (rc, o, e) = run(&home, "chat.sh", &["hello"], 900);
     assert_eq!(rc, 0, "chat.sh failed:\n{o}{e}");
     assert!(
         o.contains("hello"),
@@ -76,7 +108,7 @@ fn quick_start_up_chat_status_rerun_down() {
     );
 
     // Idempotent: a second up.sh succeeds and mints and stores no new channel credential.
-    let (rc, o, e) = run("up.sh", &[], 3 * 3600);
+    let (rc, o, e) = run(&home, "up.sh", &[], 3 * 3600);
     assert_eq!(rc, 0, "second up.sh failed:\n{o}{e}");
     let up2 = format!("{o}{e}");
     assert!(
@@ -92,10 +124,10 @@ fn quick_start_up_chat_status_rerun_down() {
         "expected the idempotent credential log line:\n{up2}"
     );
 
-    let (rc, o, e) = run("down.sh", &[], 1800);
+    let (rc, o, e) = run(&home, "down.sh", &[], 1800);
     assert_eq!(rc, 0, "down.sh failed:\n{o}{e}");
     // The profile is gone: status.sh says so (no minikube call from the test).
-    let (rc, _, err) = run("status.sh", &[], 300);
+    let (rc, _, err) = run(&home, "status.sh", &[], 300);
     assert!(
         rc == 1 && err.contains("no minikube profile"),
         "the profile must be gone after down.sh: rc={rc}\n{err}"

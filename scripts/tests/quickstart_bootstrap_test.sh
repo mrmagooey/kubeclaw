@@ -5,6 +5,7 @@
 #
 # What it proves:
 #   - first run: exit 0 and exactly one stdout line, CHANNEL_CREDENTIAL=<64 hex>; second run: exit 0, EMPTY stdout
+#   - a step AFTER the channel instance (injected: user create) fails: non-zero exit, yet the credential line is already on stdout
 #   - the admin can then see the channel type, role, instance, user, identity link and binding the script registered
 #   - failure paths exit non-zero with a message on stderr and nothing on stdout (wrong password, no password, no DATABASE_URL)
 #   - `kubeclaw-store seed` and the coordinator started at the SAME moment on a fresh database both succeed (the sqlx migrator's
@@ -186,6 +187,28 @@ boot nocoord main -e QS_WAIT_SECS=6 -e KUBECLAW_ADMIN_URL=http://qs-test-nobody:
 check "an unreachable coordinator exits non-zero within the bound (got $BOOT_RC)" "$([ "$BOOT_RC" != 0 ] && [ "$BOOT_RC" != 99 ]; echo $?)"
 check "...with nothing on stdout" "$([ ! -s "$T/nocoord.out" ]; echo $?)"
 
+echo "== 5b. a LATER step fails after the credential was minted: the credential is already on stdout =="
+sql postgres "CREATE DATABASE inj" >/dev/null
+start_coordinator "$RUN-coordinator-inj" inj
+coordinator_ready "$RUN-coordinator-inj" 90; check "the injection coordinator is ready" $?
+mkdir -p "$T/shim"
+cat >"$T/shim/kubeclaw-admin" <<'SHIM'
+#!/bin/sh
+# Test shim ahead of the real binary on PATH: `user create` (a step AFTER the channel instance) fails.
+case " $* " in *" user create "*) echo "injected failure: user create" >&2; exit 1 ;; esac
+exec /usr/local/bin/kubeclaw-admin "$@"
+SHIM
+chmod 755 "$T/shim" "$T/shim/kubeclaw-admin"
+boot inj inj -e "KUBECLAW_ADMIN_URL=http://$RUN-coordinator-inj:9002" -v "$T/shim:/qs-shim:ro" -e PATH=/qs-shim:/usr/local/bin:/usr/bin:/bin:/sbin:/usr/sbin
+check "the injected failure makes the script exit non-zero (got $BOOT_RC)" "$([ "$BOOT_RC" != 0 ] && [ "$BOOT_RC" != 99 ]; echo $?)"
+grep -q 'injected failure' "$T/inj.err"; check "...with the failing step's message on stderr" $?
+grep -Eq '^CHANNEL_CREDENTIAL=[0-9a-f]{64}$' "$T/inj.out" && [ "$(lines "$T/inj.out")" = 1 ]; check "...and the credential was already printed on stdout (exactly one line)" $?
+grep -qF "$(sed -n 's/^CHANNEL_CREDENTIAL=//p' "$T/inj.out")" "$T/inj.err" 2>/dev/null; check "...and is not on stderr" "$([ $? = 1 ]; echo $?)"
+boot injre inj -e "KUBECLAW_ADMIN_URL=http://$RUN-coordinator-inj:9002"
+check "a re-run without the failure finishes the remaining steps (got $BOOT_RC)" "$([ "$BOOT_RC" = 0 ]; echo $?)"
+check "...and prints no second credential" "$([ ! -s "$T/injre.out" ]; echo $?)"
+docker rm -f "$RUN-coordinator-inj" >/dev/null 2>&1
+
 echo "== 6. the admin password is in no argv =="
 for n in first second wrongpw nocoord; do
   [ -s "$T/$n.inspect" ] || { bad "no inspect output for $n"; continue; }
@@ -215,7 +238,7 @@ echo "$OUT" | grep -Eq 'hits=[1-9]'; check "the sampler flags a deliberate argv 
 code="$(grep -v '^[[:space:]]*#' "$BOOT")"
 echo "$code" | grep -Eq -- '--(admin-)?password[ =]|--token|--api-key'; check "the script never passes --password/--admin-password/--token/--api-key" "$([ $? = 1 ]; echo $?)"
 echo "$code" | grep -q 'password-stdin' ; check "the script uses the stdin flags" $?
-echo "$code" | grep -v 'printf' | grep -v '^IFS= read -r ADMIN_PASSWORD' | grep -v 'unset ADMIN_PASSWORD' | grep -v '\[ -n "\$ADMIN_PASSWORD" \]' | grep -q 'ADMIN_PASSWORD'; check "ADMIN_PASSWORD appears only in read, a non-empty test, printf and unset" "$([ $? = 1 ]; echo $?)"
+echo "$code" | grep -v 'printf' | grep -v '^IFS= read -r ADMIN_PASSWORD' | grep -v '^ADMIN_PASSWORD=$' | grep -v 'unset ADMIN_PASSWORD' | grep -v '\[ -n "\$ADMIN_PASSWORD" \]' | grep -q 'ADMIN_PASSWORD'; check "ADMIN_PASSWORD appears only in its initialisation, read, a non-empty test, printf and unset" "$([ $? = 1 ]; echo $?)"
 echo "$code" | grep -Eq '^[[:space:]]*(set -x|set -.*x)'; check "the script never enables xtrace" "$([ $? = 1 ]; echo $?)"
 sh -n "$BOOT"; check "sh -n on the script" $?
 if command -v shellcheck >/dev/null 2>&1; then shellcheck -s sh "$BOOT"; check "shellcheck on the script" $?; else echo "note - shellcheck not installed"; fi

@@ -2355,7 +2355,7 @@ fn quickstart_render(mode: &str, with_images: bool) -> String {
     if mode == "real" {
         // up.sh's own patch: the real mode has no default model id.
         k.push_str(
-            "patches:\n  - patch: |-\n      apiVersion: apps/v1\n      kind: Deployment\n      metadata: {name: coordinator}\n      spec:\n        template:\n          spec:\n            containers:\n              - name: coordinator\n                env:\n                  - {name: KUBECLAW_MODEL, value: test-model-id}\n",
+            "patches:\n  - patch: |-\n      apiVersion: apps/v1\n      kind: Deployment\n      metadata: {name: coordinator}\n      spec:\n        template:\n          spec:\n            containers:\n              - name: coordinator\n                env:\n                  - {name: KUBECLAW_MODEL, value: \"test-model-id\"}\n",
         );
     }
     // Tests run in parallel threads of one process: a counter keeps each fixture directory its own.
@@ -2456,13 +2456,19 @@ fn quickstart_channel_http_pod_has_the_t1_labels_env_and_a_0440_credential_mount
 }
 
 #[test]
-fn quickstart_real_mode_egress_policy_excludes_both_cluster_cidrs() {
+fn quickstart_real_mode_egress_policy_excludes_the_cluster_cidrs_and_every_private_range() {
     let rendered = quickstart_render("real", true);
     let docs = render_docs(&rendered);
     let np = doc_of(&docs, "NetworkPolicy", "quickstart-broker-egress-https").expect("quickstart-broker-egress-https");
     assert!(np.contains("matchLabels:\n      app: broker"), "{np}");
     assert!(np.contains("cidr: 0.0.0.0/0"), "{np}");
     assert!(np.contains("- 10.244.0.0/16") && np.contains("- 10.96.0.0/12"), "{np}");
+    // Every non-public range is excepted, not only the cluster's own CIDRs: link-local (cloud metadata), CGNAT and RFC 1918.
+    for range in ["169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"] {
+        assert!(np.contains(&format!("- {range}\n")), "{range} must be excepted:\n{np}");
+    }
+    let excepts = np.lines().filter(|l| l.trim_start().starts_with("- ") && l.contains('/') && !l.contains("cidr")).count();
+    assert_eq!(excepts, 7, "exactly seven exceptions:\n{np}");
     assert!(np.contains("port: 443") && np.matches("port:").count() == 1, "only 443:\n{np}");
     // The same two literals the base broker pins as its internal ranges.
     let broker = doc_of(&docs, "Deployment", "broker").expect("broker");
@@ -2514,6 +2520,12 @@ fn quickstart_fake_llm_exists_only_in_demo_mode_and_the_demo_model_is_the_fakes(
     assert!(egress.contains("app: broker") && egress.contains("app: fake-llm") && egress.contains("port: 8080"), "{egress}");
     let coord = doc_of(&docs, "Deployment", "coordinator").expect("coordinator");
     assert!(coord.contains("name: KUBECLAW_MODEL\n          value: claude-3-5-sonnet-fake"), "{coord}");
+    // Only the broker reaches the model, and only on its port.
+    let ingress = doc_of(&docs, "NetworkPolicy", "quickstart-fake-llm-ingress").expect("fake-llm ingress policy");
+    assert!(ingress.contains("- Ingress") && !ingress.contains("- Egress"), "{ingress}");
+    assert!(ingress.contains("podSelector:\n    matchLabels:\n      app: fake-llm"), "{ingress}");
+    assert!(ingress.contains("- podSelector:\n        matchLabels:\n          app: broker") && ingress.matches("podSelector:").count() == 2, "{ingress}");
+    assert!(ingress.contains("port: 8080") && ingress.matches("port:").count() == 1, "{ingress}");
 
     let real = quickstart_render("real", true);
     assert!(!real.contains("fake-llm"), "fake-llm must not appear in real mode");

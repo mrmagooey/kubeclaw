@@ -28,7 +28,8 @@ echo "${*//$'\n'/ }" >>"$STUB/minikube.log"
 [ "${1:-}" = -p ] || { echo "stub minikube: no -p first: $*" >&2; exit 97; }
 shift 2
 case "${1:-}" in
-  profile) cat "$STUB/profiles" 2>/dev/null || echo '{"invalid":[],"valid":[]}' ;;
+  profile) if [ -f "$STUB/profile_fail" ]; then echo "minikube: exec: docker: boom" >&2; exit 1; fi
+           cat "$STUB/profiles" 2>/dev/null || echo '{"invalid":[],"valid":[]}' ;;
   start) echo '{"valid":[{"Name":"kubeclaw-quickstart"}]}' >"$STUB/profiles" ;;
   status) [ -f "$STUB/profiles" ] ;;
   image)
@@ -51,7 +52,12 @@ ctx="$2"; shift 2
 case "${1:-} ${2:-}" in
   "apply -f") n=$(ls "$STUB"/stdin.* 2>/dev/null | wc -l); cat >"$STUB/stdin.$n" ;;
   "apply -k") "$REAL_KUBECTL" kustomize "$3" >"$STUB/applied.yaml" ;;
-  "get secret") grep -qx "$3" "$STUB/secrets" 2>/dev/null ;;
+  "get secret")
+    if [ -f "$STUB/secret_get_error" ]; then echo 'Error from server (Forbidden): secrets "x" is forbidden: User cannot get resource' >&2; exit 1; fi
+    if ! grep -qx "$3" "$STUB/secrets" 2>/dev/null; then echo "Error from server (NotFound): secrets \"$3\" not found" >&2; exit 1; fi
+    case "$*" in *jsonpath*) if [ -f "$STUB/secret-$3-anthropic-api-key" ]; then base64 <"$STUB/secret-$3-anthropic-api-key" | tr -d '\n'; fi ;; esac ;;
+  "get pod") [ -f "$STUB/pod_exists" ] ;;
+  "logs qs-bootstrap") cat "$STUB/pod_logs" 2>/dev/null ;;
   "get configmap")
     case "$*" in
       *jsonpath*) cat "$STUB/mode_cm" 2>/dev/null ;;
@@ -62,19 +68,22 @@ case "${1:-} ${2:-}" in
     name="$4"; echo "$name" >>"$STUB/secrets"
     echo "apiVersion: v1"; echo "kind: Secret"; echo "metadata: {name: $name}"
     for a in "$@"; do case "$a" in --from-file=*) kp="${a#--from-file=}"; k="${kp%%=*}"; cat "${kp#*=}" >"$STUB/secret-$name-$k";; esac; done ;;
-  "run qs-bootstrap") cat >"$STUB/bootstrap.stdin"; [ -f "$STUB/no_cred" ] || { echo "Waiting for pod"; echo "CHANNEL_CREDENTIAL=$(cat "$STUB/cred")"; } ;;
-  "port-forward --address") echo $$ >>"$STUB/pf.pids"; echo "Forwarding from 127.0.0.1:41234 -> ${5#:}"; exec sleep 600 ;;
+  "run qs-bootstrap") cat >"$STUB/bootstrap.stdin"; [ -f "$STUB/no_cred" ] || { echo "Waiting for pod"; echo "CHANNEL_CREDENTIAL=$(cat "$STUB/cred")"; }
+                      [ -f "$STUB/boot_fail" ] && { echo "boom in a later step" >&2; exit 1; }; exit 0 ;;
+  "port-forward --address") [ -f "$STUB/pf_fail" ] && { echo "error: unable to forward port: pod not found" >&2; exit 1; }
+                            echo $$ >>"$STUB/pf.pids"; echo "Forwarding from 127.0.0.1:41234 -> ${5#:}"; exec sleep 600 ;;
 esac
 EOF
 cat >"$STUBS/docker" <<'EOF'
 #!/usr/bin/env bash
 echo "${*//$'\n'/ }" >>"$STUB/docker.log"
 case "${1:-}" in
-  info|buildx|start|rm) exit 0 ;;
+  start) [ -f "$STUB/docker_start_fail" ] && exit 1; exit 0 ;;
+  info|buildx|rm) exit 0 ;;
   image) grep -qx "$3" "$STUB/docker_images" 2>/dev/null ;;
   build) while [ $# -gt 0 ]; do [ "$1" = -t ] && echo "$2" >>"$STUB/docker_images"; shift; done ;;
   create) echo cid ;;
-  cp) printf 'KEYRING-SECRET-CONTENT' >"$3" ;;
+  cp) [ -f "$STUB/docker_cp_fail" ] && exit 1; printf 'KEYRING-SECRET-CONTENT' >"$3" ;;
 esac
 EOF
 cat >"$STUBS/curl" <<'EOF'
@@ -83,11 +92,16 @@ echo "$*" >>"$STUB/curl.log"
 case "$*" in
   *readyz*) printf '200' ;;
   *) cat >"$STUB/curl.stdin"
+     if [ -f "$STUB/curl.http_code" ]; then
+       # a non-2xx answer: the body, then (curl -w '\n%{http_code}') the status
+       printf 'adapter said: no\n'; printf '\n%s' "$(cat "$STUB/curl.http_code")"; exit 0
+     fi
      if [ -f "$STUB/curl.turn-error" ]; then
        printf 'data: {"done":true,"text":"Error { code: \\"turn_error\\", message: \\"boom\\" }"}\n\n'
      else
        printf 'event: typing\ndata: {"typing":true}\n\ndata: {"delta":"hel"}\n\ndata: {"done":true,"text":"reply: hello back"}\n\n'
-     fi ;;
+     fi
+     case "$*" in *http_code*) printf '\n200' ;; esac ;;
 esac
 EOF
 chmod +x "$STUBS"/*
@@ -103,6 +117,20 @@ scenario() {
   unset ANTHROPIC_API_KEY
 }
 PATH_ORIG="$PATH"
+
+# perm PATH: the octal permission bits (portable: no GNU-only `stat -c`).
+perm() { python3 -I -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$1"; }
+# wait_gone PIDFILE: every pid listed is gone within 10 s (bounded polling, no fixed sleeps).
+wait_gone() {
+  local i p alive
+  for i in $(seq 1 100); do
+    alive=0
+    for p in $(cat "$1" 2>/dev/null); do kill -0 "$p" 2>/dev/null && alive=1; done
+    [ "$alive" = 0 ] && return 0
+    sleep 0.1
+  done
+  return 1
+}
 
 # every logged argv of a tool is checked against a rule
 all_lines_match() { # all_lines_match FILE REGEX
@@ -145,8 +173,8 @@ scenario demo
 bash "$QS/up.sh" >"$STUB/out" 2>"$STUB/err"; rc=$?
 check "up.sh (demo) succeeds on a fresh host" "$rc"; [ "$rc" = 0 ] || sed 's/^/    /' "$STUB/err" | tail -15
 grep -q -- 'start --driver=docker --container-runtime=docker --cni=cilium --keep-context --cpus=4 --memory=8192' "$STUB/minikube.log"; check "the profile is created with docker driver, Cilium and the default 4 CPU / 8192 MiB" $?
-[ "$(stat -c %a "$KUBECLAW_QUICKSTART_HOME")" = 700 ]; check "the state dir is 0700" $?
-[ "$(stat -c %a "$KUBECLAW_QUICKSTART_HOME/admin-password")" = 600 ] && [ "$(stat -c %a "$KUBECLAW_QUICKSTART_HOME/channel-credential")" = 600 ]; check "the admin password and channel credential files are 0600" $?
+[ "$(perm "$KUBECLAW_QUICKSTART_HOME")" = 700 ]; check "the state dir is 0700" $?
+[ "$(perm "$KUBECLAW_QUICKSTART_HOME/admin-password")" = 600 ] && [ "$(perm "$KUBECLAW_QUICKSTART_HOME/channel-credential")" = 600 ]; check "the admin password and channel credential files are 0600" $?
 grep -qx 'profile=kubeclaw-quickstart' "$KUBECLAW_QUICKSTART_HOME/profile.marker"; check "up.sh writes the ownership marker for the profile it created" $?
 all_lines_match "$STUB/minikube.log" '^-p kubeclaw-quickstart '; check "every minikube call carries -p kubeclaw-quickstart" $?
 all_lines_match "$STUB/kubectl.log" '^(--context kubeclaw-quickstart |kustomize )'; check "every kubectl call carries --context kubeclaw-quickstart (kustomize renders offline)" $?
@@ -179,7 +207,12 @@ for doc in open(sys.argv[1]).read().split("\n---\n"):
 if bad:
     print("    not in kubeclaw:", ", ".join(bad)); sys.exit(1)
 PY
-grep -q 'delete pod qs-bootstrap' "$STUB/kubectl.log" && grep -q -- 'run qs-bootstrap --rm -i --restart=Never' "$STUB/kubectl.log"; check "the bootstrap pod is run with kubectl run --rm -i --restart=Never" $?
+grep -q 'delete pod qs-bootstrap' "$STUB/kubectl.log" && grep -q -- 'run qs-bootstrap -i --restart=Never' "$STUB/kubectl.log" && ! grep -q -- 'run qs-bootstrap.* --rm' "$STUB/kubectl.log"; check "the bootstrap pod is run with kubectl run -i --restart=Never, without --rm (its logs stay readable)" $?
+[ "$(grep -c 'delete pod qs-bootstrap' "$STUB/kubectl.log")" -ge 2 ]; check "  and it is deleted after the credential is stored" $?
+[ -f "$KUBECLAW_QUICKSTART_HOME/.kubeclaw-quickstart-state" ]; check "qs_state_init writes the purge sentinel" $?
+grep -q 'WARNING: DEMO MODE' "$STUB/err"; check "demo mode ends with a separate WARNING line on stderr" $?
+[ "$(tail -n1 "$STUB/err" | grep -c 'WARNING: DEMO MODE')" = 1 ]; check "  as the last line" $?
+! ls "$KUBECLAW_QUICKSTART_HOME"/tmp.* "$KUBECLAW_QUICKSTART_HOME"/kzcheck.* >/dev/null 2>&1; check "up.sh leaves no tmp or kzcheck directory in the state dir" $?
 grep -q 'kubeclaw.io/postgres-client=true,kubeclaw.io/admin-client=true' "$STUB/kubectl.log"; check "  with the postgres-client and admin-client labels" $?
 OV="$(grep -o -- '--overrides=.*' "$STUB/kubectl.log" | head -1 | sed 's/^--overrides=//')"
 printf '%s' "$OV" | python3 -I -c 'import json,sys; j=json.load(sys.stdin); c=j["spec"]["containers"][0]; assert c["securityContext"]["readOnlyRootFilesystem"]; assert c["resources"]["limits"]; assert c["env"][0]["valueFrom"]["secretKeyRef"]["key"]=="database-url"; assert c["imagePullPolicy"]=="IfNotPresent"'
@@ -229,7 +262,7 @@ APIKEY="sk-ant-REALKEY-0123456789"
 ANTHROPIC_API_KEY="$APIKEY" bash "$QS/up.sh" --model claude-test-model >"$STUB/out" 2>"$STUB/err"; rc=$?
 check "up.sh (real) succeeds" "$rc"; [ "$rc" = 0 ] || sed 's/^/    /' "$STUB/err" | tail -15
 K="$KUBECLAW_QUICKSTART_HOME/kustomize/kustomization.yaml"
-grep -q 'quickstart-real' "$K" && grep -q 'KUBECLAW_MODEL, value: claude-test-model' "$K" && ! grep -q 'quickstart-demo' "$K"; check "real mode: the real component and the KUBECLAW_MODEL patch" $?
+grep -q 'quickstart-real' "$K" && grep -q 'KUBECLAW_MODEL, value: "claude-test-model"' "$K" && ! grep -q 'quickstart-demo' "$K"; check "real mode: the real component and the KUBECLAW_MODEL patch" $?
 grep -A1 'name: KUBECLAW_MODEL' "$STUB/applied.yaml" | grep -q 'value: claude-test-model' && grep -q 'quickstart-broker-egress-https' "$STUB/applied.yaml" && ! grep -q 'REGISTRY/' "$STUB/applied.yaml"; check "  it renders with the model id and the HTTPS egress policy" $?
 [ "$(grep -c 'build ' "$STUB/docker.log")" = 4 ] && ! grep -q -- '--target fake-llm' "$STUB/docker.log"; check "  fake-llm is not built in real mode" $?
 [ "$(cat "$STUB/secret-broker-credentials-anthropic-api-key")" = "$APIKEY" ]; check "  the API key is written into broker-credentials key anthropic-api-key" $?
@@ -261,6 +294,7 @@ grep -q '^-p kubeclaw-quickstart delete$' "$STUB/minikube.log"; check "  with mi
 scenario owned2
 echo '{"valid":[{"Name":"kubeclaw-quickstart"}]}' >"$STUB/profiles"; mkdir -p "$KUBECLAW_QUICKSTART_HOME"; printf 'profile=kubeclaw-quickstart\n' >"$KUBECLAW_QUICKSTART_HOME/profile.marker"
 echo secret >"$KUBECLAW_QUICKSTART_HOME/admin-password"
+touch "$KUBECLAW_QUICKSTART_HOME/.kubeclaw-quickstart-state"
 bash "$QS/down.sh" >/dev/null 2>&1; rc=$?
 check "down.sh deletes a profile that carries the state-dir marker" "$rc"
 [ -e "$KUBECLAW_QUICKSTART_HOME/admin-password" ] && [ ! -e "$KUBECLAW_QUICKSTART_HOME/profile.marker" ]; check "  keeps the state dir (without the marker)" $?
@@ -270,6 +304,181 @@ scenario purge-guard
 mkdir -p "$T/purge-guard/other"; echo x >"$T/purge-guard/other/file"
 KUBECLAW_QUICKSTART_HOME="$T/purge-guard/other" bash "$QS/down.sh" --purge >/dev/null 2>&1; rc=$?
 [ "$rc" != 0 ] && [ -e "$T/purge-guard/other/file" ]; check "down.sh --purge refuses a directory that does not look like a state dir" $?
+
+# --purge guard: the sentinel, and the paths that are never removed
+scenario purge-sentinel
+mkdir -p "$KUBECLAW_QUICKSTART_HOME"; echo x >"$KUBECLAW_QUICKSTART_HOME/admin-password"
+bash "$QS/down.sh" --purge >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" != 0 ] && [ -e "$KUBECLAW_QUICKSTART_HOME/admin-password" ] && grep -q 'no .kubeclaw-quickstart-state' "$STUB/err"; check "down.sh --purge refuses a directory without the sentinel even if it holds an admin-password file" $?
+scenario purge-home
+mkdir -p "$HOME/sub"; touch "$HOME/.kubeclaw-quickstart-state"; echo keep >"$HOME/precious"
+for h in "$HOME" "$HOME/" "$HOME/." "$HOME/sub/.."; do
+  KUBECLAW_QUICKSTART_HOME="$h" bash "$QS/down.sh" --purge >/dev/null 2>"$STUB/err"; rc=$?
+  [ "$rc" != 0 ] && [ -e "$HOME/precious" ] && grep -q 'refusing' "$STUB/err"; check "down.sh --purge refuses \$HOME spelled '${h#"$HOME"}' even with a sentinel planted" $?
+done
+mkdir -p "$T/purge-home/parent/home"; touch "$T/purge-home/parent/.kubeclaw-quickstart-state"
+HOME="$T/purge-home/parent/home" KUBECLAW_QUICKSTART_HOME="$T/purge-home/parent/home/.." bash "$QS/down.sh" --purge >/dev/null 2>&1; rc=$?
+[ "$rc" != 0 ] && [ -d "$T/purge-home/parent/home" ]; check "down.sh --purge refuses a path with .. that resolves to a parent of \$HOME" $?
+KUBECLAW_QUICKSTART_HOME=/ bash "$QS/down.sh" --purge >/dev/null 2>&1; [ $? != 0 ]; check "down.sh --purge refuses /" $?
+scenario purge-order
+echo '{"valid":[{"Name":"kubeclaw-quickstart"}]}' >"$STUB/profiles"
+mkdir -p "$KUBECLAW_QUICKSTART_HOME"; printf 'profile=kubeclaw-quickstart\n' >"$KUBECLAW_QUICKSTART_HOME/profile.marker"
+bash "$QS/down.sh" --purge >/dev/null 2>&1; rc=$?
+[ "$rc" != 0 ] && ! grep -qs delete "$STUB/minikube.log" && [ -d "$KUBECLAW_QUICKSTART_HOME" ]; check "a refused --purge happens before the profile is deleted (nothing was changed)" $?
+
+# A: a failed `minikube profile list` is not "no profile"
+scenario profile-fail
+touch "$STUB/profile_fail"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && grep -q 'profile list failed' "$STUB/err"; check "up.sh dies when minikube profile list fails (no fail-open ownership)" $?
+! grep -qE '^-p kubeclaw-quickstart (start|delete|image load)' "$STUB/minikube.log" && ! grep -qs 'build ' "$STUB/docker.log"; check "  and creates, builds and deletes nothing" $?
+for sc in down status; do
+  bash "$QS/$sc.sh" >/dev/null 2>"$STUB/err"; rc=$?
+  [ "$rc" = 1 ] && grep -q 'profile list failed' "$STUB/err" && ! grep -q '^-p kubeclaw-quickstart delete' "$STUB/minikube.log"; check "$sc.sh dies on it too" $?
+done
+
+# F: only NotFound means a Secret is absent
+scenario secret-error
+touch "$STUB/secret_get_error"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && grep -q 'Forbidden' "$STUB/err" && grep -q 'could not check whether the Secret' "$STUB/err"; check "up.sh dies when 'get secret' fails with something other than NotFound" $?
+! grep -q 'create secret' "$STUB/kubectl.log"; check "  and generates no Secret over one that may exist" $?
+
+# E: the channel credential survives a failed bootstrap exit, and a lost attach stream
+scenario cred-fail
+touch "$STUB/boot_fail"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && [ "$(cat "$STUB/secret-quickstart-channel-credential-credential" 2>/dev/null)" = cafe0123456789abcdef ] && [ "$(cat "$KUBECLAW_QUICKSTART_HOME/channel-credential")" = cafe0123456789abcdef ]; check "a bootstrap pod that exits non-zero after minting the credential: the credential is stored (file and Secret) before up.sh dies" $?
+grep -q 'boom in a later step' "$STUB/err" && ! grep -q 'cafe0123456789abcdef' "$STUB/err"; check "  the failure is shown and the credential is not" $?
+[ "$(grep -c 'delete pod qs-bootstrap' "$STUB/kubectl.log")" -ge 2 ]; check "  the pod is deleted" $?
+scenario cred-logs
+touch "$STUB/no_cred" "$STUB/pod_exists"; echo 'CHANNEL_CREDENTIAL=beef0123456789' >"$STUB/pod_logs"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 0 ] && grep -q 'logs qs-bootstrap' "$STUB/kubectl.log" && [ "$(cat "$STUB/secret-quickstart-channel-credential-credential")" = beef0123456789 ]; check "when the attach output lacks the credential line the pod's logs are read" $?
+scenario cred-nopod
+touch "$STUB/no_cred"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && ! grep -q 'logs qs-bootstrap' "$STUB/kubectl.log" && grep -q 'neither in the cluster nor' "$STUB/err"; check "no credential, no pod, no stored one: up.sh says so (logs are read only when the pod exists)" $?
+
+# P: cleanup on every exit
+scenario keyring-fail
+touch "$STUB/docker_cp_fail"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && grep -q '^rm -f qs-keyring-' "$STUB/docker.log"; check "a failed keyring generation: the qs-keyring container is removed by the exit cleanup" $?
+! ls "$KUBECLAW_QUICKSTART_HOME"/tmp.* >/dev/null 2>&1; check "  and the tmp directory (with the keyring) is gone" $?
+
+# M: --model true is a string
+scenario model-true
+ANTHROPIC_API_KEY=k bash "$QS/up.sh" --model true >/dev/null 2>"$STUB/err"; rc=$?
+check "up.sh --model true succeeds" "$rc"
+grep -q 'KUBECLAW_MODEL, value: "true"' "$KUBECLAW_QUICKSTART_HOME/kustomize/kustomization.yaml" && grep -A1 'name: KUBECLAW_MODEL' "$STUB/applied.yaml" | grep -q 'value: "true"'; check "  the model id is quoted in the YAML and renders as the string \"true\"" $?
+
+# B + T: mode switch and credential change on a re-run
+scenario switch
+ANTHROPIC_API_KEY=key-one bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"; rc=$?
+check "mode switch: real run one succeeds" "$rc"
+! grep -q 'rollout restart' "$STUB/kubectl.log"; check "  a first run restarts no broker" $?
+echo real >"$STUB/mode_cm"; : >"$STUB/kubectl.log"; touch "$STUB/no_cred"
+ANTHROPIC_API_KEY=key-one bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"
+! grep -q 'rollout restart' "$STUB/kubectl.log"; check "  a re-run with the same key does not restart the broker" $?
+: >"$STUB/kubectl.log"
+ANTHROPIC_API_KEY=key-two bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"
+grep -q -- '^--context kubeclaw-quickstart -n kubeclaw rollout restart deployment/broker$' "$STUB/kubectl.log"; check "  a changed API key restarts deployment/broker (pinned context)" $?
+all_lines_match "$STUB/kubectl.log" '^(--context kubeclaw-quickstart |kustomize )'; check "  every kubectl call is still pinned" $?
+! grep -qE 'key-one|key-two' "$STUB/kubectl.log"; check "  the key is in no argv" $?
+: >"$STUB/kubectl.log"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+check "  switching real -> demo succeeds" "$rc"
+grep -q 'delete networkpolicy/quickstart-broker-egress-https --ignore-not-found' "$STUB/kubectl.log"; check "  real -> demo deletes the HTTPS egress policy before the apply" $?
+grep -q 'rollout restart deployment/broker' "$STUB/kubectl.log"; check "  and restarts the broker (its credential went away)" $?
+echo demo >"$STUB/mode_cm"; : >"$STUB/kubectl.log"
+ANTHROPIC_API_KEY=key-two bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"; rc=$?
+check "  switching demo -> real succeeds" "$rc"
+grep -q 'delete deployment/fake-llm service/fake-llm networkpolicy/quickstart-fake-llm-egress networkpolicy/quickstart-fake-llm-ingress networkpolicy/quickstart-broker-egress-fake-llm --ignore-not-found' "$STUB/kubectl.log"; check "  demo -> real deletes fake-llm, its Service and its three policies" $?
+ln1=$(grep -n 'delete deployment/fake-llm' "$STUB/kubectl.log" | head -1 | cut -d: -f1); ln2=$(grep -n 'apply -k' "$STUB/kubectl.log" | head -1 | cut -d: -f1)
+[ -n "$ln1" ] && [ -n "$ln2" ] && [ "$ln1" -lt "$ln2" ]; check "  and does it before the manifests are applied" $?
+all_lines_match "$STUB/kubectl.log" '^(--context kubeclaw-quickstart |kustomize )'; check "  every deletion is pinned to the context" $?
+
+# H: status.sh goes on when the port-forward fails
+scenario status-pf
+echo '{"valid":[{"Name":"kubeclaw-quickstart"}]}' >"$STUB/profiles"; mkdir -p "$KUBECLAW_QUICKSTART_HOME"; printf 'profile=kubeclaw-quickstart\n' >"$KUBECLAW_QUICKSTART_HOME/profile.marker"
+printf 'postgres 1 1\n' >"$STUB/deployments"; touch "$STUB/pf_fail"
+bash "$QS/status.sh" >"$STUB/out" 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && grep -q 'readyz: 000 (not ready)' "$STUB/out" && grep -q 'admin:' "$STUB/out" && grep -q 'ok    postgres' "$STUB/out"; check "status.sh reports and carries on (exit 1, full report) when the port-forward fails" $?
+grep -q 'unable to forward port' "$STUB/err"; check "  and keeps the port-forward's own error on stderr" $?
+
+# I + Q: chat.sh on a non-2xx answer; the text only on stdin
+scenario chat-http
+echo '{"valid":[{"Name":"kubeclaw-quickstart"}]}' >"$STUB/profiles"
+echo 503 >"$STUB/curl.http_code"
+bash "$QS/chat.sh" 'secret message text' >"$STUB/out" 2>"$STUB/err"; rc=$?
+[ "$rc" = 1 ] && [ ! -s "$STUB/out" ] && grep -q 'HTTP 503' "$STUB/err" && grep -q 'adapter said: no' "$STUB/err"; check "chat.sh shows the HTTP status and body of a non-2xx answer and exits 1" $?
+! grep -q -- '--fail' "$STUB/curl.log" && grep -q 'http_code' "$STUB/curl.log"; check "  curl runs without --fail-with-body and with -w %{http_code}" $?
+! grep -q 'secret message text' "$STUB/curl.log"; check "  the text is in no curl argv" $?
+grep -q 'sys.stdin.read()' "$QS/chat.sh" && ! grep -q '"text":sys.argv' "$QS/chat.sh"; check "  and chat.sh passes it to python on stdin (not argv)" $?
+
+# R: the content tag fails loudly outside a git checkout, and uses plain diff options
+NG="$T/notgit"; mkdir -p "$NG"
+( export KUBECLAW_QUICKSTART_REPO="$NG" KUBECLAW_QUICKSTART_HOME="$T/tagstate" HOME="$T/taghome"; source "$QS/lib.sh"; qs_content_tag release ) >/dev/null 2>"$T/tag.err"; rc=$?
+[ "$rc" != 0 ] && grep -q 'git rev-parse HEAD failed' "$T/tag.err"; check "qs_content_tag fails loudly when git rev-parse fails" $?
+grep -q 'git diff --no-ext-diff --no-color HEAD' "$QS/lib.sh"; check "qs_content_tag uses git diff --no-ext-diff --no-color HEAD" $?
+
+# G + E + R: the bootstrap script against a stub kubeclaw-admin and kubeclaw-store (host sh, no docker)
+BS="$T/bootstub"; mkdir -p "$BS/bin"
+cat >"$BS/bin/kubeclaw-store" <<'STUBEOF'
+#!/bin/sh
+cat >/dev/null
+echo "store $*" >>"$STUB/store.log"
+n=$(cat "$STUB/store.count" 2>/dev/null || echo 0); echo $((n+1)) >"$STUB/store.count"
+[ -f "$STUB/store_err" ] || exit 0
+if [ "$n" -lt "$(cat "$STUB/store_fail_times" 2>/dev/null || echo 99999)" ]; then cat "$STUB/store_err" >&2; exit 1; fi
+exit 0
+STUBEOF
+cat >"$BS/bin/kubeclaw-admin" <<'STUBEOF'
+#!/bin/sh
+echo "admin $*" >>"$STUB/admin.log"
+[ "$1" = --url ] && shift 2
+cmd="$1"
+if [ "$cmd" = login ]; then cat >/dev/null; echo tok; exit 0; fi
+case " $* " in
+  *" get "*)
+    if [ -f "$STUB/err_$cmd" ]; then cat "$STUB/err_$cmd" >&2; exit 1; fi
+    [ -f "$STUB/exists_$cmd" ] && exit 0
+    echo "not found: no such $cmd (not_found)" >&2; exit 1 ;;
+esac
+if [ "$cmd" = channel-instance ]; then cat "$STUB/cred"; exit 0; fi
+if [ "$cmd $2" = "user create" ] && [ -f "$STUB/fail_user_create" ]; then echo "user create exploded" >&2; exit 1; fi
+exit 0
+STUBEOF
+chmod +x "$BS/bin/kubeclaw-store" "$BS/bin/kubeclaw-admin"
+boot_stub() { # run the real script with the stubs: stdout -> $STUB/b.out, stderr -> $STUB/b.err
+  ( export PATH="$BS/bin:$PATH_ORIG" DATABASE_URL=postgres://x QS_WAIT_SECS="${QS_WAIT_SECS:-8}"; printf 'pw\n' | sh "$QS/quickstart-bootstrap.sh" >"$STUB/b.out" 2>"$STUB/b.err" )
+}
+scenario boot-present
+echo cafe0123456789abcdef >"$STUB/cred"
+for c in registry role; do touch "$STUB/exists_$c"; done
+boot_stub; rc=$?
+[ "$rc" = 0 ] && ! grep -q 'role put' "$STUB/admin.log" && ! grep -q 'registry put' "$STUB/admin.log"; check "bootstrap: an existing role and channel type are never re-put" $?
+[ "$(cat "$STUB/b.out")" = "CHANNEL_CREDENTIAL=cafe0123456789abcdef" ]; check "  the credential line is the only stdout" $?
+scenario boot-err
+echo cafe0123456789abcdef >"$STUB/cred"
+echo "401 Unauthorized: not authenticated: token missing, invalid or expired" >"$STUB/err_role"
+boot_stub; rc=$?
+[ "$rc" != 0 ] && ! grep -q 'role put' "$STUB/admin.log" && grep -q '401' "$STUB/b.err" && grep -q 'not guessing' "$STUB/b.err"; check "bootstrap: a non-404 failure of 'role get' stops the script instead of re-putting the role" $?
+[ ! -s "$STUB/b.out" ]; check "  with nothing on stdout" $?
+scenario boot-late
+echo cafe0123456789abcdef >"$STUB/cred"; touch "$STUB/fail_user_create"
+boot_stub; rc=$?
+[ "$rc" != 0 ] && grep -qx 'CHANNEL_CREDENTIAL=cafe0123456789abcdef' "$STUB/b.out" && grep -q 'user create exploded' "$STUB/b.err"; check "bootstrap: the credential is on stdout even though a LATER step (user create) failed" $?
+! grep -q 'cafe0123456789abcdef' "$STUB/b.err"; check "  and never on stderr" $?
+scenario boot-seed-final
+echo cafe0123456789abcdef >"$STUB/cred"; echo 'error: password authentication failed for user "kubeclaw"' >"$STUB/store_err"
+SECONDS=0; QS_WAIT_SECS=60 boot_stub; rc=$?
+[ "$rc" != 0 ] && [ "$(cat "$STUB/store.count")" = 1 ] && [ "$SECONDS" -lt 30 ] && grep -q 'password authentication failed' "$STUB/b.err" && grep -q 'not retrying' "$STUB/b.err"; check "bootstrap: a non-connection seed error stops at once with its message (one attempt)" $?
+scenario boot-seed-transient
+echo cafe0123456789abcdef >"$STUB/cred"; echo 'error communicating with database: Connection refused (os error 111)' >"$STUB/store_err"; echo 2 >"$STUB/store_fail_times"
+QS_WAIT_SECS=60 boot_stub; rc=$?
+[ "$rc" = 0 ] && [ "$(cat "$STUB/store.count")" = 3 ]; check "bootstrap: a connection error is retried until seed succeeds (3 attempts)" $?
 
 # ---------------------------------------------------------------- status.sh
 scenario status
@@ -285,7 +494,7 @@ all_lines_match "$STUB/kubectl.log" '^--context kubeclaw-quickstart '; check "  
 printf 'postgres 1 1\ncoordinator 1\n' >"$STUB/deployments"
 bash "$QS/status.sh" >"$STUB/out" 2>/dev/null; rc=$?
 [ "$rc" = 1 ] && grep -q 'DOWN  coordinator' "$STUB/out"; check "status.sh exits 1 and names a Deployment that is not ready" $?
-sleep 0.3; for p in $(cat "$STUB/pf.pids"); do ! kill -0 "$p" 2>/dev/null; done; check "  and its port-forward is stopped" $?
+wait_gone "$STUB/pf.pids"; check "  and its port-forward is stopped" $?
 
 # ---------------------------------------------------------------- chat.sh
 scenario chat
@@ -297,7 +506,7 @@ grep -q -- '--address 127.0.0.1 svc/channel-http :8081' "$STUB/kubectl.log"; che
 grep -q 'http://127.0.0.1:41234/message' "$STUB/curl.log"; check "  it posts to /message on the forwarded 127.0.0.1 port" $?
 python3 -I -c 'import json,sys; j=json.load(open(sys.argv[1])); assert j["user"]=="me" and j["conversation"]=="me" and j["text"]=="hello \"quoted\" there" and j["idempotency_key"]' "$STUB/curl.stdin"; check "  the body carries user/conversation me, the text and an idempotency key (on stdin)" $?
 ! grep -q 'quoted' "$STUB/curl.log"; check "  the message text is in no curl argv" $?
-sleep 0.3; for p in $(cat "$STUB/pf.pids"); do ! kill -0 "$p" 2>/dev/null; done; check "chat.sh kills its port-forward on exit" $?
+wait_gone "$STUB/pf.pids"; check "chat.sh kills its port-forward on exit" $?
 all_lines_match "$STUB/kubectl.log" '^--context kubeclaw-quickstart '; check "  chat.sh's kubectl calls are pinned to the context" $?
 : >"$STUB/pf.pids"
 touch "$STUB/curl.turn-error"
@@ -306,19 +515,20 @@ rm -f "$STUB/curl.turn-error"
 [ "$rc" = 1 ] && [ ! -s "$STUB/out" ] && grep -q 'the turn failed' "$STUB/err"; check "chat.sh exits 1 and prints to stderr when the turn failed" $?
 printf 'first\n\nsecond\nexit\n' | bash "$QS/chat.sh" >"$STUB/out" 2>/dev/null; rc=$?
 [ "$rc" = 0 ] && [ "$(grep -c '^reply: hello back$' "$STUB/out")" = 2 ]; check "chat.sh with no argument loops over lines (two messages, empty line skipped, exit ends)" $?
-sleep 0.3; for p in $(cat "$STUB/pf.pids"); do ! kill -0 "$p" 2>/dev/null; done; check "  the interactive loop also kills its port-forward" $?
+wait_gone "$STUB/pf.pids"; check "  the interactive loop also kills its port-forward" $?
 : >"$STUB/pf.pids"
 bash "$QS/chat.sh" a b >/dev/null 2>&1; [ $? = 2 ]; check "chat.sh refuses more than one argument" $?
 # killed mid-run: the trap still stops the port-forward
 cat >"$STUBS/curl" <<'EOF'
 #!/usr/bin/env bash
-sleep 30
+echo $$ >>"$STUB/curl.pids"
+exec sleep 30
 EOF
 bash "$QS/chat.sh" slow >/dev/null 2>&1 & cpid=$!
-for _ in $(seq 1 50); do [ -s "$STUB/pf.pids" ] && break; sleep 0.1; done
-kill -TERM "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null; sleep 0.5
-for p in $(cat "$STUB/pf.pids"); do ! kill -0 "$p" 2>/dev/null; done; check "chat.sh killed by SIGTERM still stops its port-forward" $?
-pkill -f 'sleep 30' 2>/dev/null || true
+for _ in $(seq 1 100); do [ -s "$STUB/curl.pids" ] && break; sleep 0.1; done
+kill -TERM "$cpid" 2>/dev/null; wait "$cpid" 2>/dev/null
+wait_gone "$STUB/pf.pids"; check "chat.sh killed by SIGTERM still stops its port-forward" $?
+for p in $(cat "$STUB/curl.pids" 2>/dev/null); do kill "$p" 2>/dev/null || true; done
 
 # ---------------------------------------------------------------- syntax
 for f in "$QS"/*.sh "$SCRIPT_DIR/quickstart_test.sh"; do bash -n "$f"; check "bash -n $(basename "$f")" $?; done
