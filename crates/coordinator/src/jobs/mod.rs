@@ -280,6 +280,10 @@ pub struct ManagedPvc {
     pub owned: bool,
     /// A deletion timestamp is set.
     pub deleting: bool,
+    /// The `kubeclaw.io/volume-class` label (the class the PVC was created for), when present.
+    pub class: Option<String>,
+    /// The storage request (`spec.resources.requests.storage`, e.g. `512Mi`), when present.
+    pub size: Option<String>,
 }
 
 pub(crate) const VOLUMES_NOT_AVAILABLE: &str = "managed volumes are not available";

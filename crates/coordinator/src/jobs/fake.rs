@@ -134,6 +134,8 @@ pub struct FakePvc {
     /// Has ownerReferences.
     pub owned: bool,
     pub deleting: bool,
+    /// The storage request as Kubernetes spells it (`512Mi`).
+    pub size: Option<String>,
 }
 
 /// What the fake recorded of one call that carried mounts (V12).
@@ -157,6 +159,7 @@ struct Vols {
     unavailable: bool,
     fail_delete: bool,
     fail_create: bool,
+    fail_list: bool,
     creates: usize,
     deletes: Vec<String>,
     jobs: Vec<RecordedMounts>,
@@ -346,6 +349,10 @@ impl FakeJobRunner {
     /// `volume_delete` fails (after its guards) while set.
     pub fn set_volume_delete_fails(&self, fail: bool) {
         self.vols.lock().unwrap().fail_delete = fail;
+    }
+    /// `volumes` (the PVC listing) fails while set.
+    pub fn set_volume_list_fails(&self, fail: bool) {
+        self.vols.lock().unwrap().fail_list = fail;
     }
     /// `volume_create` fails while set.
     pub fn set_volume_create_fails(&self, fail: bool) {
@@ -766,7 +773,7 @@ impl JobRunner for FakeJobRunner {
         v.creates += 1;
         v.pvcs.insert(
             spec.pvc_name.clone(),
-            FakePvc { labels, access_modes: vec!["ReadWriteOnce".into()], created: chrono::Utc::now(), owned: false, deleting: false },
+            FakePvc { labels, access_modes: vec!["ReadWriteOnce".into()], created: chrono::Utc::now(), owned: false, deleting: false, size: Some(format!("{}Mi", spec.size_mib)) },
         );
         Ok(())
     }
@@ -788,6 +795,7 @@ impl JobRunner for FakeJobRunner {
 
     async fn volumes(&self) -> anyhow::Result<Vec<ManagedPvc>> {
         let v = self.vols.lock().unwrap();
+        anyhow::ensure!(!v.fail_list, "FakeJobRunner: volumes is scripted to fail");
         Ok(v.pvcs
             .iter()
             .filter(|(_, p)| p.labels.get(crate::jobs::VOLUME_LABEL).map(String::as_str) == Some("true"))
@@ -797,6 +805,8 @@ impl JobRunner for FakeJobRunner {
                 created: p.created,
                 owned: p.owned,
                 deleting: p.deleting,
+                class: p.labels.get(crate::jobs::VOLUME_CLASS_LABEL).cloned(),
+                size: p.size.clone(),
             })
             .collect())
     }

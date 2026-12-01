@@ -24,6 +24,14 @@ pub(super) fn managed_pvc_of(p: &PersistentVolumeClaim) -> crate::jobs::ManagedP
         created: p.metadata.creation_timestamp.as_ref().map_or_else(chrono::Utc::now, |t| t.0),
         owned: p.metadata.owner_references.as_ref().is_some_and(|o| !o.is_empty()),
         deleting: p.metadata.deletion_timestamp.is_some(),
+        class: p.metadata.labels.as_ref().and_then(|l| l.get(crate::jobs::VOLUME_CLASS_LABEL)).cloned(),
+        size: p
+            .spec
+            .as_ref()
+            .and_then(|s| s.resources.as_ref())
+            .and_then(|r| r.requests.as_ref())
+            .and_then(|r| r.get("storage"))
+            .map(|q| q.0.clone()),
     }
 }
 
@@ -178,6 +186,18 @@ mod volume_tests {
 
     fn pvc_json(name: &str, labels: Value) -> Value {
         json!({"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "labels": labels, "creationTimestamp": "2026-11-26T10:00:00Z"}, "spec": {"accessModes": ["ReadWriteOnce"]}})
+    }
+
+    #[test]
+    fn a_listed_pvc_carries_its_class_label_and_storage_request() {
+        let id = vid(0x1234).to_string();
+        let mut j = pvc_json("kc-vol-000000001234", json!({"kubeclaw.io/volume": "true", "kubeclaw.io/volume-id": id, "kubeclaw.io/volume-class": "scratch"}));
+        j["spec"]["resources"] = json!({"requests": {"storage": "512Mi"}});
+        let p = managed_pvc_of(&serde_json::from_value(j).unwrap());
+        assert_eq!((p.class.as_deref(), p.size.as_deref()), (Some("scratch"), Some("512Mi")));
+        // Neither is required: a claim without the label or the request lists as `None`.
+        let bare = managed_pvc_of(&serde_json::from_value(pvc_json("kc-vol-x", json!({"kubeclaw.io/volume": "true"}))).unwrap());
+        assert_eq!((bare.class, bare.size), (None, None));
     }
 
     #[tokio::test]

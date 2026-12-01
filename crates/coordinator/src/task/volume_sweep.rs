@@ -107,6 +107,53 @@ fn note<T>(what: &str, r: anyhow::Result<T>) -> Option<T> {
     }
 }
 
+/// The orphan predicate (spec 9.2), shared by sweep step (d), `GET /admin/volumes/orphans` and the release guard: the PVCs are listed
+/// BEFORE the rows are read (a row is inserted before its PVC, so a PVC of the earlier listing whose id is missing from the later read
+/// really has no row), then filtered: it has a volume id, is not deleting, not owned, no row has that id, no deployment class claims its
+/// name, its name is the one the id derives (a label naming another volume is not ours) and it is at least `ORPHAN_AGE` old.
+/// Oldest first. A listing error or timeout is an error (callers must not treat it as "no orphans").
+pub(crate) async fn orphans(
+    pool: &sqlx::PgPool,
+    jobs: &dyn crate::jobs::JobRunner,
+) -> anyhow::Result<Vec<crate::jobs::ManagedPvc>> {
+    let listed = tokio::time::timeout(K8S_CALL, jobs.volumes())
+        .await
+        .map_err(|_| anyhow::anyhow!("listing the managed volume PVCs timed out"))??;
+    let ids: HashSet<_> = store::all_ids(pool).await?.into_iter().collect();
+    let claims: HashSet<_> = store::class_claims(pool).await?.into_iter().collect();
+    let min_age =
+        chrono::Duration::from_std(ORPHAN_AGE).unwrap_or_else(|_| chrono::Duration::minutes(10));
+    let now = chrono::Utc::now();
+    let mut found: Vec<_> = listed
+        .into_iter()
+        .filter(|pvc| {
+            pvc.volume_id.is_some_and(|id| {
+                !pvc.deleting
+                    && !pvc.owned
+                    && !ids.contains(&id)
+                    && !claims.contains(&pvc.name)
+                    && pvc.name == crate::jobs::volume_pvc_name(id)
+                    && now - pvc.created >= min_age
+            })
+        })
+        .collect();
+    found.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.name.cmp(&b.name)));
+    Ok(found)
+}
+
+/// When this process last logged that the sweep is held (the log is at most every 10 minutes).
+static HELD_LOGGED: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+const HELD_LOG_EVERY: Duration = Duration::from_secs(10 * 60);
+
+fn warn_held() {
+    let mut last = HELD_LOGGED.lock().unwrap_or_else(|p| p.into_inner());
+    if last.is_some_and(|t| t.elapsed() < HELD_LOG_EVERY) {
+        return;
+    }
+    *last = Some(std::time::Instant::now());
+    tracing::warn!("orphan PVC deletion is held after a restore; list candidates with 'kubeclaw-admin volume orphans list'");
+}
+
 /// One unguarded sweep (tests call it directly). Every step logs and continues, each bounded by its own timeout and row cap, and the
 /// per-row Kubernetes work of a step runs a few rows at a time.
 pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepReport> {
@@ -210,39 +257,29 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
         .await;
     }
 
-    // (d) Orphans. The PVCs are listed BEFORE the rows are read: a row is inserted before its PVC, so a PVC of the earlier listing whose
-    // id is missing from the later read really has no row.
+    // (d) Orphans, unless held after a restore (spec 9.3). A hold read that fails counts as held: the step fails closed.
     if k8s_ok {
-        bounded("orphans", async {
-            let listed = match tokio::time::timeout(K8S_CALL, jobs.volumes()).await {
-                Ok(Ok(v)) => v,
-                Ok(Err(e)) => {
-                    tracing::warn!(error = ?e, "listing the managed volume PVCs failed; the orphan check is skipped this sweep");
-                    return;
-                }
-                Err(_) => {
-                    tracing::warn!("listing the managed volume PVCs timed out; the orphan check is skipped this sweep");
+        let held = match store::restore_hold(pool).await {
+            Ok(None) => false,
+            Ok(Some(_)) => true,
+            Err(e) => {
+                tracing::warn!(error = ?e, "reading the restore hold failed; orphan PVC deletion is held this sweep");
+                true
+            }
+        };
+        volume::set_orphan_sweep_held(held);
+        if held {
+            warn_held();
+        }
+        if !held {
+            bounded("orphans", async {
+            let candidates = match orphans(pool, jobs).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(error = ?e, "the orphan managed volume check failed; it is skipped this sweep");
                     return;
                 }
             };
-            let ids: Option<HashSet<_>> = note("ids", store::all_ids(pool).await).map(|v| v.into_iter().collect());
-            let claims: Option<HashSet<_>> = note("claims", store::class_claims(pool).await).map(|v| v.into_iter().collect());
-            let (Some(ids), Some(claims)) = (ids, claims) else { return };
-            let min_age = chrono::Duration::from_std(ORPHAN_AGE).unwrap_or_else(|_| chrono::Duration::minutes(10));
-            let candidates: Vec<_> = listed
-                .into_iter()
-                .filter(|pvc| {
-                    // The name must be the one the id derives (a label naming another volume is not ours), and nothing may account for it.
-                    pvc.volume_id.is_some_and(|id| {
-                        !pvc.deleting
-                            && !pvc.owned
-                            && !ids.contains(&id)
-                            && !claims.contains(&pvc.name)
-                            && pvc.name == crate::jobs::volume_pvc_name(id)
-                            && chrono::Utc::now() - pvc.created >= min_age
-                    })
-                })
-                .collect();
             futures::stream::iter(candidates)
                 .for_each_concurrent(CONCURRENCY, |pvc| async move {
                     // Counted only when the PVC was there to delete (a concurrent sweep may have removed it).
@@ -273,8 +310,11 @@ pub async fn sweep_once(deps: &Arc<TurnDeps>) -> anyhow::Result<VolumeSweepRepor
                     }
                 })
                 .await;
-        })
-        .await;
+            })
+            .await;
+        }
+    } else {
+        volume::set_orphan_sweep_held(false);
     }
 
     // The gauge again, best effort: the steps above moved rows.

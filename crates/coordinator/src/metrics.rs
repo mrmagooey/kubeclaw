@@ -77,6 +77,7 @@ mod tests {
             ("kubeclaw_volume_busy_total", "counter"),
             ("kubeclaw_volume_delete_failures_total", "counter"),
             ("kubeclaw_volume_active", "gauge"),
+            ("kubeclaw_volume_orphan_sweep_held", "gauge"),
             ("kubeclaw_activity_events_total", "counter"),
             ("kubeclaw_activity_entries_over_cap_total", "counter"),
             ("kubeclaw_tool_output_rule_hits_total", "counter"),
