@@ -66,12 +66,14 @@ qs_docker_ok
 qs_check_kustomize_replacements
 
 TMP=""
+KR=""   # the throwaway keyring container, while it exists
 cleanup() {
   qs_pf_stop
+  if [ -n "$KR" ]; then docker rm -f "$KR" >/dev/null 2>&1 || true; fi
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 TMP="$(mktemp -d "$QS_STATE/tmp.XXXXXX")"
 
 # ---- 2. the profile ----
@@ -147,7 +149,14 @@ apply_secret() {
   local name="$1"; shift
   kcn create secret generic "$name" "$@" --dry-run=client -o yaml | kc apply -f -
 }
-secret_exists() { kcn get secret "$1" >/dev/null 2>&1; }
+# secret_exists NAME: 0 present, 1 absent. Only a NotFound answer means absent; any other failure (RBAC, a stopped API server, a
+# network error) dies, because "absent" makes the caller generate and apply a NEW value over a Secret that may well exist.
+secret_exists() {
+  local out
+  if out="$(kcn get secret "$1" 2>&1)"; then return 0; fi
+  case "$out" in *'(NotFound)'*) return 1 ;; esac
+  qs_die "could not check whether the Secret $1 exists: $out"
+}
 
 qs_log "namespace $QS_NS"
 kc create namespace "$QS_NS" --dry-run=client -o yaml | kc apply -f -
@@ -171,28 +180,43 @@ if secret_exists broker-signing-key; then
   qs_log "Secret broker-signing-key exists (kept)"
 else
   qs_log "generating the broker keyring from the broker image"
-  kr="qs-keyring-$$"
-  docker create --name "$kr" "$IMG_BROKER" init-keyring /tmp/keyring.json >/dev/null
-  if ! docker start -a "$kr" >/dev/null || ! docker cp "$kr:/tmp/keyring.json" "$TMP/keyring.json"; then
-    docker rm -f "$kr" >/dev/null 2>&1 || true
+  KR="qs-keyring-$$"   # removed by cleanup on every exit path
+  docker create --name "$KR" "$IMG_BROKER" init-keyring /tmp/keyring.json >/dev/null
+  if ! docker start -a "$KR" >/dev/null || ! docker cp "$KR:/tmp/keyring.json" "$TMP/keyring.json"; then
     qs_die "generating the keyring failed"
   fi
-  docker rm -f "$kr" >/dev/null 2>&1 || true
+  docker rm -f "$KR" >/dev/null 2>&1 || true
+  KR=""
   chmod 600 "$TMP/keyring.json"
   apply_secret broker-signing-key --from-file=keyring.json="$TMP/keyring.json"
   rm -f "$TMP/keyring.json"
 fi
 
 # The base mounts broker-credentials unconditionally: an empty Secret in demo mode, the API key in real mode.
+# When the content CHANGES on a re-run (a new key, or demo <-> real) the broker pod still holds the old value, so it is restarted
+# once the manifests are applied (section 6). The comparison is on base64 text held in shell variables, never in an argv.
+BROKER_RESTART=0
+OLD_KEY_B64=""
+if secret_exists broker-credentials; then
+  OLD_KEY_B64="$(kcn get secret broker-credentials -o jsonpath='{.data.anthropic-api-key}')" \
+    || qs_die "could not read the Secret broker-credentials"
+  BROKER_SECRET_EXISTED=1
+else
+  BROKER_SECRET_EXISTED=0
+fi
 if [ "$MODE" = real ]; then
   qs_log "creating Secret broker-credentials (the API key from the environment)"
   printf '%s' "$ANTHROPIC_API_KEY" >"$TMP/anthropic-api-key"
+  NEW_KEY_B64="$(base64 <"$TMP/anthropic-api-key" | tr -d '\n')"
   apply_secret broker-credentials --from-file=anthropic-api-key="$TMP/anthropic-api-key"
   rm -f "$TMP/anthropic-api-key"
 else
   qs_log "creating an empty Secret broker-credentials (demo mode has no credential)"
+  NEW_KEY_B64=""
   apply_secret broker-credentials
 fi
+if [ "$BROKER_SECRET_EXISTED" = 1 ] && [ "$OLD_KEY_B64" != "$NEW_KEY_B64" ]; then BROKER_RESTART=1; fi
+unset OLD_KEY_B64 NEW_KEY_B64
 
 # The admin password: random, kept in the state dir (0600), printed only by status.sh --show-admin-password.
 ADMIN_PW_FILE="$QS_STATE/admin-password"
@@ -200,7 +224,6 @@ if [ ! -s "$ADMIN_PW_FILE" ]; then
   qs_rand_hex 24 >"$ADMIN_PW_FILE"
   chmod 600 "$ADMIN_PW_FILE"
 fi
-printf '%s\n' "$MODE" >"$QS_MODE_FILE"
 
 # ---- 6. the generated kustomization ----
 KDIR="$QS_STATE/kustomize"
@@ -210,6 +233,7 @@ relpath() { # relpath TARGET FROM: kustomize rejects an absolute directory in re
   if command -v realpath >/dev/null 2>&1 && realpath --relative-to=/ / >/dev/null 2>&1; then
     realpath --relative-to="$2" "$1"
   else
+    qs_require python3
     python3 -I -c 'import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))' "$1" "$2"
   fi
 }
@@ -234,13 +258,35 @@ COMP_REL="$(relpath "$QS_REPO_ROOT/deploy/components/quickstart-$MODE" "$KDIR")"
   if [ "$MODE" = real ]; then
     printf 'patches:\n  - patch: |-\n      apiVersion: apps/v1\n      kind: Deployment\n      metadata: {name: coordinator}\n'
     printf '      spec:\n        template:\n          spec:\n            containers:\n              - name: coordinator\n'
-    printf '                env:\n                  - {name: KUBECLAW_MODEL, value: %s}\n' "$MODEL"
+    printf '                env:\n                  - {name: KUBECLAW_MODEL, value: "%s"}\n' "$MODEL"
   fi
 } >"$KDIR/kustomization.yaml"
 chmod 600 "$KDIR/kustomization.yaml"
 
+# A MODE SWITCH leaves the other mode's objects behind (apply does not prune): demo -> real would keep fake-llm and its policies
+# running, real -> demo the HTTPS egress policy. The previous mode's objects are deleted by name (pinned context) before the apply.
+# `down.sh` removes everything; this only handles a switch on the running cluster.
+PREV_MODE="$(qs_mode)"
+if [ "$PREV_MODE" != "$MODE" ]; then
+  case "$PREV_MODE" in
+    demo)
+      qs_log "mode switch demo -> $MODE: removing the demo model (fake-llm) and its policies"
+      kcn delete deployment/fake-llm service/fake-llm networkpolicy/quickstart-fake-llm-egress networkpolicy/quickstart-fake-llm-ingress \
+        networkpolicy/quickstart-broker-egress-fake-llm --ignore-not-found >/dev/null ;;
+    real)
+      qs_log "mode switch real -> $MODE: removing the HTTPS egress policy"
+      kcn delete networkpolicy/quickstart-broker-egress-https --ignore-not-found >/dev/null ;;
+    *) : ;;   # unknown or first run: nothing of a previous mode to remove
+  esac
+fi
+
 qs_log "applying the manifests ($MODE mode)"
 kc apply -k "$KDIR"
+printf '%s\n' "$MODE" >"$QS_MODE_FILE"
+if [ "$BROKER_RESTART" = 1 ]; then
+  qs_log "broker-credentials changed: restarting deployment/broker"
+  kcn rollout restart deployment/broker
+fi
 
 # ---- 7. wait for the platform ----
 for d in postgres broker coordinator; do
@@ -269,23 +315,42 @@ qs_log "running the bootstrap pod (admin account, channel, user)"
 kcn delete pod qs-bootstrap --ignore-not-found >/dev/null
 BOOT_OUT="$TMP/bootstrap.out"
 BOOT_ERR="$TMP/bootstrap.err"
-if ! kcn run qs-bootstrap --rm -i --restart=Never --pod-running-timeout=5m \
-      --labels=kubeclaw.io/postgres-client=true,kubeclaw.io/admin-client=true \
-      --image="$IMG_OPERATOR" --image-pull-policy=IfNotPresent --overrides="$OVERRIDES" \
-      <"$ADMIN_PW_FILE" >"$BOOT_OUT" 2>"$BOOT_ERR"; then
-  cat "$BOOT_ERR" >&2
-  qs_die "the bootstrap pod failed (above). If the admin password in $ADMIN_PW_FILE does not match an existing admin, run down.sh --purge and up.sh again."
-fi
-grep -v 'try pressing enter' "$BOOT_ERR" >&2 || true
+BOOT_LOGS="$TMP/bootstrap.logs"
+# No --rm: the pod outlives the attach, so its logs can still be read when the attach stream lost the credential line. The pod is
+# deleted below, after the credential is safe.
+BOOT_RC=0
+kcn run qs-bootstrap -i --restart=Never --pod-running-timeout=5m \
+  --labels=kubeclaw.io/postgres-client=true,kubeclaw.io/admin-client=true \
+  --image="$IMG_OPERATOR" --image-pull-policy=IfNotPresent --overrides="$OVERRIDES" \
+  <"$ADMIN_PW_FILE" >"$BOOT_OUT" 2>"$BOOT_ERR" || BOOT_RC=$?
 # kubectl attach may interleave its own messages with the stream: the credential line is found by its prefix only.
-CRED="$(tr -d '\r' <"$BOOT_OUT" | sed -n 's/^CHANNEL_CREDENTIAL=\([0-9a-f][0-9a-f]*\)$/\1/p' | head -n1)"
+parse_cred() { tr -d '\r' <"$1" | sed -n 's/^CHANNEL_CREDENTIAL=\([0-9a-f][0-9a-f]*\)$/\1/p' | head -n1; }
+CRED="$(parse_cred "$BOOT_OUT")"
+if [ -z "$CRED" ] && kcn get pod qs-bootstrap -o name >/dev/null 2>&1; then
+  kcn logs qs-bootstrap >"$BOOT_LOGS" 2>/dev/null || : >"$BOOT_LOGS"
+  CRED="$(parse_cred "$BOOT_LOGS")"
+fi
 CRED_FILE="$QS_STATE/channel-credential"
+# The credential is shown ONCE, at creation: store it BEFORE anything is done about a failed exit status. The bootstrap prints it as
+# soon as the instance is created, so a later failing step still leaves it here.
+STORED_NEW=0
 if [ -n "$CRED" ]; then
   printf '%s' "$CRED" >"$CRED_FILE"
   chmod 600 "$CRED_FILE"
   unset CRED
   qs_log "storing the channel credential"
   apply_secret quickstart-channel-credential --from-file=credential="$CRED_FILE"
+  STORED_NEW=1
+fi
+if [ "$BOOT_RC" -ne 0 ]; then
+  grep -v 'try pressing enter' "$BOOT_ERR" | grep -v '^CHANNEL_CREDENTIAL=' >&2 || true
+  if [ -s "$BOOT_LOGS" ]; then grep -v '^CHANNEL_CREDENTIAL=' "$BOOT_LOGS" >&2 || true; fi
+  kcn delete pod qs-bootstrap --ignore-not-found >/dev/null 2>&1 || true
+  qs_die "the bootstrap pod failed (above; a minted channel credential was stored first, so run up.sh again). If the admin password in $ADMIN_PW_FILE does not match an existing admin, run down.sh --purge and up.sh again."
+fi
+grep -v 'try pressing enter' "$BOOT_ERR" >&2 || true
+kcn delete pod qs-bootstrap --ignore-not-found >/dev/null
+if [ "$STORED_NEW" = 1 ]; then
   # Skip the kubelet's mount back-off: the pod waited in ContainerCreating for this Secret.
   kcn delete pod -l app=channel-http --ignore-not-found >/dev/null
 elif secret_exists quickstart-channel-credential; then
@@ -295,9 +360,8 @@ elif [ -s "$CRED_FILE" ]; then
   apply_secret quickstart-channel-credential --from-file=credential="$CRED_FILE"
   kcn delete pod -l app=channel-http --ignore-not-found >/dev/null
 else
-  qs_die "the channel instance exists but its credential is neither in the cluster nor in $CRED_FILE (it is shown once, at creation); run down.sh --purge and up.sh again"
+  qs_die "the channel instance exists but its credential is neither in the cluster nor in $CRED_FILE (it is shown once, at creation); the channel quick start cannot recover it: run down.sh --purge and up.sh again"
 fi
-
 qs_log "waiting for deployment/channel-http"
 kcn rollout status deployment/channel-http --timeout=600s
 
@@ -318,3 +382,6 @@ kubeclaw quick start is up (profile $QS_PROFILE, namespace $QS_NS, images $TAG).
   status: $QS_LIB_DIR/status.sh            (--show-admin-password prints the admin password)
   remove: $QS_LIB_DIR/down.sh              (--purge also removes $QS_STATE)
 EOF
+if [ "$MODE" = demo ]; then
+  qs_warn "DEMO MODE: replies come from an in-cluster FAKE model that echoes your message, not from an AI assistant. Set ANTHROPIC_API_KEY and --model for a real one."
+fi

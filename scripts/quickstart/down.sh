@@ -21,6 +21,24 @@ esac
 [ $# -le 1 ] || { echo "down.sh: too many arguments" >&2; exit 2; }
 qs_require minikube kubectl
 
+# --purge is validated BEFORE anything is deleted, so a refused purge leaves the profile alone too. The directory is canonicalised
+# (symlinks, `.`, `..` resolved) and must hold the sentinel file qs_state_init writes; `/`, $HOME and any ancestor of $HOME are
+# refused even if a sentinel were planted there.
+PURGE_DIR=""
+if [ "$PURGE" = 1 ]; then
+  PURGE_DIR="$(cd "$QS_STATE" 2>/dev/null && pwd -P)" || PURGE_DIR=""
+  HOME_REAL="$(cd "${HOME:-/nonexistent}" 2>/dev/null && pwd -P)" || HOME_REAL=""
+  case "$PURGE_DIR" in
+    '') if [ -e "$QS_STATE" ]; then qs_die "refusing to purge '$QS_STATE': it is not a directory"; fi ;;
+    /) qs_die "refusing to purge '/'" ;;
+    *)
+      if [ "$PURGE_DIR" = "$HOME_REAL" ] || { [ -n "$HOME_REAL" ] && case "$HOME_REAL/" in "$PURGE_DIR"/*) true ;; *) false ;; esac; }; then
+        qs_die "refusing to purge '$QS_STATE' (resolves to $PURGE_DIR, your home directory or one of its parents)"
+      fi
+      [ -f "$PURGE_DIR/$QS_SENTINEL_NAME" ] || qs_die "refusing to purge '$QS_STATE': it has no $QS_SENTINEL_NAME file, so the quick start did not create it (a state dir from before that file existed: delete it yourself)" ;;
+  esac
+fi
+
 if qs_profile_exists; then
   qs_profile_owned || qs_refuse_foreign_profile
   qs_log "deleting the minikube profile $QS_PROFILE"
@@ -30,15 +48,7 @@ else
   qs_log "no minikube profile $QS_PROFILE; nothing to delete"
 fi
 
-if [ "$PURGE" = 1 ]; then
-  # Never rm -rf an arbitrary directory: refuse the obvious mistakes, and require the dir to look like ours.
-  case "$QS_STATE" in ''|/|"$HOME"|"$HOME"/) qs_die "refusing to purge '$QS_STATE'" ;; esac
-  if [ -d "$QS_STATE" ]; then
-    if [ -e "$QS_STATE/admin-password" ] || [ -e "$QS_STATE/kustomize" ] || [ -e "$QS_STATE/mode" ] || [ -e "$QS_STATE/channel-credential" ] || [ -z "$(ls -A "$QS_STATE")" ]; then
-      qs_log "removing the state dir $QS_STATE"
-      rm -rf "$QS_STATE"
-    else
-      qs_die "$QS_STATE does not look like a quick start state dir; not removing it"
-    fi
-  fi
+if [ "$PURGE" = 1 ] && [ -n "$PURGE_DIR" ]; then
+  qs_log "removing the state dir $PURGE_DIR"
+  rm -rf -- "$PURGE_DIR"
 fi

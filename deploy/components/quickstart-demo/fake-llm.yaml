@@ -68,3 +68,23 @@ spec:
   policyTypes:
     - Egress
   egress: []
+---
+# Only the broker may reach the model, and only on its port: selecting the pod for Ingress denies every other source.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-fake-llm-ingress
+spec:
+  podSelector:
+    matchLabels:
+      app: fake-llm
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - protocol: TCP
+          port: 8080

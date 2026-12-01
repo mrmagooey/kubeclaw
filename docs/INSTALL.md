@@ -57,7 +57,8 @@ For a trial on one machine: `scripts/quickstart/up.sh` builds the images from yo
 KubeClaw on it, seeds the admin account, registers a chat channel and a user, and tells you how to chat. It is an additional path:
 the production path below (sections 0 to 13) is unchanged. Design: `docs/specs/2026-12-01-v2-selfhost-first-run.md`.
 
-**Prerequisites.** docker with buildx, minikube, kubectl 1.27 or newer (kustomize with `replacements:`), git, and a host that can give the
+**Prerequisites.** docker with buildx, minikube, kubectl 1.27 or newer (kustomize with `replacements:`), git, curl, python3 (`chat.sh`, and
+`up.sh` where `realpath --relative-to` is missing), and a host that can give the
 profile 4 CPU and 8 GB (the defaults; `--cpus` and `--memory` change them for a new profile). No sudo.
 
 ```bash
@@ -72,7 +73,8 @@ scripts/quickstart/down.sh --purge       # also delete the state directory
 your message, for example `echo: hello`). It is not an assistant, and `up.sh` and `status.sh` say so. For a real model:
 `ANTHROPIC_API_KEY=... scripts/quickstart/up.sh --model <model id>`. `--model` is required with a key (there is no default id) and is
 refused without one. Real mode adds the `anthropic` catalog entry for `api.anthropic.com` and a plain NetworkPolicy that lets the
-broker reach any address on port 443 except the cluster's pod and Service CIDRs; the broker's catalog allow-list remains the gate on
+broker reach any address on port 443 except link-local (`169.254.0.0/16`), `100.64.0.0/10`, the three private ranges (`10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`) and the cluster's pod and Service CIDRs; the broker's catalog allow-list remains the gate on
 which hosts are proxied. The key is written only into the `broker-credentials` Secret. `KUBECLAW_QUICKSTART_CARGO_PROFILE=e2e`
 builds with the e2e cargo profile (it compiles faster and shares that build cache; the default is `release`).
 
@@ -84,7 +86,8 @@ builds with the e2e cargo profile (it compiles faster and shares that build cach
 - Five images, built from source and loaded into the profile: `kubeclaw-qs/{broker,coordinator,operator,fake-llm,channel-http}:qs-<hash>`.
   The tag hashes your commit, your uncommitted tracked changes and untracked files, so a code change rolls the pods.
 - The state directory `~/.kubeclaw-quickstart` (mode 0700): `admin-password` (random, 0600), `channel-credential` (0600), `mode`,
-  `profile.marker` and the generated `kustomize/` directory. The Postgres password and the broker keyring live only in cluster Secrets.
+  `profile.marker`, the sentinel `.kubeclaw-quickstart-state` (`down.sh --purge` removes only a directory that holds it) and the generated
+  `kustomize/` directory. The Postgres password and the broker keyring live only in cluster Secrets.
 - A user `me`, linked to the channel instance `quickstart` of the unverified `http` channel type, and the role `qs-chat`.
 
 **Timings** (measured on the development host, 4 CPU / 8 GB profile). The first cold run, release profile, empty docker build cache,
@@ -116,6 +119,12 @@ coordinator like any adapter); not a production install: read sections 0 to 13 a
   cluster ConfigMap `kubeclaw-quickstart`. The scripts leave it alone; rename or delete it yourself if it is yours to delete.
 - `chat.sh` exits non-zero when the turn fails; `status.sh` shows which Deployment is down. The admin password in
   `~/.kubeclaw-quickstart/admin-password` must match the database: after losing only one of them, `down.sh --purge` and `up.sh` again.
+- **If the state directory is lost while the cluster survives**, the quick start cannot recover the admin password or the channel credential:
+  the password is stored only in the state directory (the database holds a hash) and the admin API mints a credential once, at creation.
+  The way out is `down.sh --purge` (it deletes the profile, which the cluster's marker ConfigMap lets it adopt even without the state
+  directory) and then `up.sh`, which starts a fresh cluster. A command that resets just those two secrets is a possible follow-up and is not built.
+- Switching mode (`ANTHROPIC_API_KEY` set or unset) on a running quick start deletes the other mode's objects (fake-llm and its policies, or
+  the HTTPS egress policy) and, when the broker's credential changed, restarts the broker.
 - Some hosts' pod DNS has no search domains: the quick start's `database-url` uses the fully qualified
   `postgres.kubeclaw.svc.cluster.local`, as step 5 does.
 
@@ -209,8 +218,8 @@ Every one must fall inside your cluster's real Service CIDR, or be the right add
 | the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
 | the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
 | the quick start's channel pod DNS server (must equal `restricted-dns`'s), **only if** you use the `quickstart-channel` component | `10.96.0.53` | `deploy/components/quickstart-channel/channel-http.yaml` (`dnsConfig.nameservers`, line 28) |
-| the quick start's `quickstart-broker-egress-https` exception for your Service CIDR, **only if** you use the `quickstart-real` component | `10.96.0.0/12` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 20) |
-| the same exception for your pod CIDR | `10.244.0.0/16` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 19) |
+| the quick start's `quickstart-broker-egress-https` exception for your Service CIDR, **only if** you use the `quickstart-real` component | `10.96.0.0/12` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 28) |
+| the same exception for your pod CIDR | `10.244.0.0/16` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 27) |
 
 (`deploy/reference/netpol-probe.yaml` also names `10.96.0.53`, in the probe pod's `dnsConfig`; set it to your `restricted-dns` address before you run the
 probes of step 13.) The line numbers drift: search for the literals, `grep -rn '10\.96\.\|10\.244\.' deploy`, and treat any hit not in this table as one more value to patch.

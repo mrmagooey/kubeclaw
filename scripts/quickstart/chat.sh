@@ -24,16 +24,24 @@ trap 'exit 130' INT TERM HUP
 qs_port_forward channel-http 8081
 BASE="http://127.0.0.1:$QS_PF_PORT"
 
-# send_message TEXT: prints the reply text on stdout. The body goes to curl on stdin, so the text is in no argv.
+# send_message TEXT: prints the reply text on stdout. Neither the text nor the JSON body is in any argv: the text reaches python on
+# stdin (only the random idempotency key is an argument) and the body reaches curl on stdin.
 send_message() {
-  local text="$1" key body out rc=0
+  local text="$1" key body out rc=0 code
   key="$(qs_rand_hex 16)"
-  body="$(python3 -I -c 'import json,sys; print(json.dumps({"user":"me","conversation":"me","kind":"direct","text":sys.argv[1],"idempotency_key":sys.argv[2]}))' "$text" "$key")"
-  out="$(printf '%s' "$body" | curl -sS -N --fail-with-body --max-time 300 -H 'content-type: application/json' -d @- "$BASE/message")" || rc=$?
+  body="$(printf '%s' "$text" | python3 -I -c 'import json,sys; print(json.dumps({"user":"me","conversation":"me","kind":"direct","text":sys.stdin.read(),"idempotency_key":sys.argv[1]}))' "$key")"
+  # No --fail-with-body: the HTTP status is appended after the body (-w) so a non-2xx answer can be shown with its body.
+  out="$(printf '%s' "$body" | curl -sS -N --max-time 300 -H 'content-type: application/json' -d @- -w '\n%{http_code}' "$BASE/message")" || rc=$?
   if [ "$rc" -ne 0 ]; then
     printf 'chat.sh: the adapter did not answer (curl exit %s): %s\n' "$rc" "$out" >&2
     return 1
   fi
+  code="${out##*$'\n'}"
+  out="${out%$'\n'*}"
+  case "$code" in
+    2??) ;;
+    *) printf 'chat.sh: the adapter answered HTTP %s: %s\n' "$code" "$out" >&2; return 1 ;;
+  esac
   # SSE: lines `data: {json}`; chunks are {"delta"}, the last is {"done":true,"text"}. Typing, activity and approval events are skipped.
   printf '%s\n' "$out" | python3 -I -c '
 import json, sys

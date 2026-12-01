@@ -2,7 +2,7 @@
 # scripts/quickstart/quickstart-bootstrap.sh - the quick start's one-shot bootstrap, baked into the `operator` image
 # (e2e/images.Dockerfile). docs/specs/2026-12-01-v2-selfhost-first-run.md Q5 and section 5.
 #
-# up.sh runs this as `kubectl run qs-bootstrap --rm -i` with the admin password on STDIN (one line) and DATABASE_URL in the
+# up.sh runs this as `kubectl run qs-bootstrap -i` (no --rm: it reads the pod's logs if the attach stream loses a line) with the admin password on STDIN (one line) and DATABASE_URL in the
 # environment (a secretKeyRef). It is idempotent: every object is created only when absent, so a re-run changes nothing and
 # prints nothing on stdout.
 #
@@ -14,8 +14,10 @@
 #
 # Output contract: ALL progress and every command's stdout go to stderr. The ONLY stdout line is
 #   CHANNEL_CREDENTIAL=<hex>
-# and only when this run created the channel instance (the admin API mints a credential on create only). Exit status is 0 on
-# success and non-zero with a message on stderr otherwise.
+# and only when this run created the channel instance (the admin API mints a credential on create only). It is printed the moment
+# the credential is minted and validated, BEFORE the user, identity and binding steps: those can fail, and the credential is shown
+# once, so a later failure must not lose it (up.sh stores it before it looks at the exit status). Exit status is 0 on success and
+# non-zero with a message on stderr otherwise.
 #
 # Environment:
 #   DATABASE_URL            required (kubeclaw-store reads it)
@@ -49,6 +51,7 @@ trap 'exit 1' HUP INT TERM
 
 # 1. The password: the first line of stdin, once. `printf` is a shell builtin, so feeding it to a child through a pipe puts
 # the value in no process's argv.
+ADMIN_PASSWORD=
 IFS= read -r ADMIN_PASSWORD || [ -n "$ADMIN_PASSWORD" ] || die "no admin password on stdin"
 [ -n "$ADMIN_PASSWORD" ] || die "the admin password on stdin is empty"
 feed() { printf '%s\n' "$ADMIN_PASSWORD"; }
@@ -57,10 +60,18 @@ feed() { printf '%s\n' "$ADMIN_PASSWORD"; }
 # with a Postgres advisory lock. A failure before Postgres is up is retried; --if-missing makes an existing admin a success.
 say "seeding the admin account '$ADMIN_USER' (waiting for Postgres, at most ${WAIT_SECS}s)"
 deadline=$(( $(date +%s) + WAIT_SECS ))
+# What sqlx and the OS say while Postgres (or its DNS name) is not there yet.
+TRANSIENT_RE='connection refused|could not connect|connection reset|timed out|timeout|starting up|shutting down|failed to lookup|name or service not known|temporary failure in name resolution|no route to host|network is unreachable|broken pipe|unexpected eof|error communicating with database|not yet accepting|server closed the connection'
 while :; do
   if feed | kubeclaw-store seed --admin-username "$ADMIN_USER" --if-missing --admin-password-stdin >&2 2>"$WORK/seed.err"; then
     cat "$WORK/seed.err" >&2
     break
+  fi
+  # Only a connection problem is worth another try; anything else (a wrong database password, a missing database, a bad URL) is
+  # final, and waiting out the deadline would only hide it.
+  if [ -s "$WORK/seed.err" ] && ! grep -qiE "$TRANSIENT_RE" "$WORK/seed.err"; then
+    cat "$WORK/seed.err" >&2
+    die "kubeclaw-store seed failed with an error that is not a connection error (above); not retrying"
   fi
   if [ "$(date +%s)" -ge "$deadline" ]; then
     cat "$WORK/seed.err" >&2
@@ -96,8 +107,16 @@ unset TOKEN
 
 # admin ARGS...: kubeclaw-admin with its stdout on stderr.
 admin() { kubeclaw-admin "$@" >&2; }
-# present ARGS...: does `kubeclaw-admin ARGS` (a get) succeed? Its output is discarded.
-present() { kubeclaw-admin "$@" >/dev/null 2>&1; }
+# present ARGS...: does the object that `kubeclaw-admin ARGS` (a get) names exist? 0 yes, 1 only when the admin API answered "not
+# found". kubeclaw-admin exits 1 for every failure, so the answer is read from its stderr: a 404 reads `not found: ...` (the server's
+# JSON error body) or the bare status text `404 Not Found`. Any other failure (a 401, a 500, a refused connection) is NOT "absent":
+# treating it so would re-create, and for the role overwrite, an object that exists.
+present() {
+  if kubeclaw-admin "$@" >/dev/null 2>"$WORK/present.err"; then return 0; fi
+  if grep -qiE 'not found|404' "$WORK/present.err"; then return 1; fi
+  cat "$WORK/present.err" >&2
+  die "kubeclaw-admin $* failed, and not with a plain not-found (above); not guessing that the object is absent"
+}
 
 # 4. Registration, each step only when absent.
 if present registry get channel --name http; then
@@ -121,7 +140,6 @@ else
   admin role put "$ROLE" --file "$WORK/role.json" || die "creating the role failed"
 fi
 
-CREDENTIAL=""
 if present channel-instance get "$INSTANCE"; then
   say "channel instance '$INSTANCE' exists"
 else
@@ -133,6 +151,8 @@ else
     '' ) die "the channel instance was created but no credential was printed" ;;
     *[!0-9a-f]*) die "the channel-instance credential has an unexpected shape" ;;
   esac
+  # The contract's only stdout line, NOW: the credential is shown once, and the steps below can still fail.
+  printf 'CHANNEL_CREDENTIAL=%s\n' "$CREDENTIAL"
 fi
 
 if present user get "$QS_USER"; then
@@ -157,7 +177,3 @@ else
 fi
 
 say "done"
-# The contract's only stdout line, and only when this run minted a credential.
-if [ -n "$CREDENTIAL" ]; then
-  printf 'CHANNEL_CREDENTIAL=%s\n' "$CREDENTIAL"
-fi

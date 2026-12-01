@@ -49,9 +49,12 @@ else
 fi
 
 CODE="000"
-if qs_port_forward coordinator 9001 2>/dev/null; then
+# The non-fatal variant: a failed port-forward is reported (its own message goes to stderr) and the rest of the report still prints.
+if qs_port_forward_try coordinator 9001; then
   CODE="$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "http://127.0.0.1:$QS_PF_PORT/readyz" || true)"
   qs_pf_stop
+else
+  echo "quickstart: the port-forward to the coordinator failed (above), so /readyz was not asked" >&2
 fi
 if [ "$CODE" = 200 ]; then echo "coordinator /readyz: 200"; else echo "coordinator /readyz: $CODE (not ready)"; RC=1; fi
 
