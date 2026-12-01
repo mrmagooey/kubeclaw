@@ -3418,14 +3418,14 @@ A channel instance that is deleted and created again under the **same id** inher
 
 The check runs **before** each model call, reading the rollup with one query (no cache, so a changed budget applies from the next call):
 
-- every model call of a turn, including the second and later calls of one turn (a turn that exhausts its budget ends at the next check, its terminal message being the refusal text);
-- every model call of a subagent run (the run ends `failed` with the refusal text as its reason);
+- every model call of a turn, including the second and later calls of one turn (a turn that exhausts its budget ends at the next check, its terminal message being the refusal text); a turn refused before its first call is refused like a quota refusal, before its message is stored;
+- every model call of a subagent run (the run ends `failed` with the refusal text as its reason); its final report call is checked too, and a refusal there skips the call and keeps the run's own outcome and last text;
 - every gateway call: messages, chat and embeddings, buffered and streamed.
 
 **Compaction is never refused** (a refusal would leave a conversation unable to shrink), and the turn's reply summary for channel output is never refused (the answer already exists); both are recorded. Refusal texts:
 
 - turn: `usage budget reached (<subject>, <period>); resets at <RFC 3339 UTC>`, where `<subject>` is `user <username>`, `group <name>` or `channel <id>`, for example `usage budget reached (group eng, month); resets at 2027-01-01T00:00:00Z`;
-- gateway: HTTP 429, error type `rate_limit_error`, message `usage_budget_exceeded: usage budget reached (<subject> <period>); resets at <RFC 3339 UTC>`, and a `Retry-After` header with the whole seconds to the reset (at least 1).
+- gateway: HTTP 429, error type `rate_limit_error`, message `usage_budget_exceeded: usage budget reached (<subject>, <period>); resets at <RFC 3339 UTC>`, and a `Retry-After` header with the whole seconds to the reset (at least 1).
 
 Limits to plan around:
 

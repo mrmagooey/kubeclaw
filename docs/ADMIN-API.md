@@ -1377,7 +1377,7 @@ add no row. The rollup is kept `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` days.
 ### GET /admin/usage/calls
 
 Grant `admin:usage`, read. Individual recorded model calls from the ledger, newest first, in the list shape of "Conventions" (`items`, `next_cursor`; `limit` 1 to 500, default 100; the cursor is keyset on the
-creation time and id). Query filters: `from` (inclusive) and `to` (exclusive), RFC 3339 timestamps (`400` `invalid_timestamp`); `user` (username or id), `channel_instance`, `model`, `source`. A row:
+creation time and id). Query filters: `from` (inclusive) and `to` (exclusive), RFC 3339 timestamps (`400` `invalid_timestamp`; `from` after `to` is `400` `invalid_range`); `user` (username or id), `channel_instance`, `model`, `source`. A row:
 
 | Field | Type | Meaning |
 | --- | --- | --- |

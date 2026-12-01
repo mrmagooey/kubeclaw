@@ -233,8 +233,8 @@ create/update when a cost budget exists and the profile's model is unpriced (no 
   `usage budget reached (<subject>, <period>); resets at <RFC3339 UTC>`, where `<subject>` is `user <username>`, `group <name>` or
   `channel <id>`, e.g. `usage budget reached (group eng, month); resets at 2026-01-01T00:00:00Z`.
 - Subagent: run status `failed`, reason = the same text.
-- Gateway: HTTP 429, type `rate_limit_error`, message `usage_budget_exceeded: usage budget reached (<subject> <period>); resets at
-  <RFC3339 UTC>`, header `Retry-After` = whole seconds to the reset (min 1). New `Reason::UsageBudgetExceeded { subject, period, resets_at }`
+- Gateway: HTTP 429, type `rate_limit_error`, message `usage_budget_exceeded: ` followed by the turn text (`usage budget reached (<subject>, <period>); resets at
+  <RFC3339 UTC>`), header `Retry-After` = whole seconds to the reset (min 1). New `Reason::UsageBudgetExceeded { subject, period, resets_at }`
   in `gateway/error.rs`; the existing `nested_budget_exceeded` text is unchanged.
 - Startup: `KUBECLAW_MODEL_PRICES entry "<entry>": <reason>`; `KUBECLAW_RETENTION_USAGE_DAILY_DAYS must be at least 32 (the longest month); got <n>`.
 - PUT guard 422 code `unpriced_models`: `cost budgets need a price for every model the deployment can call; no price for: <m1>, <m2>`.
@@ -330,7 +330,7 @@ Coordinator integration (`crates/coordinator/tests`, fake LLM with the usage spl
 chat, embeddings, buffered and streamed) calls are recorded with the right source/model/principal/channel and priced cost; unpriced model
 = NULL cost and `unpriced_calls`; refusal before the first call and mid-turn after the second model call; subagent run fails with the
 text; gateway 429 body and `Retry-After`; compaction recorded and never refused; group budget and membership; anonymous recorded and
-channel-budgeted, no user budget possible; a gateway call without channel instance ignores channel budgets; embeddings metered and
+channel-budgeted, and a user budget on `anonymous` caps it; a gateway call without channel instance ignores channel budgets; embeddings metered and
 refused; a gateway stream without usage is unmeasured (counter, no row); fail-open on a broken budget read (turn and gateway proceed,
 counter); write failure continues; strict price parsing (each error), retention floor startup error; PUT guard 422 and its model set;
 admin routes (authz table, status codes, report shapes, subject encoding); retention classes through `run_pass`; metrics exposed.
@@ -361,3 +361,19 @@ answered, the second refused with the verbatim text, `/admin/usage` shows the sp
 - Prices are static env: a price change affects only later calls; no historical re-pricing.
 - Rounding: cost rounds half-up to micro-USD per call.
 - No self-service view of one's own usage (follow-up); no invoices; no per-model budgets; UTC periods only.
+
+## 15. Errata (found in review, after the first build)
+
+- The CLI flag for a budget limit is `--max` (the global `--limit` is the page size and clashed).
+- The channel reply summary is recorded as source `turn` and is never refused (the answer already exists); compaction is recorded and never refused.
+- A subagent run's final report call IS budget-checked: a refusal skips the call and the run keeps its own outcome and last text.
+- The first-iteration check runs in `admit_input` right after the quota check, so a refused first turn persists no user row and consumes no
+  task follow-up; the loop still checks before every model call.
+- `GET /admin/usage/budgets` is paged: `{items, next_cursor}`; an unknown `source` filter is `400 invalid_source`.
+- The refusal texts are unified on the comma form: the gateway message is `usage_budget_exceeded: ` + the turn text (section 7).
+- Usage is recorded exactly once however a call ends: a drop guard (`usage::RecordOnDrop`) records on a spawned task when the future is
+  cancelled, times out or the gateway client disconnects; nothing measured, or no runtime, counts `kubeclaw_llm_usage_unmeasured_total`.
+  Recording uses the coordinator clock (`record_at`), like the check. The check query is a `UNION ALL` of one indexable branch per subject
+  kind and orders ties by `metric, id`.
+- Migration `0092`'s comment on `llm_usage.principal` ("anonymous is not a user row") is wrong: the anonymous principal IS a user row
+  (migration 0010; D27). The `.sql` is not edited (an applied migration's checksum must not change); the column has no foreign key either way.
