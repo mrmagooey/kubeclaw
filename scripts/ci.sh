@@ -366,6 +366,7 @@ job_docs() {
 
   run scripts/tests/release_test.sh
   run scripts/tests/ci_test.sh
+  run scripts/tests/quickstart_test.sh
 }
 
 job_backup_scripts() {

@@ -119,4 +119,28 @@ Binding notes from the round-2 review:
 - **INSTALL step 3** gained three rows (the channel pod's DNS literal and the two `except` CIDRs of `quickstart-real`) and says
   "thirteen places": `docs_install_b2` pins every CIDR literal under `deploy/components` to a row (the test's needle changed with it).
 
-(Still to fill: measured first-build time and idle footprint (T2/T3), further deviations.)
+### T2 results (host scripts)
+
+- **Files.** `scripts/quickstart/{lib,up,chat,status,down}.sh`; unit test `scripts/tests/quickstart_test.sh` (stub minikube, kubectl,
+  docker, curl; real git in a scratch repository; the real `kubectl kustomize`, offline, renders the generated kustomization). It
+  runs in seconds and is part of `scripts/ci.sh docs`.
+- **Ownership marker.** Two signals, either suffices: the state-dir file `profile.marker` (`profile=kubeclaw-quickstart`), written by
+  up.sh BEFORE `minikube start` when it creates the profile (removed again if the profile does not exist after a failed start), or the
+  cluster ConfigMap `kubeclaw-quickstart` labelled `kubeclaw.io/quickstart=true` (read-only `kubectl get`), which re-adopts a profile
+  after the state dir was lost. The file works while the cluster is stopped. A profile with neither is refused by up.sh, down.sh and
+  status.sh before any change. down.sh removes the marker with the profile.
+- **`--model`.** With `ANTHROPIC_API_KEY` set, `--model` is required (exit 2). Without a key, `--model` is REFUSED (exit 2) rather than
+  ignored. An empty key counts as unset. Model ids are limited to `[A-Za-z0-9._:/-]`.
+- **Cargo profile.** `release` by default (the Dockerfile default); `KUBECLAW_QUICKSTART_CARGO_PROFILE=e2e` reuses the e2e build cache.
+  The profile is part of the content tag. `docker build --provenance=false --sbom=false` as `e2e/build-images.sh` does, so buildx is a prerequisite.
+- **Names.** Images are `kubeclaw-qs/{broker,coordinator,operator,fake-llm,channel-http}:qs-<12 hex>` (never an e2e image name);
+  `minikube start --driver=docker --container-runtime=docker --cni=cilium --keep-context` (same runtime as the harness; the shared
+  current-context is never switched). The generated kustomization lives in `<state>/kustomize/` with relative paths to the repo.
+- **Secrets.** postgres-credentials and broker-signing-key are created once and never rotated (kept when they exist); the Postgres
+  password is not stored in the state dir. `broker-credentials` is mounted unconditionally by the base, so demo mode applies an empty one.
+  `quickstart-channel-credential` is also kept in `<state>/channel-credential` (0600) so a crash between instance creation and Secret
+  creation is recoverable.
+- **Kernel shim.** `KUBECLAW_E2E_PROFILE=kubeclaw-quickstart e2e/cilium-kernel-compat.sh` runs after Cilium is ready (it probes the node
+  through `minikube ssh` and is a no-op when the kernel has the CT target; no host sudo).
+- **Not measured yet:** first-build time and idle footprint (T3, with the real run).
+
