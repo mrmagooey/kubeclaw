@@ -50,7 +50,9 @@ if [ "${1:-}" = kustomize ]; then exec "$REAL_KUBECTL" "$@"; fi
 ctx="$2"; shift 2
 [ "${1:-}" = -n ] && shift 2
 case "${1:-} ${2:-}" in
-  "apply -f") n=$(ls "$STUB"/stdin.* 2>/dev/null | wc -l); cat >"$STUB/stdin.$n" ;;
+  "apply -f") n=$(ls "$STUB"/stdin.* 2>/dev/null | wc -l); cat >"$STUB/stdin.$n"
+              if [ -f "$STUB/apply_fail_cred" ] && grep -q 'quickstart-channel-credential' "$STUB/stdin.$n"; then echo "apply failed" >&2; exit 1; fi ;;
+  "rollout restart") [ -f "$STUB/restart_fail" ] && { echo "restart failed" >&2; exit 1; }; exit 0 ;;
   "apply -k") "$REAL_KUBECTL" kustomize "$3" >"$STUB/applied.yaml" ;;
   "get secret")
     if [ -f "$STUB/secret_get_error" ]; then echo 'Error from server (Forbidden): secrets "x" is forbidden: User cannot get resource' >&2; exit 1; fi
@@ -398,6 +400,52 @@ grep -q 'delete deployment/fake-llm service/fake-llm networkpolicy/quickstart-fa
 ln1=$(grep -n 'delete deployment/fake-llm' "$STUB/kubectl.log" | head -1 | cut -d: -f1); ln2=$(grep -n 'apply -k' "$STUB/kubectl.log" | head -1 | cut -d: -f1)
 [ -n "$ln1" ] && [ -n "$ln2" ] && [ "$ln1" -lt "$ln2" ]; check "  and does it before the manifests are applied" $?
 all_lines_match "$STUB/kubectl.log" '^(--context kubeclaw-quickstart |kustomize )'; check "  every deletion is pinned to the context" $?
+
+# F: the broker-restart pending flag survives a run that dies between the Secret change and the restart
+scenario bflag
+ANTHROPIC_API_KEY=key-one bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"; rc=$?
+check "broker flag: first run succeeds" "$rc"
+FLAG="$KUBECLAW_QUICKSTART_HOME/broker-restart-pending"
+[ ! -e "$FLAG" ]; check "  no flag after a first run" $?
+echo real >"$STUB/mode_cm"; touch "$STUB/no_cred"
+: >"$FLAG"; : >"$STUB/kubectl.log"
+ANTHROPIC_API_KEY=key-one bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"; rc=$?
+check "  flag present + Secret unchanged: the run succeeds" "$rc"
+grep -q 'rollout restart deployment/broker' "$STUB/kubectl.log"; check "  the broker is restarted" $?
+[ ! -e "$FLAG" ]; check "  and the flag is removed" $?
+: >"$FLAG"; : >"$STUB/kubectl.log"; touch "$STUB/restart_fail"
+ANTHROPIC_API_KEY=key-one bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" != 0 ] && [ -e "$FLAG" ]; check "  a failing restart fails the run and leaves the flag" $?
+rm -f "$STUB/restart_fail"; : >"$STUB/kubectl.log"
+ANTHROPIC_API_KEY=key-one bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" = 0 ] && [ ! -e "$FLAG" ] && grep -q 'rollout restart deployment/broker' "$STUB/kubectl.log"; check "  the next run retries the restart and clears the flag" $?
+: >"$STUB/kubectl.log"
+ANTHROPIC_API_KEY=key-three bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"
+grep -q 'rollout status deployment/broker' "$STUB/kubectl.log" && [ ! -e "$FLAG" ]; check "  a changed key leaves no flag after a good run" $?
+
+# P: the qs-bootstrap pod (its logs hold the credential) is deleted when the run dies after it was created
+scenario bootpod
+touch "$STUB/apply_fail_cred"
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+[ "$rc" != 0 ]; check "bootstrap pod cleanup: a failing credential-Secret apply fails the run" $?
+[ "$(grep -c 'delete pod qs-bootstrap --ignore-not-found' "$STUB/kubectl.log")" -ge 2 ]; check "  the exit trap deletes the qs-bootstrap pod again (pinned context)" $?
+all_lines_match "$STUB/kubectl.log" '^(--context kubeclaw-quickstart |kustomize )'; check "  every kubectl call is still pinned" $?
+
+# S: a half-applied earlier run: the other mode's objects are deleted whatever the cluster says its mode is
+scenario switch-always
+bash "$QS/up.sh" >/dev/null 2>"$STUB/err"; rc=$?
+check "switch cleanup: demo run succeeds" "$rc"
+grep -q 'delete networkpolicy/quickstart-broker-egress-https --ignore-not-found' "$STUB/kubectl.log"; check "  a demo run deletes the real-mode policy even on a first run" $?
+: >"$STUB/kubectl.log"; touch "$STUB/no_cred"
+ANTHROPIC_API_KEY=k bash "$QS/up.sh" --model m1 >/dev/null 2>"$STUB/err"
+grep -q 'delete deployment/fake-llm' "$STUB/kubectl.log"; check "  a real run deletes fake-llm whatever mode the cluster reports" $?
+
+# T: the bootstrap's transient-error regex knows the Postgres restart messages
+TRE="$(sed -n "s/^TRANSIENT_RE='\(.*\)'\$/\1/p" "$QS/quickstart-bootstrap.sh")"
+for msg in 'terminating connection due to administrator command' 'connection closed' 'server closed the connection unexpectedly'; do
+  printf 'error: %s\n' "$msg" | grep -qiE "$TRE"; check "TRANSIENT_RE matches '$msg'" $?
+done
+printf 'password authentication failed\n' | grep -qiE "$TRE" && bad "TRANSIENT_RE must not match an auth failure" || ok "TRANSIENT_RE does not match an auth failure"
 
 # H: status.sh goes on when the port-forward fails
 scenario status-pf

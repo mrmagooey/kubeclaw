@@ -4,6 +4,9 @@
 #   down.sh           delete the minikube profile kubeclaw-quickstart (the cluster, its database and every Secret in it);
 #                     keeps the state dir (admin password, channel credential) so a later up.sh finds them
 #   down.sh --purge   also remove the state dir
+#                     WARNING: this deletes the WHOLE state dir (rm -rf), so KUBECLAW_QUICKSTART_HOME must be a dedicated directory,
+#                     never an existing project directory. If the state dir is a symlink, the directory it points to is removed
+#                     and the link is left behind.
 #
 # Only the profile kubeclaw-quickstart, and only after the ownership check (lib.sh): a profile of that name that is not a quick
 # start profile is refused and left alone. The docker images kubeclaw-qs/* stay (remove them with docker if you want the disk).

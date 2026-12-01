@@ -58,9 +58,20 @@ struct Cleanup {
 impl Drop for Cleanup {
     fn drop(&mut self) {
         if self.created {
-            let (rc, o, e) = run(&self.home, "down.sh", &[], 1800);
-            if rc != 0 {
-                eprintln!("cleanup: down.sh exited {rc}; delete the profile yourself: minikube delete -p kubeclaw-quickstart\n{o}{e}");
+            // Nothing here may panic: drop can run during an unwind, where a second panic aborts the process.
+            let script =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/quickstart/down.sh");
+            let st = Command::new("timeout")
+                .arg("-k")
+                .arg("30")
+                .arg("1800")
+                .arg(&script)
+                .env_remove("ANTHROPIC_API_KEY")
+                .env("KUBECLAW_QUICKSTART_HOME", &self.home)
+                .status();
+            match st {
+                Ok(s) if s.success() => {}
+                other => eprintln!("cleanup: down.sh did not succeed ({other:?}); delete the profile yourself: minikube delete -p kubeclaw-quickstart"),
             }
         }
         let _ = std::fs::remove_dir_all(&self.home);

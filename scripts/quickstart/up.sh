@@ -66,9 +66,12 @@ qs_docker_ok
 qs_check_kustomize_replacements
 
 TMP=""
+BOOT_POD=0 # 1 once the qs-bootstrap pod may exist
 KR=""   # the throwaway keyring container, while it exists
 cleanup() {
   qs_pf_stop
+  # The bootstrap pod's logs hold the channel credential: never leave it behind. Guarded and silent; the exit code is untouched.
+  if [ "$BOOT_POD" = 1 ]; then kcn delete pod qs-bootstrap --ignore-not-found >/dev/null 2>&1 || true; fi
   if [ -n "$KR" ]; then docker rm -f "$KR" >/dev/null 2>&1 || true; fi
   if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
 }
@@ -204,18 +207,29 @@ if secret_exists broker-credentials; then
 else
   BROKER_SECRET_EXISTED=0
 fi
+# The decision is persisted: a pending-flag file is written BEFORE the Secret changes and removed only after the broker restart and
+# its rollout succeeded, so a run that dies in between still restarts the broker on the next run (which sees the Secret already
+# matching and would otherwise keep the stale key).
+BROKER_FLAG="$QS_STATE/broker-restart-pending"
 if [ "$MODE" = real ]; then
   qs_log "creating Secret broker-credentials (the API key from the environment)"
   printf '%s' "$ANTHROPIC_API_KEY" >"$TMP/anthropic-api-key"
   NEW_KEY_B64="$(base64 <"$TMP/anthropic-api-key" | tr -d '\n')"
-  apply_secret broker-credentials --from-file=anthropic-api-key="$TMP/anthropic-api-key"
-  rm -f "$TMP/anthropic-api-key"
 else
   qs_log "creating an empty Secret broker-credentials (demo mode has no credential)"
   NEW_KEY_B64=""
+fi
+if [ "$BROKER_SECRET_EXISTED" = 1 ] && [ "$OLD_KEY_B64" != "$NEW_KEY_B64" ]; then
+  : >"$BROKER_FLAG"
+  chmod 600 "$BROKER_FLAG"
+fi
+if [ "$MODE" = real ]; then
+  apply_secret broker-credentials --from-file=anthropic-api-key="$TMP/anthropic-api-key"
+  rm -f "$TMP/anthropic-api-key"
+else
   apply_secret broker-credentials
 fi
-if [ "$BROKER_SECRET_EXISTED" = 1 ] && [ "$OLD_KEY_B64" != "$NEW_KEY_B64" ]; then BROKER_RESTART=1; fi
+[ ! -e "$BROKER_FLAG" ] || BROKER_RESTART=1
 unset OLD_KEY_B64 NEW_KEY_B64
 
 # The admin password: random, kept in the state dir (0600), printed only by status.sh --show-admin-password.
@@ -266,19 +280,17 @@ chmod 600 "$KDIR/kustomization.yaml"
 # A MODE SWITCH leaves the other mode's objects behind (apply does not prune): demo -> real would keep fake-llm and its policies
 # running, real -> demo the HTTPS egress policy. The previous mode's objects are deleted by name (pinned context) before the apply.
 # `down.sh` removes everything; this only handles a switch on the running cluster.
-PREV_MODE="$(qs_mode)"
-if [ "$PREV_MODE" != "$MODE" ]; then
-  case "$PREV_MODE" in
-    demo)
-      qs_log "mode switch demo -> $MODE: removing the demo model (fake-llm) and its policies"
-      kcn delete deployment/fake-llm service/fake-llm networkpolicy/quickstart-fake-llm-egress networkpolicy/quickstart-fake-llm-ingress \
-        networkpolicy/quickstart-broker-egress-fake-llm --ignore-not-found >/dev/null ;;
-    real)
-      qs_log "mode switch real -> $MODE: removing the HTTPS egress policy"
-      kcn delete networkpolicy/quickstart-broker-egress-https --ignore-not-found >/dev/null ;;
-    *) : ;;   # unknown or first run: nothing of a previous mode to remove
-  esac
-fi
+# The non-current mode's objects are ALWAYS deleted (--ignore-not-found), whatever mode is detected in-cluster, so the leftovers of
+# a half-applied earlier run are cleaned too.
+case "$MODE" in
+  real)
+    qs_log "removing any demo model (fake-llm) and its policies"
+    kcn delete deployment/fake-llm service/fake-llm networkpolicy/quickstart-fake-llm-egress networkpolicy/quickstart-fake-llm-ingress \
+      networkpolicy/quickstart-broker-egress-fake-llm --ignore-not-found >/dev/null ;;
+  demo)
+    qs_log "removing any real-mode HTTPS egress policy"
+    kcn delete networkpolicy/quickstart-broker-egress-https --ignore-not-found >/dev/null ;;
+esac
 
 qs_log "applying the manifests ($MODE mode)"
 kc apply -k "$KDIR"
@@ -286,6 +298,8 @@ printf '%s\n' "$MODE" >"$QS_MODE_FILE"
 if [ "$BROKER_RESTART" = 1 ]; then
   qs_log "broker-credentials changed: restarting deployment/broker"
   kcn rollout restart deployment/broker
+  kcn rollout status deployment/broker --timeout=600s
+  rm -f "$BROKER_FLAG"
 fi
 
 # ---- 7. wait for the platform ----
@@ -313,6 +327,7 @@ JSON
 )"
 qs_log "running the bootstrap pod (admin account, channel, user)"
 kcn delete pod qs-bootstrap --ignore-not-found >/dev/null
+BOOT_POD=1
 BOOT_OUT="$TMP/bootstrap.out"
 BOOT_ERR="$TMP/bootstrap.err"
 BOOT_LOGS="$TMP/bootstrap.logs"
