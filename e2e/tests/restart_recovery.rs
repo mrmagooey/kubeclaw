@@ -24,6 +24,14 @@
 // `GET /unsolicited`. There is no non-acks fixture; the non-acks path and the crash before the input commit (`coordinator_restarted`)
 // are covered by the coordinator integration tests (`tests/turn_resume.rs`, `tests/turn_recovery.rs`).
 //
+// The rollout flow relies on deploy strategy Recreate (deploy/base/coordinator.yaml): the old pod is stopped before the new one starts,
+// so the old process has drained and released its leases before the new process's startup recovery runs, and never two coordinators
+// run turns of one conversation at once. With RollingUpdate the new pod would claim rows its predecessor still serves.
+//
+// Timing: the 10 s tool call must still be in flight at the interruption. If it finished first (a slow harness), the turn completed
+// normally, never needed a resume (`resume_count` 0), and the assertions below would fail misleadingly; the test then fails with a
+// `HARNESS_SLOW` message instead.
+//
 // Runs on any shard (the restart only touches the cluster of the shard running it; cluster files run one at a time).
 //
 // COMPILE ONLY from an implementer's session -- the coordinator session runs it. It needs a cluster whose coordinator image carries
@@ -308,6 +316,11 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
             before.pod
         );
     }
+    // Re-checked just before the interruption: the pod state read above takes time, and the call lasts only 10 s.
+    let (uses, results) = tool_progress(&conv)?;
+    if results != "0" {
+        bail!("HARNESS_SLOW: the 10 s tool call finished before the interruption ({uses} tool_use rows, {results} tool rows)");
+    }
     match interruption {
         Interruption::Kill => {
             // SIGKILL in place: no SIGTERM drain, no released leases (see the header).
@@ -387,6 +400,18 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
         },
         describe,
     )?;
+    // A turn that was never interrupted mid-call (the tool call finished before the kill): no takeover, and its tool row holds the real
+    // result. That is a slow harness, not a resume failure.
+    let resumes = psql_scalar(&format!(
+        "SELECT resume_count FROM turn WHERE id = '{a_id}'"
+    ))?;
+    let close_rows = psql_scalar(&format!(
+        "SELECT count(*) FROM message m JOIN conversation c ON c.id = m.conversation_id \
+         WHERE c.conversation_ref = '{conv}' AND m.role = 'tool' AND m.content::text LIKE '%{MAY_OR_MAY_NOT}%'"
+    ))?;
+    if resumes.trim() == "0" && tool_progress(&conv)?.1 == "1" && close_rows.trim() == "0" {
+        bail!("HARNESS_SLOW: the tool call completed before the interruption (resume_count 0, the tool row holds a real result, not the close text); the turn was never resumed");
+    }
     assert!(
         a_end["error"].is_null(),
         "the resumed turn ends normally, not coordinator_restarted: {a_end}"

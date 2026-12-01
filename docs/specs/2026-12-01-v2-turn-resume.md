@@ -429,3 +429,32 @@ listener) stand; startup recovery now claims every foreign row (R5) and gates th
   ADMIN-API / activity-spec event-table change (section 17) are dropped: a new event kind widens a documented table consumed by the
   separate approval UI for a best-effort signal. A resumed turn is visible through the re-emitted Start, an INFO log line
   `turn resumed after a coordinator restart` (turn id, kind, resume_count) and `kubeclaw_turn_resumes_total{outcome="resumed"}`.
+
+## Errata (review fixes)
+
+- **Runs start before the heal and the End sends (sections 7 to 9).** Phase 2 of `recover_startup` (and the periodic pass) calls
+  `start_runs` right after the gate fires, BEFORE `heal_interrupted` and `send_settled`. An admitted run already holds its slot and its row is
+  taken over; a panic or error in the heal or an End send used to drop the spawns and leave those rows `running` for the process's life
+  (`renew_leases` renews every unfinished row of the process, and the claims skip own rows). `heal_interrupted` skips a busy key, so a
+  conversation with a run to start is healed lazily by that run's body.
+- **Claims are batched.** The startup claim (limit 1000) and the periodic claim (limit 100) run in batches of 50 rows, one transaction per
+  batch, so `FOR UPDATE` is not held across the decisions of up to 1000 rows. Each batch commits and its runs are admitted
+  (`enter_recovered`) at once, in `created_at` order across batches; a row whose savepoint failed is left out of the later batches of the same
+  pass. The gate fires once, after the last batch is admitted (or at the 30 s cap, unchanged).
+- **Release on failure.** When the over-cap `end`, `settle_refused_row` (admission refusal) or `end_resume_refused` (body-entry refusal) fails
+  after the takeover committed, the row is parked best-effort under the nil owner with `lease_until = now()` (`store::release_for_reclaim`), so
+  the next periodic pass claims it (`claim_lapsed`) and ends it `interrupted` with the coded End.
+- **Orphan sweep.** Each periodic pass lists the `running` rows this process owns that started more than one lease ago and that
+  `TurnControl` does not know (`is_live`); a row seen so at two consecutive passes (and still not live right before the write) ends
+  `interrupted` with the coded End. This is the backstop for every path that leaves an owned row without a turn (a lost end write, a failed
+  release). It is skipped while the process drains (rows then stay `running` on purpose).
+- **State 2 does not resend a routed End (section 10.2).** `resend_reply` first checks `turn.end_routed_at` and the existence of a
+  `channel_outbound` row for the turn (any state); when either holds the body sends nothing and ends the row `completed` (the resend worker owns
+  a stored End). Remaining duplicate window, documented in risk 5: a non-`acks` instance's End that was sent live and lost with the process, and
+  an acked (deleted) End of an `acks` instance whose `store::end` did not land, cannot be told from a missing End.
+- **Approval rows match by time (section 10.3).** A cancelled approval row matches a dangling call only when its `created_at` is not before the
+  dangling assistant row's `created_at`; a row cancelled by an earlier restart of the same turn no longer makes a later identical call "did not
+  run".
+- **Inbound record without `conversation_kind` is not resumable.** `InboundTurnPayload.conversation_kind` is not optional, so a stored inbound
+  record always carries it; one without is damaged and ends `interrupted` with outcome `not_resumable` instead of being read as a direct chat by
+  the group gate. A user-row write that finds no `running` row to record the resume state on logs a warning (the turn then has no resume record).
