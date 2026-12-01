@@ -1961,13 +1961,12 @@ dependencies = [
 name = "kubeclaw-channel-device"
 version = "0.1.0"
 dependencies = [
- "async-stream",
  "axum",
+ "kubeclaw-channel-sdk",
  "kubeclaw-proto",
  "serde",
  "serde_json",
  "tokio",
- "tonic",
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
@@ -2088,14 +2087,13 @@ dependencies = [
 name = "kubeclaw-channel-webhook"
 version = "0.1.0"
 dependencies = [
- "async-stream",
  "axum",
  "bytes",
  "futures",
+ "kubeclaw-channel-sdk",
  "kubeclaw-proto",
  "serde_json",
  "tokio",
- "tonic",
  "tower 0.5.3",
  "tracing",
  "tracing-subscriber",
