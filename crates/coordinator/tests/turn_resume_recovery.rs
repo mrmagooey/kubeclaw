@@ -1399,3 +1399,225 @@ async fn settle_scheduled_pending_clears_on_delivery_or_for_a_non_acks_instance_
         assert_eq!(pending, !cleared, "acks={acks} outcome={label}");
     }
 }
+
+// ---------- errata 2026-12-01: start before heal, batches, release, orphan sweep ----------
+
+fn held_slot(
+    p: &Proc,
+    key: SlotKey,
+    turn: &str,
+    user: Uuid,
+) -> kubeclaw_coordinator::turn::control::SlotGuard {
+    p.deps
+        .turn_control
+        .try_start(
+            key,
+            kubeclaw_coordinator::turn::control::Admission {
+                turn_id: turn.to_string(),
+                owner: kubeclaw_coordinator::turn::control::Owner::new(
+                    kubeclaw_store::PrincipalId(user),
+                    "",
+                ),
+                idempotency_key: None,
+            },
+        )
+        .expect("idle key")
+}
+
+/// Phase 2 starts the detached runs BEFORE the heal and the End sends: with every write to `message` blocked, the heal of an interrupted
+/// row cannot finish, yet the resumed row's model call is made.
+#[tokio::test]
+async fn phase_2_starts_the_resumed_run_before_the_heal_and_the_end_sends() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-order", "none").await;
+    let user = insert_active_user(&pool).await;
+    let resumable = seed_plain_inbound(&pool, "chan-order", "c-resume", user).await;
+    // An interrupted row (no record) with an unanswered tool_use: its heal writes a synthetic result.
+    let (cut, conv, _) = seed_inbound(&pool, "chan-order", "c-cut", user, |i| {
+        inbound_patch(i, None, 0)
+    })
+    .await;
+    sqlx::query("UPDATE turn SET resume = NULL WHERE id = $1")
+        .bind(cut)
+        .execute(&pool)
+        .await
+        .unwrap();
+    kubeclaw_store::conversation::append_message(
+        &pool,
+        conv,
+        "assistant",
+        &json!([{"type": "tool_use", "id": "tu-1", "name": "mail__send", "input": {}}]),
+        None,
+    )
+    .await
+    .unwrap();
+    let llm = Arc::new(FakeLlm::scripted(vec![vec![
+        StreamEvent::TextDelta("resumed reply".into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]]));
+    let p = process_with_llm(&pool, llm.clone());
+    // Reads pass, every insert into `message` waits for this transaction.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE message IN SHARE ROW EXCLUSIVE MODE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let rec = p.recovery(3, 3600, true);
+    let startup = tokio::spawn(async move {
+        recover_startup(&rec, Phase1Gate::new().signal())
+            .await
+            .unwrap()
+    });
+    let mut called = false;
+    for _ in 0..500 {
+        if !llm.requests().is_empty() {
+            called = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let blocked = !startup.is_finished();
+    lock.rollback().await.unwrap();
+    assert!(
+        called,
+        "the resumed run started while the heal was still blocked"
+    );
+    assert!(blocked, "the pass itself was still stuck in the heal");
+    startup.await.unwrap();
+    until_ended(&pool, resumable).await;
+    until_ended(&pool, cut).await;
+}
+
+/// A refused takeover whose settle write fails is parked under the nil owner with a lapsed lease: the periodic pass claims it and ends it
+/// `interrupted`, instead of `renew_leases` keeping it for ever.
+#[tokio::test]
+async fn a_forced_settle_failure_parks_the_row_and_the_next_periodic_pass_ends_it() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-park", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-park", "c1", user).await;
+    let p = process(&pool);
+    let held = held_slot(
+        &p,
+        SlotKey::new("chan-park", "c1"),
+        &Uuid::new_v4().to_string(),
+        user,
+    );
+    // Ending a row fails (the refusal's `settle_refused_row`); parking only touches owner and lease.
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse_end() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF NEW.state = 'ended' THEN RAISE EXCEPTION 'forced failure'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER refuse_end BEFORE UPDATE ON turn FOR EACH ROW EXECUTE FUNCTION refuse_end();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let rec = p.recovery(3, 3600, true);
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    let r = row(&pool, id).await;
+    assert_eq!(r.state, TurnState::Running, "{r:?}");
+    assert_eq!(r.owner_instance, turn_store::NIL_OWNER, "{r:?}");
+    assert!(r.lease_until <= chrono::Utc::now(), "{r:?}");
+    // The failure is over; the live turn that held the key is gone.
+    sqlx::raw_sql("DROP TRIGGER refuse_end ON turn")
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(held);
+    recover_pass(&rec).await.unwrap();
+    let r = until_ended(&pool, id).await;
+    assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
+    let r = until_row(&pool, id, "End routed", |r| r.end_routed_at.is_some()).await;
+    assert_eq!(r.resume_count, 1, "{r:?}");
+}
+
+/// A `running` row of this process that no live turn holds is ended `interrupted` by the sweep at the second pass; a live turn's row,
+/// and a row too young to judge, are left alone.
+#[tokio::test]
+async fn the_orphan_sweep_ends_an_own_row_nothing_runs_and_leaves_a_live_turns_row() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-sweep", "none").await;
+    let user = insert_active_user(&pool).await;
+    let p = process(&pool);
+    let mut ids = Vec::new();
+    for conv_ref in ["c-orphan", "c-live", "c-young"] {
+        let id = seed_plain_inbound(&pool, "chan-sweep", conv_ref, user).await;
+        // This process owns it, with a fresh lease: only the sweep can settle it.
+        abandon(&pool, id, p.id(), 50).await;
+        ids.push(id);
+    }
+    let [orphan, live, young] = [ids[0], ids[1], ids[2]];
+    sqlx::query("UPDATE turn SET started_at = now() - interval '5 minutes' WHERE id = ANY($1)")
+        .bind(vec![orphan, live])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _slot = held_slot(
+        &p,
+        SlotKey::new("chan-sweep", "c-live"),
+        &live.to_string(),
+        user,
+    );
+    let rec = p.recovery(3, 3600, true);
+
+    // First sighting: nothing is ended (a turn that is just starting or ending must not be caught).
+    recover_pass(&rec).await.unwrap();
+    assert_eq!(row(&pool, orphan).await.state, TurnState::Running);
+    // Second consecutive pass: the orphan ends with the coded End.
+    let counts = recover_pass(&rec).await.unwrap();
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    let r = until_ended(&pool, orphan).await;
+    assert_eq!(r.end_reason, Some(EndReason::Interrupted), "{r:?}");
+    until_row(&pool, orphan, "End routed", |r| r.end_routed_at.is_some()).await;
+    recover_pass(&rec).await.unwrap();
+    assert_eq!(row(&pool, live).await.state, TurnState::Running);
+    assert_eq!(
+        row(&pool, young).await.state,
+        TurnState::Running,
+        "started less than a lease ago"
+    );
+}
+
+/// A startup pass claims in batches: more rows than one batch are all settled.
+#[tokio::test]
+async fn startup_settles_more_rows_than_one_claim_batch() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-batch", "none").await;
+    let user = insert_active_user(&pool).await;
+    let conv = conversation_of(&pool, "chan-batch", "c1", user).await;
+    let n = (kubeclaw_coordinator::turn::recovery::CLAIM_BATCH * 2 + 20) as usize;
+    let mut ids = Vec::new();
+    for i in 0..n {
+        ids.push(
+            seed_running_row(
+                &pool,
+                TurnKind::TaskResult,
+                "chan-batch",
+                "c1",
+                user,
+                conv,
+                format!("task-{i}"),
+                None,
+            )
+            .await,
+        );
+    }
+    let p = process(&pool);
+    let counts = p.startup(3).await;
+    assert_eq!(counts.interrupted, n as u64, "{counts:?}");
+    let ended: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM turn WHERE id = ANY($1) AND state = 'ended'")
+            .bind(&ids)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(ended, n as i64);
+}

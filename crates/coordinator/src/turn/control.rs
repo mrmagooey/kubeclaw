@@ -781,6 +781,11 @@ impl TurnControl {
         self.admit(key, adm, true, false)
     }
 
+    /// Whether `turn_id` is a turn this scheduler knows (running or queued): the orphan sweep's "live set".
+    pub fn is_live(&self, turn_id: &str) -> bool {
+        self.lock().by_turn.contains_key(turn_id)
+    }
+
     /// Whether a turn holds `key`'s slot right now.
     pub fn key_busy(&self, key: &SlotKey) -> bool {
         self.lock().slots.get(key).is_some_and(|s| s.running.is_some())

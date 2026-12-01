@@ -1,7 +1,7 @@
 //! Restart recovery of durable turn rows (docs/specs/2026-11-30-v2-durable-turns.md T5-T8, T15).
 //!
 //! [`recover_pass`] claims the unfinished `turn` rows another process owned whose lease lapsed (`kubeclaw_store::turn::claim_lapsed`:
-//! `FOR UPDATE SKIP LOCKED`, never this process's own) in ONE transaction and settles each:
+//! `FOR UPDATE SKIP LOCKED`, never this process's own) in batches of `CLAIM_BATCH` rows, one transaction per batch, and settles each:
 //!
 //! * `queued` inbound, young enough (`KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`): taken over (owner and lease) and, after the commit, admitted
 //!   to the `TurnControl` in `created_at` order through `enter_recovered` (per-key FIFO and cap, no owner cap) and run by a detached task
@@ -15,17 +15,22 @@
 //! of another owner whatever its lease (`startup_claim_all`; lapsed-only for tests that run two `Wiring`s on one database) and decides per
 //! `running` row, by `resume_decide::decide`, whether to continue it from its durable transcript (`take_over_for_resume` plus a slot
 //! reserved through `enter_recovered`) or end it `interrupted` as today. Phase 1 is database work only and fires the scheduler's gate on
-//! EVERY exit; phase 2 (the heal, the End sends, the detached runs) continues in the background.
+//! EVERY exit; phase 2 starts the detached runs first, then heals and sends the Ends, in the background.
 //!
-//! Per-row writes run in a savepoint of the claim transaction: a row whose writes fail is logged (its id only) and rolled back alone,
+//! The periodic pass also sweeps orphans (`sweep_orphans`): a `running` row of THIS process that no live turn holds, at two consecutive
+//! passes, ends `interrupted`. A failed write on a taken-over row parks it under the nil owner (`store::release_for_reclaim`) so the next
+//! pass claims it.
+//!
+//! Per-row writes run in a savepoint of the batch's transaction: a row whose writes fail is logged (its id only) and rolled back alone,
 //! the rows behind it are still settled in the same pass, and it is retried by the next one. An interrupted turn's history is healed
 //! AFTER the commit, holding the conversation's slot (a live turn there means the heal is skipped: its own `tool_use` may be unanswered).
 //!
 //! Every End is sent only AFTER the database transaction commits, through `RegistryOutboundSink::end_recovered`, and `end_routed_at` is
 //! set once the End path took it. Nothing here changes what a live turn does.
 
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -48,6 +53,9 @@ use crate::channel::Dequeued;
 pub const CLAIM_LIMIT: i64 = 100;
 /// The most rows the startup pass claims (spec 7); a row beyond it is settled by the periodic pass (`interrupted`).
 pub const STARTUP_CLAIM_LIMIT: i64 = 1000;
+/// The most rows one claim transaction locks (`FOR UPDATE`): a pass claims, decides and commits in batches of this size, so the row
+/// locks are not held across the decisions of up to [`STARTUP_CLAIM_LIMIT`] rows.
+pub const CLAIM_BATCH: i64 = 50;
 /// How often the `turn_recovery` loop runs a pass (the startup pass runs from `serve`).
 pub const PASS_EVERY: Duration = Duration::from_secs(30);
 
@@ -72,6 +80,8 @@ pub struct Recovery {
     pub resume: ResumeCfg,
     /// [`recover_startup`] claims every foreign unfinished row whatever its lease (`CoordinatorConfig::startup_claim_all`).
     pub claim_all: bool,
+    /// The orphan sweep's memory: the rows of this process that no live turn held at the previous periodic pass (shared by clones).
+    orphan_seen: Arc<Mutex<HashSet<Uuid>>>,
 }
 
 impl Recovery {
@@ -95,6 +105,7 @@ impl Recovery {
                 max_age: Duration::from_secs(3600),
             },
             claim_all: true,
+            orphan_seen: Arc::default(),
         }
     }
 
@@ -219,11 +230,15 @@ async fn settle_row(
     })))
 }
 
-/// What the claim transaction produced, in claim order.
+/// What one claim transaction produced, in claim order.
 struct Claimed {
     /// Rows to run: queued inbound messages and (startup only) rows to resume, in `created_at` order.
     runs: Vec<Run>,
     settled: Vec<Settled>,
+    /// How many rows the claim returned (settled or not).
+    fetched: i64,
+    /// Rows whose savepoint rolled back: left for the next pass, and kept out of this pass's later batches.
+    failed: Vec<Uuid>,
 }
 
 enum Run {
@@ -239,26 +254,31 @@ impl Run {
     }
 }
 
-/// The claim transaction of a pass: claims the rows (`all_foreign`: every unfinished row of another owner, else the lapsed ones), settles
-/// each in a savepoint and commits. `Err` only when the transaction itself failed; a per-row problem rolls back that row's savepoint
-/// alone, is logged by row id, and leaves the row for the next pass.
-async fn claim_and_settle(rec: &Recovery, startup: bool) -> anyhow::Result<Claimed> {
+/// One claim transaction of a pass: claims up to `limit` rows (`startup`: every unfinished row of another owner when `claim_all`, else
+/// the lapsed ones; the periodic pass: the lapsed ones), settles each in a savepoint and commits. `Err` only when the transaction itself
+/// failed (nothing of it is applied); a per-row problem rolls back that row's savepoint alone, is logged by row id, and leaves the row
+/// for the next pass.
+async fn claim_batch(
+    rec: &Recovery,
+    startup: bool,
+    limit: i64,
+    exclude: &[Uuid],
+) -> anyhow::Result<Claimed> {
     let pool = &rec.deps.pool;
     let me = rec.deps.background.instance_id();
     let mut claimed = Claimed {
         runs: Vec::new(),
         settled: Vec::new(),
+        fetched: 0,
+        failed: Vec::new(),
     };
     let mut tx = pool.begin().await?;
-    let rows = if startup {
-        if rec.claim_all {
-            store::claim_all_foreign_unfinished(&mut tx, me, STARTUP_CLAIM_LIMIT).await?
-        } else {
-            store::claim_lapsed(&mut tx, me, STARTUP_CLAIM_LIMIT).await?
-        }
+    let rows = if startup && rec.claim_all {
+        store::claim_all_foreign_unfinished_excluding(&mut tx, me, limit, exclude).await?
     } else {
-        store::claim_lapsed(&mut tx, me, CLAIM_LIMIT).await?
+        store::claim_lapsed_excluding(&mut tx, me, limit, exclude).await?
     };
+    claimed.fetched = i64::try_from(rows.len()).unwrap_or(i64::MAX);
     if rows.is_empty() {
         tx.commit().await?;
         return Ok(claimed);
@@ -279,6 +299,7 @@ async fn claim_and_settle(rec: &Recovery, startup: bool) -> anyhow::Result<Claim
             Err(e) => {
                 tracing::error!(error = %e, turn_id = %id, "recovery: settling a turn row failed; leaving it for the next pass");
                 sp.rollback().await?;
+                claimed.failed.push(id);
             }
         }
     }
@@ -286,43 +307,169 @@ async fn claim_and_settle(rec: &Recovery, startup: bool) -> anyhow::Result<Claim
     Ok(claimed)
 }
 
-/// One recovery pass (see the module doc). `Err` only when the claim transaction itself failed; a per-row problem rolls back that row's
-/// savepoint alone, is logged by row id, and leaves the row for the next pass (the rows behind it are still settled).
-pub async fn recover_pass(rec: &Recovery) -> anyhow::Result<RecoveryCounts> {
-    let mut counts = RecoveryCounts::default();
-    let Claimed { runs, settled } = claim_and_settle(rec, false).await?;
-    if runs.is_empty() && settled.is_empty() {
-        return Ok(counts);
-    }
-    heal_interrupted(rec, &settled).await;
-    // Ends go out only now, after the commit.
-    send_settled(rec, settled, &mut counts).await;
-    // Admission is synchronous and in `created_at` order (the claim's order), before any concurrent work, so a key's FIFO is kept.
-    let (spawns, over_cap) = admit_runs(rec, runs, &mut counts).await;
-    send_settled(rec, over_cap, &mut counts).await;
-    start_runs(rec, spawns);
-    Ok(counts)
+/// What phase 1 of a pass produced: every batch committed and its runs admitted (their slots reserved), in claim order.
+struct Phase1 {
+    spawns: Vec<Spawn>,
+    /// Settled rows (and the rows refused at admission) whose Ends are still to be sent.
+    settled: Vec<Settled>,
+    /// A claim transaction failed after the batches before it were committed and admitted: the pass goes on with what it has (those
+    /// rows are taken over and their slots held, so they must still be started) and returns this error at the end.
+    err: Option<anyhow::Error>,
 }
 
-/// The process's first pass (spec 7): phase 1 claims every foreign unfinished row, decides each `running` one and reserves the slot of
-/// every row it will run, then fires the scheduler's gate (`signal`, which also fires on an error return or a panic); phase 2 heals the
-/// interrupted histories, sends the Ends and starts the detached runs. `Err` only when the claim transaction itself failed. The returned
-/// counts leave out rows resumed from their transcript (they are in `kubeclaw_turn_resumes_total`).
+/// The claim of a pass, in batches of [`CLAIM_BATCH`] rows up to the pass's limit. Each batch commits, then its runs are admitted to the
+/// `TurnControl` (`enter_recovered`) at once, so the reservation window of a taken-over row is short; batches run oldest first, so a
+/// key's FIFO is kept across them.
+async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCounts) -> Phase1 {
+    let mut out = Phase1 {
+        spawns: Vec::new(),
+        settled: Vec::new(),
+        err: None,
+    };
+    let mut remaining = if startup {
+        STARTUP_CLAIM_LIMIT
+    } else {
+        CLAIM_LIMIT
+    };
+    let mut failed: Vec<Uuid> = Vec::new();
+    while remaining > 0 {
+        let take = remaining.min(CLAIM_BATCH);
+        let batch = match claim_batch(rec, startup, take, &failed).await {
+            Ok(b) => b,
+            Err(e) => {
+                out.err = Some(e);
+                break;
+            }
+        };
+        remaining -= batch.fetched;
+        failed.extend(batch.failed);
+        out.settled.extend(batch.settled);
+        let (spawns, over_cap) = admit_runs(rec, batch.runs, counts).await;
+        out.spawns.extend(spawns);
+        out.settled.extend(over_cap);
+        if batch.fetched < take {
+            break;
+        }
+    }
+    out
+}
+
+/// One recovery pass (see the module doc). `Err` only when a claim transaction itself failed; a per-row problem rolls back that row's
+/// savepoint alone, is logged by row id, and leaves the row for the next pass (the rows behind it are still settled). The detached runs
+/// are started before anything that can fail or panic (the heal, the End sends): an admitted run holds its slot and its row is taken
+/// over, so dropping it would leave the row unfinished for this process's life.
+pub async fn recover_pass(rec: &Recovery) -> anyhow::Result<RecoveryCounts> {
+    let mut counts = RecoveryCounts::default();
+    let Phase1 {
+        spawns,
+        mut settled,
+        err,
+    } = claim_and_admit(rec, false, &mut counts).await;
+    start_runs(rec, spawns);
+    settled.extend(sweep_orphans(rec).await);
+    heal_interrupted(rec, &settled).await;
+    // Ends go out only now, after the commits.
+    send_settled(rec, settled, &mut counts).await;
+    match err {
+        Some(e) => Err(e),
+        None => Ok(counts),
+    }
+}
+
+/// The process's first pass (spec 7): phase 1 claims every foreign unfinished row (in batches), decides each `running` one and reserves
+/// the slot of every row it will run, then fires the scheduler's gate (`signal`, which also fires on an error return or a panic); phase 2
+/// starts the detached runs FIRST (they hold their slots and their rows are taken over), then heals the interrupted histories and sends
+/// the Ends. `Err` only when a claim transaction itself failed. The returned counts leave out rows resumed from their transcript (they
+/// are in `kubeclaw_turn_resumes_total`).
 pub async fn recover_startup(
     rec: &Recovery,
     signal: Phase1Signal,
 ) -> anyhow::Result<RecoveryCounts> {
     let mut counts = RecoveryCounts::default();
-    // Phase 1: database only. The claim, the decisions and the takeovers are one transaction; the admissions follow it, in claim order.
-    let Claimed { runs, mut settled } = claim_and_settle(rec, true).await?;
-    let (spawns, over_cap) = admit_runs(rec, runs, &mut counts).await;
-    settled.extend(over_cap);
+    // Phase 1: database only. Each batch is one transaction (claim, decisions, takeovers); its admissions follow its commit.
+    let Phase1 {
+        spawns,
+        settled,
+        err,
+    } = claim_and_admit(rec, true, &mut counts).await;
     signal.fire();
     // Phase 2.
+    start_runs(rec, spawns);
     heal_interrupted(rec, &settled).await;
     send_settled(rec, settled, &mut counts).await;
-    start_runs(rec, spawns);
-    Ok(counts)
+    match err {
+        Some(e) => Err(e),
+        None => Ok(counts),
+    }
+}
+
+/// The orphan sweep of the periodic pass: a `running` row this process owns that no live turn holds is a row nothing will ever finish
+/// (`renew_leases` renews it for ever and the claims skip own rows): a takeover whose run never started, or a turn whose end write
+/// was lost. Such a row, started more than one lease ago and found not live at two consecutive passes (so a turn that is just starting
+/// or just ending is never caught), ends `interrupted`; its Ends is sent by the caller. Skipped while the process drains: rows then stay
+/// `running` on purpose.
+async fn sweep_orphans(rec: &Recovery) -> Vec<Settled> {
+    let control = &rec.deps.turn_control;
+    if control.is_shut_down() {
+        return Vec::new();
+    }
+    let pool = &rec.deps.pool;
+    let me = rec.deps.background.instance_id();
+    let rows = match store::list_running_owned_older_than(pool, me, LEASE, CLAIM_LIMIT).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!(error = %e, "recovery: listing this process's running rows for the orphan sweep failed");
+            return Vec::new();
+        }
+    };
+    let orphans: HashSet<Uuid> = rows
+        .iter()
+        .filter(|r| !control.is_live(&r.id.to_string()))
+        .map(|r| r.id)
+        .collect();
+    let confirmed: HashSet<Uuid> = {
+        let mut seen = rec.orphan_seen.lock().unwrap_or_else(|e| e.into_inner());
+        let confirmed = orphans.intersection(&seen).copied().collect();
+        *seen = orphans;
+        confirmed
+    };
+    let mut out = Vec::new();
+    for row in rows.into_iter().filter(|r| confirmed.contains(&r.id)) {
+        // Re-checked right before the write: a turn that took the row meanwhile wins.
+        if control.is_live(&row.id.to_string()) {
+            continue;
+        }
+        match store::end(pool, row.id, EndReason::Interrupted).await {
+            Ok(true) => {}
+            Ok(false) => continue,
+            Err(e) => {
+                tracing::warn!(error = %e, turn_id = %row.id, "recovery: ending an orphaned turn row failed; retrying at the next pass");
+                continue;
+            }
+        }
+        tracing::warn!(turn_id = %row.id, "recovery: a running turn row of this process has no live turn; ending it interrupted");
+        if let Err(e) =
+            kubeclaw_store::approval_request::cancel_pending_for_turn(pool, &row.id.to_string())
+                .await
+        {
+            tracing::error!(error = %e, turn_id = %row.id, "recovery: cancelling an orphaned turn's approvals failed");
+        }
+        out.push(Settled {
+            row,
+            reason: EndReason::Interrupted,
+            label: None,
+        });
+    }
+    out
+}
+
+/// Best effort after a failed write on a row this process took over: parks it under the nil owner with a lapsed lease so the periodic pass
+/// claims and settles it (otherwise `renew_leases` would keep it alive for ever). A failure is only logged: the orphan sweep is the
+/// backstop.
+async fn release_for_reclaim(pool: &sqlx::PgPool, me: Uuid, id: Uuid) {
+    if let Err(e) = store::release_for_reclaim(pool, id, me).await {
+        tracing::error!(error = %e, turn_id = %id, "recovery: releasing a row for the next pass failed; the orphan sweep will settle it");
+    }
 }
 
 /// What a run needs once admitted.
@@ -388,6 +535,7 @@ async fn admit_runs(
                     tracing::warn!(turn_id = %row.id, "recovery: no queue room for a recovered turn; ending it expired");
                     if let Err(e) = store::end(pool, row.id, EndReason::Expired).await {
                         tracing::error!(error = %e, turn_id = %row.id, "recovery: ending an over-cap turn row failed");
+                        release_for_reclaim(pool, rec.deps.background.instance_id(), row.id).await;
                         continue;
                     }
                     over_cap.push(Settled {
@@ -422,6 +570,8 @@ async fn admit_runs(
                         tracing::warn!(turn_id = %row.id, "recovery: no free slot for a turn to resume; ending it interrupted");
                         if let Err(e) = settle_refused_row(pool, &row).await {
                             tracing::error!(error = %e, turn_id = %row.id, "recovery: ending a refused resume row failed");
+                            release_for_reclaim(pool, rec.deps.background.instance_id(), row.id)
+                                .await;
                             continue;
                         }
                         over_cap.push(Settled {
@@ -457,6 +607,7 @@ pub async fn end_resume_refused(
 ) {
     if let Err(e) = settle_refused_row(&deps.pool, row).await {
         tracing::error!(error = %e, turn_id = %row.id, "recovery: ending a refused resumed turn failed");
+        release_for_reclaim(&deps.pool, deps.background.instance_id(), row.id).await;
         return;
     }
     note_recovered("interrupted", 1);
