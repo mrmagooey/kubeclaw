@@ -47,7 +47,14 @@ impl Drop for Cleanup {
 }
 
 fn conversation_rows(env: &DeviceEnv, conv: &str) -> Result<String> {
-    env.admin_cli(&["conversation", "ls", "--instance", DEVICE_INSTANCE, "--ref", conv])
+    env.admin_cli(&[
+        "conversation",
+        "ls",
+        "--instance",
+        DEVICE_INSTANCE,
+        "--ref",
+        conv,
+    ])
 }
 
 #[test]
@@ -56,7 +63,10 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
     let pid = std::process::id();
     let username = format!("e2e-forget-{pid}");
     let aci = fresh_aci();
-    let _cleanup = Cleanup { username: username.clone(), aci: aci.clone() };
+    let _cleanup = Cleanup {
+        username: username.clone(),
+        aci: aci.clone(),
+    };
 
     // A fresh human with no grants (an admin-less account is eligible), linked to a fresh ACI on the attested instance. The CTE keeps
     // psql's command tag out of the output.
@@ -69,9 +79,18 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
          VALUES ('{principal}', '{DEVICE_INSTANCE}', 'llm_turn', 1000.0, 1000.0, 10.0, now())"
     ))?;
     let provider = format!("channel:{DEVICE_INSTANCE}");
-    env.admin_cli(&["link-identity", "--provider", &provider, "--subject", &aci, "--username", &username])?;
+    env.admin_cli(&[
+        "link-identity",
+        "--provider",
+        &provider,
+        "--subject",
+        &aci,
+        "--username",
+        &username,
+    ])?;
 
-    // The account owns one direct conversation (created by its first message; whatever the turn answers does not matter here).
+    // The account has one direct conversation (created by its first message; on this vehicle it has no owner_principal, so the erase
+    // must find it as a direct conversation only this principal spoke in; whatever the turn answers does not matter here).
     let conv = unique("conv-forget");
     env.say(&aci, &conv, "hello before forgetting")?;
     ensure!(
@@ -82,10 +101,16 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
     // A confirmation without a pending request is ordinary text (it reaches the model, never the erase).
     let early = env.say(&aci, &conv, "ERASE ME")?;
     assert!(
-        !early.text.contains(FINAL_TEXT) && early.error_code.as_deref() != Some("self_erase_refused"),
+        !early.text.contains(FINAL_TEXT)
+            && early.error_code.as_deref() != Some("self_erase_refused"),
         "ERASE ME without a pending /forget-me must be ordinary text: {early:?}"
     );
-    assert_eq!(psql_scalar(&format!("SELECT erased_at IS NOT NULL FROM \"user\" WHERE id = '{principal}'"))?, "f");
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT erased_at IS NOT NULL FROM \"user\" WHERE id = '{principal}'"
+        ))?,
+        "f"
+    );
 
     // /forget-me: the request text, verbatim head and tail, and a pending row.
     let request = env.say(&aci, &conv, "/forget-me")?;
@@ -95,10 +120,17 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
         "the request text is the fixed prompt: {request:?}"
     );
     assert_eq!(
-        psql_scalar(&format!("SELECT count(*) FROM self_erase_request WHERE principal = '{principal}'"))?,
+        psql_scalar(&format!(
+            "SELECT count(*) FROM self_erase_request WHERE principal = '{principal}'"
+        ))?,
         "1"
     );
-    assert_eq!(psql_scalar(&format!("SELECT erased_at IS NOT NULL FROM \"user\" WHERE id = '{principal}'"))?, "f");
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT erased_at IS NOT NULL FROM \"user\" WHERE id = '{principal}'"
+        ))?,
+        "f"
+    );
 
     // ERASE ME: the final reply comes first, then the erase runs detached.
     let confirmed = env.say(&aci, &conv, "ERASE ME")?;
@@ -116,17 +148,28 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
             ))?;
             Ok((s == "disabled,true").then_some(s))
         },
-        || psql_scalar(&format!("SELECT status || ',' || (erased_at IS NOT NULL)::text FROM \"user\" WHERE id = '{principal}'")).unwrap_or_default(),
+        || {
+            psql_scalar(&format!("SELECT status || ',' || (erased_at IS NOT NULL)::text FROM \"user\" WHERE id = '{principal}'")).unwrap_or_default()
+        },
     )?;
     assert_eq!(state, "disabled,true");
 
     // The owned conversation is gone and the admin API agrees the user cannot come back.
-    assert_eq!(conversation_rows(env, &conv)?.trim(), "", "the owned conversation is erased");
+    assert_eq!(
+        conversation_rows(env, &conv)?.trim(),
+        "",
+        "the owned conversation is erased"
+    );
     assert!(
         env.admin_cli(&["user", "enable", &username]).is_err(),
         "an erased user stays a disabled tombstone (409 user_erased)"
     );
-    assert_eq!(psql_scalar(&format!("SELECT count(*) FROM self_erase_request WHERE principal = '{principal}'"))?, "0");
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM self_erase_request WHERE principal = '{principal}'"
+        ))?,
+        "0"
+    );
 
     // The audit trail: the self rows (requested, confirmed) carry via = 'self' and the user as principal; no username in the reason.
     for reason in ["self-erase requested", "self-erase confirmed"] {
@@ -148,7 +191,11 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
 
     // Later messages from the identity are refused as a disabled user (the wire never says why).
     let later = env.say(&aci, &unique("conv-after"), "anyone there?")?;
-    assert_eq!(later.error_code.as_deref(), Some("identity_invalid"), "{later:?}");
+    assert_eq!(
+        later.error_code.as_deref(),
+        Some("identity_invalid"),
+        "{later:?}"
+    );
     Ok(())
 }
 
@@ -158,10 +205,18 @@ fn forget_me_from_an_unlinked_identity_is_refused_and_erases_nothing() -> Result
     // A native identity with no linked account is anonymous: not eligible (spec 8.2 check 3).
     let ghost = fresh_aci();
     let refused = env.say(&ghost, &unique("conv-ghost"), "/forget-me")?;
-    assert_eq!(refused.error_code.as_deref(), Some("self_erase_refused"), "{refused:?}");
+    assert_eq!(
+        refused.error_code.as_deref(),
+        Some("self_erase_refused"),
+        "{refused:?}"
+    );
+    // A refusal is an error reply (empty text): the code and the message carry it.
     assert!(
-        refused.text.contains("not verified well enough"),
-        "the unverified refusal text: {refused:?}"
+        refused
+            .error_message
+            .as_deref()
+            .is_some_and(|m| m.contains("not verified well enough")),
+        "the unverified refusal message: {refused:?}"
     );
     Ok(())
 }

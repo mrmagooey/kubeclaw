@@ -26,7 +26,10 @@ struct Marker {
 }
 impl Drop for Marker {
     fn drop(&mut self) {
-        let _ = psql_scalar(&format!("DELETE FROM kubeclaw_restore WHERE dump = '{}'", self.dump));
+        let _ = psql_scalar(&format!(
+            "DELETE FROM kubeclaw_restore WHERE dump = '{}'",
+            self.dump
+        ));
     }
 }
 
@@ -45,6 +48,15 @@ fn a_restore_marker_holds_the_orphan_sweep_until_the_operator_releases_it() -> R
     let dump = format!("e2e-sweep-hold-{}", std::process::id());
     // A killed earlier run's leftovers first, then the guard for this one.
     psql_scalar("DELETE FROM kubeclaw_restore WHERE dump LIKE 'e2e-sweep-hold-%'")?;
+    // The hold is decided by the NEWEST marker row, so deleting ours at cleanup would revive an older unreleased one: refuse to
+    // start (a skip, not a failure) when the newest remaining row is a live hold.
+    if psql_scalar("SELECT COALESCE((SELECT released_at IS NULL FROM kubeclaw_restore ORDER BY id DESC LIMIT 1), false)")? == "t" {
+        eprintln!(
+            "SKIPPED a_restore_marker_holds_the_orphan_sweep_until_the_operator_releases_it: the cluster already has an unreleased \
+             restore marker (a real hold); release it with `volume orphans release` first so this test's cleanup cannot revive it"
+        );
+        return Ok(());
+    }
     let _marker = Marker { dump: dump.clone() };
 
     let before = list(&session)?;
@@ -66,36 +78,70 @@ fn a_restore_marker_holds_the_orphan_sweep_until_the_operator_releases_it() -> R
     let (ok, _out, err) = run_admin_cli(
         &session.binary,
         &session.addr,
-        &["volume", "orphans", "release", "--expected-orphans", &wrong, "--token", &session.token],
+        &[
+            "volume",
+            "orphans",
+            "release",
+            "--expected-orphans",
+            &wrong,
+            "--token",
+            &session.token,
+        ],
         None,
     )?;
     assert!(!ok, "a wrong --expected-orphans must be refused");
     assert!(err.contains("conflict"), "a 409 orphans_changed: {err}");
-    assert_eq!(psql_scalar(&format!("SELECT released_at IS NULL FROM kubeclaw_restore WHERE id = {id}"))?, "t");
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT released_at IS NULL FROM kubeclaw_restore WHERE id = {id}"
+        ))?,
+        "t"
+    );
     assert_eq!(list(&session)?["held"], true);
 
     // The right count releases (retry once: an orphan can age past the grace between the list and the release).
     let mut released = None;
     for _ in 0..3 {
-        let n = list(&session)?["orphans"].as_array().map(Vec::len).unwrap_or(0).to_string();
+        let n = list(&session)?["orphans"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or(0)
+            .to_string();
         let (ok, out, err) = run_admin_cli(
             &session.binary,
             &session.addr,
-            &["volume", "orphans", "release", "--expected-orphans", &n, "--token", &session.token],
+            &[
+                "volume",
+                "orphans",
+                "release",
+                "--expected-orphans",
+                &n,
+                "--token",
+                &session.token,
+            ],
             None,
         )?;
         if ok {
             released = Some(serde_json::from_str::<Value>(&out)?);
             break;
         }
-        ensure!(err.contains("conflict"), "the release failed for another reason: {err}");
+        ensure!(
+            err.contains("conflict"),
+            "the release failed for another reason: {err}"
+        );
     }
-    let released = released.ok_or_else(|| anyhow::anyhow!("the release never matched the live orphan count"))?;
+    let released = released
+        .ok_or_else(|| anyhow::anyhow!("the release never matched the live orphan count"))?;
     assert_eq!(released["released"], true, "{released}");
 
     let after = list(&session)?;
     assert_eq!(after["held"], false, "{after}");
-    assert_eq!(psql_scalar(&format!("SELECT released_at IS NOT NULL FROM kubeclaw_restore WHERE id = {id}"))?, "t");
+    assert_eq!(
+        psql_scalar(&format!(
+            "SELECT released_at IS NOT NULL FROM kubeclaw_restore WHERE id = {id}"
+        ))?,
+        "t"
+    );
     assert!(
         psql_scalar("SELECT count(*) FROM authz_audit WHERE resource = 'volumes:orphans' AND via = 'admin' AND reason LIKE 'restore hold released: expected_orphans=%' AND created_at > now() - interval '5 minutes'")?
             .parse::<i64>()?
@@ -107,9 +153,20 @@ fn a_restore_marker_holds_the_orphan_sweep_until_the_operator_releases_it() -> R
     let (ok, _out, err) = run_admin_cli(
         &session.binary,
         &session.addr,
-        &["volume", "orphans", "release", "--expected-orphans", "0", "--token", &session.token],
+        &[
+            "volume",
+            "orphans",
+            "release",
+            "--expected-orphans",
+            "0",
+            "--token",
+            &session.token,
+        ],
         None,
     )?;
-    assert!(!ok && err.contains("conflict"), "no hold left to release: {err}");
+    assert!(
+        !ok && err.contains("conflict"),
+        "no hold left to release: {err}"
+    );
     Ok(())
 }
