@@ -417,8 +417,24 @@ A verified example is `reference/capability-summarise` (tool
 Every request the coordinator or gateway sends your capability carries
 `Authorization: Bearer <identity token>`. Verify it before doing any work and
 before calling the gateway; reject the request if it fails. The verified
-pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
-`fetch_keys`, `verify_with_refresh`).
+pattern is the capability SDK, `kubeclaw-capability-sdk` (`crates/capability-sdk`): `bearer_token` reads the header,
+`KeyClient::verify_with_refresh` (feature `fetch`) fetches `/keys` at startup (10 s timeout, 1 MiB cap), caches it and refreshes it, single-flight
+and at most once per 5 s, ONLY when a token names an unknown `kid` (a bad token never causes a fetch). It is the strict tool-call check: it
+accepts a token with no `purpose` and nothing else; `verify_purpose_with_refresh(token, aud, Purpose::Probe | Lifecycle | TaskEvent)` is the
+check for the hooks that carry a purpose, and `verify_any_purpose_with_refresh` (unsafe for tool calls: you must fence `purpose` yourself) is
+what the reference capabilities use. Every failure is a typed, `#[non_exhaustive]` `VerifyError` whose `Display` is the rejection text.
+`VerifyingKeyRing::verify_identity` is the check itself. The SDK's typed hook arguments and results (`kubeclaw_capability_sdk::hooks`) are forward compatible: unknown fields are ignored, an
+unrecognised enum value reads as `Unknown`, and the types are `#[non_exhaustive]`; the proto schemas stay the authority for what the
+coordinator sends. `reference/capability-echo/src/main.rs` and
+`reference/capability-summarise/src/main.rs` use it; `capability-external` and `capability-auth-proxy` use the core without `fetch`.
+Depend on it from a tag (channel adapter guide, section 17):
+
+```toml
+kubeclaw-capability-sdk = { git = "https://github.com/mrmagooey/kubeclaw.git", tag = "v0.1.0", features = ["fetch"] }
+```
+
+(`rev = "<sha>"` until the first tag exists.) The `mint` feature is a signing key ring for tests and the conformance harness; an author
+does not need it, because only the broker signs tokens in production.
 
 - **Keys.** `GET {broker_url}/keys` (unauthenticated; the keys are public)
   returns JSON `{"verifying_keys": {"<kid>": "<base64url Ed25519 public key,
@@ -434,7 +450,7 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   the signature against that key, that it has not expired (no clock-skew
   leeway), that its type claim marks it an identity token, and that `aud`
   equals your own registered capability name
-  (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
+  (`VerifyingKeyRing::verify_identity`, `crates/capability-sdk/src/verify.rs`).
 - **Claims you get:** `sub` (the charged principal's UUID; that principal's username is the
   user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
@@ -445,6 +461,24 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
 - **Rotation.** On any verification failure (typically an unknown `kid`
   after the broker rotated keys), refresh the key set once and retry once
   before rejecting. A token that still fails against fresh keys is rejected.
+
+### Verifying with a stock JOSE library (TypeScript)
+
+A TypeScript capability needs no SDK: the broker serves its keys as a JWK Set, and stock `jose` verifies the token against it.
+
+```ts
+import { createRemoteJWKSet, jwtVerify } from "jose";
+const jwks = createRemoteJWKSet(new URL(`${process.env.KUBECLAW_BROKER_URL}/keys.jwks`));
+export async function verifyIdentity(token: string, capabilityName: string) {
+  const { payload } = await jwtVerify(token, jwks, { audience: capabilityName, algorithms: ["EdDSA"], clockTolerance: 0 });
+  if (payload.typ !== "identity") throw new Error("not an identity token");
+  return payload; // sub, channel_instance, conversation_ref, purpose, ... (the claims table above)
+}
+```
+
+- The remote set refetches on an unknown `kid` (jose's cooldown applies), which covers key rotation.
+- A tool Job passes `tool:<name>` as the audience (section 5c), not the bare capability name.
+- A `purpose` claim must be fenced by the caller: a probe, lifecycle or task-event token verifies like any other (sections 5m and 5o).
 
 ### Identity token claims on the wire
 
@@ -476,7 +510,7 @@ Use this to check your verifier. This key pair exists only in this guide. It is 
 your verifier must load keys only from the broker's `/keys`. In your own unit tests you may load this key pair directly; do not ship any
 code path in your capability that accepts it. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
 (2100-01-01) so the vector stays valid. Verifying the token with the public key and the audience `echo` must succeed;
-any other audience must fail. A broker unit test (`crates/broker/src/token.rs`) checks this vector and the claim table
+any other audience must fail. A test in the broker crate (`crates/broker/tests/sdk_guide_docs.rs`, which depends on the SDK) checks this vector and the claim table
 above against the code, so neither can drift unnoticed.
 
 ```text
@@ -548,7 +582,7 @@ unknown key under it is rejected at `put`.
 
 Three states are distinct and a verifier must keep them so: **absent** (not declared, or not
 disclosed), **`[]`** (a group list that is declared and empty) and **`null`** (an email that is
-declared and not on record). In Rust, `kubeclaw-broker` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`, `channel_trust: Option<String>`,
+declared and not on record). In Rust, `kubeclaw-capability-sdk` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`, `channel_trust: Option<String>`,
 `username: Option<String>`, `email: Option<Option<String>>` and
 `groups: Option<Vec<GroupClaim>>` and `conversation_kind: Option<String>`, where `GroupClaim { name, source }`.
 
@@ -1678,7 +1712,8 @@ this release, because an older replica ignores the stored member and would offer
 
 `kubeclaw-conformance-capability` (crate `conformance/capability`) is an MCP client you point at your endpoint to prove it
 interoperates with the coordinator (section 5i) and verifies tokens (section 5b). It speaks raw HTTP, needs no coordinator
-and no cluster, and mints its own tokens.
+and no cluster, and mints its own tokens. The crate depends on `kubeclaw-capability-sdk` (feature `mint`), not on the broker, so
+it builds and packages on its own; it is published with the other artifacts under the one tag (channel adapter guide, section 17).
 
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
@@ -1770,8 +1805,9 @@ event, not the caller).
 
 **The token.** `Authorization: Bearer <identity token>` as in [section 5b](#5b-verifying-the-identity-token), with `aud` = your capability
 name, `purpose` = `lifecycle` and `sub` = `channel_instance` = `conversation_ref` = `kubeclaw-lifecycle` (not a UUID; there are no
-principal claims, the user is in the arguments). Verify it exactly as section 5b says. `verify_identity` accepts any purpose, so the fence is yours:
-refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool. More generally, any token with a `purpose` may call only the hook it is for (section 5o).
+principal claims, the user is in the arguments). Verify it exactly as section 5b says. `verify_identity` accepts any purpose, so the fence is yours
+(in Rust, `VerifyingKeyRing::verify_lifecycle` is that fence for the lifecycle hooks, and `verify_call` refuses a token with any purpose; the arguments
+deserialize into the SDK's `LifecycleArgs`, whose `event` is the `LifecycleEvent` enum): refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool. More generally, any token with a `purpose` may call only the hook it is for (section 5o).
 
 **The delivery contract.**
 - Delivery is at-least-once, not exactly-once: **deduplicate by `event_id`** (a retry or a slow answer after the lease can repeat an event).

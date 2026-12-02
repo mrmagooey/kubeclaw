@@ -4,13 +4,9 @@
 //! (`KeyRing::mint_tunnel`/`verify_tunnel`). The `typ` claim keeps all three
 //! from being interchangeable even though all are signed by the same key.
 
-use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use ed25519_dalek::pkcs8::EncodePrivateKey;
-use ed25519_dalek::SigningKey;
-use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{Algorithm, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -18,27 +14,19 @@ use uuid::Uuid;
 use crate::catalog::CredentialId;
 use crate::secrets::{hex_lower, HostBinding};
 
+// The identity-token surface lives in `kubeclaw-capability-sdk` (docs/specs/2026-12-01-v2-extension-sdk.md section 7); every
+// moved name still resolves here and as `kubeclaw_broker::X`.
+pub use kubeclaw_capability_sdk::{
+    GroupClaim, IdentityClaims, PrincipalClaims, VerifyingKeyRing, LIFECYCLE_PURPOSE,
+    LIFECYCLE_SUBJECT, PROBE_PURPOSE, PROBE_SUBJECT, TASK_EVENT_PURPOSE, TYP_IDENTITY,
+};
+
 /// Existing broker credential tokens get `typ: "broker"`.
 /// Capability identity tokens get `typ: "identity"` plus `aud`.
 /// Tunnel tokens get `typ: "tunnel"` — same `Claims` shape as a broker
 /// token, minted only via the coordinator's admin surface (never offline).
 pub const TYP_BROKER: &str = "broker";
-pub const TYP_IDENTITY: &str = "identity";
 
-/// G6c: the reserved identity subject and purpose of the coordinator's capability health probes (spec section 8). The
-/// subject is deliberately NOT a UUID, so no `PrincipalId` can equal it and the workload gateway (which parses a delegation
-/// `sub` with `Uuid::parse_str`) fails closed on it.
-pub const PROBE_SUBJECT: &str = "kubeclaw-probe";
-pub const PROBE_PURPOSE: &str = "probe";
-/// Forgejo #99: the reserved identity subject and purpose of the coordinator's principal-lifecycle deliveries
-/// (`kubeclaw/on_principal_*`). Like `PROBE_SUBJECT` the subject is deliberately NOT a UUID, so no `PrincipalId` can equal it.
-pub const LIFECYCLE_SUBJECT: &str = "kubeclaw-lifecycle";
-pub const LIFECYCLE_PURPOSE: &str = "lifecycle";
-/// docs/specs/2026-10-28-v2-task-complete-hook.md 4.3: the purpose of the identity token of a `kubeclaw.on_task_complete` delivery.
-/// Unlike the probe and lifecycle tokens its `sub` is the TASK's principal (a real UUID), its `conversation_ref` is empty (the
-/// adapter-native conversation reference stays out of the token and the payload) and it carries the capability's declared claims.
-/// `verify_identity` accepts any purpose, so a capability fences it itself (author guide 5o; conformance C18).
-pub const TASK_EVENT_PURPOSE: &str = "task_event";
 pub const TYP_TUNNEL: &str = "tunnel";
 
 /// Gateway delegation tokens (docs/specs/2026-10-02-v2-capability-composition.md
@@ -243,136 +231,6 @@ pub fn secret_admin_op_hash(
 /// configured byte budget (spec §3.4). Never truncated: the call fails.
 pub const IDENTITY_CLAIMS_TOO_LARGE: &str = "identity_claims_too_large";
 
-/// A group membership as disclosed to a workload (spec §3.1, D5). `source` is
-/// `"local"` or `"oidc:<issuer>"` (the `group_member.source` value).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub struct GroupClaim {
-    pub name: String,
-    pub source: String,
-}
-
-impl GroupClaim {
-    pub fn new(name: impl Into<String>, source: impl Into<String>) -> Self {
-        GroupClaim {
-            name: name.into(),
-            source: source.into(),
-        }
-    }
-}
-
-/// The optional principal claims `mint_identity_with` signs (spec §3.1). Built
-/// by the coordinator from a workload's declaration; this crate only signs
-/// what it is given. Every member is `None` for "not declared or not
-/// disclosed".
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PrincipalClaims {
-    pub channel_verified: Option<bool>,
-    /// `verified` / `attested` / `unverified`; `None` outside a channel context.
-    pub channel_trust: Option<String>,
-    pub username: Option<String>,
-    /// `None` = not disclosed; `Some(None)` = declared, no email on record.
-    pub email: Option<Option<String>>,
-    /// `None` = not disclosed; `Some(vec![])` = declared, no memberships.
-    pub groups: Option<Vec<GroupClaim>>,
-    /// `"direct"` / `"group"`; `None` = not declared. Set by the coordinator's mint after `principal_claims()` returns.
-    pub conversation_kind: Option<String>,
-}
-
-impl PrincipalClaims {
-    /// The disclosed claim NAMES (never values) in the fixed log order.
-    pub fn names(&self) -> Vec<&'static str> {
-        let mut names = Vec::new();
-        if self.channel_verified.is_some() {
-            names.push("channel_verified");
-        }
-        if self.channel_trust.is_some() {
-            names.push("channel_trust");
-        }
-        if self.username.is_some() {
-            names.push("username");
-        }
-        if self.email.is_some() {
-            names.push("email");
-        }
-        if self.groups.is_some() {
-            names.push("groups");
-        }
-        if self.conversation_kind.is_some() {
-            names.push("conversation_kind");
-        }
-        names
-    }
-}
-
-/// `"email": null` must read back as `Some(None)` while an absent `email` reads
-/// as `None` (`#[serde(default)]`); plain `Option<Option<_>>` collapses both.
-fn double_option<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(d).map(Some)
-}
-
-/// The JWT claims embedded in an identity token — the wire shape `mint_identity`
-/// signs and `verify_identity` decodes. `typ`/`aud` exist for the same
-/// token-confusion reason as on `Claims`: `aud` additionally pins the token to
-/// the one capability it was minted for, so a capability can't replay a token
-/// it received against a different capability. The four trailing members are
-/// optional (spec D10): older verifiers ignore them, absent means "not declared
-/// or not disclosed".
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct IdentityTokenClaims {
-    typ: String,
-    aud: String,
-    sub: String,
-    channel_instance: String,
-    conversation_ref: String,
-    exp: i64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    channel_verified: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    channel_trust: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    username: Option<String>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "double_option"
-    )]
-    email: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    groups: Option<Vec<GroupClaim>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    conversation_kind: Option<String>,
-    /// G6c: `probe` on health-probe tokens, absent on every other identity token; older verifiers ignore it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    purpose: Option<String>,
-}
-
-/// What a capability learns after successfully verifying an identity token:
-/// exactly the pinned turn context it needs, plus whichever principal claims
-/// its manifest declared and the channel's trust level allowed (spec §6),
-/// nothing about tokens or keys. `#[non_exhaustive]`: construct only through
-/// `verify_identity`; read fields freely.
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct IdentityClaims {
-    pub principal: String,
-    pub channel_instance: String,
-    pub conversation_ref: String,
-    pub channel_verified: Option<bool>,
-    pub channel_trust: Option<String>,
-    pub username: Option<String>,
-    /// `None` = not disclosed; `Some(None)` = declared, no email on record.
-    pub email: Option<Option<String>>,
-    pub groups: Option<Vec<GroupClaim>>,
-    /// `"direct"` or `"group"`; `None` = the capability did not declare it.
-    pub conversation_kind: Option<String>,
-    /// `Some("probe")` for the coordinator's health probes.
-    pub purpose: Option<String>,
-}
-
 /// A minted token over the configured byte budget (spec §3.4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityClaimsTooLarge {
@@ -531,257 +389,45 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ed25519 signing/verification keys, addressed by `kid`. Every token
-/// carries its signer's `kid` in the header; `verify` looks the key up by
-/// that id rather than trying every known key, so an unknown kid is a
-/// one-line rejection rather than N failed signature checks.
+/// Ed25519 signing/verification keys, addressed by `kid`: the broker's key ring. A newtype over
+/// `kubeclaw_capability_sdk::KeyRing` (generate, JSON, load, rotate, the identity mints and the signing primitives live
+/// there and are reached through `Deref`/`DerefMut`) plus the broker's own mints and verifiers (broker, tunnel, service,
+/// user-credential, delegation and secret-admin tokens).
 ///
-/// This struct — and its `to_json`/`from_json`/`load` form — is the only
-/// place the broker's private signing key exists outside process memory.
-/// The serialised form contains that private key **in the clear**: it is
-/// written only to a Kubernetes Secret mounted at mode 0400, and the file
-/// must never be logged. `load` refuses to read a file that is group- or
-/// world-readable, which catches the most common way that mount goes wrong.
-/// `Clone` (Task 10 M2a review fix): the coordinator loads one `KeyRing`
-/// at startup and hands independent copies to `K8sJobRunner` and
-/// `AnthropicProvider` alike (both mint their own tokens against it) --
-/// needed the moment a second consumer of the same loaded ring showed up,
-/// which nothing before Task 10 exercised. Cloning key material in memory
-/// is fine; the sensitive operation this type already guards against is
-/// writing it to disk or a wire, which `Clone` has no bearing on.
+/// The serialised form (`to_json`) contains the private key **in the clear**: it is written only to a Kubernetes Secret
+/// mounted at mode 0400 and must never be logged. `load` refuses a file with any "other" permission bit. `Clone` because the coordinator
+/// loads one ring at startup and hands independent copies to every component that mints its own tokens.
 #[derive(Debug, Clone)]
-pub struct KeyRing {
-    active_kid: String,
-    active_signing_key: SigningKey,
-    verifying_keys: BTreeMap<String, [u8; 32]>,
-}
+pub struct KeyRing(kubeclaw_capability_sdk::KeyRing);
 
-/// The on-disk / on-wire form of a `KeyRing`. Kept as a private mirror
-/// struct rather than deriving `Serialize`/`Deserialize` on `KeyRing`
-/// itself, because the in-memory type is shaped for how keys are *used*
-/// (a `SigningKey`, raw verifying-key bytes looked up by kid) while this
-/// one is shaped for how they're *stored* (plain base64url text — no
-/// binary blobs inside a Secret).
-#[derive(Serialize, Deserialize)]
-struct KeyRingFile {
-    active_kid: String,
-    /// base64url (no padding) of the 32-byte Ed25519 signing key seed.
-    signing_key_seed: String,
-    /// kid -> base64url (no padding) of the 32-byte Ed25519 public key.
-    /// Every retired key lives here too, not just the active one — losing a
-    /// retired key on restart would make `rotate` meaningless.
-    verifying_keys: BTreeMap<String, String>,
-}
-
-/// The verify-only half of a `KeyRing`: every known public key, addressed by
-/// `kid`, and nothing else — no `active_kid`, no `SigningKey`. This is what a
-/// T2 capability actually receives (via `GET /keys`): enough to check "is
-/// this really the broker speaking for this principal", never enough to mint
-/// a token of its own. Serialises to the same `kid -> base64url public key`
-/// shape `KeyRingFile` uses for its verifying half, so the two stay legible
-/// side by side; unlike `KeyRingFile` there is no `signing_key_seed` field to
-/// even accidentally leave empty — the type has no private-key-shaped slot at
-/// all.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VerifyingKeyRing {
-    /// kid -> base64url (no padding) of the 32-byte Ed25519 public key.
-    verifying_keys: BTreeMap<String, String>,
-}
-
-impl VerifyingKeyRing {
-    /// The same keys as a standard JWK Set (RFC 7517 / RFC 8037): one `OKP`/`Ed25519` JWK per `kid`, in `kid`
-    /// order, each `use: sig`, `alg: EdDSA`. `x` is the same base64url public key `/keys` publishes.
-    pub fn to_jwks(&self) -> serde_json::Value {
-        let keys: Vec<serde_json::Value> = self
-            .verifying_keys
-            .iter()
-            .map(|(kid, x)| {
-                serde_json::json!({
-                    "kty": "OKP",
-                    "crv": "Ed25519",
-                    "kid": kid,
-                    "x": x,
-                    "use": "sig",
-                    "alg": "EdDSA",
-                })
-            })
-            .collect();
-        serde_json::json!({ "keys": keys })
-    }
-
-    /// Verifies an identity token, fully fail-closed: unknown `kid`, bad
-    /// signature, expiry, `typ != TYP_IDENTITY`, or an `aud` that isn't
-    /// `expected_audience` are all `Err`, never an `IdentityClaims` built
-    /// from a token that failed any one of those checks. Mirrors
-    /// `KeyRing::verify`'s structure and error style deliberately.
-    pub fn verify_identity(
-        &self,
-        token: &str,
-        expected_audience: &str,
-    ) -> anyhow::Result<IdentityClaims> {
-        let header = jsonwebtoken::decode_header(token)?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
-        let x = self
-            .verifying_keys
-            .get(&kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
-
-        // Already stored base64url-encoded (no padding) — exactly the form
-        // `DecodingKey::from_ed_components` wants for its "x" parameter — so
-        // no decode/re-encode round trip is needed here, unlike `verify`
-        // which starts from raw bytes.
-        let decoding_key = DecodingKey::from_ed_components(x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
-
-        // Same reasoning as `KeyRing::verify`: no clock-skew leeway to grant.
-        // `set_audience` turns on jsonwebtoken's own `aud` check (off by
-        // default when no audience is configured) — this is the one check
-        // in this function delegated to the library rather than done by
-        // hand, since it's exactly the built-in "claims.aud must be a member
-        // of this set" semantics we want.
-        let mut validation = Validation::new(Algorithm::EdDSA);
-        validation.leeway = 0;
-        validation.set_audience(&[expected_audience]);
-
-        let data = jsonwebtoken::decode::<IdentityTokenClaims>(token, &decoding_key, &validation)?;
-        let claims = data.claims;
-
-        if claims.typ != TYP_IDENTITY {
-            anyhow::bail!("token typ '{}' is not an identity token", claims.typ);
-        }
-
-        Ok(IdentityClaims {
-            principal: claims.sub,
-            channel_instance: claims.channel_instance,
-            conversation_ref: claims.conversation_ref,
-            channel_verified: claims.channel_verified,
-            channel_trust: claims.channel_trust,
-            username: claims.username,
-            email: claims.email,
-            groups: claims.groups,
-            conversation_kind: claims.conversation_kind,
-            purpose: claims.purpose,
-        })
+impl std::ops::Deref for KeyRing {
+    type Target = kubeclaw_capability_sdk::KeyRing;
+    fn deref(&self) -> &Self::Target {
+        &self.0
     }
 }
 
-/// Generates a fresh Ed25519 keypair. Only the raw key material is kept:
-/// `EncodingKey`/`DecodingKey` (the jsonwebtoken wrapper types) implement
-/// neither `Serialize` nor `Deserialize`, so a `KeyRing` that stored them
-/// directly could never survive a restart. `mint`, `verify` and `to_json`
-/// each build the wrapper they need from this raw material on demand.
-fn fresh_keypair() -> (SigningKey, [u8; 32]) {
-    let signing_key = SigningKey::generate(&mut rand::rngs::OsRng);
-    let verifying_key_bytes = signing_key.verifying_key().to_bytes();
-    (signing_key, verifying_key_bytes)
+impl std::ops::DerefMut for KeyRing {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
 }
 
 impl KeyRing {
-    /// Generates a fresh keypair as the sole, active key under `active_kid`.
-    /// This is what tests use to build a self-contained ring of trust, and
-    /// what an operator uses (via `kubeclaw-broker init-keyring`, Task 10)
-    /// to create the file a running broker loads.
+    /// Generates a fresh keypair as the sole, active key under `active_kid` (see the SDK's `KeyRing::generate`).
     pub fn generate(active_kid: &str) -> KeyRing {
-        let (signing_key, verifying_key_bytes) = fresh_keypair();
-        let mut verifying_keys = BTreeMap::new();
-        verifying_keys.insert(active_kid.to_string(), verifying_key_bytes);
-        KeyRing {
-            active_kid: active_kid.to_string(),
-            active_signing_key: signing_key,
-            verifying_keys,
-        }
+        KeyRing(kubeclaw_capability_sdk::KeyRing::generate(active_kid))
     }
 
-    /// Serializes this ring — active kid, active signing key, and every
-    /// retired verification key — to JSON. The output contains a private
-    /// key in the clear; treat it exactly like the secret material it is.
-    pub fn to_json(&self) -> anyhow::Result<String> {
-        let file = KeyRingFile {
-            active_kid: self.active_kid.clone(),
-            signing_key_seed: URL_SAFE_NO_PAD.encode(self.active_signing_key.to_bytes()),
-            verifying_keys: self
-                .verifying_keys
-                .iter()
-                .map(|(kid, bytes)| (kid.clone(), URL_SAFE_NO_PAD.encode(bytes)))
-                .collect(),
-        };
-        Ok(serde_json::to_string_pretty(&file)?)
-    }
-
-    /// Reconstructs a ring from `to_json`'s output. Retired verification
-    /// keys round-trip along with the active signing key — rotation is only
-    /// meaningful if a token signed before a rotation still verifies after
-    /// the process that rotated it has restarted.
+    /// Reconstructs a ring from `to_json`'s output (see the SDK's `KeyRing::from_json`).
     pub fn from_json(s: &str) -> anyhow::Result<KeyRing> {
-        let file: KeyRingFile = serde_json::from_str(s)?;
-        let seed = URL_SAFE_NO_PAD
-            .decode(&file.signing_key_seed)
-            .map_err(|e| anyhow::anyhow!("signing key seed is not valid base64url: {e}"))?;
-        let seed: [u8; 32] = seed
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("signing key seed must be exactly 32 bytes"))?;
-        let active_signing_key = SigningKey::from_bytes(&seed);
-
-        let mut verifying_keys = BTreeMap::new();
-        for (kid, encoded) in file.verifying_keys {
-            let raw = URL_SAFE_NO_PAD.decode(&encoded).map_err(|e| {
-                anyhow::anyhow!("verifying key for kid {kid} is not valid base64url: {e}")
-            })?;
-            let raw: [u8; 32] = raw.try_into().map_err(|_| {
-                anyhow::anyhow!("verifying key for kid {kid} must be exactly 32 bytes")
-            })?;
-            verifying_keys.insert(kid, raw);
-        }
-        Ok(KeyRing {
-            active_kid: file.active_kid,
-            active_signing_key,
-            verifying_keys,
-        })
+        kubeclaw_capability_sdk::KeyRing::from_json(s).map(KeyRing)
     }
 
-    /// Loads a ring from a file on disk — the only way the `kubeclaw-broker`
-    /// binary ever obtains one; it never generates its own (Task 10).
-    /// Refuses to read a file that is world-readable, but permits
-    /// group-readable: this file holds a plaintext private key, and the
-    /// threat model this check defends against is other users on a shared
-    /// host, or another container/pod entirely - `0o007` (reject any
-    /// "other" bit) still covers that. Group-read is not a meaningful
-    /// exposure here: a Kubernetes Secret volume is always root-owned, so
-    /// group-read plus `fsGroup` is the *only* way a non-root container can
-    /// ever read it, and the only processes sharing that group are other
-    /// containers in the same pod's own mount namespace - not a privilege
-    /// boundary this key needs to defend against.
-    ///
-    /// This was originally `mode & 0o077 != 0` (reject group- *or*
-    /// world-readable), which forces root: the sole permission combination
-    /// satisfying "group- and world-readable both forbidden" on a
-    /// root-owned Secret-volume file is 0400 read by root itself. That
-    /// made the one component holding every plaintext secret in the system
-    /// run as root - strictly worse than the world-readable file this check
-    /// was written to prevent. Relaxed after e2e testing against a real
-    /// Kubernetes Secret volume surfaced exactly that chain (Tasks 15/16).
+    /// Loads a ring from a file on disk: the only way the `kubeclaw-broker` binary ever obtains one (see the SDK's
+    /// `KeyRing::load`; a world-readable file is refused).
     pub fn load(path: &std::path::Path) -> anyhow::Result<KeyRing> {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(path)
-                .map_err(|e| anyhow::anyhow!("statting keyring at {}: {e}", path.display()))?
-                .permissions()
-                .mode();
-            if mode & 0o007 != 0 {
-                anyhow::bail!(
-                    "refusing to load keyring at {}: mode {:o} is world-readable; it must be at most \
-                     0440 (owner/group read only) because it contains a plaintext private signing key",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
-        }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("reading keyring at {}: {e}", path.display()))?;
-        KeyRing::from_json(&raw)
+        kubeclaw_capability_sdk::KeyRing::load(path).map(KeyRing)
     }
 
     /// Mints a capability token naming exactly `creds` — no more, no
@@ -795,7 +441,7 @@ impl KeyRing {
         creds: &[CredentialId],
         ttl: Duration,
     ) -> anyhow::Result<String> {
-        self.mint_until(workload, principal, creds, Self::expiry_secs(ttl)?)
+        self.mint_until(workload, principal, creds, kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?)
     }
 
     /// Like `mint`, but the caller states the absolute expiry (unix seconds). The G6b exchange hands it the SAME
@@ -839,7 +485,7 @@ impl KeyRing {
         svc: &[SvcDescriptor],
         ttl: Duration,
     ) -> anyhow::Result<String> {
-        let exp = Self::expiry_secs(ttl)?;
+        let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
         let svc_exp = if svc.is_empty() {
             0
         } else {
@@ -908,7 +554,7 @@ impl KeyRing {
             svc.iter().all(|d| d.owner == Some(owner)),
             "every descriptor in a user-credential token must be owned by its principal"
         );
-        let exp = Self::expiry_secs(ttl)?;
+        let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
         self.mint_services_signed(workload, pri, &[], pri, svc, exp, exp, turn_id)
     }
 
@@ -948,172 +594,6 @@ impl KeyRing {
         self.sign(claims)
     }
 
-    /// Mints an identity token asserting who a turn is for, scoped to the one
-    /// capability (`audience`) it's valid against. `principal`,
-    /// `channel_instance` and `conversation_ref` must come from pinned turn
-    /// context on the caller's side, never from caller-supplied arguments
-    /// chosen per-call — this function only signs what it's given. Carries
-    /// no principal claims — listing tokens and callers that need none use this;
-    /// `mint_identity_with` adds them.
-    pub fn mint_identity(
-        &self,
-        principal: &str,
-        channel_instance: &str,
-        conversation_ref: &str,
-        audience: &str,
-        ttl: Duration,
-    ) -> anyhow::Result<String> {
-        self.mint_identity_with(
-            principal,
-            channel_instance,
-            conversation_ref,
-            audience,
-            &PrincipalClaims::default(),
-            ttl,
-        )
-    }
-
-    /// `mint_identity` plus the optional principal claims (spec §4.2). Like
-    /// `mint_identity` this only signs what it is given: the caller (the
-    /// coordinator's `mint_workload_identity`) has already applied the
-    /// workload's declaration, the D4 suppression and the group filter.
-    pub fn mint_identity_with(
-        &self,
-        principal: &str,
-        channel_instance: &str,
-        conversation_ref: &str,
-        audience: &str,
-        claims: &PrincipalClaims,
-        ttl: Duration,
-    ) -> anyhow::Result<String> {
-        self.mint_identity_wire(
-            principal,
-            channel_instance,
-            conversation_ref,
-            audience,
-            claims,
-            None,
-            ttl,
-        )
-    }
-
-    /// `mint_identity_with` plus a `purpose` (`Some(TASK_EVENT_PURPOSE)` for a task-completion delivery). `None` is exactly
-    /// `mint_identity_with`: an ordinary token carries no `purpose` member.
-    #[allow(clippy::too_many_arguments)]
-    pub fn mint_identity_with_purpose(
-        &self,
-        principal: &str,
-        channel_instance: &str,
-        conversation_ref: &str,
-        audience: &str,
-        claims: &PrincipalClaims,
-        purpose: Option<&str>,
-        ttl: Duration,
-    ) -> anyhow::Result<String> {
-        self.mint_identity_wire(
-            principal,
-            channel_instance,
-            conversation_ref,
-            audience,
-            claims,
-            purpose,
-            ttl,
-        )
-    }
-
-    /// The coordinator's health-probe identity (G6c): `sub = channel_instance = conversation_ref = PROBE_SUBJECT`,
-    /// `purpose = "probe"`, no principal claims (clarification (d)). Claim-free like `mint_identity`.
-    pub fn mint_probe_identity(&self, audience: &str, ttl: Duration) -> anyhow::Result<String> {
-        self.mint_identity_wire(
-            PROBE_SUBJECT,
-            PROBE_SUBJECT,
-            PROBE_SUBJECT,
-            audience,
-            &PrincipalClaims::default(),
-            Some(PROBE_PURPOSE),
-            ttl,
-        )
-    }
-
-    /// The identity of a principal-lifecycle delivery (forgejo #99): `sub = channel_instance = conversation_ref =
-    /// LIFECYCLE_SUBJECT`, `purpose = "lifecycle"`, no principal claims (the probe token's shape). The principal the event is about
-    /// travels in the call arguments, never in the token.
-    pub fn mint_lifecycle_identity(&self, audience: &str, ttl: Duration) -> anyhow::Result<String> {
-        self.mint_identity_wire(
-            LIFECYCLE_SUBJECT,
-            LIFECYCLE_SUBJECT,
-            LIFECYCLE_SUBJECT,
-            audience,
-            &PrincipalClaims::default(),
-            Some(LIFECYCLE_PURPOSE),
-            ttl,
-        )
-    }
-
-    /// FOR THE CAPABILITY CONFORMANCE KIT ONLY (check C10); not part of the supported API. An identity-SHAPED token (with the right `aud`, a principal and
-    /// `channel_instance`/`conversation_ref`) whose `typ` is `typ` instead of `identity`, so only a verifier that checks `typ`
-    /// refuses it. Refuses `typ == identity` (that is `mint_identity`). Like every mint it only signs with the ring's key.
-    #[doc(hidden)]
-    pub fn mint_identity_with_other_typ(
-        &self,
-        typ: &str,
-        principal: &str,
-        audience: &str,
-        ttl: Duration,
-    ) -> anyhow::Result<String> {
-        anyhow::ensure!(
-            typ != TYP_IDENTITY,
-            "mint_identity_with_other_typ is for non-identity types"
-        );
-        let wire = IdentityTokenClaims {
-            typ: typ.to_string(),
-            aud: audience.to_string(),
-            sub: principal.to_string(),
-            channel_instance: "conformance".to_string(),
-            conversation_ref: "conformance".to_string(),
-            exp: Self::expiry_secs(ttl)?,
-            channel_verified: None,
-            channel_trust: None,
-            username: None,
-            email: None,
-            groups: None,
-            conversation_kind: None,
-            purpose: None,
-        };
-        self.sign(&wire)
-    }
-
-    // ponytail: eight positional arguments is the honest shape of the one shared signer (as `build_job_spec`).
-    #[allow(clippy::too_many_arguments)]
-    fn mint_identity_wire(
-        &self,
-        principal: &str,
-        channel_instance: &str,
-        conversation_ref: &str,
-        audience: &str,
-        claims: &PrincipalClaims,
-        purpose: Option<&str>,
-        ttl: Duration,
-    ) -> anyhow::Result<String> {
-        let exp = Self::expiry_secs(ttl)?;
-        let wire = IdentityTokenClaims {
-            typ: TYP_IDENTITY.to_string(),
-            aud: audience.to_string(),
-            sub: principal.to_string(),
-            channel_instance: channel_instance.to_string(),
-            conversation_ref: conversation_ref.to_string(),
-            exp,
-            channel_verified: claims.channel_verified,
-            channel_trust: claims.channel_trust.clone(),
-            username: claims.username.clone(),
-            email: claims.email.clone(),
-            groups: claims.groups.clone(),
-            conversation_kind: claims.conversation_kind.clone(),
-            purpose: purpose.map(str::to_string),
-        };
-        self.sign(&wire)
-    }
-
     /// Mints a tunnel token -- structurally identical to `mint` (same
     /// `Claims` payload: `sub`/`workload`/`creds`/`exp`), differing only in
     /// `typ`. No separate claims struct (unlike `mint_identity`'s
@@ -1129,7 +609,7 @@ impl KeyRing {
         creds: &[CredentialId],
         ttl: Duration,
     ) -> anyhow::Result<String> {
-        let exp = Self::expiry_secs(ttl)?;
+        let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
         let claims = Claims {
             sub: principal.to_string(),
             workload: workload.to_string(),
@@ -1142,91 +622,6 @@ impl KeyRing {
             tid: String::new(),
         };
         self.sign(&claims)
-    }
-
-    /// Public keys only — the `kid -> base64url public key` half of this
-    /// ring, with no `active_kid` and no `SigningKey`. Safe to hand to a T2
-    /// capability (via `GET /keys`): it can verify identity tokens, and
-    /// cannot mint anything.
-    pub fn verifying_only(&self) -> VerifyingKeyRing {
-        VerifyingKeyRing {
-            verifying_keys: self
-                .verifying_keys
-                .iter()
-                .map(|(kid, bytes)| (kid.clone(), URL_SAFE_NO_PAD.encode(bytes)))
-                .collect(),
-        }
-    }
-
-    /// `SystemTime::now() + ttl`, truncated to whole Unix seconds — the `exp`
-    /// claim shape `mint`, `mint_identity` and `mint_tunnel` all need.
-    ///
-    /// Fails closed instead of panicking on an oversized `ttl` (BLOCKING,
-    /// spec review round 2): `SystemTime`'s `Add<Duration>` impl (what the
-    /// old `SystemTime::now() + ttl` used) panics on overflow, and `ttl` is
-    /// caller-supplied all the way from the admin tunnel-token mint route
-    /// (T18) -- a request naming `ttl_secs: u64::MAX` must not be able to
-    /// crash the handler task. `checked_add` turns that overflow into an
-    /// `Err` instead. The route itself additionally caps `ttl_secs` well
-    /// below anything that could overflow, but this is the library-level
-    /// backstop for every caller of `mint`/`mint_identity`/`mint_tunnel`,
-    /// not just this one route.
-    ///
-    /// The trailing `as i64` cast had the same class of bug one level down:
-    /// `.as_secs()` is `u64`, and a value at or beyond `i64::MAX` seconds
-    /// would silently wrap to a negative `exp` instead of erroring.
-    /// `i64::try_from` turns that into a checked, explicit failure too.
-    fn expiry_secs(ttl: Duration) -> anyhow::Result<i64> {
-        let expiry = SystemTime::now()
-            .checked_add(ttl)
-            .ok_or_else(|| anyhow::anyhow!("ttl {ttl:?} added to the current time overflows"))?;
-        let secs = expiry
-            .duration_since(UNIX_EPOCH)
-            .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
-            .as_secs();
-        i64::try_from(secs)
-            .map_err(|_| anyhow::anyhow!("expiry of {secs} seconds since the epoch overflows i64"))
-    }
-
-    /// Shared signing step for `mint` and `mint_identity`: everything about
-    /// building and signing the JWT is identical between a broker token and
-    /// an identity token except which claims struct goes in, so that
-    /// mechanics live in exactly one place rather than two copies that could
-    /// drift.
-    fn sign<T: Serialize>(&self, claims: &T) -> anyhow::Result<String> {
-        let mut header = Header::new(Algorithm::EdDSA);
-        header.kid = Some(self.active_kid.clone());
-
-        // `EncodingKey::from_ed_der` wants a PKCS8 DER private key — exactly
-        // what `SigningKey::to_pkcs8_der` produces — built fresh here since
-        // `EncodingKey` isn't something a `KeyRing` can store serializably.
-        let der = self
-            .active_signing_key
-            .to_pkcs8_der()
-            .map_err(|e| anyhow::anyhow!("PKCS8-encoding the active signing key: {e}"))?;
-        let encoding_key = EncodingKey::from_ed_der(der.as_bytes());
-        Ok(jsonwebtoken::encode(&header, claims, &encoding_key)?)
-    }
-
-    /// Shared by every `KeyRing` verifier: resolves the token's `kid` header
-    /// to a verifying key. An unknown `kid`, a missing `kid` or an unusable
-    /// key is `Err` before any signature is checked.
-    ///
-    /// `DecodingKey::from_ed_components` wants the raw 32-byte public key,
-    /// base64url-encoded with no padding (the JWK `"x"` convention for OKP
-    /// keys, RFC 8037), built fresh because `DecodingKey` isn't stored.
-    fn decoding_key(&self, token: &str) -> anyhow::Result<DecodingKey> {
-        let header = jsonwebtoken::decode_header(token)?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
-        let verifying_key_bytes = self
-            .verifying_keys
-            .get(&kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
-        let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
-        DecodingKey::from_ed_components(&x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))
     }
 
     /// Verifies signature, key freshness, expiry and `typ`, fully
@@ -1293,7 +688,7 @@ impl KeyRing {
     /// verify-only ring a capability receives has no counterpart.
     pub fn mint_delegation(&self, c: &DelegationClaims, ttl: Duration) -> anyhow::Result<String> {
         check_delegation_shape(c)?;
-        let exp = Self::expiry_secs(ttl)?;
+        let exp = kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)?;
         self.sign(&DelegationTokenClaims {
             typ: TYP_DELEGATION.to_string(),
             aud: GATEWAY_AUDIENCE.to_string(),
@@ -1352,17 +747,6 @@ impl KeyRing {
         Ok((claims, w.exp))
     }
 
-    /// Adds a new active signing key under `new_kid`. The previous key stays
-    /// in the verification set (verify-only, never signs again) so tokens
-    /// minted moments before a rotation aren't stranded mid-flight — and,
-    /// via `to_json`, survives a restart too.
-    pub fn rotate(&mut self, new_kid: &str) {
-        let (signing_key, verifying_key_bytes) = fresh_keypair();
-        self.verifying_keys
-            .insert(new_kid.to_string(), verifying_key_bytes);
-        self.active_signing_key = signing_key;
-        self.active_kid = new_kid.to_string();
-    }
 }
 
 /// Longest `exp - iat` a secret-admin token may have and still verify (spec §4.6: "≤ 30 s").
@@ -1388,7 +772,7 @@ impl KeyRing {
                 "secret-admin op must be a 64-character hex digest (secret_admin_op_hash)"
             );
         }
-        let iat = Self::expiry_secs(Duration::ZERO)?;
+        let iat = kubeclaw_capability_sdk::KeyRing::expiry_secs(Duration::ZERO)?;
         let exp = iat
             .checked_add(SECRET_ADMIN_TOKEN_TTL_SECS)
             .ok_or_else(|| anyhow::anyhow!("secret-admin token expiry overflows i64"))?;
@@ -1403,13 +787,22 @@ impl KeyRing {
     }
 }
 
-impl VerifyingKeyRing {
+/// The broker-side verifier of secret-admin tokens, as an extension trait on the SDK's `VerifyingKeyRing` (the SDK knows
+/// nothing of secret-admin tokens). Import the trait to call `verify_secret_admin*`.
+pub trait SecretAdminVerify {
+    /// Fully fail-closed verification of a secret-admin token against the current clock.
+    fn verify_secret_admin(&self, token: &str) -> anyhow::Result<SecretAdminClaims>;
+    /// `verify_secret_admin` against an explicit `now` (Unix seconds).
+    fn verify_secret_admin_at(&self, token: &str, now: i64) -> anyhow::Result<SecretAdminClaims>;
+}
+
+impl SecretAdminVerify for VerifyingKeyRing {
     /// Fully fail-closed verification of a secret-admin token: unknown `kid`, bad signature,
     /// expiry (zero leeway), `aud != broker-internal`, `typ != secret-admin`, a lifetime outside
     /// `1..=30` seconds, an `iat` more than 10 s in the future, or a missing/oversized `jti` are
     /// all `Err`. Single-use of the `jti` and the `op` comparison are the listener's job
     /// (`internal.rs`), because they need state and the request body.
-    pub fn verify_secret_admin(&self, token: &str) -> anyhow::Result<SecretAdminClaims> {
+    fn verify_secret_admin(&self, token: &str) -> anyhow::Result<SecretAdminClaims> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| anyhow::anyhow!("system clock is before the Unix epoch: {e}"))?
@@ -1420,21 +813,12 @@ impl VerifyingKeyRing {
 
     /// `verify_secret_admin` against an explicit `now` (Unix seconds), so the listener's single-use set and the
     /// verifier agree on one clock. Expiry is `exp < now` with zero leeway: a token is still valid AT `exp`.
-    pub fn verify_secret_admin_at(
+    fn verify_secret_admin_at(
         &self,
         token: &str,
         now: i64,
     ) -> anyhow::Result<SecretAdminClaims> {
-        let header = jsonwebtoken::decode_header(token)?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
-        let x = self
-            .verifying_keys
-            .get(&kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
-        let decoding_key = DecodingKey::from_ed_components(x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))?;
+        let decoding_key = self.decoding_key(token)?;
 
         let mut validation = Validation::new(Algorithm::EdDSA);
         validation.leeway = 0;
@@ -1472,28 +856,24 @@ impl VerifyingKeyRing {
 
 #[cfg(test)]
 mod tests {
-    /// Pinned JWKS vector: RFC 8032 test-vector public keys (the first is also RFC 8037's example key).
-    #[test]
-    fn jwks_pinned_vector_two_keys_in_kid_order() {
-        let ring: VerifyingKeyRing = serde_json::from_value(serde_json::json!({
-            "verifying_keys": {
-                "k2": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
-                "k1": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
-            }
-        }))
-        .unwrap();
-        assert_eq!(
-            ring.to_jwks(),
-            serde_json::json!({"keys": [
-                {"kty":"OKP","crv":"Ed25519","kid":"k1","x":"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo","use":"sig","alg":"EdDSA"},
-                {"kty":"OKP","crv":"Ed25519","kid":"k2","x":"PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw","use":"sig","alg":"EdDSA"}
-            ]})
-        );
-    }
-
     use super::*;
     use crate::catalog::CredentialId;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+    use kubeclaw_capability_sdk::IdentityTokenClaims;
     use std::time::Duration;
+
+    fn sdk_expiry_secs(ttl: Duration) -> anyhow::Result<i64> {
+        kubeclaw_capability_sdk::KeyRing::expiry_secs(ttl)
+    }
+
+    fn payload_json(token: &str) -> serde_json::Value {
+        let p = token
+            .split('.')
+            .nth(1)
+            .expect("a compact JWS has three parts");
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).expect("base64url payload"))
+            .expect("JSON payload")
+    }
 
     #[test]
     fn a_freshly_minted_token_verifies_and_carries_the_requested_creds() {
@@ -1646,45 +1026,6 @@ mod tests {
     }
 
     #[test]
-    fn loading_a_world_readable_keyring_file_is_refused() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let ring = KeyRing::generate("k1");
-        let path =
-            std::env::temp_dir().join(format!("kubeclaw-keyring-test-{}.json", std::process::id()));
-        std::fs::write(&path, ring.to_json().unwrap()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-        let err = KeyRing::load(&path).expect_err("a world-readable keyring file must be refused");
-        assert!(err.to_string().contains("world-readable"));
-
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
-    fn loading_a_group_readable_keyring_file_is_accepted() {
-        // Pins the property that stops someone reverting to the old
-        // `mode & 0o077 != 0` check and silently forcing the broker back
-        // onto root: a Kubernetes Secret volume is always root-owned, so
-        // group-read (via `fsGroup`) is the *only* way a non-root container
-        // can read this file at all. Rejecting it here would make non-root
-        // operation impossible again.
-        use std::os::unix::fs::PermissionsExt;
-
-        let ring = KeyRing::generate("k1");
-        let path = std::env::temp_dir().join(format!(
-            "kubeclaw-keyring-test-group-readable-{}.json",
-            std::process::id()
-        ));
-        std::fs::write(&path, ring.to_json().unwrap()).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o440)).unwrap();
-
-        KeyRing::load(&path).expect("a group-readable (0440) keyring file must be accepted");
-
-        std::fs::remove_file(&path).unwrap();
-    }
-
-    #[test]
     fn a_broker_token_cannot_be_used_as_an_identity_token() {
         let ring = KeyRing::generate("k1");
         let broker_tok = ring
@@ -1725,118 +1066,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn an_identity_token_minted_for_one_capability_is_rejected_by_another() {
-        let ring = KeyRing::generate("k1");
-        let for_rag = ring
-            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
-            .unwrap();
-        let vonly = ring.verifying_only();
-        // Positive control.
-        assert!(vonly.verify_identity(&for_rag, "rag").is_ok());
-        // Replay against a different capability.
-        assert!(
-            vonly.verify_identity(&for_rag, "transcribe").is_err(),
-            "capability 'transcribe' must reject a token minted for 'rag'"
-        );
-    }
-
-    #[test]
-    fn the_verify_only_ring_carries_no_signing_key() {
-        let ring = KeyRing::generate("k1");
-        let vonly = ring.verifying_only();
-        let json = serde_json::to_string(&vonly).unwrap();
-        // The serialised form is what actually reaches a capability.
-        assert!(
-            !json.contains("signing"),
-            "verify-only material must not serialise any signing key: {json}"
-        );
-        // Positive control: it can still verify, so the assertion above is not
-        // passing merely because the ring is empty.
-        let tok = ring
-            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
-            .unwrap();
-        assert!(vonly.verify_identity(&tok, "rag").is_ok());
-    }
-
-    #[test]
-    fn an_expired_identity_token_is_rejected() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(0))
-            .unwrap();
-        std::thread::sleep(Duration::from_millis(1100));
-        let vonly = ring.verifying_only();
-        assert!(
-            vonly.verify_identity(&tok, "rag").is_err(),
-            "expiry must be enforced"
-        );
-        // Positive control: a fresh token for the same audience verifies.
-        let fresh = ring
-            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
-            .unwrap();
-        assert!(vonly.verify_identity(&fresh, "rag").is_ok());
-    }
-
-    #[test]
-    fn identity_claims_round_trip_the_pinned_context() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_identity("alice", "chan-1", "conv-7", "rag", Duration::from_secs(60))
-            .unwrap();
-        let claims = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
-        assert_eq!(claims.principal, "alice");
-        assert_eq!(claims.channel_instance, "chan-1");
-        assert_eq!(claims.conversation_ref, "conv-7");
-    }
-
-    #[test]
-    fn a_typ_flipped_but_otherwise_well_formed_identity_token_is_rejected() {
-        // `a_broker_token_cannot_be_used_as_an_identity_token` above is
-        // actually caught by a structural mismatch — a real broker `Claims`
-        // has no `aud`/`channel_instance`/`conversation_ref`, so decoding it
-        // as `IdentityTokenClaims` fails before the `typ` comparison ever
-        // runs. That test alone can't prove the `typ` check does anything;
-        // confirmed by commenting the check out during review, which left
-        // every existing test green. This test builds a token with the
-        // exact `IdentityTokenClaims` shape, correctly signed, with only
-        // `typ` wrong — so only the `typ` check can catch it.
-        let ring = KeyRing::generate("k1");
-        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
-        let forged = ring
-            .sign(&IdentityTokenClaims {
-                typ: TYP_BROKER.to_string(),
-                aud: "rag".to_string(),
-                sub: "alice".to_string(),
-                channel_instance: "chan-1".to_string(),
-                conversation_ref: "conv-1".to_string(),
-                exp,
-                channel_verified: None,
-                channel_trust: None,
-                username: None,
-                email: None,
-                groups: None,
-                conversation_kind: None,
-                purpose: None,
-            })
-            .unwrap();
-        assert!(
-            ring.verifying_only()
-                .verify_identity(&forged, "rag")
-                .is_err(),
-            "a correctly-shaped, correctly-signed token with typ=\"broker\" must still be rejected"
-        );
-        // Positive control: the identical shape with typ="identity" (i.e.
-        // what mint_identity actually produces) verifies fine.
-        let genuine = ring
-            .mint_identity("alice", "chan-1", "conv-1", "rag", Duration::from_secs(60))
-            .unwrap();
-        assert!(ring
-            .verifying_only()
-            .verify_identity(&genuine, "rag")
-            .is_ok());
-    }
-
     /// The symmetric half of `a_typ_flipped_but_otherwise_well_formed_
     /// identity_token_is_rejected`, closing the same blind spot on the
     /// broker side.
@@ -1856,7 +1085,7 @@ mod tests {
     #[test]
     fn a_typ_flipped_but_otherwise_well_formed_broker_token_is_rejected() {
         let ring = KeyRing::generate("k1");
-        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        let exp = sdk_expiry_secs(Duration::from_secs(60)).unwrap();
         let forged = ring
             .sign(&Claims {
                 typ: TYP_IDENTITY.to_string(),
@@ -1959,7 +1188,7 @@ mod tests {
         // (Claims is the SAME struct for a broker and a tunnel token, so there
         // is no structural difference to accidentally catch this instead).
         let ring = KeyRing::generate("k1");
-        let exp = KeyRing::expiry_secs(Duration::from_secs(60)).unwrap();
+        let exp = sdk_expiry_secs(Duration::from_secs(60)).unwrap();
         let forged = ring
             .sign(&Claims {
                 sub: "channel:signal-1".to_string(),
@@ -2151,7 +1380,7 @@ mod tests {
     }
 
     fn far_future() -> i64 {
-        KeyRing::expiry_secs(Duration::from_secs(600)).unwrap()
+        sdk_expiry_secs(Duration::from_secs(600)).unwrap()
     }
 
     #[test]
@@ -2441,7 +1670,7 @@ mod tests {
     #[test]
     fn an_expired_delegation_is_refused_with_no_leeway() {
         let ring = KeyRing::generate("k1");
-        let now = KeyRing::expiry_secs(Duration::from_secs(0)).unwrap();
+        let now = sdk_expiry_secs(Duration::from_secs(0)).unwrap();
         assert!(ring
             .verify_delegation(&forged(
                 &ring,
@@ -2768,375 +1997,6 @@ mod tests {
         }
     }
 
-    fn payload_json(token: &str) -> serde_json::Value {
-        let p = token
-            .split('.')
-            .nth(1)
-            .expect("a compact JWS has three parts");
-        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(p).expect("base64url payload"))
-            .expect("JSON payload")
-    }
-
-    #[test]
-    fn identity_token_conversation_kind_roundtrips_and_is_absent_when_not_declared() {
-        let ring = KeyRing::generate("k1");
-        for kind in ["direct", "group"] {
-            let with = PrincipalClaims {
-                channel_verified: Some(true),
-                conversation_kind: Some(kind.into()),
-                ..Default::default()
-            };
-            let tok = ring
-                .mint_identity_with("p", "chan", "conv", "echo", &with, Duration::from_secs(60))
-                .unwrap();
-            assert_eq!(payload_json(&tok)["conversation_kind"], kind);
-            let c = ring.verifying_only().verify_identity(&tok, "echo").unwrap();
-            assert_eq!(c.conversation_kind.as_deref(), Some(kind));
-        }
-        // Positive control above; now: not declared = not serialised at all, and reads back None.
-        let without = PrincipalClaims { channel_verified: Some(true), ..Default::default() };
-        let tok = ring
-            .mint_identity_with("p", "chan", "conv", "echo", &without, Duration::from_secs(60))
-            .unwrap();
-        assert!(payload_json(&tok).get("conversation_kind").is_none());
-        assert_eq!(ring.verifying_only().verify_identity(&tok, "echo").unwrap().conversation_kind, None);
-    }
-
-    #[test]
-    fn names_lists_conversation_kind_after_groups() {
-        let c = PrincipalClaims {
-            channel_verified: Some(true),
-            groups: Some(vec![]),
-            conversation_kind: Some("group".into()),
-            ..Default::default()
-        };
-        assert_eq!(c.names(), vec!["channel_verified", "groups", "conversation_kind"]);
-        assert_eq!(
-            PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() }.names(),
-            vec!["conversation_kind"]
-        );
-    }
-
-    #[test]
-    fn channel_trust_round_trips_and_is_absent_from_the_payload_when_none() {
-        let ring = KeyRing::generate("k1");
-        let with = PrincipalClaims {
-            channel_verified: Some(false),
-            channel_trust: Some("attested".into()),
-            ..Default::default()
-        };
-        let tok = ring
-            .mint_identity_with("p", "chan", "conv", "echo", &with, Duration::from_secs(60))
-            .unwrap();
-        assert_eq!(payload_json(&tok)["channel_trust"], "attested");
-        let c = ring.verifying_only().verify_identity(&tok, "echo").unwrap();
-        assert_eq!(
-            (c.channel_verified, c.channel_trust.as_deref()),
-            (Some(false), Some("attested"))
-        );
-        // Positive control: when None the key is not serialised at all.
-        let without = PrincipalClaims {
-            channel_verified: Some(true),
-            ..Default::default()
-        };
-        let tok = ring
-            .mint_identity_with(
-                "p",
-                "chan",
-                "conv",
-                "echo",
-                &without,
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        assert!(payload_json(&tok).get("channel_trust").is_none());
-        assert_eq!(
-            ring.verifying_only()
-                .verify_identity(&tok, "echo")
-                .unwrap()
-                .channel_trust,
-            None
-        );
-    }
-
-    #[test]
-    fn names_lists_channel_trust_right_after_channel_verified() {
-        let c = PrincipalClaims {
-            channel_verified: Some(false),
-            channel_trust: Some("unverified".into()),
-            username: Some("u".into()),
-            ..Default::default()
-        };
-        assert_eq!(
-            c.names(),
-            vec!["channel_verified", "channel_trust", "username"]
-        );
-        assert_eq!(
-            PrincipalClaims {
-                channel_trust: Some("x".into()),
-                ..Default::default()
-            }
-            .names(),
-            vec!["channel_trust"]
-        );
-    }
-
-    fn all_claims() -> PrincipalClaims {
-        PrincipalClaims {
-            channel_verified: Some(true),
-            channel_trust: Some("verified".to_string()),
-            username: Some("alice".to_string()),
-            email: Some(Some("alice@example.com".to_string())),
-            groups: Some(vec![
-                GroupClaim::new("authors", "local"),
-                GroupClaim::new("authors", "oidc:https://idp.example"),
-            ]),
-            conversation_kind: None,
-        }
-    }
-
-    #[test]
-    fn every_principal_claim_round_trips_through_mint_and_verify() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_identity_with(
-                "alice-id",
-                "chan-1",
-                "conv-7",
-                "rag",
-                &all_claims(),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        let c = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
-        assert_eq!(c.principal, "alice-id");
-        assert_eq!(c.channel_instance, "chan-1");
-        assert_eq!(c.conversation_ref, "conv-7");
-        assert_eq!(c.channel_verified, Some(true));
-        assert_eq!(c.username.as_deref(), Some("alice"));
-        assert_eq!(c.email, Some(Some("alice@example.com".to_string())));
-        assert_eq!(
-            c.groups,
-            Some(vec![
-                GroupClaim::new("authors", "local"),
-                GroupClaim::new("authors", "oidc:https://idp.example"),
-            ])
-        );
-    }
-
-    #[test]
-    fn absent_empty_and_null_survive_as_three_distinct_states() {
-        let ring = KeyRing::generate("k1");
-        let vonly = ring.verifying_only();
-        // declared, nothing to disclose: email null, groups []
-        let declared_empty = PrincipalClaims {
-            channel_verified: Some(true),
-            channel_trust: None,
-            username: None,
-            email: Some(None),
-            groups: Some(vec![]),
-            conversation_kind: None,
-        };
-        let tok = ring
-            .mint_identity_with(
-                "p",
-                "c",
-                "r",
-                "rag",
-                &declared_empty,
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        let wire = payload_json(&tok);
-        assert!(
-            wire.get("email").is_some_and(|v| v.is_null()),
-            "email: null on the wire: {wire}"
-        );
-        assert_eq!(wire["groups"], serde_json::json!([]));
-        assert!(
-            wire.get("username").is_none(),
-            "undeclared username is omitted: {wire}"
-        );
-        let c = vonly.verify_identity(&tok, "rag").unwrap();
-        assert_eq!(c.email, Some(None), "declared, no email on record");
-        assert_eq!(c.groups, Some(vec![]), "declared, no memberships");
-        assert_eq!(c.username, None, "not disclosed");
-        // not declared at all: every member omitted, every field None
-        let tok = ring
-            .mint_identity_with(
-                "p",
-                "c",
-                "r",
-                "rag",
-                &PrincipalClaims::default(),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        let wire = payload_json(&tok);
-        for k in [
-            "channel_verified",
-            "channel_trust",
-            "username",
-            "email",
-            "groups",
-            "conversation_kind",
-        ] {
-            assert!(
-                wire.get(k).is_none(),
-                "{k} must be omitted when absent: {wire}"
-            );
-        }
-        let c = vonly.verify_identity(&tok, "rag").unwrap();
-        assert_eq!(
-            (c.channel_verified, c.username, c.email, c.groups),
-            (None, None, None, None)
-        );
-    }
-
-    #[test]
-    fn mint_identity_is_claim_free_and_matches_mint_identity_with_the_default() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_identity("p", "c", "r", "rag", Duration::from_secs(60))
-            .unwrap();
-        let wire = payload_json(&tok);
-        for k in [
-            "channel_verified",
-            "channel_trust",
-            "username",
-            "email",
-            "groups",
-            "conversation_kind",
-        ] {
-            assert!(
-                wire.get(k).is_none(),
-                "listing-style token must carry no {k}: {wire}"
-            );
-        }
-        // positive control: the same inputs WITH claims do carry them
-        let with = ring
-            .mint_identity_with("p", "c", "r", "rag", &all_claims(), Duration::from_secs(60))
-            .unwrap();
-        assert!(payload_json(&with).get("groups").is_some());
-    }
-
-    #[derive(Serialize)]
-    struct OldShape {
-        typ: String,
-        aud: String,
-        sub: String,
-        channel_instance: String,
-        conversation_ref: String,
-        exp: i64,
-    }
-
-    #[test]
-    fn an_old_shape_token_still_verifies_with_every_new_claim_absent() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .sign(&OldShape {
-                typ: TYP_IDENTITY.to_string(),
-                aud: "rag".to_string(),
-                sub: "alice".to_string(),
-                channel_instance: "chan-1".to_string(),
-                conversation_ref: "conv-1".to_string(),
-                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
-            })
-            .unwrap();
-        let c = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
-        assert_eq!(c.principal, "alice");
-        assert_eq!(
-            (c.channel_verified, c.username, c.email, c.groups),
-            (None, None, None, None)
-        );
-    }
-
-    #[derive(Serialize)]
-    struct FutureShape {
-        typ: String,
-        aud: String,
-        sub: String,
-        channel_instance: String,
-        conversation_ref: String,
-        exp: i64,
-        some_future_claim: Vec<u8>,
-    }
-
-    #[test]
-    fn unknown_extra_claims_do_not_break_verification() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .sign(&FutureShape {
-                typ: TYP_IDENTITY.to_string(),
-                aud: "rag".to_string(),
-                sub: "alice".to_string(),
-                channel_instance: "c".to_string(),
-                conversation_ref: "r".to_string(),
-                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
-                some_future_claim: vec![1, 2, 3],
-            })
-            .unwrap();
-        assert!(ring.verifying_only().verify_identity(&tok, "rag").is_ok());
-    }
-
-    #[derive(Deserialize)]
-    #[allow(dead_code)]
-    struct OldVerifierView {
-        typ: String,
-        aud: String,
-        sub: String,
-        channel_instance: String,
-        conversation_ref: String,
-        exp: i64,
-    }
-
-    #[test]
-    fn one_token_with_every_claim_is_readable_by_an_old_verifier_and_fully_by_the_new_one() {
-        // The SAME token: what a pre-claims verifier (no `deny_unknown_fields`) sees AND what the
-        // new verifier returns, so this fails if `mint_identity_with` drops any claim.
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_identity_with("p", "c", "r", "rag", &all_claims(), Duration::from_secs(60))
-            .unwrap();
-        let old: OldVerifierView = serde_json::from_value(payload_json(&tok)).unwrap();
-        assert_eq!((old.sub.as_str(), old.aud.as_str()), ("p", "rag"));
-        let new = ring.verifying_only().verify_identity(&tok, "rag").unwrap();
-        assert_eq!(new.channel_verified, Some(true));
-        assert_eq!(new.username.as_deref(), Some("alice"));
-        assert_eq!(new.email, Some(Some("alice@example.com".to_string())));
-        assert_eq!(new.groups.as_ref().map(Vec::len), Some(2));
-    }
-
-    #[test]
-    fn the_claim_names_list_follows_the_documented_order_and_only_what_is_present() {
-        assert_eq!(
-            all_claims().names(),
-            vec![
-                "channel_verified",
-                "channel_trust",
-                "username",
-                "email",
-                "groups"
-            ]
-        );
-        assert_eq!(PrincipalClaims::default().names(), Vec::<&str>::new());
-        let only_flag = PrincipalClaims {
-            channel_verified: Some(false),
-            ..Default::default()
-        };
-        assert_eq!(only_flag.names(), vec!["channel_verified"]);
-        let declared_empty = PrincipalClaims {
-            email: Some(None),
-            groups: Some(vec![]),
-            ..Default::default()
-        };
-        assert_eq!(
-            declared_empty.names(),
-            vec!["email", "groups"],
-            "null and [] still count as disclosed names"
-        );
-    }
-
     #[test]
     fn the_budget_boundary_is_inclusive_and_the_error_carries_the_code() {
         let tok = "x".repeat(100);
@@ -3397,258 +2257,6 @@ mod tests {
         assert!(ring.verify(&ok).is_ok(), "positive control");
     }
 
-    #[test]
-    fn a_probe_identity_verifies_for_its_audience_and_carries_the_probe_claims() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_probe_identity("docs", Duration::from_secs(10))
-            .unwrap();
-        let c = ring.verifying_only().verify_identity(&tok, "docs").unwrap();
-        assert_eq!(c.principal, "kubeclaw-probe");
-        assert_eq!(c.purpose.as_deref(), Some("probe"));
-        assert_eq!(
-            (c.channel_instance.as_str(), c.conversation_ref.as_str()),
-            (PROBE_SUBJECT, PROBE_SUBJECT)
-        );
-        assert_eq!(
-            (c.channel_verified, c.username, c.email, c.groups),
-            (None, None, None, None),
-            "no G1 claims on a probe token (clarification (d))"
-        );
-        assert!(
-            ring.verifying_only()
-                .verify_identity(&tok, "other")
-                .is_err(),
-            "audience-pinned: no cross-capability replay"
-        );
-    }
-
-    #[test]
-    fn ordinary_identity_tokens_carry_no_purpose_member_and_a_probe_token_does() {
-        let ring = KeyRing::generate("k1");
-        let plain = ring
-            .mint_identity("p", "c", "r", "docs", Duration::from_secs(60))
-            .unwrap();
-        let with = ring
-            .mint_identity_with(
-                "p",
-                "c",
-                "r",
-                "docs",
-                &all_claims(),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        for t in [&plain, &with] {
-            assert!(
-                payload_json(t).get("purpose").is_none(),
-                "wire bytes of existing mints are unchanged"
-            );
-            assert_eq!(
-                ring.verifying_only()
-                    .verify_identity(t, "docs")
-                    .unwrap()
-                    .purpose,
-                None
-            );
-        }
-        let probe = ring
-            .mint_probe_identity("docs", Duration::from_secs(10))
-            .unwrap();
-        assert_eq!(payload_json(&probe)["purpose"], "probe");
-    }
-
-    #[test]
-    fn an_old_verifier_view_reads_a_probe_token_and_its_ttl_is_honoured() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_probe_identity("docs", Duration::from_secs(10))
-            .unwrap();
-        let old: OldVerifierView = serde_json::from_value(payload_json(&tok)).unwrap();
-        assert_eq!(
-            (old.sub.as_str(), old.aud.as_str()),
-            (PROBE_SUBJECT, "docs")
-        );
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert!(
-            (old.exp - now - 10).abs() <= 2,
-            "exp is now + the ttl: {}",
-            old.exp - now
-        );
-    }
-
-    #[test]
-    fn a_task_event_identity_carries_the_principal_the_purpose_and_an_empty_conversation_ref() {
-        let ring = KeyRing::generate("k1");
-        let claims = PrincipalClaims {
-            channel_verified: Some(true),
-            channel_trust: Some("verified".into()),
-            email: Some(Some("alice@example.com".into())),
-            ..Default::default()
-        };
-        let p = "0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d";
-        let tok = ring
-            .mint_identity_with_purpose(
-                p,
-                "http-1",
-                "",
-                "notifier",
-                &claims,
-                Some(TASK_EVENT_PURPOSE),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        let c = ring
-            .verifying_only()
-            .verify_identity(&tok, "notifier")
-            .expect("an empty conversation_ref verifies");
-        assert_eq!(TASK_EVENT_PURPOSE, "task_event");
-        assert_eq!(c.purpose.as_deref(), Some("task_event"));
-        assert_eq!(
-            (
-                c.principal.as_str(),
-                c.channel_instance.as_str(),
-                c.conversation_ref.as_str()
-            ),
-            (p, "http-1", "")
-        );
-        assert_eq!(
-            (c.channel_verified, c.email.clone()),
-            (Some(true), Some(Some("alice@example.com".to_string())))
-        );
-        assert_eq!(payload_json(&tok)["purpose"], "task_event");
-        assert_eq!(payload_json(&tok)["conversation_ref"], "");
-        // distinct from the other two purposes, and audience-pinned
-        assert_ne!(TASK_EVENT_PURPOSE, LIFECYCLE_PURPOSE);
-        assert_ne!(TASK_EVENT_PURPOSE, PROBE_PURPOSE);
-        assert!(
-            ring.verifying_only().verify_identity(&tok, "other").is_err(),
-            "no cross-capability replay"
-        );
-        let exp = payload_json(&tok)["exp"].as_i64().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert!((exp - now - 60).abs() <= 2, "exp is now + the ttl: {}", exp - now);
-    }
-
-    #[test]
-    fn a_purposeless_mint_is_byte_for_byte_the_old_mint_and_carries_no_purpose_member() {
-        let ring = KeyRing::generate("k1");
-        let none = ring
-            .mint_identity_with_purpose(
-                "p",
-                "c",
-                "r",
-                "docs",
-                &PrincipalClaims::default(),
-                None,
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        assert!(
-            payload_json(&none).get("purpose").is_none(),
-            "ordinary tokens carry no purpose"
-        );
-        let c = ring.verifying_only().verify_identity(&none, "docs").unwrap();
-        assert_eq!(c.purpose, None);
-        // control: the old entry point still yields the same shape
-        let old = ring
-            .mint_identity_with(
-                "p",
-                "c",
-                "r",
-                "docs",
-                &PrincipalClaims::default(),
-                Duration::from_secs(60),
-            )
-            .unwrap();
-        let (a, b) = (payload_json(&none), payload_json(&old));
-        for k in ["typ", "aud", "sub", "channel_instance", "conversation_ref"] {
-            assert_eq!(a[k], b[k], "{k}");
-        }
-    }
-
-    #[test]
-    fn a_lifecycle_identity_carries_the_lifecycle_claims_and_no_principal() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_lifecycle_identity("docs", Duration::from_secs(60))
-            .unwrap();
-        let c = ring.verifying_only().verify_identity(&tok, "docs").unwrap();
-        assert_eq!(LIFECYCLE_SUBJECT, "kubeclaw-lifecycle");
-        assert_eq!(LIFECYCLE_PURPOSE, "lifecycle");
-        assert_ne!(LIFECYCLE_PURPOSE, PROBE_PURPOSE);
-        assert_eq!(c.principal, LIFECYCLE_SUBJECT);
-        assert!(
-            uuid::Uuid::parse_str(&c.principal).is_err(),
-            "the subject must not be a UUID: no PrincipalId can equal it and the gateway's Uuid::parse_str on `sub` fails closed"
-        );
-        assert_eq!(c.purpose.as_deref(), Some("lifecycle"));
-        assert_eq!(
-            (c.channel_instance.as_str(), c.conversation_ref.as_str()),
-            (LIFECYCLE_SUBJECT, LIFECYCLE_SUBJECT)
-        );
-        assert_eq!(
-            (c.channel_verified, c.username, c.email, c.groups),
-            (None, None, None, None),
-            "no principal claims on a lifecycle token"
-        );
-        assert!(c.channel_trust.is_none());
-    }
-
-    #[test]
-    fn an_other_typ_identity_shaped_token_has_the_right_aud_and_is_refused_only_for_its_typ() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_identity_with_other_typ(TYP_BROKER, "p", "docs", Duration::from_secs(60))
-            .unwrap();
-        let p = payload_json(&tok);
-        assert_eq!(
-            (p["typ"].as_str(), p["aud"].as_str()),
-            (Some("broker"), Some("docs"))
-        );
-        let err = ring
-            .verifying_only()
-            .verify_identity(&tok, "docs")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("typ"), "refused for typ, not aud: {err}");
-        assert!(ring
-            .mint_identity_with_other_typ(TYP_IDENTITY, "p", "docs", Duration::from_secs(60))
-            .is_err());
-    }
-
-    #[test]
-    fn a_lifecycle_identity_is_audience_pinned_and_lives_exactly_its_ttl() {
-        let ring = KeyRing::generate("k1");
-        let tok = ring
-            .mint_lifecycle_identity("docs", Duration::from_secs(60))
-            .unwrap();
-        assert!(
-            ring.verifying_only()
-                .verify_identity(&tok, "other")
-                .is_err(),
-            "no cross-capability replay"
-        );
-        let exp = payload_json(&tok)["exp"].as_i64().unwrap();
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs() as i64;
-        assert!(
-            (exp - now - 60).abs() <= 2,
-            "exp is now + 60: {}",
-            exp - now
-        );
-        assert_eq!(payload_json(&tok)["purpose"], "lifecycle");
-        assert_eq!(payload_json(&tok)["sub"], "kubeclaw-lifecycle");
-    }
-
     // ---- secret backends: descriptors in the broker token (spec 4.3) ----
 
     fn svc_desc(n: u128) -> SvcDescriptor {
@@ -3682,7 +2290,7 @@ mod tests {
                 sub: "p".into(),
                 workload: "w".into(),
                 creds: vec!["anthropic".into()],
-                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+                exp: sdk_expiry_secs(Duration::from_secs(60)).unwrap(),
                 typ: TYP_BROKER.into(),
             })
             .unwrap();
@@ -4195,7 +2803,7 @@ mod tests {
                 sub: "p".into(),
                 workload: "w".into(),
                 creds: vec![],
-                exp: KeyRing::expiry_secs(Duration::from_secs(60)).unwrap(),
+                exp: sdk_expiry_secs(Duration::from_secs(60)).unwrap(),
                 typ: TYP_BROKER.into(),
                 pri: String::new(),
                 svc: (1..=17).map(svc_desc).collect(),
@@ -4575,179 +3183,4 @@ mod tests {
 
     // ---- the identity token's wire format as documented (docs/capability-author-guide.md, section 5b) ----
 
-    const GUIDE: &str = include_str!("../../../docs/capability-author-guide.md");
-
-    /// The text of the guide's `### <heading>` subsection, up to the next heading.
-    fn guide_subsection(heading: &str) -> &'static str {
-        let marker = format!("### {heading}\n");
-        let start = GUIDE
-            .find(&marker)
-            .unwrap_or_else(|| panic!("guide has no '### {heading}' subsection"))
-            + marker.len();
-        let rest = &GUIDE[start..];
-        let end = rest.find("\n#").unwrap_or(rest.len());
-        &rest[..end]
-    }
-
-    /// `(claim name, required?)` for every row of the guide's wire-claims table.
-    fn documented_claims() -> Vec<(String, bool)> {
-        guide_subsection("Identity token claims on the wire")
-            .lines()
-            .filter_map(|l| {
-                let cells: Vec<&str> = l.split('|').map(str::trim).collect();
-                let name = cells.get(1)?.strip_prefix('`')?.strip_suffix('`')?;
-                Some((name.to_string(), cells.get(3)?.starts_with("yes")))
-            })
-            .collect()
-    }
-
-    /// `label: value` lines from the guide's pinned vector.
-    fn vector_field(label: &str) -> String {
-        let prefix = format!("{label}: ");
-        guide_subsection("Pinned test vector")
-            .lines()
-            .find_map(|l| l.strip_prefix(&prefix))
-            .unwrap_or_else(|| panic!("pinned vector has no '{label}' line"))
-            .trim()
-            .to_string()
-    }
-
-    fn wire_claims_full() -> IdentityTokenClaims {
-        IdentityTokenClaims {
-            typ: TYP_IDENTITY.into(),
-            aud: "echo".into(),
-            sub: "0b0e5a52-9c5e-4c0e-8a53-6f3c2f1d7a11".into(),
-            channel_instance: "web-1".into(),
-            conversation_ref: "conv-42".into(),
-            exp: 4102444800,
-            channel_verified: Some(true),
-            channel_trust: Some("verified".into()),
-            username: Some("alice".into()),
-            email: Some(Some("alice@example.com".into())),
-            groups: Some(vec![GroupClaim::new("staff", "local")]),
-            conversation_kind: Some("direct".into()),
-            purpose: Some("probe".into()),
-        }
-    }
-
-    fn keys_of(c: &IdentityTokenClaims) -> std::collections::BTreeSet<String> {
-        serde_json::to_value(c)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    #[test]
-    fn the_guides_claim_table_lists_exactly_the_serialized_identity_claims() {
-        let mut minimal = wire_claims_full();
-        minimal.channel_verified = None;
-        minimal.channel_trust = None;
-        minimal.username = None;
-        minimal.email = None;
-        minimal.groups = None;
-        minimal.conversation_kind = None;
-        minimal.purpose = None;
-        let required = keys_of(&minimal);
-        let all = keys_of(&wire_claims_full());
-        // Positive control: the probe can see an optional claim, so an empty difference would be a real finding.
-        assert!(all.len() > required.len());
-
-        let doc = documented_claims();
-        let doc_all: std::collections::BTreeSet<String> =
-            doc.iter().map(|(n, _)| n.clone()).collect();
-        let doc_required: std::collections::BTreeSet<String> = doc
-            .iter()
-            .filter(|(_, r)| *r)
-            .map(|(n, _)| n.clone())
-            .collect();
-        assert_eq!(
-            doc_all, all,
-            "the guide's claim table drifted from IdentityTokenClaims"
-        );
-        assert_eq!(
-            doc_required, required,
-            "the guide's required/optional column drifted"
-        );
-        // The post-verification Rust field name is not a wire claim.
-        assert!(!doc_all.contains("principal"));
-        assert!(!doc_all.contains("iat") && !doc_all.contains("nbf"));
-    }
-
-    #[test]
-    fn the_guides_pinned_vector_verifies_and_is_reproducible() {
-        let seed: [u8; 32] = URL_SAFE_NO_PAD
-            .decode(vector_field("seed (base64url)"))
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let kid = vector_field("kid");
-        let public = vector_field("public key (base64url)");
-        let token = vector_field("token");
-        assert_eq!(
-            URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&seed).verifying_key().to_bytes()),
-            public,
-            "the documented public key is not the documented seed's"
-        );
-
-        let ring: VerifyingKeyRing = serde_json::from_value(
-            serde_json::json!({ "verifying_keys": { kid.clone(): public } }),
-        )
-        .unwrap();
-        let verified = ring
-            .verify_identity(&token, "echo")
-            .expect("the documented token must verify");
-        assert_eq!(verified.principal, "0b0e5a52-9c5e-4c0e-8a53-6f3c2f1d7a11");
-        assert_eq!(verified.channel_instance, "web-1");
-        assert_eq!(verified.conversation_ref, "conv-42");
-        assert_eq!(verified.channel_verified, Some(true));
-        assert_eq!(verified.channel_trust.as_deref(), Some("verified"));
-        assert_eq!(verified.username.as_deref(), Some("alice"));
-        assert_eq!(verified.email, Some(Some("alice@example.com".to_string())));
-        assert_eq!(
-            verified.groups,
-            Some(vec![GroupClaim::new("staff", "local")])
-        );
-        assert_eq!(verified.purpose, None);
-
-        // Negative controls prove the verifier is actually looking: wrong audience, tampered payload.
-        assert!(ring.verify_identity(&token, "other").is_err());
-        let mut parts: Vec<String> = token.split('.').map(str::to_string).collect();
-        parts[1] = URL_SAFE_NO_PAD.encode(br#"{"typ":"identity","aud":"echo","sub":"x","channel_instance":"","conversation_ref":"","exp":4102444800}"#);
-        assert!(ring.verify_identity(&parts.join("."), "echo").is_err());
-
-        // The documented claims JSON is the token's payload, and signing it with the documented seed gives the
-        // documented token byte for byte (Ed25519 is deterministic).
-        let documented: serde_json::Value = serde_json::from_str(&vector_field("claims")).unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token.split('.').nth(1).unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(documented, payload);
-        let header: serde_json::Value = serde_json::from_slice(
-            &URL_SAFE_NO_PAD
-                .decode(token.split('.').next().unwrap())
-                .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(
-            header,
-            serde_json::from_str::<serde_json::Value>(&vector_field("header")).unwrap()
-        );
-        let ring = KeyRing::from_json(
-            &serde_json::json!({
-                "active_kid": kid,
-                "signing_key_seed": URL_SAFE_NO_PAD.encode(seed),
-                "verifying_keys": { kid.clone(): vector_field("public key (base64url)") },
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let wire: IdentityTokenClaims = serde_json::from_value(documented).unwrap();
-        assert_eq!(ring.sign(&wire).unwrap(), token);
-    }
 }

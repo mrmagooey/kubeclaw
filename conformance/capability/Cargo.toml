@@ -4,6 +4,7 @@ edition.workspace = true
 version.workspace = true
 license.workspace = true
 repository.workspace = true
+rust-version.workspace = true
 description = "Conformance suite for KubeClaw capabilities (an MCP client with its own /keys server)"
 
 [[bin]]
@@ -17,7 +18,7 @@ name = "nonconforming-any-token-stub"
 path = "src/bin/nonconforming_any_token_stub.rs"
 
 [dependencies]
-kubeclaw-broker = { path = "../../crates/broker", version = "0.1.0" }
+kubeclaw-capability-sdk = { path = "../../crates/capability-sdk", version = "0.1.0", features = ["mint"] }
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
@@ -27,8 +28,9 @@ clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 
 [dev-dependencies]
-# Parity test only (tests/parity.rs): the coordinator's own MCP client.
-kubeclaw-coordinator = { path = "../../crates/coordinator", version = "0.1.0" }
+# Parity test only (tests/parity.rs): the coordinator's own MCP client. Path-only: cargo strips
+# a path-only dev-dependency when packaging (plan T4 verifies; fallback: move the test).
+kubeclaw-coordinator = { path = "../../crates/coordinator" }
 async-trait = "0.1"
 tempfile = "3"
 # hook_sample.rs unit tests: the C17 sample payload validates against the proto schema and its sha256 is real.

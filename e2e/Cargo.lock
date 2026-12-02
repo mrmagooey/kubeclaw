@@ -1239,6 +1239,7 @@ dependencies = [
  "jsonwebtoken",
  "k8s-openapi",
  "kube",
+ "kubeclaw-capability-sdk",
  "kubeclaw-metrics",
  "kubeclaw-proto",
  "percent-encoding",
@@ -1255,6 +1256,19 @@ dependencies = [
  "uuid",
  "webpki-roots 1.0.9",
  "zeroize",
+]
+
+[[package]]
+name = "kubeclaw-capability-sdk"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "jsonwebtoken",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

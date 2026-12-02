@@ -18,16 +18,10 @@ use axum::{
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::mpsc;
-use tonic::metadata::MetadataValue;
-use tonic::Request;
 
-use kubeclaw_proto::channel::{
-    channel_msg, channel_service_client::ChannelServiceClient, ChannelMsg, Features, Inbound,
-    Register, SignedRequest,
-};
+use kubeclaw_channel_sdk::{Backoff, ChannelLink, LinkConfig, LinkSender};
+use kubeclaw_proto::channel::{Features, Inbound, Register, SignedRequest};
 
-const CRED_HEADER: &str = "x-kubeclaw-channel-credential";
 /// Must match `crates/coordinator/src/auth/signed_webhook.rs::MAX_SIGNED_REQUEST_BODY_BYTES`
 /// (V19) -- this adapter refuses an oversized body itself (so the
 /// coordinator never even sees it over the wire), but the ceiling value
@@ -108,7 +102,7 @@ fn serde_json_value_pointer(body: &[u8], pointer: &str) -> Option<String> {
 // speculative abstraction -- add it back only if this adapter ever grows
 // a second frame kind to send).
 struct AppState {
-    outbox_tx: mpsc::Sender<Inbound>,
+    outbox_tx: LinkSender,
 }
 
 fn lowercased_headers(headers: &HeaderMap) -> HashMap<String, String> {
@@ -151,7 +145,7 @@ async fn post_webhook(
         approval_id: String::new(),
         arguments_sha256: String::new(),
     };
-    match state.outbox_tx.send(inbound).await {
+    match state.outbox_tx.send_inbound(inbound).await {
         Ok(()) => StatusCode::ACCEPTED,
         Err(_) => StatusCode::SERVICE_UNAVAILABLE,
     }
@@ -185,96 +179,6 @@ async fn dispatch(msg: kubeclaw_proto::channel::CoordinatorMsg) {
     // round-tripped through this adapter's own HTTP surface.
 }
 
-/// Client-side liveness settings for the coordinator link (guide section 3).
-/// The coordinator never closes a healthy idle stream itself; a half-open path
-/// (NAT drop, killed route) is only ever detected by these client pings.
-struct LinkTuning {
-    keep_alive_interval: Duration,
-    keep_alive_timeout: Duration,
-    keep_alive_while_idle: bool,
-    tcp_keepalive: Duration,
-    connect_timeout: Duration,
-}
-
-const LINK_TUNING: LinkTuning = LinkTuning {
-    keep_alive_interval: Duration::from_secs(15),
-    keep_alive_timeout: Duration::from_secs(10),
-    keep_alive_while_idle: true,
-    tcp_keepalive: Duration::from_secs(60),
-    connect_timeout: Duration::from_secs(10),
-};
-
-/// The ONLY place a coordinator endpoint is built.
-fn coordinator_endpoint(addr: &str) -> Result<tonic::transport::Endpoint, tonic::transport::Error> {
-    Ok(tonic::transport::Endpoint::from_shared(addr.to_string())?
-        .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
-        .keep_alive_timeout(LINK_TUNING.keep_alive_timeout)
-        .keep_alive_while_idle(LINK_TUNING.keep_alive_while_idle)
-        .tcp_keepalive(Some(LINK_TUNING.tcp_keepalive))
-        .connect_timeout(LINK_TUNING.connect_timeout))
-}
-
-#[cfg(test)]
-mod link_tuning_tests {
-    use super::*;
-
-    #[test]
-    fn tuning_values_are_the_documented_ones() {
-        assert_eq!(LINK_TUNING.keep_alive_interval, Duration::from_secs(15));
-        assert_eq!(LINK_TUNING.keep_alive_timeout, Duration::from_secs(10));
-        assert!(LINK_TUNING.keep_alive_while_idle);
-        assert_eq!(LINK_TUNING.tcp_keepalive, Duration::from_secs(60));
-        assert_eq!(LINK_TUNING.connect_timeout, Duration::from_secs(10));
-    }
-
-    #[test]
-    fn endpoint_builder_accepts_a_uri_and_rejects_garbage() {
-        assert!(coordinator_endpoint("http://coordinator:9000").is_ok());
-        assert!(coordinator_endpoint("not a uri").is_err());
-    }
-}
-
-async fn connect_once(
-    cfg: &Config,
-    outbox_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Inbound>>>,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let credential = std::fs::read_to_string(&cfg.credential_file)?
-        .trim()
-        .to_string();
-    let channel = coordinator_endpoint(&cfg.coordinator_addr)?
-        .connect()
-        .await?;
-    let mut client = ChannelServiceClient::new(channel);
-    let register = cfg.register();
-    let outbound = async_stream::stream! {
-        yield ChannelMsg { payload: Some(channel_msg::Payload::Register(register)) };
-        let mut rx = outbox_rx.lock().await;
-        while let Some(inbound) = rx.recv().await {
-            yield ChannelMsg { payload: Some(channel_msg::Payload::Inbound(inbound)) };
-        }
-    };
-    let mut req = Request::new(outbound);
-    req.metadata_mut()
-        .insert(CRED_HEADER, MetadataValue::try_from(credential.as_str())?);
-    let mut inbound = client.session(req).await?.into_inner();
-    while let Some(msg) = inbound.message().await? {
-        dispatch(msg).await;
-    }
-    Ok(())
-}
-
-async fn run_channel_link(cfg: Config, outbox_rx: mpsc::Receiver<Inbound>) {
-    let outbox_rx = Arc::new(tokio::sync::Mutex::new(outbox_rx));
-    let mut backoff = Duration::from_millis(500);
-    loop {
-        if let Err(e) = connect_once(&cfg, outbox_rx.clone()).await {
-            tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
-        }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
-    }
-}
-
 #[tokio::main]
 async fn main() {
     // PID 1 gets no default SIGTERM action: exit promptly (0) instead of
@@ -290,8 +194,16 @@ async fn main() {
     }
     tracing_subscriber::fmt::init();
     let cfg = Config::from_env();
-    let (outbox_tx, outbox_rx) = mpsc::channel::<Inbound>(256);
-    tokio::spawn(run_channel_link(cfg.clone(), outbox_rx));
+    let link_cfg = LinkConfig::new(
+        cfg.coordinator_addr.clone(),
+        cfg.credential_file.clone(),
+        cfg.register(),
+    )
+    // Reconnects forever: 500 ms doubling to 30 s between failed attempts; a session that worked (the coordinator sent a frame, or
+    // it outlived the cap) starts over from 500 ms, so a long-running link is not stuck at 30 s after one blip.
+    .backoff(Backoff::new(Duration::from_secs(30)));
+    let (link, outbox_tx) = ChannelLink::new(link_cfg);
+    link.spawn(|msg| async move { dispatch(msg).await });
     let state = Arc::new(AppState { outbox_tx });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&cfg.http_bind).await.unwrap();
@@ -325,7 +237,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_webhook_rejects_a_body_over_the_size_ceiling() {
-        let (tx, _rx) = mpsc::channel(8);
+        let (tx, _rx) = LinkSender::channel(8);
         let state = Arc::new(AppState { outbox_tx: tx });
         let router = build_router(state);
         let oversized = vec![7u8; MAX_SIGNED_BODY_BYTES + 1];
@@ -340,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_webhook_forwards_an_inbound_with_the_raw_body_and_headers() {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (tx, mut rx) = LinkSender::channel(8);
         let state = Arc::new(AppState { outbox_tx: tx });
         let router = build_router(state);
         let body = br#"{"event":{"channel":"C1"}}"#.to_vec();
@@ -352,7 +264,11 @@ mod tests {
             .unwrap();
         let resp = tower::ServiceExt::oneshot(router, req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::ACCEPTED);
-        let inbound = rx.try_recv().unwrap();
+        let Some(kubeclaw_proto::channel::channel_msg::Payload::Inbound(inbound)) =
+            rx.try_recv().unwrap().payload
+        else {
+            panic!("expected an Inbound frame")
+        };
         let sr = inbound.signed_request.unwrap();
         assert_eq!(sr.body, body);
         assert_eq!(

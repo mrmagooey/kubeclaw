@@ -12,7 +12,7 @@ use kubeclaw_broker::secrets::{
     CachedSecretStore, HostBinding, SecretBackendKind, SecretError, SecretLocator, SecretOwner,
     SecretStore, StoredSecret,
 };
-use kubeclaw_broker::token::secret_admin_op_hash;
+use kubeclaw_broker::token::{secret_admin_op_hash, SecretAdminVerify};
 use kubeclaw_broker::{
     build_internal_router, Catalog, CredentialId, InternalSecretWrite, InternalState, KeyRing,
     INTERNAL_TOKEN_HEADER,

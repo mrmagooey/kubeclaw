@@ -16,7 +16,7 @@ pub fn free_port() -> u16 {
 }
 
 pub fn new_ring() -> SharedRing {
-    Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate(
+    Arc::new(Mutex::new(kubeclaw_capability_sdk::KeyRing::generate(
         "conformance-1",
     )))
 }

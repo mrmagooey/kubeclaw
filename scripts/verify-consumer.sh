@@ -8,6 +8,7 @@
 #       3 forge unreachable from the container (gate blocked), 64 usage error.
 # NOTE: a PASS proves only reachability from THIS host's network. If the forge resolves to a private
 # address (printed below) it says nothing about the public internet; rerun from an external network.
+# (It fetches kubeclaw-proto only; the SDK and harness crates come from the same tag, one tag versions them all.)
 set -euo pipefail
 
 usage() { echo "usage: verify-consumer.sh (--rev SHA | --tag vX.Y.Z)" >&2; exit 64; }

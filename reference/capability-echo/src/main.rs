@@ -24,18 +24,16 @@
 //! test can assert *which* principal actually arrived rather than merely
 //! that a call succeeded.
 
-use anyhow::Context;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kubeclaw_broker::{IdentityClaims, VerifyingKeyRing};
+use kubeclaw_capability_sdk::{bearer_token, IdentityClaims, KeyClient};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::RwLock;
 
 /// Forgejo #99: the three principal-lifecycle hooks this vehicle serves, and the in-memory list of what it was told (for the e2e
 /// test, which reads it back through the `lifecycle_events` tool). A static, not an `AppState` field: that struct is built as a
@@ -87,11 +85,11 @@ fn purpose_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
     let is_lifecycle_hook = LIFECYCLE_HOOKS.contains(&name.as_ref());
     let is_task_hook = &*name == TASK_COMPLETE_HOOK;
     match purpose {
-        Some(kubeclaw_broker::PROBE_PURPOSE) => Some("a probe token may not call tools"),
-        Some(kubeclaw_broker::LIFECYCLE_PURPOSE) if is_lifecycle_hook => None,
-        Some(kubeclaw_broker::LIFECYCLE_PURPOSE) => Some("a lifecycle token may only call the lifecycle hooks"),
-        Some(kubeclaw_broker::TASK_EVENT_PURPOSE) if is_task_hook => None,
-        Some(kubeclaw_broker::TASK_EVENT_PURPOSE) => Some("a task_event token may only call the task completion hook"),
+        Some(kubeclaw_capability_sdk::PROBE_PURPOSE) => Some("a probe token may not call tools"),
+        Some(kubeclaw_capability_sdk::LIFECYCLE_PURPOSE) if is_lifecycle_hook => None,
+        Some(kubeclaw_capability_sdk::LIFECYCLE_PURPOSE) => Some("a lifecycle token may only call the lifecycle hooks"),
+        Some(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE) if is_task_hook => None,
+        Some(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE) => Some("a task_event token may only call the task completion hook"),
         Some(_) => Some("a token with this purpose may not call tools"),
         None if is_lifecycle_hook => Some("lifecycle hooks require a lifecycle token"),
         None if is_task_hook => Some("the task completion hook requires a task_event token"),
@@ -558,15 +556,13 @@ impl Config {
 struct AppState {
     capability_name: String,
     http: reqwest::Client,
-    broker_url: String,
     gateway_url: String,
     embed_model: String,
     chat_model: String,
-    /// Refreshed on an unknown `kid`, never on a schedule -- see
-    /// `verify_with_refresh`. `KeyRing::rotate` (broker side) only ever
-    /// *adds* keys, so "unknown kid" is the only signal this process needs
-    /// to know its cached copy is stale (spec S5.1).
-    keys: RwLock<VerifyingKeyRing>,
+    /// The broker's verifying keys, refreshed on a failed verification (never on a schedule) -- see
+    /// `KeyClient::verify_any_purpose_with_refresh`. `KeyRing::rotate` (broker side) only ever *adds* keys, so a
+    /// verification failure is the only signal this process needs to know its cached copy is stale (spec S5.1).
+    keys: KeyClient,
     /// MCP sessions this capability issued. STRICT on purpose (it is the e2e vehicle for the coordinator's
     /// MCP lifecycle): `tools/list` and `tools/call` are refused until the session has received
     /// `notifications/initialized`, as a strict SDK server in stateful mode does.
@@ -642,82 +638,12 @@ fn reply(status: StatusCode, session: Option<&str>, body: Value) -> Response {
     resp
 }
 
-/// One `GET {broker_url}/keys` call. Callers that need this to actually
-/// succeed retry it themselves (`fetch_keys_at_startup`,
-/// `verify_with_refresh`) -- this function makes exactly one attempt so
-/// each caller's retry policy stays its own.
-async fn fetch_keys(http: &reqwest::Client, broker_url: &str) -> anyhow::Result<VerifyingKeyRing> {
-    let resp = http
-        .get(format!("{broker_url}/keys"))
-        .send()
-        .await
-        .with_context(|| format!("GET {broker_url}/keys failed"))?
-        .error_for_status()
-        .with_context(|| format!("GET {broker_url}/keys returned an error status"))?;
-    resp.json::<VerifyingKeyRing>()
-        .await
-        .with_context(|| format!("{broker_url}/keys did not return a valid key set"))
-}
-
-/// Startup: retries with capped exponential backoff, forever. This process
-/// has no useful work to do until it holds a key set at all -- the broker
-/// legitimately might not be up yet -- so it does not bind its listener
-/// (and therefore never reports ready) until the first fetch succeeds.
-async fn fetch_keys_at_startup(http: &reqwest::Client, broker_url: &str) -> VerifyingKeyRing {
-    let mut backoff = Duration::from_millis(500);
-    loop {
-        match fetch_keys(http, broker_url).await {
-            Ok(ring) => return ring,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "fetching verifying keys from broker failed at startup; retrying"
-                );
-                tokio::time::sleep(backoff).await;
-                backoff = std::cmp::min(backoff * 2, Duration::from_secs(30));
-            }
-        }
-    }
-}
-
-/// Verifies `token` against the cached key set; on failure, refreshes the
-/// cache exactly once and retries exactly once more before giving up. A
-/// merely-stale cache (the broker rotated since this process last fetched)
-/// and a genuinely bad token look identical from here until the refresh is
-/// tried -- this is what lets a broker-side rotation keep working without
-/// restarting this process, while a token that still fails against a
-/// freshly fetched key set is rejected for real, not retried forever.
-async fn verify_with_refresh(state: &AppState, token: &str) -> anyhow::Result<IdentityClaims> {
-    let first_err = {
-        let keys = state.keys.read().await;
-        match keys.verify_identity(token, &state.capability_name) {
-            Ok(claims) => return Ok(claims),
-            Err(e) => e,
-        }
-    };
-    tracing::warn!(error = %first_err, "identity verification failed against the cached key set; refreshing and retrying once");
-    // Refresh once. A failed refresh leaves the existing (still
-    // possibly-useful) cached set in place rather than clobbering it with
-    // nothing; either way, exactly one more verification attempt follows.
-    match fetch_keys(&state.http, &state.broker_url).await {
-        Ok(fresh) => *state.keys.write().await = fresh,
-        Err(e) => {
-            tracing::warn!(error = %e, "refreshing verifying keys failed; retrying verification against the stale cache");
-        }
-    }
-    let keys = state.keys.read().await;
-    keys.verify_identity(token, &state.capability_name)
-        .map_err(|e| {
-            tracing::warn!(error = %e, first_error = %first_err, "identity verification failed again after refresh");
-            e
-        })
-}
-
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+/// The bearer token of a request, via the SDK's `bearer_token` (exactly one case-sensitive `Bearer ` scheme).
+fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(bearer_token)
         .map(|s| s.to_string())
 }
 
@@ -947,7 +873,7 @@ fn claims_json(claims: &IdentityClaims) -> Value {
     Value::Object(m)
 }
 
-/// `tools/call` dispatch. `principal` is whatever `verify_with_refresh`
+/// `tools/call` dispatch. `principal` is whatever `verify_any_purpose_with_refresh`
 /// actually verified for THIS call -- never anything the caller's own
 /// `arguments` claims, which is the whole point of identity passing (spec
 /// S5: identity is never carried in MCP call arguments).
@@ -1398,14 +1324,14 @@ async fn mcp_handler(
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
 
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer(&headers) else {
         return reply(
             StatusCode::OK,
             None,
             jsonrpc_error(id, "missing Authorization: Bearer token"),
         );
     };
-    let claims = match verify_with_refresh(&state, &token).await {
+    let claims = match state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await {
         Ok(c) => c,
         Err(e) => {
             return reply(
@@ -1569,10 +1495,10 @@ fn session_initialized(state: &AppState, headers: &HeaderMap) -> bool {
 
 /// MCP session termination: the coordinator DELETEs the session it opened once the call is done.
 async fn mcp_delete(State(state): State<Arc<AppState>>, headers: HeaderMap) -> StatusCode {
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED;
     };
-    if verify_with_refresh(&state, &token).await.is_err() {
+    if state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await.is_err() {
         return StatusCode::UNAUTHORIZED;
     }
     match session_id(&headers) {
@@ -1606,17 +1532,16 @@ async fn main() {
         .expect("reqwest client with only a timeout set cannot fail to build");
 
     tracing::info!(broker_url = %cfg.broker_url, "fetching verifying keys from broker at startup");
-    let keys = fetch_keys_at_startup(&http, &cfg.broker_url).await;
+    let keys = KeyClient::connect(http.clone(), cfg.broker_url.clone()).await;
     tracing::info!("verifying keys fetched; capability-echo starting to serve");
 
     let state = Arc::new(AppState {
         capability_name: cfg.capability_name.clone(),
         http,
-        broker_url: cfg.broker_url.clone(),
         gateway_url: cfg.gateway_url.clone(),
         embed_model: cfg.embed_model.clone(),
         chat_model: cfg.chat_model.clone(),
-        keys: RwLock::new(keys),
+        keys,
         sessions: Mutex::new(Sessions::default()),
     });
 
@@ -1635,7 +1560,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::{GroupClaim, KeyRing, PrincipalClaims};
+    use kubeclaw_capability_sdk::{GroupClaim, KeyRing, PrincipalClaims};
 
     #[test]
     fn tools_list_is_paginated_and_the_pages_add_up_to_every_tool() {
@@ -1671,16 +1596,16 @@ mod tests {
     fn bearer_token_extracts_exactly_the_token_after_the_prefix() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer abc.def.ghi".parse().unwrap());
-        assert_eq!(bearer_token(&headers), Some("abc.def.ghi".to_string()));
+        assert_eq!(bearer(&headers), Some("abc.def.ghi".to_string()));
     }
 
     #[test]
     fn bearer_token_is_none_when_missing_or_wrong_scheme() {
-        assert_eq!(bearer_token(&HeaderMap::new()), None);
+        assert_eq!(bearer(&HeaderMap::new()), None);
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
         assert_eq!(
-            bearer_token(&headers),
+            bearer(&headers),
             None,
             "a non-Bearer scheme must not be accepted as one"
         );
@@ -1985,7 +1910,7 @@ mod tests {
         );
     }
 
-    /// Exercises the actual `verify_with_refresh` path end to end against a
+    /// Exercises the actual `verify_any_purpose_with_refresh` path end to end against a
     /// real HTTP `/keys` endpoint: the cached key set is stale (signed by a
     /// retired key the broker rotated away from), the first verification
     /// attempt against it fails, and the refresh-on-unknown-kid retry
@@ -2019,34 +1944,40 @@ mod tests {
         let state = AppState {
             capability_name: "echo".to_string(),
             http: reqwest::Client::new(),
-            broker_url: server.uri(),
             gateway_url: String::new(),
             embed_model: "fake-embed-1".into(),
             chat_model: "fake-chat-1".into(),
             // The cache only knows k1's retired predecessor set -- built
             // BEFORE the rotation above, so it cannot verify `token`
             // without a refresh.
-            keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+            keys: KeyClient::from_ring(KeyRing::generate("k0").verifying_only(), server.uri()),
             sessions: Mutex::new(Sessions::default()),
         };
 
-        let claims = verify_with_refresh(&state, &token)
+        let claims = state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name)
             .await
             .expect("refresh-on-unknown-kid must recover a token signed after a rotation");
         assert_eq!(claims.principal, "user-1");
     }
 
+    /// `PrincipalClaims` is `#[non_exhaustive]`: build one from the default by assigning fields.
+    fn principal_claims_with(f: impl FnOnce(&mut PrincipalClaims)) -> PrincipalClaims {
+        let mut c = PrincipalClaims::default();
+        f(&mut c);
+        c
+    }
+
     #[test]
     fn whoami_echoes_exactly_the_present_claims_and_keeps_null_empty_and_absent_distinct() {
         let ring = KeyRing::generate("k1");
-        let declared_empty = PrincipalClaims {
-            channel_verified: Some(true),
-            channel_trust: None,
-            username: None,
-            email: Some(None),
-            groups: Some(vec![]),
-            conversation_kind: None,
-        };
+        let declared_empty = principal_claims_with(|c| {
+            c.channel_verified = Some(true);
+            c.channel_trust = None;
+            c.username = None;
+            c.email = Some(None);
+            c.groups = Some(vec![]);
+            c.conversation_kind = None;
+        });
         let tok = ring
             .mint_identity_with(
                 "p",
@@ -2071,14 +2002,14 @@ mod tests {
         assert_eq!(echoed, v);
         assert_eq!(r["isError"], false);
         // positive control: a token with every claim shows every claim
-        let full = PrincipalClaims {
-            channel_verified: Some(false),
-            channel_trust: Some("attested".into()),
-            username: Some("alice".into()),
-            email: Some(Some("a@example.com".into())),
-            groups: Some(vec![GroupClaim::new("authors", "local")]),
-            conversation_kind: Some("group".into()),
-        };
+        let full = principal_claims_with(|c| {
+            c.channel_verified = Some(false);
+            c.channel_trust = Some("attested".into());
+            c.username = Some("alice".into());
+            c.email = Some(Some("a@example.com".into()));
+            c.groups = Some(vec![GroupClaim::new("authors", "local")]);
+            c.conversation_kind = Some("group".into());
+        });
         let tok = ring
             .mint_identity_with("p", "c", "r", "echo", &full, Duration::from_secs(60))
             .unwrap();
@@ -2097,7 +2028,7 @@ mod tests {
     #[test]
     fn claims_json_reflects_conversation_kind_only_when_present() {
         let ring = KeyRing::generate("k1");
-        let only_kind = PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() };
+        let only_kind = principal_claims_with(|c| c.conversation_kind = Some("direct".into()));
         let tok = ring.mint_identity_with("p", "c", "r", "echo", &only_kind, Duration::from_secs(60)).unwrap();
         let v = claims_json(&ring.verifying_only().verify_identity(&tok, "echo").unwrap());
         assert_eq!(v, json!({"conversation_kind": "direct"}), "{v}");
@@ -2220,11 +2151,10 @@ mod tests {
         AppState {
             capability_name: "echo".to_string(),
             http: reqwest::Client::new(),
-            broker_url: String::new(),
             gateway_url: gateway_url.to_string(),
             embed_model: "fake-embed-1".to_string(),
             chat_model: "fake-chat-1".to_string(),
-            keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+            keys: KeyClient::from_ring(KeyRing::generate("k0").verifying_only(), String::new()),
             sessions: Mutex::new(Sessions::default()),
         }
     }
@@ -2725,7 +2655,7 @@ mod tests {
             )
             .unwrap();
         let state = AppState {
-            keys: RwLock::new(ring.verifying_only()),
+            keys: KeyClient::from_ring(ring.verifying_only(), String::new()),
             ..embed_state("")
         };
         (Arc::new(state), token)
@@ -3105,7 +3035,7 @@ mod tests {
         let ring = KeyRing::generate("k1");
         let v = ring.verifying_only();
         let tok = ring
-            .mint_identity_with_purpose("p", "c", "", "echo", &PrincipalClaims::default(), Some(kubeclaw_broker::TASK_EVENT_PURPOSE), Duration::from_secs(60))
+            .mint_identity_with_purpose("p", "c", "", "echo", &PrincipalClaims::default(), Some(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE), Duration::from_secs(60))
             .unwrap();
         let normal = ring.mint_identity("p", "c", "r", "echo", Duration::from_secs(60)).unwrap();
         let (tok, normal) = (v.verify_identity(&tok, "echo").unwrap(), v.verify_identity(&normal, "echo").unwrap());

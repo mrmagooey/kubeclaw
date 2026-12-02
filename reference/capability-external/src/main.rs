@@ -28,7 +28,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kubeclaw_broker::VerifyingKeyRing;
+use kubeclaw_capability_sdk::VerifyingKeyRing;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -544,7 +544,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::KeyRing;
+    use kubeclaw_capability_sdk::KeyRing;
 
     #[test]
     fn error_code_reads_the_gateway_message_prefix() {

@@ -1,5 +1,5 @@
 use clap::Parser;
-use kubeclaw_broker::KeyRing;
+use kubeclaw_capability_sdk::KeyRing;
 use kubeclaw_conformance_capability::{run_capability_suite, SuiteConfig};
 use std::{
     path::PathBuf,

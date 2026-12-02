@@ -345,7 +345,7 @@ No `kubeclaw-broker` binary on your workstation? Run it from the broker image: s
 `init-keyring` writes the file at mode 0400 itself; the Secret is
 re-mounted at mode 0440 (`deploy/base/broker.yaml`'s `defaultMode: 0440`),
 readable by the image's non-root user via the pod's `fsGroup: 65532` —
-`KeyRing::load` rejects a world-readable file but accepts group-readable.
+`KeyRing::load` rejects a file with any "other" (world) permission bit and accepts owner- and group-readable modes such as 0400, 0440 and 0600.
 Both the broker and the coordinator mount the same Secret.
 
 ## 7. Apply
@@ -2887,7 +2887,7 @@ when a second restart comes before an adapter attaches, and everything in a bund
 ## Keyring rotation
 
 The keyring (`broker-signing-key`, file `keyring.json`) holds one active Ed25519 signing key and the public keys of every key still trusted, each under a
-`kid` (`KeyRingFile`, `crates/broker/src/token.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
+`kid` (`KeyRingFile`, `crates/capability-sdk/src/keyring.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
 `kid`; the active key signs new tokens. The coordinator and the broker each **load the file once at startup** (`KeyRing::load`); there is no reload, so a changed
 Secret takes effect only when both are restarted.
 

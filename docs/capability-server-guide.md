@@ -4,7 +4,7 @@ Audience: you are writing the MCP server that the coordinator dials. This page p
 sections that hold the detail. The outbound side (calling the LLM and other capabilities from your server) is
 `docs/capability-author-guide.md`; the client behaviour you must build against is its
 [section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you). A working example is
-`reference/capability-echo`. Authority: `docs/specs/2026-09-12-v2-architecture-design.md` section 6.3 and
+`reference/capability-echo` (built on the capability SDK, as are `reference/capability-summarise`, `capability-external` and `capability-auth-proxy`). Authority: `docs/specs/2026-09-12-v2-architecture-design.md` section 6.3 and
 `docs/specs/2026-09-14-v2-m2b-capabilities.md`.
 
 This is a separate file because the author guide is organised around outbound calls and is already long. This page is an
@@ -45,6 +45,11 @@ Every request carries `Authorization: Bearer <identity token>`. Verify it before
 `typ` = `identity`, `aud` = your registered name, not expired. The claim table and a test vector are in
 [section 5b](capability-author-guide.md#5b-verifying-the-identity-token). `sub` is the user. Who the user is beyond the id (name,
 email, groups) is [section 5c](capability-author-guide.md#5c-principal-claims-who-is-the-user), and only if your manifest asks.
+
+**Use the SDK.** A Rust author depends on `kubeclaw-capability-sdk` with `features = ["fetch"]`: `bearer_token`, `KeyClient::verify_with_refresh` (strict: tool calls only; `verify_purpose_with_refresh` for the hook purposes)
+and the typed hook arguments and results replace the verification code above (versioning and how to pin it: channel adapter guide,
+section 17). A TypeScript author verifies against `GET {broker_url}/keys.jwks` with the stock `jose` block of
+[section 5b](capability-author-guide.md#verifying-with-a-stock-jose-library-typescript).
 
 Authorization to reach you is decided by the coordinator, per capability or, when the operator grants `capability:<name>/<tool>`, per tool
 ([section 5j](capability-author-guide.md#5j-what-kubeclaw-does-not-do-for-you)). Anything finer is yours to decide from the token.

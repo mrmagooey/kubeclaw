@@ -9,7 +9,7 @@ name = "capability-external"
 path = "src/main.rs"
 
 [dependencies]
-kubeclaw-broker = { path = "../../crates/broker" }
+kubeclaw-capability-sdk = { path = "../../crates/capability-sdk" }
 axum = "0.7"
 tokio = { version = "1", features = ["full"] }
 serde = { workspace = true }
@@ -20,4 +20,5 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+kubeclaw-capability-sdk = { path = "../../crates/capability-sdk", features = ["mint"] }
 wiremock = "0.6"

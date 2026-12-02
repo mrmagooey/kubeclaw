@@ -6,18 +6,15 @@
 //! `x-api-key` header -- the same wire behaviour as an unmodified SDK. A test
 //! vehicle, not a product: no retries, no polish.
 
-use anyhow::Context;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kubeclaw_broker::IdentityClaims;
-use kubeclaw_broker::VerifyingKeyRing;
+use kubeclaw_capability_sdk::{bearer_token, KeyClient};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::RwLock;
 
 struct Config {
     broker_url: String,
@@ -48,90 +45,19 @@ impl Config {
 struct AppState {
     capability_name: String,
     http: reqwest::Client,
-    broker_url: String,
-    keys: RwLock<VerifyingKeyRing>,
+    keys: KeyClient,
     gateway_url: String,
     model: String,
     /// Test affordance (the post-turn replay e2e): the last delegation token seen.
     last_delegation: Mutex<Option<String>>,
 }
 
-/// One `GET {broker_url}/keys` call. Callers that need this to actually
-/// succeed retry it themselves (`fetch_keys_at_startup`,
-/// `verify_with_refresh`) -- this function makes exactly one attempt so
-/// each caller's retry policy stays its own.
-async fn fetch_keys(http: &reqwest::Client, broker_url: &str) -> anyhow::Result<VerifyingKeyRing> {
-    let resp = http
-        .get(format!("{broker_url}/keys"))
-        .send()
-        .await
-        .with_context(|| format!("GET {broker_url}/keys failed"))?
-        .error_for_status()
-        .with_context(|| format!("GET {broker_url}/keys returned an error status"))?;
-    resp.json::<VerifyingKeyRing>()
-        .await
-        .with_context(|| format!("{broker_url}/keys did not return a valid key set"))
-}
-
-/// Startup: retries with capped exponential backoff, forever. This process
-/// has no useful work to do until it holds a key set at all -- the broker
-/// legitimately might not be up yet -- so it does not bind its listener
-/// (and therefore never reports ready) until the first fetch succeeds.
-async fn fetch_keys_at_startup(http: &reqwest::Client, broker_url: &str) -> VerifyingKeyRing {
-    let mut backoff = Duration::from_millis(500);
-    loop {
-        match fetch_keys(http, broker_url).await {
-            Ok(ring) => return ring,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "fetching verifying keys from broker failed at startup; retrying"
-                );
-                tokio::time::sleep(backoff).await;
-                backoff = std::cmp::min(backoff * 2, Duration::from_secs(30));
-            }
-        }
-    }
-}
-
-/// Verifies `token` against the cached key set; on failure, refreshes the
-/// cache exactly once and retries exactly once more before giving up. A
-/// merely-stale cache (the broker rotated since this process last fetched)
-/// and a genuinely bad token look identical from here until the refresh is
-/// tried -- this is what lets a broker-side rotation keep working without
-/// restarting this process, while a token that still fails against a
-/// freshly fetched key set is rejected for real, not retried forever.
-async fn verify_with_refresh(state: &AppState, token: &str) -> anyhow::Result<IdentityClaims> {
-    let first_err = {
-        let keys = state.keys.read().await;
-        match keys.verify_identity(token, &state.capability_name) {
-            Ok(claims) => return Ok(claims),
-            Err(e) => e,
-        }
-    };
-    tracing::warn!(error = %first_err, "identity verification failed against the cached key set; refreshing and retrying once");
-    // Refresh once. A failed refresh leaves the existing (still
-    // possibly-useful) cached set in place rather than clobbering it with
-    // nothing; either way, exactly one more verification attempt follows.
-    match fetch_keys(&state.http, &state.broker_url).await {
-        Ok(fresh) => *state.keys.write().await = fresh,
-        Err(e) => {
-            tracing::warn!(error = %e, "refreshing verifying keys failed; retrying verification against the stale cache");
-        }
-    }
-    let keys = state.keys.read().await;
-    keys.verify_identity(token, &state.capability_name)
-        .map_err(|e| {
-            tracing::warn!(error = %e, first_error = %first_err, "identity verification failed again after refresh");
-            e
-        })
-}
-
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+/// The bearer token of a request, via the SDK's `bearer_token` (exactly one case-sensitive `Bearer ` scheme).
+fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(bearer_token)
         .map(|s| s.to_string())
 }
 
@@ -291,10 +217,10 @@ async fn mcp_handler(
 ) -> Response {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer(&headers) else {
         return Json(jsonrpc_error(id, "missing Authorization: Bearer token")).into_response();
     };
-    if let Err(e) = verify_with_refresh(&state, &token).await {
+    if let Err(e) = state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await {
         return Json(jsonrpc_error(id, &format!("identity token rejected: {e}"))).into_response();
     }
     // A notification has no JSON-RPC response: 202 with an empty body (docs/capability-server-guide.md).
@@ -371,12 +297,11 @@ async fn main() {
         .timeout(Duration::from_secs(60))
         .build()
         .expect("reqwest client");
-    let keys = fetch_keys_at_startup(&http, &cfg.broker_url).await;
+    let keys = KeyClient::connect(http.clone(), cfg.broker_url.clone()).await;
     let state = Arc::new(AppState {
         capability_name: cfg.capability_name,
         http,
-        broker_url: cfg.broker_url,
-        keys: RwLock::new(keys),
+        keys,
         gateway_url: cfg.gateway_url,
         model: cfg.model,
         last_delegation: Mutex::new(None),
@@ -393,7 +318,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::KeyRing;
+    use kubeclaw_capability_sdk::KeyRing;
     use wiremock::{matchers, Mock, MockServer, ResponseTemplate};
 
     #[test]
@@ -436,8 +361,7 @@ mod tests {
         let state = Arc::new(AppState {
             capability_name: "summarise".into(),
             http: reqwest::Client::new(),
-            broker_url: "http://unused".into(),
-            keys: RwLock::new(ring.verifying_only()),
+            keys: KeyClient::from_ring(ring.verifying_only(), "http://unused"),
             gateway_url,
             model: "claude-x".into(),
             last_delegation: std::sync::Mutex::new(None),

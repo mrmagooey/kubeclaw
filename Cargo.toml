@@ -6,6 +6,8 @@ members = [
     "crates/policy",
     "crates/metrics",
     "crates/broker",
+    "crates/capability-sdk",
+    "crates/channel-sdk",
     "crates/coordinator",
     "crates/exec",
     "crates/test-support",
@@ -37,6 +39,7 @@ edition = "2021"
 version = "0.1.0"
 license = "MIT"
 repository = "https://github.com/mrmagooey/kubeclaw"
+rust-version = "1.98.1"
 
 [workspace.dependencies]
 anyhow = "1"

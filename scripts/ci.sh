@@ -339,6 +339,9 @@ job_lint() {
 job_test_core() {
   # scripts/test.sh adds --no-fail-fast and serialises suites with flock; it does not source this file.
   run scripts/test.sh --workspace --exclude kubeclaw-coordinator
+  # The capability SDK's feature-gated tests (fetch, mint) only compile with the features on; the workspace run above unifies
+  # them through the broker, this run is the SDK in isolation (docs/specs/2026-12-01-v2-extension-sdk.md section 11).
+  run scripts/test.sh -p kubeclaw-capability-sdk --all-features
 }
 
 job_test_coordinator_lib() {

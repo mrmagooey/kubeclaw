@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # scripts/release.sh VERSION [--publish] [--resume]
 #
-# Dry run (default): preflight, test, packaging check, build the static harness binary + image, write
-# dist/, verify the built artifacts, print the commands --publish would run. Outward effects: none.
+# Dry run (default): preflight, test (proto, both SDKs, both harnesses), packaging check of every publishable
+# crate, build both static harness binaries + images, write dist/, verify the built artifacts, print the
+# maintainer steps --publish would run. Outward effects: none.
 # --publish (MAINTAINER ONLY): preflight -> annotated tag -> push tag -> forgejo release -> upload
 #   assets -> push image. Every step detects completion, so --resume continues an interrupted run.
 set -euo pipefail
@@ -119,9 +120,9 @@ extract_kit() {
 build() {
   unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONTEXT MINIKUBE_ACTIVE_DOCKERD
   rm -rf "$DIST"; mkdir -p "$DIST"
-  log "cargo test (proto + conformance)"
-  cargo test -p kubeclaw-proto -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability
-  log "packaging check"
+  log "cargo test (proto, both SDKs, both conformance harnesses)"
+  cargo test -p kubeclaw-proto -p kubeclaw-capability-sdk -p kubeclaw-channel-sdk -p kubeclaw-conformance-channel -p kubeclaw-conformance-capability --all-features
+  log "packaging check (every publishable crate)"
   "$PACKAGING_CMD"
   extract_kit conformance-channel "$IMAGE_LOCAL" kubeclaw-conformance-channel "$BIN_NAME"
   extract_kit conformance-capability "$CAP_IMAGE_LOCAL" kubeclaw-conformance-capability "$CAP_BIN_NAME"
@@ -167,9 +168,15 @@ on_exit() {
 print_publish_commands() {
   cat <<TXT
 
-Dry run complete. Artifacts are in $DIST. To publish (maintainer only):
+Dry run complete. Artifacts are in $DIST. Nothing was tagged, pushed or published.
 
-  scripts/release.sh $VERSION --publish          # tag, push tag, forgejo release, assets, image
+The tag $TAG versions five artifacts together: kubeclaw-proto, kubeclaw-capability-sdk, kubeclaw-channel-sdk,
+kubeclaw-conformance-channel and kubeclaw-conformance-capability (all packaged and verified above; no registry
+is used, consumers pin the tag with git = ..., tag = "$TAG").
+
+To publish (maintainer only; set the date on the CHANGELOG.md [$VERSION] heading first, commit, and merge to $BRANCH):
+
+  scripts/release.sh $VERSION --publish          # tag, push the tag, forgejo release with both kits, images; no registry
   scripts/release.sh $VERSION --publish --resume # continue after a failure
 
 which runs, in order:

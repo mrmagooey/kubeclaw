@@ -1,0 +1,25 @@
+[package]
+name = "kubeclaw-channel-sdk"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "SDK for KubeClaw channel adapters: the coordinator link (connect, register, reconnect)"
+readme = "README.md"
+
+[dependencies]
+# Default features off: the adapter needs the gRPC types and the tonic/prost versions they were generated with, not the
+# JSON Schema validators.
+kubeclaw-proto = { path = "../proto", version = "0.1.0", default-features = false }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+async-stream = "0.3"
+tracing = "0.1"
+
+[features]
+default = []
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "test-util", "macros", "sync", "time"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tempfile = "3"

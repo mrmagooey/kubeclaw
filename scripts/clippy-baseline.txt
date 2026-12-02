@@ -1,7 +1,7 @@
 # Clippy warning counts per lint: `<lint name> <count>`, sorted. Root workspace (--workspace --all-targets) plus e2e/ (--tests),
 # de-duplicated per (lint, file, line, column, message). The clippy ratchet (scripts/ci.sh lint) fails for a higher count or a
 # lint not listed here and warns for a lower count. This file should only ever shrink: fix warnings, then scripts/ci.sh lint --update.
-clippy::assertions_on_constants 6
+clippy::assertions_on_constants 5
 clippy::bool_assert_comparison 4
 clippy::byte_char_slices 2
 clippy::clone_on_copy 3

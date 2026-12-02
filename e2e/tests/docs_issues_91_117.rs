@@ -151,8 +151,8 @@ fn the_identity_token_section_has_the_wire_table_vector_and_trust_note() {
         "spoof the broker",
     ]);
     assert_absent("guide", &guide, &["Claims you get: `principal`"]);
-    // The broker unit tests check the table and the vector against the code; make sure they still exist.
-    let token = read_raw("crates/broker/src/token.rs");
+    // The broker's SDK-guide tests check the table and the vector against the code; make sure they still exist.
+    let token = read_raw("crates/broker/tests/sdk_guide_docs.rs");
     assert!(token.contains("fn the_guides_claim_table_lists_exactly_the_serialized_identity_claims"));
     assert!(token.contains("fn the_guides_pinned_vector_verifies_and_is_reproducible"));
 }

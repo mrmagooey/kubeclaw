@@ -162,6 +162,21 @@ pub(crate) fn token_rejected(err: &anyhow::Error) {
 /// fixed message prefixes (pinned by the tests), else `other`.
 pub fn rejection_reason(err: &anyhow::Error) -> &'static str {
     use jsonwebtoken::errors::ErrorKind;
+    use kubeclaw_capability_sdk::VerifyError;
+    // The SDK's typed error (what `decoding_key` returns, so the kid and header failures of every verifier).
+    if let Some(e) = err.downcast_ref::<VerifyError>() {
+        return match e {
+            VerifyError::Expired(_) => "expired",
+            VerifyError::Signature(_) => "bad_signature",
+            VerifyError::WrongAudience(_) => "wrong_audience",
+            VerifyError::UnknownKid(_) => "unknown_key",
+            VerifyError::WrongType(_) => "wrong_type",
+            VerifyError::Malformed(_) | VerifyError::MissingKid | VerifyError::WrongAlgorithm(_) => {
+                "malformed"
+            }
+            _ => "other",
+        };
+    }
     if let Some(e) = err.downcast_ref::<jsonwebtoken::errors::Error>() {
         return match e.kind() {
             ErrorKind::ExpiredSignature => "expired",
