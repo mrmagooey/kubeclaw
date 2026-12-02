@@ -51,11 +51,11 @@ pub struct CoordinatorConfig {
     pub keyring_path: PathBuf,
     /// The broker's own base URL, scoped to the `anthropic` catalog
     /// entry (e.g. `http://broker.<ns>.svc:8443/anthropic`) -- NOT the
-    /// bare broker origin. `AnthropicProvider` hardcodes the
-    /// `/anthropic/v1/messages` suffix that matches its own
-    /// `ANTHROPIC_CREDENTIAL` constant, so callers of `AnthropicProvider::
-    /// new` must strip this field's trailing `/anthropic` before handing
-    /// it over -- see `kubeclaw-coordinator`'s `main.rs`, which is the one
+    /// bare broker origin. Its bare origin (this value without the trailing
+    /// `/anthropic`) is the base of EVERY LLM provider: each one appends
+    /// `/<catalog entry><path>` (`KUBECLAW_LLM_PROVIDERS`, `llm::routing_config`),
+    /// so callers must strip the trailing `/anthropic` before handing it
+    /// over -- see `kubeclaw-coordinator`'s `main.rs`, which is the one
     /// place that seam is bridged.
     pub broker_anthropic_base_url: String,
     /// `KUBECLAW_BROKER_PROXY_URL` (docs/specs/2026-10-25-v2-https-proxy.md H12): the broker's proxy listener. `None` = tool Jobs get no `HTTPS_PROXY`.
@@ -172,6 +172,8 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (default empty, D5): per-model context windows, `model=tokens` comma list. A model without an entry
     /// uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`. Check with `validate_model_windows` once `KUBECLAW_MAX_OUTPUT_TOKENS` is known.
     pub model_windows: std::collections::HashMap<String, u32>,
+    /// `KUBECLAW_LLM_PROVIDERS` and `KUBECLAW_MODEL_ROUTES` (docs/specs/2026-12-02-v2-multi-llm.md section 4): the model providers and which model each answers.
+    pub llm: crate::llm::routing_config::LlmRouting,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -348,6 +350,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_run_api", &self.agent_run_api)
             .field("agent_run_api_max_per_principal", &self.agent_run_api_max_per_principal)
             .field("model_windows", &self.model_windows)
+            .field("llm", &self.llm)
             .field("tool_rationale", &self.tool_rationale)
             .field("activity", &self.activity)
             .field("activity_retention", &self.activity_retention)
@@ -533,6 +536,27 @@ impl CoordinatorConfig {
         Ok(config)
     }
 
+    /// The models an agent profile's `model` may name besides the coordinator model: `KUBECLAW_GATEWAY_ALLOWED_MODELS` followed by every
+    /// routed model (`KUBECLAW_MODEL_ROUTES`) not already listed. One list feeds the admin PUT check, run admission and the tool offer.
+    pub fn profile_allowed_models(&self) -> Vec<String> {
+        let mut out = self.gateway.allowed_models.clone();
+        out.extend(self.llm.models().into_iter().filter(|m| !self.gateway.allowed_models.contains(m)));
+        out
+    }
+
+    /// Every catalog entry id the coordinator itself spends a credential of: `anthropic` first, the LLM provider entries, then the gateway
+    /// chat and embeddings upstreams; deduplicated. The admin registration warning ("bypasses accounting") reads it.
+    pub fn llm_credential_ids(&self) -> Vec<String> {
+        let gateway = self.gateway.embeddings.iter().chain(self.gateway.chat.iter()).map(|u| u.upstream.clone());
+        let mut out: Vec<String> = Vec::new();
+        for id in self.llm.entry_ids().into_iter().chain(gateway) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
     /// The process environment as the config source.
     pub fn from_env() -> anyhow::Result<Self> {
         Self::from_lookup(&|k| std::env::var_os(k))
@@ -599,8 +623,7 @@ impl CoordinatorConfig {
         // optional credential type: a deployment with no OIDC IdP simply
         // never wires an `OidcVerifier`, and must still start.
         let oidc_issuer = var("KUBECLAW_OIDC_ISSUER").ok();
-        let oidc_clock_skew_secs =
-            parse_oidc_clock_skew(lookup("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
+        let oidc_clock_skew_secs = parse_oidc_clock_skew(lookup("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
         let hook_notice_tick_secs =
             parse_hook_notice_tick(lookup("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
         let retention_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", lookup("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
@@ -760,6 +783,7 @@ impl CoordinatorConfig {
             agent_run_api,
             agent_run_api_max_per_principal,
             model_windows,
+            llm: crate::llm::routing_config::LlmRouting::from_lookup(lookup)?,
             oidc_issuer,
             oidc_clock_skew_secs,
             hook_notice_tick_secs,
@@ -1481,6 +1505,8 @@ mod tests {
         "KUBECLAW_AGENT_RUN_API",
         "KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL",
         "KUBECLAW_MODEL_CONTEXT_WINDOWS",
+        "KUBECLAW_LLM_PROVIDERS",
+        "KUBECLAW_MODEL_ROUTES",
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
@@ -1828,6 +1854,7 @@ mod tests {
             agent_run_api: false,
             agent_run_api_max_per_principal: crate::turn::control::DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL,
             model_windows: Default::default(),
+            llm: Default::default(),
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
@@ -2555,6 +2582,57 @@ mod tests {
             std::env::set_var(var, good);
         }
         clear_all();
+    }
+
+    fn llm_cfg(extra: &[(&str, &str)]) -> anyhow::Result<CoordinatorConfig> {
+        let mut vars: std::collections::HashMap<String, String> = [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        vars.retain(|_, v| v != "<unset>");
+        CoordinatorConfig::from_lookup(&|k| vars.get(k).map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn llm_variables_parse_through_from_lookup_and_name_the_variable_when_bad() {
+        let cfg = llm_cfg(&[]).unwrap();
+        assert_eq!(cfg.llm, crate::llm::routing_config::LlmRouting::default());
+        let cfg = llm_cfg(&[("KUBECLAW_LLM_PROVIDERS", "openai=openai_chat:chat"), ("KUBECLAW_MODEL_ROUTES", "m=openai")]).unwrap();
+        assert_eq!(cfg.llm.provider_name_for("m"), "openai");
+        assert_eq!(cfg.llm.providers["openai"].entry, "chat");
+        let cfg = llm_cfg(&[("KUBECLAW_LLM_PROVIDERS", ""), ("KUBECLAW_MODEL_ROUTES", "")]).unwrap();
+        assert!(cfg.llm.routes.is_empty(), "empty means none");
+        for (var, bad) in [("KUBECLAW_LLM_PROVIDERS", "x=nope:y"), ("KUBECLAW_MODEL_ROUTES", "m=undefined")] {
+            let e = llm_cfg(&[(var, bad)]).unwrap_err().to_string();
+            assert!(e.contains(var), "{var}: {e}");
+        }
+    }
+
+    #[test]
+    fn profile_allowed_models_and_credential_ids_add_the_llm_routing_without_duplicates() {
+        let cfg = llm_cfg(&[
+            ("KUBECLAW_GATEWAY_ALLOWED_MODELS", "g1,routed-b"),
+            ("KUBECLAW_LLM_PROVIDERS", "openai=openai_chat:chat;second=openai_chat:chat;third=anthropic:other"),
+            ("KUBECLAW_MODEL_ROUTES", "routed-b=openai;routed-a=second"),
+            ("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "chat"),
+            ("KUBECLAW_GATEWAY_CHAT_MODELS", "c"),
+            ("KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM", "emb"),
+            ("KUBECLAW_GATEWAY_EMBEDDINGS_MODELS", "e"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.profile_allowed_models(), ["g1", "routed-b", "routed-a"]);
+        assert_eq!(cfg.llm_credential_ids(), ["anthropic", "chat", "other", "emb"]);
+        let plain = llm_cfg(&[]).unwrap();
+        assert_eq!(plain.llm_credential_ids(), ["anthropic"]);
     }
 
     #[test]

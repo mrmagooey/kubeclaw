@@ -18,6 +18,7 @@ pub mod anthropic;
 pub(crate) mod common;
 pub mod fake;
 pub mod openai_chat;
+pub mod routing_config;
 pub mod upstream;
 
 pub use anthropic::AnthropicProvider;
