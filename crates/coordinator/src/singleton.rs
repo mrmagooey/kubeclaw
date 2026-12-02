@@ -98,8 +98,9 @@ impl std::error::Error for ConnectRetry {}
 
 fn connect_error_is_retryable(e: &sqlx::Error) -> bool {
     match e {
-        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
-        // 57P03 cannot_connect_now (starting up), 57P01 admin_shutdown, 53300 too_many_connections.
+        // An unreachable host (refused, reset, unresolvable) is fatal, as before the lock existed: the process exits non-zero and the
+        // kubelet restarts it with backoff (fail fast; a mistyped host is not hidden behind an endless wait). Only a reachable server
+        // that is not ready yet is waited for: 57P03 cannot_connect_now (starting up), 57P01 admin_shutdown, 53300 too_many_connections.
         sqlx::Error::Database(d) => {
             matches!(d.code().as_deref(), Some("57P03" | "57P01" | "53300"))
         }

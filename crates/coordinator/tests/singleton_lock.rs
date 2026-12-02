@@ -482,39 +482,27 @@ async fn a_shutdown_leaves_the_lock_held_until_release() {
 
 /// A refused connection (Postgres not up yet) is retried on the poll, not fatal; a bad URL is fatal.
 #[tokio::test]
-async fn acquire_retries_a_refused_connect_and_a_bad_url_is_fatal() {
+async fn a_refused_connect_and_a_bad_url_are_fatal() {
     let _s = SERIAL.lock().await;
-    // A port nothing listens on.
+    // A port nothing listens on: an unreachable host fails at once (the kubelet restarts the process), it is not waited for.
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap().port()
     };
     let url = format!("postgres://u:p@127.0.0.1:{port}/db");
+    let started = std::time::Instant::now();
     let err = acquire_with(
         &url,
         Shutdown::channel().1,
-        Some(Duration::from_millis(600)),
+        Some(Duration::from_secs(5)),
         POLL,
     )
     .await
     .unwrap_err();
     assert!(
-        err.to_string().contains("timed out after"),
-        "retried until the wait bound, not fatal at once: {err:#}"
+        !err.to_string().contains("timed out after") && started.elapsed() < Duration::from_secs(3),
+        "a refused connect is fatal at once: {err:#}"
     );
-    // SIGTERM while Postgres is down exits cleanly.
-    let (trigger, shutdown) = Shutdown::channel();
-    let u = url.clone();
-    let waiting = tokio::spawn(async move { acquire_with(&u, shutdown, None, POLL).await });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(!waiting.is_finished());
-    trigger.fire();
-    let out = tokio::time::timeout(Duration::from_secs(3), waiting)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(out, Acquired::Shutdown));
     // A malformed URL is a configuration error: fatal.
     let bad = acquire_with(
         "not a url",
