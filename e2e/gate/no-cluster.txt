@@ -73,6 +73,7 @@ docs_data_governance
 docs_agent_run_api
 docs_ecosystem
 docs_runtime_safety
+docs_governance
 docs_support_selftest
 # quickstart: #[ignore] and env-gated (KUBECLAW_E2E_QUICKSTART=1); the gate never runs it (0 tests). Run by hand: cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture
 quickstart

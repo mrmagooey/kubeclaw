@@ -2,7 +2,10 @@
 //! its commands, the two operator steps, the ADMIN-API group, the capability guide 5q note, the scenario row, risks 434-440, the
 //! changelog entry and the e2e overlay. No cluster: string presence in the shipped docs, whitespace-normalised.
 mod support_docs;
-use support_docs::{assert_absent, assert_heading, assert_mentions, read_norm, read_raw};
+use support_docs::{
+    assert_absent, assert_changelog_mentions, assert_heading, assert_mentions, assert_risk_exists,
+    assert_scenario_status, read_norm, read_raw,
+};
 
 #[test]
 fn install_has_the_agent_runs_api_section_with_the_two_operator_steps() {
@@ -134,17 +137,17 @@ fn the_admin_api_has_the_agent_runs_group_and_the_guide_tells_the_two_routes_apa
 
 #[test]
 fn scenario_gaps_marks_the_external_run_agent_api_present_with_its_limits() {
+    assert_scenario_status("External run-agent API", "present");
     let doc = read_norm("docs/scenario-gaps.md");
     assert_mentions(
         "docs/scenario-gaps.md",
         &doc,
         &[
-            "| External run-agent API | present |",
             "`kubeclaw-admin run start|list|get|wait|cancel|delete`",
             "`ceiling_role`",
             "`KUBECLAW_AGENT_RUN_API=true`",
+            // A limit an integrator would otherwise build on.
             "no attachments on a start, no transcript, no event stream",
-            "accepted risks 434-440",
         ],
     );
     assert_absent(
@@ -159,32 +162,16 @@ fn scenario_gaps_marks_the_external_run_agent_api_present_with_its_limits() {
 
 #[test]
 fn project_state_has_the_row_the_numbers_and_risks_434_to_440() {
-    let doc = read_norm("docs/PROJECT-STATE.md");
-    let plain = doc.replace("**", "");
-    for (n, title) in [
-        (434, "Idempotency compares only the key and profile."),
-        (
-            435,
-            "The API cap and the headroom check read counts before the insert.",
-        ),
-        (436, "Approvals need a session or an `approvals: true` key."),
-        (437, "The two-step ceiling setup is easy to half-do."),
-        (438, "Growth."),
-        (439, "Results are text."),
-        (440, "One replica."),
-    ] {
-        assert!(
-            plain.contains(&format!("{n}. {title}")),
-            "docs/PROJECT-STATE.md lacks risk {n}: {title}"
-        );
+    for n in 434..=440 {
+        assert_risk_exists(n);
     }
+    let doc = read_norm("docs/PROJECT-STATE.md");
     assert_mentions(
         "docs/PROJECT-STATE.md",
         &doc,
         &[
             "| **External agent-run API** |",
             "highest migration `0096`",
-            "highest accepted risk 440 (next is 441)",
             "`KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` (default 5)",
             "The scenario \"External run-agent API\" is `present`.",
             "### From the external agent-run API, `docs/specs/2026-12-02-v2-agent-run-api.md` section 15",
@@ -194,19 +181,21 @@ fn project_state_has_the_row_the_numbers_and_risks_434_to_440() {
 
 #[test]
 fn changelog_and_doc_tests_name_the_agent_run_api() {
+    assert_changelog_mentions(&[
+        "External agent-run API",
+        "migration `0096`",
+        "`kubeclaw-admin run start|list|get|wait|cancel|delete`",
+        "`KUBECLAW_AGENT_RUN_API=true`",
+        "`KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL`",
+        "`kubeclaw_agent_api_runs_total{outcome}`",
+    ]);
+    // The API is closed until both steps are done: an operator could be harmed if this went missing.
     assert_mentions(
         "CHANGELOG.md",
         &read_norm("CHANGELOG.md"),
         &[
-            "External agent-run API",
-            "migration `0096`",
-            "`kubeclaw-admin run start|list|get|wait|cancel|delete`",
             "**Operator action to use it: two steps, closed until both are done.**",
             "`kubeclaw-admin binding create --subject-kind channel_instance --subject kubeclaw-api`",
-            "`KUBECLAW_AGENT_RUN_API=true`",
-            "`KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL`",
-            "`kubeclaw_agent_api_runs_total{outcome}`",
-            "risks 434-440",
         ],
     );
     assert_mentions(

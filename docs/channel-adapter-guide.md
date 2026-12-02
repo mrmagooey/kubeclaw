@@ -161,23 +161,23 @@ ignore any it receives anyway.
 An old adapter that never heard of field 6 simply does not declare it.
 
 `Register` is authoritative. The channel manifest's own `features` object is stored and returned by the admin API and is
-informational only: the coordinator never reads it at runtime (`crates/store/src/registry.rs:502-506`; the only readers of
+informational only: the coordinator never reads it at runtime (`ChannelManifest.features` in `crates/store/src/registry.rs`; the only readers of
 `channel_manifest.features` are the registry GET and list routes). What the coordinator uses is `Register.features`, clamped as
 described in "Effective features" below. Declaring a feature in the manifest does not enable it, and omitting it does not
 disable it.
 
 ### Effective features
 
-The coordinator computes `Registered.effective_features` once at `Register` (`crates/coordinator/src/channel/mod.rs:507-509`,
-`effective_features` at `:527`, `output::echo_features` in `crates/coordinator/src/channel/output.rs:118`), stores the clamped
+The coordinator computes `Registered.effective_features` once at `Register` (`effective_features` in
+`crates/coordinator/src/channel/mod.rs`, `output::echo_features` in `crates/coordinator/src/channel/output.rs`), stores the clamped
 value on the session, and echoes it back. The rules, exactly:
 
 | Field | Rule |
 |---|---|
-| `approvals` | clamped OFF unless the instance's verification scheme covers `Inbound.control`: kept as declared on `none`, `adapter_attested` and `oidc_jwt`; always false on `matrix_event` and `signed_webhook` (`approval_control_covered` = `cancel_covered`, `channel/mod.rs:1359-1378`). This is the only field the stored session value clamps. |
+| `approvals` | clamped OFF unless the instance's verification scheme covers `Inbound.control`: kept as declared on `none`, `adapter_attested` and `oidc_jwt`; always false on `matrix_event` and `signed_webhook` (`approval_control_covered` = `cancel_covered`, both in `channel/mod.rs`). This is the only field the stored session value clamps. |
 | `reply_mode` | echoed as the effective value for a DIRECT, uncovered conversation: the declared mode lowered to the instance's `output.reply_max`, or `output.reply_default` when nothing known was declared. A declared UNSPECIFIED that resolves to `narrated` stays UNSPECIFIED. The per-turn value is authoritative (section 6b). |
-| `tool_activity` | the declared level lowered to `output.tool_activity_max`; `detail` drops to `status` when the instance's verification is `none` (`output.rs:84-105`, `:118-157`). Per-turn clamps for groups and reply hooks are applied later. |
-| `thinking` | echoed as `stream` only when declared AND `output.thinking_max` is `stream` AND verification is not `none` (`output.rs:36-48`); group and hook clamps apply per turn. |
+| `tool_activity` | the declared level lowered to `output.tool_activity_max`; `detail` drops to `status` when the instance's verification is `none` (`output::effective_output` and `output::echo_features` in `output.rs`). Per-turn clamps for groups and reply hooks are applied later. |
+| `thinking` | echoed as `stream` only when declared AND `output.thinking_max` is `stream` AND verification is not `none` (`output::effective_thinking` in `output.rs`); group and hook clamps apply per turn. |
 | every other field (`streaming`, `attachments`, `consulted_links`, `redaction`, `presence`, `tool_events`, `retractions`, `acks`, `roster`, `max_message_bytes`) | echoed exactly as declared. In particular `roster` is accepted or refused per frame, not at `Register` (section 6d). |
 
 Read `effective_features`, not your own declaration, for `approvals`, `reply_mode`, `tool_activity` and `thinking`.
@@ -200,8 +200,8 @@ body is checked against `crates/proto/schemas/manifest-channel.schema.json`; no 
 
 #### `verification_config` (`signed_webhook` only)
 
-Parsed by `crates/coordinator/src/auth/signed_webhook.rs:23-70`; the pipeline runs in the order of `verify_signed_webhook`
-(`:466`): size limits (body 1 MiB, 64 headers, 16 KiB of header bytes), headers, skew, JSON body, namespace, guards,
+Parsed by `signed_webhook::VerificationConfig` (`crates/coordinator/src/auth/signed_webhook.rs`); the pipeline runs in the order of `verify_signed_webhook`:
+size limits (body 1 MiB, 64 headers, 16 KiB of header bytes), headers, skew, JSON body, namespace, guards,
 conversation ref, then the one broker round trip that checks the HMAC-SHA256. Pointers are RFC 6901 JSON pointers into the
 signed JSON body and must start with `/`.
 
@@ -210,7 +210,7 @@ signed JSON body and must start with `/`.
 | `signature_header` | string | yes | | Name of the request header carrying the signature (matched case-insensitively). |
 | `signature_prefix` | string | no | `""` | Stripped from the start of the header value before the hex signature is read (for example `v0=`); a value without it is `signature_invalid`. |
 | `timestamp_header` | string | yes | | Header carrying the request time as integer seconds. |
-| `basestring_template` | string | yes | | The signed string, with `{timestamp}` and `{body}` substituted. Both placeholders are required at least once and no other placeholder is allowed; an unterminated `{` is refused at registration (`registry_routes.rs:1046`). |
+| `basestring_template` | string | yes | | The signed string, with `{timestamp}` and `{body}` substituted. Both placeholders are required at least once and no other placeholder is allowed; an unterminated `{` is refused at registration (`registry_routes::validate_basestring_template`). |
 | `max_skew_secs` | integer 1-900 | no | `300` | The largest allowed difference between the timestamp header and the coordinator's clock; beyond it the delivery is refused as `skew`. |
 | `identity` | object | yes | | Who the sender is. |
 | `identity.subject_pointer` (`verification_config.identity.subject_pointer`) | pointer | yes | | The sender's id in the body (must resolve to a string). The principal is looked up as `<namespace>:<subject>` under the provider `channel:<instance>`. |

@@ -1,40 +1,15 @@
 //! Docs gate for turn resume (risks 411-420, the INSTALL texts and variables, the adapter guide, scenario-gaps row, changelog). No
 //! cluster: string presence in the shipped docs, whitespace-normalised.
 mod support_docs;
-use support_docs::{assert_absent, assert_mentions, read_norm};
+use support_docs::{
+    assert_absent, assert_changelog_mentions, assert_mentions, assert_risk_exists,
+    assert_scenario_status, read_norm,
+};
 
 #[test]
 fn project_state_has_risks_411_to_420() {
-    let doc = read_norm("docs/PROJECT-STATE.md");
-    let plain = doc.replace("**", "");
-    for (n, title) in [
-        (
-            411,
-            "A resumed model may repeat a side effect, and a dangling call may or may not have run.",
-        ),
-        (412, "Lost on resume."),
-        (413, "Re-run hooks."),
-        (414, "A covered turn is never resumed."),
-        (415, "State 2 duplicates."),
-        (416, "The 30 s startup cap."),
-        (417, "Stale owner."),
-        (
-            418,
-            "A turn that errors during the SIGTERM drain keeps its row `running`",
-        ),
-        (
-            419,
-            "A schedule edited during downtime resumes a `pre_input` turn with the new prompt;",
-        ),
-        (
-            420,
-            "One coordinator replica remains (risks 111, 169); no misfire policy.",
-        ),
-    ] {
-        assert!(
-            plain.contains(&format!("{n}. {title}")),
-            "docs/PROJECT-STATE.md lacks risk {n}: {title}"
-        );
+    for n in 411..=420 {
+        assert_risk_exists(n);
     }
 }
 
@@ -83,31 +58,23 @@ fn the_adapter_guide_describes_the_second_start_and_the_narrowed_code() {
 
 #[test]
 fn scenario_gaps_marks_restart_autonomy_present() {
-    let doc = read_norm("docs/scenario-gaps.md");
+    assert_scenario_status("Long-running autonomy across restarts", "present");
     assert_mentions(
         "docs/scenario-gaps.md",
-        &doc,
-        &[
-            "| Long-running autonomy across restarts | present |",
-            "`KUBECLAW_TURN_MAX_RESUMES`",
-            "no schedule misfire policy",
-        ],
+        &read_norm("docs/scenario-gaps.md"),
+        &["`KUBECLAW_TURN_MAX_RESUMES`"],
     );
 }
 
 #[test]
 fn changelog_has_the_turn_resume_entry() {
-    assert_mentions(
-        "CHANGELOG.md",
-        &read_norm("CHANGELOG.md"),
-        &[
-            "Turn resume across restarts",
-            "`0093`",
-            "KUBECLAW_TURN_MAX_RESUMES=0",
-            "KUBECLAW_TURN_RESUME_MAX_AGE_SECS",
-            "Adapters see a second Start.",
-        ],
-    );
+    assert_changelog_mentions(&[
+        "Turn resume across restarts",
+        "`0093`",
+        "KUBECLAW_TURN_MAX_RESUMES=0",
+        "KUBECLAW_TURN_RESUME_MAX_AGE_SECS",
+        "second Start",
+    ]);
 }
 
 #[test]

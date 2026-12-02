@@ -3,7 +3,9 @@
 //! versioning policy and the `rev =` to `tag =` section exist, the scenario row and the changelog headings are in place, and risks
 //! 429-433 are recorded. No cluster: string presence in the shipped docs.
 mod support_docs;
-use support_docs::{assert_mentions, normalise, read_norm, read_raw};
+use support_docs::{
+    assert_mentions, assert_risk_exists, assert_scenario_status, normalise, read_norm, read_raw,
+};
 
 /// The rows (cells, trimmed) of the first markdown table that follows `heading` in `doc`.
 fn table_after(doc: &str, heading: &str) -> Vec<Vec<String>> {
@@ -193,15 +195,14 @@ fn the_capability_guides_point_at_the_sdk() {
 
 #[test]
 fn the_scenario_row_stays_partial_with_one_remaining_item() {
-    let doc = read_norm("docs/scenario-gaps.md");
+    assert_scenario_status("Extension ecosystem (release tags, SDK)", "partial");
     assert_mentions(
         "docs/scenario-gaps.md",
-        &doc,
+        &read_norm("docs/scenario-gaps.md"),
         &[
-            "| Extension ecosystem (release tags, SDK) | partial |",
-            "`kubeclaw-capability-sdk` (identity claims and verification, hook types, optional key fetcher and minting ring) and `kubeclaw-channel-sdk` (`ChannelLink`) exist and are used by the ported reference vehicles",
-            "one versioning policy covers proto, both SDKs and both harnesses (guide section 17)",
-            "Remaining: **tag and publish v0.1.0** (the maintainer's release act, `scripts/release.sh 0.1.0 --publish`).",
+            // The tag is the maintainer's act: nobody else may claim it done.
+            "tag and publish v0.1.0",
+            "the maintainer's release act",
         ],
     );
 }
@@ -245,32 +246,10 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
 
 #[test]
 fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
-    let doc = read_norm("docs/PROJECT-STATE.md");
-    let plain = doc.replace("**", "");
-    for (n, title) in [
-        (
-            429,
-            "The capability SDK exposes `anyhow::Result` and a `jsonwebtoken` 9 type.",
-        ),
-        (
-            430,
-            "The hook types are validated against the proto schemas and by round trip only.",
-        ),
-        (
-            431,
-            "The channel SDK has no jitter and no ack, redelivery or attach machinery.",
-        ),
-        (432, "Nothing is published."),
-        (
-            433,
-            "Tool and manifest JSON contracts have no harness coverage.",
-        ),
-    ] {
-        assert!(
-            plain.contains(&format!("{n}. {title}")),
-            "docs/PROJECT-STATE.md lacks risk {n}: {title}"
-        );
+    for n in 429..=433 {
+        assert_risk_exists(n);
     }
+    let doc = read_norm("docs/PROJECT-STATE.md");
     assert_mentions(
         "docs/PROJECT-STATE.md",
         &doc,

@@ -1,0 +1,64 @@
+//! Docs gate for the governance, docs and tests remediation R2 (docs/specs/2026-12-02-v2-governance-docs-tests.md sections 7 and 13):
+//! risks 445-448, the R2 status row, the scenario statuses and a CHANGELOG keyword are pinned structurally; four statements an
+//! operator could be harmed by if they went missing keep an exact pin. No cluster: string presence in the shipped docs.
+mod support_docs;
+use support_docs::{
+    assert_changelog_mentions, assert_mentions, assert_risk_exists, assert_scenario_status,
+    assert_table_row, highest_risk, read_norm, read_raw,
+};
+
+#[test]
+fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
+    for n in 445..=448 {
+        assert_risk_exists(n);
+    }
+    let raw = read_raw("docs/PROJECT-STATE.md");
+    assert_eq!(
+        highest_risk(&raw),
+        448,
+        "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
+    );
+    assert_table_row(
+        "docs/PROJECT-STATE.md",
+        &raw,
+        "| **Governance, docs and tests (goal-review remediation R2)** |",
+    );
+}
+
+#[test]
+fn scenario_statuses_and_the_changelog_record_r2() {
+    assert_scenario_status("Data governance", "present");
+    assert_scenario_status("External run-agent API", "present");
+    assert_changelog_mentions(&[
+        "Governance, docs and tests (remediation R2",
+        "rationale_scrubbed",
+        "KUBECLAW_RETENTION_TICK_SECS",
+        "`packaging`",
+        "from_lookup",
+    ]);
+}
+
+// Exact trust pins, one each (docs/DOC-TESTS.md: only safety and trust statements keep an exact pin).
+#[test]
+fn the_trust_statements_of_r2_stay_worded_as_they_are() {
+    assert_mentions(
+        "docs/INSTALL.md",
+        &read_norm("docs/INSTALL.md"),
+        &[
+            // Exposing the admin listener wholesale would expose `/authenticate` and `/admin/*` to the network.
+            "Never expose 9002 wholesale: it also serves `/authenticate` and `/admin/*`.",
+            // An operator with the rationale on needs to know the only bound for the rows no erase reaches.
+            "set `KUBECLAW_RETENTION_AUDIT_DAYS` (`7..=3650`) to bound how long a rationale that no erase reached is kept",
+            // The `/forget-me` prompt: the text the user is shown (also pinned against the code constant by the coordinator test).
+            "This keeps: messages you sent in group or shared conversations, audit records, the link between your channel identity and the disabled account, and your username as a disabled account.",
+        ],
+    );
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &read_norm("docs/PROJECT-STATE.md"),
+        &[
+            // The limit of the rationale scrub (risk 445).
+            "Ordinary chat-turn policy audit rows carry neither a run id nor a turn id and keep their rationale until a principal erase or `KUBECLAW_RETENTION_AUDIT_DAYS`",
+        ],
+    );
+}
