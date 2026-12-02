@@ -58,7 +58,7 @@ fn the_overlay_values_are_inside_the_coordinator_bounds_and_below_the_defaults()
     ] {
         let call = format!("parse_bounded_seconds(\"{var}\", raw, {default}, 1, {max})");
         assert!(config.contains(&format!("pub fn {parser}(")) && config.contains(&call), "config.rs lost {call}");
-        assert!(config.contains(&format!("std::env::var_os(\"{var}\")")), "config.rs no longer reads {var}");
+        assert!(config.contains(&format!("lookup(\"{var}\")")), "config.rs no longer reads {var}");
         let want = ticks::OVERLAY_TICK_SECS.iter().find(|(v, _)| *v == var).unwrap().1;
         let shipped: u64 = config
             .lines()
