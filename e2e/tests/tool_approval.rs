@@ -571,10 +571,12 @@ fn gateway_refusal() -> Result<()> {
     let role = tmp_json("role", &json!({"permissions": [{"verb": "invoke", "resource": "capability:echo"}]}));
     cli(admin, &["role", "put", GW_ROLE, "--file", role.to_str().unwrap()])?;
     let _ = std::fs::remove_file(&role);
+    // Minting the service token creates svc:summarise (idempotent); it must exist before the binding names it, or this
+    // test depends on another file having minted one earlier on the same shard.
+    let token = mint_service_token(admin, "summarise")?;
     // Delete first (a leftover from a crashed run), then create strictly: any create failure is a real failure.
     let _ = cli(admin, &["binding", "delete", "--role", GW_ROLE, "--subject-kind", "user", "--subject", "svc:summarise"]);
     cli(admin, &["binding", "create", "--role", GW_ROLE, "--subject-kind", "user", "--subject", "svc:summarise"])?;
-    let token = mint_service_token(admin, "summarise")?;
     let broker = PortForward::start("broker", 8443)?;
     let call = |name: &str, args: Value| -> Result<(u16, Value)> {
         let (status, body) = gateway_post_via_broker(
