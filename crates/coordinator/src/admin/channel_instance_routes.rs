@@ -16,7 +16,8 @@ use axum::Json;
 use kubeclaw_proto::{validate, SchemaKind};
 use kubeclaw_store::rbac;
 use kubeclaw_store::registry::{
-    self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
+    self, ChannelInstance, ChannelInstancePutOutcome, PutInstanceConflict, ScheduleInUse,
+    TypeChanged,
 };
 use kubeclaw_store::{GroupPolicy, OutputSettings, PrincipalId, ToolLevel};
 
@@ -330,46 +331,9 @@ fn non_blank(s: Option<&str>) -> Option<String> {
     s.filter(|s| !s.trim().is_empty()).map(str::to_string)
 }
 
-/// `true` iff `e`'s root cause is `channel_instance.type`'s foreign-key
-/// violation against `channel_manifest.type` (0003_registry.sql) -- i.e.
-/// the PUT body named a `type` with no matching `channel_manifest` row.
-/// `put_channel_instance` does not map this itself (unlike
-/// `delete_channel`'s `InUse`, which is a dedicated error type): the FK
-/// violation's SQLSTATE is the only signal available, so it is checked
-/// here, on the `anyhow::Error` that `?` produced from the underlying
-/// `sqlx::Error`.
-fn is_unknown_type(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error)
-        .map(|db| db.code().as_deref() == Some("23503"))
-        .unwrap_or(false)
-}
-
-/// `true` iff `e`'s root cause is specifically the new partial unique
-/// index on `channel_instance.verification_credential` (migration 0024,
-/// `channel_instance_verification_credential_idx`, V20) -- i.e. this PUT
-/// named a signing secret another channel_instance already uses. SQLSTATE
-/// `23505` alone is NOT a sufficient signal here (quality review finding
-/// #1): the one `INSERT INTO channel_instance (...)` this guards can also
-/// raise `23505` from the table's own primary key (`id`) -- unreachable
-/// through this route today, since `put_channel_instance`'s advisory lock
-/// serializes a concurrent PUT of the same id into an UPDATE rather than a
-/// second INSERT, but a bare SQLSTATE match would still misreport a future
-/// PK collision (a bug, a second writer, a new unique constraint added
-/// later) as "the credential is already bound" -- a confidently wrong
-/// diagnosis of a different problem. `db.constraint()` (populated by the
-/// Postgres driver for a unique-index violation) is the only signal that
-/// disambiguates the two, so it is checked alongside the SQLSTATE, unlike
-/// `is_unknown_type`'s bare-code check above (that FK has only one
-/// constraint capable of raising `23503`, so no ambiguity to resolve).
-fn is_duplicate_verification_credential(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error)
-        .map(|db| {
-            db.code().as_deref() == Some("23505")
-                && db.constraint() == Some("channel_instance_verification_credential_idx")
-        })
-        .unwrap_or(false)
+/// The typed conflict `put_channel_instance` attached to `e`, if any.
+fn put_conflict(e: &anyhow::Error) -> Option<PutInstanceConflict> {
+    e.downcast_ref::<PutInstanceConflict>().copied()
 }
 
 /// The stored instance (as GET returns it); on create and on rotation also the one-time `credential`, which is never stored in
@@ -614,12 +578,12 @@ pub async fn put_channel_instance_route(
             "cannot change an existing channel instance's type".to_string(),
         )
             .into()),
-        Err(e) if is_unknown_type(&e) => Err((
+        Err(e) if put_conflict(&e) == Some(PutInstanceConflict::UnknownChannelType) => Err((
             StatusCode::BAD_REQUEST,
             format!("unknown channel type {type_:?}: no channel_manifest row"),
         )
             .into()),
-        Err(e) if is_duplicate_verification_credential(&e) => {
+        Err(e) if put_conflict(&e) == Some(PutInstanceConflict::VerificationCredentialInUse) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, channel_type = %type_,
                 verification_credential = ?verification_credential,
@@ -759,8 +723,6 @@ pub async fn rotate_channel_instance_credential_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::borrow::Cow;
-    use std::fmt;
 
     fn verifiers(oidc: bool, matrix: bool, signed_webhook: bool) -> ChannelVerifiers {
         ChannelVerifiers {
@@ -876,95 +838,21 @@ mod tests {
         );
     }
 
-    /// A minimal `sqlx::error::DatabaseError` test double reporting a
-    /// chosen SQLSTATE `code`/`constraint` pair. There is no public way to
-    /// construct a real `sqlx_postgres::PgDatabaseError` outside an actual
-    /// wire response from Postgres, so this is how
-    /// `is_duplicate_verification_credential` gets unit coverage for the
-    /// "23505 but a DIFFERENT constraint" case (quality review finding #1)
-    /// without forcing a real primary-key collision through the route --
-    /// which `put_channel_instance`'s advisory lock makes unreachable in
-    /// normal operation (see that function's own doc comment).
-    #[derive(Debug)]
-    struct FakeDbError {
-        code: &'static str,
-        constraint: Option<&'static str>,
-    }
-
-    impl fmt::Display for FakeDbError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "fake db error {}", self.code)
+    #[test]
+    fn put_conflict_reads_the_typed_payload_even_under_context() {
+        for c in [
+            PutInstanceConflict::UnknownChannelType,
+            PutInstanceConflict::VerificationCredentialInUse,
+        ] {
+            let e = anyhow::anyhow!("inner").context(c);
+            assert_eq!(put_conflict(&e), Some(c));
         }
-    }
-
-    impl std::error::Error for FakeDbError {}
-
-    impl sqlx::error::DatabaseError for FakeDbError {
-        fn message(&self) -> &str {
-            "fake db error"
-        }
-        fn code(&self) -> Option<Cow<'_, str>> {
-            Some(Cow::Borrowed(self.code))
-        }
-        fn constraint(&self) -> Option<&str> {
-            self.constraint
-        }
-        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-            self
-        }
-        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-            self
-        }
-        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-            self
-        }
-        fn kind(&self) -> sqlx::error::ErrorKind {
-            sqlx::error::ErrorKind::UniqueViolation
-        }
-    }
-
-    fn fake_sqlx_error(code: &'static str, constraint: Option<&'static str>) -> anyhow::Error {
-        anyhow::Error::new(sqlx::Error::Database(Box::new(FakeDbError {
-            code,
-            constraint,
-        })))
     }
 
     #[test]
-    fn is_duplicate_verification_credential_accepts_the_real_constraint_name() {
-        assert!(is_duplicate_verification_credential(&fake_sqlx_error(
-            "23505",
-            Some("channel_instance_verification_credential_idx"),
-        )));
-    }
-
-    /// The property under test: a bare `23505` from a DIFFERENT constraint
-    /// (e.g. the table's own primary key) must NOT be misreported as a
-    /// duplicate `verification_credential` -- this is exactly the gap
-    /// quality review finding #1 flagged against the old `code() ==
-    /// Some("23505")`-only check.
-    #[test]
-    fn is_duplicate_verification_credential_rejects_23505_from_a_different_constraint() {
-        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
-            "23505",
-            Some("channel_instance_pkey"),
-        )));
-    }
-
-    #[test]
-    fn is_duplicate_verification_credential_rejects_23505_with_no_constraint_name_at_all() {
-        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
-            "23505", None,
-        )));
-    }
-
-    #[test]
-    fn is_duplicate_verification_credential_rejects_a_different_sqlstate_even_with_the_right_constraint_name(
-    ) {
-        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
-            "23503",
-            Some("channel_instance_verification_credential_idx"),
-        )));
+    fn put_conflict_ignores_ordinary_and_sqlx_errors() {
+        assert_eq!(put_conflict(&anyhow::anyhow!("boom")), None);
+        assert_eq!(put_conflict(&anyhow::Error::new(sqlx::Error::PoolTimedOut)), None);
     }
 
     #[test]
