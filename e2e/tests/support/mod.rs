@@ -455,7 +455,28 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     // After the coordinator is up, since it is what runs the migrations
     // this statement then alters, and before any test seeds a fixture.
     relax_tool_image_check_for_local_images()?;
+    restart_key_caching_capabilities()?;
     Ok(keyring)
+}
+
+/// The capability Deployments that fetch and CACHE the broker's verify-only keys. A bring-up regenerates the ring under the SAME kid
+/// (see above), so a running capability keeps the old key for a known kid and rejects every new token with `InvalidSignature` until
+/// it restarts: every later test file on the shard then sees `unknown tool echo__*`. Restart the ones that exist, after the new broker
+/// and coordinator are the only generation answering.
+const KEY_CACHING_CAPABILITIES: [&str; 4] = ["capability-echo", "capability-summarise", "capability-auth-proxy", "capability-external"];
+
+fn restart_key_caching_capabilities() -> Result<()> {
+    for d in KEY_CACHING_CAPABILITIES {
+        let present = kubectl(&["-n", NAMESPACE, "get", "deployment", d, "--ignore-not-found", "-o", "name"])?;
+        if present.trim().is_empty() {
+            continue;
+        }
+        kubectl(&["-n", NAMESPACE, "rollout", "restart", &format!("deployment/{d}")])
+            .with_context(|| format!("failed to restart {d} onto the new signing key"))?;
+        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(120), Duration::from_secs(60))
+            .with_context(|| format!("{d} never became ready after the signing-key bring-up"))?;
+    }
+    Ok(())
 }
 
 /// Makes sure the coordinator is listening, for tests that only need it up and
