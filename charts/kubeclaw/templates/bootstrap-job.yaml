@@ -1,0 +1,99 @@
+{{- /*
+  Hand-written (the one template with no counterpart in deploy/). Seeds the admin account once: spec H7. It renders only when
+  bootstrap.adminPasswordSecret is set. The password reaches `kubeclaw-store seed` on stdin from a read-only 0400 Secret volume;
+  it is never an environment variable or an argument. The pod copies the restrictions of the quick start's qs-bootstrap pod.
+  The retry regex is TRANSIENT_RE of scripts/quickstart/quickstart-bootstrap.sh.
+*/ -}}
+{{- if .Values.bootstrap.adminPasswordSecret }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kubeclaw-bootstrap
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 600
+  template:
+    metadata:
+      labels:
+        kubeclaw.io/postgres-client: "true"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: bootstrap
+        image: {{ .Values.image.registry }}/kubeclaw-operator:{{ .Values.image.tag | default .Chart.AppVersion }}
+        imagePullPolicy: IfNotPresent
+        command:
+        - /bin/sh
+        - -c
+        - |
+          TRANSIENT_RE='connection refused|could not connect|connection reset|timed out|timeout|starting up|shutting down|failed to lookup|name or service not known|temporary failure in name resolution|no route to host|network is unreachable|broken pipe|unexpected eof|error communicating with database|not yet accepting|server closed the connection|terminating connection due to administrator command|connection closed'
+          attempt=0
+          while :; do
+            if kubeclaw-store seed --admin-username "$ADMIN_USERNAME" --if-missing --admin-password-stdin </run/kubeclaw-bootstrap/password >&2 2>/tmp/seed.err; then
+              cat /tmp/seed.err >&2
+              exit 0
+            fi
+            if [ -s /tmp/seed.err ] && ! grep -qiE "$TRANSIENT_RE" /tmp/seed.err; then
+              cat /tmp/seed.err >&2
+              echo "kubeclaw-store seed failed with an error that is not a connection error (above); not retrying" >&2
+              exit 1
+            fi
+            attempt=$((attempt + 1))
+            if [ "$attempt" -ge 100 ]; then
+              cat /tmp/seed.err >&2
+              echo "kubeclaw-store seed did not succeed after $attempt attempts" >&2
+              exit 1
+            fi
+            sleep 5
+          done
+        env:
+        - name: DATABASE_URL
+          valueFrom:
+            secretKeyRef:
+              name: postgres-credentials
+              key: database-url
+        - name: ADMIN_USERNAME
+          value: {{ .Values.bootstrap.adminUsername | quote }}
+        - name: TMPDIR
+          value: /tmp
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        resources:
+          requests:
+            cpu: 50m
+            memory: 64Mi
+          limits:
+            cpu: 500m
+            memory: 256Mi
+        volumeMounts:
+        - name: tmp
+          mountPath: /tmp
+        - name: admin-password
+          mountPath: /run/kubeclaw-bootstrap
+          readOnly: true
+      volumes:
+      - name: tmp
+        emptyDir: {}
+      - name: admin-password
+        secret:
+          secretName: {{ .Values.bootstrap.adminPasswordSecret | quote }}
+          defaultMode: 0400
+          items:
+          - key: {{ .Values.bootstrap.adminPasswordKey | quote }}
+            path: password
+{{- end }}

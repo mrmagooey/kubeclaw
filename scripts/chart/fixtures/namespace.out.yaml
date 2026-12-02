@@ -1,0 +1,26 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+  namespace: {{ .Release.Namespace }}
+  # namespace: kubeclaw in a comment is not an anchored line
+spec:
+  template:
+    spec:
+      containers:
+      - name: c
+        env:
+        - name: POSTGRES_USER
+          value: kubeclaw
+        - name: KUBECLAW_NAMESPACE
+          value: {{ .Release.Namespace }}
+{{- with .Values.coordinator.model }}
+        - name: KUBECLAW_MODEL
+          value: {{ . | quote }}
+{{- end }}
+        - name: KUBECLAW_URL
+          value: http://broker.{{ .Release.Namespace }}.svc.cluster.local:8443
+        - name: OTHER_URL
+          value: http://broker.kubeclaw-e2e.svc.cluster.local:8443
+        - name: POSTGRES_DB
+          value: kubeclaw

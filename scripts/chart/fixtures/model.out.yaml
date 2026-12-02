@@ -1,0 +1,18 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+      - name: c
+        env:
+        - name: KUBECLAW_NAMESPACE
+          value: {{ .Release.Namespace }}
+{{- with .Values.coordinator.model }}
+        - name: KUBECLAW_MODEL
+          value: {{ . | quote }}
+{{- end }}
+        - name: KUBECLAW_CATALOG_PATH
+          value: /etc/kubeclaw/catalog.json

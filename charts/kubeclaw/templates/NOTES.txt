@@ -1,0 +1,38 @@
+kubeclaw {{ .Chart.AppVersion }} is installed in the namespace {{ .Release.Namespace }} (release {{ .Release.Name }}).
+
+Prerequisites (docs/INSTALL.md steps 5 and 6). Pods stay in CreateContainerConfigError until these Secrets exist in
+{{ .Release.Namespace }}: postgres-credentials (keys password and database-url; the URL names this namespace),
+broker-credentials and broker-signing-key. Cilium must be the cluster's CNI, and only one release fits a cluster.
+
+Images: kubeclaw-broker, kubeclaw-coordinator and kubeclaw-operator under {{ .Values.image.registry }}, tag {{ .Values.image.tag | default .Chart.AppVersion }}.
+They exist only after the maintainer publishes; otherwise build them locally and set image.registry and image.tag.
+
+A working install needs a values file (kept by helm upgrade; other in-place edits are reverted). Example:
+
+    # values.yaml: the smallest useful configuration. Replace the model; use your own OIDC values instead of `enabled: false` if you have an issuer.
+    coordinator:
+      model: "<your model name>"
+    broker:
+      # The whole catalog: the ConfigMap holds one string. The host names name the release namespace (here: kubeclaw).
+      catalogJson: |
+        {
+          "entries": [
+            { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+            { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+          ]
+        }
+    oidc:
+      enabled: false
+    bootstrap:
+      adminPasswordSecret: kubeclaw-admin-password
+
+Install with:  helm install {{ .Release.Name }} charts/kubeclaw -n {{ .Release.Namespace }} --create-namespace --wait -f values.yaml
+The catalog needs the anthropic entry: docs/INSTALL.md, "The anthropic catalog entry".
+{{- if .Values.bootstrap.adminPasswordSecret }}
+
+The admin account is seeded by a post-install and post-upgrade Job from the Secret {{ .Values.bootstrap.adminPasswordSecret }} (key {{ .Values.bootstrap.adminPasswordKey }}).
+{{- else }}
+
+No admin account was seeded: set bootstrap.adminPasswordSecret, or seed from your workstation (docs/INSTALL.md step 10).
+{{- end }}
+Next: register a channel and a user (docs/INSTALL.md step 12).

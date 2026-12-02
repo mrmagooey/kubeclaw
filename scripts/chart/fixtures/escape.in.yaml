@@ -1,0 +1,6 @@
+apiVersion: v1
+data:
+  tmpl: "a {{ x }} b"
+kind: ConfigMap
+metadata:
+  name: e

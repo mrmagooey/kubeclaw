@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: s
+spec:
+  clusterIP: {{ .Values.network.brokerDnsIP }}
+  other: 10.96.0.10
+  near1: 110.96.0.53
+  near2: 10.96.0.531
+  near3: 10.96.0.53.7
+  near4: 10.96.0.540
+  api: {{ .Values.network.kubeAPIServerIP }}/32
+  apinear: 10.96.0.10/32
+  dns: {{ .Values.network.restrictedDnsIP }}
+  ranges: {{ .Values.network.podCIDR }},{{ .Values.network.serviceCIDR }}
+  list:
+  - {{ .Values.network.brokerDnsIP }}
+  - {{ .Values.network.restrictedDnsIP }}
+  api2: {{ .Values.network.kubeAPIServerIP }}/32

@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: s
+spec:
+  clusterIP: 10.96.0.54
+  other: 10.96.0.10
+  near1: 110.96.0.53
+  near2: 10.96.0.531
+  near3: 10.96.0.53.7
+  near4: 10.96.0.540
+  api: 10.96.0.1/32
+  apinear: 10.96.0.10/32
+  dns: 10.96.0.53
+  ranges: 10.244.0.0/16,10.96.0.0/12
+  list:
+  - 10.96.0.54
+  - 10.96.0.53
+  api2: 10.96.0.1/32

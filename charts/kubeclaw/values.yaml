@@ -1,0 +1,58 @@
+# Values of the kubeclaw chart. The templates are generated from deploy/overlays/production (scripts/chart/generate.py); only the
+# values below are configurable. Anything else (the optional components, other in-place edits) belongs to the kustomize path.
+
+image:
+  # Registry and repository prefix of the three core images: <registry>/kubeclaw-broker, kubeclaw-coordinator and kubeclaw-operator.
+  # They exist only after the maintainer publishes a release; until then build them locally and set registry and tag.
+  registry: ghcr.io/mrmagooey
+  # Image tag. Empty means the chart's appVersion (.Chart.AppVersion).
+  tag: ""
+
+postgres:
+  storage:
+    # Size of the bundled Postgres volume claim.
+    size: 10Gi
+    # Storage class of that claim. Empty omits the field (the cluster's default class).
+    storageClassName: ""
+
+# The network pins (docs/INSTALL.md step 3). The defaults suit a cluster whose Service CIDR is 10.96.0.0/12 and Pod CIDR is
+# 10.244.0.0/16 (minikube). The three Service addresses must lie inside serviceCIDR and be unused.
+network:
+  serviceCIDR: 10.96.0.0/12
+  podCIDR: 10.244.0.0/16
+  # The cluster IP of the kubernetes Service (rendered as <ip>/32 in the API-server egress rules).
+  kubeAPIServerIP: 10.96.0.1
+  # Fixed cluster IPs of the restricted-dns and broker-dns Services.
+  restrictedDnsIP: 10.96.0.53
+  brokerDnsIP: 10.96.0.54
+
+coordinator:
+  # The model name the coordinator sends on every turn (KUBECLAW_MODEL). Empty leaves the variable unset, and the coordinator then
+  # uses a placeholder the real API rejects: a working install sets it.
+  model: ""
+
+broker:
+  # The whole catalog.json of the broker-catalog ConfigMap as a string. Empty keeps the rendered fixture catalog (only the
+  # kubeclaw-gateway entry). A working install needs the `anthropic` entry too (docs/INSTALL.md, "The anthropic catalog entry"), and
+  # because the ConfigMap holds one string, this value restates the whole catalog. Host names in it must name the release namespace.
+  catalogJson: ""
+
+# OIDC for the web channel. The defaults are the values of the e2e fixture; a real install either sets its own or turns OIDC off.
+oidc:
+  # false removes the four KUBECLAW_*OIDC* variables, which disables OIDC.
+  enabled: true
+  # Empty means http://dex.<release namespace>.svc.cluster.local:5556
+  issuer: ""
+  audience: kubeclaw-web
+  adminAudience: kubeclaw-admin
+  # Empty means http://broker.<release namespace>.svc.cluster.local:8443/oidc-jwks/keys
+  brokerJwksUrl: ""
+
+# The opt-in bootstrap hook: a post-install, post-upgrade Job that seeds the admin account with `kubeclaw-store seed --if-missing`.
+# There is no default credential: the hook renders only when adminPasswordSecret names a Secret you created.
+bootstrap:
+  # Name of an existing Secret in the release namespace that holds the admin password. Empty renders no hook.
+  adminPasswordSecret: ""
+  # The key of that Secret that holds the password.
+  adminPasswordKey: password
+  adminUsername: admin
