@@ -23,13 +23,12 @@ use kubeclaw_coordinator::admin::access::Access;
 use kubeclaw_coordinator::admin::route_table;
 
 /// Documented routes served by something other than the admin access table: the blob listener (port 9001),
-/// the workload gateway's cross-listed `POST /v1/agent-runs` and the unauthenticated probe `GET /healthz`, which is
+/// the unauthenticated probe `GET /healthz`, which is
 /// outside the access middleware.
 const OTHER_LISTENER_ROUTES: &[(&str, &str)] = &[
     ("POST", "/v1/blobs"),
     ("GET", "/v1/blobs/:sha256"),
     ("POST", "/v1/channel-token"),
-    ("POST", "/v1/agent-runs"),
     ("GET", "/healthz"),
 ];
 

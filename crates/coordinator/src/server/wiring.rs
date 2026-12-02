@@ -532,6 +532,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
                 thinking_budget_tokens: thinking_budget,
             },
         )
+        .with_agent_run_api_enabled(config.agent_run_api)
+        .with_agent_run_api(Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::api::ApiRunStarter>)))
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)

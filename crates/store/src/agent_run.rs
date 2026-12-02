@@ -915,6 +915,19 @@ pub async fn list_api_runs(
     .await?)
 }
 
+/// The task deadlines of the principal's API runs `ids` (one query for a list page); a run with no task has no entry.
+pub async fn api_deadlines(pool: &PgPool, principal: Uuid, ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "SELECT r.id, t.deadline_at FROM agent_run r JOIN task t ON t.id = r.task_id \
+         WHERE r.id = ANY($1) AND r.channel_instance_id = $2 AND r.principal = $3",
+    )
+    .bind(ids)
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
 pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
     Ok(sqlx::query_scalar(

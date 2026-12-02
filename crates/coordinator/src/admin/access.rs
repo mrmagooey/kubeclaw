@@ -439,6 +439,7 @@ mod tests {
         // The router constructors in mod.rs: each snippet may appear exactly this many times.
         const ALLOWED: Allowed = &[
             ("mod.rs", ".merge(approval_api::routes())", 1),
+            ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
             ("mod.rs", ".merge(audit_export::stream_routes())", 1),
