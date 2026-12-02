@@ -129,3 +129,19 @@ async fn a_batch_body_is_refused_for_a_probe_token() {
     assert_eq!(status, 200);
     assert!(text.contains("unknown method"), "{text}");
 }
+
+#[tokio::test]
+async fn a_malformed_body_is_verified_strictly_before_it_is_refused() {
+    let h = boot().await;
+    let send = |token: Option<String>| {
+        let mut r = h.http.post(&h.url).body("{not json");
+        if let Some(t) = token {
+            r = r.bearer_auth(t);
+        }
+        async move { r.send().await.unwrap().status().as_u16() }
+    };
+    assert_eq!(send(None).await, 401);
+    assert_eq!(send(Some("not-a-token".into())).await, 401);
+    assert_eq!(send(Some(h.probe())).await, 401);
+    assert_eq!(send(Some(h.plain())).await, 400);
+}

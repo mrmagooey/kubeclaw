@@ -163,13 +163,12 @@ impl KeyClient {
     /// # }
     /// ```
     pub async fn load(self) -> Self {
-        let client = self;
         let mut backoff = Duration::from_millis(500);
         loop {
-            match client.fetch().await {
+            match self.fetch().await {
                 Ok(ring) => {
-                    *client.keys.write().await = ring;
-                    return client;
+                    *self.keys.write().await = ring;
+                    return self;
                 }
                 Err(e) => {
                     tracing::warn!(

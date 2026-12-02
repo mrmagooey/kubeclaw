@@ -211,7 +211,8 @@ fn the_guide_quotes_the_compiled_example_verbatim() {
     let example = read_raw("crates/capability-sdk/examples/minimal_capability.rs");
     for line in [
         "Choice::Strict => app.keys.verify_with_refresh(token, app.audience).await,",
-        "let (choice, tool) = verifier_for(&req);",
+        "let (choice, tool) = match &parsed {",
+        "Err(_) => (Choice::Strict, None),",
         "HookResult::veto(\"that word is not allowed here\")",
         "HookResult::text(format!(\"turn kind: {:?}\", args.turn_kind))",
     ] {

@@ -87,10 +87,12 @@ async fn mcp(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respons
     let Some(token) = bearer(&headers) else {
         return (StatusCode::UNAUTHORIZED, "missing bearer token").into_response();
     };
-    let Ok(req) = serde_json::from_slice::<Value>(&body) else {
-        return (StatusCode::BAD_REQUEST, "body is not JSON").into_response();
+    let parsed = serde_json::from_slice::<Value>(&body);
+    // A body that does not parse is verified strictly first: 401 for a bad token, 400 only for a good one.
+    let (choice, tool) = match &parsed {
+        Ok(req) => verifier_for(req),
+        Err(_) => (Choice::Strict, None),
     };
-    let (choice, tool) = verifier_for(&req);
     let verified = match choice {
         Choice::AnyPurpose => {
             app.keys
@@ -102,6 +104,9 @@ async fn mcp(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Respons
     let claims = match verified {
         Ok(c) => c,
         Err(e) => return rejected(e),
+    };
+    let Ok(req) = parsed else {
+        return (StatusCode::BAD_REQUEST, "body is not JSON").into_response();
     };
     dispatch(&req, tool.as_deref(), &claims)
 }

@@ -428,19 +428,24 @@ coordinator sends. `HookResult` builds the hook results (`HookResult::text`, `Ho
 `Content::resource_link` (with `uri` and `title`) set the `kubeclaw/drop_rich` marker and a `resource_link` block.
 
 **Choose the verifier per request, fail closed.** The reference capabilities (`capability-echo`, `capability-summarise`,
-`capability-external` and `capability-auth-proxy`) all use `KeyClient`, and they choose the verifier from the parsed request body, never from
-the token. `verify_any_purpose_with_refresh` (any `purpose`) applies ONLY to `initialize`, `tools/list`, `notifications/*` and the
+`capability-external` and `capability-auth-proxy`) all use `KeyClient`. `capability-echo`, `capability-summarise` and `capability-external` choose the verifier per request from the parsed request body, never from
+the token; the auth-proxy verifies any-purpose and fences by body. `verify_any_purpose_with_refresh` (any `purpose`) applies ONLY to `initialize`, `tools/list`, `notifications/*` and the
 `DELETE /mcp` that ends a session, because those run no tool. The lifecycle hooks use `Purpose::Lifecycle`, the task hook uses
 `Purpose::TaskEvent`, and everything else is strict (`verify_with_refresh`, a token with no `purpose`): a `tools/call`, an unknown method such as
 `ping`, a batch body, and a `tools/call` with no string name. A probe, lifecycle or task_event token therefore never runs a tool.
 `verify_any_purpose_with_refresh` is for body-fencing proxies only (the auth-proxy is the one consumer): it is unsafe for tool calls on its own.
-The order is: read the bearer, parse the body, choose, verify, dispatch.
+The order is: read the bearer, parse the body, choose, verify, dispatch. (`capability-echo` and `capability-summarise` use axum's `Json` extractor, so a malformed body is refused (400/415) before auth and nothing is dispatched; `capability-external` and the example verify strictly first, so a malformed body gets 401 unless the token is valid.)
 
 **Worked example.** `crates/capability-sdk/examples/minimal_capability.rs` is a compiled, tested capability (`cargo run -p
 kubeclaw-capability-sdk --example minimal_capability --features fetch`). Its verifier choice is:
 
 ```rust
-let (choice, tool) = verifier_for(&req);
+let parsed = serde_json::from_slice::<Value>(&body);
+// A body that does not parse is verified strictly first: 401 for a bad token, 400 only for a good one.
+let (choice, tool) = match &parsed {
+    Ok(req) => verifier_for(req),
+    Err(_) => (Choice::Strict, None),
+};
 let verified = match choice {
     Choice::AnyPurpose => {
         app.keys

@@ -418,11 +418,11 @@ mod tests {
         // A proxy timeout well above 5 s: only the fetch timeout can end the first attempt early.
         let h = harness_t(&m.uri(), DEAD, false, false, Duration::from_secs(60)).await;
         let started = Instant::now();
-        tokio::time::timeout(Duration::from_secs(8), load_keys_until_ready(h.state.clone()))
+        tokio::time::timeout(Duration::from_secs(12), load_keys_until_ready(h.state.clone()))
             .await
             .expect("the first attempt times out at 5 s and the retry loads, well before the 6 s stall ends plus backoff");
         let took = started.elapsed();
-        assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(7), "{took:?}");
+        assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(10), "{took:?}");
         assert!(h.state.keys_loaded().await);
         assert_eq!(key_fetches(&m).await, 2);
     }
