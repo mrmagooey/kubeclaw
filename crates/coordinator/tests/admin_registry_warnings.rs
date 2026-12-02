@@ -29,7 +29,10 @@ fn catalog() -> Catalog {
             .map(|id| CatalogEntry {
                 websocket: false,
                 id: id.to_string(),
-                destination: Destination::Host { host: "example.com".to_string(), port: 443 },
+                destination: Destination::Host {
+                    host: "example.com".to_string(),
+                    port: 443,
+                },
                 scheme: Default::default(),
                 position: CredentialPosition::Header,
                 base_url_envs: Default::default(),
@@ -63,23 +66,42 @@ async fn spawn(pool: PgPool, llm_ids: &[&str]) -> std::net::SocketAddr {
     addr
 }
 
-async fn admin_token(pool: &PgPool, addr: std::net::SocketAddr, client: &reqwest::Client) -> String {
+async fn admin_token(
+    pool: &PgPool,
+    addr: std::net::SocketAddr,
+    client: &reqwest::Client,
+) -> String {
     let salt = SaltString::generate(&mut OsRng);
-    let hash = Argon2::default().hash_password(b"admin password 123", &salt).unwrap().to_string();
+    let hash = Argon2::default()
+        .hash_password(b"admin password 123", &salt)
+        .unwrap()
+        .to_string();
     let id: Uuid = sqlx::query_scalar(r#"INSERT INTO "user" (username, status, password_hash) VALUES ('admin', 'active', $1) RETURNING id"#)
         .bind(&hash)
         .fetch_one(pool)
         .await
         .unwrap();
     let role = Uuid::new_v4();
-    sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'r')").bind(role).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')").bind(role).execute(pool).await.unwrap();
-    sqlx::query("INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)")
+    sqlx::query("INSERT INTO role (id, name) VALUES ($1, 'r')")
         .bind(role)
-        .bind(id.to_string())
         .execute(pool)
         .await
         .unwrap();
+    sqlx::query(
+        "INSERT INTO role_permission (role_id, verb, resource) VALUES ($1, 'admin', 'admin:*')",
+    )
+    .bind(role)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO role_binding (role_id, subject_kind, subject_id) VALUES ($1, 'user', $2)",
+    )
+    .bind(role)
+    .bind(id.to_string())
+    .execute(pool)
+    .await
+    .unwrap();
     client
         .post(format!("http://{addr}/authenticate"))
         .json(&serde_json::json!({ "type": "local", "username": "admin", "password": "admin password 123" }))
@@ -127,11 +149,25 @@ fn capability(name: &str, credentials: &[&str], upstream: Option<&str>) -> serde
     c
 }
 
-async fn put(client: &reqwest::Client, url: String, token: &str, body: &serde_json::Value) -> (u16, serde_json::Value) {
-    let r = client.put(url).bearer_auth(token).json(body).send().await.unwrap();
+async fn put(
+    client: &reqwest::Client,
+    url: String,
+    token: &str,
+    body: &serde_json::Value,
+) -> (u16, serde_json::Value) {
+    let r = client
+        .put(url)
+        .bearer_auth(token)
+        .json(body)
+        .send()
+        .await
+        .unwrap();
     let status = r.status().as_u16();
     let text = r.text().await.unwrap();
-    (status, serde_json::from_str(&text).unwrap_or(serde_json::Value::Null))
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+    )
 }
 
 #[tokio::test]
@@ -143,19 +179,51 @@ async fn a_tool_naming_a_model_credential_is_stored_and_warned_with_or_without_u
     let token = admin_token(&pool, addr, &client).await;
     let url = |n: &str| format!("http://{addr}/admin/registry/tools/{n}");
 
-    let (s, b) = put(&client, url("greedy"), &token, &tool("greedy", &["github", "embed-up", "anthropic"], false)).await;
+    let (s, b) = put(
+        &client,
+        url("greedy"),
+        &token,
+        &tool("greedy", &["github", "embed-up", "anthropic"], false),
+    )
+    .await;
     assert_eq!(s, 201, "stored, not refused: {b}");
-    assert_eq!(b["warnings"], serde_json::json!([warning("anthropic"), warning("embed-up")]));
-    let (s, b) = put(&client, url("both"), &token, &tool("both", &["chat-up"], true)).await;
+    assert_eq!(
+        b["warnings"],
+        serde_json::json!([warning("anthropic"), warning("embed-up")])
+    );
+    let (s, b) = put(
+        &client,
+        url("both"),
+        &token,
+        &tool("both", &["chat-up"], true),
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
-    assert_eq!(b["warnings"], serde_json::json!([warning("chat-up")]), "uses.llm does not change it");
-    let (s, b) = put(&client, url("plain"), &token, &tool("plain", &["github"], false)).await;
+    assert_eq!(
+        b["warnings"],
+        serde_json::json!([warning("chat-up")]),
+        "uses.llm does not change it"
+    );
+    let (s, b) = put(
+        &client,
+        url("plain"),
+        &token,
+        &tool("plain", &["github"], false),
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
-    assert!(b.get("warnings").is_none(), "an ordinary credential draws none: {b}");
+    assert!(
+        b.get("warnings").is_none(),
+        "an ordinary credential draws none: {b}"
+    );
 
     let text = String::from_utf8_lossy(&log.lock().unwrap()).to_string();
     assert!(
-        text.lines().any(|l| l.contains("manifest declares the coordinator's model credential") && l.contains("credential=anthropic") && l.contains("greedy")),
+        text.lines().any(
+            |l| l.contains("manifest declares the coordinator's model credential")
+                && l.contains("credential=anthropic")
+                && l.contains("greedy")
+        ),
         "the INFO audit line is logged"
     );
 }
@@ -168,13 +236,35 @@ async fn a_capability_naming_a_model_credential_in_credentials_or_upstream_is_wa
     let token = admin_token(&pool, addr, &client).await;
     let url = |n: &str| format!("http://{addr}/admin/registry/capabilities/{n}");
 
-    let (s, b) = put(&client, url("direct"), &token, &capability("direct", &["anthropic"], None)).await;
+    let (s, b) = put(
+        &client,
+        url("direct"),
+        &token,
+        &capability("direct", &["anthropic"], None),
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
     assert_eq!(b["warnings"], serde_json::json!([warning("anthropic")]));
-    let (s, b) = put(&client, url("routed"), &token, &capability("routed", &[], Some("embed-up"))).await;
+    let (s, b) = put(
+        &client,
+        url("routed"),
+        &token,
+        &capability("routed", &[], Some("embed-up")),
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
-    assert_eq!(b["warnings"], serde_json::json!([warning("embed-up")]), "upstream.credential counts");
-    let (s, b) = put(&client, url("fine"), &token, &capability("fine", &[], Some("github"))).await;
+    assert_eq!(
+        b["warnings"],
+        serde_json::json!([warning("embed-up")]),
+        "upstream.credential counts"
+    );
+    let (s, b) = put(
+        &client,
+        url("fine"),
+        &token,
+        &capability("fine", &[], Some("github")),
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
     assert!(b.get("warnings").is_none(), "{b}");
 }
@@ -185,7 +275,13 @@ async fn with_no_configured_ids_nothing_is_warned() {
     let addr = spawn(pool.clone(), &[]).await;
     let client = reqwest::Client::new();
     let token = admin_token(&pool, addr, &client).await;
-    let (s, b) = put(&client, format!("http://{addr}/admin/registry/tools/t"), &token, &tool("t", &["anthropic"], false)).await;
+    let (s, b) = put(
+        &client,
+        format!("http://{addr}/admin/registry/tools/t"),
+        &token,
+        &tool("t", &["anthropic"], false),
+    )
+    .await;
     assert_eq!(s, 201, "{b}");
     assert!(b.get("warnings").is_none(), "{b}");
 }

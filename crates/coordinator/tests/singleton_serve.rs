@@ -31,7 +31,10 @@ fn loop_running(name: &str) -> bool {
 async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     let (url, guard) = kubeclaw_test_support::fresh_db_url().await;
     let pool = guard.connect(PgPoolOptions::new()).await;
-    let lock = match acquire(&url, Shutdown::channel().1, Some(WAIT)).await.unwrap() {
+    let lock = match acquire(&url, Shutdown::channel().1, Some(WAIT))
+        .await
+        .unwrap()
+    {
         Acquired::Held(l) => l,
         Acquired::Shutdown => panic!("unexpected shutdown"),
     };
@@ -43,17 +46,30 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     cfg.blob_bind = "127.0.0.1:0".parse().unwrap();
     cfg.grpc_bind = "127.0.0.1:0".parse().unwrap();
     let (llm, _started, _release) = common::gated();
-    let mut w = wiring_with_llm(pool.clone(), cfg, Catalog::default(), FakeTokenReviewer::trusting(), llm)
-        .await
-        .unwrap();
+    let mut w = wiring_with_llm(
+        pool.clone(),
+        cfg,
+        Catalog::default(),
+        FakeTokenReviewer::trusting(),
+        llm,
+    )
+    .await
+    .unwrap();
     w.singleton = Some(lock);
 
     let (trigger, shutdown) = Shutdown::channel();
     let (btx, mut brx) = watch::channel(BoundAddrs::default());
-    let server = tokio::spawn(serve(w, shutdown, Arc::new(AtomicBool::new(false)), Some(btx)));
+    let server = tokio::spawn(serve(
+        w,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+        Some(btx),
+    ));
     tokio::time::timeout(
         WAIT,
-        brx.wait_for(|b| b.grpc.is_some() && b.admin.is_some() && b.blob.is_some() && b.gateway.is_some()),
+        brx.wait_for(|b| {
+            b.grpc.is_some() && b.admin.is_some() && b.blob.is_some() && b.gateway.is_some()
+        }),
     )
     .await
     .expect("listeners bound")
@@ -61,21 +77,41 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
 
     // While serving: held, watched by its loop, visible in the metrics, and another coordinator on this database waits.
     assert!(held());
-    assert!(loop_running("singleton_lock"), "the singleton_lock loop is running");
-    assert!(kubeclaw_coordinator::metrics::render_all().contains("\nkubeclaw_coordinator_singleton_held 1\n"));
-    let err = acquire_with(&url, Shutdown::channel().1, Some(Duration::from_millis(400)), Duration::from_millis(50))
-        .await
-        .unwrap_err();
+    assert!(
+        loop_running("singleton_lock"),
+        "the singleton_lock loop is running"
+    );
+    assert!(kubeclaw_coordinator::metrics::render_all()
+        .contains("\nkubeclaw_coordinator_singleton_held 1\n"));
+    let err = acquire_with(
+        &url,
+        Shutdown::channel().1,
+        Some(Duration::from_millis(400)),
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err:#}");
 
     trigger.fire();
-    tokio::time::timeout(WAIT, server).await.expect("serve returned").unwrap().unwrap();
+    tokio::time::timeout(WAIT, server)
+        .await
+        .expect("serve returned")
+        .unwrap()
+        .unwrap();
 
     // Released: the next coordinator gets it at once (a bound far below the 2 s default poll proves the first try succeeds).
     assert!(!held());
-    let again = acquire_with(&url, Shutdown::channel().1, Some(Duration::from_millis(500)), Duration::from_millis(50))
-        .await
-        .unwrap();
-    let Acquired::Held(again) = again else { panic!("expected the lock") };
+    let again = acquire_with(
+        &url,
+        Shutdown::channel().1,
+        Some(Duration::from_millis(500)),
+        Duration::from_millis(50),
+    )
+    .await
+    .unwrap();
+    let Acquired::Held(again) = again else {
+        panic!("expected the lock")
+    };
     again.release().await;
 }
