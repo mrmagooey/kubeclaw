@@ -5,6 +5,12 @@
 docs/* @docs
 .github/* @docs
 scripts/ci.sh @docs
+charts/* @docs
+scripts/chart/* @docs
+scripts/install-helm.sh @docs
+scripts/tests/chart_test.sh @docs
+scripts/release.sh @docs
+scripts/tests/release_test.sh @docs
 scripts/*-baseline.txt @docs
 scripts/tests/ci_test.sh @docs
 CHANGELOG.md @docs
