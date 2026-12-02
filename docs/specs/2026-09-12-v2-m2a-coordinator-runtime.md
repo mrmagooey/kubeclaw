@@ -33,7 +33,7 @@ designing it in, and the loop's structure depends on the decision.
 
 **In:** the coordinator binary and turn loop (§7 of the architecture spec
 realised); the `LlmProvider` trait with one implementation (Anthropic Messages,
-brokered); the Kubernetes Job runner; turn origination; quota enforcement; the
+brokered); (since multi-LLM 7a there is a second, `openai_chat`: see `docs/specs/2026-12-02-v2-multi-llm.md`); the Kubernetes Job runner; turn origination; quota enforcement; the
 raw coordinator manifests needed to e2e-test all of it; the fake LLM deferred
 from M1 §11.
 
@@ -99,6 +99,8 @@ pub trait LlmProvider {
 ```
 
 One implementation in M2a: Anthropic Messages, per architecture spec §5.3.
+
+**Erratum (multi-LLM 7a).** "One implementation" was true for M2a and stays here as history. Since `docs/specs/2026-12-02-v2-multi-llm.md` (scenario 7a) the coordinator has a second implementation, an OpenAI-compatible Chat Completions provider (`llm/openai_chat.rs`), and a `RoutingProvider` that picks a provider per model from `KUBECLAW_LLM_PROVIDERS` and `KUBECLAW_MODEL_ROUTES`; `AnthropicProvider` is unchanged and remains the default. The trait gained per-model capability methods (`supports_images_for`, `supports_document_for`) with defaults that call the old ones.
 
 **The coordinator calls it through the broker**, like any other workload. The
 broker remains the only component holding a plaintext secret, so compromise of
