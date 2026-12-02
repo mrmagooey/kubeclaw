@@ -1,0 +1,573 @@
+//! The start of the external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md 8.2): an authenticated user starts a background run
+//! from the admin listener. The route (`admin/agent_run_api.rs`) authenticates, applies the gate and validates the body; everything after
+//! that is `start_api`, behind the [`ApiRunStarter`] trait so the admin state holds only a `Weak` of it (as the gateway does for
+//! `AgentLauncher`).
+//!
+//! The checks run in the order of spec 8.2, and the order is what the guarantees rest on:
+//!
+//! - the idempotency lookup comes BEFORE any quota, cap or conversation, so a retry touches nothing;
+//! - every refusal (profile, API cap, `agent_run` quota, `task_create` quota, headroom) comes BEFORE `create_task`, so a refusal never
+//!   writes a born-cancelled task row, which would burn the key for good (task keys are unique forever);
+//! - the conversation is created only after those, and removed again (`delete_orphan`) only when THIS request created it and the start
+//!   failed before the run row existed.
+//!
+//! Metrics: `start` records `kubeclaw_agent_api_runs_total` for every outcome the starter decides (`started`, `replayed`, `denied`, `capped`,
+//! `quota`, `conflict`, `unavailable`, `error`). The route records only what it decides itself: `invalid` (a 400 after the gate) and
+//! `unavailable` when no live starter exists.
+
+use super::launcher::TurnAgentLauncher;
+use super::run_metrics;
+use super::{
+    admit_for_api, profile_snapshot, ApiAdmit, ApiStart, StartGuard, API_VIA, START_AGENT_TOOL,
+};
+use crate::quota::{self, QuotaDecision, QuotaKind};
+use crate::turn::{TurnContext, TurnDeps, TurnKind};
+use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
+use kubeclaw_store::agent_run::{self, ApiRun, ApiRunState, NewRun, RunStatus, StartedBy};
+use kubeclaw_store::conversation::{self, ApiConversation, ConversationId};
+use kubeclaw_store::registry::{API_CHANNEL_INSTANCE, API_CHANNEL_TYPE};
+use kubeclaw_store::task::{self, CreateOutcome, Headroom, NewTask};
+use kubeclaw_store::{ChannelInstanceId, PrincipalId};
+use serde_json::json;
+use std::time::Duration;
+use uuid::Uuid;
+
+/// The namespace of the idempotent run ids: `UUIDv5(API_RUN_NAMESPACE, "<principal>\0<key>\0<profile>")`. A constant forever: changing it
+/// would change every id, so a retry of an earlier start would no longer find its run.
+pub const API_RUN_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_0c52_8a3e_5d47_9e21_4c7a_b3d0_f18a);
+
+/// The resource every start authorizes first (`invoke api:agent_runs`, channel `kubeclaw-api`, `via` `api`).
+pub const API_RUNS_RESOURCE: &str = "api:agent_runs";
+
+/// The text of the 403 for a start the user or the channel's ceiling does not allow.
+pub const NOT_PERMITTED_TEXT: &str = "this account may not start agent runs through the API";
+/// The text of the 409 for a key whose run no longer exists (the task key is unique forever).
+pub const KEY_USED_TEXT: &str =
+    "this Idempotency-Key was used for a run that no longer exists; use a new key";
+/// The text of the 409 for a concurrent start with the same key whose run is not visible yet.
+pub const IN_PROGRESS_TEXT: &str = "a request with this Idempotency-Key is still starting; retry";
+/// The text of the 429 for the API's own per-user cap.
+pub const TOO_MANY_RUNS_TEXT: &str = "too many agent runs are in progress; wait for one to finish";
+/// The text of the 503 for a missing `kubeclaw-api` instance.
+pub const UNAVAILABLE_TEXT: &str = "the agent runs API is not available";
+
+/// The reads of the race resolution (a loser of `create_task` waits for the winner's `agent_run` row) and the pause between them.
+const RACE_READS: u32 = 3;
+const RACE_PAUSE: Duration = Duration::from_millis(100);
+
+/// What the route hands the starter: the authenticated user, the `Idempotency-Key` header (already validated: 1 to 128 visible ASCII
+/// characters) and the validated body.
+#[derive(Debug, Clone)]
+pub struct ApiStartRequest {
+    pub principal: PrincipalId,
+    pub idempotency_key: Option<String>,
+    pub start: ApiStart,
+}
+
+/// A start that did not produce a run. The route maps `status` (an HTTP status), `code` and `text` to the error body; no refusal wrote
+/// a task row (a race that lost `create_task` is `KeyUsed` and is the only refusal that burns the key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ApiRefusal {
+    /// 403 `api_not_permitted`: `invoke api:agent_runs` was denied (user grant or channel ceiling); the deny row is written.
+    NotPermitted,
+    /// 409 `idempotency_key_used`: the key's run is gone (or lost a race for the id).
+    KeyUsed,
+    /// 403 `agent_not_available`: an unknown, forbidden or wrong-mode profile, a model no longer allowed or an inactive principal.
+    AgentNotAvailable,
+    /// 429 `too_many_runs`: the per-user cap of non-terminal API runs.
+    TooManyRuns,
+    /// 429 `quota_exceeded`: the `agent_run` or `task_create` quota (the text names it and the retry delay).
+    Quota(String),
+    /// 429 `capacity_reached`: the shared 20 running tasks per user or the global background cap (the text names which).
+    Capacity(String),
+    /// 409 `request_in_progress`: a concurrent start with the same key has not made its run visible yet.
+    RequestInProgress,
+    /// 503 `agent_run_api_unavailable`: the `kubeclaw-api` instance does not exist.
+    Unavailable,
+}
+
+impl ApiRefusal {
+    pub fn status(&self) -> u16 {
+        match self {
+            ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable => 403,
+            ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress => 409,
+            ApiRefusal::TooManyRuns | ApiRefusal::Quota(_) | ApiRefusal::Capacity(_) => 429,
+            ApiRefusal::Unavailable => 503,
+        }
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            ApiRefusal::NotPermitted => "api_not_permitted",
+            ApiRefusal::KeyUsed => "idempotency_key_used",
+            ApiRefusal::AgentNotAvailable => "agent_not_available",
+            ApiRefusal::TooManyRuns => "too_many_runs",
+            ApiRefusal::Quota(_) => "quota_exceeded",
+            ApiRefusal::Capacity(_) => "capacity_reached",
+            ApiRefusal::RequestInProgress => "request_in_progress",
+            ApiRefusal::Unavailable => "agent_run_api_unavailable",
+        }
+    }
+
+    pub fn text(&self) -> String {
+        match self {
+            ApiRefusal::NotPermitted => NOT_PERMITTED_TEXT.to_string(),
+            ApiRefusal::KeyUsed => KEY_USED_TEXT.to_string(),
+            ApiRefusal::AgentNotAvailable => super::PROFILE_NOT_AVAILABLE.to_string(),
+            ApiRefusal::TooManyRuns => TOO_MANY_RUNS_TEXT.to_string(),
+            ApiRefusal::Quota(text) | ApiRefusal::Capacity(text) => text.clone(),
+            ApiRefusal::RequestInProgress => IN_PROGRESS_TEXT.to_string(),
+            ApiRefusal::Unavailable => UNAVAILABLE_TEXT.to_string(),
+        }
+    }
+
+    /// The `kubeclaw_agent_api_runs_total` outcome of this refusal.
+    pub fn metric_outcome(&self) -> &'static str {
+        match self {
+            ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable => "denied",
+            ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress => "conflict",
+            ApiRefusal::TooManyRuns | ApiRefusal::Capacity(_) => "capped",
+            ApiRefusal::Quota(_) => "quota",
+            ApiRefusal::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// How a start ended. The metric is already recorded for every variant.
+#[derive(Debug)]
+pub enum ApiStartOutcome {
+    /// 202: this call started the run; the row is read back (status `pending`).
+    Started(Box<ApiRun>),
+    /// 200: the key's run already existed; the CURRENT row (the repeated body is not compared).
+    Replayed(Box<ApiRun>),
+    Refused(ApiRefusal),
+    /// 500: a database or internal failure (logged); nothing is left running.
+    Internal,
+}
+
+/// What the admin state holds (as a `Weak`) to start API runs.
+#[async_trait::async_trait]
+pub trait ApiRunStarter: Send + Sync {
+    async fn start(&self, request: ApiStartRequest) -> ApiStartOutcome;
+}
+
+/// `UUIDv5(API_RUN_NAMESPACE, "<principal>\0<key>\0<profile>")`: the run id of an idempotent start. Another user's key never collides with
+/// this user's (the principal is part of the name), which is what lets the conversation ref `run:<id>` stand without an owner check.
+pub fn api_run_id(principal: Uuid, key: &str, profile: &str) -> Uuid {
+    Uuid::new_v5(
+        &API_RUN_NAMESPACE,
+        format!("{principal}\0{key}\0{profile}").as_bytes(),
+    )
+}
+
+/// The synthetic context admission and dispatch run under (R20): `TurnKind::Scheduled`, not direct, no native ids, and a NIL conversation
+/// placeholder. Admission never reads `ctx.conversation` (the run's conversation is created later, and the run executes under
+/// `background_context`); `api_admission_never_reads_the_conversation` pins that.
+pub fn api_context(principal: PrincipalId, run_id: Uuid) -> TurnContext {
+    TurnContext {
+        conversation: ConversationId(Uuid::nil()),
+        principal,
+        channel_instance: API_CHANNEL_INSTANCE.to_string(),
+        conversation_ref: format!("run:{run_id}"),
+        turn_id: crate::TurnId(Uuid::new_v4().to_string()),
+        origin: crate::secrets::resolve::TurnOrigin::not_direct(),
+        native_identity: None,
+        native_message_id: None,
+        kind: TurnKind::Scheduled,
+        started_via: None,
+    }
+}
+
+/// Step 2: `invoke api:agent_runs` under the channel `kubeclaw-api` with `via` `api` (audited allow or deny).
+async fn authorize_start(deps: &TurnDeps, principal: PrincipalId) -> anyhow::Result<bool> {
+    let decision = deps
+        .policy
+        .authorize(&AuthzRequest {
+            principal,
+            verb: Verb::Invoke,
+            resource: ResourceRef(API_RUNS_RESOURCE.to_string()),
+            channel: Some(ChannelInstanceId(API_CHANNEL_INSTANCE.to_string())),
+            via: Some(API_VIA.to_string()),
+            rationale: None,
+            agent_run: None,
+        })
+        .await?;
+    Ok(matches!(decision, Decision::Allow))
+}
+
+/// A started conversation the failure paths may have to remove: only one THIS request created (an `Existing` one belongs to the winner of
+/// a race, or to an earlier attempt that a retry now completes).
+async fn drop_created_conversation(deps: &TurnDeps, conversation: Uuid, created: bool) {
+    if !created {
+        return;
+    }
+    if let Err(error) = conversation::delete_orphan(&deps.pool, conversation).await {
+        tracing::warn!(?error, %conversation, "could not remove the conversation of a failed API run start");
+    }
+}
+
+impl TurnAgentLauncher {
+    /// Spec 8.2 steps 1 to 13. `Err` is an internal failure (the caller answers 500); every refusal is a typed outcome.
+    pub(crate) async fn start_api(&self, req: ApiStartRequest) -> anyhow::Result<ApiStartOutcome> {
+        let deps = &*self.deps;
+        let ApiStartRequest {
+            principal,
+            idempotency_key,
+            start,
+        } = req;
+        use ApiStartOutcome::Refused;
+
+        // The system instance is the anchor of every run: without it (deleted by an operator; there is no re-create mid-process) the API is
+        // unavailable, before anything is authorized or written.
+        if kubeclaw_store::registry::get_channel_instance(&deps.pool, API_CHANNEL_INSTANCE)
+            .await?
+            .is_none()
+        {
+            return Ok(Refused(ApiRefusal::Unavailable));
+        }
+
+        // 1. The run id: deterministic with a key, so a retry names the same run; random without one.
+        let run_id = match &idempotency_key {
+            Some(key) => api_run_id(principal.0, key, &start.profile),
+            None => Uuid::new_v4(),
+        };
+        let ctx = api_context(principal, run_id);
+
+        // 2. May this user start API runs at all (user grant AND the channel's ceiling)?
+        if !authorize_start(deps, principal).await? {
+            return Ok(Refused(ApiRefusal::NotPermitted));
+        }
+
+        // 3. Idempotency, before anything is spent or written. A key-less start has a fresh id and cannot collide.
+        if idempotency_key.is_some() {
+            match agent_run::api_run_state(&deps.pool, run_id, principal.0).await? {
+                ApiRunState::Existing(_) => {
+                    return Ok(
+                        match agent_run::get_api_run(&deps.pool, run_id, principal.0).await? {
+                            Some(run) => ApiStartOutcome::Replayed(Box::new(run)),
+                            // Deleted between the two reads: the key is burned now.
+                            None => Refused(ApiRefusal::KeyUsed),
+                        },
+                    );
+                }
+                // Either the run is gone for good (erased: its task is over, the key stays burned), or a concurrent start with the same
+                // key has made its task but not yet its run row (the task is still running): that one is the race, not a burned key.
+                ApiRunState::Burned => {
+                    return Ok(
+                        match task::get_task(&deps.pool, task::TaskId(run_id)).await? {
+                            Some(t)
+                                if t.principal == principal
+                                    && t.status == task::TaskStatus::Running =>
+                            {
+                                self.resolve_race(run_id, principal).await?
+                            }
+                            _ => Refused(ApiRefusal::KeyUsed),
+                        },
+                    );
+                }
+                ApiRunState::Free => {}
+            }
+        }
+
+        // 4 to 7. Profile, mode and model; the API cap; the `agent_run` quota; the tools the run may call.
+        let adm = match admit_for_api(deps, &ctx, &start, run_id).await? {
+            ApiAdmit::Admitted(adm) => *adm,
+            ApiAdmit::NotAvailable => return Ok(Refused(ApiRefusal::AgentNotAvailable)),
+            ApiAdmit::TooManyRuns => return Ok(Refused(ApiRefusal::TooManyRuns)),
+            ApiAdmit::Quota(text) => return Ok(Refused(ApiRefusal::Quota(text))),
+        };
+        let Some(deadline_seconds) = adm.deadline else {
+            anyhow::bail!("an API admission carries its deadline");
+        };
+        let limits = deps.turn_control.agent_run_limits();
+
+        // 8. `task_create` quota. Charged like any task start, and refused here, before the task row, so nothing is burned.
+        match quota::check_and_consume(
+            &deps.pool,
+            &principal,
+            Some(API_CHANNEL_INSTANCE),
+            QuotaKind::TaskCreate,
+        )
+        .await?
+        {
+            QuotaDecision::Allow => {}
+            QuotaDecision::Exceeded { retry_after_secs } => {
+                return Ok(Refused(ApiRefusal::Quota(format!(
+                    "quota exceeded for task_create; retry after {retry_after_secs}s"
+                ))));
+            }
+            QuotaDecision::AnonymousDenied => {
+                return Ok(Refused(ApiRefusal::Quota(
+                    quota::ANONYMOUS_DENIED_MESSAGE.to_string(),
+                )))
+            }
+        }
+
+        // 9. The caps `create_task` enforces, read first: a refusal there would insert a born-cancelled task and burn the key. A concurrent
+        // start can still take the last slot between this read and the insert (accepted risk 435); `create_task` then decides.
+        match task::agent_headroom(&deps.pool, principal.0, i64::from(limits.max_background))
+            .await?
+        {
+            Headroom::Ok => {}
+            Headroom::PrincipalCap => {
+                return Ok(Refused(ApiRefusal::Capacity(format!(
+                    "too many running background tasks (limit {})",
+                    task::MAX_RUNNING_TASKS_PER_PRINCIPAL
+                ))));
+            }
+            Headroom::GlobalCap => {
+                return Ok(Refused(ApiRefusal::Capacity(
+                    crate::task::agent::AGENT_CAPACITY_TEXT.to_string(),
+                )))
+            }
+        }
+
+        // 10. The run's conversation (anchor of every row; DIRECT, owned by the user). `run:<id>` is principal-scoped through the id.
+        let (conversation_id, created_conversation) = match conversation::create_api_conversation(
+            &deps.pool,
+            API_CHANNEL_INSTANCE,
+            &ctx.conversation_ref,
+            principal.0,
+        )
+        .await?
+        {
+            ApiConversation::Created(id) => (id, true),
+            ApiConversation::Existing(id) => (id, false),
+            ApiConversation::PrincipalInactive => {
+                return Ok(Refused(ApiRefusal::AgentNotAvailable))
+            }
+        };
+
+        // 11. The task row. `refuse` stays `None`: every refusal was decided above.
+        let origin_turn = format!("api:{run_id}");
+        let external_id = task::agent_external_id(run_id);
+        let description = crate::task::agent::agent_description(&adm.profile.name, &adm.task);
+        let created = task::create_task(
+            &deps.pool,
+            &NewTask {
+                chain_depth: 0,
+                source: "agent",
+                id: Some(run_id),
+                global_cap: Some(i64::from(limits.max_background)),
+                capability: &adm.profile.name,
+                external_id: &external_id,
+                principal,
+                channel_instance: API_CHANNEL_INSTANCE,
+                conversation_ref: &ctx.conversation_ref,
+                conversation_id,
+                origin_turn_id: &origin_turn,
+                description: &description,
+                deadline_seconds,
+                refuse: None,
+                origin_tool: Some(START_AGENT_TOOL),
+            },
+        )
+        .await;
+        let row = match created {
+            Ok(CreateOutcome::Created(row)) => row,
+            // A concurrent start with the same key won the id. The conversation is the winner's (the ref is the same): never removed here.
+            Ok(CreateOutcome::Existing(_)) => return self.resolve_race(run_id, principal).await,
+            Ok(CreateOutcome::InUse) => {
+                drop_created_conversation(deps, conversation_id, created_conversation).await;
+                return Ok(Refused(ApiRefusal::KeyUsed));
+            }
+            // Born cancelled by the per-user running cap (a race past step 9): the id is burned, as the spec accepts.
+            Ok(CreateOutcome::Refused { row, reason }) => {
+                crate::task::audit_task(
+                    &deps.pool,
+                    &row,
+                    "deny",
+                    &format!("task creation refused: {reason}"),
+                )
+                .await;
+                drop_created_conversation(deps, conversation_id, created_conversation).await;
+                return Ok(Refused(ApiRefusal::KeyUsed));
+            }
+            Ok(CreateOutcome::CapacityReached) => {
+                drop_created_conversation(deps, conversation_id, created_conversation).await;
+                return Ok(Refused(ApiRefusal::Capacity(
+                    crate::task::agent::AGENT_CAPACITY_TEXT.to_string(),
+                )));
+            }
+            Err(error) => {
+                drop_created_conversation(deps, conversation_id, created_conversation).await;
+                return Err(error.context("creating the task of an API run"));
+            }
+        };
+
+        // 12. The `pending` run row. Dropped armed (a failure, or this request's future dropped) the guard cancels the task, so a task
+        // with no run never lingers to its deadline.
+        let mut cleanup = StartGuard {
+            pool: deps.pool.clone(),
+            task: row.id,
+            armed: true,
+        };
+        let inserted = agent_run::insert(
+            &deps.pool,
+            &NewRun {
+                chain_depth: 0,
+                started_by: StartedBy::Api,
+                started_via: None,
+                approval_reachable: start.approvals,
+                run_depth: 0,
+                parent_run_id: None,
+                id: Some(run_id),
+                profile: adm.profile.name.clone(),
+                mode: "background".to_string(),
+                principal: principal.0,
+                conversation_id,
+                channel_instance_id: API_CHANNEL_INSTANCE.to_string(),
+                conversation_ref: ctx.conversation_ref.clone(),
+                parent_turn_id: origin_turn.clone(),
+                parent_tool_use_id: String::new(),
+                task_id: Some(row.id.0),
+                status: RunStatus::Pending,
+                profile_snapshot: profile_snapshot(&adm.profile),
+                effective_tools: json!(adm.effective),
+                model: adm.profile.model.clone(),
+                task_text: adm.task.clone(),
+                attachments: Vec::new(),
+            },
+            deps.background.instance_id(),
+            deps.background.agent_lease(),
+        )
+        .await;
+        if let Err(error) = inserted {
+            tracing::error!(?error, run = %run_id, "inserting the pending agent_run row of an API run failed; the task is cancelled");
+            // Cancelled here (not left to the guard's detached task) so the conversation below is removed after the task stopped.
+            cleanup.armed = false;
+            if let Err(error) =
+                task::cancel_task_system(&deps.pool, row.id, "agent_start_failed").await
+            {
+                tracing::warn!(?error, task = %row.id.0, "could not cancel the task of a failed API run start");
+            }
+            drop_created_conversation(deps, conversation_id, created_conversation).await;
+            anyhow::bail!("inserting the agent_run row of an API run failed");
+        }
+        cleanup.armed = false;
+
+        // 13. Audited like a model start; no activity tap (`report_task_started`): the origin turn `api:<id>` has no entry, and the run opens
+        // its own activity entry when it executes.
+        crate::task::audit_task(&deps.pool, &row, "allow", "task created").await;
+        deps.background.wake_agents();
+        let Some(run) = agent_run::get_api_run(&deps.pool, run_id, principal.0).await? else {
+            anyhow::bail!("the run just started is not readable");
+        };
+        Ok(ApiStartOutcome::Started(Box::new(run)))
+    }
+
+    /// The loser of the `create_task` race: the winner inserts its `agent_run` row a moment after the task. Three reads, 100 ms apart; a
+    /// found row is the replay, otherwise the client retries (409 `request_in_progress`).
+    async fn resolve_race(
+        &self,
+        run_id: Uuid,
+        principal: PrincipalId,
+    ) -> anyhow::Result<ApiStartOutcome> {
+        for read in 0..RACE_READS {
+            if read > 0 {
+                tokio::time::sleep(RACE_PAUSE).await;
+            }
+            if let ApiRunState::Existing(_) =
+                agent_run::api_run_state(&self.deps.pool, run_id, principal.0).await?
+            {
+                if let Some(run) =
+                    agent_run::get_api_run(&self.deps.pool, run_id, principal.0).await?
+                {
+                    return Ok(ApiStartOutcome::Replayed(Box::new(run)));
+                }
+            }
+        }
+        Ok(ApiStartOutcome::Refused(ApiRefusal::RequestInProgress))
+    }
+}
+
+fn outcome_label(outcome: &ApiStartOutcome) -> &'static str {
+    match outcome {
+        ApiStartOutcome::Started(_) => "started",
+        ApiStartOutcome::Replayed(_) => "replayed",
+        ApiStartOutcome::Refused(refusal) => refusal.metric_outcome(),
+        ApiStartOutcome::Internal => "error",
+    }
+}
+
+#[async_trait::async_trait]
+impl ApiRunStarter for TurnAgentLauncher {
+    async fn start(&self, request: ApiStartRequest) -> ApiStartOutcome {
+        let outcome = match self.start_api(request).await {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                tracing::error!(?error, "an API agent run failed to start");
+                ApiStartOutcome::Internal
+            }
+        };
+        let label = outcome_label(&outcome);
+        run_metrics::record_api(label);
+        match &outcome {
+            ApiStartOutcome::Started(run) | ApiStartOutcome::Replayed(run) => {
+                tracing::info!(run = %run.row.id, outcome = label, "agent run API start")
+            }
+            _ => tracing::info!(
+                outcome = label,
+                channel_type = API_CHANNEL_TYPE,
+                "agent run API start refused or failed"
+            ),
+        }
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_run_id_is_a_real_uuid_v5() {
+        // RFC 4122 appendix B / the standard check, through the same `uuid` implementation `api_run_id` uses.
+        let dns = Uuid::parse_str("6ba7b810-9dad-11d1-80b4-00c04fd430c8").unwrap();
+        assert_eq!(
+            Uuid::new_v5(&dns, b"www.example.com").to_string(),
+            "2ed6657d-e927-568b-95e1-2665a8aea6a2"
+        );
+        let id = api_run_id(Uuid::nil(), "k", "general");
+        assert_eq!(id.get_version_num(), 5);
+        assert_eq!(id.get_variant(), uuid::Variant::RFC4122);
+    }
+
+    #[test]
+    fn the_run_id_depends_on_principal_key_and_profile() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let base = api_run_id(a, "key", "general");
+        assert_eq!(base, api_run_id(a, "key", "general"), "deterministic");
+        assert_ne!(
+            base,
+            api_run_id(b, "key", "general"),
+            "another user's key never collides"
+        );
+        assert_ne!(base, api_run_id(a, "key2", "general"));
+        assert_ne!(base, api_run_id(a, "key", "other"));
+        // The separators keep ("ab", "c") apart from ("a", "bc").
+        assert_ne!(api_run_id(a, "ab", "c"), api_run_id(a, "a", "bc"));
+    }
+
+    #[test]
+    fn every_refusal_has_a_status_a_code_and_a_known_metric_outcome() {
+        let all = [
+            ApiRefusal::NotPermitted,
+            ApiRefusal::KeyUsed,
+            ApiRefusal::AgentNotAvailable,
+            ApiRefusal::TooManyRuns,
+            ApiRefusal::Quota("q".into()),
+            ApiRefusal::Capacity("c".into()),
+            ApiRefusal::RequestInProgress,
+            ApiRefusal::Unavailable,
+        ];
+        for r in all {
+            assert!(matches!(r.status(), 403 | 409 | 429 | 503), "{r:?}");
+            assert!(!r.code().is_empty() && !r.text().is_empty(), "{r:?}");
+            assert!(
+                run_metrics::API_OUTCOMES.contains(&r.metric_outcome()),
+                "{r:?}"
+            );
+        }
+    }
+}

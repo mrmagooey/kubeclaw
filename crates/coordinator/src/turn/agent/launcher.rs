@@ -83,7 +83,7 @@ pub fn run_budget(profile_timeout_seconds: i32, window: Duration) -> Duration {
 
 /// The production launcher: the foreground run engine over the shared `TurnDeps`.
 pub struct TurnAgentLauncher {
-    deps: Arc<TurnDeps>,
+    pub(super) deps: Arc<TurnDeps>,
 }
 
 impl TurnAgentLauncher {

@@ -452,6 +452,19 @@ pub async fn put_channel_instance_route(
         output,
         conversation_retention_days,
     ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    // The system channel of the agent-run API: only an edit of the EXISTING `kubeclaw-api` with type `api` is allowed. Creating it, or
+    // another instance of type `api`, is refused; a type change of the existing one is the generic 409 below.
+    let reserved = if id == registry::API_CHANNEL_INSTANCE {
+        registry::get_channel_instance(&state.pool, &id)
+            .await
+            .map_err(|_| AdminError::internal())?
+            .is_none()
+    } else {
+        type_ == registry::API_CHANNEL_TYPE
+    };
+    if reserved {
+        return Err(super::registry_routes::reserved_channel("the channel instance cannot be created"));
+    }
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -704,6 +717,9 @@ pub async fn rotate_channel_instance_credential_route(
     Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
+    if id == registry::API_CHANNEL_INSTANCE {
+        return Err(super::registry_routes::reserved_channel("no credential can be issued"));
+    }
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?

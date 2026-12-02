@@ -52,6 +52,9 @@ pub enum DeliveryOutcome {
     GaveUp,
     /// A group with no included member left (all cancelled, refused or left): no follow-up, no quota spend.
     Empty,
+    /// The task belongs to the system API channel: no adapter, no conversation turn, so it ends `undeliverable` (`api_run`) with no deny
+    /// audit row and no notice. Not logged (docs/specs/2026-12-02-v2-agent-run-api.md 10.4).
+    ApiRun,
 }
 
 /// `toolu_task_<32 lowercase hex of the task id>`.
@@ -568,6 +571,11 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     //    `principal_disabled` reason.)
     if !task::principal_is_active(&deps.pool, row.principal).await? {
         return end_refused(deps, &row, "principal_disabled").await;
+    }
+    // 0b. An API run's result is read through the API, never delivered: no give-up notice, no deny row, no conversation checks.
+    if row.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
+        task::mark_undeliverable(&deps.pool, row.id, "api_run").await?;
+        return Ok(Attempt::Done(DeliveryOutcome::ApiRun));
     }
     // 1. Give up? (the 24 h / 50 attempt cap)
     let age = now - row.ended_at.unwrap_or(now);

@@ -8,6 +8,7 @@
 //! - `kubeclaw_agent_run_compactions_total{profile,mode}` (a run transcript compaction that happened, in memory ones included)
 //! - `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` (an approval request raised inside a run, by how it ended: `approved`,
 //!   `denied`, `expired`, `cancelled`, `refused`; a turn's own approvals are not counted)
+//! - `kubeclaw_agent_api_runs_total{outcome}` (one per external API start attempt that passed authentication and the gate, see `API_OUTCOMES`)
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +18,9 @@ static RUNS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex:
 static RESUMES: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 static COMPACTIONS: Mutex<BTreeMap<(String, &'static str), u64>> = Mutex::new(BTreeMap::new());
 static APPROVALS: Mutex<BTreeMap<(String, &'static str, &'static str), u64>> = Mutex::new(BTreeMap::new());
+/// The outcomes of `kubeclaw_agent_api_runs_total` (docs/specs/2026-12-02-v2-agent-run-api.md section 12); every series exists at 0.
+pub const API_OUTCOMES: [&str; 9] = ["started", "replayed", "invalid", "denied", "capped", "quota", "conflict", "unavailable", "error"];
+static API_RUNS: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static SECONDS_MILLIS: AtomicU64 = AtomicU64::new(0);
 static SECONDS_COUNT: AtomicU64 = AtomicU64::new(0);
 static TOKENS_INPUT: AtomicU64 = AtomicU64::new(0);
@@ -30,6 +34,18 @@ pub fn record_run(profile: &str, mode: &'static str, status: &'static str, milli
     SECONDS_COUNT.fetch_add(1, Ordering::Relaxed);
     TOKENS_INPUT.fetch_add(u64::try_from(input_tokens).unwrap_or(0), Ordering::Relaxed);
     TOKENS_OUTPUT.fetch_add(u64::try_from(output_tokens).unwrap_or(0), Ordering::Relaxed);
+}
+
+/// One start attempt of the external agent-run API, by outcome (one of `API_OUTCOMES`; any other value is ignored).
+pub fn record_api(outcome: &str) {
+    if let Some(i) = API_OUTCOMES.iter().position(|o| *o == outcome) {
+        API_RUNS[i].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// `kubeclaw_agent_api_runs_total` for one outcome.
+pub fn api_runs_total(outcome: &str) -> u64 {
+    API_OUTCOMES.iter().position(|o| *o == outcome).map_or(0, |i| API_RUNS[i].load(Ordering::Relaxed))
 }
 
 /// One recovered background run put back to `pending` (T6). Not a run end: no `kubeclaw_agent_runs_total` line.
@@ -137,6 +153,10 @@ pub fn render() -> String {
             escape_label_value(outcome)
         ));
     }
+    out.push_str("# HELP kubeclaw_agent_api_runs_total Start attempts of the external agent-run API that passed authentication and the gate, by outcome.\n# TYPE kubeclaw_agent_api_runs_total counter\n");
+    for (i, outcome) in API_OUTCOMES.iter().enumerate() {
+        out.push_str(&format!("kubeclaw_agent_api_runs_total{{outcome=\"{outcome}\"}} {}\n", API_RUNS[i].load(Ordering::Relaxed)));
+    }
     out
 }
 
@@ -155,6 +175,19 @@ mod tests {
         assert!(text.contains("kubeclaw_agent_run_seconds_sum"), "{text}");
         assert!(text.contains("kubeclaw_agent_tokens_total{direction=\"input\"}"), "{text}");
         assert!(tokens_total("input") >= 11 && tokens_total("output") >= 5);
+    }
+
+    #[test]
+    fn the_api_metric_has_every_series_at_zero_and_counts() {
+        let text = render();
+        for outcome in API_OUTCOMES {
+            assert!(text.contains(&format!("kubeclaw_agent_api_runs_total{{outcome=\"{outcome}\"}} ")), "{outcome}: {text}");
+        }
+        let before = api_runs_total("replayed");
+        record_api("replayed");
+        record_api("no_such_outcome");
+        assert_eq!(api_runs_total("replayed"), before + 1);
+        assert_eq!(api_runs_total("no_such_outcome"), 0);
     }
 
     #[test]
