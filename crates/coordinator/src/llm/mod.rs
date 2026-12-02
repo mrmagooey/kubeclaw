@@ -1,6 +1,8 @@
 //! `LlmProvider`: the seam between the turn loop and whichever model API
-//! answers a turn. One implementation ships in M2a — Anthropic Messages,
-//! reached through the credential broker, never directly (`anthropic.rs`) —
+//! answers a turn. Two implementations ship — Anthropic Messages
+//! (`anthropic.rs`) and OpenAI-compatible Chat Completions
+//! (`openai_chat.rs`), both reached through the credential broker, never
+//! directly, and sharing the error and retry vocabulary of `common.rs` —
 //! plus a scripted fake for tests that must not depend on a live provider
 //! or a live broker (`fake.rs`).
 //!
@@ -13,10 +15,12 @@ use async_trait::async_trait;
 use std::pin::Pin;
 
 pub mod anthropic;
+pub(crate) mod common;
 pub mod fake;
 pub mod upstream;
 
 pub use anthropic::AnthropicProvider;
+pub use common::{LlmRequestError, RequestFailure};
 pub use fake::FakeLlm;
 
 /// One tool the model may call this turn, in Anthropic's `tools` shape.

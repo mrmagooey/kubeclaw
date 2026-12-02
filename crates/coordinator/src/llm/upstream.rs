@@ -9,7 +9,7 @@
 //! allowlist; a new operation extends it deliberately) and refuses everything else before
 //! any I/O, so the allowlist is enforced here and not only by each operation's discipline. One
 //! attempt, no retry, redirects never followed, 300 s ceiling.
-use super::anthropic::{REQUEST_TIMEOUT, TOKEN_TTL};
+use super::common::{REQUEST_TIMEOUT, TOKEN_TTL};
 use axum::http::{HeaderName, HeaderValue};
 use kubeclaw_broker::{CredentialId, KeyRing};
 

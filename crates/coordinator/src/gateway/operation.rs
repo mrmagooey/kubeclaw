@@ -267,7 +267,7 @@ impl<Op: Operation> StreamGuard<Op> {
         self.searched = self.buf.len().saturating_sub(1);
         // Bounded like the coordinator's own SSE reader: never abort the
         // caller's stream over a scan problem, just stop scanning.
-        if self.buf.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES {
+        if self.buf.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES {
             self.scanning = false;
             self.buf.clear();
         }
@@ -464,9 +464,9 @@ mod tests {
     fn one_read_of_many_complete_events_still_yields_the_usage_chunk() {
         use super::super::chat::Chat;
         let filler = "data: {\"choices\":[{\"delta\":{\"content\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}],\"usage\":null}\n\n";
-        let n = crate::llm::anthropic::MAX_SSE_BUFFER_BYTES / filler.len() + 10;
+        let n = crate::llm::common::MAX_SSE_BUFFER_BYTES / filler.len() + 10;
         let read = format!("{}{USAGE_EVENT}data: [DONE]\n\n", filler.repeat(n));
-        assert!(read.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES);
+        assert!(read.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES);
         let mut g = test_guard::<Chat>();
         g.scan(read.as_bytes());
         assert_eq!(g.usage.total_tokens, Some(7));
@@ -479,7 +479,7 @@ mod tests {
     fn an_unterminated_event_stops_scanning_at_the_bound_and_split_events_reassemble() {
         use super::super::chat::Chat;
         let mut g = test_guard::<Chat>();
-        let junk = "x".repeat(crate::llm::anthropic::MAX_SSE_BUFFER_BYTES + 1);
+        let junk = "x".repeat(crate::llm::common::MAX_SSE_BUFFER_BYTES + 1);
         g.scan(format!("data: {junk}").as_bytes());
         assert!(!g.scanning);
         g.scan(USAGE_EVENT.as_bytes());
