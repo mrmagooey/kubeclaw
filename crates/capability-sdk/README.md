@@ -35,7 +35,8 @@ println!("call is for principal {}", claims.principal);
 `KeyClient::verify_with_refresh` is STRICT: it accepts an ordinary tool call (a token with no `purpose`) and refuses probe,
 lifecycle and task-event tokens. A capability that serves those hooks calls `verify_purpose_with_refresh(token, aud,
 Purpose::Probe)` (or `Lifecycle`, `TaskEvent`) for them; `verify_any_purpose_with_refresh` accepts every purpose and is unsafe
-for tool calls unless the handler fences `claims.purpose` itself. A refresh happens only for an unknown `kid`; failures are a
+for tool calls; it is for a body-fencing proxy (the auth-proxy) that cannot know the purpose at verify time. `KeyClient::load` is `connect` for an
+instance you configured (`with_fetch_timeout`); hook results gain `HookMeta::drop_rich` and `Content::resource_link`. A refresh happens only for an unknown `kid`; failures are a
 typed `#[non_exhaustive]` `VerifyError`. On the key ring itself, `verify_identity` accepts any `purpose`; fence the purposes with
 `verify_call`, `verify_probe`, `verify_lifecycle` and `verify_task_event`. A TypeScript capability verifies the same tokens with a stock JOSE library against `/keys.jwks`
 (capability author guide, section 5b).

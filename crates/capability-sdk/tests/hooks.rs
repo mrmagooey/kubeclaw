@@ -261,6 +261,19 @@ fn hook_result() {
         }),
     );
     assert_eq!(max.meta.unwrap().verdict.as_deref(), Some("rewrite"));
+    let rich = check::<HookResult>(
+        SchemaKind::HookResult,
+        json!({
+            "content": [
+                {"type": "text", "text": "t"},
+                {"type": "resource_link", "uri": "kubeclaw://x", "title": "X"}
+            ],
+            "_meta": {"kubeclaw/drop_rich": true}
+        }),
+    );
+    assert_eq!(rich.meta.unwrap().drop_rich, Some(true));
+    assert_eq!(rich.content[1].uri.as_deref(), Some("kubeclaw://x"));
+    assert_eq!(rich.content[1].title.as_deref(), Some("X"));
     // The result tolerates what the schema tolerates: extra keys are ignored.
     let extra = json!({"content": [], "structuredContent": {"x": 1}});
     validate(SchemaKind::HookResult, &extra).unwrap();
@@ -292,12 +305,26 @@ fn result_helpers_build_schema_valid_results_from_outside_the_crate() {
     let mut meta = HookMeta::default();
     meta.retain = Some(vec![Retain::new(0, "ocr")]);
     meta.consumed = Some(true);
+    meta.drop_rich = Some(true);
+    r.content.push(Content::resource_link("kubeclaw://x", "X"));
     r.meta = Some(meta);
     validate(SchemaKind::HookResult, &serde_json::to_value(&r).unwrap()).unwrap();
     assert_eq!(HookResult::not_handled(), HookResult::default());
     let v = serde_json::to_value(HookResult::default()).unwrap();
     validate(SchemaKind::HookResult, &v).unwrap();
     assert_eq!(v, json!({"content": []}));
+}
+
+#[test]
+fn a_text_block_serialises_without_uri_or_title() {
+    assert_eq!(
+        serde_json::to_value(Content::text("..")).unwrap(),
+        json!({"type": "text", "text": ".."})
+    );
+    assert_eq!(
+        serde_json::to_value(Content::resource_link("u", "t")).unwrap(),
+        json!({"type": "resource_link", "uri": "u", "title": "t"})
+    );
 }
 
 #[test]

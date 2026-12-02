@@ -95,8 +95,8 @@ impl KeyClient {
         self
     }
 
-    /// The per-request timeout of [`fetch`](Self::fetch) (default [`DEFAULT_FETCH_TIMEOUT`]), applied on top of any timeout
-    /// of the `reqwest::Client`.
+    /// The per-request timeout of [`fetch`](Self::fetch) (default [`DEFAULT_FETCH_TIMEOUT`]). A `timeout` set on a request
+    /// overrides the one of the `reqwest::Client`.
     #[must_use]
     pub fn with_fetch_timeout(mut self, timeout: Duration) -> Self {
         self.fetch_timeout = timeout;
@@ -148,7 +148,22 @@ impl KeyClient {
     /// logging each failure with `tracing::warn!`. A capability has no useful work before it holds a key set, and the broker
     /// legitimately might not be up yet, so a caller binds its listener only after this returns.
     pub async fn connect(http: reqwest::Client, broker_url: impl Into<String>) -> Self {
-        let client = Self::new(http, broker_url);
+        Self::new(http, broker_url).load().await
+    }
+
+    /// [`connect`](Self::connect) for an instance you already configured, for example with
+    /// [`with_fetch_timeout`](Self::with_fetch_timeout): runs the same retry loop and returns `self` once a key set is held.
+    ///
+    /// ```no_run
+    /// # async fn run(http: reqwest::Client, url: &str) {
+    /// use kubeclaw_capability_sdk::KeyClient;
+    /// use std::time::Duration;
+    /// let keys = KeyClient::new(http, url).with_fetch_timeout(Duration::from_secs(5)).load().await;
+    /// # let _ = keys;
+    /// # }
+    /// ```
+    pub async fn load(self) -> Self {
+        let client = self;
         let mut backoff = Duration::from_millis(500);
         loop {
             match client.fetch().await {
@@ -200,8 +215,10 @@ impl KeyClient {
     ///
     /// UNSAFE FOR TOOL CALLS: a probe, lifecycle or task-event token is a valid identity token for the capability, so a
     /// handler that accepts any purpose and then runs a tool lets those tokens call tools. Use it only when the handler
-    /// fences on `IdentityClaims::purpose` itself (the reference capabilities do), otherwise use
-    /// [`verify_with_refresh`](Self::verify_with_refresh) / [`verify_purpose_with_refresh`](Self::verify_purpose_with_refresh).
+    /// cannot know the purpose it needs at verify time and fences on `IdentityClaims::purpose`
+    /// afterwards, as a proxy that fences by JSON-RPC body does (`reference/capability-auth-proxy`). A handler that parses the
+    /// request first should choose [`verify_with_refresh`](Self::verify_with_refresh) or
+    /// [`verify_purpose_with_refresh`](Self::verify_purpose_with_refresh) per request.
     pub async fn verify_any_purpose_with_refresh(
         &self,
         token: &str,
