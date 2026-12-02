@@ -109,6 +109,42 @@ async fn connect_retries_until_the_broker_is_up() {
 }
 
 #[tokio::test]
+async fn load_retries_a_configured_instance_until_keys_arrive() {
+    // The first two fetches get 503; `load` (500 ms, then 1 s backoff) returns once the third succeeds.
+    let b = broker();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let app = {
+        let (b, attempts) = (b.clone(), attempts.clone());
+        Router::new().route(
+            "/keys",
+            get(move || {
+                let (b, attempts) = (b.clone(), attempts.clone());
+                async move {
+                    if attempts.fetch_add(1, Ordering::SeqCst) < 2 {
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response()
+                    } else {
+                        Json(b.ring.lock().unwrap().verifying_only()).into_response()
+                    }
+                }
+            }),
+        )
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = tokio::time::timeout(
+        Duration::from_secs(5),
+        KeyClient::new(reqwest::Client::new(), url)
+            .with_fetch_timeout(Duration::from_secs(2))
+            .load(),
+    )
+    .await
+    .expect("load must return once the keys arrive");
+    assert_eq!(attempts.load(Ordering::SeqCst), 3);
+    assert!(client.verify_with_refresh(&mint(&b), AUD).await.is_ok());
+}
+
+#[tokio::test]
 async fn an_unknown_kid_after_rotation_refreshes_exactly_once() {
     let b = broker();
     let url = serve(b.clone()).await;

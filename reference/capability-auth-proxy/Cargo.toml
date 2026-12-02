@@ -16,7 +16,8 @@ name = "fake-upstream-mcp"
 path = "src/bin/fake-upstream-mcp.rs"
 
 [dependencies]
-kubeclaw-capability-sdk = { path = "../../crates/capability-sdk" }
+# `fetch`: KeyClient (key fetch with startup retry, refresh on an unknown kid only, rate limit, body cap).
+kubeclaw-capability-sdk = { path = "../../crates/capability-sdk", features = ["fetch"] }
 axum = "0.7"
 http = "1"
 tokio = { version = "1", features = ["full"] }

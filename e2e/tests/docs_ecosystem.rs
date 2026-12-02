@@ -4,7 +4,8 @@
 //! 429-433 are recorded. No cluster: string presence in the shipped docs.
 mod support_docs;
 use support_docs::{
-    assert_mentions, assert_risk_exists, assert_scenario_status, normalise, read_norm, read_raw,
+    assert_changelog_mentions, assert_mentions, assert_risk_exists, assert_scenario_status,
+    normalise, read_norm, read_raw,
 };
 
 /// The rows (cells, trimmed) of the first markdown table that follows `heading` in `doc`.
@@ -189,8 +190,41 @@ fn the_capability_guides_point_at_the_sdk() {
             "The crate depends on `kubeclaw-capability-sdk` (feature `mint`), not on the broker",
             "`VerifyingKeyRing::verify_lifecycle` is that fence for the lifecycle hooks",
             "`LifecycleArgs`",
+            "Always rotate under a new `kid`: a key re-issued under an existing `kid` is not picked up until restart.",
+            "`verify_any_purpose_with_refresh` is for body-fencing proxies only (the auth-proxy is the one consumer)",
+            "`verify_any_purpose_with_refresh` (any `purpose`) applies ONLY to `initialize`, `tools/list`, `notifications/*` and the `DELETE /mcp` that ends a session",
+            "The lifecycle hooks use `Purpose::Lifecycle`, the task hook uses `Purpose::TaskEvent`, and everything else is strict",
+            "`crates/capability-sdk/examples/minimal_capability.rs`",
+            "`HookMeta::drop_rich` and `Content::resource_link`",
+            "The SDK does this for you: use the strict verifier for tool calls",
         ],
     );
+    assert!(
+        !read_norm("docs/capability-author-guide.md").contains("hand-roll the fence"),
+        "the guide must not tell authors to hand-roll the purpose fence"
+    );
+}
+
+#[test]
+fn the_guide_quotes_the_compiled_example_verbatim() {
+    let guide = read_raw("docs/capability-author-guide.md");
+    let example = read_raw("crates/capability-sdk/examples/minimal_capability.rs");
+    for line in [
+        "Choice::Strict => app.keys.verify_with_refresh(token, app.audience).await,",
+        "let (choice, tool) = match &parsed {",
+        "Err(_) => (Choice::Strict, None),",
+        "HookResult::veto(\"that word is not allowed here\")",
+        "HookResult::text(format!(\"turn kind: {:?}\", args.turn_kind))",
+    ] {
+        assert!(
+            example.contains(line),
+            "the example lost the quoted line {line}"
+        );
+        assert!(
+            guide.contains(line),
+            "the guide lost the quoted line {line}"
+        );
+    }
 }
 
 #[test]
@@ -246,7 +280,7 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
 
 #[test]
 fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
-    for n in 429..=433 {
+    for n in (429..=433).chain([450]) {
         assert_risk_exists(n);
     }
     let doc = read_norm("docs/PROJECT-STATE.md");
@@ -256,7 +290,28 @@ fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
         &[
             "| **Extension SDK** |",
             "the maintainer runs `scripts/release.sh 0.1.0 --publish`",
+            "consumed by one vehicle and the example",
+            "`capability-echo` parses its lifecycle hooks and `on_tool_call` arguments with them",
+            "A key re-issued under an existing `kid` is not picked up until restart.",
+            "mitigated only by operator convention (always rotate under a new `kid`, capability guide 5b), not by code",
+            "| **SDK adoption (remediation R3b-1)** |",
             "| Token minting/verification | `crates/broker/src/token.rs` (broker tokens, the `KeyRing` newtype), `crates/capability-sdk`",
         ],
     );
+}
+
+#[test]
+fn the_changelog_names_the_sdk_adoption_security_fix() {
+    assert_changelog_mentions(&[
+        "SECURITY FIX (remediation R3b-1",
+        "`capability-summarise` and `capability-external` now refuse probe, lifecycle and task_event tokens on `tools/call`",
+        "always rotate under a new `kid` (risk 450)",
+        "401, not 400, to a malformed body with no token",
+        "unknown methods (`ping`, `resources/list` and the like) now need a token with no `purpose`",
+        "requires `occurred_at`",
+        "`KeyClient::load`",
+        "`HookMeta::drop_rich`",
+        "`Content::resource_link`",
+        "`crates/capability-sdk/examples/minimal_capability.rs`",
+    ]);
 }

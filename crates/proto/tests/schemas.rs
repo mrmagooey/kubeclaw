@@ -2064,6 +2064,30 @@ fn hook_result_documents_the_notice_key_and_stays_open() {
 }
 
 #[test]
+fn hook_result_documents_the_drop_rich_key() {
+    let raw = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/hook-result.schema.json")).unwrap();
+    assert!(raw.contains("kubeclaw/drop_rich"));
+    for v in [true, false] {
+        let ok = json!({"content": [], "_meta": {"kubeclaw/drop_rich": v}});
+        assert!(validate(SchemaKind::HookResult, &ok).is_ok(), "{v}");
+    }
+    let bad = json!({"content": [], "_meta": {"kubeclaw/drop_rich": "true"}});
+    assert!(validate(SchemaKind::HookResult, &bad).is_err());
+}
+
+#[test]
+fn hook_result_resource_link_requires_a_uri() {
+    let hr = |item: serde_json::Value| validate(SchemaKind::HookResult, &json!({"content": [item]}));
+    assert!(hr(json!({"type": "resource_link"})).is_err(), "a resource_link needs a uri");
+    assert!(hr(json!({"type": "resource_link", "uri": "kubeclaw://x", "title": "X"})).is_ok());
+    assert!(hr(json!({"type": "resource_link", "uri": 5})).is_err(), "uri is a string");
+    assert!(hr(json!({"type": "resource_link", "uri": "u", "title": 5})).is_err(), "title is a string");
+    assert!(hr(json!({"type": "text", "text": "t", "uri": "u"})).is_ok(), "a text item may carry extra members");
+    let open = json!({"content": [], "vendor": 1});
+    assert!(validate(SchemaKind::HookResult, &open).is_ok(), "the schema stays open");
+}
+
+#[test]
 fn on_turn_reply_args_accept_the_documented_shapes_and_refuse_drift() {
     let ok = |v: serde_json::Value| validate(SchemaKind::HookOnTurnReplyArgs, &v).is_ok();
     for kind in ["inbound", "scheduled", "task_result"] {

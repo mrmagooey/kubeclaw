@@ -11,17 +11,11 @@ use axum::{
     Router,
 };
 use futures_util::TryStreamExt;
-use kubeclaw_capability_sdk::VerifyingKeyRing;
-use std::{
-    path::PathBuf,
-    sync::Arc,
-    time::{Duration, Instant},
-};
-use tokio::sync::{Mutex, RwLock};
+use kubeclaw_capability_sdk::KeyClient;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::OnceCell;
 
 pub const BODY_LIMIT: usize = 4 * 1024 * 1024;
-/// Minimum gap between failure-triggered key refreshes (garbage tokens must not hammer the broker).
-const MIN_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ProxyConfig {
@@ -64,9 +58,9 @@ impl ProxyConfig {
 pub struct ProxyState {
     cfg: ProxyConfig,
     http: reqwest::Client,
-    keys: RwLock<Option<VerifyingKeyRing>>,
-    /// When the last failure-triggered refresh was attempted; held across the fetch (singleflight).
-    last_refresh: Mutex<Option<Instant>>,
+    /// Set once by `load_keys_until_ready`: "loaded" means the cell is set. The `KeyClient` refreshes its keys only when a token
+    /// names an unknown `kid` (single-flight, rate-limited, body-capped).
+    keys: OnceCell<Arc<KeyClient>>,
 }
 
 impl ProxyState {
@@ -81,69 +75,39 @@ impl ProxyState {
         Arc::new(ProxyState {
             cfg,
             http,
-            keys: RwLock::new(None),
-            last_refresh: Mutex::new(None),
+            keys: OnceCell::new(),
         })
     }
 
     pub async fn keys_loaded(&self) -> bool {
-        self.keys.read().await.is_some()
+        self.keys.get().is_some()
     }
 
-    async fn fetch_keys(&self) -> anyhow::Result<VerifyingKeyRing> {
-        let resp = self
-            .http
-            .get(format!("{}/keys", self.cfg.broker_url))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await?
-            .error_for_status()?;
-        Ok(resp.json::<VerifyingKeyRing>().await?)
-    }
-
-    /// Verify against the cached keys; on failure refetch once and retry once (an unknown `kid` after a rotation
-    /// looks like a bad token until the refresh is tried).
+    // Any-purpose is correct here, unlike in a capability that serves its own tools: the fence below reads the request BODY
+    // (batch, unparseable, exact tool names), so the purpose of the token is needed after verification, and the strict
+    // verifiers would discard it. The body fence is what refuses a purposed token on a tool.
+    /// Verify the identity token for this capability (a refresh happens only for an unknown `kid`, see `KeyClient`).
     /// Ok(purpose of the verified token) (`Some("probe")`, `Some("lifecycle")`, or `None` for an ordinary token).
     async fn verify_with_refresh(&self, token: &str) -> Result<Option<String>, String> {
-        let aud = &self.cfg.capability_name;
-        if let Some(k) = self.keys.read().await.as_ref() {
-            if let Ok(c) = k.verify_identity(token, aud) {
-                return Ok(c.purpose);
-            }
-        }
-        {
-            let mut last = self.last_refresh.lock().await;
-            if last.is_none_or(|t| t.elapsed() >= MIN_REFRESH_INTERVAL) {
-                *last = Some(Instant::now());
-                if let Ok(fresh) = self.fetch_keys().await {
-                    *self.keys.write().await = Some(fresh);
-                }
-            }
-        }
-        match self.keys.read().await.as_ref() {
-            Some(k) => k
-                .verify_identity(token, aud)
-                .map(|c| c.purpose)
-                .map_err(|e| e.to_string()),
-            None => Err("no keys".into()),
-        }
+        let Some(keys) = self.keys.get() else {
+            return Err("no keys".into());
+        };
+        keys.verify_any_purpose_with_refresh(token, &self.cfg.capability_name)
+            .await
+            .map(|c| c.purpose)
+            .map_err(|e| e.to_string())
     }
 }
 
-/// Retry `GET <broker>/keys` (1 s backoff doubling, capped 10 s) until a key set is stored.
+/// Load `GET <broker>/keys` (the SDK's capped backoff, each fetch bounded to 5 s) until a key set is held, then set the cell.
+/// The proxy's own client is reused: it follows no redirects, and a per-request timeout overrides its read timeout.
 pub async fn load_keys_until_ready(state: Arc<ProxyState>) {
-    let mut delay = Duration::from_secs(1);
-    loop {
-        match state.fetch_keys().await {
-            Ok(k) => {
-                *state.keys.write().await = Some(k);
-                tracing::info!("identity keys loaded");
-                return;
-            }
-            Err(e) => tracing::warn!(error = %e, "identity key fetch failed; retrying"),
-        }
-        tokio::time::sleep(delay).await;
-        delay = (delay * 2).min(Duration::from_secs(10));
+    let client = KeyClient::new(state.http.clone(), state.cfg.broker_url.clone())
+        .with_fetch_timeout(Duration::from_secs(5))
+        .load()
+        .await;
+    if state.keys.set(Arc::new(client)).is_ok() {
+        tracing::info!("identity keys loaded");
     }
 }
 
@@ -286,6 +250,7 @@ mod tests {
     use axum::body::Bytes;
     use kubeclaw_capability_sdk::KeyRing;
     use std::future::IntoFuture;
+    use std::time::Instant;
     use wiremock::matchers::{header, method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -380,6 +345,104 @@ mod tests {
         let r = reqwest::get(format!("{}/healthz", h.base)).await.unwrap();
         assert_eq!(r.status(), 200);
         assert_eq!(r.text().await.unwrap(), "ok");
+    }
+
+    async fn key_fetches(m: &MockServer) -> usize {
+        m.received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/keys")
+            .count()
+    }
+
+    #[tokio::test]
+    async fn the_cell_is_set_exactly_once_and_a_second_load_keeps_the_first_client() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let h = harness(&broker.uri(), DEAD, false, false).await;
+        assert!(h.state.keys.get().is_none());
+        load_keys_until_ready(h.state.clone()).await;
+        let first = Arc::as_ptr(h.state.keys.get().unwrap());
+        load_keys_until_ready(h.state.clone()).await;
+        assert_eq!(Arc::as_ptr(h.state.keys.get().unwrap()), first, "the cell is not replaced");
+        assert_eq!(key_fetches(&broker).await, 2, "one fetch per load, none from verification");
+    }
+
+    #[tokio::test]
+    async fn a_broker_that_fails_twice_then_answers_loads_after_the_backoff() {
+        let ring = KeyRing::generate("k1");
+        let m = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/keys"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(2)
+            .mount(&m)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ring.verifying_only()))
+            .mount(&m)
+            .await;
+        let h = harness(&m.uri(), DEAD, false, false).await;
+        let started = Instant::now();
+        let task = tokio::spawn(load_keys_until_ready(h.state.clone()));
+        let r = reqwest::get(format!("{}/healthz", h.base)).await.unwrap();
+        assert_eq!(r.status(), 503, "not loaded while the broker fails");
+        tokio::time::timeout(Duration::from_secs(4), task).await.expect("loads within 4 s").unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(1400), "two backoffs: 500 ms then 1 s");
+        assert_eq!(key_fetches(&m).await, 3);
+        let r = reqwest::get(format!("{}/healthz", h.base)).await.unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_broker_hits_the_five_second_fetch_timeout_and_the_retry_loads() {
+        let ring = KeyRing::generate("k1");
+        let m = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/keys"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(ring.verifying_only())
+                    .set_delay(Duration::from_secs(6)),
+            )
+            .up_to_n_times(1)
+            .mount(&m)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/keys"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ring.verifying_only()))
+            .mount(&m)
+            .await;
+        // A proxy timeout well above 5 s: only the fetch timeout can end the first attempt early.
+        let h = harness_t(&m.uri(), DEAD, false, false, Duration::from_secs(60)).await;
+        let started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(12), load_keys_until_ready(h.state.clone()))
+            .await
+            .expect("the first attempt times out at 5 s and the retry loads, well before the 6 s stall ends plus backoff");
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(5) && took < Duration::from_secs(10), "{took:?}");
+        assert!(h.state.keys_loaded().await);
+        assert_eq!(key_fetches(&m).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_kid_inside_the_rate_limit_window_is_refused_without_a_fetch() {
+        let ring = KeyRing::generate("k1");
+        let broker = keys_server(&ring).await;
+        let h = harness(&broker.uri(), DEAD, true, true).await;
+        assert_eq!(key_fetches(&broker).await, 1, "the initial load");
+        let first = mint(&KeyRing::generate("stranger-1"), AUD, Duration::from_secs(60));
+        assert_eq!(status_with(&h, &first).await, (401, "identity token rejected".into()));
+        assert_eq!(key_fetches(&broker).await, 2, "the first unknown kid refreshes once");
+        let second = mint(&KeyRing::generate("stranger-2"), AUD, Duration::from_secs(60));
+        assert_eq!(status_with(&h, &second).await, (401, "identity token rejected".into()));
+        assert_eq!(key_fetches(&broker).await, 2, "the second is inside the window: no fetch");
+        // A bad signature under a known kid never fetches.
+        let forged = mint(&KeyRing::generate("k1"), AUD, Duration::from_secs(60));
+        assert_eq!(status_with(&h, &forged).await, (401, "identity token rejected".into()));
+        assert_eq!(key_fetches(&broker).await, 2);
     }
 
     #[tokio::test]

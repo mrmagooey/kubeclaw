@@ -460,6 +460,12 @@ pub struct Content {
     /// The text of a `text` block.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The URI of a `resource_link` block (required by the schema for that type).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    /// The title of a `resource_link` block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// Text to store with one attachment (`kubeclaw/retain`, `on_attachment` only).
@@ -511,6 +517,13 @@ pub struct HookMeta {
         skip_serializing_if = "Option::is_none"
     )]
     pub notice: Option<String>,
+    /// `on_turn_reply` only: `true` delivers the reply text without its staged attachments and links.
+    #[serde(
+        rename = "kubeclaw/drop_rich",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub drop_rich: Option<bool>,
     /// The replacement arguments of an `on_tool_call` `rewrite` (or `ask`); a JSON object.
     #[serde(
         rename = "kubeclaw/arguments",
@@ -540,6 +553,18 @@ impl Content {
         Content {
             kind: "text".to_string(),
             text: Some(text.into()),
+            uri: None,
+            title: None,
+        }
+    }
+
+    /// A `resource_link` block.
+    pub fn resource_link(uri: impl Into<String>, title: impl Into<String>) -> Self {
+        Content {
+            kind: "resource_link".to_string(),
+            text: None,
+            uri: Some(uri.into()),
+            title: Some(title.into()),
         }
     }
 }
