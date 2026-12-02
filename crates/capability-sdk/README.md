@@ -47,3 +47,5 @@ unrecognised value deserialises to, and enums and structs are `#[non_exhaustive]
 coordinator sends.
 
 One tag versions every published artifact; see the channel adapter guide, section 17, for the versioning policy.
+
+Worked example: `cargo run -p kubeclaw-capability-sdk --example minimal_capability --features fetch` (`examples/minimal_capability.rs`) shows the fail-closed per-request verifier choice, an ordinary tool and a typed hook.

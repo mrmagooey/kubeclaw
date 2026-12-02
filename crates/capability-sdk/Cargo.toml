@@ -27,6 +27,10 @@ default = []
 fetch = ["dep:reqwest", "dep:tokio", "dep:tracing"]
 mint = ["dep:ed25519-dalek", "dep:rand"]
 
+[[example]]
+name = "minimal_capability"
+required-features = ["fetch"]
+
 [dev-dependencies]
 # The `schemas` feature (default) validates the hook types against the proto JSON Schemas.
 kubeclaw-proto = { path = "../proto", version = "0.1.0" }
