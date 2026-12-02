@@ -117,8 +117,9 @@ pub async fn serve(
         });
     }
     {
-        // On shutdown `TurnControl::shutdown` refuses every NEW message (`turn_error`) and ends the
-        // queued ones (`turn_error`); it does not touch a RUNNING turn. This task runs on its own,
+        // On shutdown `TurnControl::shutdown` refuses every NEW message (`turn_error`) and tells the
+        // queued ones' waiters to stop (a queued inbound row stays `queued` for the next process when the queued gate allows, else it
+        // ends `turn_error`); it does not touch a RUNNING turn. This task runs on its own,
         // concurrently with (not after) the gRPC drain below, so an `Inbound` that arrives during
         // `GRPC_SESSION_GRACE` is already refused with `turn_error`, not run.
         let tc = turn_control.clone();
@@ -290,8 +291,9 @@ pub async fn serve(
     }
     // The HTTP listeners (admin, blob, gateway) drain their in-flight
     // requests. Nothing here waits for TURNS: a running turn (channel-driven or a detached
-    // scheduled one) is cut at process exit with NO OutboundEnd, queued messages were already
-    // ended `turn_error` by `TurnControl::shutdown` (above), and adapters replay what they
+    // scheduled one) is cut at process exit with NO OutboundEnd, queued inbound messages were already
+    // left `queued` for the next process (or released with `turn_error` when the queued gate says
+    // they could not survive: `TurnControl::shutdown`, above), and adapters replay what they
     // never saw an End for (at-least-once before start, spec D4). Background tasks
     // (scheduler, pruner, ...) hold no state that needs flushing -- every turn/schedule write
     // is already committed to Postgres -- so process exit ends them.

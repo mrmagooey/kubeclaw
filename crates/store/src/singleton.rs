@@ -1,5 +1,5 @@
 //! The SQL of the coordinator singleton lock (docs/specs/2026-12-02-v2-runtime-safety.md section 1): a Postgres SESSION advisory lock
-//! on a dedicated connection. The coordinator's `singleton` module owns the connection, the wait and the watchdog loop; every statement
+//! on a dedicated connection. The coordinator's `singleton` module owns the connection, the wait and the liveness loop; every statement
 //! it runs is here (the store boundary, `docs/specs/2026-11-30-v2-store-boundary.md`).
 
 use chrono::{DateTime, Utc};
@@ -13,14 +13,6 @@ pub const LOCK_NAME: &str = "kubeclaw-coordinator-singleton";
 pub struct LockIdentity {
     pub pid: i32,
     /// `pg_stat_activity.backend_start`; `None` when the role cannot see it.
-    pub backend_start: Option<DateTime<Utc>>,
-    pub postmaster_start: DateTime<Utc>,
-}
-
-/// One `pg_locks` row for the lock joined to `pg_stat_activity`, plus the server's start time.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HolderRow {
-    pub pid: i32,
     pub backend_start: Option<DateTime<Utc>>,
     pub postmaster_start: DateTime<Utc>,
 }
@@ -90,49 +82,4 @@ pub async fn read_identity(conn: &mut PgConnection) -> Result<LockIdentity, sqlx
         backend_start,
         postmaster_start,
     })
-}
-
-/// The holder of advisory key `$1` in the current database. Postgres stores a bigint key as `classid` = high 32 bits, `objid` = low
-/// 32 bits and `objsubid` = 1; the key is signed, so both halves are masked before the `oid` cast.
-pub const HOLDER_SQL: &str =
-    "SELECT l.pid, a.backend_start, pg_postmaster_start_time() AS postmaster_start \
-FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid \
-WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND l.granted \
-AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
-AND l.classid = (($1::bigint >> 32) & 4294967295)::oid \
-AND l.objid = ($1::bigint & 4294967295)::oid";
-
-/// Reads the holder of `key` with [`HOLDER_SQL`].
-pub async fn read_holder(
-    conn: &mut PgConnection,
-    key: i64,
-) -> Result<Option<HolderRow>, sqlx::Error> {
-    let row: Option<(i32, Option<DateTime<Utc>>, DateTime<Utc>)> = sqlx::query_as(HOLDER_SQL)
-        .bind(key)
-        .fetch_optional(conn)
-        .await?;
-    Ok(row.map(|(pid, backend_start, postmaster_start)| HolderRow {
-        pid,
-        backend_start,
-        postmaster_start,
-    }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_holder_sql_masks_both_halves_and_asks_for_the_granted_session_lock() {
-        for needle in [
-            "objsubid = 1",
-            "l.granted",
-            "& 4294967295)::oid",
-            "current_database()",
-            "locktype = 'advisory'",
-        ] {
-            assert!(HOLDER_SQL.contains(needle), "{needle}");
-        }
-        assert_eq!(HOLDER_SQL.matches("4294967295").count(), 2);
-    }
 }

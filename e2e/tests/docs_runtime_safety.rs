@@ -46,7 +46,7 @@ fn install_documents_the_queued_message_the_drain_end_and_loop_liveness() {
             "the kubelet's liveness probe restarts the pod",
             "The 9003 (gateway) `/healthz` is its own handler and stays a constant `ok`.",
             "`turn_lease` and `turn_recovery` (the durable-turn loops",
-            "`singleton_lock` (the singleton lock's 10 s liveness ping",
+            "`singleton_lock` (the singleton lock's 3 s liveness ping",
         ],
     );
     assert_absent(
@@ -69,8 +69,8 @@ fn install_documents_the_credential_bypass_and_the_batched_blob_sweep() {
             "can call that provider through the broker with the operator's key",
             "credential anthropic is the coordinator's model credential",
             "(risk 441)",
-            "one batch of at most 100",
-            "up to 100 per blob upload",
+            "an upload never sweeps",
+            "(an upload deletes nothing)",
         ],
     );
     assert_mentions(
@@ -111,7 +111,7 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
         &doc,
         &[
             "Narrowed by the singleton lock (remediation R1)",
-            "at most about 15 s",
+            "at most about 8 s",
             "Remediation R1 (the drain-window End)",
             "Note (singleton lock, remediation R1)",
             "highest accepted risk 444 (next is 445)",

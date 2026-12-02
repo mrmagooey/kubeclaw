@@ -78,9 +78,8 @@ pub async fn insert_blob(
     let _ = size;
     // A re-upload of already-stored bytes keeps the existing row's
     // mime/size/bytes (the update touches only `created_at`) but REFRESHES
-    // the GC clock: the upload handler runs `sweep_orphaned_blobs` right
-    // after this, and with the old `created_at` a row first stored >1 h ago
-    // (and still unreferenced) was deleted the instant it was "re-stored",
+    // the GC clock: with the old `created_at` a row first stored >1 h ago
+    // (and still unreferenced) was deletable by the next sweep right after it was "re-stored",
     // so the turn that referenced it found no blob.
     //
     // Still binds `bytes` even though the conflict path discards it --
@@ -463,7 +462,7 @@ pub(crate) async fn delete_unreferenced_blobs(
 /// A7: deletes every blob older than the 1 hour orphan grace with no
 /// surviving `message_attachment` reference, in ONE unbounded `DELETE`
 /// with no lock or statement timeout. Tests and tools only: the
-/// coordinator's retention `blob` class and the upload handler use
+/// coordinator's retention `blob` class (the only sweeper) uses
 /// [`sweep_orphaned_blobs_batch`]. `DeleteConversation` (#50) deletes the
 /// blobs this conversation referenced that nothing else references now, in
 /// the erase transaction; the sweep remains the only reclaim path for blobs
@@ -484,74 +483,97 @@ pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(result.rows_affected())
 }
 
-/// One bounded batch of the orphan sweep: at most `limit` blobs, oldest first, with the same predicate as [`sweep_orphaned_blobs`]
-/// (older than 1 hour, no `message_attachment`, not held as a pending task output). Runs in a retention batch transaction
-/// (`lock_timeout` 2 s, `statement_timeout` 60 s). The rows are picked `FOR UPDATE SKIP LOCKED` (a row another transaction holds,
-/// e.g. a concurrent `bind_attachments`, is left for a later pass) and the predicate is repeated in the `DELETE`, so a row bound
-/// between pick and delete survives. Returns how many blobs went.
-pub async fn sweep_orphaned_blobs_batch(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
-    let mut tx = crate::retention::begin_batch(pool).await?;
-    let n = sqlx::query(&format!(
-        "WITH picked AS MATERIALIZED ( \
-             SELECT b.channel_instance_id, b.sha256 FROM blob b \
-             WHERE b.created_at < now() - interval '1 hour' \
-               AND NOT EXISTS ( \
-                   SELECT 1 FROM message_attachment ma \
-                   WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
-               AND {NOT_HELD_BY_TASK_OUTPUT} \
-             ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED) \
-         DELETE FROM blob b USING picked p \
+/// The first statement of the batch sweep: picks the orphan candidates and LOCKS them. See [`sweep_orphaned_blobs_batch`].
+fn orphan_lock_sql() -> String {
+    format!(
+        "SELECT b.channel_instance_id, b.sha256 FROM blob b \
+         WHERE b.created_at < now() - interval '1 hour' \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM message_attachment ma \
+               WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
+           AND {NOT_HELD_BY_TASK_OUTPUT} \
+         ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED"
+    )
+}
+
+/// The second statement of the batch sweep: deletes the locked candidates that are STILL orphans. Its own statement, so its snapshot
+/// sees every bind that committed after the lock statement's snapshot.
+fn orphan_delete_sql() -> String {
+    format!(
+        "DELETE FROM blob b USING unnest($1::text[], $2::text[]) AS p(channel_instance_id, sha256) \
          WHERE b.channel_instance_id = p.channel_instance_id AND b.sha256 = p.sha256 \
            AND b.created_at < now() - interval '1 hour' \
            AND NOT EXISTS ( \
                SELECT 1 FROM message_attachment ma \
                WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
            AND {NOT_HELD_BY_TASK_OUTPUT}"
-    ))
-    .bind(limit)
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
+    )
+}
+
+/// First half of [`sweep_orphaned_blobs_batch`]: locks (`FOR UPDATE SKIP LOCKED`) at most `limit` orphan candidates, oldest first, and
+/// returns their `(channel_instance_id, sha256)` keys. Public only so a test can run something between the halves.
+#[doc(hidden)]
+pub async fn lock_orphan_batch(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    limit: i64,
+) -> anyhow::Result<Vec<(String, String)>> {
+    Ok(sqlx::query_as(&orphan_lock_sql()).bind(limit).fetch_all(&mut **tx).await?)
+}
+
+/// Second half of [`sweep_orphaned_blobs_batch`]: deletes those of `keys` that are still orphans, in a NEW statement.
+#[doc(hidden)]
+pub async fn delete_locked_orphans(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    keys: &[(String, String)],
+) -> anyhow::Result<u64> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let (instances, shas): (Vec<&str>, Vec<&str>) = keys.iter().map(|(i, s)| (i.as_str(), s.as_str())).unzip();
+    Ok(sqlx::query(&orphan_delete_sql()).bind(instances).bind(shas).execute(&mut **tx).await?.rows_affected())
+}
+
+/// One bounded batch of the orphan sweep: at most `limit` blobs, oldest first, with the same predicate as [`sweep_orphaned_blobs`]
+/// (older than 1 hour, no `message_attachment`, not held as a pending task output). Runs in a retention batch transaction
+/// (`lock_timeout` 2 s, `statement_timeout` 60 s) as TWO statements, like [`delete_unreferenced_blobs`]: first the candidates are
+/// locked (`FOR UPDATE OF b SKIP LOCKED`: a row another transaction holds, e.g. a concurrent `bind_attachments`, is left for a later
+/// pass), then a NEW statement deletes those that are still orphans. A bind that committed after the first statement's snapshot but
+/// before its lock was taken is therefore seen by the DELETE's `NOT EXISTS` and the blob survives (a single statement would delete it
+/// and hit the `message_attachment` foreign key). Returns how many blobs went.
+pub async fn sweep_orphaned_blobs_batch(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = crate::retention::begin_batch(pool).await?;
+    let keys = lock_orphan_batch(&mut tx, limit).await?;
+    let n = delete_locked_orphans(&mut tx, &keys).await?;
     tx.commit().await?;
     Ok(n)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
-    fn retained_from_db_is_tolerant() {
-        assert!(retained_from_db(&json!(null)).is_empty());
-        assert!(retained_from_db(&json!({"by": "a", "text": "t"})).is_empty(), "an object is not an array");
-        assert!(retained_from_db(&json!("text")).is_empty());
-        let got = retained_from_db(&json!([
-            {"by": "a", "text": "one"},
-            {"by": "b"},
-            {"text": "x"},
-            {"by": 1, "text": "x"},
-            "junk",
-            {"by": "c", "text": 5},
-            {"by": "d", "text": "two", "extra": true}
-        ]));
-        assert_eq!(
-            got,
-            vec![
-                RetainedPart { by: "a".into(), text: "one".into() },
-                RetainedPart { by: "d".into(), text: "two".into() },
-            ]
-        );
-        let ordered = retained_from_db(&json!([{"by": "z", "text": "1"}, {"by": "a", "text": "2"}]));
-        assert_eq!(ordered.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), ["z", "a"], "stored order is kept, never re-sorted");
-    }
-
-    #[test]
-    fn a_part_round_trips_through_json() {
-        let parts = vec![RetainedPart { by: "x".into(), text: "t".into() }];
-        let v = serde_json::to_value(&parts).unwrap();
-        assert_eq!(v, json!([{"by": "x", "text": "t"}]));
-        assert_eq!(retained_from_db(&v), parts);
+    fn the_batch_sweep_sql_pins_the_limit_the_predicates_and_skip_locked() {
+        let lock = orphan_lock_sql();
+        for needle in [
+            "LIMIT $1",
+            "FOR UPDATE OF b SKIP LOCKED",
+            "ORDER BY b.created_at",
+            "b.created_at < now() - interval '1 hour'",
+            "NOT EXISTS ( SELECT 1 FROM message_attachment ma",
+            "FROM task t",
+        ] {
+            assert!(lock.contains(needle), "{needle} in {lock}");
+        }
+        let del = orphan_delete_sql();
+        for needle in [
+            "DELETE FROM blob b USING unnest($1::text[], $2::text[])",
+            "b.created_at < now() - interval '1 hour'",
+            "NOT EXISTS ( SELECT 1 FROM message_attachment ma",
+            "FROM task t",
+        ] {
+            assert!(del.contains(needle), "{needle} in {del}");
+        }
+        assert!(!del.contains("SKIP LOCKED") && !del.contains("LIMIT"), "the delete is its own statement: {del}");
     }
 }

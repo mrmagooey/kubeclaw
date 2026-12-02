@@ -408,10 +408,10 @@ async fn a_body_shorter_than_its_content_length_is_400_never_stored() {
     assert_eq!(stored_blob_count(&pool, "chan-short").await, 0);
 }
 
-/// R1: the opportunistic sweep on an upload is ONE batch of at most 100 blobs, best effort: with 150 old orphans one upload leaves 50
-/// (plus the new blob); the rest is the retention `blob` class's work.
+/// R1: an upload deletes nothing. The retention `blob` class (hourly, batched) is the only sweeper: with 150 old orphans one upload
+/// leaves all 150 (plus the new blob).
 #[tokio::test]
-async fn an_upload_sweeps_at_most_one_batch_of_100_old_orphans() {
+async fn an_upload_deletes_nothing_the_retention_class_is_the_only_sweeper() {
     let (pool, _c) = test_pool().await;
     insert_channel_with_credential(&pool, "chan-sweep", "secret-sweep").await;
     for n in 0..150u32 {
@@ -425,5 +425,5 @@ async fn an_upload_sweeps_at_most_one_batch_of_100_old_orphans() {
     let mut stream = connect_and_write_head(addr, "chan-sweep", "secret-sweep", "image/png", "Content-Length: 5\r\n").await;
     stream.write_all(b"fresh").await.unwrap();
     assert_eq!(read_status_code(stream, Duration::from_secs(10)).await, 201);
-    assert_eq!(stored_blob_count(&pool, "chan-sweep").await, 150 - 100 + 1, "one batch of 100 went, the new blob stayed");
+    assert_eq!(stored_blob_count(&pool, "chan-sweep").await, 150 + 1, "no orphan was deleted, the new blob was added");
 }

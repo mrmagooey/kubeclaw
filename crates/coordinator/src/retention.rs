@@ -330,8 +330,8 @@ async fn run_class(
                 }
             }
         }
-        _ => {
-            // The orphan sweep keeps its own fixed predicate (age, no reference, no pending task output), one batch at a time.
+        "blob" => {
+            // The orphan sweep (the ONLY blob sweeper: uploads no longer sweep) keeps its own fixed predicate (age, no reference, no pending task output), one batch at a time.
             while !cap_reached(p.batches, opts.max_batches) {
                 if p.batches > 0 && before_next_batch(opts, stop).await {
                     return Ok(true);
@@ -343,6 +343,7 @@ async fn run_class(
                 }
             }
         }
+        other => anyhow::bail!("unknown retention class {other:?}"),
     }
     Ok(false)
 }

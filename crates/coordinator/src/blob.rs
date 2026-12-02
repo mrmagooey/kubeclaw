@@ -481,12 +481,7 @@ async fn upload_blob(
         }
     };
 
-    // A7: opportunistic, best-effort -- a failed sweep must never fail
-    // the upload it happened to ride along with. One bounded batch; the
-    // retention `blob` class does the rest.
-    if let Err(e) = kubeclaw_store::attachment::sweep_orphaned_blobs_batch(&state.pool, 100).await {
-        tracing::warn!(error = %e, "opportunistic blob GC sweep failed");
-    }
+    // No sweep here: the retention `blob` class (hourly, batched) is the only sweeper, so an upload never runs deletes on the request path.
 
     let body: Value = json!({
         "uri": format!("blob:sha256:{}", blob.sha256),

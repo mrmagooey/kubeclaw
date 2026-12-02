@@ -752,3 +752,31 @@ async fn row15_one_large_read_limiter_is_shared_by_the_blob_and_gateway_states()
         "docs/INSTALL.md must say \"{documented}\""
     );
 }
+
+/// The restart policy is set from the config in production (`TurnControl::from_config`): non-default values, so a forgotten
+/// `set_restart_policy` in `from_config`, or a wiring that builds the registry some other way, cannot pass by coincidence.
+#[tokio::test]
+async fn the_restart_policy_comes_from_the_config_through_from_config_and_the_wiring() {
+    use kubeclaw_coordinator::turn::control::{RestartPolicy, TurnControl};
+    let mut cfg = config();
+    cfg.turn_recovery_max_age_secs = 301;
+    cfg.turn_max_resumes = 7;
+    cfg.turn_resume_max_age_secs = 1234;
+    let want = RestartPolicy {
+        recovery_max_age: Duration::from_secs(301),
+        max_resumes: 7,
+        resume_max_age: Duration::from_secs(1234),
+    };
+    assert_eq!(TurnControl::from_config(&cfg).restart_policy(), want);
+    assert_ne!(want, RestartPolicy::default());
+
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let w = wiring(pool, cfg, Catalog::default(), trusting())
+        .await
+        .unwrap();
+    assert_eq!(
+        w.turn_control.restart_policy(),
+        want,
+        "the production wiring builds the registry with from_config"
+    );
+}

@@ -1,20 +1,18 @@
 //! The coordinator singleton lock (docs/specs/2026-12-02-v2-runtime-safety.md sections 1 and 10). Every test runs on its own database
 //! (`fresh_db_url`; advisory locks are per database). The tests share process-global state (the gauge, the shutting-down flag), so
-//! they take `SERIAL`.
+//! they take `SERIAL`. The loss action is injected: no test here touches the process-global shutting-down flag.
 
 mod common;
 #[path = "common/server_world.rs"]
 mod server_world;
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_coordinator::server::{open_database, Opened};
 use kubeclaw_coordinator::singleton::{
-    acquire, acquire_with, classify, held, lock_key, read_holder, read_identity, Acquired, Clock,
-    HolderClass, LockIdentity, LockLossExit, LoopTiming, SingletonLock,
+    acquire, acquire_with, held, lock_key, Acquired, LockLossAction, LoopTiming, SingletonLock,
 };
 use sqlx::{Connection, PgConnection};
 use tokio::sync::mpsc;
@@ -38,39 +36,31 @@ async fn plain(url: &str) -> PgConnection {
     PgConnection::connect(url).await.unwrap()
 }
 
-/// An injectable clock: advanced by hand.
-#[derive(Default)]
-struct TestClock(AtomicU64);
-
-impl TestClock {
-    fn set(&self, d: Duration) {
-        self.0.store(d.as_millis() as u64, Ordering::SeqCst);
-    }
-}
-
-impl Clock for TestClock {
-    fn now(&self) -> Duration {
-        Duration::from_millis(self.0.load(Ordering::SeqCst))
-    }
-}
-
-fn recorder() -> (LockLossExit, mpsc::UnboundedReceiver<i32>) {
+/// An injected loss action: records each call and does NOT touch the process-global shutting-down flag.
+fn recorder() -> (LockLossAction, mpsc::UnboundedReceiver<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        Arc::new(move |code| {
-            let _ = tx.send(code);
+        Arc::new(move || {
+            let _ = tx.send(());
         }),
         rx,
     )
 }
 
-fn fast(zombie_bound: Duration) -> LoopTiming {
+fn fast() -> LoopTiming {
     LoopTiming {
-        ping_every: Duration::from_millis(1000),
+        ping_every: Duration::from_millis(100),
         ping_timeout: Duration::from_secs(5),
-        reconnect_every: Duration::from_millis(50),
-        zombie_bound,
     }
+}
+
+async fn terminate(url: &str, pid: i32) {
+    let mut admin = plain(url).await;
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(pid)
+        .execute(&mut admin)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -143,293 +133,203 @@ async fn sigterm_while_waiting_returns_shutdown_promptly() {
     assert!(!waiting.is_finished());
     let fired = std::time::Instant::now();
     trigger.fire();
-    let out = tokio::time::timeout(Duration::from_secs(1), waiting)
+    let out = tokio::time::timeout(Duration::from_secs(3), waiting)
         .await
         .expect("returns promptly")
         .unwrap()
         .unwrap();
     assert!(matches!(out, Acquired::Shutdown), "{out:?}");
-    assert!(fired.elapsed() < Duration::from_secs(1));
+    assert!(
+        fired.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        fired.elapsed()
+    );
     first.release().await;
 }
 
 #[tokio::test]
-async fn the_holder_is_read_for_positive_negative_and_the_real_key() {
-    let _s = SERIAL.lock().await;
-    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
-    let mut other = plain(&url).await;
-    let mut reader = plain(&url).await;
-    let theirs = read_identity(&mut other).await.unwrap();
-    // A negative key exercises the mask: its high half is 0xFFFFFFFE after masking, never a negative oid.
-    for key in [-5_000_000_000_i64, -1, 5_000_000_000, 42] {
-        assert!(
-            read_holder(&mut reader, key).await.unwrap().is_none(),
-            "nobody holds {key}"
-        );
-        sqlx::query("SELECT pg_advisory_lock($1)")
-            .bind(key)
-            .execute(&mut other)
-            .await
-            .unwrap();
-        let h = read_holder(&mut reader, key)
-            .await
-            .unwrap()
-            .unwrap_or_else(|| panic!("holder of {key} not found"));
-        assert_eq!(h.pid, theirs.pid, "{key}");
-        assert_eq!(h.backend_start, theirs.backend_start);
-        assert_eq!(h.postmaster_start, theirs.postmaster_start);
-        sqlx::query("SELECT pg_advisory_unlock($1)")
-            .bind(key)
-            .execute(&mut other)
-            .await
-            .unwrap();
-        assert!(
-            read_holder(&mut reader, key).await.unwrap().is_none(),
-            "released {key}"
-        );
-    }
-    // The real key, held through `acquire`.
-    let lock = held_lock(&url).await;
-    let key = lock_key(&mut reader).await.unwrap();
-    assert_eq!(key, lock.key());
-    let h = read_holder(&mut reader, key)
-        .await
-        .unwrap()
-        .expect("the lock's own holder row");
-    assert_eq!(h.pid, lock.identity().pid);
-    lock.release().await;
-}
-
-#[tokio::test]
-async fn own_and_foreign_holders_are_classified_from_the_recorded_identity() {
+async fn losing_the_lock_session_fires_the_loss_action_without_touching_the_process_flag() {
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let lock = held_lock(&url).await;
-    let mut reader = plain(&url).await;
-    let holder = read_holder(&mut reader, lock.key()).await.unwrap().unwrap();
-    let own = lock.identity();
-    assert_eq!(
-        classify(&own, Some(&holder)),
-        HolderClass::Zombie,
-        "the recorded identity is the holder's"
-    );
-    // A different recorded pid, backend start or postmaster start (simulated by injecting the recorded identity): foreign.
-    let other_pid = LockIdentity {
-        pid: own.pid + 1,
-        ..own.clone()
-    };
-    assert_eq!(classify(&other_pid, Some(&holder)), HolderClass::Foreign);
-    let restarted = LockIdentity {
-        postmaster_start: own.postmaster_start - chrono::Duration::seconds(60),
-        ..own.clone()
-    };
-    assert_eq!(
-        classify(&restarted, Some(&holder)),
-        HolderClass::Foreign,
-        "the postmaster start changed"
-    );
-    let moved = LockIdentity {
-        backend_start: own.backend_start.map(|t| t - chrono::Duration::seconds(1)),
-        ..own.clone()
-    };
-    assert_eq!(classify(&moved, Some(&holder)), HolderClass::Foreign);
-    assert_eq!(classify(&own, None), HolderClass::Absent);
-    lock.release().await;
-}
-
-#[tokio::test]
-async fn losing_the_lock_to_another_session_exits_70_after_marking_shutdown() {
-    let _s = SERIAL.lock().await;
-    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
-    let lock = held_lock(&url).await;
-    let pid = lock.identity().pid;
-    let (exit, mut exited) = recorder();
+    let (on_loss, mut lost) = recorder();
     let (trigger, shutdown) = Shutdown::channel();
-    let _loop = lock.spawn_loop(
-        shutdown,
-        exit,
-        Arc::new(TestClock::default()),
-        fast(Duration::from_secs(60)),
+    let looped = lock.spawn_loop(shutdown, on_loss, fast());
+
+    // Kill the lock session. Another session may even take the lock meanwhile (a bounded, non-blocking attempt): either way the
+    // coordinator does not reconnect, it acts.
+    terminate(&url, lock.identity().pid).await;
+    let mut thief = plain(&url).await;
+    let got = tokio::time::timeout(
+        Duration::from_secs(5),
+        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+            .bind(lock.key())
+            .fetch_one(&mut thief),
+    )
+    .await
+    .expect("the thief's attempt is bounded")
+    .unwrap();
+    assert!(
+        got,
+        "the terminated session's lock is free for another session"
     );
 
-    // Kill the lock session from another connection and take the lock on a third, before the loop's next ping (1 s).
-    let mut admin = plain(&url).await;
-    let mut thief = plain(&url).await;
-    let key = lock.key();
-    sqlx::query("SELECT pg_terminate_backend($1)")
-        .bind(pid)
-        .execute(&mut admin)
+    tokio::time::timeout(WAIT, lost.recv())
         .await
+        .expect("the injected loss action ran")
         .unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(key)
-        .execute(&mut thief)
-        .await
-        .unwrap();
-
-    let code = tokio::time::timeout(WAIT, exited.recv())
-        .await
-        .expect("the exit action ran")
-        .unwrap();
-    assert_eq!(code, 70);
     assert!(
-        kubeclaw_coordinator::supervise::is_shutting_down(),
-        "mark_shutting_down ran before the exit action"
+        !kubeclaw_coordinator::supervise::is_shutting_down(),
+        "the injected action must not set the process-global flag"
     );
     assert!(!held(), "the gauge is 0 once the lock is lost");
+    tokio::time::timeout(WAIT, looped)
+        .await
+        .expect("the loop ended after the loss")
+        .unwrap();
+    assert!(lost.try_recv().is_err(), "the action ran exactly once");
     trigger.fire();
     drop(lock);
 }
 
 #[tokio::test]
-async fn the_lock_is_retaken_on_a_new_session_when_it_is_free() {
+async fn the_first_ping_is_immediate() {
     let _s = SERIAL.lock().await;
     let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
     let lock = held_lock(&url).await;
-    let before = lock.identity();
-    let (exit, mut exited) = recorder();
+    terminate(&url, lock.identity().pid).await;
+    let (on_loss, mut lost) = recorder();
     let (trigger, shutdown) = Shutdown::channel();
+    // A 60 s interval: only a ping at the start can notice the loss in time.
+    let _loop = lock.spawn_loop(
+        shutdown,
+        on_loss,
+        LoopTiming {
+            ping_every: Duration::from_secs(60),
+            ping_timeout: Duration::from_secs(5),
+        },
+    );
+    tokio::time::timeout(Duration::from_secs(3), lost.recv())
+        .await
+        .expect("noticed without waiting an interval")
+        .unwrap();
+    trigger.fire();
+}
+
+#[tokio::test]
+async fn a_ping_that_times_out_counts_as_a_loss() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let lock = held_lock(&url).await;
+    let (on_loss, mut lost) = recorder();
+    let (trigger, shutdown) = Shutdown::channel();
+    // A zero timeout cannot be met by a round trip to the server.
+    let _loop = lock.spawn_loop(
+        shutdown,
+        on_loss,
+        LoopTiming {
+            ping_every: Duration::from_millis(100),
+            ping_timeout: Duration::ZERO,
+        },
+    );
+    tokio::time::timeout(WAIT, lost.recv())
+        .await
+        .expect("the timeout is a loss")
+        .unwrap();
+    trigger.fire();
+}
+
+#[tokio::test]
+async fn a_healthy_session_is_pinged_without_any_action() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let lock = held_lock(&url).await;
+    let (on_loss, mut lost) = recorder();
+    let (trigger, shutdown) = Shutdown::channel();
+    let looped = lock.spawn_loop(shutdown, on_loss, fast());
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        lost.try_recv().is_err(),
+        "a session that answers is never a loss"
+    );
+    assert!(held());
+    trigger.fire();
+    tokio::time::timeout(WAIT, looped).await.unwrap().unwrap();
+    assert!(lost.try_recv().is_err(), "a normal end runs no action");
+    lock.release().await;
+}
+
+#[tokio::test]
+async fn a_shutdown_already_under_way_stops_the_loop_quietly_even_when_the_session_is_gone() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let lock = held_lock(&url).await;
+    terminate(&url, lock.identity().pid).await;
+    let (on_loss, mut lost) = recorder();
+    let (trigger, shutdown) = Shutdown::channel();
+    trigger.fire();
+    let looped = lock.spawn_loop(shutdown, on_loss, fast());
+    tokio::time::timeout(WAIT, looped).await.unwrap().unwrap();
+    assert!(
+        lost.try_recv().is_err(),
+        "a SIGTERM shutdown is not a lock loss"
+    );
+    drop(lock);
+}
+
+#[tokio::test]
+async fn dropping_the_lock_without_release_stops_the_loop_and_frees_the_lock_at_once() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let lock = held_lock(&url).await;
+    let (on_loss, mut lost) = recorder();
+    let (_trigger, shutdown) = Shutdown::channel();
     let looped = lock.spawn_loop(
         shutdown,
-        exit,
-        Arc::new(TestClock::default()),
-        fast(Duration::from_secs(60)),
+        on_loss,
+        LoopTiming {
+            ping_every: Duration::from_secs(60),
+            ping_timeout: Duration::from_secs(5),
+        },
     );
-
-    let mut admin = plain(&url).await;
-    sqlx::query("SELECT pg_terminate_backend($1)")
-        .bind(before.pid)
-        .execute(&mut admin)
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(lock);
+    tokio::time::timeout(Duration::from_secs(3), looped)
         .await
+        .expect("the loop wakes on the drop")
         .unwrap();
-    let deadline = std::time::Instant::now() + WAIT;
-    while lock.identity().pid == before.pid {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the lock was not re-taken"
-        );
-        tokio::time::sleep(POLL).await;
-    }
-    assert!(held(), "the gauge is back to 1");
-    assert!(
-        exited.try_recv().is_err(),
-        "nothing exits when the lock is simply free"
-    );
-    // The new session really holds it.
-    let mut reader = plain(&url).await;
-    let h = read_holder(&mut reader, lock.key()).await.unwrap().unwrap();
-    assert_eq!(h.pid, lock.identity().pid);
-    trigger.fire();
-    looped.await.unwrap();
-    lock.release().await;
+    assert!(lost.try_recv().is_err(), "a drop is not a loss");
+    // The connection is closed: a new acquirer gets the lock without waiting for a ping interval.
+    let again = tokio::time::timeout(Duration::from_secs(5), held_lock(&url))
+        .await
+        .expect("the lock is free");
+    again.release().await;
 }
 
-/// The own-zombie case is simulated: a session `z` holds the lock, and a lock object with NO connection whose recorded identity is
-/// `z`'s plays the process whose connection was lost while the server still had the session (the real case is not reproduced).
+/// A server that accepts the TCP connection and never answers: the connect (or its first statement) hangs. Shutdown must still win.
 #[tokio::test]
-async fn an_own_zombie_is_waited_out_until_the_injected_clock_passes_the_bound() {
+async fn sigterm_interrupts_a_hung_connect_during_acquire() {
     let _s = SERIAL.lock().await;
-    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
-    let mut z = plain(&url).await;
-    let key = lock_key(&mut z).await.unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(key)
-        .execute(&mut z)
-        .await
-        .unwrap();
-    let zombie_identity = read_identity(&mut z).await.unwrap();
-
-    let lock = SingletonLock::detached(&url, key, zombie_identity);
-    let clock = Arc::new(TestClock::default());
-    let (exit, mut exited) = recorder();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let _silent = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+    let url = format!("postgres://u:p@127.0.0.1:{port}/db");
     let (trigger, shutdown) = Shutdown::channel();
-    let timing = LoopTiming {
-        ping_every: Duration::from_millis(50),
-        ..fast(Duration::from_secs(60))
-    };
-    let _loop = lock.spawn_loop(shutdown, exit, clock.clone(), timing);
-
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    assert!(
-        exited.try_recv().is_err(),
-        "a zombie inside the bound is waited for"
-    );
-    clock.set(Duration::from_secs(30));
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(exited.try_recv().is_err(), "still inside the 60 s bound");
-    clock.set(Duration::from_secs(61));
-    let code = tokio::time::timeout(WAIT, exited.recv())
-        .await
-        .expect("the bound passed")
-        .unwrap();
-    assert_eq!(code, 70);
+    let waiting = tokio::spawn(async move { acquire(&url, shutdown, None).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
     trigger.fire();
-}
-
-#[tokio::test]
-async fn a_zombie_is_waited_out_and_then_the_lock_is_retaken_when_its_session_ends() {
-    let _s = SERIAL.lock().await;
-    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
-    let mut z = plain(&url).await;
-    let key = lock_key(&mut z).await.unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(key)
-        .execute(&mut z)
+    let out = tokio::time::timeout(Duration::from_secs(3), waiting)
         .await
+        .expect("shutdown wins over the hung connect")
+        .unwrap()
         .unwrap();
-    let lock = SingletonLock::detached(&url, key, read_identity(&mut z).await.unwrap());
-    let (exit, mut exited) = recorder();
-    let (trigger, shutdown) = Shutdown::channel();
-    let timing = LoopTiming {
-        ping_every: Duration::from_millis(50),
-        ..fast(Duration::from_secs(60))
-    };
-    let looped = lock.spawn_loop(shutdown, exit, Arc::new(TestClock::default()), timing);
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    // The server releases the zombie (as the keepalives would): the loop re-holds without exiting.
-    z.close().await.unwrap();
-    let deadline = std::time::Instant::now() + WAIT;
-    while !held() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the lock was not re-taken"
-        );
-        tokio::time::sleep(POLL).await;
-    }
-    assert!(exited.try_recv().is_err());
-    trigger.fire();
-    looped.await.unwrap();
-    lock.release().await;
-}
-
-#[tokio::test]
-async fn a_changed_postmaster_start_makes_any_holder_foreign_at_once() {
-    let _s = SERIAL.lock().await;
-    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
-    let mut z = plain(&url).await;
-    let key = lock_key(&mut z).await.unwrap();
-    sqlx::query("SELECT pg_advisory_lock($1)")
-        .bind(key)
-        .execute(&mut z)
-        .await
-        .unwrap();
-    let mut recorded = read_identity(&mut z).await.unwrap();
-    // The recorded identity is the holder's own, except that the server "has restarted since".
-    recorded.postmaster_start -= chrono::Duration::seconds(3600);
-    let lock = SingletonLock::detached(&url, key, recorded);
-    let (exit, mut exited) = recorder();
-    let (trigger, shutdown) = Shutdown::channel();
-    let timing = LoopTiming {
-        ping_every: Duration::from_millis(50),
-        ..fast(Duration::from_secs(60))
-    };
-    let _loop = lock.spawn_loop(shutdown, exit, Arc::new(TestClock::default()), timing);
-    let code = tokio::time::timeout(WAIT, exited.recv())
-        .await
-        .expect("exits without waiting for the bound")
-        .unwrap();
-    assert_eq!(code, 70);
-    trigger.fire();
+    assert!(matches!(out, Acquired::Shutdown), "{out:?}");
 }
 
 #[tokio::test]

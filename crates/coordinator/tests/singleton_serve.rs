@@ -93,12 +93,27 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     .unwrap_err();
     assert!(err.to_string().contains("timed out"), "{err:#}");
 
+    assert!(
+        kubeclaw_coordinator::supervise::LoopHealth::global()
+            .ended()
+            .is_empty(),
+        "no loop ended while serving"
+    );
+
     trigger.fire();
     tokio::time::timeout(WAIT, server)
         .await
         .expect("serve returned")
         .unwrap()
         .unwrap();
+
+    // A full-serve shutdown leaves the loop registry clean: every loop ended on the signal (or announced it), none counts as a crash,
+    // so `/healthz` stays 200 through the drain. (This binary holds the one `serve` of its process.)
+    assert_eq!(
+        kubeclaw_coordinator::supervise::LoopHealth::global().ended(),
+        Vec::<&'static str>::new(),
+        "a graceful shutdown ends no loop outside shutdown"
+    );
 
     // Released: the next coordinator gets it at once (a bound far below the 2 s default poll proves the first try succeeds).
     assert!(!held());

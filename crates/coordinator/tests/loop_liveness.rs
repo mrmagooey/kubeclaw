@@ -80,3 +80,69 @@ async fn registering_the_name_again_restores_health() {
     });
     assert_eq!(probe(health).await.0, 200);
 }
+
+/// GETs `/healthz` from `app` (a real router, served as in production).
+async fn probe_router(app: axum::Router) -> (u16, String) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let r = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .get(format!("http://{addr}/healthz"))
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.text().await.unwrap())
+}
+
+const DEAD_BODY: &str = r#"{"status":"loop_ended","loops":["x"]}"#;
+
+/// The 503 through the REAL blob router and the REAL admin router (not just `healthz_router`), each with an injected health view.
+#[tokio::test]
+async fn the_real_blob_and_admin_routers_answer_503_when_a_loop_ended() {
+    use kubeclaw_broker::{Catalog, KeyRing};
+    use kubeclaw_coordinator::blob::{router as blob_router, BlobState};
+    use kubeclaw_coordinator::turn::control::TurnControl;
+    use kubeclaw_coordinator::{admin_router, AdminState, ConnectionRegistry, LocalAuthenticator};
+    use kubeclaw_policy::SqlPolicyEngine;
+    use std::sync::Arc;
+
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+
+    let blob = blob_router(Arc::new(
+        BlobState::new(pool.clone()).with_loop_health(LoopHealth::fixed(vec!["x"])),
+    ));
+    let (status, body) = probe_router(blob).await;
+    assert_eq!(status, 503, "blob listener");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::from_str::<serde_json::Value>(DEAD_BODY).unwrap()
+    );
+
+    let admin = |health: LoopHealth| {
+        admin_router(Arc::new(
+            AdminState::new(
+                Arc::new(LocalAuthenticator::new(pool.clone())),
+                Arc::new(SqlPolicyEngine::new(pool.clone())),
+                pool.clone(),
+                Arc::new(Catalog { entries: vec![] }),
+                Arc::new(ConnectionRegistry::new()),
+                KeyRing::generate("k1"),
+                Arc::new(TurnControl::new(std::time::Duration::from_secs(60))),
+                kubeclaw_coordinator::admin::ChannelVerifiers::all_for_tests(),
+                kubeclaw_coordinator::admin::AgentLimits::default_for_tests(),
+            )
+            .with_loop_health(health),
+        ))
+    };
+    let (status, body) = probe_router(admin(LoopHealth::fixed(vec!["x"]))).await;
+    assert_eq!(status, 503, "admin listener");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&body).unwrap(),
+        serde_json::from_str::<serde_json::Value>(DEAD_BODY).unwrap()
+    );
+    // Control: a clean view answers 200 on the same real router.
+    assert_eq!(probe_router(admin(LoopHealth::fixed(vec![]))).await.0, 200);
+}

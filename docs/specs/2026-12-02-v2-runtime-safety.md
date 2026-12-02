@@ -34,7 +34,7 @@ patterns; YAGNI. Findings (facts verified in the tree on this branch):
 - **F-compaction.** Turn compaction (`turn/mod.rs` `compact`, `:3882-3907`) records usage inline; a turn cancelled or past its deadline mid-stream
   records nothing and counts nothing unmeasured. The other three `complete_metered` call sites use `usage::RecordOnDrop`.
 - **F-blob.** `store::attachment::sweep_orphaned_blobs` (`attachment.rs:471`) is one unbounded `DELETE` with no lock or statement timeout, run by
-  the hourly retention `blob` class (`retention.rs:335`) AND inline on every blob upload (`blob.rs:477`).
+  the hourly retention `blob` class (`retention.rs:335`) AND inline on every blob upload (`blob.rs:477`). (Review fix: the upload path no longer sweeps.)
 
 ## Scope
 
@@ -52,10 +52,10 @@ multi-replica coordination (still one replica, now enforced).
 | # | Question | Chosen | Why | Log |
 |---|---|---|---|---|
 | S1 | How to enforce one coordinator | A session-level Postgres advisory lock held for the process lifetime (`pg_try_advisory_lock(hashtextextended('kubeclaw-coordinator-singleton', 0))`), and the claim-all startup recovery and `sweep_on_start` stay as they are | One lock makes every "foreign rows are dead" assumption true at once without touching each write; honouring leases would still allow two live processes after 60 s; fencing is large; a `Lease` object needs RBAC and the DB is the shared truth anyway | D1 |
-| S2 | Lock connection and wait | A dedicated connection outside the pool, taken before migrations in `open_database`; server-side keepalives; poll 2 s, WARN every 30 s, never time out, SIGTERM-aware (exit 0) | A waiting newer pod must not migrate under a live coordinator; the pool is not reduced; a crash or node loss releases within seconds | D2' |
+| S2 | Lock connection and wait | A dedicated connection outside the pool, taken before migrations in `open_database`; server-side keepalives; every statement bounded by 5 s (a timeout is an error: the connection is dropped and the attempt repeats on the poll); poll 2 s, WARN every 30 s, never time out, SIGTERM-aware at any point of the wait (exit 0) | A waiting newer pod must not migrate under a live coordinator; the pool is not reduced; a crash or node loss releases within seconds | D2' |
 | S3 | Release | Explicit unlock and close LAST in `serve`, after loops, `shutdown_agents` and `release_leases`; a drop without unlock closes the connection | A successor must not claim while this process still writes | D2' |
-| S4 | Lock lost at runtime | Conditional loop `singleton_lock`: ping every 10 s; reconnect; re-acquire; our own zombie session is waited out (<= 60 s), any foreign holder or an unproven zombie exits 70 at once, no drain | A DB restart drops every session lock; whoever re-locks first is the singleton; the loser must stop writing | D3'', D8'' |
-| S5 | Test isolation | `CoordinatorConfig.singleton_lock: bool` (default true, no env var); lock functions take an explicit wait bound; an injectable exit action | Tests must fail instead of hang or kill the test process | D4', D14 |
+| S4 | Lock lost at runtime | Conditional loop `singleton_lock`: ping at once, then every 3 s (5 s timeout); ANY loss of the session (ping error, ping timeout, a database restart) marks shutdown and exits 70 at once, no drain, no reconnect | A lock re-taken on a new session cannot rule out that another coordinator held it in between, claimed every turn and cancelled approvals; restarts are cheap because durable turns resume | D3'', D8'' |
+| S5 | Test isolation | `CoordinatorConfig.singleton_lock: bool` (default true, no env var); lock functions take an explicit wait bound; an injectable loss action (production: `mark_shutting_down` then `exit(70)`; tests record the call and leave the process-global flag alone) | Tests must fail instead of hang or kill the test process | D4', D14 |
 | S6 | Queued inbound on SIGTERM | Leave the row `queued` with its key and send no End, only when `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` > 120 and the row's age <= max age - 120 s; else the old release + `turn_error` path | Makes the queue survive a planned rollout through the tested crash path; the margin covers the successor's start | D5'' |
 | S7 | Non-inbound queued waiters | Unchanged; documented | YAGNI; their owners recover them | D6 |
 | S8 | Drain-window End | Leave a completed row `running` (no `end_routed_at`) only when shutting down, non-`acks`, End only `Buffered`, `max_resumes > 0`, `resume_count < max_resumes` and within resume max age - 120 s; else today's behaviour | The next process's TR state-2 resend sends the End; bounded by `resume_count` | D7'' |
@@ -81,7 +81,7 @@ states this, as for the agent-run API start lock `store::agent_run::lock_api_sta
 
 **Keepalives.** On the session: `SET tcp_keepalives_idle = 10`, `SET tcp_keepalives_interval = 5`, `SET tcp_keepalives_count = 3` (any user may
 set them); a dead peer's session, and its lock, is gone within ~25 s (same node: the socket resets at once). Client side: TCP keepalive on the
-socket where sqlx exposes it (implementer checks the pinned version; if not, the server-side setting is the contract and the 10 s ping covers us).
+socket where sqlx exposes it (implementer checks the pinned version; if not, the server-side setting is the contract and the 3 s ping covers us).
 
 **API.**
 ```rust
@@ -90,10 +90,12 @@ pub struct LockIdentity { pid: i32, backend_start: Option<DateTime<Utc>>, postma
 pub async fn acquire(url: &str, shutdown: Shutdown, wait: Option<Duration>) -> anyhow::Result<Acquired>; // Acquired::{Held(SingletonLock), Shutdown}
 impl SingletonLock {
     pub async fn release(self);                       // pg_advisory_unlock, then close
-    pub fn spawn_loop(&self, exit: LockLossExit) -> JoinHandle<()>;  // supervise::spawn_loop("singleton_lock", ..)
+    pub fn spawn_loop(&self, shutdown: Shutdown, on_loss: LockLossAction, timing: LoopTiming) -> JoinHandle<()>;  // supervise::spawn_loop("singleton_lock", ..)
 }
 ```
 `wait` is `None` in production (never times out) and `Some(..)` in tests: exceeding it returns an error, so a mistaken test fails instead of hanging.
+
+**Timeouts.** Every statement on the dedicated connection (and the connect) runs under `tokio::time::timeout` (5 s; connect 10 s). A timeout counts as an error: in `acquire` the connection is dropped and the attempt repeats on the 2 s poll. `acquire` `select!`s the shutdown signal around the whole connect/`try_lock` future, not just the sleep, so a hung statement cannot hold up SIGTERM. `release` bounds its unlock and close the same way. A `SingletonLock` dropped without `release` also wakes the loop (a `Notify`), which drops the connection at once.
 
 **Wait.** `pg_try_advisory_lock($1)` every 2 s; the first FALSE logs WARN `another coordinator holds the singleton lock; waiting` and it repeats
 every 30 s (the log names the cause). The wait `select!`s on `shutdown.wait()`: SIGTERM while waiting closes the connection and returns
@@ -113,37 +115,21 @@ the loop task ended). An early return from `serve` drops the lock: `Drop` detach
 releases the server-side lock; in-process `serve` tests therefore release it when `serve` returns.
 
 **The loop (S4).** `singleton_lock` is a CONDITIONAL loop: add `"singleton_lock"` to `CONDITIONAL_LOOP_NAMES` (`supervise.rs:45`), spawned from
-`server/loops.rs::spawn_background_loops` when the hook is on (always in production). Every 10 s it runs `SELECT 1` under a 5 s client
-timeout, then `handle.pass(Ok)`; the gauge `kubeclaw_coordinator_singleton_held` is 1. A timeout or error is a connection loss:
+`server/loops.rs::spawn_background_loops` when the hook is on (always in production). It runs `SELECT 1` under a 5 s client timeout AT ONCE when
+it starts and then every 3 s (`ping_every` 3 s, `ping_timeout` 5 s: a lost session is noticed within about 8 s), `handle.pass(Ok)` after each;
+the gauge `kubeclaw_coordinator_singleton_held` is 1. ANY loss of the session (a ping error, a ping timeout, a database restart) is final:
 
-1. Gauge 0; drop the old connection first (its lock, if the server still has the session, is our zombie).
-2. Reconnect every 2 s. Errors connecting (database unreachable) retry WITHOUT bound: nothing can be written through an unreachable database.
-3. After a reconnect run `pg_try_advisory_lock($1)`. TRUE: held again (INFO), save the new identity, gauge 1, resume pinging. An error here is
-   a connection loss (step 2).
-4. FALSE: read the holder with the **zombie test**:
-```sql
-SELECT l.pid, a.backend_start, pg_postmaster_start_time() AS postmaster_start
-FROM pg_locks l LEFT JOIN pg_stat_activity a ON a.pid = l.pid
-WHERE l.locktype = 'advisory' AND l.objsubid = 1 AND l.granted
-  AND l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
-  AND l.classid = (($1::bigint >> 32) & 4294967295)::oid
-  AND l.objid   = ($1::bigint & 4294967295)::oid
-```
-   `$1` is `k`; Postgres stores a bigint key as `classid` = high 32 bits, `objid` = low 32 bits, `objsubid` = 1, and the key is signed, so both
-   halves are masked before the `oid` cast. A holder is **our zombie** only if `postmaster_start` equals the saved value AND the holder's `pid`
-   equals the saved pid AND its `backend_start` equals the saved one (a NULL `backend_start`, which a different role may see, is never equal:
-   foreign). A changed postmaster start (the database restarted) means no session of ours can survive, so any holder is foreign. Zombie: keep
-   retrying every 2 s, bounded by 60 s from the first FALSE (longer than the ~25 s keepalive release). Foreign holder, zombie bound passed, or
-   no holder row visible while `try_lock` still fails twice in a row: lost.
-5. Lost: `tracing::error!("the singleton lock is held by another coordinator; exiting")`, `supervise::mark_shutting_down()` (so S9 does not
-   503 meanwhile), then `(exit)(70)` immediately, with no drain: rows stay as they are and the new holder recovers them; in-memory buffered
-   non-`acks` Ends are lost (as for a crash). Production `exit` is `std::process::exit`.
+1. Right before acting, re-check the shutdown flag. If a normal SIGTERM shutdown (or a release) is already under way, the loop stops quietly with
+   `handle.finish()`: no exit 70.
+2. Otherwise: gauge 0, `tracing::error!("the singleton lock session is lost; marking shutdown and exiting")`, then the loss action, with no drain:
+   rows stay as they are and the successor recovers them; in-memory buffered non-`acks` Ends are lost (as for a crash). Production's action is
+   `supervise::mark_shutting_down()` (so S9 does not 503 meanwhile) followed by `std::process::exit(70)`; the kubelet restarts the pod.
 
-The pid check is advisory: pids are reused and visibility of `pg_stat_activity` depends on the role; the postmaster start and `backend_start`
-make a false "zombie" practically impossible, and a false "foreign" only exits (safe).
+There is NO reconnect, zombie test or holder classification. A lock re-taken on a new session cannot rule out that another coordinator held it
+in between, ran claim-all and cancelled approvals; restarts are cheap now, because durable turns resume.
 
-**Test seam.** `LockLossExit` is `Arc<dyn Fn(i32) + Send + Sync>` and a `Clock` trait (real or injected) drives the 60 s bound; the loop
-takes both from `spawn_loop(exit, clock)` so tests assert the exit action ran and `mark_shutting_down` was called without killing the test.
+**Test seam.** `LockLossAction` is `Arc<dyn Fn() + Send + Sync>`; `spawn_loop(shutdown, on_loss, timing)` takes it (and `LoopTiming`), so tests
+pass a closure that records the call and does NOT touch the process-global shutting-down flag (test binaries are not polluted).
 
 **Config hook.** `CoordinatorConfig.singleton_lock: bool` (`config.rs` next to `startup_claim_all:228`; defaults at `:765` and `:1832`; `Debug`
 at `:382`), documented as a test hook with no environment variable. `serve_with` tests that run two `serve`s against one database set it
@@ -256,29 +242,31 @@ compaction stays. A call that fails to start (`complete_metered(..).await?`) sti
 
 `store::attachment::sweep_orphaned_blobs_batch(pool, limit) -> anyhow::Result<u64>` (`attachment.rs`, beside `sweep_orphaned_blobs`, which stays
 for the existing store tests and is documented as "unbounded; tests and tools only"). It opens `retention::begin_batch` (a `pub(crate)`
-re-export; `lock_timeout` 2 s, `statement_timeout` 60 s, `retention.rs:16`) and runs:
+re-export; `lock_timeout` 2 s, `statement_timeout` 60 s, `retention.rs:16`) and runs TWO statements in it (review fix M1; the same pattern as
+`delete_unreferenced_blobs`, "deletes in a NEW statement so its snapshot sees that commit"):
 
 ```sql
-WITH picked AS MATERIALIZED (
-  SELECT b.channel_instance_id, b.sha256 FROM blob b
-  WHERE b.created_at < now() - interval '1 hour'
-    AND NOT EXISTS (SELECT 1 FROM message_attachment ma WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256)
-    AND {NOT_HELD_BY_TASK_OUTPUT}
-  ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED)
-DELETE FROM blob b USING picked p
+-- 1: pick and LOCK
+SELECT b.channel_instance_id, b.sha256 FROM blob b
+WHERE b.created_at < now() - interval '1 hour'
+  AND NOT EXISTS (SELECT 1 FROM message_attachment ma WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256)
+  AND {NOT_HELD_BY_TASK_OUTPUT}
+ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED
+-- 2: a NEW statement deletes the still-orphaned locked rows
+DELETE FROM blob b USING unnest($1::text[], $2::text[]) AS p(channel_instance_id, sha256)
 WHERE b.channel_instance_id = p.channel_instance_id AND b.sha256 = p.sha256
   AND b.created_at < now() - interval '1 hour'
   AND NOT EXISTS (SELECT 1 FROM message_attachment ma WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256)
   AND {NOT_HELD_BY_TASK_OUTPUT}
 ```
-(the predicate is repeated in the `DELETE`, as `prune_turns_batch` does, so a row bound between pick and delete survives; the `blob` primary key
-columns are verified against `0021_attachments.sql` by the implementer), then commits.
+A bind that committed after the first statement's snapshot but before the lock was taken is invisible to statement 1 (a single statement would
+delete the blob and hit the `message_attachment` foreign key), but statement 2 has a fresh snapshot, so its `NOT EXISTS` sees the reference and
+the blob survives. Then the transaction commits. A row another transaction holds is skipped (`SKIP LOCKED`) and left for a later pass.
 
-- **Retention.** `coordinator/src/retention.rs` `run_class`'s `_ =>` arm (`:330-337`) is replaced by a `"blob"` arm that loops
+- **Retention.** `coordinator/src/retention.rs` `run_class`'s `_ =>` arm (`:330-337`) is replaced by a named `"blob"` arm (unknown classes bail) that loops
   `sweep_orphaned_blobs_batch(pool, BATCH)` like the other classes (`BATCH` 5000, `MAX_BATCHES` 20, `BATCH_PAUSE` 50 ms, `cap_reached`,
   `before_next_batch`, `counted_done`).
-- **Upload.** `blob.rs:477` calls `sweep_orphaned_blobs_batch(&state.pool, 100)` once, best effort (a failure logs the same WARN), before the
-  201.
+- **Upload.** The upload path does NOT sweep (review fix: a sweep on the request path ran deletes in an unauthenticated-adjacent hot path). The retention `blob` class (hourly, batched) is the only sweeper; orphans are eligible only after 1 h anyway.
 
 ## 8. Metrics
 
@@ -303,7 +291,7 @@ gauge row (the derived metric doc test needs it) and an example alert `kubeclaw_
   metric row `kubeclaw_coordinator_singleton_held` in the table at `:4202`; example alert beside `:4293`.
 - `:3462` "of every model call" becomes "of every model call made by the coordinator or through the workload gateway"; `:3529` "Invisible spend"
   bullet adds the broker `anthropic` credential bypass and the registration warning.
-- The retention section: the `blob` class is batched; the upload runs one batch of 100.
+- The retention section: the `blob` class is batched; an upload never sweeps.
 
 `docs/scenario-gaps.md`: `:70` (autonomy: the one-replica limit is enforced; queue and drain-window limits), `:69` (usage: the broker bypass
 limit), `:71` (blob sweep batched), and the phase 1 "loop liveness" item at `:40` (liveness now fails on a dead loop).
@@ -318,8 +306,8 @@ dead loop). New entries in the same "Operator changes" list (behaviour change: a
 
 `docs/PROJECT-STATE.md`:
 - Risk 417 (`:2479`) narrowed: a frozen owner now waits behind the lock; residual: the time between the session's server-side death and this
-  process noticing it (<= ping 10 s + 5 s timeout, about 15 s), during which a successor may hold the lock while this process writes; only
-  after the database itself dropped the session (restart, `pg_terminate_backend`, partition). The pid check is advisory.
+  process noticing it (<= ping 3 s + 5 s timeout, at most about 8 s), during which a successor may hold the lock while this process writes; only
+  after the database itself dropped the session (restart, `pg_terminate_backend`, partition). The Any loss restarts the process (exit 70).
 - Risk 415 (`:2480`) gains the duplicate-End sentence (section 3).
 - Risks 111 (`:1664`), 169 (`:2036`) and 420 (`:2482`): notes that one replica is now enforced by the lock (slots and ordering stay per process).
 - New risks from 441 (the highest existing is 440, `:2512`; `:145` says next is 441): **441** broker access to the LLM credential bypasses the
@@ -331,17 +319,16 @@ dead loop). New entries in the same "Operator changes" list (behaviour change: a
 ## 10. Tests
 
 **Unit** (in the touched crate source): `LoopHealth` 503 body and 200 on an injected set; `ENDED` set, cleared on `register`; the warning
-builder (table: none, one, several, sorted, duplicates); the batch SQL text (limit parameter, both predicates, `SKIP LOCKED`); holder-row
-classification (own, foreign pid, foreign `backend_start`, NULL `backend_start`, changed postmaster start); the zombie 60 s bound with an
-injected clock; the queued-gate arithmetic (max age 0, <= 120 s, exactly at the margin, too old) as a pure function; the drain gate as a pure
+builder (table: none, one, several, sorted, duplicates); the batch SQL text (limit parameter, both predicates, `SKIP LOCKED`); the key-half
+masking of the lock key; the queued-gate arithmetic (max age 0, <= 120 s, exactly at the margin, too old) as a pure function; the drain gate as a pure
 function (each of its six conditions false in turn); config default `singleton_lock == true`.
 
 **Integration (database)**:
 - `crates/coordinator/tests/singleton_lock.rs` (new): a second acquirer blocks (bounded wait errors) and succeeds after the first `release`;
-  after a plain connection close; SIGTERM while waiting returns `Shutdown`; the holder read for a lock held by a second connection with a
-  NEGATIVE key; runtime loss with another holder (kill our backend via `pg_terminate_backend`, a second connection takes the lock) ends in the
-  injected exit with 70 and `mark_shutting_down`; the own-zombie case is only classified (not reproduced: stated); re-acquire when the lock is
-  free; the gauge values.
+  after a plain connection close and after a drop without release; SIGTERM while waiting returns `Shutdown` promptly (< 3 s); runtime loss
+  (`pg_terminate_backend` on our backend) fires the injected loss action without touching the process-global flag; a hung ping (a SIGSTOPped or
+  firewalled session is emulated with a statement that outlasts the timeout) counts as a loss; a SIGTERM already under way ends the loop quietly;
+  the first ping is immediate; the gauge values.
 - `durable_turns.rs:528` `a_queued_message_ended_by_shutdown_is_released_and_its_key_freed` and `channel_service.rs:3401`
   `a_queued_message_ended_by_shutdown_releases_its_recorded_key` are rewritten: the row stays `queued`, the key stays, no End, the running turn
   is `Running`, then a second process (`Recovery` with `with_resume`, as `turn_recovery.rs:507`) runs the message under its original turn id.
@@ -354,7 +341,7 @@ function (each of its six conditions false in turn); config default `singleton_l
 - Compaction cancelled mid-stream (a `FakeLlm` stream that emits `Usage` then pends; the turn is aborted) records a `compaction` ledger row or
   counts unmeasured.
 - Blob batch: respects `limit`, the age, the `message_attachment` and task-output predicates, `SKIP LOCKED` against a concurrent holder
-  (`crates/store/tests/attachment.rs`, `task_output.rs`); the retention loop empties more than one batch; the upload path deletes at most 100.
+  (`crates/store/tests/attachment.rs`, `task_output.rs`); the retention loop empties more than one batch; an upload deletes nothing (`blob_robustness.rs`); the M1 race (a bind committed between the lock and the delete) keeps the blob with no FK error.
 - Registration warnings: tool PUT and capability PUT responses carry the warning for `anthropic` and a configured gateway upstream id, none
   otherwise, and the INFO line is logged (`common` log capture).
 
@@ -371,7 +358,7 @@ function (each of its six conditions false in turn); config default `singleton_l
 
 ## 11. Residual risks (PROJECT-STATE 441-444, with the narrowed 417 and the 415 sentence)
 
-- Frozen or zombie owner: up to ~15 s of writes beside a successor after the database dropped the session (417).
+- Frozen or zombie owner: at most about 8 s of writes beside a successor after the database dropped the session (417).
 - A successor more than ~120 s after SIGTERM expires a left-queued message (the user resends); a recovered turn's non-`acks` End is buffered in
   memory and lost by a second restart (443, 444).
 - The singleton lock does not make slots and ordering multi-replica (111, 169, 420 notes).
