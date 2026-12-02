@@ -41,8 +41,9 @@ pub const LOOP_NAMES: &[&str] = &[
     "turn_recovery",
 ];
 
-/// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled).
-pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper"];
+/// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
+/// `singleton_lock` (the singleton lock hook, on in production).
+pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper", "singleton_lock"];
 
 /// The outcome of one pass of a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

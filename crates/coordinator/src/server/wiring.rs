@@ -37,6 +37,8 @@ pub struct Base {
     pub params: StartupParams,
     pub pool: PgPool,
     pub readiness: crate::readiness::Readiness,
+    /// The singleton lock `open_database` took (carried to the end of `serve`).
+    pub singleton: Option<crate::singleton::SingletonLock>,
     pub catalog: Catalog,
     pub keyring: KeyRing,
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
@@ -55,6 +57,8 @@ pub struct Wiring {
     pub listener_tls: Option<crate::net::ListenerTls>,
     pub pool: PgPool,
     pub readiness: crate::readiness::Readiness,
+    /// Released LAST by `serve`; dropping it without that closes its connection.
+    pub singleton: Option<crate::singleton::SingletonLock>,
     pub keyring: KeyRing,
     pub registry: Arc<ConnectionRegistry>,
     pub sink: Arc<RegistryOutboundSink>,
@@ -99,6 +103,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         params,
         pool,
         readiness,
+        singleton,
         catalog,
         keyring,
         egress_profiles,
@@ -578,6 +583,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         listener_tls,
         pool,
         readiness,
+        singleton,
         keyring,
         registry,
         sink,

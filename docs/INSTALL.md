@@ -4200,6 +4200,7 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_loop_passes_total{loop,result}` | counter | passes of a background loop; `result` `ok`, `failed` or `panicked` (see "Background loops") |
 | `kubeclaw_loop_last_success_timestamp_seconds{loop}` | gauge | Unix time of the last successful pass of a loop, 0 before the first |
 | `kubeclaw_loop_running{loop}` | gauge | 1 while a loop's task is alive, 0 once it has ended |
+| `kubeclaw_coordinator_singleton_held` | gauge | 1 while this coordinator holds the Postgres singleton lock, 0 otherwise (alert on `== 0`) |
 | `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
 | `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
 | `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |

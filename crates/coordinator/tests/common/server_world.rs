@@ -90,6 +90,7 @@ pub async fn wiring_with_llm(
             readiness: kubeclaw_coordinator::readiness::Readiness::new(
                 kubeclaw_coordinator::readiness::CHECK_INTERVAL,
             ),
+            singleton: None,
             catalog,
             keyring: KeyRing::generate("k1"),
             egress_profiles: Arc::new(kubeclaw_coordinator::egress::EgressProfiles::default()),
