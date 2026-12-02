@@ -17,7 +17,7 @@ use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::task::delivery::DeliveryOutcome;
 use kubeclaw_coordinator::task::tools::JoinTasksBuiltin;
 use kubeclaw_coordinator::task::{agent_pass, task_tick_and_wait};
-use kubeclaw_coordinator::turn::agent::api::{api_run_id, ApiRefusal, ApiRunStarter, ApiStartOutcome, ApiStartRequest};
+use kubeclaw_coordinator::turn::agent::api::{api_run_id, lost_cap_refusal, ApiRefusal, ApiRunStarter, ApiStartOutcome, ApiStartRequest};
 use kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher;
 use kubeclaw_coordinator::turn::agent::{run_metrics, validate_api_start, ApiStart};
 use kubeclaw_coordinator::turn::control::{AgentRunLimits, TurnControl};
@@ -248,6 +248,36 @@ async fn deny_rows(pool: &PgPool, resource: &str) -> i64 {
         .unwrap()
 }
 
+/// `n` running tasks of any source for the user (the shared 20-per-user cap counts them).
+async fn fill_running_tasks(w: &W, n: usize) {
+    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (channel_instance_id, conversation_ref) VALUES ('kubeclaw-api', 'filler') RETURNING id").fetch_one(&w.pool).await.unwrap();
+    for i in 0..n {
+        let created = store_task::create_task(
+            &w.pool,
+            &store_task::NewTask {
+                chain_depth: 0,
+                source: "capability",
+                id: None,
+                global_cap: None,
+                capability: "cap",
+                external_id: &format!("filler-{i}"),
+                principal: w.ann,
+                channel_instance: "kubeclaw-api",
+                conversation_ref: "filler",
+                conversation_id: conv,
+                origin_turn_id: "t",
+                description: "d",
+                deadline_seconds: 3600,
+                refuse: None,
+                origin_tool: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(created, store_task::CreateOutcome::Created(_)), "{created:?}");
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ start and finish
 
 #[tokio::test]
@@ -306,6 +336,9 @@ async fn a_start_creates_the_rows_runs_to_completion_and_is_never_delivered() {
     assert_eq!(count(&w.pool, "SELECT count(*) FROM hook_notice").await, 0);
     // The result stays readable after the delivery branch.
     assert!(store_task::api_result_text(&w.pool, id).await.unwrap().unwrap().contains("REPORT"));
+    // The delivery branch wrote the run's preview from the stored report, header line dropped.
+    let preview: String = sqlx::query_scalar("SELECT result_preview FROM agent_run WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(preview, "REPORT: found it");
     // A second tick has nothing to do for it.
     assert!(tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps)).await.unwrap().is_empty());
 }
@@ -430,8 +463,7 @@ async fn concurrent_starts_with_one_key_make_one_run() {
         match o {
             ApiStartOutcome::Started(_) => started += 1,
             ApiStartOutcome::Replayed(r) => assert_eq!(r.row.id, api_run_id(w.ann.0, "race", "general")),
-            ApiStartOutcome::Refused(ApiRefusal::RequestInProgress) => {}
-            other => panic!("unexpected outcome {other:?}"),
+            other => panic!("unexpected outcome {other:?}: the start lock serializes same-key starts, so the others replay"),
         }
     }
     assert_eq!(started, 1, "exactly one start wins");
@@ -491,32 +523,7 @@ async fn the_per_user_and_global_task_caps_refuse_without_a_task_row() {
     let _s = SERIAL.lock().await;
     // 20 running tasks of any source for the user.
     let w = world(vec![]).await;
-    let conv: Uuid = sqlx::query_scalar("INSERT INTO conversation (channel_instance_id, conversation_ref) VALUES ('kubeclaw-api', 'filler') RETURNING id").fetch_one(&w.pool).await.unwrap();
-    for i in 0..20 {
-        let created = store_task::create_task(
-            &w.pool,
-            &store_task::NewTask {
-                chain_depth: 0,
-                source: "capability",
-                id: None,
-                global_cap: None,
-                capability: "cap",
-                external_id: &format!("filler-{i}"),
-                principal: w.ann,
-                channel_instance: "kubeclaw-api",
-                conversation_ref: "filler",
-                conversation_id: conv,
-                origin_turn_id: "t",
-                description: "d",
-                deadline_seconds: 3600,
-                refuse: None,
-                origin_tool: None,
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(created, store_task::CreateOutcome::Created(_)), "{created:?}");
-    }
+    fill_running_tasks(&w, 20).await;
     let before = (tasks(&w.pool).await, conversations(&w.pool).await);
     let r = refusal_of(start(&w, Some("k"), "t").await);
     assert_eq!((r.status(), r.code(), r.text().as_str()), (429, "capacity_reached", "too many running background tasks (limit 20)"));
@@ -600,12 +607,10 @@ async fn an_existing_conversation_survives_a_failed_start() {
     assert_eq!(conversations(&w.pool).await, 1, "the pre-existing conversation is untouched");
 }
 
-#[tokio::test]
-async fn the_loser_of_a_task_race_never_deletes_the_winners_conversation() {
-    let _s = SERIAL.lock().await;
-    // The winner has created the conversation and the task but not yet its run row: the loser's `create_task` is `Existing`.
-    let w = world(vec![]).await;
-    let id = api_run_id(w.ann.0, "race", "general");
+/// A task `agent:<id>` with its conversation and no run row: what a start whose process died between `create_task` and the run insert
+/// leaves behind. Returns `(id, conversation)`.
+async fn dead_start(w: &W, key: &str) -> (Uuid, Uuid) {
+    let id = api_run_id(w.ann.0, key, "general");
     let reference = format!("run:{id}");
     let conv = match kubeclaw_store::conversation::create_api_conversation(&w.pool, "kubeclaw-api", &reference, w.ann.0).await.unwrap() {
         kubeclaw_store::conversation::ApiConversation::Created(c) => c,
@@ -625,7 +630,7 @@ async fn the_loser_of_a_task_race_never_deletes_the_winners_conversation() {
             conversation_ref: &reference,
             conversation_id: conv,
             origin_turn_id: &format!("api:{id}"),
-            description: "winner",
+            description: "dead start",
             deadline_seconds: 3600,
             refuse: None,
             origin_tool: Some("kubeclaw/start_agent"),
@@ -633,47 +638,244 @@ async fn the_loser_of_a_task_race_never_deletes_the_winners_conversation() {
     )
     .await
     .unwrap();
+    (id, conv)
+}
+
+#[tokio::test]
+async fn a_burned_key_whose_task_still_runs_with_no_run_is_cancelled_as_the_api() {
+    let _s = SERIAL.lock().await;
+    // The start lock serializes this user's starts, so a task that runs with no run row cannot belong to a start in flight: its process
+    // died mid-start. The key is burned (409) and the dead task is cancelled so it holds no running-task slot to its deadline.
+    let w = world(vec![]).await;
+    let (id, conv) = dead_start(&w, "dead").await;
     let conflict_before = run_metrics::api_runs_total("conflict");
-    let r = refusal_of(start(&w, Some("race"), "t").await);
-    assert_eq!((r.status(), r.code(), r.text().as_str()), (409, "request_in_progress", "a request with this Idempotency-Key is still starting; retry"));
+    let r = refusal_of(start(&w, Some("dead"), "t").await);
+    assert_eq!((r.status(), r.code()), (409, "idempotency_key_used"));
     assert_eq!(run_metrics::api_runs_total("conflict") - conflict_before, 1);
-    let still: i64 = sqlx::query_scalar("SELECT count(*) FROM conversation WHERE id = $1").bind(conv).fetch_one(&w.pool).await.unwrap();
-    assert_eq!(still, 1, "the winner's conversation row itself is untouched");
-    assert_eq!(conversations(&w.pool).await, 1, "the winner's conversation is still there");
-    assert_eq!(tasks(&w.pool).await, 1);
-    // Twin: once the winner's run row exists, the loser's retry resolves to it.
-    agent_run::insert(
-        &w.pool,
-        &agent_run::NewRun {
-            id: Some(id),
-            profile: "general".into(),
-            mode: "background".into(),
-            principal: w.ann.0,
-            conversation_id: conv,
-            channel_instance_id: "kubeclaw-api".into(),
-            conversation_ref: reference,
-            parent_turn_id: format!("api:{id}"),
-            parent_tool_use_id: String::new(),
-            task_id: Some(id),
-            status: kubeclaw_store::agent_run::RunStatus::Pending,
-            profile_snapshot: json!({}),
-            effective_tools: json!([]),
-            model: None,
-            task_text: "winner".into(),
-            chain_depth: 0,
-            attachments: vec![],
-            started_by: agent_run::StartedBy::Api,
-            started_via: None,
-            approval_reachable: false,
-            run_depth: 0,
-            parent_run_id: None,
-        },
-        w.deps.background.instance_id(),
-        w.deps.background.agent_lease(),
+    let (status, by): (String, Option<String>) = sqlx::query_as("SELECT status, cancelled_by FROM task WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!((status.as_str(), by), ("cancelled", Some(format!("api:{}", w.ann.0))));
+    assert_eq!(run_rows(&w.pool).await, 0);
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM conversation WHERE id = '{conv}'")).await, 1, "nothing here removes the conversation");
+    // The key stays burned (a second answer is the same 409, nothing more to cancel); a new key starts.
+    assert_eq!(refusal_of(start(&w, Some("dead"), "t").await).code(), "idempotency_key_used");
+    assert!(matches!(start(&w, Some("fresh"), "t").await, ApiStartOutcome::Started(_)), "twin: a new key starts");
+}
+
+#[tokio::test]
+async fn a_dead_task_of_another_user_is_not_cancelled_by_a_burned_key_answer() {
+    let _s = SERIAL.lock().await;
+    // The id includes the principal, so another user's task cannot carry this user's id; a task of the right id owned by someone else
+    // (forged here) is refused as a burned key and left alone.
+    let w = world(vec![]).await;
+    let bob = insert_user(&w.pool, "bob").await;
+    let (id, _) = dead_start(&w, "x").await;
+    sqlx::query("UPDATE task SET principal = $2 WHERE id = $1").bind(id).bind(bob.0).execute(&w.pool).await.unwrap();
+    assert_eq!(refusal_of(start(&w, Some("x"), "t").await).code(), "idempotency_key_used");
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM task WHERE id = '{id}' AND status = 'running'")).await, 1);
+}
+
+#[tokio::test]
+async fn concurrent_keyless_starts_respect_the_api_cap_exactly() {
+    let _s = SERIAL.lock().await;
+    let limits = AgentRunLimits { api_max_per_principal: 2, ..AgentRunLimits::default() };
+    let w = world_with(vec![], limits, FULL).await;
+    let outcomes = futures::future::join_all((0..10).map(|_| start(&w, None, "t"))).await;
+    let (mut started, mut capped) = (0, 0);
+    for o in outcomes {
+        match o {
+            ApiStartOutcome::Started(_) => started += 1,
+            ApiStartOutcome::Refused(r) => {
+                assert_eq!((r.status(), r.code()), (429, "too_many_runs"));
+                capped += 1;
+            }
+            other => panic!("unexpected outcome {other:?}"),
+        }
+    }
+    assert_eq!((started, capped), (2, 8), "the start lock makes the cap exact");
+    assert_eq!((tasks(&w.pool).await, conversations(&w.pool).await, run_rows(&w.pool).await), (2, 2, 2));
+}
+
+#[tokio::test]
+async fn a_start_that_cannot_get_the_lock_in_time_is_request_in_progress_and_writes_nothing() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    // Another holder of this user's start lock (a slow start): the wait is bounded and the answer is the retryable 409.
+    let held = agent_run::lock_api_start(&w.pool, w.ann.0, Duration::from_secs(1)).await.unwrap().expect("the lock is free");
+    // Another user's start is not blocked by it.
+    let bob = insert_user(&w.pool, "bob").await;
+    grant_api(&w.pool, bob, &ALL, Setup { ceiling: false, ..FULL }).await;
+    assert!(matches!(w.launcher.start(req(bob, Some("b"), "t", false)).await, ApiStartOutcome::Started(_)));
+    let conflict_before = run_metrics::api_runs_total("conflict");
+    let began = std::time::Instant::now();
+    let r = refusal_of(w.launcher.start(req(w.ann, Some("k"), "t", false)).await);
+    assert_eq!((r.status(), r.code()), (409, "request_in_progress"));
+    assert!(began.elapsed() >= Duration::from_secs(9), "the wait is about 10 s, not zero: {:?}", began.elapsed());
+    assert_eq!(run_metrics::api_runs_total("conflict") - conflict_before, 1);
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM task WHERE principal = '{}'", w.ann.0)).await, 0);
+    held.unlock().await;
+    assert!(matches!(start(&w, Some("k"), "t").await, ApiStartOutcome::Started(_)), "twin: once the lock is free the same key starts");
+}
+
+#[tokio::test]
+async fn a_dropped_start_future_still_leaves_a_whole_run() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    // The client goes away a few milliseconds in: the start itself runs detached to its end.
+    let dropped = tokio::time::timeout(Duration::from_millis(3), w.launcher.start(req(w.ann, Some("gone"), "t", false))).await;
+    let _ = dropped; // Err(elapsed) normally; a fast start may already have answered, which proves the same end state
+    tokio::time::timeout(WAIT, async {
+        while run_rows(&w.pool).await == 0 {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the detached start completed");
+    assert_eq!((tasks(&w.pool).await, conversations(&w.pool).await, run_rows(&w.pool).await), (1, 1, 1), "all or nothing: here all");
+    let id = api_run_id(w.ann.0, "gone", "general");
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM task WHERE id = '{id}' AND status = 'running'")).await, 1, "the task was not cancelled");
+    assert_eq!(status_of(&w.pool, id).await, "pending");
+    // The lock was released by the detached body: this user's next start does not wait.
+    let again = tokio::time::timeout(Duration::from_secs(5), start(&w, Some("gone"), "t")).await.expect("no lock left held");
+    assert!(matches!(again, ApiStartOutcome::Replayed(_)), "{again:?}");
+}
+
+#[test]
+fn a_lost_running_cap_race_is_a_capacity_429_that_names_the_cap_and_the_new_key() {
+    let with_key = lost_cap_refusal(true);
+    assert_eq!((with_key.status(), with_key.code(), with_key.metric_outcome()), (429, "capacity_reached", "capped"));
+    assert!(with_key.text().contains("limit 20") && with_key.text().contains("new Idempotency-Key"), "{}", with_key.text());
+    let keyless = lost_cap_refusal(false);
+    assert_eq!((keyless.status(), keyless.code()), (429, "capacity_reached"));
+    assert!(keyless.text().contains("limit 20") && !keyless.text().contains("Idempotency-Key"), "{}", keyless.text());
+}
+
+async fn bucket_tokens(pool: &PgPool) -> Vec<(Option<Uuid>, Option<String>, String, f64)> {
+    sqlx::query_as("SELECT principal, channel_instance_id, kind, tokens::float8 FROM quota_bucket ORDER BY kind, principal NULLS LAST, channel_instance_id NULLS LAST")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_capacity_refusal_spends_no_quota_token_and_the_twin_does() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    for kind in ["agent_run", "task_create"] {
+        for (principal, channel) in [(Some(w.ann.0), None), (None, Some("kubeclaw-api"))] {
+            sqlx::query("INSERT INTO quota_bucket (principal, channel_instance_id, kind, tokens, capacity, refill_per_second, updated_at) VALUES ($1, $2, $3, 5, 5, 0, now())")
+                .bind(principal)
+                .bind(channel)
+                .bind(kind)
+                .execute(&w.pool)
+                .await
+                .unwrap();
+        }
+    }
+    let untouched = bucket_tokens(&w.pool).await;
+    assert!(untouched.iter().all(|r| r.3 == 5.0) && untouched.len() == 4, "{untouched:?}");
+    fill_running_tasks(&w, 20).await;
+    let r = refusal_of(start(&w, Some("k"), "t").await);
+    assert_eq!((r.status(), r.code()), (429, "capacity_reached"));
+    assert_eq!(bucket_tokens(&w.pool).await, untouched, "no token of any bucket was spent on a refusal that could be seen read-only");
+    // The same holds for the global cap.
+    let ids: Vec<Uuid> = sqlx::query_scalar("SELECT id FROM task WHERE external_key LIKE 'filler-%'").fetch_all(&w.pool).await.unwrap();
+    for id in ids {
+        store_task::cancel_task_system(&w.pool, TaskId(id), "test").await.unwrap();
+    }
+    // Twin: with room the same key starts and spends one token of each bucket it charges.
+    assert!(matches!(start(&w, Some("k"), "t").await, ApiStartOutcome::Started(_)));
+    let after = bucket_tokens(&w.pool).await;
+    assert!(after.iter().any(|r| r.3 < 5.0), "an admitted start spends tokens: {after:?}");
+}
+
+#[tokio::test]
+async fn an_admin_erase_of_the_user_removes_their_api_runs_and_conversations() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![]).await;
+    let a = run_of(start(&w, Some("one"), "t").await);
+    let b = run_of(start(&w, Some("two"), "t").await);
+    let op = insert_user(&w.pool, "op").await;
+    let bob = insert_user(&w.pool, "bob").await;
+    grant_api(&w.pool, bob, &ALL, Setup { ceiling: false, ..FULL }).await;
+    let bobs = run_of(w.launcher.start(req(bob, Some("one"), "t", false)).await);
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.ann.0).execute(&w.pool).await.unwrap();
+    let deps = kubeclaw_coordinator::principal_erase::EraseDeps {
+        pool: w.pool.clone(),
+        turns: w.deps.turn_control.clone(),
+        jobs: None,
+        secret_writer: Arc::new(kubeclaw_coordinator::secrets::writer::UnconfiguredSecretWriter),
+        busy_wait: Duration::from_secs(2),
+        request_conversation: None,
+    };
+    let report = kubeclaw_coordinator::principal_erase::erase_principal(
+        &deps,
+        w.ann,
+        kubeclaw_coordinator::principal_erase::EraseActor::Admin(op),
     )
     .await
     .unwrap();
-    assert!(matches!(start(&w, Some("race"), "t").await, ApiStartOutcome::Replayed(_)));
+    assert_eq!(report.conversations_erased, 2, "{report:?}");
+    for run in [&a, &b] {
+        assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM agent_run WHERE id = '{}'", run.row.id)).await, 0);
+        assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM conversation WHERE id = '{}'", run.row.conversation_id)).await, 0);
+        // The runs' tasks were cancelled first, and their keys stay burned.
+        assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM task WHERE id = '{}' AND status = 'cancelled'", run.row.id)).await, 1);
+        assert!(matches!(agent_run::api_run_state(&w.pool, run.row.id, w.ann.0).await.unwrap(), ApiRunState::Burned));
+    }
+    assert_eq!(run_rows(&w.pool).await, 1, "only bob's run is left");
+    assert_eq!(count(&w.pool, &format!("SELECT count(*) FROM agent_run WHERE id = '{}'", bobs.row.id)).await, 1);
+}
+
+#[tokio::test]
+async fn a_channel_usage_budget_on_the_api_channel_refuses_the_run_at_run_time() {
+    let _s = SERIAL.lock().await;
+    // The budget check runs before each model call of the run (not at start): the start is accepted and the run fails with the budget's
+    // text, without a model call. The twin below runs the same task to completion with the budget one token short of used up.
+    let w = world(vec![text("done")]).await;
+    kubeclaw_store::usage::put_budget(
+        &w.pool,
+        &kubeclaw_store::usage::BudgetSubject::ChannelInstance(API_CHANNEL_INSTANCE.to_string()),
+        kubeclaw_store::usage::Metric::Tokens,
+        kubeclaw_store::usage::Period::Day,
+        10,
+    )
+    .await
+    .unwrap();
+    async fn spend(w: &W, tokens: i64) {
+        kubeclaw_store::usage::record(
+            &w.pool,
+            &kubeclaw_store::usage::Row {
+                principal: w.ann.0,
+                channel_instance_id: Some(API_CHANNEL_INSTANCE.to_string()),
+                conversation_id: None,
+                turn_id: None,
+                agent_run_id: None,
+                source: kubeclaw_store::usage::Source::Gateway,
+                via: None,
+                model: "test-model".into(),
+                input_tokens: tokens,
+                cache_creation_tokens: 0,
+                cache_read_tokens: 0,
+                output_tokens: 0,
+                cost_microusd: Some(tokens),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    spend(&w, 9).await;
+    let ok = run_of(start(&w, Some("under"), "t").await);
+    start_runs(&w.deps).await;
+    idle(&w.deps).await;
+    assert_eq!(status_of(&w.pool, ok.row.id).await, "completed", "twin: under the budget the run completes");
+    spend(&w, 1).await;
+    let refused = run_of(start(&w, Some("over"), "t").await);
+    start_runs(&w.deps).await;
+    idle(&w.deps).await;
+    assert_eq!(status_of(&w.pool, refused.row.id).await, "failed");
+    let preview: String = sqlx::query_scalar("SELECT result_preview FROM agent_run WHERE id = $1").bind(refused.row.id).fetch_one(&w.pool).await.unwrap();
+    assert!(preview.starts_with("usage budget reached (channel kubeclaw-api, day); resets at "), "{preview}");
+    assert_eq!(w.llm.requests().len(), 1, "only the run under the budget called the model");
 }
 
 #[tokio::test]

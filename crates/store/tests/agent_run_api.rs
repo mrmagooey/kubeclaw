@@ -397,7 +397,9 @@ async fn api_result_text_is_text_blocks_only_and_bounded() {
         .await
         .unwrap();
     let cut = task::api_result_text(&w.pool, id).await.unwrap().unwrap();
-    assert_eq!(cut.chars().count(), 16_100);
+    assert!(cut.ends_with('x') && !cut.contains("tail"), "the first block alone fills the cut");
+    assert_eq!(cut.chars().count(), task::API_RESULT_TEXT_CHARS as usize);
+    assert_eq!(task::API_RESULT_TEXT_CHARS, 16_400, "16000 characters of report plus the framing header line");
 
     sqlx::query("UPDATE task SET result_content = $2 WHERE id = $1")
         .bind(id)
@@ -629,4 +631,96 @@ async fn ensure_api_channel_leaves_operator_rows_alone() {
         .await
         .unwrap();
     assert_eq!(n, 2);
+}
+
+#[tokio::test]
+async fn the_api_start_lock_is_per_principal_bounded_and_released_by_unlock_or_drop() {
+    let w = world().await;
+    let wait = Duration::from_millis(150);
+    let held = agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().expect("free");
+    // The same principal waits out `wait` and gets nothing; another principal is not blocked.
+    let began = std::time::Instant::now();
+    assert!(agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().is_none());
+    assert!(began.elapsed() >= wait);
+    let bobs = agent_run::lock_api_start(&w.pool, w.bob, wait).await.unwrap().expect("another principal's lock is separate");
+    bobs.unlock().await;
+    // `unlock` frees it, and the connection went back to the pool unlocked.
+    held.unlock().await;
+    let again = agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().expect("freed by unlock");
+    // Dropped without unlock: the connection is closed, which releases the lock (it never returns to the pool holding it).
+    drop(again);
+    let after_drop = agent_run::lock_api_start(&w.pool, w.alice, Duration::from_secs(5)).await.unwrap().expect("freed by drop");
+    after_drop.unlock().await;
+    // A waiter acquires the lock as soon as the holder lets go.
+    let held = agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().unwrap();
+    let pool = w.pool.clone();
+    let alice = w.alice;
+    let waiter = tokio::spawn(async move { agent_run::lock_api_start(&pool, alice, Duration::from_secs(10)).await.unwrap().is_some() });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!waiter.is_finished());
+    held.unlock().await;
+    assert!(tokio::time::timeout(Duration::from_secs(10), waiter).await.unwrap().unwrap());
+}
+
+#[tokio::test]
+async fn delete_orphan_leaves_a_conversation_a_running_task_is_anchored_to() {
+    let w = world().await;
+    // A start in flight: the winner's task exists, its run row does not yet. A loser's cleanup must not remove the conversation.
+    let ApiConversation::Created(conv) = conversation::create_api_conversation(&w.pool, API_CHANNEL_INSTANCE, "run:x", w.alice).await.unwrap() else {
+        panic!()
+    };
+    let id = Uuid::new_v4();
+    agent_task(&w, id, w.alice, conv, API_CHANNEL_INSTANCE).await;
+    assert!(!conversation::delete_orphan(&w.pool, conv).await.unwrap());
+    // Once the task has ended and there is no run, the conversation is an orphan.
+    task::cancel_task_system(&w.pool, task::TaskId(id), "test").await.unwrap();
+    assert!(conversation::delete_orphan(&w.pool, conv).await.unwrap());
+}
+
+#[tokio::test]
+async fn a_fresh_api_run_view_matches_the_row_read_back() {
+    let w = world().await;
+    let ApiConversation::Created(conv) = conversation::create_api_conversation(&w.pool, API_CHANNEL_INSTANCE, "run:f", w.alice).await.unwrap() else {
+        panic!()
+    };
+    let id = Uuid::new_v4();
+    agent_task(&w, id, w.alice, conv, API_CHANNEL_INSTANCE).await;
+    let new = NewRun {
+        id: Some(id),
+        profile: "general".into(),
+        mode: "background".into(),
+        principal: w.alice,
+        conversation_id: conv,
+        channel_instance_id: API_CHANNEL_INSTANCE.into(),
+        conversation_ref: "run:f".into(),
+        parent_turn_id: format!("api:{id}"),
+        parent_tool_use_id: String::new(),
+        task_id: Some(id),
+        status: RunStatus::Pending,
+        profile_snapshot: json!({"name": "general"}),
+        effective_tools: json!(["plain"]),
+        model: Some("m".into()),
+        task_text: "do it".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: StartedBy::Api,
+        started_via: None,
+        approval_reachable: true,
+        run_depth: 0,
+        parent_run_id: None,
+    };
+    agent_run::insert(&w.pool, &new, OWNER, LEASE).await.unwrap();
+    let read = agent_run::get_api_run(&w.pool, id, w.alice).await.unwrap().unwrap();
+    let fresh = agent_run::ApiRun::fresh(&new, id, read.row.created_at, read.deadline_at.unwrap());
+    let (a, b) = (&fresh.row, &read.row);
+    assert_eq!(
+        (&a.id, &a.profile, &a.mode, &a.principal, &a.conversation_id, &a.conversation_ref, &a.task_id, &a.status, &a.task_text),
+        (&b.id, &b.profile, &b.mode, &b.principal, &b.conversation_id, &b.conversation_ref, &b.task_id, &b.status, &b.task_text)
+    );
+    assert_eq!(
+        (a.iterations, a.tool_calls, a.model_calls, a.input_tokens, a.output_tokens, &a.result_preview, a.started_at, a.ended_at, a.approvals),
+        (b.iterations, b.tool_calls, b.model_calls, b.input_tokens, b.output_tokens, &b.result_preview, b.started_at, b.ended_at, b.approvals)
+    );
+    assert_eq!((a.approval_reachable, &a.started_by, &a.profile_snapshot, &a.effective_tools, &a.model), (b.approval_reachable, &b.started_by, &b.profile_snapshot, &b.effective_tools, &b.model));
+    assert_eq!(fresh.deadline_at, read.deadline_at);
 }

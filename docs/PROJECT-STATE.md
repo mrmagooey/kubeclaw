@@ -2503,13 +2503,13 @@ Accepted risks:
 
 Accepted risks:
 
-434. **Idempotency compares only the key and profile.** The same key with another task returns the first run; a key is burned for good by a delete, an erase, retention or a lost start race (`409 idempotency_key_used`).
-435. **The API cap and the headroom check read counts before the insert.** Concurrent starts can pass them together; the hard bounds (20 running tasks per user and the global cap) are enforced by `create_task`, and a refusal there burns the key.
+434. **Idempotency compares only the key and profile.** The same key with another task returns the first run; a key is burned for good by a delete, an erase, retention or a start that lost the running-task cap to another task source (`409 idempotency_key_used`, `429` for the cap).
+435. **The API cap and the headroom check read counts before the insert.** They are exact against other API starts of the same user (a per-user Postgres session advisory lock serializes the start from the idempotency lookup to the run insert) but not against the user's other task sources, or other users for the global cap: those can take the last slot between the read and the insert, `create_task` enforces the hard bounds (20 running tasks per user and the global cap) and a refusal there is a `429` that burns the key. A start that cannot get the lock within 10 s is `409 request_in_progress`.
 436. **Approvals need a session or an `approvals: true` key.** A run started with `approvals: true` waits for a decision that only a session or an `approvals: true` key can give; an automation holding a regular key cannot decide and the run ends at the approval expiry. Progress is polling only (no push).
 437. **The two-step ceiling setup is easy to half-do.** The failure is closed (`403 api_not_permitted`) and the audit row names the cap. A wide `ceiling_role` widens the API only up to each user's own grants.
 438. **Growth.** One conversation, task, run row and audit rows per run, kept until the retention variables (all default keep) or an explicit delete remove them; the budget and quota levers must be set by the operator.
 439. **Results are text.** Files and links are dropped, a result is at most 16000 characters, and after task-result retention only the 2000-character preview remains (`result_source` `preview`). The tool output rules apply.
-440. **One replica.** In-flight starts are not coordinated across replicas, deleting `kubeclaw-api` cascades every API run and the API answers 503 until the next start, and `KUBECLAW_AGENT_RUN_API=true` is read at startup only.
+440. **One replica.** The per-user start lock is a database lock, so one user's starts are serialized across replicas, but the long-poll waiter caps are per process, deleting `kubeclaw-api` cascades every API run and the API answers 503 until the next start, and `KUBECLAW_AGENT_RUN_API=true` is read at startup only.
 
 ### From the registration policy, `docs/specs/2026-10-27-v2-registration-policy.md`
 

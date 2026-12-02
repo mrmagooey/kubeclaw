@@ -349,6 +349,18 @@ async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError>
     Ok(Value::Object(v))
 }
 
+/// The view of a run this very request started: `pending`, no result, no pending approval. Built without any read, so a database failure
+/// after the run exists can never turn the 202 into a 500.
+fn fresh_view(run: &ApiRun) -> Value {
+    let mut v = base_view(run);
+    v.insert("approvals".into(), json!(run.row.approvals));
+    v.insert("task".into(), json!(run.row.task_text));
+    v.insert("pending_approval_id".into(), Value::Null);
+    v.insert("result".into(), Value::Null);
+    v.insert("result_source".into(), Value::Null);
+    Value::Object(v)
+}
+
 async fn load(state: &AdminState, id: Uuid, principal: PrincipalId) -> Result<ApiRun, AdminError> {
     agent_run::get_api_run(&state.pool, id, principal.0)
         .await
@@ -402,13 +414,13 @@ async fn start(
         .await
     {
         ApiStartOutcome::Started(run) => {
-            let view = run_view(state, &run).await?;
-            let mut response = json_response(StatusCode::ACCEPTED, view);
+            let mut response = json_response(StatusCode::ACCEPTED, fresh_view(&run));
             if let Ok(location) = HeaderValue::from_str(&format!("/v1/agent-runs/{}", run.row.id)) {
                 response.headers_mut().insert(header::LOCATION, location);
             }
             Ok(response)
         }
+        // A replay is the CURRENT run (possibly finished), whose view reads the result and the pending approval: a failed read is a 500.
         ApiStartOutcome::Replayed(run) => {
             Ok(json_response(StatusCode::OK, run_view(state, &run).await?))
         }

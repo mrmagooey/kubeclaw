@@ -15,7 +15,7 @@ use kubeclaw_coordinator::admin::AdminState;
 use kubeclaw_coordinator::config::BackgroundConfig;
 use kubeclaw_coordinator::jobs::{FakeJobRunner, JobResult};
 use kubeclaw_coordinator::llm::{CompletionRequest, CompletionStream, LlmProvider, StreamEvent};
-use kubeclaw_coordinator::task::agent_pass;
+use kubeclaw_coordinator::task::{agent_pass, task_tick_and_wait};
 use kubeclaw_coordinator::task::background::BackgroundJobs;
 use kubeclaw_coordinator::turn::agent::api::ApiRunStarter;
 use kubeclaw_coordinator::turn::agent::launcher::TurnAgentLauncher;
@@ -364,16 +364,23 @@ async fn a_start_runs_to_completion_and_the_get_serves_the_report() {
 #[tokio::test]
 async fn the_result_falls_back_to_the_preview_and_then_to_null_and_is_cut_at_16000() {
     let _s = SERIAL.lock().await;
-    let w = world(vec![text("REPORT: kept in the preview")]).await;
+    let w = world(vec![text("REPORT: kept in the preview"), text("REPORT: kept in the preview")]).await;
     let id = ann_starts(&w, "t", None).await;
     execute(&w.deps).await;
     assert_eq!(ann_get(&w, id).await.body["result_source"], "task");
-    // The task text is gone (task-result retention): the 2000-character preview answers. A completed API run's preview is empty (core
-    // writes a preview when a parent turn consumes the result, which an API run never has), so the preview is set here as that write would.
+    // Before the delivery worker ends the API task the run has no preview (no parent turn ever consumes an API run's result), so once the
+    // task text is gone nothing answers.
     sqlx::query("UPDATE task SET result_content = NULL WHERE id = $1").bind(id).execute(&w.pool).await.unwrap();
     let v = ann_get(&w, id).await.body;
     assert!(v["result"].is_null() && v["result_source"].is_null(), "no task text and no preview: {v}");
-    sqlx::query("UPDATE agent_run SET result_preview = 'REPORT: kept in the preview' WHERE id = $1").bind(id).execute(&w.pool).await.unwrap();
+    // The real path: the delivery worker's `api_run` branch writes the preview from the task's stored report, header line dropped. Run
+    // it on a second run, then drop the text as retention would.
+    let id = ann_starts(&w, "t2", None).await;
+    execute(&w.deps).await;
+    tokio::time::timeout(WAIT, task_tick_and_wait(&w.deps)).await.expect("a delivery tick");
+    let stored: String = sqlx::query_scalar("SELECT result_preview FROM agent_run WHERE id = $1").bind(id).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(stored, "REPORT: kept in the preview", "the header line is dropped");
+    sqlx::query("UPDATE task SET result_content = NULL WHERE id = $1").bind(id).execute(&w.pool).await.unwrap();
     let v = ann_get(&w, id).await.body;
     assert_eq!(v["result_source"], "preview");
     assert!(v["result"].as_str().unwrap().contains("REPORT: kept in the preview"), "{v}");
@@ -390,11 +397,15 @@ async fn the_result_falls_back_to_the_preview_and_then_to_null_and_is_cut_at_160
     sqlx::query("UPDATE task SET result_content = $2 WHERE id = $1").bind(id).bind(blocks).execute(&w.pool).await.unwrap();
     let v = ann_get(&w, id).await.body;
     assert_eq!(v["result_source"], "task");
-    // The store reads 16100 characters of the text blocks, header line included, and the handler cuts what is left at 16000: a report
-    // of any length is served at most 16000 characters (a 163-character header leaves 15936 of a 20000-character report).
+    // The store reads 16400 characters of the text blocks, header line included, and the handler cuts what is left at 16000: a report
+    // of any length is served at most 16000 characters.
     let served = v["result"].as_str().unwrap().chars().count();
-    assert!((15_800..=16_000).contains(&served), "{served}");
+    assert_eq!(served, 16_000);
     assert!(v["result"].as_str().unwrap().starts_with('é') && !v["result"].as_str().unwrap().contains("resource_link"));
+    // A report of exactly 16000 characters behind a real header is served whole (the header does not eat into it).
+    let blocks = json!([{"type": "text", "text": format!("{header}\n{}", "y".repeat(16_000))}]);
+    sqlx::query("UPDATE task SET result_content = $2 WHERE id = $1").bind(id).bind(blocks).execute(&w.pool).await.unwrap();
+    assert_eq!(ann_get(&w, id).await.body["result"].as_str().unwrap(), "y".repeat(16_000));
     // A report that fits is served whole.
     let blocks = json!([{"type": "text", "text": format!("{header}\n{}", "x".repeat(15_000))}]);
     sqlx::query("UPDATE task SET result_content = $2 WHERE id = $1").bind(id).bind(blocks).execute(&w.pool).await.unwrap();
@@ -608,7 +619,7 @@ async fn wait_outside_0_to_25_is_a_400_naming_wait() {
 async fn the_waiter_permits_cap_per_user_and_per_process_and_come_after_the_terminal_check() {
     let waiters = AgentRunWaiters::with_caps(2, 1);
     let held = waiters.clone();
-    let w = world_full(vec![text("x")], FULL, true, true, move |mut s| {
+    let w = world_full(vec![text("x"), text("x")], FULL, true, true, move |mut s| {
         s.agent_run_waiters = held;
         s
     })
@@ -621,7 +632,7 @@ async fn the_waiter_permits_cap_per_user_and_per_process_and_come_after_the_term
     // Ann holds her one permit with a long poll.
     let (addr, token) = (w.addr, w.ann_token.clone());
     let holder = tokio::spawn(async move {
-        reqwest::Client::new().get(format!("http://{addr}/v1/agent-runs/{running}?wait=4")).bearer_auth(token).send().await.unwrap().status().as_u16()
+        reqwest::Client::new().get(format!("http://{addr}/v1/agent-runs/{running}?wait=25")).bearer_auth(token).send().await.unwrap().status().as_u16()
     });
     tokio::time::timeout(WAIT, async {
         while waiters.open() < 1 {
@@ -637,10 +648,12 @@ async fn the_waiter_permits_cap_per_user_and_per_process_and_come_after_the_term
     // Bob has his own permit under the process cap of 2.
     let bob_poll = send(&w, Some(&w.bob_token), Method::GET, &format!("/v1/agent-runs/{bobs}?wait=1"), None, &[]).await;
     assert_eq!(bob_poll.status, 200, "{}", bob_poll.body);
-    assert_eq!(tokio::time::timeout(WAIT, holder).await.unwrap().unwrap(), 200, "the holder's poll ended normally");
-    assert_eq!(waiters.open(), 0, "permits are freed");
-    // Finish ann's run: now her read with a wait needs no permit even while the permit is taken elsewhere.
+    // The holder's long poll (25 s) ends because the run FINISHES, never because its wait ran out: it is released by the run, not the clock.
+    assert!(!holder.is_finished(), "the holder is still waiting");
     execute(&w.deps).await;
+    assert_eq!(tokio::time::timeout(WAIT, holder).await.unwrap().unwrap(), 200, "the holder's poll ended when the run finished");
+    assert_eq!(waiters.open(), 0, "permits are freed");
+    // Ann's run is finished: now her read with a wait needs no permit.
     let ok = send(&w, Some(&w.ann_token), Method::GET, &format!("/v1/agent-runs/{running}?wait=25"), None, &[]).await;
     assert_eq!((ok.status, ok.body["status"].as_str()), (200, Some("completed")));
 }
@@ -658,7 +671,7 @@ async fn the_process_cap_is_shared_between_users() {
     let b: Uuid = post_start(&w, &w.bob_token, start_body("b"), None).await.body["id"].as_str().unwrap().parse().unwrap();
     let (addr, token) = (w.addr, w.ann_token.clone());
     let holder = tokio::spawn(async move {
-        reqwest::Client::new().get(format!("http://{addr}/v1/agent-runs/{a}?wait=3")).bearer_auth(token).send().await.unwrap().status().as_u16()
+        reqwest::Client::new().get(format!("http://{addr}/v1/agent-runs/{a}?wait=25")).bearer_auth(token).send().await.unwrap().status().as_u16()
     });
     tokio::time::timeout(WAIT, async {
         while waiters.open() < 1 {
@@ -669,7 +682,12 @@ async fn the_process_cap_is_shared_between_users() {
     .unwrap();
     let r = send(&w, Some(&w.bob_token), Method::GET, &format!("/v1/agent-runs/{b}?wait=1"), None, &[]).await;
     assert_eq!((r.status, r.code()), (429, Some("too_many_waiters")));
+    // Release the holder by cancelling the run it waits on (a terminal run ends the poll at once).
+    assert!(!holder.is_finished(), "the holder is still waiting");
+    let cancel = send(&w, Some(&w.ann_token), Method::POST, &format!("/v1/agent-runs/{a}/cancel"), None, &[]).await;
+    assert_eq!(cancel.status, 202, "{}", cancel.body);
     assert_eq!(tokio::time::timeout(WAIT, holder).await.unwrap().unwrap(), 200);
+    assert_eq!(waiters.open(), 0, "permits are freed");
 }
 
 // ------------------------------------------------------------------------------------------------ cancel

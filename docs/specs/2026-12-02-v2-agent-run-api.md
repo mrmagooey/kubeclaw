@@ -47,7 +47,7 @@ nesting (an API run is not offered `kubeclaw/run_agent`), multi-replica coordina
 - The run's result: `complete_in_tx` writes `task.result_content` (content blocks: a framed text block, `resource_link` blocks, forwarded
   files) and `agent_run.result_preview` (<= 2000 characters, guarded). The report text is cut at `run::MAX_RESULT_CHARS` = 16000 and the
   first line is the header `[subagent run <id> (profile <p>) finished: ...]` (`result_block_with`, `guarded_preview_text` drops it).
-  Cancelled or timed-out rows end through `end_stopped` with the fixed `stopped_preview`.
+  Cancelled or timed-out rows end through `end_stopped` with the fixed `stopped_preview`. A completed API run has no parent turn that consumes its result, so the delivery worker's `api_run` branch writes `result_preview` from the task's stored (already filtered) report, header line dropped, unless the run already has a preview.
 - `task/delivery.rs::attempt` order: principal active (`end_refused(.., "principal_disabled")`, one deny audit row), give-up cap
   (`mark_undeliverable("deferred_too_long")`), conversation and channel exist, `outbound.has_session`, quota peek, slot, authorization,
   lease, run. A task joins a group only through the model tool `kubeclaw/join_tasks` (`task_group::join_group` requires the caller's
@@ -159,8 +159,8 @@ older than the migration read exactly as before. Store additions (`crates/store`
   `api_run_state(pool, id, principal)` (the row for `id` with `channel_instance_id = 'kubeclaw-api'` and that principal; else a task with
   `source = 'agent'`, `external_key = agent:<id>` means `Burned`); `get_api_run(pool, id, principal)` (the row plus the task's `deadline_at`);
   `list_api_runs(pool, principal, status, profile, after, limit)` (keyset as `list_page`); `count_active_api_runs(pool, principal)`;
-  `task::api_result_text(pool, id) -> Option<String>`: only the `text` blocks of `result_content`, joined by newline, cut to 16100 characters in
-  SQL (the stored blob may hold 10 MiB of forwarded files and is never loaded); `task::agent_headroom(pool, principal, global_cap) -> Headroom
+  `task::api_result_text(pool, id) -> Option<String>`: only the `text` blocks of `result_content`, joined by newline, cut to 16400 characters (the 16000-character report plus its header line) in
+  SQL, each block cut inside the lateral before the aggregate (the stored blob may hold 10 MiB of forwarded files and is never loaded); `task::agent_headroom(pool, principal, global_cap) -> Headroom
   { Ok, PrincipalCap, GlobalCap }` (read-only, the same counts `create_task` takes).
 - `conversation::create_api_conversation(pool, instance, ref, principal) -> ApiConversation { Created(id), Existing(id), PrincipalInactive }`
   (`INSERT ... ON CONFLICT DO NOTHING RETURNING id` with `owner_principal`, active principal checked as `claim_or_load` does, then DIRECT);
@@ -188,22 +188,26 @@ characters); the body (400 `invalid_request`, text of `parse_args` plus `field`)
 nil placeholder (admission never reads it), principal, channel_instance: "kubeclaw-api", conversation_ref: "run:<id>", turn_id: fresh, origin:
 not_direct, kind: Scheduled, started_via: None }`:
 
+The whole start runs in a detached task (a client that disconnects cannot stop it between `create_task` and the run insert); the route's future only awaits it.
+
 1. Run id: UUIDv5(`API_RUN_NAMESPACE`, `<principal>\0<key>\0<profile>`) with a key, else v4.
 2. Authorize `invoke api:agent_runs` (channel `kubeclaw-api`, `via` `api`, audited) -> 403 `api_not_permitted`, `this account may not start agent runs through the API`.
-3. Idempotency: `api_run_state`: `Existing` -> 200 with that run (nothing else is touched); `Burned` -> 409 `idempotency_key_used`, `this Idempotency-Key was used for a run that no longer exists; use a new key`.
+2a. **Start lock.** A Postgres session advisory lock on the key `agent-run-api-start:<principal>`, taken with `pg_try_advisory_lock` on a dedicated pooled connection (a short retry loop of 10 s in all; the waiter gives its connection back between tries) and held from step 3 through the `agent_run` insert (step 12), always released (a connection dropped with the lock is closed, which releases it). Not obtained in time -> 409 `request_in_progress`. Under it the API cap (step 5) is exact and no other API start of the same user interleaves.
+3. Idempotency: `api_run_state`: `Existing` -> 200 with that run (nothing else is touched); `Burned` -> 409 `idempotency_key_used`, `this Idempotency-Key was used for a run that no longer exists; use a new key`. A `Burned` key whose task still runs with no run row is a start whose process died (the lock rules out a start in flight): that task is cancelled as the API (`cancelled_by` `api:<principal>`) before the 409.
 4. `admit_core(.., AdmitOrigin::Api { approvals, run_id })`: profile name valid; authorize `invoke agent:<profile>` (audited, `via` `api`); profile exists; `modes` allows background; model allowed. Every failure is 403 `agent_not_available`, `agent profile not available` (unknown, forbidden and wrong mode are indistinguishable, as on the model path).
 5. API cap: `count_active_api_runs >= api_max_per_principal` -> 429 `too_many_runs`, `too many agent runs are in progress; wait for one to finish`.
+5a. `agent_headroom` (read-only; moved ahead of every quota charge so a refusal that can be seen without writing spends no token): `PrincipalCap` or `GlobalCap` -> 429 `capacity_reached`, `too many subagents are running; try later` (the 20-per-user cap says `too many running background tasks (limit 20)`).
 6. `agent_run` quota (principal and channel buckets): exceeded -> 429 `quota_exceeded`, `quota exceeded for agent_run; retry after <n>s` (the token stays spent, as on the model path).
 7. Tool listing for the context and `effective_tools(visible, .., EffectiveRules { approval_reachable: approvals, nest: false })`; deadline = request `deadline_seconds` else the profile default, clamped to `30..=KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`.
 8. `task_create` quota: exceeded -> 429 `quota_exceeded` (no task row is written, R26).
-9. `agent_headroom`: `PrincipalCap` or `GlobalCap` -> 429 `capacity_reached`, `too many subagents are running; try later` (the 20-per-user cap says `too many running background tasks (limit 20)`).
+9. (The headroom read is step 5a, before the quotas.)
 10. `create_api_conversation` (`Created` or `Existing`; `PrincipalInactive` -> 403 `agent_not_available`).
-11. `create_task` (`source agent`, `id` = run id, `external_id` `agent:<id>`, `capability` = profile, `conversation_ref` `run:<id>`, `origin_turn_id` `api:<id>`, `origin_tool` `kubeclaw/start_agent`, no `refuse`): `Created` continues; `Existing` -> read the run (3 reads, 100 ms apart): found -> 200 with it, else 409 `request_in_progress`, `a request with this Idempotency-Key is still starting; retry`; `InUse` or `Refused` -> 409 `idempotency_key_used`; `CapacityReached` -> 429 `capacity_reached`.
+11. `create_task` (`source agent`, `id` = run id, `external_id` `agent:<id>`, `capability` = profile, `conversation_ref` `run:<id>`, `origin_turn_id` `api:<id>`, `origin_tool` `kubeclaw/start_agent`, no `refuse`): `Created` continues; `Existing` -> read the run (3 reads, 100 ms apart): found -> 200 with it, else 409 `request_in_progress`, `a request with this Idempotency-Key is still starting; retry`; `InUse` -> 409 `idempotency_key_used`; `Refused` (the running cap was taken by another task source after the headroom read; the task row is born cancelled) -> 429 `capacity_reached` naming the limit, and, when a key was sent, that the key is used up so a retry needs a new `Idempotency-Key` (`kubeclaw_agent_api_runs_total` `capped`); `CapacityReached` -> 429 `capacity_reached`.
 12. Insert the `pending` `agent_run` (`started_by` `api`, `started_via` NULL, `approval_reachable = approvals`, `run_depth` 0, `parent_turn_id` `api:<id>`, `parent_tool_use_id` `""`, `chain_depth` 0, `task_text`, profile snapshot, effective tools) under the `StartGuard`.
-13. `audit_task(.., "allow", "task created")`, `wake_agents()`; metric; 202 with the run view (200 on a replay).
+13. `audit_task(.., "allow", "task created")`, `wake_agents()`; metric; 202 with the run view of a fresh run (`pending`, no result, no pending approval: built without a fallible read; a replay's view reads the result and a failed read is a 500). The lock is released.
 
 **Cleanup**: a failure after step 10 cancels the task (`StartGuard`) and, only when this request created the conversation (`Created`), deletes it
-with `delete_orphan`; an `Existing` conversation belongs to the winner of a race and is never deleted by the loser. The activity tap `report_task_started` is
+with `delete_orphan` (which also leaves a conversation a running task is anchored to); an `Existing` conversation belongs to the winner of a race and is never deleted by the loser. The activity tap `report_task_started` is
 skipped (the origin turn `api:<id>` has no entry); the run still opens its own activity entry (`open_run_entry`), visible to its owner in
 `/v1/activity`.
 
@@ -298,7 +302,7 @@ unchanged. A new `v1_url` helper builds `/v1/...` URLs beside `admin_url`.
 ## 12. Audit rows and metrics
 
 Audit (`authz_audit`, `via` `api` unless noted): `invoke api:agent_runs` allow or deny; `invoke agent:<profile>` allow or deny; one row per
-tool authorized while listing (as every listing); `invoke task:<id>` `task created` (`via` `agent:<profile>`, as a model start); cancel
+tool authorized while listing (the tool-listing rows are written like any listing, with the listing's own `via`, not `api`); `invoke task:<id>` `task created` (`via` `agent:<profile>`, as a model start); cancel
 (9.4); the conversation erase (9.5, principal = the user). Refusals before an authorization (400, 404, 429) write no row (as quota refusals
 elsewhere). The run's own calls keep their usual rows with `agent_run_id`.
 
@@ -360,9 +364,11 @@ Full e2e tier at the end (a migration changed).
 ## 15. Residual risks (PROJECT-STATE 434-440)
 
 434. Idempotency compares only the key and profile: the same key with another task returns the first run; a key is burned for good by a
-delete, an erase, retention or a lost start race (`409 idempotency_key_used`).
-435. The API cap and the headroom check read counts before the insert; concurrent starts can pass them together (the hard bounds, 20 running
-tasks per user and the global cap, are enforced by `create_task`, and a refusal there burns the key).
+delete, an erase, retention or a start that lost the running-task cap to another task source (`409 idempotency_key_used`, `429` for the cap).
+435. The API cap and the headroom check read counts before the insert. They are exact against other API starts of the same user (the
+per-user start lock serializes them) but not against the user's other task sources or other users' starts for the global cap: those can
+take the last slot between the read and the insert, `create_task` enforces the hard bounds (20 running tasks per user and the global cap)
+and a refusal there is a 429 that burns the key. A start that cannot get its lock within 10 s is `409 request_in_progress`.
 436. Approvals: a run started with `approvals: true` waits for a decision that only a session or an `approvals: true` key can give; an
 automation holding a regular key cannot decide and the run ends at the approval expiry. Progress is polling only (no push).
 437. The two-step ceiling setup is easy to half-do; the failure is closed (`403 api_not_permitted`) and the audit row names the cap. A wide
@@ -371,7 +377,7 @@ automation holding a regular key cannot decide and the run ends at the approval 
 delete remove them; the budget and quota levers must be set by the operator.
 439. Results are text: files and links are dropped, a result is at most 16000 characters, and after task-result retention only the 2000-character
 preview remains (`result_source` `preview`). The tool output rules apply.
-440. One replica: in-flight starts are not coordinated across replicas, deleting `kubeclaw-api` cascades every API run and the API answers 503
+440. One replica: the per-user start lock is a database lock, so starts of one user are serialized across replicas, but the long-poll waiter caps are per process, deleting `kubeclaw-api` cascades every API run and the API answers 503
 until the next start, and `KUBECLAW_AGENT_RUN_API=true` is read at startup only.
 
 ## 16. Corrections to the decision log (found while verifying)

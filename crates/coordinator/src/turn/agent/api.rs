@@ -5,8 +5,12 @@
 //!
 //! The checks run in the order of spec 8.2, and the order is what the guarantees rest on:
 //!
+//! - the whole start (from the idempotency lookup to the `agent_run` insert) runs under a per-principal session advisory lock
+//!   (`agent_run::lock_api_start`), in a detached task, so another API start of the same user never interleaves and a dropped request
+//!   cannot stop a start half way;
 //! - the idempotency lookup comes BEFORE any quota, cap or conversation, so a retry touches nothing;
-//! - every refusal (profile, API cap, `agent_run` quota, `task_create` quota, headroom) comes BEFORE `create_task`, so a refusal never
+//! - every refusal (profile, API cap, headroom, `agent_run` quota, `task_create` quota) comes BEFORE `create_task`, and every read-only
+//!   one before the first quota token is taken, so a refusal never
 //!   writes a born-cancelled task row, which would burn the key for good (task keys are unique forever);
 //! - the conversation is created only after those, and removed again (`delete_orphan`) only when THIS request created it and the start
 //!   failed before the run row existed.
@@ -26,7 +30,7 @@ use kubeclaw_policy::{AuthzRequest, Decision, ResourceRef, Verb};
 use kubeclaw_store::agent_run::{self, ApiRun, ApiRunState, NewRun, RunStatus, StartedBy};
 use kubeclaw_store::conversation::{self, ApiConversation, ConversationId};
 use kubeclaw_store::registry::{API_CHANNEL_INSTANCE, API_CHANNEL_TYPE};
-use kubeclaw_store::task::{self, CreateOutcome, Headroom, NewTask};
+use kubeclaw_store::task::{self, CreateOutcome, NewTask};
 use kubeclaw_store::{ChannelInstanceId, PrincipalId};
 use serde_json::json;
 use std::time::Duration;
@@ -54,6 +58,9 @@ pub const UNAVAILABLE_TEXT: &str = "the agent runs API is not available";
 /// The reads of the race resolution (a loser of `create_task` waits for the winner's `agent_run` row) and the pause between them.
 const RACE_READS: u32 = 3;
 const RACE_PAUSE: Duration = Duration::from_millis(100);
+
+/// How long a start waits for its principal's start lock before answering 409 `request_in_progress`.
+pub const START_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// What the route hands the starter: the authenticated user, the `Idempotency-Key` header (already validated: 1 to 128 visible ASCII
 /// characters) and the validated body.
@@ -238,8 +245,30 @@ impl TurnAgentLauncher {
             return Ok(Refused(ApiRefusal::NotPermitted));
         }
 
+        // From here to the `agent_run` insert the principal's starts are serialized by a session advisory lock on a dedicated connection: the
+        // API cap count, the headroom read, the same-key race and the conversation cleanup are exact against another API start of the
+        // same user. The wait is bounded; a start that cannot get the lock in time is the 409 a lost same-key race already answers.
+        let Some(lock) = agent_run::lock_api_start(&deps.pool, principal.0, START_LOCK_WAIT).await? else {
+            return Ok(Refused(ApiRefusal::RequestInProgress));
+        };
+        let outcome = self.start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx).await;
+        lock.unlock().await;
+        outcome
+    }
+
+    /// Steps 3 to 13, under the principal's start lock.
+    async fn start_locked(
+        &self,
+        principal: PrincipalId,
+        key_sent: bool,
+        start: &ApiStart,
+        run_id: Uuid,
+        ctx: &TurnContext,
+    ) -> anyhow::Result<ApiStartOutcome> {
+        let deps = &*self.deps;
+        use ApiStartOutcome::Refused;
         // 3. Idempotency, before anything is spent or written. A key-less start has a fresh id and cannot collide.
-        if idempotency_key.is_some() {
+        if key_sent {
             match agent_run::api_run_state(&deps.pool, run_id, principal.0).await? {
                 ApiRunState::Existing(_) => {
                     return Ok(
@@ -250,38 +279,39 @@ impl TurnAgentLauncher {
                         },
                     );
                 }
-                // Either the run is gone for good (erased: its task is over, the key stays burned), or a concurrent start with the same
-                // key has made its task but not yet its run row (the task is still running): that one is the race, not a burned key.
+                // The run row is gone (erased) or never came to exist, but the task `agent:<id>` remains and task keys are unique forever:
+                // the key is burned. Under the start lock no start of THIS principal is in flight, so a task that is still running with no
+                // run row cannot be a concurrent start's: its process died between `create_task` and the run insert. That task is dead
+                // weight (it would hold a running-task slot to its deadline), so it is cancelled here, as the API.
                 ApiRunState::Burned => {
-                    return Ok(
-                        match task::get_task(&deps.pool, task::TaskId(run_id)).await? {
-                            Some(t)
-                                if t.principal == principal
-                                    && t.status == task::TaskStatus::Running =>
-                            {
-                                self.resolve_race(run_id, principal).await?
+                    if let Some(t) = task::get_task(&deps.pool, task::TaskId(run_id)).await? {
+                        if t.principal == principal && t.status == task::TaskStatus::Running {
+                            if let Err(error) = task::cancel_task_as(&deps.pool, t.id, principal, "api").await {
+                                tracing::warn!(?error, task = %t.id.0, "could not cancel the orphan task of a burned API run key");
                             }
-                            _ => Refused(ApiRefusal::KeyUsed),
-                        },
-                    );
+                        }
+                    }
+                    return Ok(Refused(ApiRefusal::KeyUsed));
                 }
                 ApiRunState::Free => {}
             }
         }
 
-        // 4 to 7. Profile, mode and model; the API cap; the `agent_run` quota; the tools the run may call.
-        let adm = match admit_for_api(deps, &ctx, &start, run_id).await? {
+        // 4 to 7. Profile, mode and model; the API cap; the task caps (read-only); the `agent_run` quota; the tools the run may call.
+        let adm = match admit_for_api(deps, ctx, start, run_id).await? {
             ApiAdmit::Admitted(adm) => *adm,
             ApiAdmit::NotAvailable => return Ok(Refused(ApiRefusal::AgentNotAvailable)),
             ApiAdmit::TooManyRuns => return Ok(Refused(ApiRefusal::TooManyRuns)),
             ApiAdmit::Quota(text) => return Ok(Refused(ApiRefusal::Quota(text))),
+            ApiAdmit::Capacity(text) => return Ok(Refused(ApiRefusal::Capacity(text))),
         };
         let Some(deadline_seconds) = adm.deadline else {
             anyhow::bail!("an API admission carries its deadline");
         };
         let limits = deps.turn_control.agent_run_limits();
 
-        // 8. `task_create` quota. Charged like any task start, and refused here, before the task row, so nothing is burned.
+        // 8. `task_create` quota. Charged like any task start, and refused here, before the task row, so nothing is burned. Every read-only
+        // refusal (profile, caps, headroom) came before the first token of any quota was taken.
         match quota::check_and_consume(
             &deps.pool,
             &principal,
@@ -303,24 +333,7 @@ impl TurnAgentLauncher {
             }
         }
 
-        // 9. The caps `create_task` enforces, read first: a refusal there would insert a born-cancelled task and burn the key. A concurrent
-        // start can still take the last slot between this read and the insert (accepted risk 435); `create_task` then decides.
-        match task::agent_headroom(&deps.pool, principal.0, i64::from(limits.max_background))
-            .await?
-        {
-            Headroom::Ok => {}
-            Headroom::PrincipalCap => {
-                return Ok(Refused(ApiRefusal::Capacity(format!(
-                    "too many running background tasks (limit {})",
-                    task::MAX_RUNNING_TASKS_PER_PRINCIPAL
-                ))));
-            }
-            Headroom::GlobalCap => {
-                return Ok(Refused(ApiRefusal::Capacity(
-                    crate::task::agent::AGENT_CAPACITY_TEXT.to_string(),
-                )))
-            }
-        }
+        // 9. (The headroom read, the per-user running cap and the global cap, runs inside admission, before the `agent_run` quota.)
 
         // 10. The run's conversation (anchor of every row; DIRECT, owned by the user). `run:<id>` is principal-scoped through the id.
         let (conversation_id, created_conversation) = match conversation::create_api_conversation(
@@ -371,7 +384,8 @@ impl TurnAgentLauncher {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
                 return Ok(Refused(ApiRefusal::KeyUsed));
             }
-            // Born cancelled by the per-user running cap (a race past step 9): the id is burned, as the spec accepts.
+            // Born cancelled by the per-user running cap (a race past the headroom read, from a non-API start of the same user): the id is
+            // burned, as the spec accepts; the refusal is the capacity 429 and says so.
             Ok(CreateOutcome::Refused { row, reason }) => {
                 crate::task::audit_task(
                     &deps.pool,
@@ -381,7 +395,7 @@ impl TurnAgentLauncher {
                 )
                 .await;
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
-                return Ok(Refused(ApiRefusal::KeyUsed));
+                return Ok(Refused(lost_cap_refusal(key_sent)));
             }
             Ok(CreateOutcome::CapacityReached) => {
                 drop_created_conversation(deps, conversation_id, created_conversation).await;
@@ -402,32 +416,33 @@ impl TurnAgentLauncher {
             task: row.id,
             armed: true,
         };
+        let new_run = NewRun {
+            chain_depth: 0,
+            started_by: StartedBy::Api,
+            started_via: None,
+            approval_reachable: start.approvals,
+            run_depth: 0,
+            parent_run_id: None,
+            id: Some(run_id),
+            profile: adm.profile.name.clone(),
+            mode: "background".to_string(),
+            principal: principal.0,
+            conversation_id,
+            channel_instance_id: API_CHANNEL_INSTANCE.to_string(),
+            conversation_ref: ctx.conversation_ref.clone(),
+            parent_turn_id: origin_turn.clone(),
+            parent_tool_use_id: String::new(),
+            task_id: Some(row.id.0),
+            status: RunStatus::Pending,
+            profile_snapshot: profile_snapshot(&adm.profile),
+            effective_tools: json!(adm.effective),
+            model: adm.profile.model.clone(),
+            task_text: adm.task.clone(),
+            attachments: Vec::new(),
+        };
         let inserted = agent_run::insert(
             &deps.pool,
-            &NewRun {
-                chain_depth: 0,
-                started_by: StartedBy::Api,
-                started_via: None,
-                approval_reachable: start.approvals,
-                run_depth: 0,
-                parent_run_id: None,
-                id: Some(run_id),
-                profile: adm.profile.name.clone(),
-                mode: "background".to_string(),
-                principal: principal.0,
-                conversation_id,
-                channel_instance_id: API_CHANNEL_INSTANCE.to_string(),
-                conversation_ref: ctx.conversation_ref.clone(),
-                parent_turn_id: origin_turn.clone(),
-                parent_tool_use_id: String::new(),
-                task_id: Some(row.id.0),
-                status: RunStatus::Pending,
-                profile_snapshot: profile_snapshot(&adm.profile),
-                effective_tools: json!(adm.effective),
-                model: adm.profile.model.clone(),
-                task_text: adm.task.clone(),
-                attachments: Vec::new(),
-            },
+            &new_run,
             deps.background.instance_id(),
             deps.background.agent_lease(),
         )
@@ -450,8 +465,14 @@ impl TurnAgentLauncher {
         // its own activity entry when it executes.
         crate::task::audit_task(&deps.pool, &row, "allow", "task created").await;
         deps.background.wake_agents();
-        let Some(run) = agent_run::get_api_run(&deps.pool, run_id, principal.0).await? else {
-            anyhow::bail!("the run just started is not readable");
+        // The response view of a fresh run needs no further read to succeed: the row is read back for its database-assigned values, but
+        // a failed read after the run exists must not turn into a 500, so the view falls back to one built from the insert's inputs.
+        let run = match agent_run::get_api_run(&deps.pool, run_id, principal.0).await {
+            Ok(Some(run)) => run,
+            other => {
+                tracing::warn!(?other, run = %run_id, "reading back the run just started failed; answering from the insert's inputs");
+                ApiRun::fresh(&new_run, run_id, row.created_at, row.deadline_at)
+            }
         };
         Ok(ApiStartOutcome::Started(Box::new(run)))
     }
@@ -481,6 +502,16 @@ impl TurnAgentLauncher {
     }
 }
 
+/// The refusal of a `create_task` that lost the per-user running cap to a concurrent start of a non-API source after the headroom read:
+/// the task row was born cancelled, so a key that was sent is burned.
+pub fn lost_cap_refusal(key_sent: bool) -> ApiRefusal {
+    let mut text = format!("too many running background tasks (limit {})", task::MAX_RUNNING_TASKS_PER_PRINCIPAL);
+    if key_sent {
+        text.push_str("; this Idempotency-Key is used up, so a retry needs a new Idempotency-Key");
+    }
+    ApiRefusal::Capacity(text)
+}
+
 fn outcome_label(outcome: &ApiStartOutcome) -> &'static str {
     match outcome {
         ApiStartOutcome::Started(_) => "started",
@@ -493,10 +524,18 @@ fn outcome_label(outcome: &ApiStartOutcome) -> &'static str {
 #[async_trait::async_trait]
 impl ApiRunStarter for TurnAgentLauncher {
     async fn start(&self, request: ApiStartRequest) -> ApiStartOutcome {
-        let outcome = match self.start_api(request).await {
-            Ok(outcome) => outcome,
-            Err(error) => {
+        // The start runs detached: a client that disconnects drops THIS future, and must not interrupt a start between `create_task` and
+        // the run insert. The spawned body always runs to its end (including the unlock); only its answer is lost.
+        let launcher = TurnAgentLauncher::new(self.deps.clone());
+        let started = tokio::spawn(async move { launcher.start_api(request).await }).await;
+        let outcome = match started {
+            Ok(Ok(outcome)) => outcome,
+            Ok(Err(error)) => {
                 tracing::error!(?error, "an API agent run failed to start");
+                ApiStartOutcome::Internal
+            }
+            Err(error) => {
+                tracing::error!(?error, "an API agent run start task did not finish");
                 ApiStartOutcome::Internal
             }
         };

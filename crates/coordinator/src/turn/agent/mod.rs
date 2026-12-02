@@ -567,6 +567,9 @@ enum CoreRefusal {
     ApiCapped,
     /// API origin only: the `agent_run` quota refused (the refusal carries its text).
     ApiQuota(PreDispatchRefusal),
+    /// API origin only: the principal's 20 running tasks or the global background cap is reached (the text names which). Decided
+    /// read-only BEFORE the `agent_run` quota is charged.
+    ApiCapacity(String),
 }
 
 impl From<PreDispatchRefusal> for CoreRefusal {
@@ -606,7 +609,7 @@ pub async fn admit(
         Err(CoreRefusal::Refused(r) | CoreRefusal::Denied(r)) => Err(r),
         // The model path's slot refusal covers a turn that is not live too (`consume_agent_slot` is false for both).
         Err(CoreRefusal::TurnEnded) => Err(turn_limit_reached()),
-        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_)) => anyhow::bail!("an API refusal came back for a model admission"),
+        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_)) => anyhow::bail!("an API refusal came back for a model admission"),
     })
 }
 
@@ -633,7 +636,7 @@ pub async fn admit_for_capability(
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
         Err(CoreRefusal::Denied(r)) => CapabilityAdmit::Denied(r),
         Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
-        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_)) => anyhow::bail!("an API refusal came back for a capability admission"),
+        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_)) => anyhow::bail!("an API refusal came back for a capability admission"),
     })
 }
 
@@ -649,6 +652,8 @@ pub enum ApiAdmit {
     TooManyRuns,
     /// The `agent_run` quota refused; the text is the model path's (`quota exceeded for agent_run; retry after <n>s`). The token stays spent.
     Quota(String),
+    /// The principal's running-task cap or the global background cap is reached (the text names which). Nothing was spent.
+    Capacity(String),
 }
 
 /// The API origin of the admission core (see `AdmitOrigin::Api`). `ctx` is the synthetic admission context; `run_id` the idempotent id.
@@ -661,6 +666,7 @@ pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart,
         Ok((admission, _, _)) => ApiAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(_) | CoreRefusal::Denied(_)) => ApiAdmit::NotAvailable,
         Err(CoreRefusal::ApiCapped) => ApiAdmit::TooManyRuns,
+        Err(CoreRefusal::ApiCapacity(text)) => ApiAdmit::Capacity(text),
         Err(CoreRefusal::ApiQuota((_, result, _, _))) => ApiAdmit::Quota(result["content"][0]["text"].as_str().unwrap_or("quota exceeded for agent_run").to_string()),
         Err(CoreRefusal::TurnEnded) => anyhow::bail!("an API admission reported an ended turn"),
     })
@@ -775,6 +781,16 @@ async fn admit_core(
     let end = if api.is_some() {
         if agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
             return Ok(Err(CoreRefusal::ApiCapped));
+        }
+        // The caps `create_task` enforces, read here (read-only) BEFORE the `agent_run` quota is charged, so a refusal that can be seen
+        // without writing spends no token. A concurrent start can still take the last slot after this read (the API's per-user start lock
+        // closes that between API starts); `create_task` then decides.
+        match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
+            kubeclaw_store::task::Headroom::Ok => {}
+            kubeclaw_store::task::Headroom::PrincipalCap => {
+                return Ok(Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))));
+            }
+            kubeclaw_store::task::Headroom::GlobalCap => return Ok(Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string()))),
         }
         None
     } else {

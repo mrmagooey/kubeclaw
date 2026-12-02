@@ -22,8 +22,9 @@ pub enum QuotaKind {
 }
 
 impl QuotaKind {
-    /// Kinds charged to the channel instance as well as the principal (turn mode): the
-    /// gateway's model-spend kinds. The turn/tool/schedule kinds charge the principal only.
+    /// Kinds the GATEWAY path charges to the channel instance's bucket as well as the principal's: its model-spend kinds. Only the gateway
+    /// consults this; a turn-mode `check_and_consume` charges whatever channel it is handed, whatever the kind (the turn, tool,
+    /// schedule, `task_create` and `agent_run` calls of the turn and API paths pass their channel instance).
     pub fn charges_channel(self) -> bool {
         matches!(self, QuotaKind::LlmCall | QuotaKind::EmbeddingCall)
     }
@@ -306,7 +307,7 @@ mod tests {
     }
 
     #[test]
-    fn agent_run_round_trips_and_charges_the_principal_only() {
+    fn agent_run_round_trips_and_is_not_a_gateway_channel_kind() {
         assert_eq!(QuotaKind::AgentRun.as_str(), "agent_run");
         assert_eq!(QuotaKind::parse("agent_run"), Some(QuotaKind::AgentRun));
         assert!(!QuotaKind::AgentRun.charges_channel());

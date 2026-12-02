@@ -331,9 +331,14 @@ fn source_scan_prefiltered_allow_list() {
     // `complete_task_once` (the recovery and the sweep), `end_failed` (a fixed failure text) and the park-ended completion (empty content).
     assert_eq!(prefiltered, vec![("task/agent.rs".to_string(), 3)], "Prepared::prefiltered callers");
     // The foreground run's preview after the guard verdict, and the delivered run's preview after `finish_member`.
-    // `turn/body.rs` holds the delivered run's (`inject_task_followups`), `turn/mod.rs` the foreground run's.
+    // `turn/body.rs` holds the delivered run's (`inject_task_followups`), `turn/mod.rs` the foreground run's, and `task/delivery.rs` the
+    // API run's (the task's stored, already filtered report, written when the delivery worker ends the undeliverable API task).
     previews.sort();
-    assert_eq!(previews, vec![("turn/body.rs".to_string(), 1), ("turn/mod.rs".to_string(), 1)], "set_preview_prefiltered callers");
+    assert_eq!(
+        previews,
+        vec![("task/delivery.rs".to_string(), 1), ("turn/body.rs".to_string(), 1), ("turn/mod.rs".to_string(), 1)],
+        "set_preview_prefiltered callers"
+    );
 }
 
 #[test]

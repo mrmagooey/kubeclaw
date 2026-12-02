@@ -1176,21 +1176,24 @@ pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyho
     Ok(active == Some(true))
 }
 
-/// Characters of a task's text kept by [`api_result_text`] (the report is cut at 16000 characters plus its framing header).
-pub const API_RESULT_TEXT_CHARS: i32 = 16100;
+/// Characters of a task's text kept by [`api_result_text`]: the 16000-character report plus its framing header line (about 100 characters)
+/// with slack. The SQL is built from this constant, so the two cannot drift.
+pub const API_RESULT_TEXT_CHARS: i32 = 16400;
 
 /// The text blocks of the task's `result_content` joined by newline and cut to [`API_RESULT_TEXT_CHARS`] characters IN SQL: the stored
-/// blob may hold megabytes of forwarded files and is never loaded. `None` when the task has no result or no text block.
+/// blob may hold megabytes of forwarded files and is never loaded, and each block is cut inside the lateral before the aggregate, so a
+/// huge block is not aggregated whole. `None` when the task has no result or no text block.
 pub async fn api_result_text(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<String>> {
-    Ok(sqlx::query_scalar(
-        "SELECT left(string_agg(b.t, E'\\n' ORDER BY b.ord), 16100) \
-           FROM task k, LATERAL (SELECT e->>'text' AS t, o AS ord \
+    let n = API_RESULT_TEXT_CHARS;
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT left(string_agg(b.t, E'\\n' ORDER BY b.ord), {n}) \
+           FROM task k, LATERAL (SELECT left(e->>'text', {n}) AS t, o AS ord \
                                    FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.result_content) = 'array' THEN k.result_content ELSE '[]'::jsonb END) \
                                         WITH ORDINALITY AS x(e, o) \
                                   WHERE e->>'type' = 'text' AND e->>'text' IS NOT NULL) b \
           WHERE k.id = $1 \
-          GROUP BY k.id",
-    )
+          GROUP BY k.id"
+    ))
     .bind(id)
     .fetch_optional(pool)
     .await?)

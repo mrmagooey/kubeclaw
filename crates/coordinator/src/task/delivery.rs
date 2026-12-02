@@ -564,6 +564,26 @@ async fn send_notice(deps: &TurnDeps, row: &TaskRow) {
     }
 }
 
+/// Writes `agent_run.result_preview` of an API run from its task's result text with the framing header line dropped, unless the run
+/// already has a preview. The task's result went through the output rules when it was stored, so no second scan runs here.
+async fn store_api_run_preview(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<()> {
+    let Some(run) = kubeclaw_store::agent_run::get(&deps.pool, row.id.0).await? else {
+        return Ok(());
+    };
+    if run.task_id != Some(row.id.0) || !run.result_preview.is_empty() {
+        return Ok(());
+    }
+    let Some(raw) = task::api_result_text(&deps.pool, row.id.0).await? else {
+        return Ok(());
+    };
+    let text = crate::admin::agent_run_api::report_text(&raw);
+    if text.is_empty() {
+        return Ok(());
+    }
+    super::store_result::set_preview_prefiltered(&deps.pool, run.id, None, &text).await?;
+    Ok(())
+}
+
 async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::Result<Attempt> {
     // 0. The principal must still be active, BEFORE anything is sent to the channel (including the give-up notice:
     //    access was lost, so the channel learns nothing, spec D8). (`SqlPolicyEngine::authorize` also refuses a
@@ -574,6 +594,11 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     }
     // 0b. An API run's result is read through the API, never delivered: no give-up notice, no deny row, no conversation checks.
     if row.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
+        // The run's preview: the task's stored (already rule-filtered) report without its header line, for a run that ended without writing
+        // one (a completed background run keeps its report on the task). An error is logged and never blocks the end of the delivery.
+        if let Err(error) = store_api_run_preview(deps, &row).await {
+            tracing::warn!(?error, task = %row.id.0, "could not store the preview of an API run");
+        }
         task::mark_undeliverable(&deps.pool, row.id, "api_run").await?;
         return Ok(Attempt::Done(DeliveryOutcome::ApiRun));
     }

@@ -881,8 +881,8 @@ struct RunArgs {
 
 #[derive(Subcommand)]
 enum RunAction {
-    /// Start a background run (`POST /v1/agent-runs`) and print its view (status `pending`). With `--wait N` print the view after
-    /// waiting up to N seconds for the run to end instead. Needs `invoke api:agent_runs` and `invoke agent:<profile>`.
+    /// Start a background run (`POST /v1/agent-runs`) and print its view (status `pending`). With `--wait N` the start view (with the
+    /// run id) goes to stderr first and the view after waiting up to N seconds for the run to end is printed instead. Needs `invoke api:agent_runs` and `invoke agent:<profile>`.
     Start {
         /// The agent profile to run.
         #[arg(long)]
@@ -931,7 +931,7 @@ enum RunAction {
         token: TokenArg,
     },
     /// Wait for a run to end (long-polls in steps of 25 seconds) and print its final view. Exits 0 for `completed`, 1 for any other
-    /// end or when `--timeout` passes first (the last view is printed).
+    /// end or when `--timeout` passes first (the last view is printed). A 429 or 5xx answer is retried with a short backoff.
     Wait {
         id: uuid::Uuid,
         /// Give up after this many seconds (default: wait until the run ends).
@@ -2084,6 +2084,56 @@ fn run_task_text(task: Option<String>, task_file: Option<String>) -> anyhow::Res
     }
 }
 
+/// A non-success answer of the run commands: the status is kept so a caller can tell a retryable one (429, 5xx) from a refusal.
+#[derive(Debug)]
+struct RunHttpError {
+    status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for RunHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RunHttpError {}
+
+/// Whether a failed run request is worth repeating: a 429 or a 5xx answer, or a transport failure (no answer at all). A 4xx refusal is not.
+fn run_error_is_retryable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<RunHttpError>() {
+        Some(e) => e.status == reqwest::StatusCode::TOO_MANY_REQUESTS || e.status.is_server_error(),
+        None => error.downcast_ref::<reqwest::Error>().is_some(),
+    }
+}
+
+/// How many times `run wait` repeats one failed poll, and the pause before repeat `attempt` (0-based): 500 ms doubling to 5 s.
+const RUN_RETRIES: u32 = 8;
+fn run_retry_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((500u64 << attempt.min(4)).min(5_000))
+}
+
+/// A GET of a run that repeats a retryable failure (429, 5xx, transport) up to [`RUN_RETRIES`] times with a short backoff; any other
+/// error, or the last one, is returned.
+async fn run_get_retrying(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let mut attempt = 0;
+    loop {
+        match run_request(client, reqwest::Method::GET, url.clone(), token, None, None).await {
+            Ok((_, view)) => return Ok(view),
+            Err(error) if attempt < RUN_RETRIES && run_error_is_retryable(&error) => {
+                eprintln!("run: {error:#}; retrying");
+                tokio::time::sleep(run_retry_pause(attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// One request of the run commands: the status and the JSON body (`Null` for an empty one); a non-success status is an error with the
 /// server's message.
 async fn run_request(
@@ -2105,7 +2155,7 @@ async fn run_request(
     let status = resp.status();
     let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        anyhow::bail!(rbac_error_message(status, &text));
+        return Err(RunHttpError { status, message: rbac_error_message(status, &text) }.into());
     }
     let value = if text.is_empty() { serde_json::Value::Null } else { serde_json::from_str(&text)? };
     Ok((status, value))
@@ -4215,8 +4265,13 @@ async fn run() -> anyhow::Result<()> {
                     idempotency_key.as_deref(),
                 )
                 .await?;
-                if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse().ok())) {
-                    (_, view) = run_request(&client, reqwest::Method::GET, run_get_url(&cli.url, &id, wait)?, &token, None, None).await?;
+                if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
+                    // The run exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting, so a failed wait does not
+                    // lose it.
+                    eprintln!("{}", render_manifest_json(&view));
+                    view = run_get_retrying(&client, run_get_url(&cli.url, &id, wait)?, &token)
+                        .await
+                        .with_context(|| format!("waiting for run {id} (it was started; use `run get {id}`)"))?;
                 }
                 println!("{}", render_manifest_json(&view));
             }
@@ -4253,10 +4308,10 @@ async fn run() -> anyhow::Result<()> {
                     let Some(step) = run_wait_step(remaining) else {
                         // Out of time: the run as it is now.
                         let url = run_get_url(&cli.url, &id, 0)?;
-                        break run_request(&client, reqwest::Method::GET, url, &token, None, None).await?.1;
+                        break run_get_retrying(&client, url, &token).await?;
                     };
                     let url = run_get_url(&cli.url, &id, step)?;
-                    let (_, view) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
+                    let view = run_get_retrying(&client, url, &token).await?;
                     if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
                         break view;
                     }
@@ -7526,6 +7581,25 @@ mod tests {
         for s in ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"] {
             assert!(run_status_is_terminal(s), "{s}");
         }
+    }
+
+    #[test]
+    fn run_retries_429_and_5xx_and_transport_errors_only() {
+        let http = |code: u16| anyhow::Error::new(RunHttpError { status: reqwest::StatusCode::from_u16(code).unwrap(), message: "m".into() });
+        for code in [429, 500, 502, 503, 504] {
+            assert!(run_error_is_retryable(&http(code)), "{code}");
+        }
+        for code in [400, 401, 403, 404, 409] {
+            assert!(!run_error_is_retryable(&http(code)), "{code}");
+        }
+        assert!(!run_error_is_retryable(&anyhow::anyhow!("a parse error")));
+        assert_eq!(http(429).to_string(), "m", "the message is the server's");
+    }
+
+    #[test]
+    fn run_retry_pause_doubles_to_a_ceiling() {
+        let ms: Vec<u128> = (0..8).map(|a| run_retry_pause(a).as_millis()).collect();
+        assert_eq!(ms, vec![500, 1000, 2000, 4000, 5000, 5000, 5000, 5000]);
     }
 
     #[test]

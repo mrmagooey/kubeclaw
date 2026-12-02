@@ -12,8 +12,9 @@
 // fake-llm scripts a run by its task text (see subagents.rs): `CALL_TOOL:http_get:{"path":"/get?m=<marker>"}` fetches the marker, and
 // `CALL_TOOL:slowfg:{"seconds":120}` keeps a run busy (`slowfg` is `tool-slow` registered as a FOREGROUND tool, the only slow tool a run can reach).
 //
-// Cleanup restores `kubeclaw-api` (its ceiling_role goes back) and removes the role, the bindings, the API keys, the second user and every
-// API run. It deletes ALL `source = 'agent'` task rows: acceptable ONLY on the dedicated e2e cluster (as subagents.rs).
+// Cleanup restores `kubeclaw-api` (its ceiling_role goes back, unless it is this fixture's own role left by a crashed run) and removes the role,
+// the bindings, the API keys, the second user, every API run, and the tool manifests the fixture registered (a pre-existing one is left, with
+// its timeout restored). It deletes ALL `source = 'agent'` task rows: acceptable ONLY on the dedicated e2e cluster (as subagents.rs).
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) built from this branch (migration 0096) and `--test-threads=1`.
 mod support;
@@ -35,6 +36,8 @@ const ADMIN_PW: &str = "arapi-admin-password-1";
 const ROLE: &str = "arapi-runner";
 const API_INSTANCE: &str = "kubeclaw-api";
 const SLOW: &str = "slowfg";
+/// The tool manifests the fixture registers.
+const FIXTURE_TOOLS: [&str; 2] = ["http_get", SLOW];
 const BUDGET: Duration = Duration::from_secs(240);
 
 /// Armed before the first change: whatever step fails, the drop restores `kubeclaw-api` and removes what the test created.
@@ -42,6 +45,10 @@ struct Guard {
     admin: AdminSession,
     /// `GET /admin/channel-instances/kubeclaw-api` as it was before the test.
     original: Value,
+    /// Which of the tools this fixture registers (`FIXTURE_TOOLS`) already existed before it ran: those are left alone, the others are removed.
+    preexisting_tools: Vec<String>,
+    /// `slowfg`'s `timeout_seconds` before the fixture changed it (`None`: the tool did not exist).
+    slow_timeout: Option<String>,
     _serial: std::sync::MutexGuard<'static, ()>,
 }
 
@@ -95,7 +102,8 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         // The bindings and the role first (the role is referenced by the instance until the PUT below), then the instance.
-        let restore = instance_body(&self.original, self.original["ceiling_role"].as_str());
+        // A `ceiling_role` of this fixture's own role (left by a crashed earlier run) is not a baseline: the instance goes back to none.
+        let restore = instance_body(&self.original, self.original["ceiling_role"].as_str().filter(|r| *r != ROLE));
         if let Err(e) = self.put_instance(&restore) {
             eprintln!("agent_run_api cleanup: restoring {API_INSTANCE} failed: {e:#}");
         }
@@ -117,6 +125,20 @@ impl Drop for Guard {
         }
         let _ = self.cli(&["role", "delete", ROLE]);
         Guard::sweep();
+        // The tool manifests: removed when the fixture created them, and `slowfg`'s timeout put back when it was there before.
+        for tool in FIXTURE_TOOLS {
+            if self.preexisting_tools.iter().any(|t| t == tool) {
+                continue;
+            }
+            if let Err(e) = psql_scalar(&format!("DELETE FROM tool_manifest WHERE name = '{tool}'")) {
+                eprintln!("agent_run_api cleanup: removing the tool {tool} failed: {e:#}");
+            }
+        }
+        if let Some(timeout) = self.slow_timeout.as_deref().filter(|t| !t.is_empty()) {
+            if let Err(e) = psql_scalar(&format!("UPDATE tool_manifest SET timeout_seconds = {timeout} WHERE name = '{SLOW}'")) {
+                eprintln!("agent_run_api cleanup: restoring the timeout of {SLOW} failed: {e:#}");
+            }
+        }
         // The fixture user keeps nothing the other suites need; a failure here (a foreign key from an audit row) is harmless.
         if let Err(e) = psql_scalar(&format!(
             "DELETE FROM \"user\" WHERE username IN ('{USER}', '{OTHER}')"
@@ -146,9 +168,24 @@ fn env() -> Result<Env> {
         "{API_INSTANCE} has type {}",
         original["type"]
     );
+    // What the fixture will register or change, read BEFORE it does: the cleanup removes only what it created.
+    let names = FIXTURE_TOOLS.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
+    let preexisting_tools: Vec<String> = psql_scalar(&format!("SELECT coalesce(string_agg(name, ','), '') FROM tool_manifest WHERE name IN ({names})"))?
+        .trim()
+        .split(',')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let slow_timeout = if preexisting_tools.iter().any(|t| t == SLOW) {
+        Some(psql_scalar(&format!("SELECT timeout_seconds::text FROM tool_manifest WHERE name = '{SLOW}'"))?.trim().to_string())
+    } else {
+        None
+    };
     let guard = Guard {
         admin,
         original,
+        preexisting_tools,
+        slow_timeout,
         _serial: serial,
     };
 

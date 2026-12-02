@@ -290,10 +290,11 @@ pub async fn create_api_conversation(
     })
 }
 
-/// Deletes a conversation that no `agent_run` references (a start that failed after creating it); plain DELETE, no audit. Returns
-/// whether a row went. A conversation with a run is left alone.
+/// Deletes a conversation that no `agent_run` references and no `running` task is anchored to (a start that failed after creating it);
+/// plain DELETE, no audit. Returns whether a row went. A conversation with a run is left alone, and so is one a concurrent start's task
+/// already uses (the task is created before its run row, so a loser must never remove the winner's conversation in between).
 pub async fn delete_orphan(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool> {
-    Ok(sqlx::query("DELETE FROM conversation c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM agent_run r WHERE r.conversation_id = c.id)")
+    Ok(sqlx::query("DELETE FROM conversation c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM agent_run r WHERE r.conversation_id = c.id) AND NOT EXISTS (SELECT 1 FROM task t WHERE t.conversation_id = c.id AND t.status = 'running')")
         .bind(id)
         .execute(pool)
         .await

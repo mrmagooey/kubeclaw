@@ -872,6 +872,56 @@ pub struct ApiRun {
     pub deadline_at: Option<DateTime<Utc>>,
 }
 
+impl ApiRun {
+    /// The view of a run THIS call just inserted, built from the insert's own inputs with no database read: a fresh run is `pending`,
+    /// has no counters, no result and no owner. `created_at` and `deadline_at` come from the task row `create_task` returned.
+    pub fn fresh(new: &NewRun, id: Uuid, created_at: DateTime<Utc>, deadline_at: DateTime<Utc>) -> ApiRun {
+        ApiRun {
+            row: RunRow {
+                id,
+                profile: new.profile.clone(),
+                mode: new.mode.clone(),
+                principal: new.principal,
+                conversation_id: new.conversation_id,
+                channel_instance_id: new.channel_instance_id.clone(),
+                conversation_ref: new.conversation_ref.clone(),
+                parent_turn_id: new.parent_turn_id.clone(),
+                parent_tool_use_id: new.parent_tool_use_id.clone(),
+                task_id: new.task_id,
+                status: RunStatus::Pending.as_str().to_string(),
+                profile_snapshot: new.profile_snapshot.clone(),
+                effective_tools: new.effective_tools.clone(),
+                model: new.model.clone(),
+                task_text: new.task_text.clone(),
+                iterations: 0,
+                tool_calls: 0,
+                model_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                result_preview: String::new(),
+                created_at,
+                started_at: None,
+                ended_at: None,
+                chain_depth: i32::try_from(new.chain_depth).unwrap_or(i32::MAX),
+                attachments: serde_json::to_value(&new.attachments).unwrap_or(Value::Array(Vec::new())),
+                started_by: new.started_by.as_str().to_string(),
+                started_via: new.started_via.clone(),
+                owner_instance: None,
+                lease_until: None,
+                resume_count: 0,
+                compactions: 0,
+                resumable: true,
+                execution: 0,
+                approvals: 0,
+                approval_reachable: new.approval_reachable,
+                run_depth: new.run_depth,
+                parent_run_id: new.parent_run_id,
+            },
+            deadline_at: Some(deadline_at),
+        }
+    }
+}
+
 /// The principal's API run `id` (a run of another principal, of another channel, or none is `None`), with the task's deadline.
 pub async fn get_api_run(pool: &PgPool, id: Uuid, principal: Uuid) -> anyhow::Result<Option<ApiRun>> {
     let q = format!(
@@ -937,6 +987,62 @@ pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Re
     .bind(principal)
     .fetch_one(pool)
     .await?)
+}
+
+/// The fixed namespace of the per-principal start lock of the external agent-run API.
+const API_START_LOCK_NAMESPACE: &str = "agent-run-api-start";
+
+/// The advisory-lock key text of one principal's API starts (hashed by the server with `hashtextextended`, as every advisory key here).
+fn api_start_lock_key(principal: Uuid) -> String {
+    format!("{API_START_LOCK_NAMESPACE}:{principal}")
+}
+
+/// A session advisory lock on one principal's API starts, held on a dedicated pooled connection (a transaction lock cannot span the
+/// separate statements of a start). Release it with [`ApiStartLock::unlock`]; dropped without that, the connection is detached from
+/// the pool and closed, which makes the server release the lock (a lock must never go back into the pool with its connection).
+pub struct ApiStartLock {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    key: String,
+}
+
+/// Takes the principal's API start lock, polling `pg_try_advisory_lock` for up to `wait`. `None` when it stayed held that long. A waiter
+/// returns its connection to the pool between polls, so many waiters cannot starve the holder (which needs connections to work).
+pub async fn lock_api_start(pool: &PgPool, principal: Uuid, wait: Duration) -> anyhow::Result<Option<ApiStartLock>> {
+    let key = api_start_lock_key(principal);
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        let mut conn = pool.acquire().await?;
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))").bind(&key).fetch_one(&mut *conn).await?;
+        if got {
+            return Ok(Some(ApiStartLock { conn: Some(conn), key }));
+        }
+        drop(conn);
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl ApiStartLock {
+    /// Releases the lock and returns the connection to the pool. A failed unlock closes the connection instead (which also releases it).
+    pub async fn unlock(mut self) {
+        let Some(mut conn) = self.conn.take() else { return };
+        let released: Result<bool, sqlx::Error> =
+            sqlx::query_scalar("SELECT pg_advisory_unlock(hashtextextended($1, 0))").bind(&self.key).fetch_one(&mut *conn).await;
+        if !matches!(released, Ok(true)) {
+            tracing::warn!(?released, "could not release the agent-run API start lock; the connection is closed");
+            drop(conn.detach());
+        }
+    }
+}
+
+impl Drop for ApiStartLock {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            drop(conn.detach());
+        }
+    }
 }
 
 /// The outcome of [`park_run`].
