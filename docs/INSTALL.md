@@ -673,7 +673,7 @@ to that provider. Both variables are in the environment reference.
 - **Documents are degraded.** Documents are never sent to an `openai_chat` provider: a turn degrades through its existing opt-in path, and a document already in history becomes the text `[document omitted]`.
 - **Vision is per provider, not per model.** `openai_chat` accepts images unless the provider is declared `noimages`. A text-only model behind a vision-capable provider answers 400 to an image; declare a separate provider with `noimages` for it, as `local` above.
 - **Routing is exact and has no fallback yet.** There is no per-channel, per-principal, pattern or load routing. A mistyped route model never matches, and its calls go to `anthropic`; a model neither routed nor served by `anthropic` fails at the upstream with a final 4xx.
-- **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for. A server that omits tool-call ids gets synthesised ids `call_<n>` (`n` is the call's index in the reply).
+- **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for. A server that omits tool-call ids gets synthesised ids `call_<nonce>_<n>` (`nonce` is a short random value per reply, `n` is the call's index in the reply), so ids never repeat across replies.
 
 ### Several hosts for one `local` channel (#149)
 

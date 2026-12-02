@@ -122,9 +122,9 @@ fn parse_one(entry: &str) -> anyhow::Result<ProviderSpec> {
             }
             if tok
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '#' | '%'))
+                .any(|c| !c.is_ascii_graphic() || matches!(c, ';' | '#' | '%' | '\\'))
             {
-                return Err(bad("has a path with whitespace, `;`, `#` or `%`"));
+                return Err(bad("has a path with whitespace, `;`, `#`, `%` or `\\`"));
             }
             // Only the part before the (Azure style) query is a path: its segments are plain, never empty, `.` or `..`.
             let path_part = tok.split_once('?').map_or(tok, |(p, _)| p);
@@ -358,6 +358,10 @@ mod tests {
             "a=openai_chat:chat:/x;y",
             "a=openai_chat:chat:/x#y",
             "a=openai_chat:chat:/x%2fy",
+            "a=openai_chat:chat:/x\\y",
+            "a=openai_chat:chat:/x\u{e9}y",
+            "a=openai_chat:chat:/x\ty",
+            "a=openai_chat:chat:/x\u{a0}y",
             "a=openai_chat:chat:/x//y",
             "a=openai_chat:chat:/x/./y",
             "a=openai_chat:chat:/x/..",

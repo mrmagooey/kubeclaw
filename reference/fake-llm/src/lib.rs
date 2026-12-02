@@ -1318,6 +1318,7 @@ async fn messages(
         "path": "/v1/messages",
         "headers": headers_json(&headers),
         "max_tokens": req.max_tokens,
+        "model": req.model,
         // the request's `system` verbatim (null when absent); `messages` are deliberately NOT recorded (the list is unbounded)
         "system": req.system,
     }));
@@ -1909,6 +1910,7 @@ mod tests {
         let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
         let v: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(v["calls"][0]["system"], "be brief\n\nnote");
+        assert_eq!(v["calls"][0]["model"], "m");
     }
 
     #[tokio::test]

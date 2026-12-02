@@ -465,6 +465,8 @@ struct PartialCall {
 /// Per-stream decoder state.
 #[derive(Default)]
 struct ChatState {
+    /// Short random value, fixed per stream: synthesised tool-call ids are `call_<nonce>_<index>`, so they never repeat across responses.
+    nonce: String,
     calls: BTreeMap<u64, PartialCall>,
     /// The key of the call the latest delta fed: where a delta without `index` and without a new `id` continues.
     last: Option<u64>,
@@ -544,14 +546,24 @@ fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
         let id = d["id"].as_str().unwrap_or("");
         let key = match d["index"].as_u64() {
             Some(index) => index,
-            // No `index`: a new non-empty `id` starts a new call; anything else continues the latest one.
-            None => match st.last {
-                Some(last) if id.is_empty() || st.calls.get(&last).is_some_and(|c| c.id == id) => {
-                    last
+            // No `index`: a non-empty `id` matching any existing call continues it; a new non-empty `id` starts a new call, except that
+            // a latest call still without an id adopts it; anything else continues the latest call.
+            None => {
+                let by_id = (!id.is_empty())
+                    .then(|| st.calls.iter().find(|(_, c)| c.id == id).map(|(k, _)| *k))
+                    .flatten();
+                match (by_id, st.last) {
+                    (Some(k), _) => k,
+                    (None, Some(last))
+                        if id.is_empty()
+                            || st.calls.get(&last).is_some_and(|c| c.id.is_empty()) =>
+                    {
+                        last
+                    }
+                    (None, Some(_)) => st.calls.keys().next_back().map_or(0, |k| k + 1),
+                    (None, None) => 0,
                 }
-                Some(_) => st.calls.keys().next_back().map_or(0, |k| k + 1),
-                None => 0,
-            },
+            }
         };
         st.last = Some(key);
         let call = st.calls.entry(key).or_default();
@@ -575,10 +587,22 @@ fn finish_events(
 ) -> anyhow::Result<Vec<StreamEvent>> {
     let mut out = Vec::new();
     let mut pending_err: Option<anyhow::Error> = None;
-    for (index, mut call) in std::mem::take(&mut st.calls) {
-        // A server that omits the id gets `call_<index>`: the `ToolCall` carries it, so the later `tool_result` echoes the same one.
+    let calls = std::mem::take(&mut st.calls);
+    let mut taken: std::collections::HashSet<String> = calls
+        .values()
+        .filter(|c| !c.id.is_empty())
+        .map(|c| c.id.clone())
+        .collect();
+    for (index, mut call) in calls {
+        // A server that omits the id gets `call_<nonce>_<index>` (unique per stream and never another call's id): the `ToolCall`
+        // carries it, so the later `tool_result` echoes the same one.
         if call.id.is_empty() {
-            call.id = format!("call_{index}");
+            let mut id = format!("call_{}_{index}", st.nonce);
+            while taken.contains(&id) {
+                id.push('_');
+            }
+            taken.insert(id.clone());
+            call.id = id;
         }
         let arguments = if call.name.is_empty() {
             Err(anyhow::Error::new(ToolArgsNotJson(format!(
@@ -672,7 +696,10 @@ fn sse_to_events(
         use futures::StreamExt;
         let mut buf = String::new();
         let mut pending_bytes: Vec<u8> = Vec::new();
-        let mut state = ChatState::default();
+        let mut state = ChatState {
+            nonce: uuid::Uuid::new_v4().simple().to_string()[..12].to_string(),
+            ..ChatState::default()
+        };
         'read: while let Some(chunk) = bytes.next().await {
             let chunk = chunk.map_err(|e| LlmRequestError::from_reqwest(&e, format!("reading broker response stream: {e}")))?;
             push_utf8(&mut buf, &mut pending_bytes, &chunk);
@@ -1280,8 +1307,90 @@ mod tests {
         assert_eq!(ok(run(chunks("length")).await), vec![end("max_tokens")]);
     }
 
+    fn call_ids(events: &[StreamEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn one_idless_call() -> Vec<String> {
+        vec![
+            delta(
+                json!({"tool_calls": [{"index": 0, "function": {"name": "a", "arguments": "{}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ]
+    }
+
     #[tokio::test]
-    async fn a_missing_id_is_synthesised_from_the_index_and_an_empty_name_is_an_error() {
+    async fn synthesised_ids_differ_between_responses_and_never_equal_a_real_id() {
+        let a = call_ids(&ok(run(one_idless_call()).await));
+        let b = call_ids(&ok(run(one_idless_call()).await));
+        assert_ne!(a, b);
+        let mut st = ChatState {
+            nonce: "n".into(),
+            ..ChatState::default()
+        };
+        accumulate_tool_calls(
+            &json!([
+                {"index": 0, "function": {"name": "a", "arguments": "{}"}},
+                {"index": 1, "id": "call_n_0", "function": {"name": "b", "arguments": "{}"}}
+            ]),
+            &mut st,
+        );
+        let ids = call_ids(&finish_events("tool_calls", &mut st, &NameMap::default()).unwrap());
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+    }
+
+    #[tokio::test]
+    async fn without_an_index_an_id_continues_any_matching_call() {
+        let events = ok(run(vec![
+            delta(json!({"tool_calls": [{"id": "c1", "function": {"name": "a", "arguments": "{\"x\""}}]}), None),
+            delta(json!({"tool_calls": [{"id": "c2", "function": {"name": "b", "arguments": "{}"}}]}), None),
+            delta(json!({"tool_calls": [{"id": "c1", "function": {"arguments": ":1}"}}]}), None),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        let calls: Vec<(String, Value)> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall { id, arguments, .. } => {
+                    Some((id.clone(), arguments.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            calls,
+            vec![("c1".into(), json!({"x": 1})), ("c2".into(), json!({}))]
+        );
+    }
+
+    #[tokio::test]
+    async fn without_an_index_a_late_id_is_adopted_by_an_id_less_latest_call() {
+        let events = ok(run(vec![
+            delta(
+                json!({"tool_calls": [{"function": {"name": "a", "arguments": "{"}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"id": "late", "function": {"arguments": "}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        assert_eq!(call_ids(&events), vec!["late".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_id_is_synthesised_per_stream_and_an_empty_name_is_an_error() {
         let events = ok(run(vec![
             delta(json!({"tool_calls": [{"index": 0, "function": {"name": "a", "arguments": "{}"}}, {"index": 2, "id": "real", "function": {"name": "b", "arguments": ""}}]}), None),
             delta(json!({}), Some("tool_calls")),
@@ -1294,7 +1403,11 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(ids, vec!["call_0", "real"]);
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[1], "real");
+        let rest = ids[0].strip_prefix("call_").unwrap();
+        let (nonce, index) = rest.split_once('_').unwrap();
+        assert_eq!((nonce.len(), index), (12, "0"));
 
         let chunks = |finish: &str| {
             vec![
