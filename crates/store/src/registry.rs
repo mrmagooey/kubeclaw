@@ -1264,6 +1264,75 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     })
 }
 
+/// The channel type of the external agent-run API's system channel (docs/specs/2026-12-02-v2-agent-run-api.md section 6).
+pub const API_CHANNEL_TYPE: &str = "api";
+/// The id of the system channel instance every API run is anchored to.
+pub const API_CHANNEL_INSTANCE: &str = "kubeclaw-api";
+
+/// What [`ensure_api_channel`] created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnsureOutcome {
+    pub manifest_created: bool,
+    pub instance_created: bool,
+}
+
+/// Creates the `api` channel manifest and the `kubeclaw-api` instance when absent, never overwriting an existing row. One transaction
+/// under the advisory locks `put_channel` (`channel:api`) and `put_channel_instance` (`channel_instance:kubeclaw-api`) take, in that
+/// order. The instance's `credential_ref` is the hash of a random credential that is dropped here: no adapter can attach. After the
+/// inserts: an existing `kubeclaw-api` of another type is an error naming it; a manifest `api` whose `verification` is not `none`, or
+/// another instance of type `api`, is logged at WARN and left alone.
+pub async fn ensure_api_channel(pool: &PgPool) -> anyhow::Result<EnsureOutcome> {
+    let mut tx = pool.begin().await?;
+    for key in [format!("channel:{API_CHANNEL_TYPE}"), format!("channel_instance:{API_CHANNEL_INSTANCE}")] {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(key).execute(&mut *tx).await?;
+    }
+    let manifest_created = sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries, verification_config) \
+         VALUES ($1, NULL, 'local', 'none', NULL, '{}', NULL) ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(API_CHANNEL_TYPE)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let instance_created = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(API_CHANNEL_INSTANCE)
+    .bind(API_CHANNEL_TYPE)
+    .bind(hash_credential(&generate_credential()))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let instance_type: String = sqlx::query_scalar("SELECT type FROM channel_instance WHERE id = $1")
+        .bind(API_CHANNEL_INSTANCE)
+        .fetch_one(&mut *tx)
+        .await?;
+    if instance_type != API_CHANNEL_TYPE {
+        anyhow::bail!(
+            "channel instance {API_CHANNEL_INSTANCE} exists with type {instance_type}; it is reserved for the agent-run API (type {API_CHANNEL_TYPE})"
+        );
+    }
+    let verification: String = sqlx::query_scalar("SELECT verification FROM channel_manifest WHERE type = $1")
+        .bind(API_CHANNEL_TYPE)
+        .fetch_one(&mut *tx)
+        .await?;
+    if verification != "none" {
+        tracing::warn!(verification, "channel manifest {API_CHANNEL_TYPE} has verification other than none (operator-created before the reservation); left as is");
+    }
+    let others: Vec<String> = sqlx::query_scalar("SELECT id FROM channel_instance WHERE type = $1 AND id <> $2 ORDER BY id")
+        .bind(API_CHANNEL_TYPE)
+        .bind(API_CHANNEL_INSTANCE)
+        .fetch_all(&mut *tx)
+        .await?;
+    if !others.is_empty() {
+        tracing::warn!(instances = ?others, "other channel instances of type {API_CHANNEL_TYPE} exist (operator-created before the reservation); left as is");
+    }
+    tx.commit().await?;
+    Ok(EnsureOutcome { manifest_created, instance_created })
+}
+
 type ChannelRow = (
     String,
     Option<String>,

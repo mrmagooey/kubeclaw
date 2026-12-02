@@ -349,7 +349,8 @@ async fn execute(deps: &Arc<TurnDeps>, row: RunRow, owner: Uuid, task_id: TaskId
         tracing::error!(run = %row.id, "a background subagent run's profile snapshot is unreadable");
         return end_failed(deps, row.id, owner, task_id, &row.profile, RUN_FAILED_TEXT, guard).await;
     };
-    let nest = nests(&profile.tools, row.started_via.is_none(), row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
+    // R24: only a model-started run nests (a capability's has `started_via`, an API run has neither and must not satisfy the old test).
+    let nest = nests(&profile.tools, row.started_by == "model", row.run_depth, deps.turn_control.agent_run_limits().max_run_depth);
     let ctx = background_context(&row, nest);
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, run_live_depth(&row), deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
@@ -576,7 +577,9 @@ async fn park(deps: &Arc<TurnDeps>, row: &RunRow, owner: Uuid, task_id: TaskId, 
     let settings = deps.turn_control.parked_notices();
     let mut collisions = 0u32;
     let written = loop {
-        let notice = (settings.enabled && collisions <= PARK_CODE_RETRIES).then(|| {
+        // No adapter can show a notice of the system API channel: the owner decides on `/v1/approvals` (spec 10.3).
+        let api_run = row.channel_instance_id == kubeclaw_store::registry::API_CHANNEL_INSTANCE;
+        let notice = (settings.enabled && !api_run && collisions <= PARK_CODE_RETRIES).then(|| {
             let code = deps.turn_control.generate_code();
             let (text, channel_approve) = crate::turn::approval::render_parked_notice(
                 settings,

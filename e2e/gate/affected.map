@@ -216,3 +216,17 @@ crates/coordinator/src/turn/volume.rs sweep_hold
 crates/coordinator/src/retention.rs self_erase
 crates/store/src/retention.rs self_erase
 crates/store/src/conversation.rs self_erase
+# docs/specs/2026-12-02-v2-agent-run-api.md: the external agent-run API (`/v1/agent-runs` on the admin listener, the system channel `kubeclaw-api`).
+crates/store/migrations/0096_agent_run_api.sql @full
+crates/coordinator/src/admin/agent_run_api.rs agent_run_api
+crates/coordinator/src/turn/agent/api.rs agent_run_api
+crates/coordinator/src/turn/agent/mod.rs agent_run_api
+crates/coordinator/src/task/agent.rs agent_run_api
+crates/coordinator/src/task/delivery.rs agent_run_api
+crates/store/src/agent_run.rs agent_run_api
+crates/store/src/task.rs agent_run_api
+crates/store/src/registry.rs agent_run_api
+crates/store/src/conversation.rs agent_run_api
+crates/coordinator/src/admin/registry_routes.rs agent_run_api
+crates/coordinator/src/admin/channel_instance_routes.rs agent_run_api
+crates/coordinator/src/admin/channel_token_routes.rs agent_run_api

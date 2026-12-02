@@ -132,6 +132,10 @@ enum Command {
     AgentProfile(AgentProfileArgs),
     /// List or show subagent runs (`admin:agent_runs`).
     AgentRun(AgentRunArgs),
+    /// Start, list, follow, cancel and delete your OWN agent runs through the external agent-run API (`/v1/agent-runs`; the API must be
+    /// enabled with KUBECLAW_AGENT_RUN_API). Needs no admin grant: an ordinary user runs it with their own `--token` or `--api-key`.
+    /// Each command prints the JSON view of the run.
+    Run(RunArgs),
     /// Create, list, delete a local group, or manage its membership (S3-T2).
     /// Requires admin:groups. Both `add-member` and `remove-member` are
     /// escalation-guarded (A9's group analogue): the actor must dominate
@@ -863,6 +867,87 @@ enum AgentRunAction {
     },
     /// Show one run with its profile snapshot, effective tools and task text.
     Get {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct RunArgs {
+    #[command(subcommand)]
+    action: RunAction,
+}
+
+#[derive(Subcommand)]
+enum RunAction {
+    /// Start a background run (`POST /v1/agent-runs`) and print its view (status `pending`). With `--wait N` the start view (with the
+    /// run id) goes to stderr first and the view after waiting up to N seconds for the run to end is printed instead. Needs `invoke api:agent_runs` and `invoke agent:<profile>`.
+    Start {
+        /// The agent profile to run.
+        #[arg(long)]
+        profile: String,
+        /// The task text (1 to 16000 characters).
+        #[arg(long, required_unless_present = "task_file", conflicts_with = "task_file")]
+        task: Option<String>,
+        /// Read the task text from this file, or from stdin for `-`.
+        #[arg(long)]
+        task_file: Option<String>,
+        /// The run's deadline in seconds (30 to 86400; the profile's default when absent).
+        #[arg(long)]
+        deadline_seconds: Option<u64>,
+        /// Let a tool that needs approval park the run for a decision on `/v1/approvals` (otherwise such tools are not offered).
+        #[arg(long)]
+        approvals: bool,
+        /// Make the start idempotent: the same key and profile returns the same run (1 to 128 visible ASCII characters).
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// After the start, wait up to this many seconds (0 to 25) for the run to end.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List your runs, newest first, as one page `{items, next_cursor}` (`--limit`, `--cursor` page through it).
+    List {
+        /// pending | running | waiting | completed | max_iterations | context_exhausted | timed_out | cancelled | failed
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter to one profile name.
+        #[arg(long)]
+        profile: Option<String>,
+        /// The `next_cursor` of the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one run, with its result once it has ended. `--wait N` long-polls up to N seconds (0 to 25) for it to end.
+    Get {
+        id: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Wait for a run to end (long-polls in steps of 25 seconds) and print its final view. Exits 0 for `completed`, 1 for any other
+    /// end or when `--timeout` passes first (the last view is printed). A 429 or 5xx answer is retried with a short backoff.
+    Wait {
+        id: uuid::Uuid,
+        /// Give up after this many seconds (default: wait until the run ends).
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a run (`POST /v1/agent-runs/:id/cancel`); idempotent. Prints the view (the status settles within seconds).
+    Cancel {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Delete a finished run and its stored data (`DELETE /v1/agent-runs/:id`); a run that has not ended is refused (cancel it first).
+    Delete {
         id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
@@ -1923,6 +2008,169 @@ fn admin_url(base: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
         }
     }
     Ok(url)
+}
+
+/// Builds `{base}/v1/{segments...}` (the user-facing routes of the admin listener), each segment one percent-encoded path segment, as
+/// `admin_url` does for `/admin/...`.
+fn v1_url(base: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base).with_context(|| format!("parsing --url {base:?}"))?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("--url {base:?} cannot be a base for a path"))?;
+        path_segments.push("v1");
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+/// The `POST /v1/agent-runs` body: `deadline_seconds` and `approvals` only when given.
+fn run_start_body(
+    profile: &str,
+    task: &str,
+    deadline_seconds: Option<u64>,
+    approvals: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({"profile": profile, "task": task});
+    if let Some(d) = deadline_seconds {
+        body["deadline_seconds"] = serde_json::json!(d);
+    }
+    if approvals {
+        body["approvals"] = serde_json::json!(true);
+    }
+    body
+}
+
+/// `{base}/v1/agent-runs/{id}[?wait=N]` (`wait` 0 is left out: the same as absent).
+fn run_get_url(base: &str, id: &uuid::Uuid, wait: u64) -> anyhow::Result<reqwest::Url> {
+    let mut url = v1_url(base, &["agent-runs", &id.to_string()])?;
+    if wait > 0 {
+        url.query_pairs_mut().append_pair("wait", &wait.to_string());
+    }
+    Ok(url)
+}
+
+/// Whether a run status is final (everything but `pending`, `running` and `waiting`).
+fn run_status_is_terminal(status: &str) -> bool {
+    !matches!(status, "pending" | "running" | "waiting")
+}
+
+/// The next long-poll step of `run wait`: 25 seconds at most, and no more than `remaining` when a timeout applies. `None`: out of time.
+fn run_wait_step(remaining: Option<u64>) -> Option<u64> {
+    match remaining {
+        None => Some(25),
+        Some(0) => None,
+        Some(r) => Some(r.min(25)),
+    }
+}
+
+/// The task text of `run start`: `--task`, or the file `--task-file` (stdin for `-`). One trailing newline of a file is dropped.
+fn run_task_text(task: Option<String>, task_file: Option<String>) -> anyhow::Result<String> {
+    match (task, task_file) {
+        (Some(t), None) => Ok(t),
+        (None, Some(path)) => {
+            let text = if path == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).context("reading the task from stdin")?;
+                buf
+            } else {
+                std::fs::read_to_string(&path).with_context(|| format!("reading --task-file {path}"))?
+            };
+            Ok(trim_trailing_newline(&text).to_string())
+        }
+        _ => anyhow::bail!("give exactly one of --task and --task-file"),
+    }
+}
+
+/// A non-success answer of the run commands: the status is kept so a caller can tell a retryable one (429, 5xx) from a refusal.
+#[derive(Debug)]
+struct RunHttpError {
+    status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for RunHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RunHttpError {}
+
+/// Whether a failed run request is worth repeating: a 429 or a 5xx answer, or a transport failure (no answer at all). A 4xx refusal is not.
+fn run_error_is_retryable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<RunHttpError>() {
+        Some(e) => e.status == reqwest::StatusCode::TOO_MANY_REQUESTS || e.status.is_server_error(),
+        None => error.downcast_ref::<reqwest::Error>().is_some_and(run_transport_error_is_retryable),
+    }
+}
+
+/// Which transport failures are worth repeating: no connection, a timeout, or a request that went wrong in flight; not a malformed
+/// request (a builder error) or a body that does not decode.
+fn run_transport_error_is_retryable(error: &reqwest::Error) -> bool {
+    !error.is_builder() && (error.is_connect() || error.is_timeout() || error.is_request())
+}
+
+/// How many times `run wait` repeats one failed poll, and the pause before repeat `attempt` (0-based): 500 ms doubling to 5 s.
+const RUN_RETRIES: u32 = 8;
+fn run_retry_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((500u64 << attempt.min(4)).min(5_000))
+}
+
+/// Whether waiting out the pause before retry `attempt` would pass `deadline`.
+fn run_retry_past(deadline: Option<std::time::Instant>, attempt: u32) -> bool {
+    deadline.is_some_and(|d| std::time::Instant::now() + run_retry_pause(attempt) >= d)
+}
+
+/// A GET of a run that repeats a retryable failure (429, 5xx, transport) up to [`RUN_RETRIES`] times with a short backoff; any other
+/// error, or the last one, is returned. A retry never starts or sleeps past `deadline` (the overall `--timeout` of `run wait`).
+async fn run_get_retrying(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut attempt = 0;
+    loop {
+        match run_request(client, reqwest::Method::GET, url.clone(), token, None, None).await {
+            Ok((_, view)) => return Ok(view),
+            Err(error) if attempt < RUN_RETRIES && run_error_is_retryable(&error) && !run_retry_past(deadline, attempt) => {
+                eprintln!("run: {error:#}; retrying");
+                tokio::time::sleep(run_retry_pause(attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// One request of the run commands: the status and the JSON body (`Null` for an empty one); a non-success status is an error with the
+/// server's message.
+async fn run_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: reqwest::Url,
+    token: &str,
+    body: Option<&serde_json::Value>,
+    idempotency_key: Option<&str>,
+) -> anyhow::Result<(reqwest::StatusCode, serde_json::Value)> {
+    let mut req = client.request(method, url).bearer_auth(token);
+    if let Some(key) = idempotency_key {
+        req = req.header("Idempotency-Key", key);
+    }
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(RunHttpError { status, message: rbac_error_message(status, &text) }.into());
+    }
+    let value = if text.is_empty() { serde_json::Value::Null } else { serde_json::from_str(&text)? };
+    Ok((status, value))
 }
 
 /// Trims exactly one trailing newline, matching `kubeclaw-store`'s
@@ -4005,6 +4253,96 @@ async fn run() -> anyhow::Result<()> {
                     rbac_error_message,
                 )
                 .await?;
+            }
+        },
+        Command::Run(RunArgs { action }) => match action {
+            RunAction::Start {
+                profile,
+                task,
+                task_file,
+                deadline_seconds,
+                approvals,
+                idempotency_key,
+                wait,
+                token: TokenArg { token },
+            } => {
+                let task = run_task_text(task, task_file)?;
+                let body = run_start_body(&profile, &task, deadline_seconds, approvals);
+                let (_, mut view) = run_request(
+                    &client,
+                    reqwest::Method::POST,
+                    v1_url(&cli.url, &["agent-runs"])?,
+                    &token,
+                    Some(&body),
+                    idempotency_key.as_deref(),
+                )
+                .await?;
+                if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
+                    // The run exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting, so a failed wait does not
+                    // lose it.
+                    eprintln!("{}", render_manifest_json(&view));
+                    view = run_get_retrying(&client, run_get_url(&cli.url, &id, wait)?, &token, None)
+                        .await
+                        .with_context(|| format!("waiting for run {id} (it was started; use `run get {id}`)"))?;
+                }
+                println!("{}", render_manifest_json(&view));
+            }
+            RunAction::List {
+                status,
+                profile,
+                cursor,
+                token: TokenArg { token },
+            } => {
+                let mut url = v1_url(&cli.url, &["agent-runs"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("status", &status), ("profile", &profile), ("cursor", &cursor)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                    if let Some(limit) = cli.limit {
+                        q.append_pair("limit", &limit.to_string());
+                    }
+                }
+                let (_, page) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&page));
+            }
+            RunAction::Get { id, wait, token: TokenArg { token } } => {
+                let url = run_get_url(&cli.url, &id, wait.unwrap_or(0))?;
+                let (_, view) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&view));
+            }
+            RunAction::Wait { id, timeout, token: TokenArg { token } } => {
+                let started = std::time::Instant::now();
+                let deadline = timeout.map(|t| started + std::time::Duration::from_secs(t));
+                let view = loop {
+                    let remaining = timeout.map(|t| t.saturating_sub(started.elapsed().as_secs()));
+                    let Some(step) = run_wait_step(remaining) else {
+                        // Out of time: the run as it is now.
+                        let url = run_get_url(&cli.url, &id, 0)?;
+                        break run_get_retrying(&client, url, &token, deadline).await?;
+                    };
+                    let url = run_get_url(&cli.url, &id, step)?;
+                    let view = run_get_retrying(&client, url, &token, deadline).await?;
+                    if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
+                        break view;
+                    }
+                };
+                println!("{}", render_manifest_json(&view));
+                if view["status"].as_str() != Some("completed") {
+                    std::process::exit(1);
+                }
+            }
+            RunAction::Cancel { id, token: TokenArg { token } } => {
+                let url = v1_url(&cli.url, &["agent-runs", &id.to_string(), "cancel"])?;
+                let (_, view) = run_request(&client, reqwest::Method::POST, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&view));
+            }
+            RunAction::Delete { id, token: TokenArg { token } } => {
+                let url = v1_url(&cli.url, &["agent-runs", &id.to_string()])?;
+                run_request(&client, reqwest::Method::DELETE, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
             }
         },
         Command::Quota(QuotaArgs { action }) => match action {
@@ -7150,5 +7488,160 @@ mod tests {
         let mut cut = ExportTally::default();
         cut.feed(b"{\"id\":1}\n{\"id\":2");
         assert!(!cut.is_complete());
+    }
+
+    // ---- `run` (the external agent-run API) ----
+
+    fn parse_run(args: &[&str]) -> RunAction {
+        let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "run"];
+        argv.extend_from_slice(args);
+        argv.extend_from_slice(&["--token", "t"]);
+        match Cli::try_parse_from(argv).expect("parses").command {
+            Command::Run(RunArgs { action }) => action,
+            _ => panic!("not the run command"),
+        }
+    }
+
+    const ID: &str = "6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11";
+
+    #[test]
+    fn run_start_parses_every_flag() {
+        let RunAction::Start { profile, task, task_file, deadline_seconds, approvals, idempotency_key, wait, token } = parse_run(&[
+            "start", "--profile", "general", "--task", "find it", "--deadline-seconds", "600", "--approvals",
+            "--idempotency-key", "k-1", "--wait", "25",
+        ]) else {
+            panic!("not start");
+        };
+        assert_eq!((profile.as_str(), task.as_deref(), task_file), ("general", Some("find it"), None));
+        assert_eq!((deadline_seconds, approvals, idempotency_key.as_deref(), wait), (Some(600), true, Some("k-1"), Some(25)));
+        assert_eq!(token.token, "t");
+        let RunAction::Start { task, task_file, approvals, wait, .. } = parse_run(&["start", "--profile", "p", "--task-file", "-"]) else {
+            panic!("not start");
+        };
+        assert_eq!((task, task_file.as_deref(), approvals, wait), (None, Some("-"), false, None));
+    }
+
+    #[test]
+    fn run_start_needs_exactly_one_task_source_and_a_wait_of_at_most_25() {
+        let try_start = |extra: &[&str]| {
+            let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "run", "start", "--profile", "p", "--token", "t"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        assert!(try_start(&[]).is_err(), "no task");
+        assert!(try_start(&["--task", "a", "--task-file", "f"]).is_err(), "both");
+        assert!(try_start(&["--task", "a", "--wait", "26"]).is_err(), "wait over 25");
+        assert!(try_start(&["--task", "a", "--wait", "0"]).is_ok());
+    }
+
+    #[test]
+    fn run_list_get_wait_cancel_delete_parse() {
+        let RunAction::List { status, profile, cursor, .. } = parse_run(&["list", "--status", "running", "--profile", "g", "--cursor", "abc"]) else {
+            panic!("not list");
+        };
+        assert_eq!((status.as_deref(), profile.as_deref(), cursor.as_deref()), (Some("running"), Some("g"), Some("abc")));
+        let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "list", "--limit", "5", "--token", "t"]).unwrap();
+        assert_eq!(cli.limit, Some(5), "the global --limit pages the list");
+        let id: uuid::Uuid = ID.parse().unwrap();
+        let RunAction::Get { id: got, wait, .. } = parse_run(&["get", ID, "--wait", "7"]) else { panic!("not get") };
+        assert_eq!((got, wait), (id, Some(7)));
+        let RunAction::Wait { id: got, timeout, .. } = parse_run(&["wait", ID, "--timeout", "90"]) else { panic!("not wait") };
+        assert_eq!((got, timeout), (id, Some(90)));
+        assert!(matches!(parse_run(&["cancel", ID]), RunAction::Cancel { .. }));
+        assert!(matches!(parse_run(&["delete", ID]), RunAction::Delete { .. }));
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", "not-a-uuid", "--token", "t"]).is_err());
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "events", ID, "--token", "t"]).is_err(), "no events command");
+    }
+
+    #[test]
+    fn run_api_key_authenticates_in_place_of_token() {
+        let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", ID, "--api-key", "kcak_abc"]).unwrap();
+        let Command::Run(RunArgs { action: RunAction::Get { token, .. } }) = cli.command else { panic!("not run get") };
+        assert_eq!(token.token, "kcak_abc");
+    }
+
+    #[test]
+    fn run_start_body_omits_absent_options() {
+        assert_eq!(run_start_body("general", "do it", None, false), serde_json::json!({"profile": "general", "task": "do it"}));
+        assert_eq!(
+            run_start_body("general", "do it", Some(300), true),
+            serde_json::json!({"profile": "general", "task": "do it", "deadline_seconds": 300, "approvals": true})
+        );
+    }
+
+    #[test]
+    fn v1_urls_are_encoded_segments_under_v1() {
+        assert_eq!(v1_url("http://x:9002", &["agent-runs"]).unwrap().as_str(), "http://x:9002/v1/agent-runs");
+        assert_eq!(
+            v1_url("http://x:9002/", &["agent-runs", ID, "cancel"]).unwrap().as_str(),
+            format!("http://x:9002/v1/agent-runs/{ID}/cancel")
+        );
+        assert_eq!(v1_url("http://x", &["agent-runs", "../x"]).unwrap().path(), "/v1/agent-runs/..%2Fx");
+        let id: uuid::Uuid = ID.parse().unwrap();
+        assert_eq!(run_get_url("http://x", &id, 0).unwrap().as_str(), format!("http://x/v1/agent-runs/{ID}"));
+        assert_eq!(run_get_url("http://x", &id, 25).unwrap().as_str(), format!("http://x/v1/agent-runs/{ID}?wait=25"));
+    }
+
+    #[test]
+    fn run_wait_steps_and_terminal_statuses() {
+        assert_eq!(run_wait_step(None), Some(25));
+        assert_eq!(run_wait_step(Some(90)), Some(25));
+        assert_eq!(run_wait_step(Some(7)), Some(7));
+        assert_eq!(run_wait_step(Some(0)), None);
+        for s in ["pending", "running", "waiting"] {
+            assert!(!run_status_is_terminal(s), "{s}");
+        }
+        for s in ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"] {
+            assert!(run_status_is_terminal(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn run_retries_429_and_5xx_and_transport_errors_only() {
+        let http = |code: u16| anyhow::Error::new(RunHttpError { status: reqwest::StatusCode::from_u16(code).unwrap(), message: "m".into() });
+        for code in [429, 500, 502, 503, 504] {
+            assert!(run_error_is_retryable(&http(code)), "{code}");
+        }
+        for code in [400, 401, 403, 404, 409] {
+            assert!(!run_error_is_retryable(&http(code)), "{code}");
+        }
+        assert!(!run_error_is_retryable(&anyhow::anyhow!("a parse error")));
+        assert_eq!(http(429).to_string(), "m", "the message is the server's");
+    }
+
+    #[test]
+    fn run_retry_stops_at_the_overall_deadline() {
+        let now = std::time::Instant::now();
+        assert!(!run_retry_past(None, 7));
+        assert!(!run_retry_past(Some(now + std::time::Duration::from_secs(60)), 0));
+        assert!(run_retry_past(Some(now + std::time::Duration::from_millis(100)), 0), "the 500 ms pause would pass it");
+        assert!(run_retry_past(Some(now), 0));
+    }
+
+    #[tokio::test]
+    async fn run_transport_errors_retry_connect_but_not_builder_errors() {
+        // A refused connection is retryable; an invalid method/URL builder error is not.
+        let client = reqwest::Client::new();
+        let refused = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert!(run_transport_error_is_retryable(&refused), "{refused}");
+        let builder = client.get("http://127.0.0.1:1/").header("bad\nname", "v").send().await.unwrap_err();
+        assert!(builder.is_builder() && !run_transport_error_is_retryable(&builder), "{builder}");
+    }
+
+    #[test]
+    fn run_retry_pause_doubles_to_a_ceiling() {
+        let ms: Vec<u128> = (0..8).map(|a| run_retry_pause(a).as_millis()).collect();
+        assert_eq!(ms, vec![500, 1000, 2000, 4000, 5000, 5000, 5000, 5000]);
+    }
+
+    #[test]
+    fn run_task_text_takes_one_source_and_drops_one_trailing_newline() {
+        assert_eq!(run_task_text(Some("a\n".into()), None).unwrap(), "a\n", "--task is verbatim");
+        let path = std::env::temp_dir().join(format!("kc-run-task-{}.txt", std::process::id()));
+        std::fs::write(&path, "from a file\n").unwrap();
+        assert_eq!(run_task_text(None, Some(path.to_string_lossy().into_owned())).unwrap(), "from a file");
+        std::fs::remove_file(&path).unwrap();
+        assert!(run_task_text(None, Some("/nonexistent/kc-task".into())).is_err());
+        assert!(run_task_text(None, None).is_err());
     }
 }

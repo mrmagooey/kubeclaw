@@ -27,6 +27,7 @@ use crate::channel::registry::ConnectionRegistry;
 pub mod access;
 pub use access::RouteSpec;
 mod agent_routes;
+pub mod agent_run_api;
 mod api_key_routes;
 pub mod activity_api;
 pub mod approval_api;
@@ -416,6 +417,12 @@ pub struct AdminState {
     /// What an agent profile PUT is checked against: the coordinator model, `KUBECLAW_GATEWAY_ALLOWED_MODELS` and
     /// `KUBECLAW_MAX_OUTPUT_TOKENS`. A required argument of `new`: there is no default to forget.
     pub agent_limits: AgentLimits,
+    /// `KUBECLAW_AGENT_RUN_API`: while false every `/v1/agent-runs` route answers `404 agent_run_api_disabled` (after authentication).
+    pub agent_run_api_enabled: bool,
+    /// Starts the external API's runs. A `Weak`, so the launcher stays owned by the wiring alone; a dead or absent starter is a 503.
+    pub agent_run_api: Option<std::sync::Weak<dyn crate::turn::agent::api::ApiRunStarter>>,
+    /// Open `GET /v1/agent-runs/:id?wait=` long-polls, capped per process and per principal.
+    pub agent_run_waiters: agent_run_api::AgentRunWaiters,
 }
 
 /// F1 follow-up: whole-request timeout for the admin REST listener
@@ -470,7 +477,28 @@ impl AdminState {
             approval_keepalive: approval_api::KEEPALIVE,
             approval_ack_wait: approval_api::ACK_WAIT,
             agent_limits,
+            agent_run_api_enabled: false,
+            agent_run_api: None,
+            agent_run_waiters: agent_run_api::AgentRunWaiters::default(),
         }
+    }
+
+    /// The external agent-run API's starter (a `Weak`: the wiring keeps the only strong reference).
+    pub fn with_agent_run_api(mut self, starter: std::sync::Weak<dyn crate::turn::agent::api::ApiRunStarter>) -> Self {
+        self.agent_run_api = Some(starter);
+        self
+    }
+
+    /// `KUBECLAW_AGENT_RUN_API`: turns the `/v1/agent-runs` routes on (default off).
+    pub fn with_agent_run_api_enabled(mut self, enabled: bool) -> Self {
+        self.agent_run_api_enabled = enabled;
+        self
+    }
+
+    /// Test-only: replaces the long-poll caps (production: 64 per process, 4 per principal).
+    pub fn with_agent_run_waiter_caps(mut self, global: usize, per_principal: usize) -> Self {
+        self.agent_run_waiters = agent_run_api::AgentRunWaiters::with_caps(global, per_principal);
+        self
     }
 
     /// Test-only: shortens the approvals stream keepalive (and so its credential re-check interval).
@@ -687,6 +715,7 @@ fn router_routes() -> AdminRoutes {
         .get("/admin/registration", registration_routes::get_registration_route, Access::read("admin:registration"))
         .put("/admin/registration", registration_routes::put_registration_route, Access::admin("admin:registration"))
         .merge(approval_api::routes())
+        .merge(agent_run_api::routes())
         .merge(activity_api::routes())
         .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))

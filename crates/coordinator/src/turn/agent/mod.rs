@@ -9,10 +9,12 @@
 //! same `AgentAdmission` but inserts NOTHING: its row is `pending` and needs the task row that only the background start
 //! creates (`agent_run::insert` refuses `pending` without a `task_id`), so that start inserts it.
 
+pub mod api;
 pub mod launcher;
 pub mod run_metrics;
 mod run;
 
+pub(crate) use run::{RESULT_HEADER_PREFIX, RESULT_HEADER_SUFFIX};
 pub(crate) use run::{capability_not_forwarded_line, finish_preview, inner_context, result_block, result_block_with, run, run_with, Background, ParkedOutcome, ResumeParked, SharedCounts};
 pub use run::{set_summary_timeout_for_test, ParkOutcome, MAX_RUN_APPROVALS, RunOutcome, RUN_SUMMARY_TIMEOUT, FINAL_REPORT_LINE, RESUME_FAILED_TEXT, RESUME_ORPHAN_TEXT, SYSTEM_PREFIX};
 
@@ -30,6 +32,8 @@ use uuid::Uuid;
 
 pub const RUN_AGENT_TOOL: &str = "kubeclaw/run_agent";
 pub const START_AGENT_TOOL: &str = "kubeclaw/start_agent";
+/// The `via` of every authorization of the external agent-run API (audit label).
+pub const API_VIA: &str = "api";
 
 /// The one text for an unknown profile, a profile the principal may not use, a profile whose mode does not fit the tool and a
 /// profile whose model is no longer allowed: the model cannot tell them apart.
@@ -503,6 +507,37 @@ pub fn validate_run_arguments(arguments: &Value) -> Result<(String, String, Vec<
     }
 }
 
+/// The validated body of the external agent-run API's start (docs/specs/2026-12-02-v2-agent-run-api.md 9.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiStart {
+    pub profile: String,
+    pub task: String,
+    pub deadline_seconds: Option<u64>,
+    pub approvals: bool,
+}
+
+/// The external API's body validation: a strict object with `profile`, `task`, `deadline_seconds` (optional) and `approvals` (optional boolean,
+/// default false), checked by the SAME `parse_args` the model's `start_agent` goes through (so the limits are identical). `attachments` is
+/// refused with its own text (the API has no upload route). Returns the refusal's text on failure.
+pub fn validate_api_start(body: &Value) -> Result<ApiStart, String> {
+    let Some(map) = body.as_object() else {
+        return Err("arguments must be an object".to_string());
+    };
+    if map.contains_key("attachments") {
+        return Err("attachments are not supported by this API".to_string());
+    }
+    let approvals = match map.get("approvals") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("approvals must be a boolean".to_string()),
+    };
+    let rest: serde_json::Map<String, Value> = map.iter().filter(|(k, _)| k.as_str() != "approvals").map(|(k, v)| (k.clone(), v.clone())).collect();
+    match parse_args(AgentToolMode::Background, &Value::Object(rest)) {
+        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals }),
+        Err((_, result, _, _)) => Err(result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()),
+    }
+}
+
 /// Who is asking for the run. The checks and their order are shared (`admit_core`); what differs is how the caller is authorized.
 #[derive(Clone, Copy)]
 pub enum AdmitOrigin<'a> {
@@ -513,6 +548,11 @@ pub enum AdmitOrigin<'a> {
     /// only, no chain check, and `tool:kubeclaw/run_agent`, `agent:<profile>` and (with attachments) `tool:kubeclaw/read_attachment` are
     /// authorized here with `via` (`capability:<name>`) on the request.
     Capability { via: &'a str },
+    /// The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md 8.2, R20): always a background run, `agent:<profile>` authorized
+    /// with `via` `api` (no `tool:kubeclaw/run_agent` check), the run id chosen by the caller (idempotency), no chain-depth check and no
+    /// per-turn slot (there is no turn), the per-principal API cap before the `agent_run` quota, `approval_reachable` = `approvals`, no nesting
+    /// and no attachments. `ctx` is a synthetic context whose `conversation` is never read.
+    Api { approvals: bool, run_id: Uuid },
 }
 
 /// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
@@ -523,6 +563,13 @@ enum CoreRefusal {
     /// second one).
     Denied(PreDispatchRefusal),
     TurnEnded,
+    /// API origin only: `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` non-terminal runs already exist.
+    ApiCapped,
+    /// API origin only: the `agent_run` quota refused (the refusal carries its text).
+    ApiQuota(PreDispatchRefusal),
+    /// API origin only: the principal's 20 running tasks or the global background cap is reached (the text names which). Decided
+    /// read-only BEFORE the `agent_run` quota is charged.
+    ApiCapacity(String),
 }
 
 impl From<PreDispatchRefusal> for CoreRefusal {
@@ -562,6 +609,7 @@ pub async fn admit(
         Err(CoreRefusal::Refused(r) | CoreRefusal::Denied(r)) => Err(r),
         // The model path's slot refusal covers a turn that is not live too (`consume_agent_slot` is false for both).
         Err(CoreRefusal::TurnEnded) => Err(turn_limit_reached()),
+        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_)) => anyhow::bail!("an API refusal came back for a model admission"),
     })
 }
 
@@ -583,10 +631,44 @@ pub async fn admit_for_capability(
     // The authorization rows (`tool:kubeclaw/run_agent`, `agent:<profile>`) are written inside the core BEFORE the liveness check, so a turn
     // that has already ended still produces them and then returns `TurnEnded` (nothing spent).
     Ok(match admit_core(deps, ctx, None, AdmitOrigin::Capability { via }, "", arguments).await? {
-        Ok((admission, end, visible)) => CapabilityAdmit::Admitted(Box::new(admission), end, visible),
+        Ok((admission, Some(end), visible)) => CapabilityAdmit::Admitted(Box::new(admission), end, visible),
+        Ok((_, None, _)) => anyhow::bail!("a capability admission came back without its turn's end signal"),
         Err(CoreRefusal::Refused(r)) => CapabilityAdmit::Refused(r),
         Err(CoreRefusal::Denied(r)) => CapabilityAdmit::Denied(r),
         Err(CoreRefusal::TurnEnded) => CapabilityAdmit::TurnEnded,
+        Err(CoreRefusal::ApiCapped | CoreRefusal::ApiQuota(_) | CoreRefusal::ApiCapacity(_)) => anyhow::bail!("an API refusal came back for a capability admission"),
+    })
+}
+
+/// The result of `admit_for_api`.
+#[derive(Debug)]
+pub enum ApiAdmit {
+    /// Admitted: nothing is written yet (a background admission inserts nothing); the caller creates the task and the `pending` row.
+    Admitted(Box<AgentAdmission>),
+    /// An unknown profile, a profile the user or the channel may not use, a mode that does not fit, a model no longer allowed or an
+    /// unusable argument: one answer (`agent profile not available`). A denied authorization already wrote its deny row.
+    NotAvailable,
+    /// The API's per-principal cap of non-terminal runs is reached. Nothing was spent.
+    TooManyRuns,
+    /// The `agent_run` quota refused; the text is the model path's (`quota exceeded for agent_run; retry after <n>s`). The token stays spent.
+    Quota(String),
+    /// The principal's running-task cap or the global background cap is reached (the text names which). Nothing was spent.
+    Capacity(String),
+}
+
+/// The API origin of the admission core (see `AdmitOrigin::Api`). `ctx` is the synthetic admission context; `run_id` the idempotent id.
+pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart, run_id: Uuid) -> anyhow::Result<ApiAdmit> {
+    let mut arguments = json!({"profile": start.profile, "task": start.task});
+    if let Some(d) = start.deadline_seconds {
+        arguments["deadline_seconds"] = json!(d);
+    }
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id }, "", &arguments).await? {
+        Ok((admission, _, _)) => ApiAdmit::Admitted(Box::new(admission)),
+        Err(CoreRefusal::Refused(_) | CoreRefusal::Denied(_)) => ApiAdmit::NotAvailable,
+        Err(CoreRefusal::ApiCapped) => ApiAdmit::TooManyRuns,
+        Err(CoreRefusal::ApiCapacity(text)) => ApiAdmit::Capacity(text),
+        Err(CoreRefusal::ApiQuota((_, result, _, _))) => ApiAdmit::Quota(result["content"][0]["text"].as_str().unwrap_or("quota exceeded for agent_run").to_string()),
+        Err(CoreRefusal::TurnEnded) => anyhow::bail!("an API admission reported an ended turn"),
     })
 }
 
@@ -594,7 +676,8 @@ fn turn_limit_reached() -> PreDispatchRefusal {
     refusal(metrics::RefusalKind::Platform, TURN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded)
 }
 
-type CoreAdmission = (AgentAdmission, tokio::sync::watch::Receiver<()>, Vec<VisibleTool>);
+/// The turn's end receiver is `None` for the API origin (there is no turn).
+type CoreAdmission = (AgentAdmission, Option<tokio::sync::watch::Receiver<()>>, Vec<VisibleTool>);
 
 async fn admit_core(
     deps: &TurnDeps,
@@ -606,14 +689,17 @@ async fn admit_core(
     tool_use_id: &str,
     arguments: &Value,
 ) -> anyhow::Result<Result<CoreAdmission, CoreRefusal>> {
-    let (mode, via) = match origin {
+    // `capability_via`: the capability that started the run (`capability:<name>`), also the run's `started_via`; `audit_via`: the label on every
+    // authorization row (the capability's, or `api`); `api`: `(approvals, run_id)` of the external API origin.
+    let (mode, capability_via, audit_via, api) = match origin {
         AdmitOrigin::Model { tool } => {
             let ToolSource::Agent { mode } = &tool.source else {
                 anyhow::bail!("agent::admit was handed the non-agent tool {}", tool.name);
             };
-            (*mode, None)
+            (*mode, None, None, None)
         }
-        AdmitOrigin::Capability { via } => (AgentToolMode::Foreground, Some(via)),
+        AdmitOrigin::Capability { via } => (AgentToolMode::Foreground, Some(via), Some(via), None),
+        AdmitOrigin::Api { approvals, run_id } => (AgentToolMode::Background, None, Some(API_VIA), Some((approvals, run_id))),
     };
     let args = match parse_args(mode, arguments) {
         Ok(a) => a,
@@ -624,12 +710,12 @@ async fn admit_core(
     }
     // Authorize BEFORE reading the profile: an unknown name and a forbidden one are the same audited deny. The capability origin also
     // authorizes the delegation itself (`tool:kubeclaw/run_agent`, which the model path checked before admission), first.
-    if let Some(via) = via {
+    if let Some(via) = capability_via {
         if !authorize_tool_via(deps.policy.as_ref(), ctx, RUN_AGENT_TOOL, None, Some(via)).await? {
             return Ok(Err(CoreRefusal::Denied(not_available())));
         }
     }
-    let agent_ok = authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, via).await?;
+    let agent_ok = authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, audit_via).await?;
     if !agent_ok {
         return Ok(Err(CoreRefusal::Denied(not_available())));
     }
@@ -664,14 +750,14 @@ async fn admit_core(
     // D1: a `start_agent` from a turn deeper than the limit is refused BEFORE anything is consumed (a refused chain spends no slot
     // and no quota). `>` so that a limit of 0 refuses every follow-up and allows inbound turns (depth 0). `run_agent` never chains,
     // and the capability origin is always foreground.
-    if mode == AgentToolMode::Background && deps.live_turns.chain_depth(&ctx.turn_id.0) > limits.max_chain_depth {
+    if mode == AgentToolMode::Background && api.is_none() && deps.live_turns.chain_depth(&ctx.turn_id.0) > limits.max_chain_depth {
         return Ok(Err(refusal(metrics::RefusalKind::Platform, CHAIN_LIMIT_REACHED, failure::FailureCode::QuotaExceeded).into()));
     }
     // Passing attachments needs the grant that reading them needs (`invoke tool:kubeclaw/read_attachment`), for the CURRENT principal and
     // channel ceiling: otherwise an older handle would let a principal without that grant have the run's model read the bytes. A deny is the
     // same fixed refusal as an unknown handle and spends nothing; the authorization is audited (with `via` for the capability origin).
     if !args.attachments.is_empty() {
-        let read_ok = authorize_tool_via(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None, via).await?;
+        let read_ok = authorize_tool_via(deps.policy.as_ref(), ctx, super::attachment_tools::READ_ATTACHMENT_TOOL, None, audit_via).await?;
         if !read_ok {
             return Ok(Err(CoreRefusal::Denied(refusal(metrics::RefusalKind::Platform, ATTACHMENT_NOT_AVAILABLE, failure::FailureCode::InvalidCall))));
         }
@@ -691,30 +777,54 @@ async fn admit_core(
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
-    let end = match deps.live_turns.consume_agent_slot_and_subscribe(&ctx.turn_id.0, Some(ctx.principal), limits.max_per_turn) {
-        SlotResult::Taken(rx) => rx,
-        SlotResult::Full => return Ok(Err(turn_limit_reached().into())),
-        SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
+    // The API origin has no turn: no slot, no end signal. Its own per-principal cap of non-terminal runs comes BEFORE the quota (spec 8.2 steps 5, 6).
+    let end = if api.is_some() {
+        if agent_run::count_active_api_runs(&deps.pool, ctx.principal.0).await? >= i64::from(limits.api_max_per_principal) {
+            return Ok(Err(CoreRefusal::ApiCapped));
+        }
+        // The caps `create_task` enforces, read here (read-only) BEFORE the `agent_run` quota is charged, so a refusal that can be seen
+        // without writing spends no token. A concurrent start can still take the last slot after this read (the API's per-user start lock
+        // closes that between API starts); `create_task` then decides.
+        match kubeclaw_store::task::agent_headroom(&deps.pool, ctx.principal.0, i64::from(limits.max_background)).await? {
+            kubeclaw_store::task::Headroom::Ok => {}
+            kubeclaw_store::task::Headroom::PrincipalCap => {
+                return Ok(Err(CoreRefusal::ApiCapacity(format!("too many running background tasks (limit {})", kubeclaw_store::task::MAX_RUNNING_TASKS_PER_PRINCIPAL))));
+            }
+            kubeclaw_store::task::Headroom::GlobalCap => return Ok(Err(CoreRefusal::ApiCapacity(crate::task::agent::AGENT_CAPACITY_TEXT.to_string()))),
+        }
+        None
+    } else {
+        match deps.live_turns.consume_agent_slot_and_subscribe(&ctx.turn_id.0, Some(ctx.principal), limits.max_per_turn) {
+            SlotResult::Taken(rx) => Some(rx),
+            SlotResult::Full => return Ok(Err(turn_limit_reached().into())),
+            SlotResult::Ended => return Ok(Err(CoreRefusal::TurnEnded)),
+        }
     };
+    let quota_refusal = |r: PreDispatchRefusal| if api.is_some() { CoreRefusal::ApiQuota(r) } else { CoreRefusal::Refused(r) };
     match quota::check_and_consume(&deps.pool, &ctx.principal, Some(&ctx.channel_instance), QuotaKind::AgentRun).await? {
         QuotaDecision::Allow => {}
         QuotaDecision::Exceeded { retry_after_secs } => {
-            return Ok(Err(refusal(
+            return Ok(Err(quota_refusal(refusal(
                 metrics::RefusalKind::Platform,
                 &format!("quota exceeded for agent_run; retry after {retry_after_secs}s"),
                 failure::FailureCode::QuotaExceeded,
-            )
-            .into()));
+            ))));
         }
         QuotaDecision::AnonymousDenied => {
-            return Ok(Err(refusal(
+            return Ok(Err(quota_refusal(refusal(
                 metrics::RefusalKind::Platform,
                 quota::ANONYMOUS_DENIED_MESSAGE,
                 failure::FailureCode::QuotaExceeded,
-            )
-            .into()));
+            ))));
         }
     }
+    // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
+    // capability starts. The user rule is `user_present`, the same one the inner context uses (`inner_context`). The API origin decides it
+    // itself (`approvals`: the owner decides on `/v1/approvals`, there is no turn).
+    let approval_reachable = match api {
+        Some((approvals, _)) => approvals,
+        None => audit_via.is_none() && user_present(ctx),
+    };
     let listed: Vec<VisibleTool> = match given_visible {
         Some(_) => Vec::new(),
         // Fresh for this context, as a background run lists; narrowed by the profile just below.
@@ -729,22 +839,19 @@ async fn admit_core(
                 deps.capability_token_ttl,
                 &deps.health,
                 None,
-                Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: via.is_none() && user_present(ctx), jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
+                Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
             )
             .await?
             .tools
         }
     };
     let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
-    // P2: an approval is reachable in a run (foreground, or background by parking) only under a turn that has a user, and only for a run no
-    // capability starts (`via`). The user rule is `user_present`, the same one the inner context uses (`inner_context`).
-    let approval_reachable = via.is_none() && user_present(ctx);
     // N3: the child may itself nest only when its own depth is below the maximum (so never at the default maximum of 1).
     // Model-started: neither this run (`via`, the capability path) nor the turn it belongs to (`ctx.started_via`) was started by a capability.
     // The two differ (a capability's run has `via` under an ordinary turn context; a capability-started turn's own calls have `ctx.started_via`), so both stay.
-    let nest = nests(&profile.tools, via.is_none() && ctx.started_via.is_none(), run_depth, limits.max_run_depth);
+    let nest = matches!(origin, AdmitOrigin::Model { .. }) && nests(&profile.tools, ctx.started_via.is_none(), run_depth, limits.max_run_depth);
     let effective = effective_tools(visible, deps.jobs.as_ref(), &profile, EffectiveRules { approval_reachable, nest });
-    let run_id = Uuid::new_v4();
+    let run_id = api.map_or_else(Uuid::new_v4, |(_, id)| id);
     let deadline = (mode == AgentToolMode::Background).then(|| {
         // A stored default is clamped into the documented range, never `unwrap_or(0)`: a malformed row cannot make a run that ends at once.
         let default = u64::try_from(profile.default_deadline_seconds).unwrap_or(MIN_DEADLINE_SECONDS).clamp(MIN_DEADLINE_SECONDS, MAX_DEADLINE_SECONDS);
@@ -757,8 +864,8 @@ async fn admit_core(
             &deps.pool,
             &NewRun {
                 chain_depth: deps.live_turns.chain_depth(&ctx.turn_id.0),
-                started_by: if via.is_some() { StartedBy::Capability } else { StartedBy::Model },
-                started_via: via.map(str::to_string),
+                started_by: if capability_via.is_some() { StartedBy::Capability } else { StartedBy::Model },
+                started_via: capability_via.map(str::to_string),
                 approval_reachable,
                 run_depth,
                 parent_run_id: ctx.agent_run(),

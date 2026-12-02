@@ -191,6 +191,10 @@ pub async fn mint_channel_token_route(
         )
         .with_field("principal"));
     }
+    if body.channel_type == registry::API_CHANNEL_TYPE || body.workload == registry::API_CHANNEL_INSTANCE {
+        tracing::info!(admin = %admin.0, "admin channel-token mint refused: the agent runs API channel is reserved");
+        return Err(super::registry_routes::reserved_channel("no channel token can be minted"));
+    }
     let instance = registry::get_channel_instance(&state.pool, &body.workload)
         .await
         .map_err(|_| AdminError::internal())?;

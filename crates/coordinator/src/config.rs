@@ -164,6 +164,11 @@ pub struct CoordinatorConfig {
     pub agent_max_chain_depth: u32,
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH` (default 1, `0..=1`, docs/specs/2026-11-24-v2-nested-agent-runs.md N2): how deep runs may nest; `0` turns nesting off.
     pub agent_max_run_depth: u32,
+    /// `KUBECLAW_AGENT_RUN_API` (default false, docs/specs/2026-12-02-v2-agent-run-api.md section 5): the external agent-run API on the admin
+    /// listener; also the startup ensure of the `kubeclaw-api` channel instance.
+    pub agent_run_api: bool,
+    /// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` (default 5, `1..=20`): non-terminal API runs per user.
+    pub agent_run_api_max_per_principal: u32,
     /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (default empty, D5): per-model context windows, `model=tokens` comma list. A model without an entry
     /// uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`. Check with `validate_model_windows` once `KUBECLAW_MAX_OUTPUT_TOKENS` is known.
     pub model_windows: std::collections::HashMap<String, u32>,
@@ -336,6 +341,8 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_background", &self.agent_max_background)
             .field("agent_max_chain_depth", &self.agent_max_chain_depth)
             .field("agent_max_run_depth", &self.agent_max_run_depth)
+            .field("agent_run_api", &self.agent_run_api)
+            .field("agent_run_api_max_per_principal", &self.agent_run_api_max_per_principal)
             .field("model_windows", &self.model_windows)
             .field("tool_rationale", &self.tool_rationale)
             .field("activity", &self.activity)
@@ -679,6 +686,9 @@ impl CoordinatorConfig {
         let agent_max_background = parse_agent_max_background(std::env::var_os("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?;
         let agent_max_chain_depth = parse_agent_max_chain_depth(std::env::var_os("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
         let agent_max_run_depth = parse_agent_max_run_depth(std::env::var_os("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?;
+        let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", std::env::var_os("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
+        let agent_run_api_max_per_principal =
+            parse_agent_run_api_max_per_principal(std::env::var_os("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL").as_deref())?;
         let model_windows = parse_model_windows(std::env::var_os("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
@@ -734,6 +744,8 @@ impl CoordinatorConfig {
             agent_max_background,
             agent_max_chain_depth,
             agent_max_run_depth,
+            agent_run_api,
+            agent_run_api_max_per_principal,
             model_windows,
             oidc_issuer,
             oidc_clock_skew_secs,
@@ -1224,6 +1236,18 @@ pub fn parse_agent_max_run_depth(raw: Option<&std::ffi::OsStr>) -> anyhow::Resul
     Ok(u32::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL`: unset = 5; otherwise ASCII digits only within `1..=20`.
+pub fn parse_agent_run_api_max_per_principal(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL as u64,
+        1,
+        crate::turn::control::MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL as u64,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_MODEL_CONTEXT_WINDOWS`: unset or EMPTY (deliberately, so an empty chart value means "none") = no entries; otherwise a comma list of `model=tokens`. A model name is
 /// non-empty, has no whitespace or control character and no `=`; tokens are ASCII digits, at least `MIN_CONTEXT_WINDOW_TOKENS`, within
 /// `u32`. An empty entry (`a=64000,`), a repeated model or anything else is a startup error naming the variable.
@@ -1440,6 +1464,8 @@ mod tests {
         "KUBECLAW_AGENT_MAX_BACKGROUND",
         "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
         "KUBECLAW_AGENT_MAX_RUN_DEPTH",
+        "KUBECLAW_AGENT_RUN_API",
+        "KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL",
         "KUBECLAW_MODEL_CONTEXT_WINDOWS",
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
@@ -1785,6 +1811,8 @@ mod tests {
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
             agent_max_chain_depth: crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             agent_max_run_depth: crate::turn::control::DEFAULT_AGENT_MAX_RUN_DEPTH,
+            agent_run_api: false,
+            agent_run_api_max_per_principal: crate::turn::control::DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL,
             model_windows: Default::default(),
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
@@ -2426,6 +2454,13 @@ mod tests {
     #[test]
     fn chain_depth_and_model_windows_parse_and_refuse_garbage() {
         let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_agent_run_api_max_per_principal(None).unwrap(), 5);
+        assert_eq!(parse_agent_run_api_max_per_principal(os("1")).unwrap(), 1);
+        assert_eq!(parse_agent_run_api_max_per_principal(os("20")).unwrap(), 20);
+        for bad in ["0", "21", "", "-1", "+3", "3.0", " 3", "x"] {
+            let e = parse_agent_run_api_max_per_principal(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL"), "{bad:?}: {e}");
+        }
         assert_eq!(parse_agent_max_chain_depth(None).unwrap(), 3);
         assert_eq!(parse_agent_max_chain_depth(os("0")).unwrap(), 0);
         assert_eq!(parse_agent_max_chain_depth(os("10")).unwrap(), 10);
@@ -2477,15 +2512,27 @@ mod tests {
         let cfg = CoordinatorConfig::from_env().unwrap();
         assert_eq!(cfg.agent_max_chain_depth, 3);
         assert_eq!(cfg.agent_max_run_depth, 1);
+        assert!(!cfg.agent_run_api);
+        assert_eq!(cfg.agent_run_api_max_per_principal, 5);
         assert!(cfg.model_windows.is_empty());
         std::env::set_var("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "5");
         std::env::set_var("KUBECLAW_AGENT_MAX_RUN_DEPTH", "0");
+        std::env::set_var("KUBECLAW_AGENT_RUN_API", "true");
+        std::env::set_var("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL", "20");
         std::env::set_var("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=64000");
         let cfg = CoordinatorConfig::from_env().unwrap();
         assert_eq!(cfg.agent_max_chain_depth, 5, "positive control: the overrides apply");
         assert_eq!(cfg.agent_max_run_depth, 0);
+        assert!(cfg.agent_run_api);
+        assert_eq!(cfg.agent_run_api_max_per_principal, 20);
         assert_eq!(cfg.model_windows["m"], 64_000);
-        for (var, bad) in [("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "11"), ("KUBECLAW_AGENT_MAX_RUN_DEPTH", "2"), ("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=oops")] {
+        for (var, bad) in [
+            ("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "11"),
+            ("KUBECLAW_AGENT_MAX_RUN_DEPTH", "2"),
+            ("KUBECLAW_AGENT_RUN_API", "TRUE"),
+            ("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL", "21"),
+            ("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=oops"),
+        ] {
             let good = std::env::var(var).unwrap();
             std::env::set_var(var, bad);
             let err = CoordinatorConfig::from_env().expect_err(bad);

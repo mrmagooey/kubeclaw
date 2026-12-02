@@ -192,7 +192,7 @@ pub async fn task_tick(deps: &std::sync::Arc<crate::turn::TurnDeps>) -> crate::s
         Ok(Ok(outcomes)) => {
             for (id, outcome) in outcomes {
                 // A deferral logs once per row (the first attempt); a line per tick would be noise.
-                if outcome != delivery::DeliveryOutcome::Deferred {
+                if !matches!(outcome, delivery::DeliveryOutcome::Deferred | delivery::DeliveryOutcome::ApiRun) {
                     tracing::info!(task = %id.0, outcome = ?outcome, "task delivery");
                 }
             }

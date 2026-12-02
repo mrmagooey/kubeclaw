@@ -65,6 +65,7 @@ mod tests {
             ("kubeclaw_agent_run_resumes_total", "counter"),
             ("kubeclaw_agent_run_compactions_total", "counter"),
             ("kubeclaw_agent_run_approvals_total", "counter"),
+            ("kubeclaw_agent_api_runs_total", "counter"),
             ("kubeclaw_turn_output_truncated_total", "counter"),
             ("kubeclaw_reply_summary_total", "counter"),
             ("kubeclaw_reply_summary_store_failures_total", "counter"),

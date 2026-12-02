@@ -1168,12 +1168,28 @@ fn log_channel_put(principal: &PrincipalId, m: &ChannelManifest, outcome: &Chann
     }
 }
 
+/// The 409 for every write that would touch the system channel of the agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6).
+/// `what` names the refused action.
+pub(super) fn reserved_channel(what: &str) -> AdminError {
+    AdminError::conflict(
+        "reserved_channel",
+        format!(
+            "{what}: the channel type `{}` and the channel instance `{}` are reserved for the agent runs API",
+            registry::API_CHANNEL_TYPE,
+            registry::API_CHANNEL_INSTANCE
+        ),
+    )
+}
+
 pub async fn put_channel_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
+    if name == registry::API_CHANNEL_TYPE {
+        return Err(reserved_channel("the channel manifest cannot be replaced"));
+    }
     let manifest = validate_channel_manifest(&body, &state.catalog)
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     if manifest.type_ != name {
@@ -1310,6 +1326,9 @@ pub async fn delete_channel_route(
     Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
+    if name == registry::API_CHANNEL_TYPE {
+        return Err(reserved_channel("the channel manifest cannot be deleted"));
+    }
     match registry::delete_channel(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "channel", name = %name, action = "delete", "admin registry delete");

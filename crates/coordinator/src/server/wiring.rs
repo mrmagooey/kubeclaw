@@ -120,6 +120,20 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     } = externals;
     let broker_bare_base_url = bare_broker_base_url(&config);
 
+    // The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6): the system channel type and the `kubeclaw-api`
+    // instance that anchor every API run are created if absent, after the migrations (the pool is migrated) and before any listener or
+    // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
+    if config.agent_run_api {
+        let ensured = kubeclaw_store::registry::ensure_api_channel(&pool)
+            .await
+            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
+        tracing::info!(
+            manifest_created = ensured.manifest_created,
+            instance_created = ensured.instance_created,
+            "agent runs API enabled; system channel ensured"
+        );
+    }
+
     let registry = Arc::new(ConnectionRegistry::new());
 
     // Fix A (final review round): wires `ConnectionRegistry`'s redelivery
@@ -518,6 +532,8 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
                 thinking_budget_tokens: thinking_budget,
             },
         )
+        .with_agent_run_api_enabled(config.agent_run_api)
+        .with_agent_run_api(Arc::downgrade(&(agent_launcher.clone() as Arc<dyn crate::turn::agent::api::ApiRunStarter>)))
         .with_background_max_seconds(config.background.max_deadline_seconds)
         .with_tool_scratch_max_mib(config.background.scratch_max_mib)
         .with_sandbox_warm_max_seconds(config.sandbox_warm_max_seconds)

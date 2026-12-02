@@ -229,6 +229,80 @@ pub async fn claim_or_load(
     )
 }
 
+/// Outcome of [`create_api_conversation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiConversation {
+    /// A new conversation, owned by the principal and marked DIRECT.
+    Created(uuid::Uuid),
+    /// A conversation with this `(instance, ref)` already exists (an idempotent retry); nothing was written.
+    Existing(uuid::Uuid),
+    /// The principal is not `active`: nothing was inserted.
+    PrincipalInactive,
+}
+
+/// Creates the conversation of an API run: `INSERT ... ON CONFLICT DO NOTHING RETURNING id` with `owner_principal = principal`, only
+/// while the principal is `active` (`FOR SHARE` on the user row, as [`claim_or_load`]), then marks it DIRECT. A conflict returns the
+/// existing id.
+pub async fn create_api_conversation(
+    pool: &PgPool,
+    instance: &str,
+    conversation_ref: &str,
+    principal: uuid::Uuid,
+) -> anyhow::Result<ApiConversation> {
+    let mut tx = pool.begin().await.context("create_api_conversation: begin")?;
+    let status: Option<String> = sqlx::query_scalar(r#"SELECT status FROM "user" WHERE id = $1 FOR SHARE"#)
+        .bind(principal)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("create_api_conversation: principal status")?;
+    let active = status.as_deref() == Some("active");
+    let inserted: Option<uuid::Uuid> = if active {
+        sqlx::query_scalar(
+            "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal, kind) VALUES ($1, $2, $3, 1) \
+             ON CONFLICT (channel_instance_id, conversation_ref) DO NOTHING RETURNING id",
+        )
+        .bind(instance)
+        .bind(conversation_ref)
+        .bind(principal)
+        .fetch_optional(&mut *tx)
+        .await
+        .context("create_api_conversation: insert")?
+    } else {
+        None
+    };
+    if let Some(id) = inserted {
+        tx.commit().await.context("create_api_conversation: commit")?;
+        return Ok(ApiConversation::Created(id));
+    }
+    let existing: Option<uuid::Uuid> =
+        sqlx::query_scalar("SELECT id FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2")
+            .bind(instance)
+            .bind(conversation_ref)
+            .fetch_optional(&mut *tx)
+            .await
+            .context("create_api_conversation: load existing")?;
+    tx.commit().await.context("create_api_conversation: commit")?;
+    Ok(match existing {
+        Some(id) => ApiConversation::Existing(id),
+        None if !active => ApiConversation::PrincipalInactive,
+        // Deleted between the conflict and the read: the caller retries the start.
+        None => anyhow::bail!("create_api_conversation: the conversation vanished between the insert conflict and the lookup"),
+    })
+}
+
+/// Deletes a conversation that no `agent_run` references and no `running` task is anchored to (a start that failed after creating it);
+/// plain DELETE, no audit. Returns whether a row went. A conversation with a run is left alone, and so is one a concurrent start's task
+/// already uses (the task is created before its run row, so a loser must never remove the winner's conversation in between).
+pub async fn delete_orphan(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool> {
+    Ok(sqlx::query("DELETE FROM conversation c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM agent_run r WHERE r.conversation_id = c.id) AND NOT EXISTS (SELECT 1 FROM task t WHERE t.conversation_id = c.id AND t.status = 'running')")
+        .bind(id)
+        .execute(pool)
+        .await
+        .context("delete_orphan")?
+        .rows_affected()
+        == 1)
+}
+
 /// Records what the adapter said about the conversation, monotonically (spec 4.4): GROUP absorbs, and anything that is not an
 /// explicit DIRECT (UNSPECIFIED, GROUP, an unknown number) counts as GROUP, the same fail-closed rule `dm_only` and `/secret` use.
 /// One statement, so concurrent Inbounds cannot interleave a read and a write. A missing conversation matches nothing.
@@ -1668,6 +1742,8 @@ pub enum EraseBy {
     /// transaction itself reads the instance's override (`COALESCE(conversation_retention_days, default_days)`), requires it to be
     /// above 0 and uses it for the idleness re-check and the audit reason (errata E4): an override changed since selection wins.
     Retention { default_days: i32 },
+    /// A user deleting their own API run's conversation (`principal` = the user, `via` `'api'`).
+    Api(uuid::Uuid),
 }
 
 async fn erase_core(
@@ -1991,6 +2067,7 @@ async fn erase_core(
         ),
         EraseBy::Admin(a) => (Some(a), "admin".to_string(), "admin".to_string()),
         EraseBy::SelfErase(u) => (Some(u), "self".to_string(), "self-erasure".to_string()),
+        EraseBy::Api(u) => (Some(u), "api".to_string(), "api".to_string()),
         EraseBy::Retention { .. } => (
             None,
             "retention".to_string(),

@@ -1176,6 +1176,55 @@ pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyho
     Ok(active == Some(true))
 }
 
+/// Characters of a task's text kept by [`api_result_text`]: the 16000-character report plus its framing header line (about 100 characters)
+/// with slack. The SQL is built from this constant, so the two cannot drift.
+pub const API_RESULT_TEXT_CHARS: i32 = 16400;
+
+/// The text blocks of the task's `result_content` joined by newline and cut to [`API_RESULT_TEXT_CHARS`] characters IN SQL: the stored
+/// blob may hold megabytes of forwarded files and is never loaded, and each block is cut inside the lateral before the aggregate, so a
+/// huge block is not aggregated whole. `None` when the task has no result or no text block.
+pub async fn api_result_text(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<String>> {
+    let n = API_RESULT_TEXT_CHARS;
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT left(string_agg(b.t, E'\\n' ORDER BY b.ord), {n}) \
+           FROM task k, LATERAL (SELECT left(e->>'text', {n}) AS t, o AS ord \
+                                   FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.result_content) = 'array' THEN k.result_content ELSE '[]'::jsonb END) \
+                                        WITH ORDINALITY AS x(e, o) \
+                                  WHERE e->>'type' = 'text' AND e->>'text' IS NOT NULL) b \
+          WHERE k.id = $1 \
+          GROUP BY k.id"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Which cap, if any, a new agent task would hit ([`agent_headroom`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Headroom {
+    Ok,
+    /// The principal has [`MAX_RUNNING_TASKS_PER_PRINCIPAL`] running tasks (all sources).
+    PrincipalCap,
+    /// `global_cap` running agent tasks exist.
+    GlobalCap,
+}
+
+/// Read-only: the counts [`create_task`] checks for an agent task, per-principal first. Not a reservation: a concurrent create can
+/// still take the last slot, and `create_task` decides finally.
+pub async fn agent_headroom(pool: &PgPool, principal: uuid::Uuid, global_cap: i64) -> anyhow::Result<Headroom> {
+    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'")
+        .bind(principal)
+        .fetch_one(pool)
+        .await?;
+    if running >= MAX_RUNNING_TASKS_PER_PRINCIPAL {
+        return Ok(Headroom::PrincipalCap);
+    }
+    let global: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'agent' AND status = 'running'")
+        .fetch_one(pool)
+        .await?;
+    Ok(if global >= global_cap { Headroom::GlobalCap } else { Headroom::Ok })
+}
+
 /// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
 /// rows must never hold more than one result in memory (`load_result_content` fetches it per row, at injection).
 pub(crate) fn cols_without_content() -> String {

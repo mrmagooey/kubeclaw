@@ -69,15 +69,15 @@ parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured`, `invalid_idempotency_key`, `invalid_request`, `invalid_status` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
-| 403 | `forbidden`, `escalation_refused` | the caller lacks the grant, or the change would exceed the caller's own grants |
-| 404 | `not_found` | no such resource |
+| 403 | `forbidden`, `escalation_refused`, `api_not_permitted`, `agent_not_available` | the caller lacks the grant, or the change would exceed the caller's own grants |
+| 404 | `not_found`, `agent_run_api_disabled` | no such resource; every `/v1/agent-runs` route while `KUBECLAW_AGENT_RUN_API` is off (after authentication) |
 | 409 | `conflict` and the specific codes in [409 conflict codes](#409-conflict-codes) | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
-| 429 | `export_limit` | `GET /admin/audit/authz/export` while 8 exports are open in the process or 2 for the caller (see [GET /admin/audit/authz/export](#get-adminauditauthzexport)) |
+| 429 | `export_limit`, `too_many_runs`, `quota_exceeded`, `capacity_reached`, `too_many_waiters` | `GET /admin/audit/authz/export` while 8 exports are open in the process or 2 for the caller (see [GET /admin/audit/authz/export](#get-adminauditauthzexport)); the agent runs API's caps (see [Agent runs API](#agent-runs-api)) |
 | 501 | `admin_oidc_disabled` | `POST /authenticate` with `type: oidc` while admin OIDC login is not enabled (see [POST /authenticate](#post-authenticate)) |
-| 503 | `kubernetes_unavailable` | `GET /admin/volumes/orphans` and `POST /admin/volumes/orphans/release`: the PVC listing failed (a release never goes ahead on a failed listing) |
+| 503 | `agent_run_api_unavailable`, `kubernetes_unavailable` | `GET /admin/volumes/orphans` and `POST /admin/volumes/orphans/release`: the PVC listing failed (a release never goes ahead on a failed listing); `POST /v1/agent-runs`: the `kubeclaw-api` instance is missing |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
 A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
@@ -109,7 +109,7 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `user_pending` | `POST /admin/users/:username/enable`, `POST /admin/users/:username/api-keys` | the user is pending approval (approve or reject it first) |
 | `user_erased` | `POST /admin/users/:username/enable` | an erased user stays a disabled tombstone |
 | `user_not_disabled` | `POST /admin/users/:username/erase` | the user is not disabled (also when it was re-enabled during the erase) |
-| `conversation_busy` | `DELETE /admin/conversations/:id`, `POST /admin/users/:username/erase` | the conversation's turn slot could not be taken in time; retry |
+| `conversation_busy` | `DELETE /admin/conversations/:id`, `DELETE /v1/agent-runs/:id`, `POST /admin/users/:username/erase` | the conversation's turn slot could not be taken in time; retry |
 | `conversation_already_owned` | `PUT /admin/conversations/:id/owner` | the conversation already has an owner |
 | `api_key_name_taken` | `POST /admin/users/:username/api-keys` | the user already has a key with that name |
 | `already_linked` | `POST /admin/identities` | the identity is already linked |
@@ -134,6 +134,10 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `backend_cannot_store_keys` | `POST /admin/services` | the `file` secret backend cannot store service keys |
 | `secret_referenced` | `DELETE /admin/secrets/:name` | a service references the secret (the message lists the service ids) |
 | `raced_with_service` | `DELETE /admin/secrets/:name` | a service began using the secret while its backend value was deleted: the value is gone and must be set again |
+| `reserved_channel` | `PUT /admin/registry/channels/api`, `DELETE /admin/registry/channels/api`, `PUT /admin/channel-instances/:id`, `POST /admin/channel-instances/kubeclaw-api/credential`, `POST /admin/channel-tokens` | the channel type `api` and the instance `kubeclaw-api` belong to the agent runs API: the type cannot be written or deleted, no other instance of type `api` can exist and `kubeclaw-api` cannot be created by hand or given another type (editing the existing instance with `"type": "api"` is allowed), and no credential or channel token can be issued for them |
+| `idempotency_key_used` | `POST /v1/agent-runs` | the key's run no longer exists (deleted, erased, retention), or another start of the same key won the race for it; use a new key |
+| `request_in_progress` | `POST /v1/agent-runs` | another start of the same user held the per-user start lock for more than 10 seconds (or a concurrent start with the same `Idempotency-Key` has not made its run visible yet); retry |
+| `run_not_terminal` | `DELETE /v1/agent-runs/:id` | the run has not ended; cancel it first |
 
 ### Pagination
 
@@ -544,6 +548,8 @@ Grant `admin:channels`, read. List of channel type manifests.
 Grant `admin:channels`, admin. Body: the channel manifest (`type` equals `:name`; `credential_mode` is `local` or
 `brokered`; `allowed_entries` is the catalog entries instances of the type may be issued tokens for).
 
+The name `api` is reserved for the agent runs API's system channel type: `PUT` and `DELETE /admin/registry/channels/api` are `409 reserved_channel` ([Agent runs API](#agent-runs-api)).
+
 ### GET /admin/registry/channels/:name
 
 Grant `admin:channels`, read. The manifest, or `404`.
@@ -721,6 +727,8 @@ deliver; by exposure `narrated` > `final` > `summary`), `reply_default` (what an
 `output: thinking_max is stream and thinking_in_groups is true: in group conversations the model's thinking is sent to the adapter and visible to every member of the group`. A `PUT` leaving `activity_members: true` on an instance that is not `adapter_attested` with `group_policy: members` carries the warning
 `output: activity_members is true but this instance is not adapter_attested with group_policy members: no conversation roster is accepted, so it has no effect` (a warning, not an error).
 
+The instance `kubeclaw-api` (type `api`) is the agent runs API's anchor and is created by the coordinator at startup when `KUBECLAW_AGENT_RUN_API=true`. It can only be edited (send `"type": "api"` again; `ceiling_role` and `conversation_retention_days` are the useful fields); creating it by hand, giving it another type or creating any other instance of type `api` is `409 reserved_channel`.
+
 ### GET /admin/channel-instances/:id
 
 Read. The instance, or `404`.
@@ -733,6 +741,8 @@ Admin. `204`; `409 in_use` while a schedule still targets it (cancel the schedul
 
 Admin. No body. Rotates the credential: the response carries the new one-time `credential`; the old one stops working
 at once, including for an adapter that is connected (it is disconnected and must reconnect).
+
+`kubeclaw-api` has no adapter and its credential is never shown: rotating it is `409 reserved_channel`.
 
 ## Roles, bindings, groups, quota
 
@@ -847,6 +857,8 @@ of the wrong kind for the type's `credential_mode` are a `400`. The mint writes 
 (`resource = channel-token:<workload>`); the token itself is never logged or stored.
 
 A running adapter renews its own token without an admin: see `POST /v1/channel-token` below.
+
+A token for `channel_type` `api` or workload `kubeclaw-api` is `409 reserved_channel` (no adapter can attach to the agent runs API's instance).
 
 ### POST /admin/registry/capabilities/:name/service-token
 
@@ -1214,6 +1226,45 @@ code `approval_declined`) and a repeat of the same call in the turn is refused t
 `operator_denied` and `via` `admin:<principal uuid>`. `200` with the recorded view (or `202` if no outcome is recorded
 within 5 seconds), `409 not_pending` with `state`, `404 not_found`. `kubeclaw-admin approval deny <id>`.
 
+## Agent runs API
+
+Routes under `/v1/agent-runs` let a user start a background subagent run and follow it (`docs/specs/2026-12-02-v2-agent-run-api.md`). They are served on the admin listener, need **no** `admin:*` grant, and are owner-only: a run is visible to, and controllable by, exactly the user who started it. They answer `404 agent_run_api_disabled` (after authentication) unless the coordinator runs with `KUBECLAW_AGENT_RUN_API=true`.
+
+- **Credentials.** The user's own session token or any API key of that user (an `approvals: true` key is a full key, so it works here too). A missing or unknown credential and the anonymous principal are `401`; there is no admin variant.
+- **Authorization.** Only a start is authorized: `invoke api:agent_runs` and `invoke agent:<profile>`, both under the channel instance `kubeclaw-api`, so a start needs the user's own grants AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role` (see INSTALL, "The agent runs API"). A start without any of the three is `403 api_not_permitted` and writes an audit row with `via` `api`. Reading, cancelling and deleting need only authentication and ownership.
+- **One answer for foreign ids.** An id that does not exist, another user's run, a run started by chat or a capability, and a run of another channel are one `404 not_found`.
+- **Object.** `{id, profile, status, created_at, started_at, ended_at, deadline_at, iterations, tool_calls, model_calls, input_tokens, output_tokens, approvals, approval_reachable, pending_approval_id, task, is_error, result, result_source}`; every key is always present, timestamps are RFC 3339 UTC. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)): `pending`, `running` and `waiting` are not terminal. `approvals` is how many times the run parked. `approval_reachable` is `true` for a run started with `approvals: true`. `pending_approval_id` names the approval a `waiting` run is parked on (the id only, never the arguments; decide it on [`/v1/approvals`](#user-approvals)). `task` is the text the run was started with. `is_error` is `null` until the run ends, then `true` for `timed_out`, `cancelled` and `failed`. `result` is `null` until the run ends; then it is the report text (the text blocks of the run's task result, the framing header line removed, at most 16000 characters, already filtered by the tool output rules) with `result_source` `"task"`, or, when that text is gone (task-result retention cleared it) or was never written (a run cancelled, timed out or failed before it reported), the run's preview (at most 2000 characters) with `result_source` `"preview"`, or `null` and `null` when there is nothing. Files and links the run produced are not returned.
+- **Headers.** Every response carries `Cache-Control: no-store`.
+- **Code summary.** `401`; `404 agent_run_api_disabled`, `404 not_found`; `400 invalid_idempotency_key` / `invalid_request` / `invalid_id` / `invalid_query` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 api_not_permitted` / `agent_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable`.
+
+### POST /v1/agent-runs
+
+Starts a background run as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters). Body, a strict JSON object (an unknown key is `400 invalid_request`): `profile` (string, an agent profile name that allows background mode), `task` (string, 1 to 16000 characters), `deadline_seconds` (optional integer `30..=86400`, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, the profile's default when absent) and `approvals` (optional boolean, default `false`: `false` leaves every approval-gated tool out of the run, `true` lets a gated call park the run for a decision on `/v1/approvals`). `attachments` is refused (`400 invalid_request`, field `attachments`: `attachments are not supported by this API`).
+
+Success is `202` with the run object (status `pending`, `result` `null`) and `Location: /v1/agent-runs/<id>`. With an `Idempotency-Key` the run id is derived from the user, the key and the profile: a repeat answers `200` with the CURRENT object of that run (the repeated body is not compared, so the same key and profile with another task returns the first run). A key stays used for good: after the run was deleted, erased or removed by retention the same key is `409 idempotency_key_used`. Without the header a start is not idempotent.
+
+Refusals, in the order they are checked: `401`; `404 agent_run_api_disabled`; `400 invalid_idempotency_key` (field `Idempotency-Key`); `400 invalid_request` (the text names the field when there is one); `503 agent_run_api_unavailable` (no starter wired, or the `kubeclaw-api` instance does not exist); `403 api_not_permitted`; `409 idempotency_key_used`; `403 agent_not_available` (an unknown, forbidden or background-incapable profile, or a model that is no longer allowed: one answer for all); `429 too_many_runs` (`KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` non-terminal API runs); `429 quota_exceeded` (the `agent_run` or `task_create` quota); `429 capacity_reached` (20 running tasks for the user, or `KUBECLAW_AGENT_MAX_BACKGROUND`); `409 request_in_progress` (another start of the same user still holds the start lock after 10 seconds; retry); `500`. A refusal before the run is created writes no task row, so it never burns the key.
+
+#### The workload gateway route
+
+The same path on the workload gateway is a different route on a different listener, not this one: it is served on the workload gateway to a capability that holds a Turn-mode delegation (`x-kubeclaw-delegation`), and is listed here because its manifest key and its audit rows are an operator concern. Body `{profile, task, attachments?}` (strict, at most 64 KiB), response `{run_id, status, isError, content}` with `Cache-Control: no-store`; the call is synchronous and bounded by about 110 seconds. Refusals, in the order they are checked: `429 concurrency_cap` (pool of 8, at most 4 per capability; not audited), `401` (`no_token`, `invalid_token`, `turn_ended`), the usual session refusals (`depth_exceeded`; Turn mode does not check the user's status, so a disabled user is refused later by the `invoke` authorizations with the generic `agent profile not available`), `403 wrong_kind` (not a Turn-mode token, or `via` not `capability:`), `403` `subagent runs cannot start subagent runs` (a token minted inside a run), `400 invalid_request_error`/`413 request_too_large`/`408 request_timeout` (body, or a body not received in time), `403 not_declared` (the live manifest's `uses.agents`, or `uses.attachments` with attachments, does not allow it), `503 agent_runs_unavailable` (no launcher wired), `403` `the delegation expires too soon to start a subagent run` (less than 10 seconds of token life), `429 nested_budget_exceeded`, `403 agent profile not available` / `attachment not available` (the user lacks `invoke tool:kubeclaw/run_agent`, `invoke agent:<profile>` or `invoke tool:kubeclaw/read_attachment`, under the channel ceiling), `403 subagent limit reached for this turn`, `403 quota exceeded for agent_run; retry after <n>s` and, for an anonymous identity without access on the channel, `403 not permitted: this identity has no access on this channel`. Every refusal after the principal is known writes a deny row with `via` set to `capability:<name>`, except the 429 of the concurrency pool. Full description: [capability author guide 5q](capability-author-guide.md#5q-starting-subagent-runs-post-v1agent-runs).
+
+### GET /v1/agent-runs
+
+The caller's API runs, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every list). Filters: `status` (a run status, else `400 invalid_status`) and `profile`; an unknown parameter is `400 invalid_query`. An item is the run object without `task`, `result`, `result_source`, `pending_approval_id` and `approvals`.
+
+### GET /v1/agent-runs/:id
+
+The run object. `400 invalid_id` for an id that is not a UUID; `404` as above. `wait` (an integer `0..=25`, seconds; else `400 invalid_query`, field `wait`; `0` and absent are the same) long-polls: a run that has ended answers at once, otherwise the server re-reads the run once a second until it ends or `wait` seconds passed and answers the object as it then is (a run that is still not terminal is a normal `200`: call again). A long-poll holds a permit, at most 4 per user and 64 per process, otherwise `429 too_many_waiters`; a read of a finished run never needs one.
+
+### POST /v1/agent-runs/:id/cancel
+
+Empty body. Cancels the run's task (`cancelled_by` `api:<user>`, one audit row `task:<id>`, `task cancelled via api`). `202` with the object when this call cancelled it (the status may still read `running` or `waiting`: the run ends within seconds, poll or `wait`); `200` with the object when the task had already ended (idempotent); `404` as above.
+
+### DELETE /v1/agent-runs/:id
+
+Deletes a run that has ended, with its conversation and stored data; `204`. A run that has not ended is `409 run_not_terminal` (`cancel the run first`); `409 conversation_busy` when the run's turn slot could not be taken in time (retry). The deletion writes one audit row (`conversation:<uuid>`, `via` `api`). The run's `Idempotency-Key` is burned. `404` as above, and for a run deleted meanwhile.
+
 ## Subagents
 
 Profiles and runs of coordinator-run subagent loops (`docs/specs/2026-11-21-v2-subagents.md` sections 4.2 and Q18).
@@ -1283,11 +1334,7 @@ ended_at, started_by, started_via}`:
 | `max_iterations`, `context_exhausted`, `timed_out` | stopped by the profile's iteration cap, by running out of context, or by its timeout / deadline |
 | `cancelled`, `failed` | cancelled before it finished, or failed (a model, tool, attachment or resume failure) |
 
-`pending`, `running` and `waiting` are the non-terminal statuses; the other six are terminal. `started_by` is `model` (a `run_agent` or `start_agent` call) or `capability` (`POST /v1/agent-runs`); `started_via` is `capability:<name>` for the latter and `null` otherwise. For a capability-started run `parent_tool_use_id` is `""` and `result_preview` holds the report text as the capability received it (no parent guard ran over it). `result_preview` is at most 2000 characters: the text after the parent's redaction guards (no header), or a fixed core text when the run produced none; it is never the unguarded report. A stopped run keeps its recorded usage. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
-
-### POST /v1/agent-runs
-
-Not an admin route (the workload gateway): it is served on the workload gateway to a capability that holds a Turn-mode delegation (`x-kubeclaw-delegation`), and is listed here because its manifest key and its audit rows are an operator concern. Body `{profile, task, attachments?}` (strict, at most 64 KiB), response `{run_id, status, isError, content}` with `Cache-Control: no-store`; the call is synchronous and bounded by about 110 seconds. Refusals, in the order they are checked: `429 concurrency_cap` (pool of 8, at most 4 per capability; not audited), `401` (`no_token`, `invalid_token`, `turn_ended`), the usual session refusals (`depth_exceeded`; Turn mode does not check the user's status, so a disabled user is refused later by the `invoke` authorizations with the generic `agent profile not available`), `403 wrong_kind` (not a Turn-mode token, or `via` not `capability:`), `403` `subagent runs cannot start subagent runs` (a token minted inside a run), `400 invalid_request_error`/`413 request_too_large`/`408 request_timeout` (body, or a body not received in time), `403 not_declared` (the live manifest's `uses.agents`, or `uses.attachments` with attachments, does not allow it), `503 agent_runs_unavailable` (no launcher wired), `403` `the delegation expires too soon to start a subagent run` (less than 10 seconds of token life), `429 nested_budget_exceeded`, `403 agent profile not available` / `attachment not available` (the user lacks `invoke tool:kubeclaw/run_agent`, `invoke agent:<profile>` or `invoke tool:kubeclaw/read_attachment`, under the channel ceiling), `403 subagent limit reached for this turn`, `403 quota exceeded for agent_run; retry after <n>s` and, for an anonymous identity without access on the channel, `403 not permitted: this identity has no access on this channel`. Every refusal after the principal is known writes a deny row with `via` set to `capability:<name>`, except the 429 of the concurrency pool. Full description: [capability author guide 5q](capability-author-guide.md#5q-starting-subagent-runs-post-v1agent-runs).
+`pending`, `running` and `waiting` are the non-terminal statuses; the other six are terminal. `started_by` is `model` (a `run_agent` or `start_agent` call), `capability` (`POST /v1/agent-runs` on the workload gateway) or `api` (`POST /v1/agent-runs` on this listener, [Agent runs API](#agent-runs-api); channel instance `kubeclaw-api`); `started_via` is `capability:<name>` for a capability-started run and `null` otherwise. For a capability-started run `parent_tool_use_id` is `""` and `result_preview` holds the report text as the capability received it (no parent guard ran over it). `result_preview` is at most 2000 characters: the text after the parent's redaction guards (no header), or a fixed core text when the run produced none; it is never the unguarded report. A stopped run keeps its recorded usage. An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
 ### GET /admin/agent-runs/:id
 
