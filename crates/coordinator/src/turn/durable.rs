@@ -360,7 +360,10 @@ pub fn spawn_lease_loop(
         loop {
             tokio::select! {
                 biased;
-                () = &mut stop => return,
+                () = &mut stop => {
+                    handle.finish(); // the shutdown signal: a normal end
+                    return;
+                }
                 _ = interval.tick() => {}
             }
             let result = store::renew_leases(&pool, owner, LEASE).await;

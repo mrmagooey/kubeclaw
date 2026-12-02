@@ -1139,6 +1139,8 @@ pub(crate) async fn admit(
     let via = claims.via.clone();
     Ok(Admitted { claims, via })
 }
+/// The gateway listener's own `/healthz` (workload-facing, not a kubelet probe): a constant `ok`, deliberately NOT `net::healthz_router`,
+/// so a dead coordinator loop never fails the workload gateway's probe.
 async fn healthz() -> &'static str {
     "ok"
 }

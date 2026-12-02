@@ -363,6 +363,8 @@ pub struct AdminState {
     pub request_timeout: Duration,
     /// How long `DELETE /admin/conversations/:id` waits for the conversation's turn slot (test hook below).
     pub conversation_busy_wait: Duration,
+    /// What `/healthz` reports: the process-global loop registry in production; a test injects its own.
+    pub loop_health: crate::supervise::LoopHealth,
     /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (0 = keep): the deployment default the retention preview applies to instances without an
     /// override (docs/specs/2026-12-01-v2-data-governance.md 6.5, 10).
     pub conversation_retention_days: u32,
@@ -454,6 +456,7 @@ impl AdminState {
             login_limiter: login_limiter::LoginLimiter::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             conversation_busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
+            loop_health: crate::supervise::LoopHealth::global(),
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
@@ -645,6 +648,12 @@ impl AdminState {
         self
     }
 
+    /// Test seam: the loop-health view `/healthz` answers from.
+    pub fn with_loop_health(mut self, health: crate::supervise::LoopHealth) -> Self {
+        self.loop_health = health;
+        self
+    }
+
     /// Test-only override of the conversation-delete slot wait.
     pub fn with_conversation_busy_wait(mut self, d: Duration) -> Self {
         self.conversation_busy_wait = d;
@@ -668,6 +677,7 @@ pub fn route_table() -> Vec<access::RouteSpec> {
 
 pub fn router(state: Arc<AdminState>) -> Router {
     let request_timeout = state.request_timeout;
+    let health = state.loop_health.clone();
     let table = access::AccessTable::new(&route_table());
     let enforce_state = access::EnforceState { state: state.clone(), table };
     let layer = || axum::middleware::from_fn_with_state(enforce_state.clone(), access::enforce);
@@ -683,7 +693,7 @@ pub fn router(state: Arc<AdminState>) -> Router {
         ))
         .with_state(state)
         .merge(streams)
-        .merge(crate::net::healthz_router())
+        .merge(crate::net::healthz_router(health))
 }
 
 /// Any valid credential and nothing else (`logout`, `whoami`).

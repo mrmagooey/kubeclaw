@@ -180,12 +180,12 @@ pub fn run_capability_prober(
         let mut wait = first_delay(&cfg, rand::random::<f64>());
         loop {
             tokio::select! {
-                _ = shutdown.clone().wait() => return,
+                _ = shutdown.clone().wait() => { handle.finish(); return; }
                 _ = tokio::time::sleep(wait) => {}
             }
             let started = tokio::time::Instant::now();
             tokio::select! {
-                _ = shutdown.clone().wait() => return,
+                _ = shutdown.clone().wait() => { handle.finish(); return; }
                 res = probe_once(&pool, &health, client.as_ref(), &keyring, &cfg) => {
                     if let Err(e) = res {
                         handle.pass(crate::supervise::PassResult::Failed);
