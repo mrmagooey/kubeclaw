@@ -211,9 +211,11 @@ then a `401` everywhere. A missing, unknown or already-revoked token is `401 una
 
 ### GET /healthz
 
-No grant, no authentication, no body requirement. `200 ok` while the process serves requests. Answered on the admin
-listener (and on the blob listener) outside the request timeout and concurrency limits, so a busy server still answers
-probes. Use it for liveness and readiness checks.
+No grant, no authentication, no body requirement. `200 ok` while the process serves requests and none of its supervised background
+loops has ended unexpectedly; once one has, `503` with the JSON body `{"status":"loop_ended","loops":["retention"]}` (the loop names, sorted),
+which the kubelet's liveness probe turns into a restart. Answered on the admin listener (and on the blob listener) outside the request
+timeout and concurrency limits, so a busy server still answers probes. It does not report Postgres (that is `/readyz` on the blob listener).
+The gateway listener's own `/healthz` stays a constant `200 ok`. Use it for liveness checks.
 
 ### GET /admin/whoami
 

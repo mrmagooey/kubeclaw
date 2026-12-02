@@ -577,3 +577,60 @@ fn every_manifest_schema_field_is_documented_in_its_author_guide() {
         "manifest fields with no backticked mention in their guide (schema, field): {undocumented:?}. Document each one in the guide that owns the manifest; there is no allow-list"
     );
 }
+
+/// The backticked names after `marker` in the one INSTALL bullet that starts with it, up to the end of that bullet (the next line that
+/// starts with `- ` or a blank line).
+fn install_loop_bullet(marker: &str) -> Vec<String> {
+    let start = INSTALL.find(marker).unwrap_or_else(|| panic!("INSTALL.md has no bullet starting {marker:?}"));
+    let rest = &INSTALL[start..];
+    let end = rest[1..].find("\n- ").map(|i| i + 1).unwrap_or(rest.len()).min(rest.find("\n\n").unwrap_or(rest.len()));
+    let bullet = &rest[..end];
+    // Only the part before the first parenthesis group that explains a name is not needed: take every backticked token that is a
+    // snake_case loop-shaped word and is not an environment variable or a section name.
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut in_tick = false;
+    let mut cur = String::new();
+    for c in bullet.chars() {
+        match c {
+            '`' if in_tick => {
+                in_tick = false;
+                if depth == 0 && !cur.is_empty() && cur.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                    names.push(std::mem::take(&mut cur));
+                }
+                cur.clear();
+            }
+            '`' => in_tick = true,
+            '(' if !in_tick => depth += 1,
+            ')' if !in_tick => depth = depth.saturating_sub(1),
+            c if in_tick => cur.push(c),
+            _ => {}
+        }
+    }
+    names
+}
+
+/// INSTALL "Background loops" lists the always-on loops and the conditional loops by name. Both lists are the code's, in both directions
+/// (`supervise::LOOP_NAMES`, `supervise::CONDITIONAL_LOOP_NAMES`), so a new loop cannot be left out of the documentation. The
+/// parenthesised explanations after a name are skipped (they name settings and sections, not loops).
+#[test]
+fn install_lists_exactly_the_always_on_and_the_conditional_loops() {
+    use kubeclaw_coordinator::supervise::{CONDITIONAL_LOOP_NAMES, LOOP_NAMES};
+    let sorted = |v: Vec<String>| {
+        let mut v = v;
+        v.sort();
+        v
+    };
+    let always = install_loop_bullet("- **Always-on loops**");
+    let conditional = install_loop_bullet("- **Conditional loops**");
+    assert_eq!(
+        sorted(always),
+        sorted(LOOP_NAMES.iter().map(|s| s.to_string()).collect()),
+        "INSTALL.md \"Background loops\": the always-on list must equal supervise::LOOP_NAMES"
+    );
+    assert_eq!(
+        sorted(conditional),
+        sorted(CONDITIONAL_LOOP_NAMES.iter().map(|s| s.to_string()).collect()),
+        "INSTALL.md \"Background loops\": the conditional list must equal supervise::CONDITIONAL_LOOP_NAMES"
+    );
+}

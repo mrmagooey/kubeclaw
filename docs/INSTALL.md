@@ -1908,7 +1908,7 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 
 | Where | Probe |
 |---|---|
-| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication; `503` with `{"status":"loop_ended","loops":[...]}` once a background loop ended unexpectedly ("Background loops") |
 | Coordinator 9001 (blob) | also `GET /readyz`: 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
 | Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
 | Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
@@ -1916,8 +1916,10 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 
 `deploy/base` now uses them: the coordinator's startup and liveness probes are `httpGet` `/healthz` on 9001, its readiness probe is
 `httpGet` `/readyz` on 9001, and the broker's are `httpGet` `/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
-The 9002 (admin) and 9001 `/healthz` endpoints are the same handler. `/healthz` reports that the process is serving, not the state of
-Postgres or the broker.
+The 9002 (admin) and 9001 `/healthz` endpoints are the same handler. `/healthz` reports that the process is serving and that none of its
+background loops ended unexpectedly (a loop that registered and then ended outside shutdown turns the answer into the `503` above, sorted loop
+names); it does not report the state of Postgres or the broker. The 9003 (gateway) `/healthz` is its own handler and stays a constant `ok`.
+The kubelet's liveness probe on 9001 therefore restarts a coordinator whose loop died (after the probe's `failureThreshold`, 3 probes 10 s apart, by default).
 
 **Readiness (`/readyz`, 9001 only).** A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
 one-connection pool, so a busy main pool never makes the pod unready and a probe never queries the database. The pod is unready
@@ -1925,7 +1927,7 @@ until the first check succeeds, after 3 consecutive failures (database unreachab
 obtained, for example because Postgres is out of connection slots), and when no check has completed for 9 s (a dead checker cannot hold the
 pod ready); one success makes it ready again. After the readinessProbe's `failureThreshold` (3 probes, 3 s apart) the pod leaves the
 Service endpoints: new connections to 9000-9003 through the Service are refused, while gRPC streams that are already open stay open. The
-coordinator is not restarted (liveness stays on `/healthz`).
+coordinator is not restarted by a database outage (liveness stays on `/healthz`, which fails on a dead loop, never on Postgres).
 
 ## Single-namespace mode
 
@@ -2035,7 +2037,7 @@ queues) are a different matter: a retention loop and a handful of fixed pruners 
 | `llm_usage` rows (the per-call usage ledger) | older than N days (oldest first) | `KUBECLAW_RETENTION_USAGE_DAYS` (`1..=3650`, `0` keeps) | **90 days** |
 | `llm_usage_daily` rows (the daily usage rollup that usage budgets and `GET /admin/usage` read) | the UTC day is older than N days | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (`32..=3650`, `0` keeps; `1..=31` aborts startup) | **400 days** |
 | Whole conversations (messages, summaries, attachment links, derived task text) | idle longer than N days (no message newer than the cutoff); never one with a running turn, an open approval, a running task, a running agent run or a hold | `KUBECLAW_RETENTION_CONVERSATION_DAYS` (`1..=3650`, `0` keeps) and, per channel instance, `conversation_retention_days` in the instance file | **0 (keep)** |
-| Blobs no message references | older than 1 hour; in every retention pass and on each blob upload | fixed | 1 hour |
+| Blobs no message references | older than 1 hour; in batches in every retention pass, and up to 100 per blob upload | fixed | 1 hour |
 | Decided `approval_request` rows | 30 days after the decision (hourly) | fixed | 30 days |
 | `channel_outbound` rows that are `failed` or `expired` | 7 days after they ended; a pending row expires after 7 days | fixed | 7 days |
 | `inbound_seen` dedupe rows | 7 days (hourly) | fixed | 7 days |
@@ -2110,7 +2112,7 @@ Effects to know:
   ```
 
   The migration's `IF NOT EXISTS` then accepts them and the startup build is a no-op. Run each statement on its own (not in a transaction). An interrupted concurrent build leaves an `INVALID` index that the migration would also accept: find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, then `DROP INDEX` it and rebuild. The same applies to migration `0089` (two small partial indexes on the same two outboxes, `principal_lifecycle_outbox_gave_up` and `task_event_outbox_gave_up`): build those with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` first on a very large install.
-- Blob storage is unchanged: attachments still live in Postgres. Only the sweep timing changed: unreferenced blobs older than 1 hour are now also removed by the hourly pass, not only when the next upload arrives.
+- Blob storage is unchanged: attachments still live in Postgres. Only the sweep timing changed: unreferenced blobs older than 1 hour are now also removed by the hourly pass, not only when the next upload arrives. The sweep is batched: the hourly pass loops batches of 5000, an upload deletes at most 100.
 
 **Sizing.** The database is the only store, so its backup and disk planning is yours (see "Backup and restore" for dumps, restores and claim sizing). Conversation data and task rows always grow, and by default so do
 the audit log, agent-run rows and undeliverable task results: size the Postgres volume for that growth, or set the three opt-in settings above to bound the latter three.
@@ -2176,7 +2178,9 @@ Replying `ERASE ME` (any letter case, the whole message) within 2 minutes in the
 Other retention behaviour, unrelated to the erase lists above:
 
 - **Uploaded blobs that no message references** are swept after **1 hour**: the hourly retention pass deletes unreferenced blobs
-  older than that, and each upload also does. A blob that has been attached to a message is not swept; it is removed with its conversation.
+  older than that in batches (the `blob` class, 5000 rows per batch, bounded by the `lock_timeout` 2 s and `statement_timeout` 60 s of the other
+  classes and skipping rows another transaction holds), and each upload also deletes one batch of at most 100 (best effort, before the upload is
+  acknowledged), so a large backlog is reclaimed over several passes instead of by one unbounded delete. A blob that has been attached to a message is not swept; it is removed with its conversation.
 - **Retained attachment text** (`message_attachment.retained`, written when an `on_attachment` hook that the operator opted in with `hook_config.retain` returns `_meta["kubeclaw/retain"]`) lives with the attachment binding row: conversation erase, `user erase` and message retraction delete it with the rows, and blob garbage collection never strands it. Not recalled: text already read into a tool row (a `retained_text` result) or folded into a summary, copies a capability keeps itself, and text retained under an earlier send of the same file (retracting a later send leaves it). Removing `retain`, or removing the capability, hides its text from later reads and from `list_attachments` without deleting it, and registering it again restores the reads. Group conversations share it as they share the bytes, and a read does not recheck the hook's `hook_scope` or the capability's invoke grant. Parts are matched to capabilities by name, so removing a capability and later registering a different one under the same name with retain on makes the old text readable again — erase the conversation (or retract the message) to remove it for good. At small context windows a read whose result shares its assistant message with other tool results may be shortened when the prompt is rendered (head and tail kept), and the model pages the rest with `kubeclaw/read_message`.
 - **Undeliverable task results** keep their raw result (up to 16 MiB per row) until `KUBECLAW_RETENTION_TASK_RESULT_DAYS` clears it (default: never), the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results). See "What is never pruned" above and "Operating background tasks".
 
@@ -2825,12 +2829,24 @@ the pool, and keeps the coordinator at one replica regardless ("High availabilit
 
 Be clear about what this install is: **a single-instance deployment that recovers quickly, not a highly available one.**
 
-- **The coordinator runs exactly one replica, by design.** The slots and ordering of turns (`TurnControl`), live-turn state, approvals,
-  admin sessions and the activity buffers are in process memory; two replicas would each hold their own queue and could run two turns of one
-  conversation at once, and a cancel reaches only the replica holding the turn (`deploy/base/coordinator.yaml`, `replicas: 1` with the
+- **The coordinator runs exactly one replica, by design, and a Postgres lock now enforces it.** The slots and ordering of turns (`TurnControl`),
+  live-turn state, approvals, admin sessions and the activity buffers are in process memory; two replicas would each hold their own queue and could run
+  two turns of one conversation at once, and a cancel reaches only the replica holding the turn (`deploy/base/coordinator.yaml`, `replicas: 1` with the
   comment; PROJECT-STATE risk 169). Its Deployment is `Recreate`, so an upgrade or restart is a short outage, not a rolling one. Do not scale it; the
   durable-turn rows make the queue survive a restart but do not make a second replica safe (see "Durable turns" and
-  "Still ONE coordinator replica" under the turn-control section).
+  "Still ONE coordinator replica" under the turn-control section). **The singleton lock.** Every coordinator process takes a session-level Postgres
+  advisory lock on a dedicated database connection BEFORE it runs migrations or touches a row, and keeps it until it has stopped everything else. A second
+  coordinator (a `kubectl scale`, a partitioned node, a wrong strategy) therefore waits: it logs the WARN `another coordinator holds the singleton lock;
+  waiting` (first at once, then every 30 s), starts no listener, so it is never Ready and every probe fails, and the startupProbe restarts it after about 300 s
+  (it looks like a crash loop while the first coordinator is alive: intended, scale back to one). A SIGTERM while it waits ends it at once with exit code 0.
+  The holder keeps serving untouched. If a running coordinator learns that another process holds the lock (the database dropped its session, for example after
+  a Postgres restart, and the other process locked first) it logs an ERROR and exits with code 70 at once, without draining, so the kubelet restarts it and it
+  waits behind the new holder. A coordinator that loses a node releases the lock when Postgres notices the dead connection (keepalives, about 25 s, at once
+  when the socket resets). **Requirements.** The lock connection needs a SESSION-mode connection to Postgres: behind a transaction pooler (PgBouncer in
+  transaction mode) an advisory lock means nothing and nothing detects it, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
+  connection is outside the pool (`KUBECLAW_DB_MAX_CONNECTIONS` is unchanged) and counts as one more slot against the Postgres `max_connections`.
+  Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
+  (risks 111, 169, 420; the lock's own residuals are risks 417 and 443).
 - **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
   the single-use tokens it has accepted in process memory (`InternalState::seen`, `crates/broker/src/internal.rs`), and its per-entry tunnel counters are per
   process (`crates/broker/src/connect.rs`), so a second replica would split both: replay protection of those tokens and the concurrency caps
@@ -2841,8 +2857,8 @@ Be clear about what this install is: **a single-instance deployment that recover
 - **The DNS pods** (`restricted-dns`, `broker-dns`) are single replicas too; while one is down the workloads that use it cannot resolve names.
 
 **What survives a restart.** Everything in the database: users, grants, manifests, conversations, tasks, schedules, approvals, and the durable
-`turn` rows. A queued message is run again after a crash or restart, background runs are requeued by lease, and results wait for the adapter to
-reconnect. **A turn that was running is continued ("turn resume").** Every turn of every kind (a user's message, a scheduled firing, a task
+`turn` rows. A queued message is run again after a crash, and normally after a restart (the exceptions are listed under "After a restart"), background
+runs are requeued by lease, and results wait for the adapter to reconnect. **A turn that was running is continued ("turn resume").** Every turn of every kind (a user's message, a scheduled firing, a task
 follow-up, a task-group follow-up) whose input had been committed when the coordinator died is continued after the restart from its stored
 transcript, under its ORIGINAL turn id: the channel gets a second Start for that id and then the reply, and the user need not send anything again. A
 scheduled firing that crashed before its prompt was stored is run again from scratch. This is a crash or a SIGTERM equally: on SIGTERM the
@@ -2874,15 +2890,17 @@ process resumes every row the dead one owned, with no lease to wait out.
   background-run passes and reap Jobs) do not start until it ends, capped at 30 s, so a new firing or delivery cannot take a slot from a row being resumed.
   The resumed turns then run in the background. Watch `kubeclaw_turn_resumes_total{kind,outcome}` ("Metrics") and the log line `turn resumed after a
   coordinator restart` (turn id, kind, resume count).
-- **Still a single replica.** Turn resume does not make a second coordinator replica safe: the slots, the live-turn registry, approvals and the
+- **Still a single replica, now enforced.** Turn resume does not make a second coordinator replica safe: the slots, the live-turn registry, approvals and the
   scheduler stay per process (risks 111, 169), and there is no misfire policy: a schedule missed while the coordinator was down fires once, late, with
-  the missed occurrences collapsed. A stale owner (a process frozen for longer than its 60 s lease and then waking up) could still write beside its
-  successor (risk 417).
+  the missed occurrences collapsed. The singleton lock above keeps a second process from starting beside the first; a frozen owner now waits behind the lock
+  too. What remains (risk 417) is the time between the database dropping the owner's session (a Postgres restart, `pg_terminate_backend`, a partition) and
+  the owner noticing it, at most about 15 s, during which a successor may hold the lock while the old process still writes.
 
 The details and the 60 s lease are in "After a restart" under "Operating turn control (G5a)" and in "After a restart; leases; run ONE coordinator
 replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
 **What does not survive:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
-when a second restart comes before an adapter attaches, and everything in a bundled Postgres whose volume is lost.
+when a second restart comes before an adapter attaches (the first restart's drain-window End is resent, see "After a restart"), a queued message whose
+successor started more than about 120 s after SIGTERM (it ends `expired` and the sender resends), and everything in a bundled Postgres whose volume is lost.
 
 ## Keyring rotation
 
@@ -3459,7 +3477,7 @@ denied only when neither its own bucket nor the channel-instance bucket exists (
 
 ## Usage accounting and budgets
 
-KubeClaw records the tokens (and, with prices, the cost) of every model call, reports them, and can refuse model calls once a **usage budget** is used up. This is separate from quota buckets
+KubeClaw records the tokens (and, with prices, the cost) of every model call made by the coordinator or through the workload gateway, reports them, and can refuse model calls once a **usage budget** is used up. This is separate from quota buckets
 (below). Design: `docs/specs/2026-12-01-v2-usage-budgets.md`; the routes are in `ADMIN-API.md` "Usage and budgets". Everything here needs the grant `admin:usage` (`read` for reports and listing,
 `admin` for changing budgets); there is no escalation guard, because a budget bounds consumption and grants nothing.
 
@@ -3526,7 +3544,12 @@ Limits to plan around:
 
 - **Overshoot.** There are no reservations: a budget can be exceeded by at most one model call per concurrent in-flight model call (turns, subagent runs and gateway requests running at the same moment).
 - **Fail open.** If the budget read itself fails, the call goes ahead (turns and gateway alike), with a log line and `kubeclaw_budget_check_failures_total`; a database outage cannot turn into refused calls here.
-- **Invisible spend.** Calls without a usage block are not recorded, and an unpriced model's cost is not counted by a cost budget.
+- **Invisible spend.** Calls without a usage block are not recorded, and an unpriced model's cost is not counted by a cost budget. A tool or capability that
+  declares the coordinator's own model credential (the `anthropic` catalog entry, or the upstream entry of a configured gateway embeddings or chat
+  operation) can call that provider through the broker with the operator's key: those calls are not in the ledger and no budget refuses them. Registering such a
+  tool or capability returns a `warnings` entry (`credential anthropic is the coordinator's model credential: calls made through it bypass usage accounting and
+  budgets; use uses.llm and the workload gateway instead`) and logs an INFO line; it is never refused (risk 441). A capability's own provider entries and users' own
+  credentials are outside the ledger too. A turn compaction that is cancelled or past its deadline mid-stream now records what was measured, or counts as unmeasured.
 - **No self-service.** A user cannot read their own spend yet; the refusal text names the subject and when it resets.
 
 ### Unpriced models
@@ -3659,7 +3682,8 @@ is busy is queued (up to 8, at most 4 per sender, then `conversation_busy` for t
 turn that runs longer than the deadline is stopped. There is no migration. Spec:
 `docs/specs/2026-10-05-v2-turn-control.md`.
 
-- **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`). The
+- **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`; a Postgres singleton lock now makes a second
+  coordinator wait instead of run, see "High availability and restarts"). The
   ordering, the queue, the cancel registry and the per-turn pending-attachment registry are in memory; a second replica would run its own, so two
   turns of one conversation could run at once and a cancel would only reach the replica that holds the turn.
   Do not scale the coordinator Deployment. The Deployment also uses `strategy: Recreate` (not the default
@@ -3720,14 +3744,15 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   A cron schedule deferred across several occurrences fires once, not once per missed occurrence.
   Cancelling a running scheduled turn does not cancel the schedule (use `kubeclaw-admin schedule cancel`).
 - **Durable turns.** Every turn has a row in the `turn` table (migration `0091_turn.sql`) from the moment it is admitted, so a
-  queued message survives a coordinator crash or restart and a running turn is continued after one (see "After a restart" below and
+  queued message survives a coordinator crash and normally a restart, and a running turn is continued after one (see "After a restart" below and
   "High availability and restarts"; risks 169 and 411-420). The queue itself (slots, ordering, caps) is still per process.
 - A queued message ends `session_revoked` (no quota, no hooks) if the channel credential that sent it is
   rotated or deleted before it gets its turn; a plain disconnect does not (it still runs, and its reply
   is buffered for redelivery). Rotating a credential therefore discards that session's waiting messages
   (risk 181).
-- **After a restart.** On graceful shutdown (a restart or upgrade) new messages are refused with `turn_error` and queued
-  ones end `turn_error` (their dedupe key is released, so the adapter's replay runs them); a RUNNING turn, including a
+- **After a restart.** On graceful shutdown (a restart or upgrade) new messages are refused with `turn_error`; a queued inbound
+  message is normally LEFT `queued` for the next process (no End, its dedupe key kept; see "A queued message survives a crash" below), and any other
+  queued one ends `turn_error` (its dedupe key is released, so the adapter's replay runs it); a RUNNING turn, including a
   detached scheduled one, is cut when the process exits, but its row is left `running` (its lease released) so the next process can
   resume it. During the short gRPC grace period (5 s) an incoming message is already refused with `turn_error`. The next process
   settles EVERY unfinished `turn` row owned by another instance BEFORE its gRPC listener serves, whether or not its lease has lapsed
@@ -3735,10 +3760,15 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   `turn_recovery` loop settles rows whose lease lapsed later. The scheduler and the task loops start only after that first phase
   (capped at 30 s). A row that cannot be settled (a database error on that row alone) is logged by id and retried
   each pass without holding up the others:
-  - **A queued message survives a crash.** A `queued` inbound row younger than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default
+  - **A queued message survives a crash, and normally a restart.** A `queued` inbound row younger than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default
     900 s) is run again under its ORIGINAL turn id, through the same credential, re-link and group checks as a message
     leaving the queue (a rotated credential still ends it `session_revoked`). An older row ends `expired` with a
-    `coordinator_restarted` End and its dedupe key kept; the sender sends it again. `0` never resumes.
+    `coordinator_restarted` End and its dedupe key kept; the sender sends it again. `0` never resumes. On a graceful SIGTERM the queued
+    inbound message is left for the successor only when `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` is above 120 s and the message's age is at
+    most that maximum minus 120 s (the margin covers the successor's start); otherwise (maximum `0` or at most 120 s, a message that is too
+    old, an unreadable row) it ends `turn_error` as before and the adapter's replay runs it. A successor that starts more than about 120 s after
+    SIGTERM (a slow image pull, a long lock wait) finds the row past the maximum and ends it `expired` with the coded End, and the user resends:
+    "normally survives a rollout", never "always". Non-inbound queued waiters (scheduled turns, follow-ups) are unchanged: their owners recover them.
   - **A turn that was running is continued.** Only at startup. A `running` row of any kind (inbound, scheduled, task follow-up,
     task-group follow-up) whose input was committed is taken over (`resume_count` plus one) and its model loop continues from the
     stored transcript under the SAME turn id: the Start is sent again, the dangling tool calls are closed with the "may or may not have
@@ -3753,6 +3783,14 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
     other instance has it buffered in memory and sent when an adapter next attaches; a SECOND restart before that loses the
     End (best-effort delivery, as for every non-acks End). A turn with no conversation row yet drops the End when no session
     is live. The periodic 30 s pass never resumes: a `running` row it finds lapsed ends `interrupted`.
+  - **The drain-window End.** A turn that completes while a non-`acks` coordinator is draining has its End only buffered in memory, which
+    the exit would lose. In that case (the instance is not `acks`, the End was only buffered, `KUBECLAW_TURN_MAX_RESUMES` allows a resume and its count is
+    not used up, and the row is within `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` minus 120 s) the row is left `running` with its reply stored, and the
+    next process sends the stored reply's End once, as for any resumed turn whose reply was already stored. Otherwise the row ends `completed` as before
+    and the End is lost with the process. Limits: an adapter that attached in the last instant may have received the End live as well (a possible duplicate
+    End, risk 415); if the successor refuses the resume for another reason (a revoked credential, a gate) the turn ends `interrupted` with a coded End
+    although its reply was produced (the reply stays in the history, risk 444); and the recovered End is itself buffered in memory, so a second restart
+    before an adapter attaches loses it (risk 444).
   - **Scheduled firings and task follow-ups.** A scheduled turn is resumed like any other (its `pending_delivery` is cleared after
     its End as for a recovered End); a firing that crashed before its prompt was stored is run again from scratch with the
     schedule's current prompt, and the occurrence is not lost. A task follow-up whose results had not been injected yet is not
@@ -3768,9 +3806,10 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
     owner was a different, dead process) has no ordering guarantee against live messages.
   - **Watch.** `kubeclaw_turns_recovered_total{outcome}` (the outcome counts are not exclusive: a `released` row was `resumed` first, so it counts under both), `kubeclaw_turn_resumes_total{kind,outcome}` and `kubeclaw_turn_rows_unfinished` (monitoring section); the loops
     `turn_lease` and `turn_recovery`. Ended rows are deleted after `KUBECLAW_RETENTION_TURN_DAYS`.
-  - **Still ONE coordinator replica.** Durable turns make the queue survive a restart; they do not make a second replica
+  - **Still ONE coordinator replica, now enforced.** Durable turns make the queue survive a restart; they do not make a second replica
     safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
-    are per process, and recovery assumes that a foreign row belongs to a dead process (risk 169). Turn resume does not change this.
+    are per process, and recovery assumes that a foreign row belongs to a dead process (risk 169). The singleton lock ("High availability and restarts")
+    makes that assumption true by keeping a second process from starting; it is taken before migrations and before any startup recovery. Turn resume does not change this.
 - Existing installs need no change: adapters that never send `control` behave as before.
 
 ## Operating approvals (operator view)
@@ -4281,9 +4320,9 @@ The broker serves its own families on a separate opt-in listener, with no databa
 
 The coordinator runs background loops (delivery workers, pruners, the scheduler and others) that are otherwise invisible: a loop that stopped, or that fails every pass, leaves no sign except missing work. Each loop reports `kubeclaw_loop_passes_total{loop,result}`, `kubeclaw_loop_last_success_timestamp_seconds{loop}` and `kubeclaw_loop_running{loop}`.
 
-- **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker`, `outbox_sampler` and `retention` (the retention pass, see "Retention").
-- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`) and `activity_sweeper` (the activity hub enabled).
-- **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends is logged as an error and is not restarted automatically. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
+- **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker`, `outbox_sampler`, `retention` (the retention pass, see "Retention"), `turn_lease` and `turn_recovery` (the durable-turn loops, see "Operating turn control (G5a)").
+- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled) and `singleton_lock` (the singleton lock's 10 s liveness ping; on in every shipped coordinator, see "High availability and restarts").
+- **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends outside shutdown is logged as an error, is not restarted inside the process, and turns `/healthz` on 9001 and 9002 into `503 {"status":"loop_ended","loops":[...]}` (a conditional loop that never started cannot fail it), so the kubelet's liveness probe restarts the pod; a loop that fails persistently on start therefore shows as CrashLoopBackOff (risk 442) and in the `kubeclaw_loop_*` series. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
 
 **Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: it is the number of dead letters still stored, and the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as they age out and `delta()` on it can miss a new one. Alert on the counter `kubeclaw_outbox_gave_up_total{outbox}` instead, which each coordinator increments when it marks a row given up (for `channel_outbound`, when a row becomes `failed` or `expired`) and which never falls; it counts per process since start, so use `increase()` or `rate()` (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
 
@@ -4292,6 +4331,9 @@ The coordinator runs background loops (delivery workers, pruners, the scheduler 
 ```promql
 # EXAMPLE: a loop's task has ended
 kubeclaw_loop_running == 0
+
+# EXAMPLE: this coordinator does not hold the singleton lock (it is waiting, or has just lost it and is about to exit with code 70)
+kubeclaw_coordinator_singleton_held == 0
 
 # EXAMPLE: a loop has not succeeded for 10 minutes (pick N per loop; 0 means never succeeded since start)
 # Also apply it to loop="outbox_sampler" (about 15 s interval, so a bound of a few minutes): the outbox gauges keep their last value when sampling fails.

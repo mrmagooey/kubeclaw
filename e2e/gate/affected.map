@@ -106,7 +106,8 @@ crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
 crates/coordinator/src/server/* metrics_endpoint
 crates/metrics/* runtime_visibility metrics_endpoint
-crates/coordinator/src/supervise.rs runtime_visibility
+crates/coordinator/src/supervise.rs runtime_visibility singleton_lock
+crates/coordinator/src/singleton.rs singleton_lock restart_recovery
 crates/coordinator/src/readiness.rs runtime_visibility
 crates/coordinator/src/db_metrics.rs runtime_visibility
 crates/coordinator/src/outbox_metrics.rs runtime_visibility
@@ -188,7 +189,7 @@ crates/store/migrations/0090_retention.sql retention
 crates/coordinator/src/turn/recovery.rs restart_recovery
 crates/coordinator/src/turn/durable.rs restart_recovery
 crates/coordinator/src/channel/sink.rs restart_recovery
-crates/coordinator/src/server/* restart_recovery
+crates/coordinator/src/server/* restart_recovery singleton_lock
 crates/store/src/turn.rs restart_recovery
 crates/store/migrations/0091_turn.sql restart_recovery
 crates/coordinator/src/turn/resume.rs restart_recovery
