@@ -1522,6 +1522,94 @@ async fn a_run_parked_on_an_approval_shows_its_id_cancels_and_a_decision_finishe
     );
 }
 
+/// A key of `ann` made through the admin route, with or without the approvals flag.
+async fn ann_key(w: &W, name: &str, approvals: bool) -> String {
+    let made = send(
+        w,
+        Some(&w.ann_token),
+        Method::POST,
+        "/admin/users/ann/api-keys",
+        Some(json!({"name": name, "approvals": approvals})),
+        &[],
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.body);
+    made.body["key"]
+        .as_str()
+        .or_else(|| made.body["api_key"].as_str())
+        .expect("the key")
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_waiting_runs_approval_is_decided_with_an_approvals_flagged_api_key() {
+    let w = world(vec![tool_call("g", "reg_gated"), text("finished after approval")]).await;
+    let plain = ann_key(&w, "plain", false).await;
+    let approver = ann_key(&w, "approver", true).await;
+    // The run is started with the approvals key and parks on the gated tool.
+    let started = post_start(
+        &w,
+        &approver,
+        json!({"profile": "general", "task": "go", "approvals": true}),
+        None,
+    )
+    .await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    let id: Uuid = started.body["id"].as_str().unwrap().parse().unwrap();
+    execute(&w.deps).await;
+    let read = |token: &str, method: Method, path: String, body: Option<Value>| {
+        let token = token.to_string();
+        let w = &w;
+        async move { send(w, Some(&token), method, &path, body, &[]).await }
+    };
+    let run = read(&approver, Method::GET, format!("/v1/agent-runs/{id}"), None).await;
+    assert_eq!(run.body["status"], "waiting", "{}", run.body);
+    let approval = run.body["pending_approval_id"]
+        .as_str()
+        .expect("the parked approval's id")
+        .to_string();
+    // A regular key of the same owner cannot read or decide it; the run stays parked.
+    let get_path = format!("/v1/approvals/{approval}");
+    let decide_path = format!("/v1/approvals/{approval}/decision");
+    let refused = read(&plain, Method::GET, get_path.clone(), None).await;
+    assert_eq!((refused.status, refused.code()), (403, Some("approvals_key_required")), "{}", refused.body);
+    let refused = read(
+        &plain,
+        Method::POST,
+        decide_path.clone(),
+        Some(json!({"decision": "approve", "arguments_sha256": "x"})),
+    )
+    .await;
+    assert_eq!((refused.status, refused.code()), (403, Some("approvals_key_required")), "{}", refused.body);
+    execute(&w.deps).await;
+    assert_eq!(ann_get(&w, id).await.body["status"], "waiting", "a refused decision changes nothing");
+    // The approvals key reads the request; a wrong hash is refused, the right one decides.
+    let one = read(&approver, Method::GET, get_path, None).await;
+    assert_eq!(one.status, 200, "{}", one.body);
+    let sha = one.body["arguments_sha256"].as_str().expect("arguments_sha256").to_string();
+    let wrong = read(
+        &approver,
+        Method::POST,
+        decide_path.clone(),
+        Some(json!({"decision": "approve", "arguments_sha256": "0".repeat(64)})),
+    )
+    .await;
+    assert_eq!((wrong.status, wrong.code()), (409, Some("arguments_mismatch")), "{}", wrong.body);
+    let decided = read(
+        &approver,
+        Method::POST,
+        decide_path,
+        Some(json!({"decision": "approve", "arguments_sha256": sha})),
+    )
+    .await;
+    assert_eq!(decided.status, 200, "{}", decided.body);
+    // The decision re-queues the run; the next pass finishes it.
+    execute(&w.deps).await;
+    let v = wait_status(&w, id, "completed").await;
+    assert_eq!(v["result"], "finished after approval", "{v}");
+    assert!(v["pending_approval_id"].is_null(), "{v}");
+}
+
 // ------------------------------------------------------------------------------------------------ delete
 
 #[tokio::test]

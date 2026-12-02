@@ -91,7 +91,7 @@ the maintainer's act. Until then, satellites pin a commit; the policy, what coun
 ## Tests
 
 - `scripts/ci.sh --list` names the jobs (`lint`, `test-core`, `test-coordinator-lib`, `test-coordinator-it <k>/<n>`, `docs`,
-  `backup-scripts`); `scripts/ci.sh <job>` runs one. The tests need a local Docker daemon. Do not run `cargo test --workspace`
+  `backup-scripts`, `packaging`); `scripts/ci.sh <job>` runs one. The tests need a local Docker daemon. Do not run `cargo test --workspace`
   on a small host; use the jobs, or `scripts/test.sh -p <crate>`.
 - Documentation is tested: `scripts/ci.sh docs` (see `docs/DOC-TESTS.md`).
 - End-to-end: `e2e/gate.sh --tier smoke|affected <base-ref>|full` runs against a minikube cluster, and `e2e/gate-shards.sh` spreads

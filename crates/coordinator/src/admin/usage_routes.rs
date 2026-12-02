@@ -632,4 +632,117 @@ mod tests {
         assert!(one(None, None, None).is_err());
         assert!(one(Some("a"), Some("b"), None).is_err());
     }
+
+    // ---- docs/ADMIN-API.md field tables vs the serialized responses (the fields are private, so this lives in the crate) ----
+
+    const ADMIN_API: &str = include_str!("../../../../docs/ADMIN-API.md");
+
+    /// The backticked tokens in the first column of the table that follows `heading` (a `### ` line), up to the next `###`.
+    fn doc_fields(
+        heading: &str,
+        table_header: &str,
+        nth: usize,
+    ) -> std::collections::BTreeSet<String> {
+        let at = ADMIN_API
+            .find(heading)
+            .unwrap_or_else(|| panic!("no heading {heading:?}"));
+        let rest = &ADMIN_API[at + heading.len()..];
+        let rest = &rest[..rest.find("\n### ").unwrap_or(rest.len())];
+        let mut tables = rest.split(table_header).skip(1);
+        let table = tables
+            .nth(nth)
+            .unwrap_or_else(|| panic!("no table {nth} under {heading:?}"));
+        let mut out = std::collections::BTreeSet::new();
+        for line in table.lines().skip(2).take_while(|l| l.starts_with("| ")) {
+            let cell = line[2..].split(" | ").next().unwrap_or("");
+            let mut parts = cell.split('`');
+            parts.next();
+            while let (Some(tok), Some(_)) = (parts.next(), parts.next()) {
+                out.insert(tok.to_string());
+            }
+        }
+        out
+    }
+
+    fn keys_of<T: Serialize>(v: &T) -> std::collections::BTreeSet<String> {
+        serde_json::to_value(v)
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn the_budget_report_row_and_call_tables_document_the_serialized_keys() {
+        let budget = BudgetResponse {
+            subject: SubjectWire::of(SubjectKind::User, "u".into()),
+            metric: "tokens",
+            period: "day",
+            limit: serde_json::json!(1),
+            spent: serde_json::json!(0),
+            unpriced_calls: 0,
+            resets_at: String::new(),
+        };
+        let b = keys_of(&budget);
+        assert!(b.len() == 7 && b.contains("resets_at"), "{b:?}");
+        assert_eq!(
+            doc_fields(
+                "### GET /admin/usage/budgets\n",
+                "| Field | Type | Meaning |",
+                0
+            ),
+            b,
+            "budget table"
+        );
+
+        let row = ReportRowResponse {
+            key: String::new(),
+            tokens: 0,
+            input_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            cost_usd: String::new(),
+            calls: 0,
+            unpriced_calls: 0,
+        };
+        let r = keys_of(&row);
+        assert!(r.len() == 9 && r.contains("cost_usd"), "{r:?}");
+        assert_eq!(
+            doc_fields("### GET /admin/usage\n", "| Field | Type | Meaning |", 0),
+            r,
+            "usage row table"
+        );
+
+        let call = CallResponse {
+            id: 0,
+            created_at: String::new(),
+            user: String::new(),
+            channel_instance: None,
+            conversation_id: None,
+            turn_id: None,
+            agent_run_id: None,
+            source: String::new(),
+            via: None,
+            model: String::new(),
+            input_tokens: 0,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens: 0,
+            cost_usd: None,
+        };
+        let c = keys_of(&call);
+        assert!(c.len() == 15 && c.contains("agent_run_id"), "{c:?}");
+        assert_eq!(
+            doc_fields(
+                "### GET /admin/usage/calls\n",
+                "| Field | Type | Meaning |",
+                0
+            ),
+            c,
+            "call table"
+        );
+    }
 }

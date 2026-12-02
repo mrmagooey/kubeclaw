@@ -15,12 +15,12 @@ check() { # check DESC EXIT-CODE
   if [ "$2" = 0 ]; then ok "$1"; else bad "$1"; fi
 }
 
-# --list: non-empty, stable, the six jobs
+# --list: non-empty, stable, the seven jobs
 "$CI" --list > "$T/l1"; echo $? > "$T/rc"; "$CI" --list > "$T/l2"
 check "--list exits 0" "$(cat "$T/rc")"
 [ -s "$T/l1" ]; check "--list is non-empty" $?
 cmp -s "$T/l1" "$T/l2"; check "--list is stable" $?
-for j in lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts; do
+for j in lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts packaging; do
   grep -qx "$j" "$T/l1"; check "--list names $j" $?
 done
 

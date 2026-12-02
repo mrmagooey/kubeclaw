@@ -658,3 +658,60 @@ fn every_409_code_is_in_the_conflict_table_and_back() {
     let stale: Vec<_> = documented.difference(&codes).filter(|c| *c != "code").collect();
     assert!(stale.is_empty(), "409 codes in the table that no handler returns: {stale:?}");
 }
+
+#[test]
+fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
+    use kubeclaw_coordinator::admin::agent_run_api::{fresh_view, list_item};
+    use kubeclaw_store::agent_run::{ApiRun, NewRun, RunStatus, StartedBy};
+    let now = chrono::Utc::now();
+    let new = NewRun {
+        id: None,
+        profile: "p".into(),
+        mode: "background".into(),
+        principal: uuid::Uuid::nil(),
+        conversation_id: uuid::Uuid::nil(),
+        channel_instance_id: "kubeclaw-api".into(),
+        conversation_ref: String::new(),
+        parent_turn_id: String::new(),
+        parent_tool_use_id: String::new(),
+        task_id: None,
+        status: RunStatus::Pending,
+        profile_snapshot: serde_json::json!({}),
+        effective_tools: serde_json::json!([]),
+        model: None,
+        task_text: "t".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: StartedBy::Api,
+        started_via: None,
+        approval_reachable: true,
+        run_depth: 0,
+        parent_run_id: None,
+    };
+    let run = ApiRun::fresh(&new, uuid::Uuid::nil(), now, now);
+    let keys = |v: serde_json::Value| -> Set<String> { v.as_object().unwrap().keys().cloned().collect() };
+    let full = keys(fresh_view(&run));
+    let item = keys(list_item(&run));
+    assert!(full.len() >= 19 && item.len() >= 14 && full.contains("pending_approval_id"), "{full:?} {item:?}");
+
+    let doc = read("../../docs/ADMIN-API.md");
+    let at = doc.find("- **Object.** `{id, profile, status").expect("the agent runs API Object bullet");
+    let documented = brace_set(&doc[at..], "- **Object.** `");
+    assert_eq!(documented, full, "ADMIN-API `/v1/agent-runs` Object vs the production fresh_view keys");
+
+    // The list item is the object without the five keys the GET list section names; derive that omission from the doc too.
+    let list = route_section(&doc, "GET", "/v1/agent-runs");
+    let tail = list.split("An item is the run object without ").nth(1).expect("the list item sentence");
+    let omitted: Set<String> = tail
+        .split('.')
+        .next()
+        .unwrap()
+        .split('`')
+        .skip(1)
+        .step_by(2)
+        .map(String::from)
+        .collect();
+    assert_eq!(omitted.len(), 5, "{omitted:?}");
+    let expected: Set<String> = full.difference(&omitted).cloned().collect();
+    assert_eq!(item, expected, "list item keys vs the documented omission");
+}
