@@ -106,22 +106,40 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
     let key = kubeclaw_coordinator::singleton::lock_key(&mut probe)
         .await
         .unwrap();
+    let (hi, lo) = kubeclaw_coordinator::singleton::split_key(key);
     trigger.fire();
+    // A non-acquiring probe (pg_locks), so the probe can never take the lock itself. While `serve` drains the lock stays held; once
+    // it is seen free, `serve` must return at once (the release is its last step, only a log line follows).
+    let mut held_during_drain = false;
     while !server.is_finished() {
-        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
-            .bind(key)
-            .fetch_one(&mut probe)
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 1 AND granted \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+             AND classid = $1::bigint::oid AND objid = $2::bigint::oid",
+        )
+        .bind(i64::from(hi))
+        .bind(i64::from(lo))
+        .fetch_one(&mut probe)
+        .await
+        .unwrap();
+        if n == 0 {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !server.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
             .await
-            .unwrap();
-        assert!(
-            !got || server.is_finished(),
-            "the lock was free before serve returned"
-        );
-        if got {
+            .expect("the lock was free while serve was still running (not released last)");
             break;
         }
+        held_during_drain = true;
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert!(
+        held_during_drain,
+        "the lock was held after the shutdown signal"
+    );
+    drop(probe);
     tokio::time::timeout(WAIT, server)
         .await
         .expect("serve returned")

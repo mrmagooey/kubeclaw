@@ -6,7 +6,8 @@
 //! last, and the `singleton_lock` loop pings the session (at once, then every 3 s). ANY loss of the session (a ping error, a ping
 //! timeout) ends the process: the loss action marks the process shutting down and exits 70. A lock re-taken on a new session would not
 //! rule out another coordinator holding it in between and claiming every turn and cancelling every approval, so there is no
-//! reconnect. A restart is cheap: durable turns resume.
+//! reconnect. A restart is cheap: durable turns resume. Pinging stops at the shutdown signal: a session lost DURING the drain is not
+//! noticed (bounded by the drain deadline and the server-side keepalives); the lock is still released only at the end of `serve`.
 //!
 //! Every statement on the dedicated connection is bounded by [`STATEMENT_TIMEOUT`]; a timeout counts as an error.
 //!
