@@ -280,7 +280,7 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
 
 #[test]
 fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
-    for n in (429..=433).chain([450]) {
+    for n in (429..=433).chain([450, 451, 452]) {
         assert_risk_exists(n);
     }
     let doc = read_norm("docs/PROJECT-STATE.md");
@@ -295,6 +295,10 @@ fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
             "A key re-issued under an existing `kid` is not picked up until restart.",
             "mitigated only by operator convention (always rotate under a new `kid`, capability guide 5b), not by code",
             "| **SDK adoption (remediation R3b-1)** |",
+            "| **Release tooling and Helm chart (remediation R3b-2)** |",
+            "**`CHART_E2E_OK` on 2026-12-02**",
+            "451. **The chart is the base install of one release per cluster, and `helm upgrade` reverts in-place edits.**",
+            "452. **The bootstrap hook has limits.**",
             "| Token minting/verification | `crates/broker/src/token.rs` (broker tokens, the `KeyRing` newtype), `crates/capability-sdk`",
         ],
     );
@@ -313,5 +317,44 @@ fn the_changelog_names_the_sdk_adoption_security_fix() {
         "`HookMeta::drop_rich`",
         "`Content::resource_link`",
         "`crates/capability-sdk/examples/minimal_capability.rs`",
+    ]);
+}
+
+#[test]
+fn release_and_chart_docs_are_pinned() {
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &install,
+        &[
+            "## Install with Helm",
+            "the Helm chart ([Install with Helm](#install-with-helm)) offers an opt-in post-install hook that seeds the admin from a Secret you create (still no default credential)",
+            "It is opt-in: with the value empty there is no hook and no default admin credential",
+            "**One release per cluster.**",
+            "The operator tools image `kubeclaw-operator` carries `kubeclaw-admin` and `kubeclaw-store` and has no default entrypoint",
+        ],
+    );
+    assert!(
+        !install.contains("No Helm chart"),
+        "docs/INSTALL.md must not say there is no Helm chart"
+    );
+    let chart = read_norm("charts/kubeclaw/README.md");
+    assert_mentions(
+        "charts/kubeclaw/README.md",
+        &chart,
+        &[
+            "`postgres-credentials`",
+            "`broker-credentials`",
+            "`broker-signing-key`",
+            "**One release per cluster.**",
+            "`--wait`",
+        ],
+    );
+    assert_changelog_mentions(&[
+        "remediation R3b-2",
+        "The Helm chart `charts/kubeclaw`",
+        "**Behaviour change (maintainer):** `RELEASE_REMOTE` now defaults to `origin`",
+        "the `kubeclaw-operator` image has a neutral entrypoint",
+        "Still unmet: published images",
     ]);
 }

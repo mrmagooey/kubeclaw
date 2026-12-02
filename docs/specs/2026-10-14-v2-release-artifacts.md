@@ -124,6 +124,8 @@ production defaults: `RELEASE_FORGE_URL` (`https://forge.example`), `RELEASE_REP
 `RELEASE_REGISTRY_HOST` (`forge.example`), `RELEASE_IMAGE_REPO`
 (`$RELEASE_REGISTRY_HOST/mrmagooey/kubeclaw-conformance-channel`), `NETRC` (`~/.netrc`).
 
+**Erratum (R3b-2, `docs/specs/2026-12-02-v2-release-chart.md`).** `RELEASE_BRANCH` now defaults to `main` (the text above names `v2`) and `RELEASE_REMOTE` to `origin`, so a publish needs `programme/arch-review` merged to `main` and pushed. The release also builds, smoke-checks and pushes the three core images `kubeclaw-broker`, `kubeclaw-coordinator` and `kubeclaw-operator` (tag `VERSION`) beside the conformance image, and refuses a `charts/kubeclaw/Chart.yaml` whose `version` or `appVersion` differs from `VERSION`.
+
 **Phase 0 — preflight (both modes; nothing is built or changed):**
 tools present (`git cargo docker curl sha256sum`); working tree clean; `CHANGELOG.md` has a
 `## [VERSION]` heading; the version check of A2 (workspace version == VERSION; every publishable

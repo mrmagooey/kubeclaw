@@ -91,6 +91,8 @@ its own `kubeclaw-quickstart` profile; listed in `e2e/gate/no-cluster.txt` only 
 Run it by hand after a change under `scripts/quickstart/**` or `deploy/**/quickstart*`:
 `cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture`.
 
+The Helm chart (INSTALL "Install with Helm") has two tests. `scripts/tests/chart_test.sh` runs in `scripts/ci.sh docs`: it regenerates the chart with `python3 -I scripts/chart/generate.py --check`, renders it with `helm template` and compares object sets; it needs `helm` (install the pinned, sha256-checked version with `scripts/install-helm.sh ~/.local/bin`) and PyYAML. Without helm it skips unless `KUBECLAW_REQUIRE_HELM=1` (which `ci.sh docs` sets). After a change under `deploy/` regenerate the chart with `python3 -I scripts/chart/generate.py`. `e2e/tests/chart_install.rs` is manual, in the style of the quick start's: `#[ignore]` and skipped unless `KUBECLAW_E2E_CHART=1`; it builds the three core images and installs the chart on its own `kubeclaw-chart` minikube profile through `scripts/chart/e2e-install.sh`; listed in `e2e/gate/no-cluster.txt` only so the gate bookkeeping holds, and the gate never runs it. Run it by hand after a change under `charts/**` or `scripts/chart/**`: `cd e2e && KUBECLAW_E2E_CHART=1 cargo test --test chart_install -- --ignored --nocapture`.
+
 The live restore (`restoring_a_dump_over_the_live_database_brings_the_coordinator_back` in `e2e/tests/postgres_backup.rs`) is also
 manual: `#[ignore]`, skipped unless `KUBECLAW_E2E_RESTORE_LIVE=1`, never run by the gate, and destructive for the shard it runs on
 (it restores a dump over the live database). Run it by hand on a quiet shard after a change to `deploy/components/postgres-backup/**`

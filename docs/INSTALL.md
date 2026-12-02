@@ -7,7 +7,9 @@ Every command below is a real CLI invocation this repository ships today —
 nothing here is automated. That is deliberate: spec §8 forbids a default
 admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
 bootstrap (`init-keyring`/`kubeclaw-store seed`/`channel-token mint`) as an
-operator CLI step, not a Job or a hook.
+operator CLI step. On the kustomize path it stays a CLI step, not a Job or a hook; the Helm chart
+([Install with Helm](#install-with-helm)) offers an opt-in post-install hook that seeds the admin from a Secret you create (still no default
+credential).
 
 **`deploy/base` is not installable on its own.** It carries the e2e cluster's values: `KUBECLAW_NAMESPACE=kubeclaw-e2e` and
 `*.kubeclaw-e2e.svc.cluster.local` service URLs in `deploy/base/coordinator.yaml`, while `deploy/base/namespace.yaml`
@@ -32,14 +34,14 @@ Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 
 ## Contents
 
-- [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command)
+- [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command) · [Install with Helm](#install-with-helm)
 - Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
 - Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
 - Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
 
 ## Quick start
 
-For a trial on one machine there is a one-command path: [Quick start on minikube (one command)](#quick-start-on-minikube-one-command). The shortest path to a working install on your own cluster, each line pointing at the section that has the commands and the reasons. Do not skip a
+For a trial on one machine there is a one-command path: [Quick start on minikube (one command)](#quick-start-on-minikube-one-command). On a cluster you manage, with Helm: [Install with Helm](#install-with-helm). The shortest path to a working install on your own cluster, each line pointing at the section that has the commands and the reasons. Do not skip a
 step because it looks optional here.
 
 1. Have a cluster, `kubectl` with a kustomize that supports `replacements:`, and a registry ([0](#0-tooling)). Postgres: the bundled image (16), or your own 15 or newer.
@@ -110,7 +112,7 @@ To give `me` tools, log in to the admin API (`status.sh --show-admin-password` p
 coordinator's port 9002, reach it with `kubectl --context kubeclaw-quickstart -n kubeclaw port-forward deploy/coordinator 9002`)
 and follow "Give a channel's users tool access" with `kubeclaw-admin role put qs-chat --file ...`.
 
-**What it does not do.** No Helm chart and no published images (you build from the checkout); no other cluster (no `--context`), no
+**What it does not do.** No published images until the maintainer releases (you build from the checkout; a Helm chart exists for your own cluster, see [Install with Helm](#install-with-helm)); no other cluster (no `--context`), no
 registry, no non-default Service CIDR; no browser UI (kc-http-channel's local mode is the next step; it runs against this
 coordinator like any adapter); not a production install: read sections 0 to 13 and "Network exposure and listener TLS" before one.
 
@@ -134,6 +136,70 @@ coordinator like any adapter); not a production install: read sections 0 to 13 a
 - Some hosts' pod DNS has no search domains: the quick start's `database-url` uses the fully qualified
   `postgres.kubeclaw.svc.cluster.local`, as step 5 does.
 
+## Install with Helm
+
+The chart `charts/kubeclaw` is the base install (coordinator, broker, Postgres, the two DNS resolvers, RBAC, Services, network policies) as one
+Helm release. It is generated from `deploy/overlays/production`, so it carries the same objects as the kustomize path below; the kustomize path
+remains the way to add the optional components. Full reference: `charts/kubeclaw/README.md`. Nothing is published yet: install from the checkout,
+and build the images yourself ([1](#1-build-and-push-images-to-a-real-registry)) until the maintainer releases them. The release script
+(`scripts/release.sh VERSION --publish`) is the maintainer's step; it needs `programme/arch-review` merged to `main` and pushed, and its remote is
+`RELEASE_REMOTE` (default `origin`).
+
+**Prerequisites.**
+
+- Kubernetes 1.27 or newer with **Cilium** as the CNI (the chart contains `CiliumNetworkPolicy` objects), and helm 3.8 or newer.
+- **One release per cluster.** ClusterRole and ClusterRoleBinding names are cluster-scoped and not templated, so a second release in the same
+  cluster collides.
+- The three Secrets in the release namespace, created before the install ([5](#5-secrets-the-manifests-reference-but-do-not-create),
+  [6](#6-the-brokers-signing-key)): `postgres-credentials` (keys `password` and `database-url`; the URL names the `postgres` Service of the
+  release namespace), `broker-credentials` and `broker-signing-key`. Without them the pods stay in `CreateContainerConfigError`.
+- The images, pushed where `image.registry` and `image.tag` point.
+- If your Service CIDR or Pod CIDR differs from the defaults, set `network.serviceCIDR`, `network.podCIDR`, `network.kubeAPIServerIP`,
+  `network.restrictedDnsIP` and `network.brokerDnsIP` instead of patching ([3](#3-if-your-clusters-service-cidr-differs-from-10960012) says when they apply).
+
+**Install.** A working install needs a values file for the model, the catalog and OIDC (the OIDC defaults are the e2e fixture's; set `oidc.*` or
+`oidc.enabled=false`). The smallest useful one:
+
+```yaml
+# values.yaml: replace the model; use your own OIDC values instead of `enabled: false` if you have an issuer.
+coordinator:
+  model: "<your model name>"
+broker:
+  # The whole catalog; the host names name the release namespace (here: kubeclaw).
+  catalogJson: |
+    {
+      "entries": [
+        { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+        { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+      ]
+    }
+oidc:
+  enabled: false
+bootstrap:
+  adminPasswordSecret: kubeclaw-admin-password
+```
+
+```bash
+kubectl create namespace kubeclaw
+# create postgres-credentials, broker-credentials and broker-signing-key in it (steps 5 and 6)
+kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-literal=password="$(openssl rand -base64 24)"
+helm install kubeclaw charts/kubeclaw -n kubeclaw --wait -f values.yaml
+```
+
+Use `--wait`: Helm then waits for readiness before it runs the bootstrap hook. (`--create-namespace` also works; the chart does not render a Namespace.)
+
+**The bootstrap hook.** With `bootstrap.adminPasswordSecret` set, Helm runs a post-install and post-upgrade Job from the `kubeclaw-operator` image
+that executes `kubeclaw-store seed --if-missing` with the password read from a file mounted from your Secret (never from the environment or the
+arguments). It is opt-in: with the value empty there is no hook and no default admin credential (spec section 8 stands). An upgrade never
+rotates the password. The password stays in the Secret until you delete it. Registering a channel and minting its credential stay the
+operator's CLI steps ([12](#12-register-manifests-and-mint-credentials)).
+
+**Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
+(`coordinator.model`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
+leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
+([Uninstall](#uninstall)).
+
 ## 0. Tooling
 
 `kubectl apply -k` needs the `replacements:` field this overlay uses
@@ -152,7 +218,17 @@ apply -f -` instead of `kubectl apply -k`.)
 
 ## 1. Build and push images to a real registry
 
-`crates/broker/Dockerfile` and `crates/coordinator/Dockerfile` are plain
+Either use the released images (`$PREFIX/kubeclaw-broker:VERSION`, `$PREFIX/kubeclaw-coordinator:VERSION` and `$PREFIX/kubeclaw-operator:VERSION`; pull and
+retag them if you mirror) once the maintainer has published them, or build from a checkout with the release profile:
+
+```bash
+docker build --target broker -t REGISTRY/kubeclaw-broker:VERSION -f e2e/images.Dockerfile .
+docker build --target coordinator -t REGISTRY/kubeclaw-coordinator:VERSION -f e2e/images.Dockerfile .
+docker build --target operator -t REGISTRY/kubeclaw-operator:VERSION -f e2e/images.Dockerfile .
+# docker push each of them
+```
+
+Alternative: the per-crate Dockerfiles. `crates/broker/Dockerfile` and `crates/coordinator/Dockerfile` are plain
 two-stage builds (rust:alpine builder, `gcr.io/distroless/static-debian12:
 nonroot` runtime — no shell, no package manager). Both path-depend on
 workspace-sibling crates, so the build context must be the **repo root**,
@@ -1788,8 +1864,9 @@ instead of `FAIL` on an egress-filtered cluster with no internet.
 
 ## Operator tools
 
-The images you push in step 1 carry only the service binaries (both are distroless, entrypoint `kubeclaw-broker` or
-`kubeclaw-coordinator`, no shell): the admin and database tools are not in them.
+The broker and coordinator images carry only the service binaries (both are distroless, entrypoint `kubeclaw-broker` or
+`kubeclaw-coordinator`, no shell): the admin and database tools are not in them. The operator tools image `kubeclaw-operator` carries `kubeclaw-admin`
+and `kubeclaw-store` and has no default entrypoint (pass `--entrypoint` or `command:`); `scripts/release.sh` builds it and only the maintainer publishes it.
 
 - **Keyring.** `init-keyring` is a subcommand of the broker image. It writes the file mode `0400`, owned by the image's
   non-root user (uid 65532), so run it into a directory that user can write and read the result with `sudo` or `chown` it:
@@ -1802,7 +1879,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
   # after creating the Secret: shred -u /tmp/keyring-out/keyring.json && rmdir /tmp/keyring-out
   ```
 
-- **`kubeclaw-admin` and `kubeclaw-store`** are built from a checkout of this repository (Rust toolchain required):
+- **`kubeclaw-admin` and `kubeclaw-store`** come in the `kubeclaw-operator` image (see above), or are built from a checkout of this repository (Rust toolchain required):
 
   ```bash
   cargo build --release -p kubeclaw-coordinator --bin kubeclaw-admin -p kubeclaw-store --bin kubeclaw-store
@@ -1812,7 +1889,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
   Use them against `kubectl port-forward`: the admin API on 9002 (`kubectl port-forward -n kubeclaw svc/coordinator 9002:9002`,
   then `KUBECLAW_ADMIN_URL=http://127.0.0.1:9002`) and Postgres for `kubeclaw-store seed` (`svc/postgres 5432:5432`, step 10). A
   port-forward goes through the kubelet and is not subject to NetworkPolicy, so the `kubeclaw.io/admin-client` label is not needed.
-- **From a pod instead** (you must build your own image containing those binaries): `kubectl run` needs the label
+- **From a pod instead** (use the `kubeclaw-operator` image, or build your own image containing those binaries; the example names `REGISTRY/kc-tools:TAG`): `kubectl run` needs the label
   `kubeclaw.io/admin-client=true` for the admin API and `kubeclaw.io/postgres-client=true` for the database (`postgres-ingress`
   refuses an unlabelled pod on 5432), and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
   Secret (key `database-url`), which the `--overrides` carries:
@@ -1825,7 +1902,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
     {"name":"KUBECLAW_ADMIN_URL","value":"http://coordinator.kubeclaw.svc.cluster.local:9002"}]}]}}'
   ```
 
-  There is no tools image or release entry yet; shipping one is open follow-up work.
+  The `kubeclaw-operator` image has no default entrypoint, so `command:` (as above) is required; build your own tools image if you prefer.
 
 ### Logs
 
