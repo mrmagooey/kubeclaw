@@ -219,6 +219,8 @@ grep -q 'kubeclaw.io/postgres-client=true,kubeclaw.io/admin-client=true' "$STUB/
 OV="$(grep -o -- '--overrides=.*' "$STUB/kubectl.log" | head -1 | sed 's/^--overrides=//')"
 printf '%s' "$OV" | python3 -I -c 'import json,sys; j=json.load(sys.stdin); c=j["spec"]["containers"][0]; assert c["securityContext"]["readOnlyRootFilesystem"]; assert c["resources"]["limits"]; assert c["env"][0]["valueFrom"]["secretKeyRef"]["key"]=="database-url"; assert c["imagePullPolicy"]=="IfNotPresent"'
 check "  the overrides JSON is valid, with a secretKeyRef, a security context and resources" $?
+printf '%s' "$OV" | python3 -I -c 'import json,sys; j=json.load(sys.stdin); c=j["spec"]["containers"][0]; assert c["command"]==["/usr/local/bin/quickstart-bootstrap.sh"]'
+check "  the overrides name the bootstrap script as the container command (the image has no entrypoint)" $?
 [ "$(cat "$STUB/bootstrap.stdin")" = "$(cat "$KUBECLAW_QUICKSTART_HOME/admin-password")" ]; check "  the admin password reaches the pod on STDIN" $?
 [ "$(cat "$STUB/secret-quickstart-channel-credential-credential")" = cafe0123456789abcdef ]; check "the CHANNEL_CREDENTIAL line is parsed into the quickstart-channel-credential Secret (key credential)" $?
 grep -q 'delete pod -l app=channel-http' "$STUB/kubectl.log"; check "the channel-http pod is deleted to skip the mount back-off" $?

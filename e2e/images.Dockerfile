@@ -152,8 +152,9 @@ COPY --from=builder-musl /out/fake-llm /usr/local/bin/fake-llm
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/fake-llm"]
 
-# The quick start's one-shot bootstrap image (docs/specs/2026-12-01-v2-selfhost-first-run.md Q5; scripts/quickstart/up.sh runs it
-# as a pod). Static musl `kubeclaw-admin` and `kubeclaw-store`, plus the POSIX sh script that drives them. Alpine supplies only
+# The operator tools image: static musl `kubeclaw-admin` and `kubeclaw-store` plus the quick start's POSIX sh bootstrap script
+# (docs/specs/2026-12-01-v2-selfhost-first-run.md Q5; docs/specs/2026-12-02-v2-release-chart.md H3). It has NO default
+# entrypoint: the quick start pod and the Helm chart's bootstrap hook each state their own command. Alpine supplies only
 # busybox sh and coreutils-class applets: no package is installed. Built on request (not in e2e/build-images.sh's image set).
 # The base tag is pinned to a minor series like tool-sandbox-fixture above; uid 65532 matches the other images' `nonroot`.
 FROM alpine:3.20 AS operator
@@ -163,7 +164,7 @@ COPY --from=builder-musl /out/kubeclaw-admin /usr/local/bin/kubeclaw-admin
 COPY --from=builder-musl /out/kubeclaw-store /usr/local/bin/kubeclaw-store
 COPY scripts/quickstart/quickstart-bootstrap.sh /usr/local/bin/quickstart-bootstrap.sh
 USER 65532:65532
-ENTRYPOINT ["/usr/local/bin/quickstart-bootstrap.sh"]
+ENTRYPOINT []
 
 # Released conformance harness (scripts/release.sh builds this target; not part of the e2e image set).
 FROM gcr.io/distroless/static-debian12:nonroot AS conformance-channel

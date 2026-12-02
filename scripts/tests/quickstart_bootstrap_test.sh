@@ -107,7 +107,7 @@ coordinator_ready() { # coordinator_ready NAME SECS: the blob listener's /readyz
 boot() {
   local name="$1" db="$2"; shift 2
   local c="$RUN-$name"
-  docker create -i --name "$c" --network "$NET" -e "DATABASE_URL=$(dburl "$db")" "$@" "$OP" >/dev/null || { BOOT_RC=99; return; }
+  docker create -i --name "$c" --network "$NET" -e "DATABASE_URL=$(dburl "$db")" "$@" --entrypoint /usr/local/bin/quickstart-bootstrap.sh "$OP" >/dev/null || { BOOT_RC=99; return; }
   printf '%s\n' "$ADMIN_PW" | docker start -a -i "$c" >"$T/$name.out" 2>"$T/$name.err"
   BOOT_RC=$?
   docker inspect "$c" > "$T/$name.inspect" 2>/dev/null
@@ -178,7 +178,7 @@ check "an empty stdin exits non-zero (got $BOOT_RC)" "$([ "$BOOT_RC" != 0 ] && [
 check "...with nothing on stdout" "$([ ! -s "$T/nopw.out" ]; echo $?)"
 ADMIN_PW="$ADMIN_PW_SAVE"
 c="$RUN-nodb"
-docker create -i --name "$c" --network "$NET" "$OP" >/dev/null
+docker create -i --name "$c" --network "$NET" --entrypoint /usr/local/bin/quickstart-bootstrap.sh "$OP" >/dev/null
 printf '%s\n' "$ADMIN_PW" | docker start -a -i "$c" >"$T/nodb.out" 2>"$T/nodb.err"; rc=$?
 docker rm -f "$c" >/dev/null 2>&1
 check "no DATABASE_URL exits non-zero (got $rc)" "$([ "$rc" != 0 ]; echo $?)"
