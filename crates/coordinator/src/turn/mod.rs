@@ -1345,6 +1345,8 @@ struct CallEnv<'a> {
     transcript: Transcript<'a>,
     /// The context window this call's budgets are sized by: the coordinator's for a turn, the run model's (D5) inside a subagent run.
     window: u32,
+    /// The model these calls' provider answers: the turn's, or the run's (`run_model`); capability questions (`read_attachment`) go to its provider.
+    model: &'a str,
     /// The approval gate's run input: `Some` for a subagent run's calls (`drive`), `None` for a turn's own.
     run_gate: Option<RunGate<'a>>,
     /// P15: this batch's park cell, shared by every segment driver; `Some` only for a background run's batch. `admit_call` reads it first.
@@ -2303,6 +2305,7 @@ async fn dispatch_tool_call(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     window: u32,
+    model: &str,
     rich: &mut rich::TurnRichState,
     sandbox_pre: Option<uuid::Uuid>,
 ) -> anyhow::Result<DispatchResult> {
@@ -2312,7 +2315,7 @@ async fn dispatch_tool_call(
                 tool_use_id,
                 rich,
                 llm: deps.llm.as_ref(),
-                model: &deps.model,
+                model,
                 window,
             };
             match b.call_with_media(ctx, arguments, meta, &mut media).await {
@@ -2878,6 +2881,7 @@ async fn execute_call<'a>(
             env.owned_blobs,
             env.resolved,
             env.window,
+            env.model,
             rich,
             sandbox_pre,
         )

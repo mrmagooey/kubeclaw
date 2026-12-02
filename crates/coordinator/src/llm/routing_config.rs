@@ -122,9 +122,15 @@ fn parse_one(entry: &str) -> anyhow::Result<ProviderSpec> {
             }
             if tok
                 .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == ';' || c == '#')
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '#' | '%'))
             {
-                return Err(bad("has a path with whitespace, `;` or `#`"));
+                return Err(bad("has a path with whitespace, `;`, `#` or `%`"));
+            }
+            // Only the part before the (Azure style) query is a path: its segments are plain, never empty, `.` or `..`.
+            let path_part = tok.split_once('?').map_or(tok, |(p, _)| p);
+            if path_part.contains("//") || path_part.split('/').any(|seg| seg == "." || seg == "..")
+            {
+                return Err(bad("has a path with an empty, `.` or `..` segment"));
             }
             path_seen = true;
             spec.path = tok.to_string();
@@ -254,8 +260,8 @@ impl LlmRouting {
     /// Startup check: every provider's catalog entry exists in the broker catalog the coordinator loaded.
     pub fn check_catalog(&self, catalog: &kubeclaw_broker::Catalog) -> anyhow::Result<()> {
         for spec in self.providers.values() {
-            // The untouched built-in is not checked: a deployment that sets neither variable starts exactly as before (a catalog with no
-            // `anthropic` entry, e.g. one serving only tools, stays valid). An explicit `anthropic=...` entry is checked like any other.
+            // An untouched or identical built-in is not checked: a deployment that sets neither variable starts exactly as before (a catalog with no
+            // `anthropic` entry, e.g. one serving only tools, stays valid).
             if *spec == builtin() {
                 continue;
             }
@@ -351,6 +357,12 @@ mod tests {
             "a=openai_chat:chat:/x y",
             "a=openai_chat:chat:/x;y",
             "a=openai_chat:chat:/x#y",
+            "a=openai_chat:chat:/x%2fy",
+            "a=openai_chat:chat:/x//y",
+            "a=openai_chat:chat:/x/./y",
+            "a=openai_chat:chat:/x/..",
+            "a=openai_chat:chat:/../x",
+            "a=openai_chat:chat:/x/../y?api-version=1",
             "a=openai_chat:chat:bogus",
             "a=anthropic:anthropic:max_completion_tokens",
             "a=openai_chat:chat:noimages:noimages",

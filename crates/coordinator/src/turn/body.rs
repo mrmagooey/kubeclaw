@@ -340,7 +340,7 @@ pub(super) async fn run_turn_body(
             meta: tools::CallMeta { group_size: tool_calls.len() },
             batch: batch_no,
             transcript: Transcript::Conversation(ctx.conversation),
-            window: deps.context_window_tokens,
+            window: deps.context_window_tokens, model: &deps.model,
             run_gate: None,
             parked: None,
             run_deadline: None,

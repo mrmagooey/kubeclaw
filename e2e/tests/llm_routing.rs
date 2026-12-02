@@ -125,6 +125,12 @@ fn calls_to<'a>(calls: &'a [Value], path: &str) -> Vec<&'a Value> {
         .collect()
 }
 
+fn has_header(call: &Value, name: &str) -> bool {
+    call["headers"]
+        .as_object()
+        .is_some_and(|h| h.keys().any(|k| k.eq_ignore_ascii_case(name)))
+}
+
 fn any_header_value_contains(call: &Value, needle: &str) -> bool {
     call["headers"].as_object().is_some_and(|h| {
         h.values()
@@ -175,8 +181,8 @@ fn a_profile_on_a_routed_model_runs_a_tool_call_through_the_chat_provider() -> R
             "the broker stamped its credential: {c}"
         );
         ensure!(
-            !any_header_value_contains(c, "eyJ"),
-            "the coordinator's own token never reaches the upstream: {c}"
+            !has_header(c, "x-kubeclaw-delegation") && !any_header_value_contains(c, "eyJ"),
+            "the coordinator's own token (a JWT, `eyJ...`) never reaches the upstream: {c}"
         );
     }
     ensure!(
@@ -185,7 +191,9 @@ fn a_profile_on_a_routed_model_runs_a_tool_call_through_the_chat_provider() -> R
         "the run offered its tools: {chat:#?}"
     );
     ensure!(
-        !calls_to(&delta, "/v1/messages").is_empty(),
+        calls_to(&delta, "/v1/messages")
+            .iter()
+            .any(|c| c["model"] != ROUTED_MODEL),
         "the parent turn stayed on the Messages path: {delta:#?}"
     );
 

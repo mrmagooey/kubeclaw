@@ -57,7 +57,7 @@ pub struct MediaCtx<'a> {
     pub tool_use_id: &'a str,
     pub rich: &'a mut super::rich::TurnRichState,
     pub llm: &'a dyn crate::llm::LlmProvider,
-    /// The turn's model (`TurnDeps.model`): capability questions go to the provider that answers it.
+    /// The model of the calling loop (the turn's `TurnDeps.model`, or a run's profile model): capability questions go to the provider that answers it.
     pub model: &'a str,
     pub window: u32,
 }

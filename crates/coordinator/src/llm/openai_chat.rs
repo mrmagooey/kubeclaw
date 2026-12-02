@@ -466,6 +466,8 @@ struct PartialCall {
 #[derive(Default)]
 struct ChatState {
     calls: BTreeMap<u64, PartialCall>,
+    /// The key of the call the latest delta fed: where a delta without `index` and without a new `id` continues.
+    last: Option<u64>,
     /// A `finish_reason` was already handled (a second one is ignored).
     finished: bool,
     /// `data: [DONE]` was read.
@@ -538,11 +540,21 @@ fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
     let Some(deltas) = deltas.as_array() else {
         return;
     };
-    for (position, d) in deltas.iter().enumerate() {
-        let call = st
-            .calls
-            .entry(d["index"].as_u64().unwrap_or(position as u64))
-            .or_default();
+    for d in deltas {
+        let id = d["id"].as_str().unwrap_or("");
+        let key = match d["index"].as_u64() {
+            Some(index) => index,
+            // No `index`: a new non-empty `id` starts a new call; anything else continues the latest one.
+            None => match st.last {
+                Some(last) if id.is_empty() || st.calls.get(&last).is_some_and(|c| c.id == id) => {
+                    last
+                }
+                Some(_) => st.calls.keys().next_back().map_or(0, |k| k + 1),
+                None => 0,
+            },
+        };
+        st.last = Some(key);
+        let call = st.calls.entry(key).or_default();
         if call.id.is_empty() {
             call.id = d["id"].as_str().unwrap_or("").to_string();
         }
@@ -563,8 +575,17 @@ fn finish_events(
 ) -> anyhow::Result<Vec<StreamEvent>> {
     let mut out = Vec::new();
     let mut pending_err: Option<anyhow::Error> = None;
-    for call in std::mem::take(&mut st.calls).into_values() {
-        let arguments = if call.args.trim().is_empty() {
+    for (index, mut call) in std::mem::take(&mut st.calls) {
+        // A server that omits the id gets `call_<index>`: the `ToolCall` carries it, so the later `tool_result` echoes the same one.
+        if call.id.is_empty() {
+            call.id = format!("call_{index}");
+        }
+        let arguments = if call.name.is_empty() {
+            Err(anyhow::Error::new(ToolArgsNotJson(format!(
+                "tool call {} has no tool name",
+                call.id
+            ))))
+        } else if call.args.trim().is_empty() {
             Ok(json!({}))
         } else {
             serde_json::from_str::<Value>(&call.args).map_err(|e| {
@@ -667,6 +688,14 @@ fn sse_to_events(
                 if state.done {
                     break 'read;
                 }
+            }
+        }
+        // A last block without its trailing blank line is still a block.
+        // A final block cut mid-JSON is a cut stream, which ends quietly like any EOF without `[DONE]`.
+        let complete = block_data(&buf).is_some_and(|d| serde_json::from_str::<Value>(d.trim()).is_ok());
+        if !state.done && complete {
+            for event in decode_block(&buf, &mut state, &names)? {
+                yield event;
             }
         }
     }
@@ -1249,6 +1278,82 @@ mod tests {
             .iter()
             .all(|e| !matches!(e, Ok(StreamEvent::ToolCall { .. }))));
         assert_eq!(ok(run(chunks("length")).await), vec![end("max_tokens")]);
+    }
+
+    #[tokio::test]
+    async fn a_missing_id_is_synthesised_from_the_index_and_an_empty_name_is_an_error() {
+        let events = ok(run(vec![
+            delta(json!({"tool_calls": [{"index": 0, "function": {"name": "a", "arguments": "{}"}}, {"index": 2, "id": "real", "function": {"name": "b", "arguments": ""}}]}), None),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        let ids: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["call_0", "real"]);
+
+        let chunks = |finish: &str| {
+            vec![
+                delta(
+                    json!({"tool_calls": [{"index": 0, "id": "c", "function": {"arguments": "{}"}}]}),
+                    None,
+                ),
+                delta(json!({}), Some(finish)),
+            ]
+        };
+        let events = run(chunks("tool_calls")).await;
+        let err = events.last().unwrap().as_ref().unwrap_err();
+        assert!(err.downcast_ref::<ToolArgsNotJson>().is_some(), "{err}");
+        assert_eq!(ok(run(chunks("length")).await), vec![end("max_tokens")]);
+    }
+
+    #[tokio::test]
+    async fn without_an_index_a_new_non_empty_id_starts_a_new_call() {
+        let events = ok(run(vec![
+            delta(json!({"tool_calls": [{"id": "c1", "function": {"name": "a", "arguments": "{\"x\":"}}]}), None),
+            delta(json!({"tool_calls": [{"function": {"arguments": "1}"}}]}), None),
+            delta(json!({"tool_calls": [{"id": "c1", "function": {"arguments": ""}}]}), None),
+            delta(json!({"tool_calls": [{"id": "c2", "function": {"name": "b", "arguments": "{}"}}]}), None),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "a".into(),
+                    arguments: json!({"x": 1})
+                },
+                StreamEvent::ToolCall {
+                    id: "c2".into(),
+                    name: "b".into(),
+                    arguments: json!({})
+                },
+                end("tool_use"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_last_block_without_a_trailing_blank_line_is_decoded() {
+        let last = format!(
+            "data: {}",
+            json!({"choices": [{"index": 0, "delta": {"content": "tail"}, "finish_reason": "stop"}]})
+        );
+        let events = ok(run(vec![delta(json!({"content": "head"}), None), last]).await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::TextDelta("head".into()),
+                StreamEvent::TextDelta("tail".into()),
+                end("end_turn")
+            ]
+        );
     }
 
     #[tokio::test]

@@ -635,7 +635,7 @@ The third is an in-cluster server with no key (omit `credential_ref`; add one if
   resolves to and its port (an in-cluster server: a `podSelector` or the namespace template in `deploy/reference/broker-egress-to-capability-namespace.yaml`).
   Catalog and policy compose by intersection; without the clause the call fails as `502 upstream request failed`.
 - **The key** goes in `broker-credentials` under the `credential_ref` key, as for `anthropic` (section 5).
-- **Startup checks** that each provider's catalog entry exists (a `Tcp` entry does not count), so a typo stops the coordinator instead of failing every call at the broker.
+- **Startup checks** that each provider's catalog entry exists (except the built-in `anthropic` provider when it is not redefined; a `Tcp` entry does not count), so a typo stops the coordinator instead of failing every call at the broker.
 
 **2. `KUBECLAW_LLM_PROVIDERS`: the providers.** `;`-separated entries `name=kind:catalog_entry[:token...]`. `name` is `[a-z0-9][a-z0-9_-]{0,31}`;
 `kind` is `anthropic` or `openai_chat`; `catalog_entry` is the broker entry id (also the credential id the call's token names). After the entry come
@@ -673,7 +673,7 @@ to that provider. Both variables are in the environment reference.
 - **Documents are degraded.** Documents are never sent to an `openai_chat` provider: a turn degrades through its existing opt-in path, and a document already in history becomes the text `[document omitted]`.
 - **Vision is per provider, not per model.** `openai_chat` accepts images unless the provider is declared `noimages`. A text-only model behind a vision-capable provider answers 400 to an image; declare a separate provider with `noimages` for it, as `local` above.
 - **Routing is exact and has no fallback yet.** There is no per-channel, per-principal, pattern or load routing. A mistyped route model never matches, and its calls go to `anthropic`; a model neither routed nor served by `anthropic` fails at the upstream with a final 4xx.
-- **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for.
+- **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for. A server that omits tool-call ids gets synthesised ids `call_<n>` (`n` is the call's index in the reply).
 
 ### Several hosts for one `local` channel (#149)
 

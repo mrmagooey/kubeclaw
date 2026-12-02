@@ -1633,7 +1633,13 @@ fn chat_validate_history(messages: &[Value]) -> Result<(), String> {
 fn chat_part_to_block(part: &Value) -> Result<Value, String> {
     match part["type"].as_str() {
         Some("text") => Ok(json!({"type": "text", "text": part["text"].as_str().ok_or("a text part needs a string text")?})),
-        Some("image_url") => Ok(json!({"type": "image"})),
+        Some("image_url") => {
+            let url = part["image_url"]["url"].as_str().unwrap_or("");
+            if !url.starts_with("data:") || !url.contains(";base64,") {
+                return Err("an image_url part needs a `data:` url with `;base64,`".to_string());
+            }
+            Ok(json!({"type": "image"}))
+        }
         other => Err(format!("unsupported content part type {other:?}")),
     }
 }
@@ -3239,6 +3245,16 @@ mod tests {
                 .0,
             200
         );
+    }
+
+    #[test]
+    fn an_image_url_part_must_be_a_base64_data_url() {
+        let part = |url: &str| json!({"type": "image_url", "image_url": {"url": url}});
+        assert!(chat_part_to_block(&part("data:image/png;base64,AAAA")).is_ok());
+        for bad in ["https://x/y.png", "data:image/png,AAAA", "u", ""] {
+            assert!(chat_part_to_block(&part(bad)).is_err(), "{bad}");
+        }
+        assert!(chat_part_to_block(&json!({"type": "image_url"})).is_err());
     }
 
     #[test]
