@@ -17,11 +17,13 @@ use std::pin::Pin;
 pub mod anthropic;
 pub(crate) mod common;
 pub mod fake;
+pub mod openai_chat;
 pub mod upstream;
 
 pub use anthropic::AnthropicProvider;
 pub use common::{LlmRequestError, RequestFailure};
 pub use fake::FakeLlm;
+pub use openai_chat::{OpenAiChatProvider, TokensField};
 
 /// One tool the model may call this turn, in Anthropic's `tools` shape.
 /// `input_schema` is the tool's `args_json_schema` from its `tool_manifest`
