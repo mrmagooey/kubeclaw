@@ -5,7 +5,8 @@ image:
   # Registry and repository prefix of the three core images: <registry>/kubeclaw-broker, kubeclaw-coordinator and kubeclaw-operator.
   # They exist only after the maintainer publishes a release; until then build them locally and set registry and tag.
   registry: ghcr.io/mrmagooey
-  # Image tag. Empty means the chart's appVersion (.Chart.AppVersion).
+  # Image tag. Empty means the chart's appVersion (.Chart.AppVersion). Quote the tag in values files ("1.20", not 1.20: YAML reads it as a
+  # float) and use --set-string image.tag=... on the command line.
   tag: ""
 
 postgres:

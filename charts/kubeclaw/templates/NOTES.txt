@@ -31,6 +31,7 @@ The catalog needs the anthropic entry: docs/INSTALL.md, "The anthropic catalog e
 {{- if .Values.bootstrap.adminPasswordSecret }}
 
 The admin account is seeded by a post-install and post-upgrade Job from the Secret {{ .Values.bootstrap.adminPasswordSecret }} (key {{ .Values.bootstrap.adminPasswordKey }}).
+The hook re-runs on every helm upgrade while bootstrap.adminPasswordSecret is set: keep the Secret for the life of the release, or delete it AND unset bootstrap.adminPasswordSecret in the same upgrade.
 {{- else }}
 
 No admin account was seeded: set bootstrap.adminPasswordSecret, or seed from your workstation (docs/INSTALL.md step 10).

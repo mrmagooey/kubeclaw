@@ -64,7 +64,9 @@ bootstrap:
 
 There is no default credential. Create a Secret that holds the admin password, name it in `bootstrap.adminPasswordSecret`, and Helm runs a
 post-install and post-upgrade Job that executes `kubeclaw-store seed --if-missing` with the password on stdin (never in the environment or
-the arguments). An upgrade never rotates the password. Delete the Secret when you no longer need it; the Job and its logs are deleted when it
+the arguments). An upgrade never rotates the password. The hook re-runs on every `helm upgrade` while `bootstrap.adminPasswordSecret` is set, so either
+keep the Secret for the life of the release, or delete it AND unset `bootstrap.adminPasswordSecret` in the same upgrade. Otherwise the hook
+pod waits for the missing Secret until `activeDeadlineSeconds` and the upgrade fails. The Job and its logs are deleted when it
 succeeds, and a failed hook leaves a failed release with the resources installed. Registering a channel and a user stays the operator's CLI
 step (`docs/INSTALL.md` step 12).
 
@@ -77,7 +79,7 @@ kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-literal
 | Value | Default | Meaning |
 |---|---|---|
 | `image.registry` | `ghcr.io/mrmagooey` | prefix of `kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator` |
-| `image.tag` | empty (the appVersion) | image tag |
+| `image.tag` | empty (the appVersion) | image tag; quote it in values files and pass it with `--set-string image.tag=...`, because Helm reads `1.20` as a float |
 | `postgres.storage.size` | `10Gi` | the Postgres claim size |
 | `postgres.storage.storageClassName` | empty (omitted) | the claim's storage class |
 | `network.serviceCIDR` | `10.96.0.0/12` | your cluster's Service CIDR |

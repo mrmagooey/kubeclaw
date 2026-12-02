@@ -46,7 +46,6 @@ fi
 TMP="$(mktemp -d)"
 chmod 700 "$TMP"
 CREATED=0
-FAILED=1
 dump() {
   { echo "---- namespace $NS pods"; kc -n "$NS" get pods -o wide
     for w in $(kc -n "$NS" get pods -o name 2>/dev/null); do echo "---- logs $w"; kc -n "$NS" logs "$w" --all-containers --tail=60 2>&1 || true; done
@@ -68,6 +67,7 @@ command -v helm >/dev/null || { echo "helm not found (scripts/install-helm.sh ~/
 cd "$ROOT"
 
 # ---- images: host docker daemon with the BuildKit cache; never pushed ----
+unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONTEXT MINIKUBE_ACTIVE_DOCKERD
 t0=$(date +%s)
 for n in broker coordinator operator; do
   log "building $REG/kubeclaw-$n:$TAG"
@@ -158,5 +158,4 @@ login || { echo "admin login failed after upgrade" >&2; exit 1; }
 echo "== upgrade ok"
 
 hm uninstall kubeclaw -n "$NS"
-FAILED=0
 echo "CHART_E2E_OK"

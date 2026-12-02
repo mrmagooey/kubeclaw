@@ -191,7 +191,7 @@ Use `--wait`: Helm then waits for readiness before it runs the bootstrap hook. (
 **The bootstrap hook.** With `bootstrap.adminPasswordSecret` set, Helm runs a post-install and post-upgrade Job from the `kubeclaw-operator` image
 that executes `kubeclaw-store seed --if-missing` with the password read from a file mounted from your Secret (never from the environment or the
 arguments). It is opt-in: with the value empty there is no hook and no default admin credential (spec section 8 stands). An upgrade never
-rotates the password. The password stays in the Secret until you delete it. Registering a channel and minting its credential stay the
+rotates the password. The hook re-runs on every `helm upgrade` while `bootstrap.adminPasswordSecret` is set, so either keep the Secret for the life of the release, or delete it AND unset `bootstrap.adminPasswordSecret` in the same upgrade; otherwise the hook pod waits for the missing Secret until `activeDeadlineSeconds` and the upgrade fails. Registering a channel and minting its credential stay the
 operator's CLI steps ([12](#12-register-manifests-and-mint-credentials)).
 
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model

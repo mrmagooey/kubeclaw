@@ -30,6 +30,8 @@ for in in "$FIX"/*.in.yaml; do
   cmp -s "$T/$n.out" "$FIX/$n.out.yaml"; check "fixture $n: output is byte-equal" $?
 done
 
+"${GEN[@]}" --lenient --check >/dev/null 2>"$T/ln.err"; rc=$?
+{ [ "$rc" != 0 ] && grep -q -- '--lenient is for fixtures' "$T/ln.err"; }; check "--lenient without --stdout or --input is refused" $?
 "${GEN[@]}" --stdout --input "$FIX/bad-count.in.yaml" >/dev/null 2>"$T/bc.err"; rc=$?
 { [ "$rc" = 1 ] && grep -q 'row 2 namespace-lines: expected 38 match(es), found 1' "$T/bc.err"; }; check "a count mismatch exits 1 and names the row, expected and found" $?
 "${GEN[@]}" --stdout --input "$FIX/residue.in.yaml" >/dev/null 2>"$T/rs.err"; rc=$?
@@ -138,7 +140,7 @@ if [ "$have_helm" = 0 ]; then
 else
   C=charts/kubeclaw
   R="$T/r"; mkdir -p "$R"
-  render() { local name="$1"; shift; helm template kubeclaw "$C" -n "${NS:-kubeclaw}" "$@" >"$R/$name.yaml" 2>"$R/$name.err"; }
+  render() { local name="$1"; shift; helm template kubeclaw "$C" -n "${CHART_TEST_NS:-kubeclaw}" "$@" >"$R/$name.yaml" 2>"$R/$name.err"; }
   helm lint "$C" >"$T/lint1" 2>&1; check "helm lint (default values)" $?
   helm lint "$C" --set bootstrap.adminPasswordSecret=s >"$T/lint2" 2>&1; check "helm lint (with the hook)" $?
   kubectl kustomize deploy/overlays/production >"$R/kustomize.yaml"
@@ -155,7 +157,7 @@ else
   render oidcvals --set oidc.issuer=https://idp.example --set oidc.brokerJwksUrl=https://b.example/keys --set oidc.audience=a --set oidc.adminAudience=b
   check "helm template (oidc values)" $?
   render storage --set postgres.storage.size=20Gi --set postgres.storage.storageClassName=fast; check "helm template (storage)" $?
-  NS=other render other; check "helm template (-n other)" $?
+  CHART_TEST_NS=other render other; check "helm template (-n other)" $?
   python3 -I - "$C/README.md" >"$T/minimal.yaml" <<'PY'
 import re, sys
 t = open(sys.argv[1]).read()

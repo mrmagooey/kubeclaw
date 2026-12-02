@@ -239,6 +239,8 @@ def main():
     ap.add_argument("--stdout", action="store_true", help="print the transformed documents in input order (fixtures only)")
     ap.add_argument("--chart-dir", default=str(ROOT / "charts" / "kubeclaw"), help=argparse.SUPPRESS)
     a = ap.parse_args()
+    if a.lenient and not a.stdout:
+        die("--lenient is for fixtures: it needs --stdout, and never writes the chart or runs --check")
 
     text = render_input(a.input)
     if a.stdout:

@@ -2717,7 +2717,7 @@ Shipped (migration `0063`): the opt-in `identity_claims.conversation_kind` claim
 
 ## 5. What to do next
 
-**Current (2026-12-02).** Open items: remediation R3 (structure: god-function regrowth; SDK ports); the
+**Current (2026-12-02).** Open items: the goal-review remediation is complete (R1, R2, R3a, R3b-1 and R3b-2 are built; R3b-2 is done once `feat/release-chart` merges); the next item is phase-3 scenario 7 (multi-LLM routing and fallback); the
 `v0.1.0` tag and publication (`scripts/release.sh 0.1.0 --publish`; it needs `programme/arch-review` merged to `main` and pushed, and `RELEASE_REMOTE`, default `origin`) and the merge of `programme/arch-review` to `main`, which are the user's
 acts; and the rest of the self-host scenario: the images are not published, the quick start covers minikube only, there is no browser UI. Sections 5a to 5h below are history ("Done" or "merged"): they record what each milestone planned and are not open work.
 

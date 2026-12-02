@@ -232,12 +232,24 @@ which runs, in order:
   curl --netrc-file $NETRC_FILE -X POST $API/releases
   curl --netrc-file $NETRC_FILE -X POST -F attachment=@... $API/releases/ID/assets?name=...   (both kits: binary, .sha256)
   docker tag $IMAGE_LOCAL $IMAGE_REPO:$VERSION && docker push $IMAGE_REPO:$VERSION
-  # also builds and pushes the three core images (broker, coordinator, operator) to $CORE_PREFIX
   docker tag $CAP_IMAGE_LOCAL $CAP_IMAGE_REPO:$VERSION && docker push $CAP_IMAGE_REPO:$VERSION
+  # then pushes the three core images (built by the dry run)
   docker tag kubeclaw-broker:$VERSION $CORE_PREFIX/kubeclaw-broker:$VERSION && docker push $CORE_PREFIX/kubeclaw-broker:$VERSION
   docker tag kubeclaw-coordinator:$VERSION $CORE_PREFIX/kubeclaw-coordinator:$VERSION && docker push $CORE_PREFIX/kubeclaw-coordinator:$VERSION
   docker tag kubeclaw-operator:$VERSION $CORE_PREFIX/kubeclaw-operator:$VERSION && docker push $CORE_PREFIX/kubeclaw-operator:$VERSION
 TXT
+}
+
+# push_if_absent LOCAL REMOTE LABEL: pushes REMOTE unless the registry already has it. Only a "not found" answer from
+# `docker manifest inspect` means absent; any other failure (auth, network, registry error) aborts instead of pushing.
+push_if_absent() {
+  local local_ref="$1" remote_ref="$2" label="$3" err
+  if err="$(docker manifest inspect "$remote_ref" 2>&1 >/dev/null)"; then echo "$label exists; skipping"; return 0; fi
+  if printf '%s' "$err" | grep -qiE 'no such manifest|manifest unknown|not found'; then
+    docker tag "$local_ref" "$remote_ref"; docker push "$remote_ref"
+  else
+    die "docker manifest inspect $remote_ref failed, and not with 'not found': $err"
+  fi
 }
 
 publish() {
@@ -283,13 +295,10 @@ publish() {
   done
 
   STEP="5/5 images"; log "5/5 images $IMAGE_REPO:$VERSION, $CAP_IMAGE_REPO:$VERSION and $CORE_PREFIX/kubeclaw-{${CORE_NAMES[*]// /,}}:$VERSION"
-  if docker manifest inspect "$IMAGE_REPO:$VERSION" >/dev/null 2>&1; then echo "image exists; skipping"
-  else docker tag "$IMAGE_LOCAL" "$IMAGE_REPO:$VERSION"; docker push "$IMAGE_REPO:$VERSION"; fi
-  if docker manifest inspect "$CAP_IMAGE_REPO:$VERSION" >/dev/null 2>&1; then echo "capability image exists; skipping"
-  else docker tag "$CAP_IMAGE_LOCAL" "$CAP_IMAGE_REPO:$VERSION"; docker push "$CAP_IMAGE_REPO:$VERSION"; fi
+  push_if_absent "$IMAGE_LOCAL" "$IMAGE_REPO:$VERSION" "image"
+  push_if_absent "$CAP_IMAGE_LOCAL" "$CAP_IMAGE_REPO:$VERSION" "capability image"
   for n in "${CORE_NAMES[@]}"; do
-    if docker manifest inspect "$CORE_PREFIX/kubeclaw-$n:$VERSION" >/dev/null 2>&1; then echo "core image kubeclaw-$n exists; skipping"
-    else docker tag "kubeclaw-$n:$VERSION" "$CORE_PREFIX/kubeclaw-$n:$VERSION"; docker push "$CORE_PREFIX/kubeclaw-$n:$VERSION"; fi
+    push_if_absent "kubeclaw-$n:$VERSION" "$CORE_PREFIX/kubeclaw-$n:$VERSION" "core image kubeclaw-$n"
   done
   DONE=1
   echo "published $TAG"

@@ -14,7 +14,7 @@ metadata:
     helm.sh/hook: post-install,post-upgrade
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
-  backoffLimit: 2
+  backoffLimit: 0
   activeDeadlineSeconds: 600
   template:
     metadata:
@@ -51,7 +51,7 @@ spec:
               exit 1
             fi
             attempt=$((attempt + 1))
-            if [ "$attempt" -ge 100 ]; then
+            if [ "$attempt" -ge 55 ]; then
               cat /tmp/seed.err >&2
               echo "kubeclaw-store seed did not succeed after $attempt attempts" >&2
               exit 1

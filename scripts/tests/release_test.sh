@@ -44,7 +44,9 @@ echo "docker $*" >> "$STUB_LOG"
 case "$1" in
   create) echo cid123 ;;
   cp) printf '\177ELFbinary' > "$3" ;;
-  manifest) [ "${STUB_IMAGE_EXISTS:-0}" = 1 ] || exit 1 ;;
+  manifest)
+    [ -z "${STUB_MANIFEST_ERROR:-}" ] || { echo "error: denied: requested access to the resource is denied" >&2; exit 1; }
+    [ "${STUB_IMAGE_EXISTS:-0}" = 1 ] || { echo "no such manifest: $3" >&2; exit 1; } ;;
   push) [ -z "${STUB_PUSH_FAIL:-}" ] || exit 1 ;;
   run)
     case "$*" in
@@ -256,6 +258,10 @@ echo "$OUT" | grep -q 'release.sh 0.1.0 --publish --resume'; check "failure prin
 make_case pushfail; STUB_PUSH_FAIL=1 run_release 0.1.0 --publish
 [ "$RC" != 0 ]; check "docker push failure fails the publish" "$?"
 echo "$OUT" | grep -q 'step 5/5' && echo "$OUT" | grep -q 'release.sh 0.1.0 --publish --resume'; check "image failure names step 5/5 and the resume command" "$?"
+make_case maniferr; STUB_MANIFEST_ERROR=1 run_release 0.1.0 --publish
+[ "$RC" != 0 ]; check "a manifest inspect error that is not 'not found' fails the publish" "$?"
+echo "$OUT" | grep -q 'not with .not found.'; check "the inspect error is named" "$?"
+grep -q 'docker push' "$C/log"; check "no image is pushed after an inspect error" "$((1 - $?))"
 make_case probe500; STUB_GET_STATUS=500 run_release 0.1.0 --publish
 [ "$RC" != 0 ]; check "release probe answering 500 is not treated as absent" "$?"
 echo "$OUT" | grep -q 'unexpected HTTP 500'; check "500 is named" "$?"

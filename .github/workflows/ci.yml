@@ -117,7 +117,7 @@ jobs:
       - name: Install helm (pinned version, sha256 verified)
         run: scripts/install-helm.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: Install PyYAML for the chart render test
-        run: sudo apt-get install -y python3-yaml
+        run: sudo apt-get update && sudo apt-get install -y python3-yaml
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
