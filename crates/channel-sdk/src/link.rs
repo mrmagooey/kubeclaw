@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kubeclaw_proto::channel::{
     channel_service_client::ChannelServiceClient, ChannelMsg, CoordinatorMsg, Inbound, Register,
@@ -56,15 +56,23 @@ pub const INSTANCE_HEADER: &str = "x-kubeclaw-channel-instance";
 /// Capacity of the outbox between [`LinkSender`] and the link.
 const OUTBOX_CAPACITY: usize = 256;
 
+/// How long a session waits for the coordinator's first frame before it starts forwarding the outbox anyway.
+const FIRST_FRAME_GRACE: Duration = Duration::from_secs(10);
+
 /// Client-side liveness settings for the coordinator link (guide section 3).
 /// The coordinator never closes a healthy idle stream itself; a half-open path
 /// (NAT drop, killed route) is only ever detected by these client pings.
 #[derive(Debug, Clone, Copy)]
 pub struct LinkTuning {
+    /// How often an HTTP/2 PING is sent on the link.
     pub keep_alive_interval: Duration,
+    /// How long a PING may stay unanswered before the link is declared dead.
     pub keep_alive_timeout: Duration,
+    /// Whether PINGs are sent while no stream is active.
     pub keep_alive_while_idle: bool,
+    /// The TCP keepalive time of the socket.
     pub tcp_keepalive: Duration,
+    /// The timeout of establishing the connection.
     pub connect_timeout: Duration,
 }
 
@@ -90,10 +98,19 @@ pub fn coordinator_endpoint(addr: &str) -> Result<Endpoint, TransportError> {
 
 /// How long the link waits between sessions: sleep `current`, then double it up to `cap`.
 ///
+/// The wait starts over from the initial value after a session that WORKED: one in which the coordinator sent at least one
+/// frame (its `Registered`, normally), or which lasted longer than `cap`. So a link that ran for a day and then lost its
+/// connection reconnects after `initial`, not after the cap; a coordinator that keeps refusing or dropping the link keeps
+/// the doubling. [`reset_on_clean_close`](Self::reset_on_clean_close) additionally starts over after any session the
+/// coordinator closed cleanly, even one that never got a frame.
+///
+/// Both values are clamped when the link runs, so a bad value cannot make a busy loop: `initial` is at least
+/// [`Backoff::MIN_WAIT`] (50 ms) and at most the cap, and the cap is at least `MIN_WAIT`.
+///
 /// ```
 /// use std::time::Duration;
 /// use kubeclaw_channel_sdk::Backoff;
-/// // 500 ms, 1 s, 2 s, 4 s, 5 s, 5 s ...; a clean server close starts over from 500 ms.
+/// // 500 ms, 1 s, 2 s, 4 s, 5 s, 5 s ...; a session that worked, or a clean server close, starts over from 500 ms.
 /// let b = Backoff::new(Duration::from_secs(5)).reset_on_clean_close();
 /// # let _ = b;
 /// ```
@@ -105,7 +122,10 @@ pub struct Backoff {
 }
 
 impl Backoff {
-    /// Initial wait 500 ms, doubling up to `cap`, never reset.
+    /// The shortest wait the link ever sleeps between sessions.
+    pub const MIN_WAIT: Duration = Duration::from_millis(50);
+
+    /// Initial wait 500 ms, doubling up to `cap`; starts over after a session that worked (see the type docs).
     pub fn new(cap: Duration) -> Self {
         Backoff {
             initial: Duration::from_millis(500),
@@ -114,40 +134,63 @@ impl Backoff {
         }
     }
 
-    /// Replaces the initial wait.
+    /// Replaces the initial wait (clamped to `MIN_WAIT..=cap` when the link runs).
     pub fn initial(mut self, initial: Duration) -> Self {
         self.initial = initial;
         self
     }
 
-    /// After a session the coordinator closed cleanly, start over from the initial wait.
+    /// Also start over from the initial wait after ANY session the coordinator closed cleanly, whether or not it sent a frame.
     pub fn reset_on_clean_close(mut self) -> Self {
         self.reset_on_clean_close = true;
         self
     }
+
+    /// The `(initial, cap)` the link really uses.
+    fn effective(&self) -> (Duration, Duration) {
+        let cap = self.cap.max(Self::MIN_WAIT);
+        (self.initial.clamp(Self::MIN_WAIT, cap), cap)
+    }
+}
+
+/// How a session went, for the backoff.
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionEnd {
+    /// The coordinator closed the stream without an error.
+    clean: bool,
+    /// Frames the coordinator sent during the session.
+    frames: u64,
+    /// How long the stream was open (zero when it never opened).
+    lasted: Duration,
 }
 
 /// The running state of a [`Backoff`]: sleep `current`, then double it up to the cap.
 struct BackoffState {
     cfg: Backoff,
+    initial: Duration,
+    cap: Duration,
     current: Duration,
 }
 
 impl BackoffState {
     fn new(cfg: Backoff) -> Self {
+        let (initial, cap) = cfg.effective();
         BackoffState {
             cfg,
-            current: cfg.initial,
+            initial,
+            cap,
+            current: initial,
         }
     }
 
-    /// The wait after a session that ended `clean`ly (server close) or not.
-    fn next(&mut self, clean: bool) -> Duration {
-        if clean && self.cfg.reset_on_clean_close {
-            self.current = self.cfg.initial;
+    /// The wait after a session that ended as `end` describes.
+    fn next(&mut self, end: SessionEnd) -> Duration {
+        let worked = end.frames > 0 || end.lasted > self.cap;
+        if worked || (end.clean && self.cfg.reset_on_clean_close) {
+            self.current = self.initial;
         }
         let wait = self.current;
-        self.current = (self.current * 2).min(self.cfg.cap);
+        self.current = self.current.saturating_mul(2).min(self.cap);
         wait
     }
 }
@@ -203,7 +246,9 @@ pub struct LinkSender {
 
 impl LinkSender {
     /// A standalone sender and its receiver (capacity `capacity`), for unit tests of an adapter's HTTP surface that
-    /// assert on the queued frames without a coordinator. [`ChannelLink::new`] makes the real one.
+    /// assert on the queued frames without a coordinator. [`ChannelLink::new`] makes the real one. A test helper, not part
+    /// of the supported API.
+    #[doc(hidden)]
     pub fn channel(capacity: usize) -> (LinkSender, mpsc::Receiver<ChannelMsg>) {
         let (tx, rx) = mpsc::channel(capacity);
         (LinkSender { tx }, rx)
@@ -238,8 +283,15 @@ pub struct ChannelLink {
 }
 
 impl ChannelLink {
-    /// Creates the link and the sender that feeds it. The link owns the outbox receiver for its whole life, so queued
-    /// frames survive reconnects (at most one frame in flight can be lost with a dropped stream).
+    /// Creates the link and the sender that feeds it. The link owns the outbox receiver for its whole life, so frames queued
+    /// while the link is down are sent on the next session.
+    ///
+    /// What can still be lost: frames the transport had already pulled from the outbox when a session failed. To keep that
+    /// window small the link does not touch the outbox until the coordinator has sent its first frame (`Registered`) on the
+    /// session, so a session that is refused (a bad credential, a rejected `Register`) loses nothing; if no frame arrives
+    /// within 10 s it starts forwarding anyway. A session that dies after the first frame can still lose the frames the
+    /// transport had accepted but not yet delivered, so nothing here is at-least-once: an adapter that must not lose a frame
+    /// declares `Features.acks` and keeps its own unacknowledged queue, as `reference/channel-http` does.
     pub fn new(cfg: LinkConfig) -> (ChannelLink, LinkSender) {
         let (sender, rx) = LinkSender::channel(OUTBOX_CAPACITY);
         let link = ChannelLink {
@@ -250,22 +302,66 @@ impl ChannelLink {
     }
 
     /// Connects, sends `Register`, forwards the outbox and calls `on_msg` (awaited before the next read) for every
-    /// `CoordinatorMsg`; when the session ends it waits per the [`Backoff`] and reconnects, forever.
-    pub async fn run<F, Fut>(self, mut on_msg: F) -> !
+    /// `CoordinatorMsg`; when the session ends it waits per the [`Backoff`] and reconnects, forever. It never returns: to stop
+    /// the link cleanly use [`run_until`](Self::run_until).
+    ///
+    /// A panic in `on_msg` is not caught: it unwinds out of this future (so out of a task started with
+    /// [`spawn`](Self::spawn), which then ends and reports the panic through its `JoinHandle`). Make the handler
+    /// panic-free, or catch panics inside it.
+    pub async fn run<F, Fut>(self, on_msg: F) -> !
     where
         F: FnMut(CoordinatorMsg) -> Fut,
         Fut: Future<Output = ()>,
     {
+        self.run_until(on_msg, std::future::pending()).await;
+        unreachable!("a pending() future never completes")
+    }
+
+    /// [`run`](Self::run) until `shutdown` completes, then returns `()`.
+    ///
+    /// `shutdown` is polled while the link waits for the next frame and while it sleeps between sessions. A handler call that
+    /// is already running is NOT interrupted: it finishes, then the link stops. Stopping closes the stream abruptly (the
+    /// coordinator sees the adapter disconnect) and leaves frames still in the outbox queued, so the same link value is not
+    /// reusable (it is consumed) but a [`LinkSender`] kept by the adapter reports [`SendError`] afterwards.
+    ///
+    /// ```no_run
+    /// # use kubeclaw_channel_sdk::ChannelLink;
+    /// # async fn demo(link: ChannelLink) {
+    /// let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    /// let task = tokio::spawn(link.run_until(|_msg| async {}, async { let _ = stopped.await; }));
+    /// // ... later, on SIGTERM:
+    /// let _ = stop.send(());
+    /// task.await.unwrap();
+    /// # }
+    /// ```
+    pub async fn run_until<F, Fut, S>(self, mut on_msg: F, shutdown: S)
+    where
+        F: FnMut(CoordinatorMsg) -> Fut,
+        Fut: Future<Output = ()>,
+        S: Future<Output = ()>,
+    {
+        tokio::pin!(shutdown);
         let mut wait = BackoffState::new(self.cfg.backoff);
         loop {
-            let clean = match self.session(&mut on_msg).await {
-                Ok(()) => true,
+            let mut end = SessionEnd::default();
+            let mut opened = None;
+            let result = self
+                .session(&mut on_msg, shutdown.as_mut(), &mut end, &mut opened)
+                .await;
+            if let Some(at) = opened {
+                end.lasted = at.elapsed();
+            }
+            match result {
+                Ok(SessionExit::Shutdown) => return,
+                Ok(SessionExit::Closed) => end.clean = true,
                 Err(e) => {
                     tracing::warn!(error = %e, "coordinator link dropped, reconnecting");
-                    false
                 }
-            };
-            tokio::time::sleep(wait.next(clean)).await;
+            }
+            tokio::select! {
+                _ = tokio::time::sleep(wait.next(end)) => {}
+                _ = shutdown.as_mut() => return,
+            }
         }
     }
 
@@ -278,13 +374,36 @@ impl ChannelLink {
         tokio::spawn(async move { self.run(on_msg).await })
     }
 
-    async fn session<F, Fut>(&self, on_msg: &mut F) -> Result<(), LinkError>
+    /// [`run_until`](Self::run_until) on a new tokio task; the handle completes when `shutdown` has stopped the link.
+    pub fn spawn_until<F, Fut, S>(self, on_msg: F, shutdown: S) -> JoinHandle<()>
+    where
+        F: FnMut(CoordinatorMsg) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        S: Future<Output = ()> + Send + 'static,
+    {
+        tokio::spawn(self.run_until(on_msg, shutdown))
+    }
+
+    async fn session<F, Fut, S>(
+        &self,
+        on_msg: &mut F,
+        mut shutdown: std::pin::Pin<&mut S>,
+        end: &mut SessionEnd,
+        opened: &mut Option<Instant>,
+    ) -> Result<SessionExit, LinkError>
     where
         F: FnMut(CoordinatorMsg) -> Fut,
         Fut: Future<Output = ()>,
+        S: Future<Output = ()>,
     {
         // Re-read on every attempt: a rotated credential needs no rebuild.
-        let credential = std::fs::read_to_string(&self.cfg.credential_file)?
+        let credential = std::fs::read_to_string(&self.cfg.credential_file)
+            .map_err(|e| {
+                format!(
+                    "reading the channel credential file {}: {e}",
+                    self.cfg.credential_file.display()
+                )
+            })?
             .trim()
             .to_string();
         let channel = coordinator_endpoint(&self.cfg.coordinator_addr)?
@@ -293,9 +412,18 @@ impl ChannelLink {
         let mut client = ChannelServiceClient::new(channel);
         let register = self.cfg.register.clone();
         let outbox = self.outbox.clone();
+        // Fires when the coordinator's first frame arrives: only then does the outbox start draining.
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
         let outbound = async_stream::stream! {
             // Register MUST be the first message on every (re)connect.
             yield frames::register(register);
+            // Hold the outbox until the coordinator has answered (so a refused session consumes nothing); an old coordinator
+            // that sends no first frame is given the grace period.
+            match tokio::time::timeout(FIRST_FRAME_GRACE, ready_rx).await {
+                // The session ended without a frame (refused, dropped): nothing is pulled from the outbox.
+                Ok(Err(_)) => return,
+                _ => {}
+            }
             let mut rx = outbox.lock().await;
             while let Some(m) = rx.recv().await {
                 yield m;
@@ -311,11 +439,32 @@ impl ChannelLink {
                 .insert(INSTANCE_HEADER, MetadataValue::try_from(instance.as_str())?);
         }
         let mut inbound = client.session(req).await?.into_inner();
-        while let Some(msg) = inbound.message().await? {
+        *opened = Some(Instant::now());
+        let mut ready_tx = Some(ready_tx);
+        loop {
+            let msg = tokio::select! {
+                biased;
+                _ = shutdown.as_mut() => return Ok(SessionExit::Shutdown),
+                m = inbound.message() => m?,
+            };
+            let Some(msg) = msg else {
+                return Ok(SessionExit::Closed);
+            };
+            end.frames += 1;
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
             on_msg(msg).await;
         }
-        Ok(())
     }
+}
+
+/// How a session that did not fail ended.
+enum SessionExit {
+    /// The coordinator closed the stream cleanly.
+    Closed,
+    /// The shutdown future completed.
+    Shutdown,
 }
 
 #[cfg(test)]
@@ -347,42 +496,130 @@ mod tests {
         assert!(b.reset_on_clean_close);
     }
 
-    fn waits(b: Backoff, outcomes: &[bool]) -> Vec<u64> {
+    const FAILED: SessionEnd = SessionEnd {
+        clean: false,
+        frames: 0,
+        lasted: Duration::ZERO,
+    };
+    const CLEAN: SessionEnd = SessionEnd {
+        clean: true,
+        frames: 0,
+        lasted: Duration::ZERO,
+    };
+    /// A session that got its `Registered` and then dropped with an error.
+    const WORKED: SessionEnd = SessionEnd {
+        clean: false,
+        frames: 1,
+        lasted: Duration::from_millis(1),
+    };
+
+    fn waits(b: Backoff, ends: &[SessionEnd]) -> Vec<u64> {
         let mut st = BackoffState::new(b);
-        outcomes
-            .iter()
-            .map(|c| st.next(*c).as_millis() as u64)
+        ends.iter()
+            .map(|e| st.next(*e).as_millis() as u64)
             .collect()
     }
 
     #[test]
     fn backoff_sequence_doubles_to_the_cap() {
         let b = Backoff::new(Duration::from_secs(5));
-        assert_eq!(
-            waits(b, &[false; 6]),
-            [500, 1000, 2000, 4000, 5000, 5000],
-            "the device sequence"
-        );
+        // The SDK sequence (the device vehicle's own loop used to start at 1 s).
+        assert_eq!(waits(b, &[FAILED; 6]), [500, 1000, 2000, 4000, 5000, 5000]);
         let b = Backoff::new(Duration::from_secs(30));
-        assert_eq!(waits(b, &[false; 8])[5..], [16_000, 30_000, 30_000]);
+        assert_eq!(waits(b, &[FAILED; 8])[5..], [16_000, 30_000, 30_000]);
     }
 
     #[test]
     fn a_clean_close_resets_only_when_configured() {
         let plain = Backoff::new(Duration::from_secs(5));
         assert_eq!(
-            waits(plain, &[false, false, true, false]),
+            waits(plain, &[FAILED, FAILED, CLEAN, FAILED]),
             [500, 1000, 2000, 4000]
         );
         let reset = plain.reset_on_clean_close();
         assert_eq!(
-            waits(reset, &[false, false, true, false]),
+            waits(reset, &[FAILED, FAILED, CLEAN, FAILED]),
             [500, 1000, 500, 1000]
         );
         assert_eq!(
-            waits(reset.initial(Duration::from_millis(100)), &[true, true]),
+            waits(reset.initial(Duration::from_millis(100)), &[CLEAN, CLEAN]),
             [100, 100]
         );
+    }
+
+    #[test]
+    fn a_session_that_worked_resets_by_default() {
+        let b = Backoff::new(Duration::from_secs(5));
+        // A frame from the coordinator, even when the session then failed.
+        assert_eq!(
+            waits(b, &[FAILED, FAILED, FAILED, WORKED, FAILED]),
+            [500, 1000, 2000, 500, 1000]
+        );
+        // A session that lasted longer than the cap, without any frame.
+        let long = SessionEnd {
+            lasted: Duration::from_millis(5001),
+            ..FAILED
+        };
+        let exactly = SessionEnd {
+            lasted: Duration::from_secs(5),
+            ..FAILED
+        };
+        assert_eq!(
+            waits(b, &[FAILED, FAILED, long, FAILED]),
+            [500, 1000, 500, 1000]
+        );
+        assert_eq!(
+            waits(b, &[FAILED, FAILED, exactly]),
+            [500, 1000, 2000],
+            "exactly the cap is not longer than the cap"
+        );
+        // A clean close with no frame and a short life is NOT a session that worked.
+        assert_eq!(waits(b, &[FAILED, CLEAN, FAILED]), [500, 1000, 2000]);
+    }
+
+    #[test]
+    fn the_wait_never_overflows_and_is_clamped() {
+        let huge = Backoff::new(Duration::MAX).initial(Duration::MAX / 2 + Duration::from_secs(1));
+        let mut st = BackoffState::new(huge);
+        for _ in 0..4 {
+            st.next(FAILED); // saturating_mul: no panic
+        }
+        // initial ZERO is raised to the minimum, initial above the cap is lowered to the cap.
+        let zero = Backoff::new(Duration::from_secs(1)).initial(Duration::ZERO);
+        assert_eq!(waits(zero, &[FAILED; 3]), [50, 100, 200]);
+        let above = Backoff::new(Duration::from_secs(1)).initial(Duration::from_secs(9));
+        assert_eq!(waits(above, &[FAILED; 2]), [1000, 1000]);
+        // A cap below the minimum is raised to it.
+        let tiny = Backoff::new(Duration::from_millis(1)).initial(Duration::ZERO);
+        assert_eq!(waits(tiny, &[FAILED; 2]), [50, 50]);
+    }
+
+    #[tokio::test]
+    async fn a_credential_read_error_names_the_file() {
+        let cfg = LinkConfig::new(
+            "http://127.0.0.1:1",
+            "/nonexistent/dir/channel-credential",
+            Register::default(),
+        );
+        let (link, _sender) = ChannelLink::new(cfg);
+        let shutdown = std::future::pending::<()>();
+        tokio::pin!(shutdown);
+        let err = link
+            .session(
+                &mut |_m| std::future::ready(()),
+                shutdown.as_mut(),
+                &mut SessionEnd::default(),
+                &mut None,
+            )
+            .await
+            .err()
+            .expect("a missing credential file is an error");
+        let text = err.to_string();
+        assert!(
+            text.contains("/nonexistent/dir/channel-credential"),
+            "{text}"
+        );
+        assert!(text.contains("channel credential"), "{text}");
     }
 
     #[tokio::test]

@@ -392,7 +392,8 @@ async fn main() {
     tracing_subscriber::fmt::init();
     let cfg = Config::from_env();
     let replies = Arc::new(Mutex::new(Replies::default()));
-    // Reconnects forever: 500 ms, 1 s, ... up to 5 s between attempts; a clean server close starts over from 500 ms.
+    // Reconnects forever: 500 ms, 1 s, ... up to 5 s between attempts; a clean server close, or a session that worked (the
+    // coordinator sent a frame, or it outlived the cap), starts over from 500 ms.
     let link_cfg = LinkConfig::new(
         cfg.coordinator_addr.clone(),
         cfg.credential_file.clone(),

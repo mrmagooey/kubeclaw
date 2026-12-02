@@ -37,8 +37,21 @@
 //! # }
 //! ```
 //!
+//! # Versions
+//!
 //! The wire types and the tonic/prost versions they were generated with come from `kubeclaw-proto`
-//! (`default-features = false` is enough for an adapter).
+//! (`default-features = false` is enough for an adapter), and this crate's API names `tonic` types (`coordinator_endpoint`
+//! returns a `tonic::transport::Endpoint`). So the tonic and prost versions are COUPLED to the proto crate's: take
+//! `kubeclaw-proto` and `kubeclaw-channel-sdk` from the same tag and use `kubeclaw_proto::tonic` / `kubeclaw_proto::prost`
+//! rather than depending on `tonic` yourself; a different tonic major version in your own manifest produces a second,
+//! incompatible copy of the types.
+//!
+//! # Stopping
+//!
+//! [`ChannelLink::run`] and [`ChannelLink::spawn`] never stop; [`ChannelLink::run_until`] and [`ChannelLink::spawn_until`] return
+//! when a shutdown future completes. A panic in the handler is not caught (see [`ChannelLink::run`]).
+
+#![warn(missing_docs)]
 
 pub mod frames;
 mod link;

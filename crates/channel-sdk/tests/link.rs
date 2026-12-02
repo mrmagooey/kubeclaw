@@ -123,6 +123,22 @@ async fn first_frame(s: &mut Session) -> ChannelMsg {
     next(&mut s.frames).await
 }
 
+fn registered() -> CoordinatorMsg {
+    CoordinatorMsg {
+        payload: Some(coordinator_msg::Payload::Registered(Registered {
+            instance_id: "inst-1".into(),
+            ..Default::default()
+        })),
+    }
+}
+
+fn inbound_text(m: &ChannelMsg) -> Option<&str> {
+    match &m.payload {
+        Some(channel_msg::Payload::Inbound(i)) => Some(i.text.as_str()),
+        _ => None,
+    }
+}
+
 fn is_register(m: &ChannelMsg) -> bool {
     matches!(m.payload, Some(channel_msg::Payload::Register(_)))
 }
@@ -157,20 +173,13 @@ async fn register_is_first_the_credential_is_trimmed_and_server_frames_reach_the
     );
     let f = first_frame(&mut s).await;
     assert!(is_register(&f), "Register is the first frame: {f:?}");
+    // The outbox is released by the coordinator's first frame.
+    s.to_client.send(Ok(registered())).await.unwrap();
     assert!(matches!(
         first_frame(&mut s).await.payload,
         Some(channel_msg::Payload::Inbound(i)) if i.text == "hi"
     ));
 
-    s.to_client
-        .send(Ok(CoordinatorMsg {
-            payload: Some(coordinator_msg::Payload::Registered(Registered {
-                instance_id: "inst-1".into(),
-                ..Default::default()
-            })),
-        }))
-        .await
-        .unwrap();
     let m = next(&mut got).await;
     assert!(
         matches!(m.payload, Some(coordinator_msg::Payload::Registered(r)) if r.instance_id == "inst-1")
@@ -205,16 +214,14 @@ async fn every_reconnect_re_reads_the_credential_and_registers_first_and_the_out
     assert_eq!(s1.credential.as_deref(), Some("one"));
     assert!(is_register(&first_frame(&mut s1).await));
 
-    // Rotate the credential, drop the session with an error, queue a frame while the link is down.
+    // Rotate the credential, fail the session before its first frame, queue a frame while the link is down. The dead session
+    // never pulled from the outbox (it waits for the coordinator's first frame), so nothing is lost and no pause is needed.
     std::fs::write(&path, "two").unwrap();
     s1.to_client
         .send(Err(Status::internal("boom")))
         .await
         .unwrap();
     drop(s1);
-    // Let the dead session's outbound stream wind down (a frame it was already polling for is the one that can be lost),
-    // still well inside the 300 ms wait before the next attempt.
-    tokio::time::sleep(Duration::from_millis(100)).await;
     sender
         .send_inbound(Inbound {
             text: "queued".into(),
@@ -233,6 +240,7 @@ async fn every_reconnect_re_reads_the_credential_and_registers_first_and_the_out
         is_register(&first_frame(&mut s2).await),
         "Register first on the second session too"
     );
+    s2.to_client.send(Ok(registered())).await.unwrap();
     assert!(matches!(
         first_frame(&mut s2).await.payload,
         Some(channel_msg::Payload::Inbound(i)) if i.text == "queued"
@@ -246,11 +254,7 @@ async fn an_unreadable_credential_file_is_an_attempt_error_not_a_crash() {
     let path = dir.path().join("late");
     let (link, _s) = ChannelLink::new(LinkConfig::new(addr, &path, register()).backoff(quick()));
     link.spawn(|_| async {});
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(
-        sessions.try_recv().is_err(),
-        "nothing connects without a credential"
-    );
+    // The first session the server ever sees carries the credential written LATER: nothing connected without one.
     std::fs::write(&path, "now-here").unwrap();
     assert_eq!(
         next(&mut sessions).await.credential.as_deref(),
@@ -258,14 +262,28 @@ async fn an_unreadable_credential_file_is_an_attempt_error_not_a_crash() {
     );
 }
 
-/// Fails `errors` sessions in a row, then closes one cleanly; returns the wait between that clean close and the next connect.
-async fn wait_after_clean_close(backoff: Backoff, errors: usize) -> Duration {
+/// How a session ends in [`wait_after`].
+#[derive(Clone, Copy)]
+enum Finale {
+    /// The server closes the stream cleanly without a frame.
+    CleanClose,
+    /// The server answers `Registered` (the client's handler sees it), then fails the stream.
+    FrameThenError,
+}
+
+/// Fails `errors` sessions in a row (no frame), then ends one as `finale` says; returns the wait between that session's end and
+/// the next connect.
+async fn wait_after(backoff: Backoff, errors: usize, finale: Finale) -> Duration {
     let (addr, mut sessions) = serve().await;
     let dir = tempfile::tempdir().unwrap();
     let (link, _s) = ChannelLink::new(
         LinkConfig::new(addr, credential(dir.path(), "c"), register()).backoff(backoff),
     );
-    link.spawn(|_| async {});
+    let (seen_tx, mut seen) = mpsc::unbounded_channel();
+    link.spawn(move |m| {
+        let _ = seen_tx.send(m);
+        async {}
+    });
     for _ in 0..errors {
         let s = next(&mut sessions).await;
         s.to_client
@@ -274,22 +292,194 @@ async fn wait_after_clean_close(backoff: Backoff, errors: usize) -> Duration {
             .unwrap();
     }
     let s = next(&mut sessions).await;
-    drop(s); // a clean close: the server ends the response stream
-    let closed = Instant::now();
+    let closed = match finale {
+        Finale::CleanClose => {
+            drop(s); // the server ends the response stream
+            Instant::now()
+        }
+        Finale::FrameThenError => {
+            s.to_client.send(Ok(registered())).await.unwrap();
+            next(&mut seen).await; // the client has handled the frame: the session worked
+            s.to_client
+                .send(Err(Status::internal("boom")))
+                .await
+                .unwrap();
+            Instant::now()
+        }
+    };
     let _next = next(&mut sessions).await;
     closed.elapsed()
 }
 
-#[tokio::test]
-async fn a_clean_close_resets_the_backoff_only_when_configured() {
-    // Four failures walk the wait to 400 ms (50, 100, 200, 400); the clean close's own wait is then 800 ms, or 50 ms after a reset.
-    let plain = Backoff::new(Duration::from_secs(2)).initial(Duration::from_millis(50));
-    let reset = plain.reset_on_clean_close();
-    let without = wait_after_clean_close(plain, 4).await;
-    let with = wait_after_clean_close(reset, 4).await;
+/// Four failures walk the wait to 400 ms (50, 100, 200, 400): the next session's own end is followed by 800 ms, or by 50 ms after
+/// a reset. The bounds are relative to the no-reset case, so a slow host moves both.
+fn assert_reset(without: Duration, with: Duration) {
     assert!(
         without >= Duration::from_millis(790),
         "no reset: {without:?}"
     );
-    assert!(with < Duration::from_millis(400), "reset: {with:?}");
+    assert!(
+        with + Duration::from_millis(300) < without,
+        "reset: {with:?} against no reset {without:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_clean_close_resets_the_backoff_only_when_configured() {
+    let plain = Backoff::new(Duration::from_secs(2)).initial(Duration::from_millis(50));
+    let reset = plain.reset_on_clean_close();
+    let without = wait_after(plain, 4, Finale::CleanClose).await;
+    let with = wait_after(reset, 4, Finale::CleanClose).await;
+    assert_reset(without, with);
+}
+
+#[tokio::test]
+async fn a_session_that_received_a_frame_resets_the_backoff_by_default() {
+    let plain = Backoff::new(Duration::from_secs(2)).initial(Duration::from_millis(50));
+    // Same backoff: only the session differs. A clean close with no frame does not reset; a session that got `Registered` does.
+    let without = wait_after(plain, 4, Finale::CleanClose).await;
+    let worked = wait_after(plain, 4, Finale::FrameThenError).await;
+    assert_reset(without, worked);
+}
+
+#[tokio::test]
+async fn a_refused_session_loses_no_queued_frame() {
+    let (addr, mut sessions) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (link, sender) = ChannelLink::new(
+        LinkConfig::new(addr, credential(dir.path(), "c"), register()).backoff(quick()),
+    );
+    for t in ["one", "two"] {
+        sender
+            .send_inbound(Inbound {
+                text: t.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+    link.spawn(|_| async {});
+    // The coordinator refuses the Register: an error instead of `Registered`.
+    let mut refused = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut refused).await));
+    refused
+        .to_client
+        .send(Err(Status::unauthenticated("bad credential")))
+        .await
+        .unwrap();
+    // The next session gets both frames, in order, after its Register.
+    let mut s = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut s).await));
+    s.to_client.send(Ok(registered())).await.unwrap();
+    assert_eq!(inbound_text(&first_frame(&mut s).await), Some("one"));
+    assert_eq!(inbound_text(&first_frame(&mut s).await), Some("two"));
+}
+
+#[tokio::test]
+async fn the_outbox_is_held_until_the_coordinators_first_frame() {
+    let (addr, mut sessions) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (link, sender) = ChannelLink::new(
+        LinkConfig::new(addr, credential(dir.path(), "c"), register()).backoff(quick()),
+    );
+    link.spawn(|_| async {});
+    let mut s = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut s).await));
+    sender
+        .send_inbound(Inbound {
+            text: "held".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // A negative: nothing arrives before `Registered` (bounded wait, then the positive control below).
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), s.frames.recv())
+            .await
+            .is_err(),
+        "no frame before the coordinator's first frame"
+    );
+    s.to_client.send(Ok(registered())).await.unwrap();
+    assert_eq!(inbound_text(&first_frame(&mut s).await), Some("held"));
+}
+
+#[tokio::test]
+async fn run_until_returns_when_the_shutdown_future_completes() {
+    // While a session is open and idle.
+    let (addr, mut sessions) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (link, sender) = ChannelLink::new(
+        LinkConfig::new(addr.clone(), credential(dir.path(), "c"), register()).backoff(quick()),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = link.spawn_until(|_| async {}, async {
+        let _ = stopped.await;
+    });
+    let mut s = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut s).await));
+    s.to_client.send(Ok(registered())).await.unwrap();
+    assert!(!task.is_finished());
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("run_until must return on shutdown")
+        .unwrap();
+    assert!(
+        sender.send_inbound(Inbound::default()).await.is_err(),
+        "the link is gone"
+    );
+
+    // While waiting between sessions (nothing listens, a long backoff).
+    let dir = tempfile::tempdir().unwrap();
+    let dead = "http://127.0.0.1:1".to_string();
+    let b = Backoff::new(Duration::from_secs(600)).initial(Duration::from_secs(600));
+    let (link, _sender) =
+        ChannelLink::new(LinkConfig::new(dead, credential(dir.path(), "c"), register()).backoff(b));
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let task = link.spawn_until(|_| async {}, async {
+        let _ = stopped.await;
+    });
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("a shutdown during the backoff sleep must stop the link")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_running_handler_finishes_before_the_link_stops() {
+    let (addr, mut sessions) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (link, _sender) = ChannelLink::new(
+        LinkConfig::new(addr, credential(dir.path(), "c"), register()).backoff(quick()),
+    );
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (entered_tx, mut entered) = mpsc::unbounded_channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let task = link.spawn_until(
+        move |_| {
+            let (entered_tx, done_tx) = (entered_tx.clone(), done_tx.clone());
+            async move {
+                let _ = entered_tx.send(());
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let _ = done_tx.send(());
+            }
+        },
+        async {
+            let _ = stopped.await;
+        },
+    );
+    let mut s = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut s).await));
+    s.to_client.send(Ok(registered())).await.unwrap();
+    next(&mut entered).await;
+    stop.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        done_rx.try_recv().is_ok(),
+        "the handler that was running completed before the link returned"
+    );
 }

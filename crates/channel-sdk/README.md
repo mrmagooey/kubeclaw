@@ -10,6 +10,10 @@ kubeclaw-channel-sdk = { git = "https://github.com/mrmagooey/kubeclaw", tag = "v
 kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw", tag = "v0.1.0", default-features = false }
 ```
 
+Use `rev = "<sha>"` until the v0.1.0 tag exists. Take `kubeclaw-proto` and `kubeclaw-channel-sdk` from the SAME tag, and use
+`kubeclaw_proto::tonic` / `kubeclaw_proto::prost` instead of depending on `tonic` yourself: the SDK's API names tonic types, so the
+tonic/prost versions are coupled to the proto crate's.
+
 ```rust,no_run
 use kubeclaw_channel_sdk::{Backoff, ChannelLink, LinkConfig};
 use kubeclaw_proto::channel::{coordinator_msg::Payload, Features, Inbound, Register};
@@ -36,6 +40,12 @@ sender
     .unwrap();
 # }
 ```
+
+`ChannelLink::run` and `spawn` never stop; `run_until(on_msg, shutdown)` and `spawn_until` return when the shutdown future completes (a
+running handler finishes first). A panic in the handler is not caught. The reconnect wait starts over after a session that worked (the
+coordinator sent a frame, or the session outlived the cap). The link holds the outbox until the coordinator's first frame, so a refused
+session loses no queued frame, but a session that fails later can still lose the frames the transport had already taken: durable
+delivery needs `Features.acks`.
 
 Not included: acknowledgements and redelivery (`Features.acks`; follow `reference/channel-http` and the "Durable delivery"
 section of the channel adapter guide), attach/resume, rate limiting, reconnect jitter and listener TLS.

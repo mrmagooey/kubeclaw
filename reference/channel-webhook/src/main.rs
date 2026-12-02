@@ -199,6 +199,8 @@ async fn main() {
         cfg.credential_file.clone(),
         cfg.register(),
     )
+    // Reconnects forever: 500 ms doubling to 30 s between failed attempts; a session that worked (the coordinator sent a frame, or
+    // it outlived the cap) starts over from 500 ms, so a long-running link is not stuck at 30 s after one blip.
     .backoff(Backoff::new(Duration::from_secs(30)));
     let (link, outbox_tx) = ChannelLink::new(link_cfg);
     link.spawn(|msg| async move { dispatch(msg).await });
