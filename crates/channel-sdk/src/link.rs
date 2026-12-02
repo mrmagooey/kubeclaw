@@ -99,7 +99,8 @@ pub fn coordinator_endpoint(addr: &str) -> Result<Endpoint, TransportError> {
 /// How long the link waits between sessions: sleep `current`, then double it up to `cap`.
 ///
 /// The wait starts over from the initial value after a session that WORKED: one in which the coordinator sent at least one
-/// frame (its `Registered`, normally), or which lasted longer than `cap`. So a link that ran for a day and then lost its
+/// frame (its `Registered`, normally) AND which then lasted at least `max(initial, 1 s)` (the coordinator sends `Registered`
+/// before a credential recheck that can still drop the session at once), or which lasted longer than `cap`. So a link that ran for a day and then lost its
 /// connection reconnects after `initial`, not after the cap; a coordinator that keeps refusing or dropping the link keeps
 /// the doubling. [`reset_on_clean_close`](Self::reset_on_clean_close) additionally starts over after any session the
 /// coordinator closed cleanly, even one that never got a frame.
@@ -185,7 +186,10 @@ impl BackoffState {
 
     /// The wait after a session that ended as `end` describes.
     fn next(&mut self, end: SessionEnd) -> Duration {
-        let worked = end.frames > 0 || end.lasted > self.cap;
+        // The coordinator sends `Registered` before its post-attach credential recheck, which can then drop the session: a
+        // frame alone is not proof of work, the session must also have lasted a moment.
+        let min_life = self.initial.max(Duration::from_secs(1));
+        let worked = (end.frames > 0 && end.lasted >= min_life) || end.lasted > self.cap;
         if worked || (end.clean && self.cfg.reset_on_clean_close) {
             self.current = self.initial;
         }
@@ -319,7 +323,8 @@ impl ChannelLink {
 
     /// [`run`](Self::run) until `shutdown` completes, then returns `()`.
     ///
-    /// `shutdown` is polled while the link waits for the next frame and while it sleeps between sessions. A handler call that
+    /// `shutdown` is polled while the link connects and opens a session, while it waits for the next frame and while it sleeps
+    /// between sessions (so a shutdown during a connect to an unreachable coordinator returns promptly). A handler call that
     /// is already running is NOT interrupted: it finishes, then the link stops. Stopping closes the stream abruptly (the
     /// coordinator sees the adapter disconnect) and leaves frames still in the outbox queued, so the same link value is not
     /// reusable (it is consumed) but a [`LinkSender`] kept by the adapter reports [`SendError`] afterwards.
@@ -406,38 +411,47 @@ impl ChannelLink {
             })?
             .trim()
             .to_string();
-        let channel = coordinator_endpoint(&self.cfg.coordinator_addr)?
-            .connect()
-            .await?;
-        let mut client = ChannelServiceClient::new(channel);
-        let register = self.cfg.register.clone();
-        let outbox = self.outbox.clone();
         // Fires when the coordinator's first frame arrives: only then does the outbox start draining.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
-        let outbound = async_stream::stream! {
-            // Register MUST be the first message on every (re)connect.
-            yield frames::register(register);
-            // Hold the outbox until the coordinator has answered (so a refused session consumes nothing); an old coordinator
-            // that sends no first frame is given the grace period.
-            if let Ok(Err(_)) = tokio::time::timeout(FIRST_FRAME_GRACE, ready_rx).await {
-                // The session ended without a frame (refused, dropped): nothing is pulled from the outbox.
-                return;
+        // The whole connect + open is raced against shutdown, so a shutdown during a connect to an unreachable coordinator
+        // returns promptly instead of waiting for the connect to fail.
+        let connecting = async {
+            let channel = coordinator_endpoint(&self.cfg.coordinator_addr)?
+                .connect()
+                .await?;
+            let mut client = ChannelServiceClient::new(channel);
+            let register = self.cfg.register.clone();
+            let outbox = self.outbox.clone();
+            let outbound = async_stream::stream! {
+                // Register MUST be the first message on every (re)connect.
+                yield frames::register(register);
+                // Hold the outbox until the coordinator has answered (so a refused session consumes nothing); an old coordinator
+                // that sends no first frame is given the grace period.
+                if let Ok(Err(_)) = tokio::time::timeout(FIRST_FRAME_GRACE, ready_rx).await {
+                    // The session ended without a frame (refused, dropped): nothing is pulled from the outbox.
+                    return;
+                }
+                let mut rx = outbox.lock().await;
+                while let Some(m) = rx.recv().await {
+                    yield m;
+                }
+            };
+            let mut req = Request::new(outbound);
+            req.metadata_mut().insert(
+                CREDENTIAL_HEADER,
+                MetadataValue::try_from(credential.as_str())?,
+            );
+            if let Some(instance) = &self.cfg.instance_header {
+                req.metadata_mut()
+                    .insert(INSTANCE_HEADER, MetadataValue::try_from(instance.as_str())?);
             }
-            let mut rx = outbox.lock().await;
-            while let Some(m) = rx.recv().await {
-                yield m;
-            }
+            Ok::<_, LinkError>(client.session(req).await?.into_inner())
         };
-        let mut req = Request::new(outbound);
-        req.metadata_mut().insert(
-            CREDENTIAL_HEADER,
-            MetadataValue::try_from(credential.as_str())?,
-        );
-        if let Some(instance) = &self.cfg.instance_header {
-            req.metadata_mut()
-                .insert(INSTANCE_HEADER, MetadataValue::try_from(instance.as_str())?);
-        }
-        let mut inbound = client.session(req).await?.into_inner();
+        let mut inbound = tokio::select! {
+            biased;
+            _ = shutdown.as_mut() => return Ok(SessionExit::Shutdown),
+            r = connecting => r?,
+        };
         *opened = Some(Instant::now());
         let mut ready_tx = Some(ready_tx);
         loop {
@@ -505,8 +519,14 @@ mod tests {
         frames: 0,
         lasted: Duration::ZERO,
     };
-    /// A session that got its `Registered` and then dropped with an error.
+    /// A session that got its `Registered`, stayed up past the minimum life and then dropped with an error.
     const WORKED: SessionEnd = SessionEnd {
+        clean: false,
+        frames: 1,
+        lasted: Duration::from_millis(1500),
+    };
+    /// A session that got its `Registered` and was dropped at once (the coordinator's post-attach credential recheck).
+    const DROPPED_AT_ONCE: SessionEnd = SessionEnd {
         clean: false,
         frames: 1,
         lasted: Duration::from_millis(1),
@@ -553,6 +573,11 @@ mod tests {
         assert_eq!(
             waits(b, &[FAILED, FAILED, FAILED, WORKED, FAILED]),
             [500, 1000, 2000, 500, 1000]
+        );
+        // A frame followed by an immediate drop does not reset.
+        assert_eq!(
+            waits(b, &[FAILED, FAILED, DROPPED_AT_ONCE, FAILED]),
+            [500, 1000, 2000, 4000]
         );
         // A session that lasted longer than the cap, without any frame.
         let long = SessionEnd {

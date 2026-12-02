@@ -239,7 +239,7 @@ async fn unknown_kid_refreshes_respect_the_minimum_interval() {
     let url = serve(b.clone()).await;
     let client = KeyClient::connect(reqwest::Client::new(), url)
         .await
-        .with_min_refresh_interval(Duration::from_millis(400));
+        .with_min_refresh_interval(Duration::from_secs(2));
     let stranger = KeyRing::generate("kX")
         .mint_identity("p", "ci", "cr", AUD, Duration::from_secs(60))
         .unwrap();
@@ -265,9 +265,58 @@ async fn unknown_kid_refreshes_respect_the_minimum_interval() {
     let new = mint(&b);
     assert!(client.verify_with_refresh(&new, AUD).await.is_err());
     assert_eq!(b.hits.load(Ordering::SeqCst), 2);
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(2100)).await;
     assert!(client.verify_with_refresh(&new, AUD).await.is_ok());
     assert_eq!(b.hits.load(Ordering::SeqCst), 3);
+}
+
+async fn slow_keys(State(b): State<Arc<Broker>>) -> Json<VerifyingKeyRing> {
+    b.hits.fetch_add(1, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    Json(b.ring.lock().unwrap().verifying_only())
+}
+
+#[tokio::test]
+async fn a_hung_broker_costs_one_fetch_and_one_timeout_not_one_per_queued_token() {
+    let b = broker();
+    // Serve a fast /keys for connect, then swap to a hanging one on a second listener.
+    let url = serve(b.clone()).await;
+    let client = KeyClient::connect(reqwest::Client::new(), url).await;
+    let hung = Router::new()
+        .route("/keys", get(slow_keys))
+        .with_state(b.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hung_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, hung).await.unwrap() });
+    let client = Arc::new(
+        KeyClient::from_ring(client.ring().await, hung_url)
+            .with_fetch_timeout(Duration::from_millis(500))
+            .with_min_refresh_interval(Duration::from_millis(200)),
+    );
+    let before = b.hits.load(Ordering::SeqCst);
+    let stranger = KeyRing::generate("kX")
+        .mint_identity("p", "ci", "cr", AUD, Duration::from_secs(60))
+        .unwrap();
+    let started = std::time::Instant::now();
+    let tasks: Vec<_> = (0..6)
+        .map(|_| {
+            let (c, t) = (client.clone(), stranger.clone());
+            tokio::spawn(async move { c.verify_with_refresh(&t, AUD).await })
+        })
+        .collect();
+    for t in tasks {
+        assert!(matches!(t.await.unwrap(), Err(VerifyError::UnknownKid(_))));
+    }
+    let took = started.elapsed();
+    assert_eq!(
+        b.hits.load(Ordering::SeqCst) - before,
+        1,
+        "queued tokens must not each start a fetch"
+    );
+    assert!(
+        took < Duration::from_millis(1500),
+        "all return within about one timeout, took {took:?}"
+    );
 }
 
 #[tokio::test]

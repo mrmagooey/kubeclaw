@@ -49,8 +49,12 @@ pub struct KeyClient {
     http: reqwest::Client,
     broker_url: String,
     keys: RwLock<VerifyingKeyRing>,
-    /// Serialises refreshes; holds when the last refresh fetch was started.
-    refresh: Mutex<Option<Instant>>,
+    /// Serialises refreshes (single-flight).
+    refresh: Mutex<()>,
+    /// When the last refresh attempt FINISHED (success or failure). Checked before queuing on `refresh`, so a flood of
+    /// unknown-`kid` tokens after a recent attempt fails fast, and re-checked once the lock is held, so tokens that queued
+    /// behind a slow fetch return without starting another.
+    last_attempt: std::sync::Mutex<Option<Instant>>,
     min_refresh_interval: Duration,
     fetch_timeout: Duration,
 }
@@ -76,13 +80,14 @@ impl KeyClient {
             http,
             broker_url,
             keys: RwLock::new(ring),
-            refresh: Mutex::new(None),
+            refresh: Mutex::new(()),
+            last_attempt: std::sync::Mutex::new(None),
             min_refresh_interval: DEFAULT_MIN_REFRESH_INTERVAL,
             fetch_timeout: DEFAULT_FETCH_TIMEOUT,
         }
     }
 
-    /// The minimum time between two refresh fetches (default [`DEFAULT_MIN_REFRESH_INTERVAL`]). A failed fetch counts: the
+    /// The minimum time between the END of one refresh attempt and the start of the next (default [`DEFAULT_MIN_REFRESH_INTERVAL`]). A failed fetch counts: the
     /// broker is not retried sooner. `Duration::ZERO` disables the limit (tests).
     #[must_use]
     pub fn with_min_refresh_interval(mut self, interval: Duration) -> Self {
@@ -231,26 +236,41 @@ impl KeyClient {
     /// Fetches a fresh key set because a token named `kid`, unless an earlier caller already did (the ring holds `kid` once
     /// this caller gets the lock) or the last fetch was less than the minimum interval ago.
     async fn refresh_for(&self, kid: &str) {
-        let mut last = self.refresh.lock().await;
+        if self.recently_attempted() {
+            tracing::debug!(
+                kid,
+                "unknown kid; not refreshing (minimum refresh interval not elapsed)"
+            );
+            return;
+        }
+        let _flight = self.refresh.lock().await;
+        // Another caller may have fetched while this one queued (possibly for the full fetch timeout).
         if self.keys.read().await.contains_kid(kid) {
             return;
         }
-        if let Some(at) = *last {
-            if at.elapsed() < self.min_refresh_interval {
-                tracing::debug!(
-                    kid,
-                    "unknown kid; not refreshing (minimum refresh interval not elapsed)"
-                );
-                return;
-            }
+        if self.recently_attempted() {
+            tracing::debug!(
+                kid,
+                "unknown kid; not refreshing (minimum refresh interval not elapsed)"
+            );
+            return;
         }
-        *last = Some(Instant::now());
-        match self.fetch().await {
+        let result = self.fetch().await;
+        // Stamped when the attempt ENDS, so waiters that queued behind a slow fetch see elapsed ~ 0 and do not fetch again.
+        *self.last_attempt.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        match result {
             Ok(fresh) => *self.keys.write().await = fresh,
             Err(e) => {
                 tracing::warn!(error = %e, kid, "refreshing verifying keys failed; keeping the cached key set");
             }
         }
+    }
+
+    fn recently_attempted(&self) -> bool {
+        self.last_attempt
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|at| at.elapsed() < self.min_refresh_interval)
     }
 
     /// A copy of the cached ring.

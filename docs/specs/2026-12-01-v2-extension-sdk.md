@@ -598,3 +598,21 @@ the shapes were settled first. Where this section and an earlier one disagree, t
   `LinkSender::channel` is `#[doc(hidden)]` (a test helper); both READMEs say to use `rev = "<sha>"` until the `v0.1.0` tag exists. Tests:
   the reset bound is relative to the no-reset case, fixed sleeps became event waits, `key_client` no longer rebinds a dropped port,
   the key-ring file tests use `tempfile`. `scripts/tests/release_test.sh` asserts each crate name inside the five-artifact sentence.
+
+### Final review fixes
+
+- **E13, `KeyClient` single-flight under a hung broker (amends E3).** The refresh interval is now measured from the END of the last
+  attempt (success or failure). The instant is kept in a `std::sync::Mutex` and checked before queuing on the async single-flight
+  mutex, so a flood of unknown-`kid` tokens after a recent attempt fails fast without queuing, and checked again once the lock is held,
+  so tokens that queued behind a fetch that ran for the full timeout (longer than the interval) return without a second fetch. Before,
+  N queued tokens fetched serially (the last waited N x 10 s). Test: a `/keys` that outlasts the fetch timeout, six concurrent unknown-`kid`
+  tokens, exactly one hit, all returned within about one timeout.
+- **E14, `Backoff` "worked" (amends E9).** A frame alone no longer counts: the session must also have lasted at least `max(initial, 1 s)`,
+  or longer than the cap. The coordinator sends `Registered` before its post-attach credential recheck, which can drop the session at
+  once; that must not reset the backoff. Unit test: frame then error after 1 ms does not reset; frame then 1.5 s does (the integration
+  test holds the session 1.1 s).
+- **E15, shutdown during connect (amends E11).** `run_until` races the whole connect and session-open (`connect()` and the `session` call)
+  against the shutdown future, so a shutdown during a connect to a coordinator that accepts TCP but never answers returns promptly (test:
+  shutdown after 100 ms returns within 2 s). The `run_until` docs say so.
+- **E16, test robustness.** `unknown_kid_refreshes_respect_the_minimum_interval` uses a 2 s interval and sleeps 2.1 s for the positive case,
+  so a stalled host cannot make the "within the interval" assertions flaky.

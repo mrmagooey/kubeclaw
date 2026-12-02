@@ -299,7 +299,8 @@ async fn wait_after(backoff: Backoff, errors: usize, finale: Finale) -> Duration
         }
         Finale::FrameThenError => {
             s.to_client.send(Ok(registered())).await.unwrap();
-            next(&mut seen).await; // the client has handled the frame: the session worked
+            next(&mut seen).await; // the client has handled the frame
+            tokio::time::sleep(Duration::from_millis(1100)).await; // and the session stays up past the minimum life
             s.to_client
                 .send(Err(Status::internal("boom")))
                 .await
@@ -482,4 +483,34 @@ async fn a_running_handler_finishes_before_the_link_stops() {
         done_rx.try_recv().is_ok(),
         "the handler that was running completed before the link returned"
     );
+}
+
+#[tokio::test]
+async fn shutdown_during_a_connect_to_a_coordinator_that_never_answers_returns_promptly() {
+    // Accepts TCP and never speaks HTTP/2: the connect (HTTP/2 handshake) hangs.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut socks = Vec::new();
+        loop {
+            if let Ok((sock, _)) = listener.accept().await {
+                socks.push(sock);
+            }
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let (link, _sender) = ChannelLink::new(LinkConfig::new(
+        addr,
+        credential(dir.path(), "c"),
+        register(),
+    ));
+    let started = Instant::now();
+    link.run_until(|_| async {}, tokio::time::sleep(Duration::from_millis(100)))
+        .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "took {:?}",
+        started.elapsed()
+    );
+    held.abort();
 }
