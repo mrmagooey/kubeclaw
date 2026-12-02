@@ -20,7 +20,7 @@ fn sdk_keys(ring: &KeyRing) -> sdk::VerifyingKeyRing {
     serde_json::from_str(&json).unwrap()
 }
 
-fn text<T>(r: anyhow::Result<T>) -> String {
+fn text<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
     match r {
         Ok(_) => panic!("expected an error"),
         Err(e) => e.to_string(),

@@ -7,24 +7,37 @@ every call and types the hook arguments and results.
 kubeclaw-capability-sdk = { git = "https://github.com/mrmagooey/kubeclaw", tag = "v0.1.0", features = ["fetch"] }
 ```
 
+Use `rev = "<sha>"` until the v0.1.0 tag exists.
+
 | Feature | Adds |
 |---------|------|
 | (none)  | `VerifyingKeyRing` (verification, JWKS), `IdentityClaims`, `GroupClaim`, `PrincipalClaims`, `bearer_token`, the typed `hooks` |
-| `fetch` | `KeyClient`: fetches the broker's `/keys` and refreshes on an unknown key id |
+| `fetch` | `KeyClient`: fetches the broker's `/keys` (10 s timeout, 1 MiB cap) and refreshes on an unknown key id (single-flight, at most once per 5 s) |
 | `mint`  | `KeyRing`, a signing key ring. Authors do not need this: only the broker signs tokens in production; the capability conformance harness and tests use it |
 
 ```rust
+use std::time::Duration;
 use kubeclaw_capability_sdk::{bearer_token, KeyClient};
 
-# async fn handle(client: &KeyClient, authorization: &str) -> anyhow::Result<()> {
+# async fn handle(authorization: &str) -> anyhow::Result<()> {
+// Use a client with timeouts: a hung broker must not hang the capability.
+let http = reqwest::Client::builder()
+    .connect_timeout(Duration::from_secs(5))
+    .timeout(Duration::from_secs(30))
+    .build()?;
+let client = KeyClient::connect(http, "http://kubeclaw-broker:8443").await; // once, at startup
 let token = bearer_token(authorization).ok_or_else(|| anyhow::anyhow!("no bearer token"))?;
 let claims = client.verify_with_refresh(token, "my-capability").await?;
 println!("call is for principal {}", claims.principal);
 # Ok(()) }
 ```
 
-`verify_identity` accepts any `purpose`; fence the purposes with `verify_call`, `verify_probe`, `verify_lifecycle` and
-`verify_task_event`. A TypeScript capability verifies the same tokens with a stock JOSE library against `/keys.jwks`
+`KeyClient::verify_with_refresh` is STRICT: it accepts an ordinary tool call (a token with no `purpose`) and refuses probe,
+lifecycle and task-event tokens. A capability that serves those hooks calls `verify_purpose_with_refresh(token, aud,
+Purpose::Probe)` (or `Lifecycle`, `TaskEvent`) for them; `verify_any_purpose_with_refresh` accepts every purpose and is unsafe
+for tool calls unless the handler fences `claims.purpose` itself. A refresh happens only for an unknown `kid`; failures are a
+typed `#[non_exhaustive]` `VerifyError`. On the key ring itself, `verify_identity` accepts any `purpose`; fence the purposes with
+`verify_call`, `verify_probe`, `verify_lifecycle` and `verify_task_event`. A TypeScript capability verifies the same tokens with a stock JOSE library against `/keys.jwks`
 (capability author guide, section 5b).
 
 One tag versions every published artifact; see the channel adapter guide, section 17, for the versioning policy.

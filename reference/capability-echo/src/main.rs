@@ -560,7 +560,7 @@ struct AppState {
     embed_model: String,
     chat_model: String,
     /// The broker's verifying keys, refreshed on a failed verification (never on a schedule) -- see
-    /// `KeyClient::verify_with_refresh`. `KeyRing::rotate` (broker side) only ever *adds* keys, so a
+    /// `KeyClient::verify_any_purpose_with_refresh`. `KeyRing::rotate` (broker side) only ever *adds* keys, so a
     /// verification failure is the only signal this process needs to know its cached copy is stale (spec S5.1).
     keys: KeyClient,
     /// MCP sessions this capability issued. STRICT on purpose (it is the e2e vehicle for the coordinator's
@@ -873,7 +873,7 @@ fn claims_json(claims: &IdentityClaims) -> Value {
     Value::Object(m)
 }
 
-/// `tools/call` dispatch. `principal` is whatever `verify_with_refresh`
+/// `tools/call` dispatch. `principal` is whatever `verify_any_purpose_with_refresh`
 /// actually verified for THIS call -- never anything the caller's own
 /// `arguments` claims, which is the whole point of identity passing (spec
 /// S5: identity is never carried in MCP call arguments).
@@ -1331,7 +1331,7 @@ async fn mcp_handler(
             jsonrpc_error(id, "missing Authorization: Bearer token"),
         );
     };
-    let claims = match state.keys.verify_with_refresh(&token, &state.capability_name).await {
+    let claims = match state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await {
         Ok(c) => c,
         Err(e) => {
             return reply(
@@ -1498,7 +1498,7 @@ async fn mcp_delete(State(state): State<Arc<AppState>>, headers: HeaderMap) -> S
     let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED;
     };
-    if state.keys.verify_with_refresh(&token, &state.capability_name).await.is_err() {
+    if state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await.is_err() {
         return StatusCode::UNAUTHORIZED;
     }
     match session_id(&headers) {
@@ -1910,7 +1910,7 @@ mod tests {
         );
     }
 
-    /// Exercises the actual `verify_with_refresh` path end to end against a
+    /// Exercises the actual `verify_any_purpose_with_refresh` path end to end against a
     /// real HTTP `/keys` endpoint: the cached key set is stale (signed by a
     /// retired key the broker rotated away from), the first verification
     /// attempt against it fails, and the refresh-on-unknown-kid retry
@@ -1954,7 +1954,7 @@ mod tests {
             sessions: Mutex::new(Sessions::default()),
         };
 
-        let claims = state.keys.verify_with_refresh(&token, &state.capability_name)
+        let claims = state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name)
             .await
             .expect("refresh-on-unknown-kid must recover a token signed after a rotation");
         assert_eq!(claims.principal, "user-1");

@@ -418,7 +418,11 @@ Every request the coordinator or gateway sends your capability carries
 `Authorization: Bearer <identity token>`. Verify it before doing any work and
 before calling the gateway; reject the request if it fails. The verified
 pattern is the capability SDK, `kubeclaw-capability-sdk` (`crates/capability-sdk`): `bearer_token` reads the header,
-`KeyClient::verify_with_refresh` (feature `fetch`) fetches `/keys` at startup, caches it and refreshes once on a failure, and
+`KeyClient::verify_with_refresh` (feature `fetch`) fetches `/keys` at startup (10 s timeout, 1 MiB cap), caches it and refreshes it, single-flight
+and at most once per 5 s, ONLY when a token names an unknown `kid` (a bad token never causes a fetch). It is the strict tool-call check: it
+accepts a token with no `purpose` and nothing else; `verify_purpose_with_refresh(token, aud, Purpose::Probe | Lifecycle | TaskEvent)` is the
+check for the hooks that carry a purpose, and `verify_any_purpose_with_refresh` (unsafe for tool calls: you must fence `purpose` yourself) is
+what the reference capabilities use. Every failure is a typed, `#[non_exhaustive]` `VerifyError` whose `Display` is the rejection text.
 `VerifyingKeyRing::verify_identity` is the check itself. `reference/capability-echo/src/main.rs` and
 `reference/capability-summarise/src/main.rs` use it; `capability-external` and `capability-auth-proxy` use the core without `fetch`.
 Depend on it from a tag (channel adapter guide, section 17):
@@ -504,7 +508,7 @@ Use this to check your verifier. This key pair exists only in this guide. It is 
 your verifier must load keys only from the broker's `/keys`. In your own unit tests you may load this key pair directly; do not ship any
 code path in your capability that accepts it. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
 (2100-01-01) so the vector stays valid. Verifying the token with the public key and the audience `echo` must succeed;
-any other audience must fail. A capability SDK test (`crates/capability-sdk/tests/identity.rs`) checks this vector and the claim table
+any other audience must fail. A test in the broker crate (`crates/broker/tests/sdk_guide_docs.rs`, which depends on the SDK) checks this vector and the claim table
 above against the code, so neither can drift unnoticed.
 
 ```text

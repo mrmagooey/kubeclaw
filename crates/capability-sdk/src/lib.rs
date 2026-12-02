@@ -8,7 +8,7 @@
 //! | Feature | Adds |
 //! |---------|------|
 //! | (none)  | claims types, `VerifyingKeyRing` (verification, JWKS), `bearer_token`, the typed `hooks` |
-//! | `fetch` | `KeyClient`: fetches `/keys` over HTTP and refreshes on an unknown key id |
+//! | `fetch` | `KeyClient`: fetches `/keys` over HTTP (10 s timeout, 1 MiB cap) and refreshes, single-flight and rate limited, on an unknown key id |
 //! | `mint`  | `KeyRing`, a signing key ring: authors do not need this (only the broker signs tokens in production); the capability conformance harness and tests use it |
 //!
 //! # Verifying a call
@@ -36,7 +36,10 @@
 //! ```
 //!
 //! `verify_identity` accepts any `purpose`; a capability that serves hooks fences the purposes itself, with
-//! `verify_call` (no purpose), `verify_probe`, `verify_lifecycle` and `verify_task_event`.
+//! `verify_call` (no purpose), `verify_probe`, `verify_lifecycle` and `verify_task_event`. Every verifier returns a typed,
+//! `#[non_exhaustive]` [`VerifyError`] (its `Display` texts are the stable rejection messages). `KeyClient` (feature `fetch`)
+//! mirrors them: `verify_with_refresh` is the strict tool-call verifier (`verify_call`), `verify_purpose_with_refresh` takes a
+//! [`Purpose`], and `verify_any_purpose_with_refresh` is the explicit, unsafe-for-tool-calls any-purpose variant.
 //!
 //! # Versioning
 //!
@@ -63,7 +66,9 @@ pub use claims::{
     PROBE_PURPOSE, PROBE_SUBJECT, TASK_EVENT_PURPOSE, TYP_IDENTITY,
 };
 #[cfg(feature = "fetch")]
-pub use fetch::KeyClient;
+pub use fetch::{
+    KeyClient, DEFAULT_FETCH_TIMEOUT, DEFAULT_MIN_REFRESH_INTERVAL, MAX_KEYS_BODY_BYTES,
+};
 #[cfg(feature = "mint")]
 pub use keyring::KeyRing;
-pub use verify::{bearer_token, VerifyingKeyRing};
+pub use verify::{bearer_token, Purpose, VerifyError, VerifyingKeyRing};

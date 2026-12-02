@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use kubeclaw_capability_sdk::{
-    bearer_token, IdentityTokenClaims, KeyRing, PrincipalClaims, VerifyingKeyRing,
-    TASK_EVENT_PURPOSE, TYP_IDENTITY,
+    bearer_token, IdentityTokenClaims, KeyRing, PrincipalClaims, Purpose, VerifyError,
+    VerifyingKeyRing, TASK_EVENT_PURPOSE, TYP_IDENTITY,
 };
 
 const AUD: &str = "cap";
@@ -16,7 +16,7 @@ fn mint(ring: &KeyRing) -> String {
         .unwrap()
 }
 
-fn err_text<T>(r: anyhow::Result<T>) -> String {
+fn err_text<T, E: std::fmt::Display>(r: Result<T, E>) -> String {
     match r {
         Ok(_) => panic!("expected an error"),
         Err(e) => e.to_string(),
@@ -41,6 +41,10 @@ fn a_wrong_audience_is_refused() {
     let ring = KeyRing::generate("k1");
     let e = err_text(ring.verifying_only().verify_identity(&mint(&ring), "other"));
     assert!(e.contains("InvalidAudience"), "{e}");
+    assert!(matches!(
+        ring.verifying_only().verify_identity(&mint(&ring), "other"),
+        Err(VerifyError::WrongAudience(_))
+    ));
 }
 
 #[test]
@@ -64,6 +68,10 @@ fn an_expired_token_is_refused_with_no_leeway() {
     let token = ring.sign(&wire).unwrap();
     let e = err_text(ring.verifying_only().verify_identity(&token, AUD));
     assert!(e.contains("ExpiredSignature"), "{e}");
+    assert!(matches!(
+        ring.verifying_only().verify_identity(&token, AUD),
+        Err(VerifyError::Expired(_))
+    ));
 }
 
 #[test]
@@ -72,6 +80,10 @@ fn an_unknown_kid_is_refused_with_its_text() {
     let other = KeyRing::generate("k2");
     let e = err_text(ring.verifying_only().verify_identity(&mint(&other), AUD));
     assert_eq!(e, "unknown signing key id: k2");
+    assert_eq!(
+        ring.verifying_only().verify_identity(&mint(&other), AUD),
+        Err(VerifyError::UnknownKid("k2".to_string()))
+    );
 }
 
 #[test]
@@ -83,15 +95,19 @@ fn a_token_without_a_kid_header_is_refused_with_its_text() {
     parts[0] = &header;
     let e = err_text(ring.verifying_only().verify_identity(&parts.join("."), AUD));
     assert_eq!(e, "token has no kid header");
+    assert_eq!(
+        ring.verifying_only().verify_identity(&parts.join("."), AUD),
+        Err(VerifyError::MissingKid)
+    );
 }
 
 #[test]
 fn a_garbage_token_fails_at_the_header() {
     let ring = KeyRing::generate("k1");
-    assert!(ring
-        .verifying_only()
-        .verify_identity("not-a-jwt", AUD)
-        .is_err());
+    assert!(matches!(
+        ring.verifying_only().verify_identity("not-a-jwt", AUD),
+        Err(VerifyError::Malformed(_))
+    ));
 }
 
 #[test]
@@ -121,6 +137,10 @@ fn a_wrong_typ_is_refused_with_its_text() {
         .unwrap();
     let e = err_text(ring.verifying_only().verify_identity(&token, AUD));
     assert_eq!(e, "token typ 'broker' is not an identity token");
+    assert_eq!(
+        ring.verifying_only().verify_identity(&token, AUD),
+        Err(VerifyError::WrongType("broker".to_string()))
+    );
 }
 
 #[test]
@@ -134,6 +154,10 @@ fn a_tampered_payload_fails_the_signature() {
     parts[1] = other.split('.').nth(1).unwrap().to_string();
     let e = err_text(ring.verifying_only().verify_identity(&parts.join("."), AUD));
     assert!(e.contains("InvalidSignature"), "{e}");
+    assert!(matches!(
+        ring.verifying_only().verify_identity(&parts.join("."), AUD),
+        Err(VerifyError::Signature(_))
+    ));
 }
 
 #[test]
@@ -181,6 +205,19 @@ fn only_the_matching_purpose_verifier_accepts_a_purposed_token() {
     assert_eq!(
         err_text(keys.verify_probe(&call, AUD)),
         "token has no purpose (expected 'probe')"
+    );
+    // The typed form agrees with the named verifiers.
+    assert!(keys.verify_purpose(&probe, AUD, Purpose::Probe).is_ok());
+    assert!(keys
+        .verify_purpose(&lifecycle, AUD, Purpose::Lifecycle)
+        .is_ok());
+    assert!(keys.verify_purpose(&task, AUD, Purpose::TaskEvent).is_ok());
+    assert_eq!(
+        keys.verify_purpose(&probe, AUD, Purpose::TaskEvent),
+        Err(VerifyError::WrongPurpose {
+            expected: Some("task_event".to_string()),
+            found: Some("probe".to_string()),
+        })
     );
     // The plain verifier still accepts every purpose.
     for t in [&call, &probe, &lifecycle, &task] {

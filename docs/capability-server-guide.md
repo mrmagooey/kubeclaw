@@ -46,7 +46,7 @@ Every request carries `Authorization: Bearer <identity token>`. Verify it before
 [section 5b](capability-author-guide.md#5b-verifying-the-identity-token). `sub` is the user. Who the user is beyond the id (name,
 email, groups) is [section 5c](capability-author-guide.md#5c-principal-claims-who-is-the-user), and only if your manifest asks.
 
-**Use the SDK.** A Rust author depends on `kubeclaw-capability-sdk` with `features = ["fetch"]`: `bearer_token`, `KeyClient::verify_with_refresh`
+**Use the SDK.** A Rust author depends on `kubeclaw-capability-sdk` with `features = ["fetch"]`: `bearer_token`, `KeyClient::verify_with_refresh` (strict: tool calls only; `verify_purpose_with_refresh` for the hook purposes)
 and the typed hook arguments and results replace the verification code above (versioning and how to pin it: channel adapter guide,
 section 17). A TypeScript author verifies against `GET {broker_url}/keys.jwks` with the stock `jose` block of
 [section 5b](capability-author-guide.md#verifying-with-a-stock-jose-library-typescript).

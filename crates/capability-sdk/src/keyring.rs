@@ -15,7 +15,7 @@ use crate::claims::{
     IdentityTokenClaims, PrincipalClaims, LIFECYCLE_PURPOSE, LIFECYCLE_SUBJECT, PROBE_PURPOSE,
     PROBE_SUBJECT, TYP_IDENTITY,
 };
-use crate::verify::VerifyingKeyRing;
+use crate::verify::{VerifyError, VerifyingKeyRing};
 
 /// Ed25519 signing/verification keys, addressed by `kid`. Every token
 /// carries its signer's `kid` in the header; `verify` looks the key up by
@@ -416,18 +416,18 @@ impl KeyRing {
     /// base64url-encoded with no padding (the JWK `"x"` convention for OKP
     /// keys, RFC 8037), built fresh because `DecodingKey` isn't stored.
     #[doc(hidden)]
-    pub fn decoding_key(&self, token: &str) -> anyhow::Result<DecodingKey> {
+    pub fn decoding_key(&self, token: &str) -> Result<DecodingKey, VerifyError> {
         let header = jsonwebtoken::decode_header(token)?;
-        let kid = header
-            .kid
-            .ok_or_else(|| anyhow::anyhow!("token has no kid header"))?;
+        let kid = header.kid.ok_or(VerifyError::MissingKid)?;
         let verifying_key_bytes = self
             .verifying_keys
             .get(&kid)
-            .ok_or_else(|| anyhow::anyhow!("unknown signing key id: {kid}"))?;
+            .ok_or_else(|| VerifyError::UnknownKid(kid.clone()))?;
         let x = URL_SAFE_NO_PAD.encode(verifying_key_bytes);
-        DecodingKey::from_ed_components(&x)
-            .map_err(|e| anyhow::anyhow!("verifying key for kid {kid} is invalid: {e}"))
+        DecodingKey::from_ed_components(&x).map_err(|e| VerifyError::InvalidKey {
+            kid,
+            reason: e.to_string(),
+        })
     }
 
     /// Adds a new active signing key under `new_kid`. The previous key stays

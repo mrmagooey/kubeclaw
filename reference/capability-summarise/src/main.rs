@@ -220,7 +220,7 @@ async fn mcp_handler(
     let Some(token) = bearer(&headers) else {
         return Json(jsonrpc_error(id, "missing Authorization: Bearer token")).into_response();
     };
-    if let Err(e) = state.keys.verify_with_refresh(&token, &state.capability_name).await {
+    if let Err(e) = state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await {
         return Json(jsonrpc_error(id, &format!("identity token rejected: {e}"))).into_response();
     }
     // A notification has no JSON-RPC response: 202 with an empty body (docs/capability-server-guide.md).
