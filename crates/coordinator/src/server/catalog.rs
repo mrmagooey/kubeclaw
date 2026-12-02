@@ -58,6 +58,7 @@ pub async fn load_catalog_and_keyring(
         .gateway
         .check_catalog(&catalog)
         .context("checking the gateway operation upstreams against the broker catalog")?;
+    config.llm.check_catalog(&catalog)?;
 
     let drifted = crate::admin::catalog_drift::find_catalog_drift(pool, &catalog)
         .await

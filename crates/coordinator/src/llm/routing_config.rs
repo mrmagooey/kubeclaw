@@ -254,6 +254,11 @@ impl LlmRouting {
     /// Startup check: every provider's catalog entry exists in the broker catalog the coordinator loaded.
     pub fn check_catalog(&self, catalog: &kubeclaw_broker::Catalog) -> anyhow::Result<()> {
         for spec in self.providers.values() {
+            // The untouched built-in is not checked: a deployment that sets neither variable starts exactly as before (a catalog with no
+            // `anthropic` entry, e.g. one serving only tools, stays valid). An explicit `anthropic=...` entry is checked like any other.
+            if *spec == builtin() {
+                continue;
+            }
             // The same lookup `Catalog::route` does (the method itself is private): a `Tcp` entry is CONNECT-only and answers like an unknown id.
             let routable = catalog.entries.iter().any(|e| {
                 e.id == spec.entry
@@ -395,6 +400,21 @@ mod tests {
         ]}))
         .unwrap();
         assert!(LlmRouting::default().check_catalog(&catalog).is_ok());
+        let empty =
+            kubeclaw_broker::Catalog::from_json(&serde_json::json!({"entries": []})).unwrap();
+        assert!(
+            LlmRouting::default().check_catalog(&empty).is_ok(),
+            "the untouched built-in needs no catalog entry"
+        );
+        let e = LlmRouting::parse(os("anthropic=openai_chat:other"), None)
+            .unwrap()
+            .check_catalog(&catalog)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(r#"provider "anthropic" names catalog entry "other""#),
+            "{e}"
+        );
         let r = LlmRouting::parse(os("o=openai_chat:chat"), None).unwrap();
         let e = r.check_catalog(&catalog).unwrap_err().to_string();
         assert!(e.contains(r#"provider "o" names catalog entry "chat", which the broker catalog does not define"#), "{e}");

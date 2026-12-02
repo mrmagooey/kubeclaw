@@ -81,11 +81,10 @@ pub struct Wiring {
 /// The broker origin without the `/anthropic` credential suffix (the one place that seam is bridged). Used by the model client
 /// and by the capability, service and gateway wiring.
 pub fn bare_broker_base_url(config: &CoordinatorConfig) -> String {
-    // `AnthropicProvider` hardcodes the `/anthropic/v1/messages` suffix
-    // that matches its own `ANTHROPIC_CREDENTIAL` constant ("anthropic"),
-    // so it wants the *bare* broker origin -- but
-    // `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` (the same shape every catalog
-    // consumer, e.g. a tool Job's `base_url_envs`, gets: `<broker>/
+    // Every LLM provider wants the *bare* broker origin and appends its own
+    // `/<catalog entry><path>` (`/anthropic/v1/messages` for the built-in)
+    // -- but `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` (the same shape every
+    // catalog consumer, e.g. a tool Job's `base_url_envs`, gets: `<broker>/
     // <catalog-entry-id>`) already carries that `/anthropic` suffix. This
     // strip is the one place that seam is bridged; see
     // `CoordinatorConfig::broker_anthropic_base_url`'s doc comment.
@@ -523,7 +522,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         config.model_prices.clone(),
         &coordinator_model,
         &config.gateway.clone().with_default_model(&coordinator_model),
-    ));
+    ).with_models(config.llm.models()));
     usage.warn_unpriced_at_startup(&pool).await;
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
@@ -606,7 +605,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
             channel_verifiers,
             crate::admin::AgentLimits {
                 coordinator_model: coordinator_model.clone(),
-                allowed_models: config.gateway.allowed_models.clone(),
+                allowed_models: config.profile_allowed_models(),
                 max_output_tokens,
                 thinking_budget_tokens: thinking_budget,
             },
@@ -625,11 +624,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_jobs(jobs_for_admin.clone())
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())
-        .with_llm_credential_ids(
-            std::iter::once(crate::llm::anthropic::ANTHROPIC_CREDENTIAL.to_string())
-                .chain(config.gateway.embeddings.iter().chain(config.gateway.chat.iter()).map(|u| u.upstream.clone()))
-                .collect(),
-        )
+        .with_llm_credential_ids(config.llm_credential_ids())
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
             crate::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()

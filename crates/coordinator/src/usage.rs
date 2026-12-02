@@ -161,7 +161,8 @@ pub struct UsageContext {
 #[derive(Debug, Clone, Default)]
 pub struct UsageSettings {
     pub prices: ModelPrices,
-    /// `KUBECLAW_MODEL` plus every gateway allow-listed model (messages, chat and embeddings lists), deduplicated, in that order.
+    /// `KUBECLAW_MODEL` plus every gateway allow-listed model (messages, chat and embeddings lists), then every routed model
+    /// (`KUBECLAW_MODEL_ROUTES`, see `with_models`), deduplicated, in that order.
     pub deployment_models: Vec<String>,
 }
 
@@ -195,6 +196,17 @@ impl UsageSettings {
             prices,
             deployment_models,
         }
+    }
+
+    /// Adds models the deployment can call that no other list names (the routed models of `KUBECLAW_MODEL_ROUTES`): appended after the
+    /// existing ones, in order, skipping any already present. They count as callable for the cost-budget guard and the unpriced WARN.
+    pub fn with_models(mut self, models: impl IntoIterator<Item = String>) -> Self {
+        for m in models {
+            if !self.deployment_models.contains(&m) {
+                self.deployment_models.push(m);
+            }
+        }
+        self
     }
 
     /// Every model this deployment can call right now: the deployment's own models plus the `model` of every stored agent profile
@@ -589,6 +601,27 @@ mod tests {
 
     fn prices() -> ModelPrices {
         ModelPrices::parse("claude-sonnet-4-5=3,15,3.75,0.30;claude-haiku-4-5=1,5,1.25,0.10;embed-small=0.02,0,0,0").unwrap()
+    }
+
+    #[test]
+    fn with_models_appends_routed_models_in_order_without_duplicates() {
+        let s = UsageSettings {
+            prices: prices(),
+            deployment_models: vec!["a".into(), "b".into()],
+        };
+        let s = s.with_models([
+            "c".to_string(),
+            "a".to_string(),
+            "d".to_string(),
+            "c".to_string(),
+        ]);
+        assert_eq!(s.deployment_models, ["a", "b", "c", "d"]);
+        assert_eq!(
+            UsageSettings::default()
+                .with_models(Vec::new())
+                .deployment_models,
+            Vec::<String>::new()
+        );
     }
 
     #[test]

@@ -136,11 +136,13 @@ mod tests {
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     /// Records the models it was asked for; capabilities are fixed per instance.
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
     struct Stub {
         name: &'static str,
         images: bool,
         docs: bool,
-        seen: Arc<Mutex<Vec<(String, String)>>>,
+        seen: Seen,
     }
 
     #[async_trait]
@@ -171,7 +173,7 @@ mod tests {
         }
     }
 
-    fn stub_router(default: &str) -> (RoutingProvider, Arc<Mutex<Vec<(String, String)>>>) {
+    fn stub_router(default: &str) -> (RoutingProvider, Seen) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mk = |name, images, docs| -> Arc<dyn LlmProvider> {
             Arc::new(Stub {

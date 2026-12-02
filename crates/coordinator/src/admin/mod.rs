@@ -420,7 +420,7 @@ pub struct AdminState {
     pub approval_keepalive: Duration,
     /// How long `POST /v1/approvals/:id/decision` waits for the gate's acknowledgement before answering 202.
     pub approval_ack_wait: Duration,
-    /// What an agent profile PUT is checked against: the coordinator model, `KUBECLAW_GATEWAY_ALLOWED_MODELS` and
+    /// What an agent profile PUT is checked against: the coordinator model, the allowed models (`KUBECLAW_GATEWAY_ALLOWED_MODELS` plus the routed models) and
     /// `KUBECLAW_MAX_OUTPUT_TOKENS`. A required argument of `new`: there is no default to forget.
     pub agent_limits: AgentLimits,
     /// `KUBECLAW_AGENT_RUN_API`: while false every `/v1/agent-runs` route answers `404 agent_run_api_disabled` (after authentication).

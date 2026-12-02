@@ -1260,7 +1260,8 @@ pub fn newly_mandatory_hooks(
 }
 
 /// The operator limits an agent profile is checked against: the coordinator's configured model and output-token ceiling
-/// (`KUBECLAW_MODEL`, `KUBECLAW_MAX_OUTPUT_TOKENS`) and `KUBECLAW_GATEWAY_ALLOWED_MODELS`.
+/// (`KUBECLAW_MODEL`, `KUBECLAW_MAX_OUTPUT_TOKENS`) and the allowed models (`KUBECLAW_GATEWAY_ALLOWED_MODELS` plus the routed models of
+/// `KUBECLAW_MODEL_ROUTES`, `CoordinatorConfig::profile_allowed_models`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLimits {
     pub coordinator_model: String,
@@ -1379,7 +1380,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             if *m != limits.coordinator_model && !limits.allowed_models.contains(m) {
                 errs.push((
                     "model",
-                    format!("model {m:?} is neither the coordinator model nor in KUBECLAW_GATEWAY_ALLOWED_MODELS"),
+                    format!("model {m:?} is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES"),
                 ));
             }
         }
@@ -4110,6 +4111,21 @@ mod agent_profile_tests {
             "max_iterations": 25, "max_output_tokens": 100, "timeout_seconds": 10, "default_deadline_seconds": 86400, "modes": "both"});
         assert!(fields("p", full).is_empty());
         assert!(fields("a_b1", good()).is_empty());
+    }
+
+    #[test]
+    fn a_routed_model_is_accepted_through_the_allow_list_and_the_refusal_names_the_routes() {
+        let mut b = good();
+        b["model"] = json!("routed-model");
+        assert_eq!(fields("p", b.clone()), vec!["model"], "not allowed until it is on the list");
+        let l = AgentLimits { allowed_models: vec!["ok".into(), "routed-model".into()], ..limits() };
+        assert!(agent_profile_errors("p", &b, &l).is_empty());
+        b["model"] = json!("nope");
+        let errs = agent_profile_errors("p", &b, &l);
+        assert_eq!(
+            errs[0].1,
+            "model \"nope\" is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES"
+        );
     }
 
     #[test]
