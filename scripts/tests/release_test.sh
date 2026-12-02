@@ -103,7 +103,8 @@ grep -q 'cargo test .*--all-features' "$C/log"; check "dry run tests with --all-
 echo "$OUT" | grep -q 'packaging check (every publishable crate)'; check "dry run runs the packaging check for every publishable crate" "$?"
 echo "$OUT" | grep -q 'Nothing was tagged, pushed or published'; check "dry run summary says nothing was published" "$?"
 for a in kubeclaw-proto kubeclaw-capability-sdk kubeclaw-channel-sdk kubeclaw-conformance-channel kubeclaw-conformance-capability; do
-  echo "$OUT" | grep -q "$a"; check "dry run summary names $a" "$?"
+  # the five-artifact sentence spans two lines: "The tag vX versions five artifacts together: ..." and its continuation
+  echo "$OUT" | grep -A1 'versions five artifacts together' | grep -q -- "$a"; check "dry run summary names $a in the five-artifact line" "$?"
 done
 echo "$OUT" | grep -q 'tag, push the tag, forgejo release with both kits, images; no registry'; check "dry run summary lists the maintainer steps" "$?"
 [ -s "$C/work/dist/RELEASE_NOTES-v0.1.0.md" ]; check "dry run writes release notes" "$?"

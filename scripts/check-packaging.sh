@@ -5,7 +5,8 @@
 # overlay, so no registry holds any of them and nothing is uploaded), checks each crate's metadata, unpacks the
 # .crate files and builds throwaway OUT-OF-WORKSPACE consumers against the unpacked crates: proto (with
 # default-features = false), the capability SDK (core, `fetch`, `mint`), the channel SDK, and the capability
-# conformance binary (proving it needs neither the broker nor the coordinator).
+# conformance binary (proving it needs neither the broker nor the coordinator); finally `cargo test --no-run` of both unpacked SDK
+# crates (their own tests must not reach outside the package).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -167,5 +168,13 @@ cargo build --manifest-path "$H/Cargo.toml" --bin kubeclaw-conformance-capabilit
 TREE="$(cargo tree --manifest-path "$H/Cargo.toml" -e normal --prefix none)"
 for dep in kubeclaw-broker kubeclaw-coordinator; do
   if grep -q "^$dep " <<<"$TREE"; then die "the capability harness depends on $dep"; fi
+done
+# ---- the SDK crates' own tests compile from the unpacked .crate (nothing may reach outside the package, e.g. include_str! of docs)
+for c in kubeclaw-capability-sdk kubeclaw-channel-sdk; do
+  D="$U/$c-$VERSION"
+  printf '\n%s\n' "$(make_patch kubeclaw-proto)" >> "$D/Cargo.toml"
+  cp "$ROOT/rust-toolchain.toml" "$ROOT/Cargo.lock" "$D/"
+  echo "== $c: its tests compile from the unpacked crate (cargo test --no-run --all-features) =="
+  cargo test --manifest-path "$D/Cargo.toml" --all-features --no-run
 done
 echo "packaging ok"

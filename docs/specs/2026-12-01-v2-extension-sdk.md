@@ -524,3 +524,75 @@ Row text (replacing the current "Extension ecosystem (release tags, SDK)" row; s
 - `decoding_key` is also a `#[doc(hidden)]` method on the minting `KeyRing`, a third hidden item besides `sign` and `expiry_secs`, so the
   broker's `verify*` do not clone the ring per call.
 - `within_token_budget` and `IdentityClaimsTooLarge` stay in the broker (coordinator-side), although they relate to identity tokens.
+
+## 18. Errata: review fixes before the first tag
+
+Changes made after review, while no tag exists. The SDK items below become a semver promise at the (maintainer-made) `v0.1.0` tag, so
+the shapes were settled first. Where this section and an earlier one disagree, this section wins.
+
+### Capability SDK
+
+- **E1, typed verification errors (section 5).** `VerifyError` (`#[non_exhaustive]`, `Debug + Clone + PartialEq + Eq + Display + Error`) is
+  the error of `VerifyingKeyRing::decoding_key`, `verify_identity`, `verify_call`, `verify_probe`, `verify_lifecycle`,
+  `verify_task_event`, the new `verify_purpose` and of the minting ring's `decoding_key`; they no longer return `anyhow::Result`
+  (`?` into `anyhow` still works). Variants: `Malformed(String)`, `MissingKid`, `UnknownKid(String)`, `InvalidKey { kid, reason }`,
+  `WrongAlgorithm(String)`, `Signature(String)`, `Expired(String)`, `WrongAudience(String)`, `WrongType(String)`,
+  `WrongPurpose { expected: Option<String>, found: Option<String> }`. Every `Display` is the text the verifier always produced
+  (`unknown signing key id: {kid}`, `token has no kid header`, `InvalidAudience`, `ExpiredSignature`, `InvalidSignature`,
+  `token typ '{typ}' is not an identity token`, the three purpose texts).
+- **E2, `Purpose` (new).** `#[non_exhaustive] enum Purpose { Probe, Lifecycle, TaskEvent }` with `as_str()`; `VerifyingKeyRing::verify_purpose(token, aud, Purpose)`
+  is what `verify_probe`, `verify_lifecycle` and `verify_task_event` now call. `VerifyingKeyRing` also gains `contains_kid` and `is_empty`.
+  `IdentityClaims` gains `exp: i64`. `PrincipalClaims` is `#[non_exhaustive]` (build from `Default` and assign fields).
+- **E3, `KeyClient` refresh (section 5).** A refresh happens ONLY when verification fails with `VerifyError::UnknownKid`; an expired,
+  wrong-audience, wrong-type, wrong-purpose, forged or malformed token never causes a fetch. Refreshes are single-flight (a `tokio`
+  mutex; a waiter that finds the `kid` in the ring after acquiring the lock skips the fetch) and rate limited: at least
+  `DEFAULT_MIN_REFRESH_INTERVAL` (5 s, `KeyClient::with_min_refresh_interval`) between two refresh fetches, a failed fetch included;
+  inside the interval an unknown-`kid` token is refused without a fetch. A fetched EMPTY key set is an error and never replaces the
+  cache. Per-token failure logs are `debug`; a failed refresh is a `warn`. The previous behaviour (refresh on any failure, a refresh per
+  failing token) is gone, and so are the tests that codified it.
+- **E4, `KeyClient::fetch` limits.** Per-request timeout `DEFAULT_FETCH_TIMEOUT` (10 s, `with_fetch_timeout`) and a body cap
+  `MAX_KEYS_BODY_BYTES` (1 MiB; checked on `Content-Length` and while streaming). The doc example and the README build a `reqwest::Client`
+  with timeouts.
+- **E5, strict verify (section 5).** `KeyClient::verify_with_refresh(token, aud)` now has `verify_call` semantics: a token carrying ANY
+  `purpose` is refused. New: `verify_purpose_with_refresh(token, aud, Purpose)` and `verify_any_purpose_with_refresh(token, aud)`
+  (the old behaviour, documented as unsafe for tool calls unless the handler fences `purpose` itself). Return type everywhere:
+  `Result<IdentityClaims, VerifyError>`. `capability-echo` (tools, hooks, session delete) and `capability-summarise` keep their previous
+  behaviour by calling `verify_any_purpose_with_refresh`; `capability-external` and `capability-auth-proxy` have their own verifier and
+  are unchanged.
+- **E6, hook types are forward compatible (section 5).** No hook type has `deny_unknown_fields` any more (an unknown field is ignored). Every
+  string enum (`TurnKind`, `ToolSource`, `TurnOutcome`, `ToolRecordSource`, `ToolOutcome`, `AttachmentKind`, `RichSource`,
+  `TaskStatus`, `LifecycleEvent`) is `#[non_exhaustive]` with an `Unknown` variant (`#[serde(other)]`, serialises as `"unknown"`;
+  `ToolRecordSource::Unknown` already existed and now also catches unrecognised values). Every hook struct is `#[non_exhaustive]`;
+  `HookResult` derives `Default` and gains `not_handled()`, `Content::text` and `Retain::new` are new. The schemas stay the authority for
+  what the coordinator sends; the negative "unknown enum/field" tests became tolerance tests.
+- **E7, `KeyRing::load` (section 5).** The mode check now matches its error text: any permission bit outside `0440` is refused
+  (`mode & 0o777 & !0o440 != 0`), so `0600`, `0640` and `0444` are refused where the old check only refused "other" bits. There is no
+  ownership check (documented). A file at `0400` (`init-keyring`) or `0440` (the Secret mount) is accepted as before.
+- **E8, packaging of tests.** The two tests that read `docs/capability-author-guide.md` moved from `crates/capability-sdk/tests/identity.rs`
+  to `crates/broker/tests/sdk_guide_docs.rs`, so the unpacked `.crate`'s tests compile; `scripts/check-packaging.sh` now runs
+  `cargo test --no-run --all-features` on both unpacked SDK crates. New `crates/capability-sdk/tests/forgery.rs`: algorithm confusion
+  (HS256 with a valid `kid`, HS256 keyed with the public key, `alg: none`), array `aud`, missing `aud`/`exp`, a signature by another key
+  under a known `kid`, forged probe/lifecycle/task-event tokens.
+
+### Channel SDK
+
+- **E9, `Backoff` (section 6).** The wait starts over from the initial value after a session that WORKED: the coordinator sent at
+  least one frame, or the stream stayed open longer than the cap. This is the default for every user (`reset_on_clean_close` still adds a
+  reset after any clean close; the device vehicle keeps it). Behaviour change for the webhook vehicle, which used to climb to 30 s
+  and stay there for the life of the process: after one blip on a long-lived link it now reconnects after 500 ms. The doubling uses
+  `saturating_mul`; the initial wait is clamped to `Backoff::MIN_WAIT` (50 ms, new public const) ..= the cap, and a cap below 50 ms is raised
+  to it (so `initial(ZERO)` cannot busy-loop).
+- **E10, loss statement (section 6).** "At most one frame in flight can be lost" was wrong. Frames the transport had already taken from the
+  outbox when a session fails are lost, a refused `Register` included. The link now keeps the outbox untouched until the coordinator's first
+  frame (`Registered`) arrives on the session (10 s grace for a coordinator that sends none), so a refused or immediately failing session
+  loses nothing; a session that fails after its first frame can still lose frames the transport had accepted. At-least-once needs
+  `Features.acks` (see `reference/channel-http`). The docs and the test comment say so.
+- **E11, shutdown (section 6).** New `ChannelLink::run_until(self, on_msg, shutdown: impl Future<Output = ()>)` (returns `()`) and
+  `spawn_until`; `run` keeps `-> !` (it is `run_until` with a never-completing future) and `spawn` is unchanged. The shutdown future is
+  polled while waiting for a frame and during the backoff sleep; a handler call already running finishes first. A panic in `on_msg` is not
+  caught (documented). The credential-read error now names the file; tokio's `rt` feature is declared; the tonic/prost coupling to
+  `kubeclaw-proto` is documented.
+- **E12, docs and hygiene.** `#![warn(missing_docs)]` in the channel SDK (all public items documented, `LinkTuning` fields included);
+  `LinkSender::channel` is `#[doc(hidden)]` (a test helper); both READMEs say to use `rev = "<sha>"` until the `v0.1.0` tag exists. Tests:
+  the reset bound is relative to the no-reset case, fixed sleeps became event waits, `key_client` no longer rebinds a dropped port,
+  the key-ring file tests use `tempfile`. `scripts/tests/release_test.sh` asserts each crate name inside the five-artifact sentence.
