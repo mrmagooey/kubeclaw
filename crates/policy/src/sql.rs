@@ -305,7 +305,8 @@ impl PolicyEngine for SqlPolicyEngine {
                 "deny",
                 &reason,
                 req.via.as_deref(),
-                req.rationale.as_deref(),
+                // No rationale: a straggler call after an erase must not add model free text for an erased principal.
+                None,
                 req.agent_run,
             )
             .await?;

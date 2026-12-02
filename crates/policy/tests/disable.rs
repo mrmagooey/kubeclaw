@@ -148,3 +148,51 @@ async fn authorize_denies_a_principal_with_no_user_row_at_all() {
         Decision::Allow => panic!("a principal with no user row must never be allowed"),
     }
 }
+
+/// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the deny row written for a disabled (e.g. erased) principal carries no rationale, so a
+/// straggler tool call cannot add model free text for it. Positive control: the same request from an active principal without a grant keeps
+/// its rationale on its deny row.
+#[tokio::test]
+async fn the_disabled_principal_deny_row_carries_no_rationale() {
+    let (pool, _container) = test_pool().await;
+    let gone = insert_user(&pool, "gone-rationale").await;
+    let live = insert_user(&pool, "live-rationale").await;
+    let engine = SqlPolicyEngine::new(pool.clone());
+    let req = |principal: PrincipalId| AuthzRequest {
+        principal,
+        verb: Verb::Invoke,
+        resource: ResourceRef("tool:echo".to_string()),
+        channel: None,
+        via: None,
+        rationale: Some("the user asked about their diagnosis".to_string()),
+        agent_run: None,
+    };
+
+    set_status(&pool, gone.0, "disabled").await;
+    assert!(matches!(
+        engine.authorize(&req(gone)).await.unwrap(),
+        Decision::Deny { .. }
+    ));
+    let (verdict, rationale): (String, Option<String>) =
+        sqlx::query_as("SELECT verdict, rationale FROM authz_audit WHERE principal = $1")
+            .bind(gone.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!((verdict.as_str(), rationale), ("deny", None));
+
+    assert!(matches!(
+        engine.authorize(&req(live)).await.unwrap(),
+        Decision::Deny { .. }
+    ));
+    let kept: Option<String> =
+        sqlx::query_scalar("SELECT rationale FROM authz_audit WHERE principal = $1")
+            .bind(live.0)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        kept.as_deref(),
+        Some("the user asked about their diagnosis")
+    );
+}

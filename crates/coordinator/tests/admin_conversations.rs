@@ -723,3 +723,46 @@ async fn the_erase_route_deletes_the_conversations_warm_pods_through_the_wired_r
     let state: String = sqlx::query_scalar("SELECT state FROM warm_sandbox WHERE pod_name = $1").bind(&pod).fetch_one(&pool).await.unwrap();
     assert_eq!(state, "stopping");
 }
+
+/// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the admin delete scrubs the rationale of the conversation's approval rows and of the
+/// audit rows reachable by its approval turn ids, leaves another conversation's rows, and the delete audit row carries the count.
+#[tokio::test]
+async fn delete_scrubs_the_conversations_approval_rationale_and_leaves_another_conversations() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let id = conv(&pool, "r-doomed", None).await;
+    conv(&pool, "r-other", None).await;
+    let user = seed_local_user(&pool, "approver", "correct-horse-battery-313").await;
+    for (turn, conv_ref) in [("t-doomed", "r-doomed"), ("t-other", "r-other")] {
+        sqlx::query(
+            "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
+                 state, expires_at, decided_at, rationale) \
+             VALUES (gen_random_uuid(), $1, $2, 'c1', $3, 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), 'because of the user')",
+        )
+        .bind(user.0).bind(turn).bind(conv_ref).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, turn_id, rationale, created_at) \
+             VALUES ($1, 'invoke', 'approval:t', 'allow', 'approved', $2, 'because of the user', now())",
+        )
+        .bind(user.0).bind(turn).execute(&pool).await.unwrap();
+    }
+    let addr = spawn_admin(pool.clone(), Arc::new(TurnControl::default()), Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    let r = client.delete(format!("http://{addr}/admin/conversations/{id}")).bearer_auth(&token).send().await.unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::NO_CONTENT);
+    let with_rationale = |table: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_scalar::<_, i64>(&format!("SELECT count(*) FROM {table} WHERE rationale IS NOT NULL"))
+                .fetch_one(&pool)
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(with_rationale("approval_request").await, 1, "only the other conversation's row keeps it");
+    assert_eq!(with_rationale("authz_audit").await, 1, "only the other conversation's audit row keeps it");
+    let reason: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1")
+        .bind(format!("conversation:{id}")).fetch_one(&pool).await.unwrap();
+    assert!(reason.ends_with("rationale_scrubbed=2"), "{reason}");
+}

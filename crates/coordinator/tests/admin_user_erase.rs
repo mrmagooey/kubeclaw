@@ -1130,3 +1130,53 @@ async fn a_direct_conversation_that_gains_another_sender_while_waiting_for_its_s
     assert_eq!(body["conversations_erased"], 0, "{body}");
     assert_eq!(n(&pool, "SELECT count(*) FROM conversation WHERE id = $1", c).await, 1);
 }
+
+/// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the erase JSON reports `rationale_scrubbed`, the user's audit and approval rows lose
+/// their model rationale, and a re-run reports 0. An approval row of the user's own erased conversation is scrubbed by that conversation's
+/// erase (its numbers are in the conversation's audit row, not in this count).
+#[tokio::test]
+async fn erase_scrubs_the_users_rationale_and_reports_the_count_and_a_rerun_reports_zero() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim-r", "correct-horse-battery-313").await;
+    conv(&pool, "r-owned", Some(victim)).await;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, rationale, created_at) \
+         VALUES ($1, 'invoke', 'tool:t', 'allow', 'ok', 'quotes the user', now())",
+    )
+    .bind(victim.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (turn, conv_ref) in [("t-owned", "r-owned"), ("t-else", "elsewhere")] {
+        sqlx::query(
+            "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
+                 state, expires_at, decided_at, rationale) \
+             VALUES (gen_random_uuid(), $1, $2, 'c1', $3, 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), 'asked about the user')",
+        )
+        .bind(victim.0)
+        .bind(turn)
+        .bind(conv_ref)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    set_status(&pool, "victim-r", "disabled").await;
+    let addr = spawn_admin(pool.clone(), Arc::new(TurnControl::default()), Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+
+    let first = erase(&client, addr, &token, "victim-r").await.json::<Value>().await.unwrap();
+    assert_eq!(first["rationale_scrubbed"], 2, "the policy-path-style audit row and the approval row of the other ref: {first}");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM authz_audit WHERE principal = $1 AND rationale IS NOT NULL) \
+              + (SELECT count(*) FROM approval_request WHERE principal = $1 AND rationale IS NOT NULL)",
+    )
+    .bind(victim.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "the owned conversation's approval row went with that conversation's erase");
+    let again = erase(&client, addr, &token, "victim-r").await.json::<Value>().await.unwrap();
+    assert_eq!(again["rationale_scrubbed"], 0, "{again}");
+}

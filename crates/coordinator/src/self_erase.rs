@@ -24,7 +24,7 @@ pub const REFUSED_ADMIN: &str =
     "Accounts with administrator access cannot be erased this way. Ask another operator.";
 pub const REQUEST_PROMPT: &str = "Erase your account data? This permanently erases: your direct conversations (every message in them), \
 your linked services and secrets, your schedules and tasks, your usage records, and your account's email and password. \
-This keeps: messages you sent in group or shared conversations, audit records, and your username as a disabled account. \
+This keeps: messages you sent in group or shared conversations, audit records, the link between your channel identity and the disabled account, and your username as a disabled account. \
 Reply ERASE ME within 2 minutes to confirm.";
 pub const CONFIRM_EXPIRED: &str = "That confirmation expired. Send /forget-me again to start over.";
 pub const ERASING: &str =

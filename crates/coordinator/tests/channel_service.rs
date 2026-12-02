@@ -950,6 +950,105 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
     drop(tx);
 }
 
+/// Docs/specs/2026-12-02-v2-governance-docs-tests.md 1: an erased user's identity rows are KEPT (the tombstone needs them), so a later
+/// message from the channel identity resolves to the disabled account. On a `none` channel no conversation claim is made, so the turn is
+/// refused at admission with the anonymous text (`turn_error`, "not permitted: this identity has no access on this channel"): not the
+/// anonymous principal's turn, not a provisioned user, and not `identity_invalid` (that is the `oidc_jwt` answer). Pins a NEW and an
+/// EXISTING conversation.
+#[tokio::test]
+async fn an_erased_users_channel_identity_is_refused_not_anonymous_not_provisioned() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-erased", "cred").await;
+    let user = link_identity_with_grants(&pool, "chan-erased", "gone-native", &[]).await;
+    // Channel-level bucket: an anonymous fallback (the thing this test says does NOT happen) would otherwise fail on quota instead.
+    insert_channel_llm_turn_bucket(&pool, "chan-erased").await;
+
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello before erase".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End { stop_reason: "end_turn".to_string() },
+        ],
+        // Would be consumed (and shown) if the erased identity ever reached the model.
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("MODEL REACHED".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End { stop_reason: "end_turn".to_string() },
+        ],
+    ]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}")).await.unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg("chan-erased")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    async fn send_and_end(
+        tx: &mpsc::Sender<ChannelMsg>,
+        stream: &mut tonic::Streaming<CoordinatorMsg>,
+        conversation_ref: &str,
+        key: &str,
+    ) -> OutboundEnd {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Inbound(Inbound {
+                conversation_ref: conversation_ref.to_string(),
+                native_identity: "gone-native".to_string(),
+                text: "hi again".to_string(),
+                attachments: vec![],
+                reply_to: String::new(),
+                idempotency_key: key.to_string(),
+                ts: 0,
+                signed_payload: vec![],
+                signed_request: None,
+                control: 0,
+                conversation_kind: 0,
+                attested_fingerprint: String::new(),
+                native_message_id: String::new(),
+                approval_id: String::new(),
+                arguments_sha256: String::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let msg = stream.message().await.expect("stream must not error").expect("stream must not end before OutboundEnd");
+                if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("an erased identity must get a terminal refusal, not silence")
+    }
+
+    // An existing conversation, created while the user was active.
+    let before = send_and_end(&tx, &mut inbound_stream, "conv-existing", "k0").await;
+    assert!(before.error.is_none(), "the active user's turn runs: {:?}", before.error);
+    assert_eq!(before.text, "hello before erase");
+
+    // Disable and erase (the tombstone: row kept, identity rows kept).
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(user).execute(&pool).await.unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&pool, user, kubeclaw_store::PrincipalId(user), "admin")
+        .await
+        .expect("erase the user");
+    let users_before: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user""#).fetch_one(&pool).await.unwrap();
+
+    for (conversation_ref, key) in [("conv-new", "k1"), ("conv-existing", "k2")] {
+        let end = send_and_end(&tx, &mut inbound_stream, conversation_ref, key).await;
+        let err = end.error.as_ref().unwrap_or_else(|| panic!("{conversation_ref}: an erased identity must be refused, got text {:?}", end.text));
+        assert_eq!(err.code, "turn_error", "{conversation_ref}");
+        assert_eq!(err.message, "not permitted: this identity has no access on this channel", "{conversation_ref}");
+        assert!(!end.text.contains("MODEL REACHED"), "{conversation_ref}: the model must not run");
+    }
+
+    let identities: i64 = sqlx::query_scalar("SELECT count(*) FROM identity WHERE user_id = $1").bind(user).fetch_one(&pool).await.unwrap();
+    assert_eq!(identities, 1, "the identity row is kept: it is what keeps the block");
+    let users_after: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user""#).fetch_one(&pool).await.unwrap();
+    assert_eq!(users_after, users_before, "no user row was provisioned for the erased identity");
+    let _ = registry;
+    drop(tx);
+}
+
 /// An `LlmProvider` that panics instead of answering -- the only way to
 /// exercise Task 10's `handle_inbound` panic-recovery fix without an
 /// actual bug in `run_turn`'s own call graph. `FakeLlm` (used by every

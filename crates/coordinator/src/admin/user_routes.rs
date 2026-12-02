@@ -476,6 +476,7 @@ pub async fn erase_user_route(
         native_identity_scrubbed = c.native_identity_scrubbed, schedules_removed = c.schedules_removed,
         tasks_scrubbed = c.tasks_scrubbed, role_bindings_removed = c.role_bindings_removed,
         task_groups_removed = c.task_groups_removed, conversation_members_removed = c.conversation_members_removed,
+        rationale_scrubbed = c.rationale_scrubbed,
         "admin user erase"
     );
     Ok(Json(serde_json::json!({
@@ -487,6 +488,7 @@ pub async fn erase_user_route(
         "secrets_removed": secrets_removed,
         "role_bindings_removed": c.role_bindings_removed,
         "conversation_members_removed": c.conversation_members_removed,
+        "rationale_scrubbed": c.rationale_scrubbed,
         // Managed volumes (V10): rows marked `erasing`, whose PVCs the sweep confirms gone; never counted as "erased something".
         "volumes_pending": c.volumes_pending.len(),
     })))

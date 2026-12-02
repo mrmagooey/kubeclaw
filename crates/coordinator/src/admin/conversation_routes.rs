@@ -139,7 +139,7 @@ pub async fn delete_conversation_route(
             }
             // The erased conversation's roster members lose their activity access now, not at the next keepalive.
             state.turns.activity().notify_roster_changed(c.conversation_id);
-            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, "admin conversation erase");
+            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, rationale_scrubbed = c.rationale_scrubbed, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)
         }
         None => Err(not_found()),
