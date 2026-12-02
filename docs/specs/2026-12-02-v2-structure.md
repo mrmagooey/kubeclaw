@@ -174,3 +174,17 @@ same files must pass with the same counts.
 - `EXEMPT` hides one 2179-line function (risk 449); the ceiling stops growth, not size.
 - Roughly 25 functions >= 200 lines stay, frozen at today's lengths.
 - The scan covers `crates/*/src`, not `reference/` or `e2e/`; the parser is a lexer-level scan, not `syn`, so exotic syntax (a `fn` in a macro invocation) is invisible.
+
+## 7. Achieved (as printed by the ratchet after T1-T4)
+
+| Function | Before | Target | Achieved |
+|---|---|---|---|
+| `run_turn_body` | 467 | <= 400 | 367 |
+| `run_turn_inner` | 278 | <= 210 | 195 |
+| `serve` | 265 | <= 200 | 184 |
+| `build_wiring` | 508 | <= 350 | 244 |
+
+Every target is met; no miss to record. The ratchet table lists 108 functions of 100+ lines; the baseline holds 33 entries; `kubeclaw-admin.rs::run`
+is exempt at its ceiling of 2179 (risk 449). The typed store error landed as one classifier (`classify_put_conflict`) applied to the error of
+`put_channel_instance` as a whole (an `anyhow` context carrying `PutInstanceConflict`, the original error kept as the source), not per statement, so
+the `ceiling_role` foreign key (also 23503) classifies as `UnknownChannelType` exactly as the route's bare SQLSTATE check did.
