@@ -1,0 +1,51 @@
+# Function-length baseline: production functions longer than 200 lines, as `<key> <len>`, sorted by key.
+#
+# What it is: the ratchet test `fn_length_ratchet` (crates/coordinator/src/fn_length_ratchet.rs, run by
+# `scripts/ci.sh test-coordinator-lib`) fails when any production fn in crates/*/src is longer than max(200, its entry here).
+# Length = lines from the `fn` keyword line to the closing brace, comments and blanks included.
+# Key = crates/<c>/src/<file>::Type::fn (impl and trait methods), ::fn (free fns), ::outer::inner (nested fns); a repeated key
+# gets #2, #3 in source order.
+#
+# Rules: this file only shrinks. An entry must equal the measured length; a fn that got shorter, fell to 200 or below, or is
+# gone must be lowered or removed ("shrink the baseline"). Update with
+#   FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet
+# which only lowers lengths and removes entries, and refuses if anything would grow or be added. Growth, a new entry, a rename
+# or a file move (it shows as one new plus one stale entry) and an earlier duplicate that renumbers the later #N ordinals need a
+# hand edit, with a `# reason:` line above the entry.
+# EXEMPT keys (see the constant in the test) never appear here.
+
+crates/broker/src/bin/kubeclaw-broker.rs::main 244
+crates/broker/src/dynamic.rs::handle 217
+crates/broker/src/proxy.rs::proxy_inner 370
+crates/broker/src/websocket.rs::handle_inner 382
+crates/coordinator/src/admin/channel_instance_routes.rs::put_channel_instance_route 202
+crates/coordinator/src/bin/kubeclaw-coordinator.rs::run_seed_e2e_fixture 201
+crates/coordinator/src/channel/inbound_prep.rs::prepare 261
+crates/coordinator/src/channel/mod.rs::handle_connection_body 332
+crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
+crates/coordinator/src/channel/mod.rs::verify_inbound 210
+crates/coordinator/src/config.rs::CoordinatorConfig::from_lookup 250
+crates/coordinator/src/gateway/error.rs::Reason::parts 219
+crates/coordinator/src/gateway/exchange.rs::run 239
+crates/coordinator/src/gateway/mcp.rs::tools_call 251
+crates/coordinator/src/jobs/exec_template.rs::validate 243
+crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 409
+crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
+crates/coordinator/src/schedule/mod.rs::prepare_fire 246
+crates/coordinator/src/server/serve.rs::serve 265
+crates/coordinator/src/server/wiring.rs::build_wiring 508
+crates/coordinator/src/task/agent.rs::execute 208
+crates/coordinator/src/turn/agent/api.rs::TurnAgentLauncher::start_locked 221
+crates/coordinator/src/turn/agent/mod.rs::admit_core 214
+crates/coordinator/src/turn/agent/run.rs::drive 256
+crates/coordinator/src/turn/body.rs::run_turn_body 467
+crates/coordinator/src/turn/hooks.rs::run_phase_in 409
+crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
+crates/coordinator/src/turn/mod.rs::approval_gate 345
+crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 428
+crates/coordinator/src/turn/mod.rs::run_turn_inner 278
+crates/coordinator/src/turn/tools.rs::visible_capability_tools 214
+crates/coordinator/src/turn/warm.rs::dispatch 206
+crates/store/src/conversation.rs::erase_attempt 390
+crates/store/src/fixture.rs::seed_e2e_fixture 212
+crates/store/src/principal_erase.rs::erase_principal_rows_once 220

@@ -145,4 +145,7 @@ mod tests {
 pub(crate) mod source_scan;
 
 #[cfg(test)]
+mod fn_length_ratchet;
+
+#[cfg(test)]
 mod sql_boundary_tests;
