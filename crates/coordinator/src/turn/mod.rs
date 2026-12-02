@@ -2312,6 +2312,7 @@ async fn dispatch_tool_call(
                 tool_use_id,
                 rich,
                 llm: deps.llm.as_ref(),
+                model: &deps.model,
                 window,
             };
             match b.call_with_media(ctx, arguments, meta, &mut media).await {

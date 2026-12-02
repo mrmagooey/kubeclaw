@@ -173,7 +173,7 @@ pub(super) async fn run_turn_body(
     let tool_defs = request_tool_defs(deps, ctx, &visible, &ctxw);
 
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
-    let images_enabled = deps.llm.supports_images();
+    let images_enabled = deps.llm.supports_images_for(&deps.model);
     let mut turn_rich = seeded_rich.unwrap_or_default();
     turn_rich.prepend_links(hook_links);
     turn_rich.set_inbound_documents(inbound_documents);
@@ -707,7 +707,7 @@ async fn inject_task_followups(
             Some(_) => crate::task::delivery::Framing::Group { member_cap: crate::task::member_cap(n) },
             None => crate::task::delivery::Framing::Single,
         };
-        let images_enabled = deps.llm.supports_images();
+        let images_enabled = deps.llm.supports_images_for(&deps.model);
         // ONE rich state for the whole turn; each member is loaded, guarded and framed, then DROPPED before the next (peak raw
         // memory: one member).
         let mut state = rich::TurnRichState::default();
@@ -829,7 +829,7 @@ async fn run_attachment_hooks(
         // G5a follow-up: per document. A covered document stays text; an uncovered one the provider can read goes to the
         // model natively; any other refuses the whole message. Then the native budget (5.2). All before the user row.
         let native =
-            native_document_indices(owned_blobs, &records, |m| deps.llm.supports_document(m))?;
+            native_document_indices(owned_blobs, &records, |m| deps.llm.supports_document_for(&deps.model, m))?;
         let sizes: Vec<(&str, u64)> = native
             .iter()
             .map(|&i| {

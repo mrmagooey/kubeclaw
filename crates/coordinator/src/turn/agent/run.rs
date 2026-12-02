@@ -403,7 +403,7 @@ async fn run_inner(
     let approvals = approval::TurnApprovals::default();
     let guard_authz = hooks::GuardAuthz::default();
     let mut rich = rich::TurnRichState::default();
-    let images_enabled = deps.llm.supports_images();
+    let images_enabled = deps.llm.supports_images_for(run_model(deps, adm));
     let ended = tokio::time::timeout_at(deadline, drive(deps, inner, &visible, adm, &trail, &approvals, &guard_authz, &mut rich, &mut state, shared, images_enabled, bg, deadline, tap)).await;
     let (status, text) = match ended {
         Ok(done) => done,
@@ -504,6 +504,11 @@ fn prompt_and_estimate(state: &RunState, rich: &rich::TurnRichState, window: u32
     (rendered, estimate)
 }
 
+/// The model a run calls: its profile's, else the deployment model. Capability questions go to the provider that answers it.
+fn run_model<'a>(deps: &'a TurnDeps, adm: &'a AgentAdmission) -> &'a str {
+    adm.profile.model.as_deref().unwrap_or(&deps.model)
+}
+
 /// A2/A3: the run's first user row and the media loaded for it. Without attachments it is the bare task string. Otherwise a text block
 /// with the task followed by one `kubeclaw_attachment` reference per passed attachment (the parent's user-row shape). Bytes are loaded
 /// NOW, lazily and in argument order, under the run's one model-media counter (`rich`): an image (`image/*`, inline size) when the model
@@ -534,7 +539,7 @@ async fn task_row(deps: &TurnDeps, inner: &TurnContext, adm: &AgentAdmission, wi
         let kind_ok = if is_image {
             images
         } else {
-            is_document && deps.llm.supports_document(&blob.mime) && {
+            is_document && deps.llm.supports_document_for(run_model(deps, adm), &blob.mime) && {
                 let mut all: Vec<(&str, u64)> = docs.iter().map(|(m, s)| (m.as_str(), *s)).collect();
                 all.push((blob.mime.as_str(), size as u64));
                 context::native_documents_fit(window, &all)
