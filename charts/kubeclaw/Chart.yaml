@@ -1,0 +1,7 @@
+apiVersion: v2
+name: kubeclaw
+description: The kubeclaw base install (coordinator, broker, Postgres, the two DNS resolvers and their network policies), generated from deploy/overlays/production.
+type: application
+version: "0.1.0"
+appVersion: "0.1.0"
+kubeVersion: ">=1.27.0-0"

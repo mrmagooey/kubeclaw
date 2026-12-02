@@ -1611,7 +1611,7 @@ it when you move to a newer tag, and read the diff and `CHANGELOG.md`.
 
 **Compatibility (the policy for tagged releases).** One tag `vX.Y.Z` is the version of every published artifact: `kubeclaw-proto` (the
 channel protocol and the JSON Schemas), the two SDK crates (`kubeclaw-capability-sdk`, `kubeclaw-channel-sdk`) and the two conformance
-harnesses. Nothing is published to crates.io: consume a tag with `git = ..., tag = "vX.Y.Z"`. While the version is `0.x`, an additive change
+harnesses. The same tag also names the three core images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`) and the Helm chart `charts/kubeclaw`, which an operator deploys rather than depends on. Nothing is published to crates.io: consume a tag with `git = ..., tag = "vX.Y.Z"`. While the version is `0.x`, an additive change
 ships as a patch release (`0.1.y`); anything that breaks an existing consumer bumps the minor and is listed under "Changed" in
 `CHANGELOG.md`. What "breaking" means depends on the artifact. **Wire protocol** (`channel.proto`, `Register.features`): a removed or
 renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the previous release's checks. **SDK crates**:

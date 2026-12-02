@@ -315,12 +315,12 @@ done
 # ---- 8. the bootstrap pod ----
 # One-shot pod of the operator image: seeds the admin, registers the channel, user and binding. The overrides JSON replaces the pod
 # spec that `kubectl run` generates, so it states the security context and resources itself. It holds NO secret: DATABASE_URL is
-# a secretKeyRef, and the admin password arrives on STDIN from the 0600 file.
+# a secretKeyRef, and the admin password arrives on STDIN from the 0600 file. The image has no entrypoint, so the override names the script.
 OVERRIDES="$(cat <<JSON
 {"apiVersion":"v1","spec":{
  "restartPolicy":"Never","automountServiceAccountToken":false,
  "securityContext":{"runAsNonRoot":true,"runAsUser":65532,"runAsGroup":65532,"seccompProfile":{"type":"RuntimeDefault"}},
- "containers":[{"name":"qs-bootstrap","image":"$IMG_OPERATOR","imagePullPolicy":"IfNotPresent","stdin":true,"stdinOnce":true,
+ "containers":[{"name":"qs-bootstrap","image":"$IMG_OPERATOR","imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/quickstart-bootstrap.sh"],"stdin":true,"stdinOnce":true,
   "env":[{"name":"DATABASE_URL","valueFrom":{"secretKeyRef":{"name":"postgres-credentials","key":"database-url"}}},
          {"name":"KUBECLAW_ADMIN_URL","value":"http://coordinator:9002"},{"name":"TMPDIR","value":"/tmp"}],
   "securityContext":{"allowPrivilegeEscalation":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]}},

@@ -767,6 +767,7 @@ async fn a_start_is_idempotent_over_http_and_a_deleted_run_burns_its_key() {
 
 #[tokio::test]
 async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     sqlx::query("INSERT INTO agent_profile (name, description, system_prompt, tools) VALUES ('other', 'd', 's', '[\"*\"]')").execute(&w.pool).await.unwrap();
     sqlx::query("INSERT INTO role_permission (role_id, verb, resource) SELECT id, 'invoke', 'agent:other' FROM role WHERE name LIKE 'api-runner-%'").execute(&w.pool).await.unwrap();
@@ -912,6 +913,7 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
 
 #[tokio::test]
 async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![text("x")]).await;
     let id = ann_starts(&w, "mine", None).await;
     let missing = Uuid::new_v4();
@@ -1033,6 +1035,7 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
 
 #[tokio::test]
 async fn a_long_poll_returns_at_completion_and_otherwise_after_wait() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![text("late report")]).await;
     let id = ann_starts(&w, "t", None).await;
     // Still pending: the poll runs out its wait and answers the object as it is (a normal 200).
@@ -1108,6 +1111,7 @@ async fn a_long_poll_returns_at_completion_and_otherwise_after_wait() {
 
 #[tokio::test]
 async fn wait_outside_0_to_25_is_a_400_naming_wait() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     let id = ann_starts(&w, "t", None).await;
     for bad in ["26", "-1", "abc", "1.5", "", "+3"] {
@@ -1158,6 +1162,7 @@ async fn wait_outside_0_to_25_is_a_400_naming_wait() {
 
 #[tokio::test]
 async fn the_waiter_permits_cap_per_user_and_per_process_and_come_after_the_terminal_check() {
+    let _s = SERIAL.lock().await;
     let waiters = AgentRunWaiters::with_caps(2, 1);
     let held = waiters.clone();
     let w = world_full(
@@ -1262,6 +1267,7 @@ async fn the_waiter_permits_cap_per_user_and_per_process_and_come_after_the_term
 
 #[tokio::test]
 async fn the_process_cap_is_shared_between_users() {
+    let _s = SERIAL.lock().await;
     let waiters = AgentRunWaiters::with_caps(1, 4);
     let held = waiters.clone();
     let w = world_full(vec![], FULL, true, true, move |mut s| {
@@ -1328,6 +1334,7 @@ async fn the_process_cap_is_shared_between_users() {
 
 #[tokio::test]
 async fn cancel_of_a_pending_run_is_202_audited_and_a_repeat_is_200() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     let id = ann_starts(&w, "t", None).await;
     let r = send(
@@ -1382,6 +1389,7 @@ async fn cancel_of_a_pending_run_is_202_audited_and_a_repeat_is_200() {
 
 #[tokio::test]
 async fn cancel_of_a_running_run_stops_it() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![None]).await;
     let id = ann_starts(&w, "t", None).await;
     let deps = w.deps.clone();
@@ -1426,6 +1434,7 @@ async fn cancel_of_a_running_run_stops_it() {
 
 #[tokio::test]
 async fn a_run_parked_on_an_approval_shows_its_id_cancels_and_a_decision_finishes_a_twin() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![
         tool_call("g", "reg_gated"),
         tool_call("g2", "reg_gated"),
@@ -1543,6 +1552,7 @@ async fn ann_key(w: &W, name: &str, approvals: bool) -> String {
 
 #[tokio::test]
 async fn a_waiting_runs_approval_is_decided_with_an_approvals_flagged_api_key() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![
         tool_call("g", "reg_gated"),
         text("finished after approval"),
@@ -1756,6 +1766,7 @@ async fn delete_needs_a_terminal_run_erases_it_and_audits() {
 
 #[tokio::test]
 async fn a_cancelled_run_can_be_deleted_once_it_has_ended() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     let id = ann_starts(&w, "t", None).await;
     send(
@@ -1789,6 +1800,7 @@ async fn a_cancelled_run_can_be_deleted_once_it_has_ended() {
 
 #[tokio::test]
 async fn auth_matrix_session_keys_no_credential_and_a_disabled_api() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     // A session works (twin of every refusal below); a regular key and an approvals key both work too.
     assert_eq!(
@@ -1868,6 +1880,7 @@ async fn auth_matrix_session_keys_no_credential_and_a_disabled_api() {
 
 #[tokio::test]
 async fn a_disabled_api_is_a_404_after_authentication_on_every_route() {
+    let _s = SERIAL.lock().await;
     let w = world_full(vec![], FULL, false, true, |s| s).await;
     let id = Uuid::new_v4();
     let routes = [
@@ -2079,6 +2092,7 @@ async fn a_missing_system_instance_is_a_503_from_the_starter_and_the_per_user_ca
 
 #[tokio::test]
 async fn the_routes_set_no_store_on_errors_too() {
+    let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     let r = send(
         &w,

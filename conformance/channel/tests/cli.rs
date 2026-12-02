@@ -78,16 +78,22 @@ async fn a_conformant_adapter_exits_zero_through_the_cli_with_the_size_check_not
         .spawn()
         .expect("spawn adapter");
     let mut out = BufReader::new(adapter.stdout.take().unwrap()).lines();
-    let line = tokio::time::timeout(Duration::from_secs(10), out.next_line())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let http = line
-        .strip_prefix("KUBECLAW_HTTP_BOUND=")
-        .unwrap()
-        .trim()
-        .to_string();
+    // The adapter's tracing output also goes to stdout, and under load a log line from its coordinator
+    // link can come before the bound-address line: skip lines until the announcement.
+    let http = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let line = out
+                .next_line()
+                .await
+                .unwrap()
+                .expect("adapter stdout closed before KUBECLAW_HTTP_BOUND");
+            if let Some(addr) = line.strip_prefix("KUBECLAW_HTTP_BOUND=") {
+                break addr.trim().to_string();
+            }
+        }
+    })
+    .await
+    .expect("adapter printed no KUBECLAW_HTTP_BOUND line within 10s");
 
     // Do what the CLI's ACTION lines ask, like the person it is written for.
     let client = reqwest::Client::new();

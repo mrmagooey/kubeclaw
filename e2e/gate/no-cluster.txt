@@ -77,3 +77,5 @@ docs_governance
 docs_support_selftest
 # quickstart: #[ignore] and env-gated (KUBECLAW_E2E_QUICKSTART=1); the gate never runs it (0 tests). Run by hand: cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture
 quickstart
+# chart_install: #[ignore] and env-gated (KUBECLAW_E2E_CHART=1); the gate never runs it (0 tests). Run by hand: cd e2e && KUBECLAW_E2E_CHART=1 cargo test --test chart_install -- --ignored --nocapture
+chart_install

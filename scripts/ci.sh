@@ -11,7 +11,8 @@
 #                                             job runs (one cargo invocation);
 #                                             `test-coordinator-it --plan <n>` prints "<shard><TAB><stem>" for every shard
 #   scripts/ci.sh docs                        the doc tests: coordinator docs_*, the e2e cluster-free set (needs kubectl on
-#                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh
+#                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh,
+#                                             quickstart_test.sh and chart_test.sh (needs helm and PyYAML: scripts/install-helm.sh)
 #   scripts/ci.sh backup-scripts              scripts/tests/postgres_backup_test.sh with REQUIRE_DOCKER=1 (needs Docker)
 #   scripts/ci.sh packaging                   scripts/check-packaging.sh: `cargo package` of every publishable crate (needs network and jq)
 #
@@ -354,6 +355,14 @@ job_docs() {
     echo "ci.sh docs: kubectl is not on PATH. The e2e render tests run \`kubectl kustomize\` (no cluster needed, but the binary is)." >&2
     exit 1
   }
+  command -v helm >/dev/null 2>&1 || {
+    echo "ci.sh docs: helm is not on PATH. scripts/tests/chart_test.sh renders the chart (install the pinned version: scripts/install-helm.sh ~/.local/bin)." >&2
+    exit 1
+  }
+  python3 -I -c 'import yaml' >/dev/null 2>&1 || {
+    echo "ci.sh docs: python3 has no PyYAML. scripts/tests/chart_test.sh compares object sets with it (apt-get install python3-yaml)." >&2
+    exit 1
+  }
   local flags=() s
   while IFS= read -r s; do flags+=(--test "$s"); done < <(docs_it_stems)
   [ "${#flags[@]}" -gt 0 ] || { echo "ci.sh docs: no $IT_DIR/docs_*.rs found" >&2; exit 1; }
@@ -371,6 +380,7 @@ job_docs() {
   run scripts/tests/release_test.sh
   run scripts/tests/ci_test.sh
   run scripts/tests/quickstart_test.sh
+  run env KUBECLAW_REQUIRE_HELM=1 scripts/tests/chart_test.sh
 }
 
 job_backup_scripts() {

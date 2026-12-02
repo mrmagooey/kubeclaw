@@ -1,0 +1,12 @@
+apiVersion: v1
+data:
+  catalog.json: |
+    {
+      "entries": [
+        { "id": "gw", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003 }
+      ]
+    }
+kind: ConfigMap
+metadata:
+  name: broker-catalog
+  namespace: kubeclaw
