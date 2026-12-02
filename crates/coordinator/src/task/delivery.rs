@@ -580,7 +580,9 @@ async fn store_api_run_preview(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result
     if text.is_empty() {
         return Ok(());
     }
-    super::store_result::set_preview_prefiltered(&deps.pool, run.id, None, &text).await?;
+    // The task's report went through the output rules when it was stored, so no second scan; the write itself is conditional on an
+    // empty preview in ONE statement.
+    super::store_result::set_preview_prefiltered_if_empty(&deps.pool, run.id, &text).await?;
     Ok(())
 }
 

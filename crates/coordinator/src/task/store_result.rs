@@ -218,3 +218,9 @@ pub async fn set_preview(
 pub(crate) async fn set_preview_prefiltered(pool: &PgPool, run: Uuid, owner: Option<(Uuid, i32)>, text: &str) -> anyhow::Result<bool> {
     kubeclaw_store::agent_run::set_result_preview(pool, run, owner, text).await
 }
+
+/// As [`set_preview_prefiltered`], written only while the run has no preview (one statement): the API run's preview from its task's
+/// stored, already filtered report.
+pub(crate) async fn set_preview_prefiltered_if_empty(pool: &PgPool, run: Uuid, text: &str) -> anyhow::Result<bool> {
+    kubeclaw_store::agent_run::set_result_preview_if_empty(pool, run, text).await
+}

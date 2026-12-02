@@ -248,7 +248,7 @@ impl TurnAgentLauncher {
         // From here to the `agent_run` insert the principal's starts are serialized by a session advisory lock on a dedicated connection: the
         // API cap count, the headroom read, the same-key race and the conversation cleanup are exact against another API start of the
         // same user. The wait is bounded; a start that cannot get the lock in time is the 409 a lost same-key race already answers.
-        let Some(lock) = agent_run::lock_api_start(&deps.pool, principal.0, START_LOCK_WAIT).await? else {
+        let Some(lock) = agent_run::lock_api_start(&deps.pool, &self.start_gate, principal.0, START_LOCK_WAIT).await? else {
             return Ok(Refused(ApiRefusal::RequestInProgress));
         };
         let outcome = self.start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx).await;
@@ -526,32 +526,40 @@ impl ApiRunStarter for TurnAgentLauncher {
     async fn start(&self, request: ApiStartRequest) -> ApiStartOutcome {
         // The start runs detached: a client that disconnects drops THIS future, and must not interrupt a start between `create_task` and
         // the run insert. The spawned body always runs to its end (including the unlock); only its answer is lost.
-        let launcher = TurnAgentLauncher::new(self.deps.clone());
-        let started = tokio::spawn(async move { launcher.start_api(request).await }).await;
-        let outcome = match started {
-            Ok(Ok(outcome)) => outcome,
-            Ok(Err(error)) => {
-                tracing::error!(?error, "an API agent run failed to start");
-                ApiStartOutcome::Internal
-            }
+        // The outcome is counted and logged inside it too, so a client that disconnects cannot lose the count.
+        let launcher = TurnAgentLauncher { deps: self.deps.clone(), start_gate: self.start_gate.clone() };
+        let started = tokio::spawn(async move {
+            let outcome = match launcher.start_api(request).await {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    tracing::error!(?error, "an API agent run failed to start");
+                    ApiStartOutcome::Internal
+                }
+            };
+            record_outcome(&outcome);
+            outcome
+        })
+        .await;
+        match started {
+            Ok(outcome) => outcome,
             Err(error) => {
+                // The task panicked or was cancelled: nothing counted it.
                 tracing::error!(?error, "an API agent run start task did not finish");
+                run_metrics::record_api("error");
                 ApiStartOutcome::Internal
             }
-        };
-        let label = outcome_label(&outcome);
-        run_metrics::record_api(label);
-        match &outcome {
-            ApiStartOutcome::Started(run) | ApiStartOutcome::Replayed(run) => {
-                tracing::info!(run = %run.row.id, outcome = label, "agent run API start")
-            }
-            _ => tracing::info!(
-                outcome = label,
-                channel_type = API_CHANNEL_TYPE,
-                "agent run API start refused or failed"
-            ),
         }
-        outcome
+    }
+}
+
+fn record_outcome(outcome: &ApiStartOutcome) {
+    let label = outcome_label(outcome);
+    run_metrics::record_api(label);
+    match outcome {
+        ApiStartOutcome::Started(run) | ApiStartOutcome::Replayed(run) => {
+            tracing::info!(run = %run.row.id, outcome = label, "agent run API start")
+        }
+        _ => tracing::info!(outcome = label, channel_type = API_CHANNEL_TYPE, "agent run API start refused or failed"),
     }
 }
 

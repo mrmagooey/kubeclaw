@@ -84,11 +84,20 @@ pub fn run_budget(profile_timeout_seconds: i32, window: Duration) -> Duration {
 /// The production launcher: the foreground run engine over the shared `TurnDeps`.
 pub struct TurnAgentLauncher {
     pub(super) deps: Arc<TurnDeps>,
+    /// Caps the API starts that hold a start lock (each pins a pool connection): a quarter of the pool, at least one.
+    pub(super) start_gate: Arc<tokio::sync::Semaphore>,
 }
 
 impl TurnAgentLauncher {
     pub fn new(deps: Arc<TurnDeps>) -> Self {
-        TurnAgentLauncher { deps }
+        let permits = kubeclaw_store::agent_run::api_start_gate_permits(deps.pool.options().get_max_connections());
+        TurnAgentLauncher { deps, start_gate: Arc::new(tokio::sync::Semaphore::new(permits)) }
+    }
+
+    /// Replaces the start gate with one of `permits` (tests that want a small cap).
+    pub fn with_start_permits(mut self, permits: usize) -> Self {
+        self.start_gate = Arc::new(tokio::sync::Semaphore::new(permits));
+        self
     }
 
     async fn start_inner(&self, req: AgentRunRequest) -> anyhow::Result<AgentRunOutcome> {

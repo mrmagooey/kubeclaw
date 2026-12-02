@@ -2103,8 +2103,14 @@ impl std::error::Error for RunHttpError {}
 fn run_error_is_retryable(error: &anyhow::Error) -> bool {
     match error.downcast_ref::<RunHttpError>() {
         Some(e) => e.status == reqwest::StatusCode::TOO_MANY_REQUESTS || e.status.is_server_error(),
-        None => error.downcast_ref::<reqwest::Error>().is_some(),
+        None => error.downcast_ref::<reqwest::Error>().is_some_and(run_transport_error_is_retryable),
     }
+}
+
+/// Which transport failures are worth repeating: no connection, a timeout, or a request that went wrong in flight; not a malformed
+/// request (a builder error) or a body that does not decode.
+fn run_transport_error_is_retryable(error: &reqwest::Error) -> bool {
+    !error.is_builder() && (error.is_connect() || error.is_timeout() || error.is_request())
 }
 
 /// How many times `run wait` repeats one failed poll, and the pause before repeat `attempt` (0-based): 500 ms doubling to 5 s.
@@ -2113,18 +2119,24 @@ fn run_retry_pause(attempt: u32) -> std::time::Duration {
     std::time::Duration::from_millis((500u64 << attempt.min(4)).min(5_000))
 }
 
+/// Whether waiting out the pause before retry `attempt` would pass `deadline`.
+fn run_retry_past(deadline: Option<std::time::Instant>, attempt: u32) -> bool {
+    deadline.is_some_and(|d| std::time::Instant::now() + run_retry_pause(attempt) >= d)
+}
+
 /// A GET of a run that repeats a retryable failure (429, 5xx, transport) up to [`RUN_RETRIES`] times with a short backoff; any other
-/// error, or the last one, is returned.
+/// error, or the last one, is returned. A retry never starts or sleeps past `deadline` (the overall `--timeout` of `run wait`).
 async fn run_get_retrying(
     client: &reqwest::Client,
     url: reqwest::Url,
     token: &str,
+    deadline: Option<std::time::Instant>,
 ) -> anyhow::Result<serde_json::Value> {
     let mut attempt = 0;
     loop {
         match run_request(client, reqwest::Method::GET, url.clone(), token, None, None).await {
             Ok((_, view)) => return Ok(view),
-            Err(error) if attempt < RUN_RETRIES && run_error_is_retryable(&error) => {
+            Err(error) if attempt < RUN_RETRIES && run_error_is_retryable(&error) && !run_retry_past(deadline, attempt) => {
                 eprintln!("run: {error:#}; retrying");
                 tokio::time::sleep(run_retry_pause(attempt)).await;
                 attempt += 1;
@@ -4269,7 +4281,7 @@ async fn run() -> anyhow::Result<()> {
                     // The run exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting, so a failed wait does not
                     // lose it.
                     eprintln!("{}", render_manifest_json(&view));
-                    view = run_get_retrying(&client, run_get_url(&cli.url, &id, wait)?, &token)
+                    view = run_get_retrying(&client, run_get_url(&cli.url, &id, wait)?, &token, None)
                         .await
                         .with_context(|| format!("waiting for run {id} (it was started; use `run get {id}`)"))?;
                 }
@@ -4303,15 +4315,16 @@ async fn run() -> anyhow::Result<()> {
             }
             RunAction::Wait { id, timeout, token: TokenArg { token } } => {
                 let started = std::time::Instant::now();
+                let deadline = timeout.map(|t| started + std::time::Duration::from_secs(t));
                 let view = loop {
                     let remaining = timeout.map(|t| t.saturating_sub(started.elapsed().as_secs()));
                     let Some(step) = run_wait_step(remaining) else {
                         // Out of time: the run as it is now.
                         let url = run_get_url(&cli.url, &id, 0)?;
-                        break run_get_retrying(&client, url, &token).await?;
+                        break run_get_retrying(&client, url, &token, deadline).await?;
                     };
                     let url = run_get_url(&cli.url, &id, step)?;
-                    let view = run_get_retrying(&client, url, &token).await?;
+                    let view = run_get_retrying(&client, url, &token, deadline).await?;
                     if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
                         break view;
                     }
@@ -7594,6 +7607,25 @@ mod tests {
         }
         assert!(!run_error_is_retryable(&anyhow::anyhow!("a parse error")));
         assert_eq!(http(429).to_string(), "m", "the message is the server's");
+    }
+
+    #[test]
+    fn run_retry_stops_at_the_overall_deadline() {
+        let now = std::time::Instant::now();
+        assert!(!run_retry_past(None, 7));
+        assert!(!run_retry_past(Some(now + std::time::Duration::from_secs(60)), 0));
+        assert!(run_retry_past(Some(now + std::time::Duration::from_millis(100)), 0), "the 500 ms pause would pass it");
+        assert!(run_retry_past(Some(now), 0));
+    }
+
+    #[tokio::test]
+    async fn run_transport_errors_retry_connect_but_not_builder_errors() {
+        // A refused connection is retryable; an invalid method/URL builder error is not.
+        let client = reqwest::Client::new();
+        let refused = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert!(run_transport_error_is_retryable(&refused), "{refused}");
+        let builder = client.get("http://127.0.0.1:1/").header("bad\nname", "v").send().await.unwrap_err();
+        assert!(builder.is_builder() && !run_transport_error_is_retryable(&builder), "{builder}");
     }
 
     #[test]

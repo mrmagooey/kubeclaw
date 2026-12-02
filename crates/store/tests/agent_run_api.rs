@@ -637,25 +637,27 @@ async fn ensure_api_channel_leaves_operator_rows_alone() {
 async fn the_api_start_lock_is_per_principal_bounded_and_released_by_unlock_or_drop() {
     let w = world().await;
     let wait = Duration::from_millis(150);
-    let held = agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().expect("free");
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, wait).await.unwrap().expect("free");
     // The same principal waits out `wait` and gets nothing; another principal is not blocked.
     let began = std::time::Instant::now();
-    assert!(agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().is_none());
+    assert!(agent_run::lock_api_start(&w.pool, &gate, w.alice, wait).await.unwrap().is_none());
     assert!(began.elapsed() >= wait);
-    let bobs = agent_run::lock_api_start(&w.pool, w.bob, wait).await.unwrap().expect("another principal's lock is separate");
+    let bobs = agent_run::lock_api_start(&w.pool, &gate, w.bob, wait).await.unwrap().expect("another principal's lock is separate");
     bobs.unlock().await;
     // `unlock` frees it, and the connection went back to the pool unlocked.
     held.unlock().await;
-    let again = agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().expect("freed by unlock");
+    let again = agent_run::lock_api_start(&w.pool, &gate, w.alice, wait).await.unwrap().expect("freed by unlock");
     // Dropped without unlock: the connection is closed, which releases the lock (it never returns to the pool holding it).
     drop(again);
-    let after_drop = agent_run::lock_api_start(&w.pool, w.alice, Duration::from_secs(5)).await.unwrap().expect("freed by drop");
+    let after_drop = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(5)).await.unwrap().expect("freed by drop");
     after_drop.unlock().await;
     // A waiter acquires the lock as soon as the holder lets go.
-    let held = agent_run::lock_api_start(&w.pool, w.alice, wait).await.unwrap().unwrap();
+    let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, wait).await.unwrap().unwrap();
     let pool = w.pool.clone();
+    let gate2 = gate.clone();
     let alice = w.alice;
-    let waiter = tokio::spawn(async move { agent_run::lock_api_start(&pool, alice, Duration::from_secs(10)).await.unwrap().is_some() });
+    let waiter = tokio::spawn(async move { agent_run::lock_api_start(&pool, &gate2, alice, Duration::from_secs(10)).await.unwrap().is_some() });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiter.is_finished());
     held.unlock().await;
@@ -723,4 +725,30 @@ async fn a_fresh_api_run_view_matches_the_row_read_back() {
     );
     assert_eq!((a.approval_reachable, &a.started_by, &a.profile_snapshot, &a.effective_tools, &a.model), (b.approval_reachable, &b.started_by, &b.profile_snapshot, &b.effective_tools, &b.model));
     assert_eq!(fresh.deadline_at, read.deadline_at);
+}
+
+#[tokio::test]
+async fn the_start_gate_bounds_holders_and_the_wait_covers_the_permit() {
+    let w = world().await;
+    assert_eq!((agent_run::api_start_gate_permits(2), agent_run::api_start_gate_permits(10), agent_run::api_start_gate_permits(40)), (1, 2, 10));
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(1)).await.unwrap().unwrap();
+    // Another principal (no advisory conflict) still waits for the permit, and gives up on time.
+    let began = std::time::Instant::now();
+    assert!(agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(200)).await.unwrap().is_none());
+    assert!(began.elapsed() < Duration::from_secs(2));
+    held.unlock().await;
+    assert!(agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(200)).await.unwrap().is_some(), "the permit came back");
+}
+
+#[tokio::test]
+async fn set_result_preview_if_empty_never_overwrites() {
+    let w = world().await;
+    let run = api_run(&w, w.alice, "general").await;
+    assert!(!agent_run::set_result_preview_if_empty(&w.pool, run, "x").await.unwrap(), "a pending run is not written");
+    sqlx::query("UPDATE agent_run SET status = 'completed' WHERE id = $1").bind(run).execute(&w.pool).await.unwrap();
+    assert!(agent_run::set_result_preview_if_empty(&w.pool, run, "first").await.unwrap());
+    assert!(!agent_run::set_result_preview_if_empty(&w.pool, run, "second").await.unwrap());
+    let p: String = sqlx::query_scalar("SELECT result_preview FROM agent_run WHERE id = $1").bind(run).fetch_one(&w.pool).await.unwrap();
+    assert_eq!(p, "first");
 }

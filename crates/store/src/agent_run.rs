@@ -401,6 +401,22 @@ pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<(Uuid, i3
         > 0)
 }
 
+/// Writes the preview of an ended run only while it has none (one statement, so a concurrent preview is never overwritten). Same
+/// fencing as [`set_result_preview`] for the status; no owner form. Returns whether a row moved.
+pub async fn set_result_preview_if_empty(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+    let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
+    Ok(sqlx::query(
+        "UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND result_preview = '' \
+           AND status NOT IN ('pending', 'running', 'waiting')",
+    )
+    .bind(id)
+    .bind(preview)
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
 /// D4: a foreground run is admitted with an empty `task_text`; once its `on_tool_call` guards passed and the run starts, the task is
 /// stored here (guards cannot rewrite agent arguments, so a refused call never stores one). Only a `running` row owned by `owner` is
 /// touched (L5).
@@ -999,22 +1015,42 @@ fn api_start_lock_key(principal: Uuid) -> String {
 
 /// A session advisory lock on one principal's API starts, held on a dedicated pooled connection (a transaction lock cannot span the
 /// separate statements of a start). Release it with [`ApiStartLock::unlock`]; dropped without that, the connection is detached from
-/// the pool and closed, which makes the server release the lock (a lock must never go back into the pool with its connection).
+/// the pool and closed, which makes the server release the lock (a lock must never go back into the pool with its connection). It also
+/// holds one permit of the process-wide gate that caps how many starts pin a connection at once.
 pub struct ApiStartLock {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     key: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
-/// Takes the principal's API start lock, polling `pg_try_advisory_lock` for up to `wait`. `None` when it stayed held that long. A waiter
-/// returns its connection to the pool between polls, so many waiters cannot starve the holder (which needs connections to work).
-pub async fn lock_api_start(pool: &PgPool, principal: Uuid, wait: Duration) -> anyhow::Result<Option<ApiStartLock>> {
+/// The number of concurrent start-lock holders for a pool of `max_connections`: a quarter of it (at least 1), so the holders, which each
+/// pin a connection and need more for their own work, leave most of the pool to everything else.
+pub fn api_start_gate_permits(max_connections: u32) -> usize {
+    usize::try_from((max_connections / 4).max(1)).unwrap_or(1)
+}
+
+/// Takes the principal's API start lock within `wait` in total: first a permit of `gate` (bounding the connections holders pin), then
+/// `pg_try_advisory_lock` polled until the deadline. Every step (permit, connection, query) is bounded by what is left of `wait`.
+/// `None` when the time ran out at any of them. A waiter returns its connection to the pool between polls.
+pub async fn lock_api_start(
+    pool: &PgPool,
+    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    principal: Uuid,
+    wait: Duration,
+) -> anyhow::Result<Option<ApiStartLock>> {
     let key = api_start_lock_key(principal);
     let deadline = tokio::time::Instant::now() + wait;
+    let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await else {
+        return Ok(None);
+    };
     loop {
-        let mut conn = pool.acquire().await?;
+        let Ok(conn) = tokio::time::timeout_at(deadline, pool.acquire()).await else {
+            return Ok(None);
+        };
+        let mut conn = conn?;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))").bind(&key).fetch_one(&mut *conn).await?;
         if got {
-            return Ok(Some(ApiStartLock { conn: Some(conn), key }));
+            return Ok(Some(ApiStartLock { conn: Some(conn), key, _permit: permit }));
         }
         drop(conn);
         if tokio::time::Instant::now() >= deadline {

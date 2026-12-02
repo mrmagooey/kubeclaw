@@ -110,6 +110,13 @@ fn tool_call(id: &str, name: &str) -> Option<Vec<StreamEvent>> {
 
 // ------------------------------------------------------------------------------------------------ the world
 
+impl W {
+    /// A gate of its own: the test takes the lock by hand, outside the launcher's.
+    fn launcher_gate(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(1))
+    }
+}
+
 struct W {
     pool: PgPool,
     _g: kubeclaw_test_support::Guard,
@@ -700,7 +707,7 @@ async fn a_start_that_cannot_get_the_lock_in_time_is_request_in_progress_and_wri
     let _s = SERIAL.lock().await;
     let w = world(vec![]).await;
     // Another holder of this user's start lock (a slow start): the wait is bounded and the answer is the retryable 409.
-    let held = agent_run::lock_api_start(&w.pool, w.ann.0, Duration::from_secs(1)).await.unwrap().expect("the lock is free");
+    let held = agent_run::lock_api_start(&w.pool, &w.launcher_gate(), w.ann.0, Duration::from_secs(1)).await.unwrap().expect("the lock is free");
     // Another user's start is not blocked by it.
     let bob = insert_user(&w.pool, "bob").await;
     grant_api(&w.pool, bob, &ALL, Setup { ceiling: false, ..FULL }).await;
@@ -1066,4 +1073,24 @@ async fn the_metric_has_every_series_at_zero_in_the_exposition() {
     }
     assert_eq!(run_metrics::API_OUTCOMES.len(), 9);
     let _ = Value::Null;
+}
+
+#[tokio::test]
+async fn more_distinct_user_starts_than_gate_permits_all_finish_without_a_500() {
+    let _s = SERIAL.lock().await;
+    let mut w = world(vec![]).await;
+    w.launcher = Arc::new(TurnAgentLauncher::new(w.deps.clone()).with_start_permits(2));
+    let mut users = Vec::new();
+    for i in 0..12 {
+        let u = insert_user(&w.pool, &format!("u{i}")).await;
+        grant_api(&w.pool, u, &ALL, Setup { ceiling: false, ..FULL }).await;
+        users.push(u);
+    }
+    let began = std::time::Instant::now();
+    let outcomes = futures::future::join_all(users.iter().map(|u| w.launcher.start(req(*u, None, "t", false)))).await;
+    assert!(began.elapsed() < Duration::from_secs(20), "no pool stall: {:?}", began.elapsed());
+    for o in outcomes {
+        assert!(matches!(o, ApiStartOutcome::Started(_) | ApiStartOutcome::Refused(ApiRefusal::RequestInProgress)), "{o:?}");
+    }
+    assert_eq!(run_rows(&w.pool).await, count(&w.pool, "SELECT count(*) FROM task").await);
 }
