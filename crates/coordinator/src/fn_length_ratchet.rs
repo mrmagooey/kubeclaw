@@ -765,4 +765,14 @@ where
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+
+    /// EXEMPT is a reviewed exception list, not a second baseline: adding an entry or raising a ceiling must be a deliberate
+    /// edit of this test too (spec T7: exactly the CLI dispatch `run`, at its measured length).
+    #[test]
+    fn exempt_is_exactly_the_cli_dispatch_at_its_ceiling() {
+        assert_eq!(
+            EXEMPT,
+            &[("crates/coordinator/src/bin/kubeclaw-admin.rs::run", 2179)]
+        );
+    }
 }
