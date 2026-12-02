@@ -11,9 +11,9 @@
 //!   part of that call's site, not a site of its own;
 //! - an `as` alias in a `use sqlx..` path (`use sqlx::query as q;`), which would hide a call from the name match.
 //!
-//! Two further guards live here: the text after the shared test-module cut holds nothing but test items
-//! (`after_the_cut_there_are_only_test_items`), and the store's `fixture` module is referenced only by the coordinator
-//! binary (`store_fixture_is_only_used_by_the_coordinator_binary`).
+//! A further guard lives here: the store's `fixture` module is referenced only by the coordinator binary
+//! (`store_fixture_is_only_used_by_the_coordinator_binary`). The shared cut removes only the test module's own brace group, so
+//! production code placed after an inline test module is scanned like the rest.
 //!
 //! Deliberate remaining gaps: a literal that starts with SET/LOCK/TRUNCATE/CREATE or `--` and is passed to a non-sqlx
 //! helper is not detected (widening the verb list would hit ordinary prose). A call through `sqlx` itself is always seen.
@@ -101,7 +101,7 @@ fn sqlx_imports(toks: &[(Tok, usize)]) -> (BTreeSet<String>, Vec<usize>) {
 
 /// Every SQL site in the production code of `src` as (line, kind).
 fn sql_sites(src: &str) -> Vec<(usize, String)> {
-    let toks = lex(non_test_code(src));
+    let toks = lex(&non_test_code(src));
     let (imports, aliases) = sqlx_imports(&toks);
     let tok = |k: usize| toks.get(k).map(|t| &t.0);
     let punct = |k: usize, p: &str| tok(k) == Some(&Tok::Punct(p.into()));
@@ -229,116 +229,13 @@ fn production_sql_lives_in_the_store() {
     );
 }
 
-/// Whether the attribute starting at token `k` (a `#`) is `#[cfg(test)]`; returns (is_cfg_test, index after its `]`).
-fn attribute_at(toks: &[(Tok, usize)], k: usize) -> (bool, usize) {
-    let p = |i: usize, s: &str| toks.get(i).map(|t| &t.0) == Some(&Tok::Punct(s.into()));
-    let start = k + 1;
-    // Not an outer attribute (`#!` or a stray `#`): count it as a non-test item and keep scanning after it, so a
-    // malformed or inner attribute can never swallow the rest of the tail.
-    if !p(start, "[") {
-        return (false, k + 1);
-    }
-    let mut j = start;
-    let mut depth = 0;
-    while j < toks.len() {
-        if p(j, "[") {
-            depth += 1;
-        } else if p(j, "]") {
-            depth -= 1;
-            if depth == 0 {
-                break;
-            }
-        }
-        j += 1;
-    }
-    if j >= toks.len() {
-        // Unclosed `[`: treat as a non-test item rather than consuming the tail.
-        return (false, k + 1);
-    }
-    let body: Vec<&Tok> = toks[start..j].iter().map(|t| &t.0).collect();
-    let is_test = body
-        == [
-            &Tok::Punct("[".into()),
-            &Tok::Ident("cfg".into()),
-            &Tok::Punct("(".into()),
-            &Tok::Ident("test".into()),
-            &Tok::Punct(")".into()),
-        ];
-    (is_test, j + 1)
-}
-
-/// The lines of top-level items in `tail` (the text after the test-module cut) that are not `#[cfg(test)]`-attributed.
-/// Comments, strings and chars are skipped by `lex`; an item ends at a `;` or at the `}` closing its first `{`, with
-/// parentheses and brackets balanced.
-fn non_test_items_after_cut(tail: &str) -> Vec<usize> {
-    let toks = lex(tail);
-    let mut bad = Vec::new();
-    let mut k = 0;
-    while k < toks.len() {
-        let first_line = toks[k].1;
-        let mut is_test = false;
-        while k < toks.len() && toks[k].0 == Tok::Punct("#".into()) {
-            let (t, next) = attribute_at(&toks, k);
-            is_test |= t;
-            k = next;
-        }
-        let (mut brace, mut other) = (0i32, 0i32);
-        while k < toks.len() {
-            match &toks[k].0 {
-                Tok::Punct(p) if p == "{" => brace += 1,
-                Tok::Punct(p) if p == "(" || p == "[" => other += 1,
-                Tok::Punct(p) if p == ")" || p == "]" => other -= 1,
-                Tok::Punct(p) if p == "}" => {
-                    brace -= 1;
-                    if brace == 0 && other == 0 {
-                        k += 1;
-                        break;
-                    }
-                }
-                Tok::Punct(p) if p == ";" && brace == 0 && other == 0 => {
-                    k += 1;
-                    break;
-                }
-                _ => {}
-            }
-            k += 1;
-        }
-        if !is_test {
-            bad.push(first_line);
-        }
-    }
-    bad
-}
-
-/// The shared cut (`non_test_code`) drops everything after the first `#[cfg(test)] mod`. That is only sound when nothing
-/// but test items follows, so production code placed after the test module would escape every scanner.
-#[test]
-fn after_the_cut_there_are_only_test_items() {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut found = Vec::new();
-    for krate in ["coordinator", "policy"] {
-        for (rel, src) in production_sources(&crates.join(krate).join("src")) {
-            let cut = non_test_code(&src).len();
-            let line0 = src[..cut].matches('\n').count();
-            for l in non_test_items_after_cut(&src[cut..]) {
-                found.push(format!("{krate}/src/{rel}:{}", line0 + l));
-            }
-        }
-    }
-    assert!(
-        found.is_empty(),
-        "non-test items after the first `#[cfg(test)] mod` (the source scanners cut the file there, so they never see \
-         these): move them above the test module.\n{found:#?}"
-    );
-}
-
 /// The files (relative to `crates/`) allowed to reference the store's `fixture` module.
 const FIXTURE_USERS: &[&str] = &["coordinator/src/bin/kubeclaw-coordinator.rs"];
 
 /// The lines where the production part of `src` references the store's `fixture` module: `fixture::`,
 /// `kubeclaw_store::fixture`, or `fixture` inside a `use kubeclaw_store..` statement.
 fn fixture_references(src: &str) -> Vec<usize> {
-    let toks = lex(non_test_code(src));
+    let toks = lex(&non_test_code(src));
     let tok = |k: usize| toks.get(k).map(|t| &t.0);
     let mut lines = Vec::new();
     let mut from_store = false;
@@ -496,16 +393,9 @@ mod meta {
     }
 
     #[test]
-    fn after_cut_items_are_classified() {
-        assert!(non_test_items_after_cut("").is_empty());
-        let ok = "#[cfg(test)]\nmod tests { fn a() { let s = \"}\"; /* } */ } }\n// c\n#[cfg(test)]\nuse x::y;\n#[cfg(test)]\n#[allow(x)]\nfn g(a: [u8; 4]) { }\n";
-        assert!(non_test_items_after_cut(ok).is_empty());
-        let bad = "#[cfg(test)]\nmod tests { }\n\nfn prod() {}\n";
-        assert_eq!(non_test_items_after_cut(bad), [4]);
-        assert_eq!(non_test_items_after_cut("mod tests { }"), [1]);
-        // An inner or unclosed attribute never swallows the production code after it.
-        assert!(!non_test_items_after_cut("#![allow(x)]\nfn prod() {}\n").is_empty());
-        assert!(!non_test_items_after_cut("# fn prod() {}\n").is_empty());
+    fn production_sql_after_an_inline_test_module_is_seen() {
+        let src = "fn a() {}\n#[cfg(test)]\nmod tests { fn t() { sqlx::query(\"x\"); } }\nfn prod() { sqlx::query(\"y\"); }\n";
+        assert_eq!(sql_sites(src), [(4, "sqlx::query".to_string())]);
     }
 
     #[test]

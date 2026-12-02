@@ -3,51 +3,110 @@
 
 use std::path::Path;
 
-/// `src` up to the test module: the first `#[cfg(test)]` that is followed (after whitespace and further attributes) by `mod`.
-/// An item-level `#[cfg(test)]` (a method, a field) does not end the scanned code.
-pub(crate) fn non_test_code(src: &str) -> &str {
-    const MARK: &str = "#[cfg(test)]";
-    let mut from = 0;
-    while let Some(i) = src[from..].find(MARK) {
-        let at = from + i;
-        let mut rest = src[at + MARK.len()..].trim_start();
-        while rest.starts_with("#[") {
-            match rest.find(']') {
-                Some(e) => rest = rest[e + 1..].trim_start(),
-                None => break,
+/// `toks[i]` is the `#` of a `#[cfg(test)]` attribute that is followed (after further attributes and a visibility: `pub`,
+/// `pub(crate)`, `pub(super)`, `pub(in path)`) by `mod <name>`: the index after the name. An item-level `#[cfg(test)]` (a method, a
+/// field, a fn) gives `None`.
+fn cfg_test_mod(toks: &[Lexed], i: usize) -> Option<(usize, String)> {
+    let p = |k: usize, s: &str| matches!(toks.get(k), Some(t) if t.tok == Tok::Punct(s.into()));
+    let w = |k: usize, s: &str| matches!(toks.get(k), Some(t) if t.tok == Tok::Ident(s.into()));
+    if !(p(i, "#")
+        && p(i + 1, "[")
+        && w(i + 2, "cfg")
+        && p(i + 3, "(")
+        && w(i + 4, "test")
+        && p(i + 5, ")")
+        && p(i + 6, "]"))
+    {
+        return None;
+    }
+    let mut k = i + 7;
+    while p(k, "#") && p(k + 1, "[") {
+        let mut depth = 0i32;
+        k += 1;
+        while k < toks.len() {
+            if p(k, "[") {
+                depth += 1;
+            } else if p(k, "]") {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            k += 1;
+        }
+        k += 1;
+    }
+    if w(k, "pub") {
+        k += 1;
+        if p(k, "(") {
+            while k < toks.len() && !p(k, ")") {
+                k += 1;
+            }
+            k += 1;
+        }
+    }
+    if !w(k, "mod") {
+        return None;
+    }
+    match toks.get(k + 1) {
+        Some(Lexed {
+            tok: Tok::Ident(name),
+            ..
+        }) => Some((k + 2, name.clone())),
+        _ => None,
+    }
+}
+
+/// `src` without its inline test modules: each `#[cfg(test)] mod name { .. }` (attribute through the closing brace, found with the
+/// lexer, so a match inside a comment or string never counts) is replaced by its newlines, which keeps the line numbers of the
+/// code after it. Code after a test module stays. An item-level `#[cfg(test)]` (a method, a field) is kept, and so is an
+/// out-of-line `#[cfg(test)] mod tests;` (its file is dropped by `production_sources`).
+pub(crate) fn non_test_code(src: &str) -> String {
+    let toks = lex_full(src, false);
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < toks.len() {
+        if let Some((after_name, _)) = cfg_test_mod(&toks, i) {
+            if matches!(toks.get(after_name), Some(t) if t.tok == Tok::Punct("{".into())) {
+                let (mut depth, mut k) = (0i32, after_name);
+                let mut end = src.len();
+                while k < toks.len() {
+                    match &toks[k].tok {
+                        Tok::Punct(p) if p == "{" => depth += 1,
+                        Tok::Punct(p) if p == "}" => {
+                            depth -= 1;
+                            if depth == 0 {
+                                end = toks[k].end;
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    k += 1;
+                }
+                out.push_str(&src[copied..toks[i].start]);
+                out.extend(src[toks[i].start..end].chars().filter(|c| *c == '\n'));
+                copied = end;
+                i = k + 1;
+                continue;
             }
         }
-        if rest.starts_with("mod ") || rest.starts_with("pub mod ") {
-            return &src[..at];
-        }
-        from = at + MARK.len();
+        i += 1;
     }
-    src
+    out.push_str(&src[copied..]);
+    out
 }
 
 /// The names of the out-of-line test modules `src` declares (`#[cfg(test)] mod tests;`): their files are test code too.
 fn out_of_line_test_modules(src: &str) -> Vec<String> {
-    const MARK: &str = "#[cfg(test)]";
+    let toks = lex_full(src, false);
     let mut names = Vec::new();
-    for (at, _) in src.match_indices(MARK) {
-        let mut rest = src[at + MARK.len()..].trim_start();
-        while rest.starts_with("#[") {
-            match rest.find(']') {
-                Some(e) => rest = rest[e + 1..].trim_start(),
-                None => break,
+    for i in 0..toks.len() {
+        if let Some((after_name, name)) = cfg_test_mod(&toks, i) {
+            if matches!(toks.get(after_name), Some(t) if t.tok == Tok::Punct(";".into())) {
+                names.push(name);
             }
-        }
-        let rest = rest.strip_prefix("pub(crate) ").unwrap_or(rest);
-        let rest = rest.strip_prefix("pub ").unwrap_or(rest);
-        let Some(rest) = rest.strip_prefix("mod ") else {
-            continue;
-        };
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_alphanumeric() || *c == '_')
-            .collect();
-        if rest[name.len()..].trim_start().starts_with(';') {
-            names.push(name);
         }
     }
     names
@@ -107,16 +166,52 @@ pub(crate) enum Tok {
     Str(String),
 }
 
+fn lexed(tok: Tok, line: usize) -> Lexed {
+    Lexed {
+        tok,
+        line,
+        start: 0,
+        end: 0,
+    }
+}
+
+/// A token with its 1-based line and its byte range in the source.
+#[derive(Debug, Clone)]
+pub(crate) struct Lexed {
+    pub(crate) tok: Tok,
+    pub(crate) line: usize,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+}
+
 /// Lexes Rust source into tokens with their 1-based line: comments dropped, string contents kept (escapes undone
-/// loosely, a `\` line continuation removed).
+/// loosely, a `\` line continuation removed). A raw identifier (`r#impl`) lexes as the plain identifier (`impl`).
 pub(crate) fn lex(src: &str) -> Vec<(Tok, usize)> {
+    lex_full(src, false)
+        .into_iter()
+        .map(|t| (t.tok, t.line))
+        .collect()
+}
+
+/// Like `lex`, but a raw identifier keeps its `r#` prefix (`r#impl`), so a keyword match (`impl`, `fn`, `mod`, `trait`) skips it.
+pub(crate) fn lex_keeping_raw(src: &str) -> Vec<(Tok, usize)> {
+    lex_full(src, true)
+        .into_iter()
+        .map(|t| (t.tok, t.line))
+        .collect()
+}
+
+fn lex_full(src: &str, keep_raw: bool) -> Vec<Lexed> {
     let c: Vec<char> = src.chars().collect();
-    let mut out = Vec::new();
+    let mut byte_at: Vec<usize> = src.char_indices().map(|(b, _)| b).collect();
+    byte_at.push(src.len());
+    let mut out: Vec<Lexed> = Vec::new();
     let mut i = 0;
     let mut line = 1;
     let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
     while i < c.len() {
         let ch = c[i];
+        let (before, begin) = (out.len(), i);
         if ch == '\n' {
             line += 1;
             i += 1;
@@ -160,7 +255,7 @@ pub(crate) fn lex(src: &str) -> Vec<(Tok, usize)> {
                 s.push(c[i]);
                 i += 1;
             }
-            out.push((Tok::Str(s), start_line));
+            out.push(lexed(Tok::Str(s), start_line));
         } else if ch == '"' || (ch == 'b' && c.get(i + 1) == Some(&'"')) {
             let start_line = line;
             i += if ch == 'b' { 2 } else { 1 };
@@ -194,7 +289,7 @@ pub(crate) fn lex(src: &str) -> Vec<(Tok, usize)> {
                 i += 1;
             }
             i += 1;
-            out.push((Tok::Str(s), start_line));
+            out.push(lexed(Tok::Str(s), start_line));
         } else if ch == '\'' {
             // A char literal ('a', '\n', '"') or a lifetime ('a).
             if c.get(i + 1) == Some(&'\\') {
@@ -211,7 +306,7 @@ pub(crate) fn lex(src: &str) -> Vec<(Tok, usize)> {
                     i += 1;
                 }
             }
-            out.push((Tok::Punct("'".into()), line));
+            out.push(lexed(Tok::Punct("'".into()), line));
         } else if is_ident(ch) {
             let s = i;
             if ch == 'r' && c.get(i + 1) == Some(&'#') {
@@ -221,13 +316,22 @@ pub(crate) fn lex(src: &str) -> Vec<(Tok, usize)> {
                 i += 1;
             }
             let word: String = c[s..i].iter().collect();
-            out.push((Tok::Ident(word.trim_start_matches("r#").to_string()), line));
+            let word = if keep_raw {
+                word
+            } else {
+                word.trim_start_matches("r#").to_string()
+            };
+            out.push(lexed(Tok::Ident(word), line));
         } else if ch == ':' && c.get(i + 1) == Some(&':') {
-            out.push((Tok::Punct("::".into()), line));
+            out.push(lexed(Tok::Punct("::".into()), line));
             i += 2;
         } else {
-            out.push((Tok::Punct(ch.to_string()), line));
+            out.push(lexed(Tok::Punct(ch.to_string()), line));
             i += 1;
+        }
+        for t in &mut out[before..] {
+            t.start = byte_at[begin];
+            t.end = byte_at[i.min(c.len())];
         }
     }
     out
@@ -449,9 +553,11 @@ fn impl_self_type(toks: &[(Tok, usize)], i: usize, brace: usize) -> String {
 /// used as the key prefix. Keys: `path::Type::fn` for impl and trait methods (`path::Trait::fn` for default methods), `path::fn`
 /// for free functions, `path::outer::inner` for nested ones; a key that repeats gets `#2`, `#3` in source order. The span runs
 /// from the line of the `fn` keyword to the line of the closing brace (attributes and doc comments above are not counted).
-/// Bodiless signatures, `extern` blocks, fn-pointer types and `macro_rules!` bodies yield nothing.
-pub(crate) fn fn_lengths(path: &str, src: &str) -> Vec<FnLen> {
-    let toks = lex(src);
+/// Bodiless signatures, `extern` blocks, fn-pointer types and `macro_rules!` bodies yield nothing. A raw identifier (`r#impl`)
+/// is never a keyword. It fails loudly (an `Err` naming the file and line) instead of mismeasuring when the parse loses its
+/// footing: a `fn name(` / `fn name<` without a header end, a `}` with no open block, or a block still open at the end.
+pub(crate) fn fn_lengths(path: &str, src: &str) -> Result<Vec<FnLen>, String> {
+    let toks = lex_keeping_raw(src);
     let mut stack: Vec<Block> = Vec::new();
     let mut found: Vec<FnLen> = Vec::new();
     let mut i = 0;
@@ -475,7 +581,11 @@ pub(crate) fn fn_lengths(path: &str, src: &str) -> Vec<FnLen> {
                                 i = b + 1;
                             }
                             Some((s, false)) => i = s + 1,
-                            None => i += 1,
+                            None => {
+                                return Err(format!(
+                                    "{path}:{line}: `fn {name}` has no header end (no `{{` or `;` after its parameters): the function-length parser lost its footing"
+                                ))
+                            }
                         }
                         continue;
                     }
@@ -546,20 +656,30 @@ pub(crate) fn fn_lengths(path: &str, src: &str) -> Vec<FnLen> {
                 start: line,
             }),
             Tok::Punct(p) if p == "}" => {
-                if let Some(b) = stack.pop() {
-                    if b.kind == Kind::Fn {
-                        found.push(FnLen {
-                            key: format!("{path}::{}", b.qual),
-                            start: b.start,
-                            end: line,
-                            len: line - b.start + 1,
-                        });
-                    }
+                let Some(b) = stack.pop() else {
+                    return Err(format!(
+                        "{path}:{line}: `}}` closes no open block: the function-length parser lost its footing"
+                    ));
+                };
+                if b.kind == Kind::Fn {
+                    found.push(FnLen {
+                        key: format!("{path}::{}", b.qual),
+                        start: b.start,
+                        end: line,
+                        len: line - b.start + 1,
+                    });
                 }
             }
             _ => {}
         }
         i += 1;
+    }
+    if let Some(open) = stack.last() {
+        return Err(format!(
+            "{path}:{}: a block opened here is never closed ({} still open at the end of the file): the function-length parser lost its footing",
+            open.start,
+            stack.len()
+        ));
     }
     found.sort_by_key(|f| (f.start, f.end));
     let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -570,7 +690,7 @@ pub(crate) fn fn_lengths(path: &str, src: &str) -> Vec<FnLen> {
             f.key = format!("{}#{}", f.key, n);
         }
     }
-    found
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -585,11 +705,85 @@ mod tests {
         );
         assert_eq!(
             non_test_code("a #[cfg(test)]\n#[allow(dead_code)]\nmod t {}"),
-            "a "
+            "a \n\n"
         );
         assert_eq!(
             non_test_code("a #[cfg(test)] fn x() {} #[cfg(test)] mod t {}"),
             "a #[cfg(test)] fn x() {} "
+        );
+    }
+
+    #[test]
+    fn the_cut_takes_only_the_test_modules_own_brace_group() {
+        // Code after the module stays, nested braces and a `}` in a string or comment do not end the group early, and the
+        // line numbers of what follows are kept.
+        let src = "fn a() {}\n#[cfg(test)]\nmod tests {\n    fn t() { let s = \"}\"; /* } */ }\n    mod inner {}\n}\nfn after() {}\n";
+        assert_eq!(non_test_code(src), "fn a() {}\n\n\n\n\n\nfn after() {}\n");
+    }
+
+    #[test]
+    fn visibility_forms_of_the_test_module_are_cut() {
+        for vis in [
+            "",
+            "pub ",
+            "pub(crate) ",
+            "pub(super) ",
+            "pub(in crate::a) ",
+        ] {
+            let src = format!(
+                "fn a() {{}}\n#[cfg(test)]\n{vis}mod tests {{ fn t() {{}} }}\nfn b() {{}}\n"
+            );
+            assert_eq!(non_test_code(&src), "fn a() {}\n\n\nfn b() {}\n", "{vis:?}");
+        }
+        assert_eq!(
+            out_of_line_test_modules("#[cfg(test)]\npub(super) mod t;\n"),
+            vec!["t"]
+        );
+    }
+
+    #[test]
+    fn the_cut_ignores_cfg_test_in_comments_and_strings() {
+        let src = "// #[cfg(test)] mod x {\nfn a() { let s = \"#[cfg(test)] mod y {\"; }\n/* #[cfg(test)]\nmod z {} */\nfn b() {}\n";
+        assert_eq!(non_test_code(src), src);
+        assert!(out_of_line_test_modules("// #[cfg(test)]\n// mod t;\n").is_empty());
+    }
+
+    #[test]
+    fn a_raw_identifier_is_one_identifier_for_lex_and_never_a_keyword_for_the_parser() {
+        assert_eq!(lex("r#impl"), vec![(Tok::Ident("impl".into()), 1)]);
+        assert_eq!(
+            lex_keeping_raw("r#impl"),
+            vec![(Tok::Ident("r#impl".into()), 1)]
+        );
+        let src = "fn a() {\n    let r#impl = 1;\n    let r#fn = 2;\n    let r#mod = r#fn;\n    r#trait(r#impl);\n}\nfn b() {}\n";
+        let got = fn_lengths("p.rs", src).unwrap();
+        assert_eq!(
+            got.iter()
+                .map(|f| (f.key.as_str(), f.len))
+                .collect::<Vec<_>>(),
+            vec![("p.rs::a", 6), ("p.rs::b", 1)]
+        );
+    }
+
+    #[test]
+    fn the_parser_fails_loudly_naming_file_and_line() {
+        // A `fn name(` that never reaches a `{` or `;`.
+        let e = fn_lengths("p.rs", "fn ok() {}\nfn broken(a: u8\n").unwrap_err();
+        assert!(
+            e.starts_with("p.rs:2:") && e.contains("no header end"),
+            "{e}"
+        );
+        // A `}` that closes nothing.
+        let e = fn_lengths("p.rs", "fn a() {}\n\n}\n").unwrap_err();
+        assert!(
+            e.starts_with("p.rs:3:") && e.contains("closes no open block"),
+            "{e}"
+        );
+        // A block still open at the end: named by its opening line.
+        let e = fn_lengths("p.rs", "fn a() {}\nfn b() {\n    let x = 1;\n").unwrap_err();
+        assert!(
+            e.starts_with("p.rs:2:") && e.contains("never closed"),
+            "{e}"
         );
     }
 

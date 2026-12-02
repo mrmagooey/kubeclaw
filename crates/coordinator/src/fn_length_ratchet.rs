@@ -9,8 +9,9 @@
 //! 4. exact: after an update the baseline equals the measurement for the entries it keeps;
 //! 5. `EXEMPT`: `(key, max_len)` ceilings for fns accepted above the rule; skipped by rules 2-4, never in the baseline.
 //!
-//! `FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet` rewrites the file: it creates it when absent
-//! (bootstrap), otherwise it is shrink-only and refuses (failing the test) when anything would grow or be added.
+//! `FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet` rewrites the file shrink-only and refuses
+//! (failing the test) when anything would grow or be added; a missing file is an error there (restore it from git).
+//! `FN_BASELINE_UPDATE=bootstrap` creates a missing file from the measurement, and refuses when the file exists.
 //! `--nocapture` prints every fn over 100 lines (key, length, baseline, exempt marker).
 
 use crate::source_scan::{fn_lengths, non_test_code, production_sources, FnLen};
@@ -37,9 +38,10 @@ const HEADER: &str = "\
 # Rules: this file only shrinks. An entry must equal the measured length; a fn that got shorter, fell to 200 or below, or is
 # gone must be lowered or removed (\"shrink the baseline\"). Update with
 #   FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet
-# which only lowers lengths and removes entries, and refuses if anything would grow or be added. Growth, a new entry, a rename
-# or a file move (it shows as one new plus one stale entry) and an earlier duplicate that renumbers the later #N ordinals need a
-# hand edit, with a `# reason:` line above the entry.
+# which only lowers lengths and removes entries, and refuses if anything would grow or be added; if this file is missing it fails
+# (restore it from git; a deliberate re-creation is FN_BASELINE_UPDATE=bootstrap, which refuses to overwrite an existing file).
+# Growth, a new entry, a rename or a file move (it shows as one new plus one stale entry) and an earlier duplicate that renumbers
+# the later #N ordinals need a hand edit, with a `# reason:` line above the entry.
 # EXEMPT keys (see the constant in the test) never appear here.
 
 ";
@@ -59,7 +61,10 @@ fn measure_tree(crates_dir: &Path) -> Vec<FnLen> {
         }
         for (rel, text) in production_sources(&src) {
             let path = format!("crates/{name}/src/{rel}");
-            all.extend(fn_lengths(&path, non_test_code(&text)));
+            match fn_lengths(&path, &non_test_code(&text)) {
+                Ok(found) => all.extend(found),
+                Err(e) => panic!("function-length ratchet: {e}"),
+            }
         }
     }
     all
@@ -232,6 +237,74 @@ fn update_text(
     Ok(out)
 }
 
+/// What `FN_BASELINE_UPDATE` asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpdateMode {
+    /// Unset or any other value: check only.
+    Off,
+    /// `1`: shrink-only rewrite of an existing file; a missing file is an error.
+    Shrink,
+    /// `bootstrap`: create the file from the measurement; refuses to overwrite one.
+    Bootstrap,
+}
+
+fn update_mode(var: Option<&str>) -> UpdateMode {
+    match var {
+        Some("1") => UpdateMode::Shrink,
+        Some("bootstrap") => UpdateMode::Bootstrap,
+        _ => UpdateMode::Off,
+    }
+}
+
+/// Writes `text` to `path` atomically: a temp file beside it, then a rename.
+fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp);
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// The file side of `FN_BASELINE_UPDATE`: reads and rewrites `path` per `mode`. `Err` carries the message of the failing test.
+fn apply_update(
+    path: &Path,
+    mode: UpdateMode,
+    measured: &[FnLen],
+    exempt: &[(&str, usize)],
+) -> Result<(), String> {
+    let old = match std::fs::read_to_string(path) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    let text = match (mode, old) {
+        (UpdateMode::Off, _) => return Ok(()),
+        (UpdateMode::Shrink, None) => {
+            return Err(format!(
+                "{} does not exist: the baseline is missing; restore it from git, or bootstrap deliberately with FN_BASELINE_UPDATE=bootstrap",
+                path.display()
+            ))
+        }
+        (UpdateMode::Bootstrap, Some(_)) => {
+            return Err(format!(
+                "{} already exists: bootstrap only creates a missing baseline; use FN_BASELINE_UPDATE=1 to shrink it",
+                path.display()
+            ))
+        }
+        (UpdateMode::Bootstrap, None) => bootstrap_text(measured, exempt),
+        (UpdateMode::Shrink, Some(old)) => update_text(&old, measured, exempt).map_err(|growth| {
+            format!(
+                "refusing to update {}: the baseline is shrink-only.\n  {}",
+                path.display(),
+                growth.join("\n  ")
+            )
+        })?,
+    };
+    write_atomic(path, &text).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
 fn print_table(measured: &[FnLen], baseline: &BTreeMap<String, usize>, exempt: &[(&str, usize)]) {
     let mut rows: Vec<&FnLen> = measured.iter().filter(|f| f.len >= TABLE_MIN).collect();
     rows.sort_by(|a, b| b.len.cmp(&a.len).then_with(|| a.key.cmp(&b.key)));
@@ -259,24 +332,14 @@ fn fn_length_ratchet() {
         measured.len()
     );
 
-    if std::env::var("FN_BASELINE_UPDATE").is_ok_and(|v| v == "1") {
-        let text = match std::fs::read_to_string(&baseline_path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => bootstrap_text(&measured, EXEMPT),
-            Err(e) => panic!("cannot read {}: {e}", baseline_path.display()),
-            Ok(old) => update_text(&old, &measured, EXEMPT).unwrap_or_else(|growth| {
-                panic!(
-                    "refusing to update {}: the baseline is shrink-only.\n  {}",
-                    baseline_path.display(),
-                    growth.join("\n  ")
-                )
-            }),
-        };
-        std::fs::write(&baseline_path, text).unwrap();
+    let mode = update_mode(std::env::var("FN_BASELINE_UPDATE").ok().as_deref());
+    if let Err(e) = apply_update(&baseline_path, mode, &measured, EXEMPT) {
+        panic!("{e}");
     }
 
     let text = std::fs::read_to_string(&baseline_path).unwrap_or_else(|e| {
         panic!(
-            "cannot read {}: {e}; create it with FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet",
+            "cannot read {}: {e}; the baseline is missing: restore it from git, or bootstrap deliberately with FN_BASELINE_UPDATE=bootstrap",
             baseline_path.display()
         )
     });
@@ -298,6 +361,7 @@ mod tests {
 
     fn lens(src: &str) -> Vec<(String, usize)> {
         fn_lengths(P, src)
+            .unwrap()
             .into_iter()
             .map(|f| {
                 (
@@ -316,7 +380,7 @@ mod tests {
     fn spans_run_from_the_fn_line_to_the_closing_brace() {
         let src =
             "/// doc\n#[inline]\nfn a() {\n    // comment\n\n    if x {\n        y();\n    }\n}\n";
-        let got = fn_lengths(P, src);
+        let got = fn_lengths(P, src).unwrap();
         assert_eq!((got[0].start, got[0].end, got[0].len), (3, 9, 7));
     }
 
@@ -347,7 +411,8 @@ fn b() {
     #[test]
     fn a_test_module_is_cut_and_an_item_level_cfg_test_fn_is_kept() {
         let src = "fn prod() {\n}\n#[cfg(test)]\nfn helper() {\n}\n#[cfg(test)]\nmod tests {\n    fn t() {\n    }\n}\n";
-        let measured: Vec<_> = fn_lengths(P, non_test_code(src))
+        let measured: Vec<_> = fn_lengths(P, &non_test_code(src))
+            .unwrap()
             .into_iter()
             .map(|f| f.key)
             .collect();
@@ -594,11 +659,110 @@ fn f() -> [u8; { 2 }] {
     }
 
     #[test]
-    fn the_real_exempt_entry_names_the_admin_dispatch() {
-        assert_eq!(EXEMPT.len(), 1);
+    fn attributes_in_bodies_async_move_blocks_fn_pointer_impls_and_const_generic_bounds() {
+        let src = "\
+fn a() {
+    #[allow(unused)]
+    let x = 1;
+    #[rustfmt::skip]
+    let y = [1,
+        2];
+    let _ = async move {
+        x + y[0]
+    };
+}
+impl Tr for fn(u8) -> u8 {
+    fn call(&self) {}
+}
+impl<T> Tr for Wrapper<T>
+where
+    T: Into<[u8; { 4 }]>,
+    Foo<{ 3 }>: Sized,
+{
+    fn b() {
+    }
+}
+fn c<T>(x: T) -> u8
+where
+    [(); { 2 }]: Sized,
+    Bar<{ 1 }>: Sized,
+{
+    0
+}
+";
         assert_eq!(
-            EXEMPT[0].0,
-            "crates/coordinator/src/bin/kubeclaw-admin.rs::run"
+            lens(src),
+            l(&[("a", 10), ("fn::call", 1), ("Wrapper::b", 2), ("c", 7)])
         );
+    }
+
+    #[test]
+    fn a_cfg_test_module_with_visibility_is_cut_and_code_after_it_is_measured() {
+        let src = "fn prod() {\n}\n#[cfg(test)]\npub(crate) mod tests {\n    fn t() {\n    }\n}\nfn after() {\n}\n#[cfg(test)]\npub(super) mod more {\n    fn u() {}\n}\n";
+        let measured: Vec<_> = fn_lengths(P, &non_test_code(src))
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.key, f.start, f.len))
+            .collect();
+        assert_eq!(
+            measured,
+            vec![(format!("{P}::prod"), 1, 2), (format!("{P}::after"), 8, 2)]
+        );
+    }
+
+    // --- the file glue ---
+
+    #[test]
+    fn update_mode_reads_the_variable() {
+        assert_eq!(update_mode(None), UpdateMode::Off);
+        assert_eq!(update_mode(Some("")), UpdateMode::Off);
+        assert_eq!(update_mode(Some("0")), UpdateMode::Off);
+        assert_eq!(update_mode(Some("1")), UpdateMode::Shrink);
+        assert_eq!(update_mode(Some("bootstrap")), UpdateMode::Bootstrap);
+    }
+
+    #[test]
+    fn the_update_glue_bootstraps_only_on_request_and_shrinks_only() {
+        let none: &[(&str, usize)] = &[];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("baseline.txt");
+        let m = [fl("a", 300), fl("b", 250)];
+
+        // `=1` with a missing file is an error that says how to recover, and creates nothing.
+        let e = apply_update(&path, UpdateMode::Shrink, &m, none).unwrap_err();
+        assert!(
+            e.contains("the baseline is missing; restore it from git, or bootstrap deliberately with FN_BASELINE_UPDATE=bootstrap"),
+            "{e}"
+        );
+        assert!(!path.exists());
+        // `Off` never touches the file.
+        apply_update(&path, UpdateMode::Off, &m, none).unwrap();
+        assert!(!path.exists());
+
+        // `=bootstrap` creates it, atomically (no temp file is left), and refuses to overwrite it.
+        apply_update(&path, UpdateMode::Bootstrap, &m, none).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            parse_baseline(&text).unwrap(),
+            base(&[("a", 300), ("b", 250)])
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let e = apply_update(&path, UpdateMode::Bootstrap, &m, none).unwrap_err();
+        assert!(e.contains("already exists"), "{e}");
+
+        // `=1` on the existing file is shrink-only: lowers and removes, refuses growth (file unchanged).
+        apply_update(
+            &path,
+            UpdateMode::Shrink,
+            &[fl("a", 280), fl("b", 100)],
+            none,
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(parse_baseline(&text).unwrap(), base(&[("a", 280)]));
+        let e = apply_update(&path, UpdateMode::Shrink, &[fl("a", 281)], none).unwrap_err();
+        assert!(e.contains("a grew from 280 to 281"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

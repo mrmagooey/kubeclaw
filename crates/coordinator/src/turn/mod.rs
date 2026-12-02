@@ -4318,8 +4318,7 @@ async fn follow_up_chain_depth(deps: &TurnDeps, ctx: &TurnContext, injections: &
     if chain_ids.is_empty() {
         0
     } else {
-        let ids = chain_ids;
-        match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
+        match kubeclaw_store::task::max_chain_depth(&deps.pool, &chain_ids).await {
             Ok(max) => follow_up_depth(max),
             Err(error) => {
                 tracing::error!(?error, turn_id = %ctx.turn_id.0, "reading the chain depth of a follow-up's tasks failed; counting it as the deepest");

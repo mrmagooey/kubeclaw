@@ -221,7 +221,7 @@ pub async fn serve(
     // would burn the whole drain deadline on every rollout. The server stops
     // accepting (GOAWAY) at once; sessions get `GRPC_SESSION_GRACE` to wind
     // down and are then severed (adapters reconnect, as after any restart).
-    let grpc_router = grpc_router(listener_tls.as_ref(), service).await?;
+    let router = grpc_router(listener_tls.as_ref(), service).await?;
     let grpc_signal = shutdown.clone().wait();
     // Production (`bound` None) binds inside tonic exactly as before. When a test asks for the bound addresses, the same
     // bind is made here (tokio bind, then tonic's `TcpIncoming::from_listener` with the nodelay default and the keepalive above),
@@ -230,7 +230,7 @@ pub async fn serve(
     let grpc: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), tonic::transport::Error>> + Send>,
     > = match &bound {
-        None => Box::pin(grpc_router.serve_with_shutdown(config.grpc_bind, grpc_signal)),
+        None => Box::pin(router.serve_with_shutdown(config.grpc_bind, grpc_signal)),
         Some(_) => {
             let listener = tokio::net::TcpListener::bind(config.grpc_bind)
                 .await
@@ -242,7 +242,7 @@ pub async fn serve(
                 Some(GRPC_TCP_KEEPALIVE),
             )
             .map_err(|e| anyhow::anyhow!("binding the gRPC listener on {}: {e}", config.grpc_bind))?;
-            Box::pin(grpc_router.serve_with_incoming_shutdown(incoming, grpc_signal))
+            Box::pin(router.serve_with_incoming_shutdown(incoming, grpc_signal))
         }
     };
     match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
@@ -315,7 +315,10 @@ async fn bind_listeners(
     Ok(Listeners { gateway: gateway_listener, metrics: metrics_listener })
 }
 
-/// The end of [`serve`]: the HTTP drain, then the background agents, the turn leases and, last, the singleton lock.
+/// The end of [`serve`], run once the shutdown signal has fired and the gRPC server has returned (an early error return of `serve`
+/// skips it). In order: the admin, blob and gateway HTTP listeners drain, bounded by the drain deadline; the background subagent
+/// runs stop; the `turn_lease` loop is awaited and this process's turn leases are released; last, the singleton lock is released,
+/// so a successor claims this process's rows only after nothing here writes any more.
 async fn shutdown_sequence(
     wiring: &mut Wiring,
     shutdown: Shutdown,

@@ -1672,7 +1672,8 @@ pub async fn put_channel_instance(
 /// variant instead of matching SQLSTATEs itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PutInstanceConflict {
-    /// FK violation (23503) against `channel_manifest.type`: no such channel type.
+    /// FK violation (23503) of `channel_instance_type_fkey` (`channel_instance.type` to `channel_manifest.type`): no such channel
+    /// type. A 23503 from any other constraint is deliberately NOT classified.
     UnknownChannelType,
     /// Unique violation (23505) of `channel_instance_verification_credential_idx`:
     /// another instance already uses this signing secret. A 23505 from any other
@@ -1695,7 +1696,9 @@ impl std::error::Error for PutInstanceConflict {}
 fn classify_put_conflict(e: &anyhow::Error) -> Option<PutInstanceConflict> {
     let db = e.downcast_ref::<sqlx::Error>()?.as_database_error()?;
     match db.code().as_deref() {
-        Some("23503") => Some(PutInstanceConflict::UnknownChannelType),
+        Some("23503") if db.constraint() == Some("channel_instance_type_fkey") => {
+            Some(PutInstanceConflict::UnknownChannelType)
+        }
         Some("23505")
             if db.constraint() == Some("channel_instance_verification_credential_idx") =>
         {
@@ -2125,9 +2128,11 @@ mod put_conflict_tests {
             classify_put_conflict(&fake("23503", Some("channel_instance_type_fkey"))),
             Some(PutInstanceConflict::UnknownChannelType)
         );
+        // Any other FK violation, or one with no constraint name, stays an ordinary error.
+        assert_eq!(classify_put_conflict(&fake("23503", None)), None);
         assert_eq!(
-            classify_put_conflict(&fake("23503", None)),
-            Some(PutInstanceConflict::UnknownChannelType)
+            classify_put_conflict(&fake("23503", Some("channel_instance_ceiling_role_fkey"))),
+            None
         );
     }
 
