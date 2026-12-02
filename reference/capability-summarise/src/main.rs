@@ -210,6 +210,48 @@ fn tools_list_result() -> Value {
     }]})
 }
 
+/// The slash spelling of a reserved hook name (`kubeclaw.on_x` -> `kubeclaw/on_x`); anything else unchanged. Both spellings
+/// of an unknown tool reach the same "unknown tool" answer, and only after a strict verify.
+fn canonical_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("kubeclaw.") {
+        Some(rest) => std::borrow::Cow::Owned(format!("kubeclaw/{rest}")),
+        None => std::borrow::Cow::Borrowed(name),
+    }
+}
+
+/// Which verifier a request needs. Chosen from the parsed body only, never from the token (fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// A token of any purpose: only for requests that run no tool (`initialize`, `tools/list`, `notifications/*`).
+    AnyPurpose,
+    /// A token with NO purpose (a probe, lifecycle or task_event token is refused). This vehicle serves no hooks, so
+    /// every `tools/call` is strict.
+    Strict,
+}
+
+/// Fail-closed choice of verifier, plus the canonical tool name on `tools/call` (the ONE canonicalisation: dispatch uses it).
+/// Any-purpose ONLY for a JSON object whose `method` is exactly `initialize`, exactly `tools/list` or starts with
+/// `notifications/`. Everything else is `Strict`: a batch (array) body, an absent, non-string or unknown `method`, and a
+/// `tools/call` with an absent or non-string `params.name`.
+fn verifier_for(body: &Value) -> (Choice, Option<String>) {
+    let Some(method) = body
+        .as_object()
+        .and_then(|o| o.get("method"))
+        .and_then(Value::as_str)
+    else {
+        return (Choice::Strict, None);
+    };
+    match method {
+        "initialize" | "tools/list" => (Choice::AnyPurpose, None),
+        m if m.starts_with("notifications/") => (Choice::AnyPurpose, None),
+        "tools/call" => match body["params"]["name"].as_str() {
+            Some(n) => (Choice::Strict, Some(canonical_name(n).into_owned())),
+            None => (Choice::Strict, None),
+        },
+        _ => (Choice::Strict, None),
+    }
+}
+
 async fn mcp_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -220,15 +262,36 @@ async fn mcp_handler(
     let Some(token) = bearer(&headers) else {
         return Json(jsonrpc_error(id, "missing Authorization: Bearer token")).into_response();
     };
-    if let Err(e) = state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await {
+    // The order: bearer, parse the body (the `Json` extractor), choose, verify, dispatch.
+    let (choice, canonical) = verifier_for(&req);
+    let verified = match choice {
+        Choice::AnyPurpose => {
+            state
+                .keys
+                .verify_any_purpose_with_refresh(&token, &state.capability_name)
+                .await
+        }
+        Choice::Strict => {
+            state
+                .keys
+                .verify_with_refresh(&token, &state.capability_name)
+                .await
+        }
+    };
+    if let Err(e) = verified {
         return Json(jsonrpc_error(id, &format!("identity token rejected: {e}"))).into_response();
     }
     // A notification has no JSON-RPC response: 202 with an empty body (docs/capability-server-guide.md).
     if method.starts_with("notifications/") {
         return StatusCode::ACCEPTED.into_response();
     }
-    let params = req.get("params").cloned().unwrap_or(json!({}));
-    dispatch(&state, &headers, id, method, params).await.into_response()
+    let arguments = req["params"]
+        .get("arguments")
+        .cloned()
+        .unwrap_or(json!({}));
+    dispatch(&state, &headers, id, method, canonical, arguments)
+        .await
+        .into_response()
 }
 
 async fn dispatch(
@@ -236,7 +299,8 @@ async fn dispatch(
     headers: &HeaderMap,
     id: Value,
     method: &str,
-    params: Value,
+    tool: Option<String>,
+    arguments: Value,
 ) -> Json<Value> {
     match method {
         "initialize" => Json(jsonrpc_result(
@@ -247,21 +311,17 @@ async fn dispatch(
             }),
         )),
         "tools/list" => Json(jsonrpc_result(id, tools_list_result())),
-        "tools/call" => {
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-            match name {
-                "summarise" => Json(jsonrpc_result(
-                    id,
-                    summarise(state, delegation_header(headers), &arguments).await,
-                )),
-                "summarise_via_echo" => Json(jsonrpc_result(
-                    id,
-                    summarise_via_echo(state, delegation_header(headers), &arguments).await,
-                )),
-                other => Json(jsonrpc_error(id, &format!("unknown tool: {other}"))),
-            }
-        }
+        "tools/call" => match tool.as_deref().unwrap_or("") {
+            "summarise" => Json(jsonrpc_result(
+                id,
+                summarise(state, delegation_header(headers), &arguments).await,
+            )),
+            "summarise_via_echo" => Json(jsonrpc_result(
+                id,
+                summarise_via_echo(state, delegation_header(headers), &arguments).await,
+            )),
+            other => Json(jsonrpc_error(id, &format!("unknown tool: {other}"))),
+        },
         other => Json(jsonrpc_error(id, &format!("unknown method: {other}"))),
     }
 }
@@ -717,5 +777,126 @@ mod tests {
             before,
             "a rejected identity must make zero gateway calls"
         );
+    }
+
+    // ---- the per-request verifier choice (fail-closed) ----
+
+    #[test]
+    fn verifier_for_is_any_purpose_only_for_the_non_tool_methods() {
+        let m = |method: &str| serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method});
+        for method in ["initialize", "tools/list", "notifications/initialized", "notifications/cancelled"] {
+            assert_eq!(verifier_for(&m(method)), (Choice::AnyPurpose, None), "{method}");
+        }
+        for method in ["ping", "resources/list", "tools/call", "", "Initialize", "tools/list ", "notifications", "xnotifications/x"] {
+            assert_eq!(verifier_for(&m(method)).0, Choice::Strict, "{method:?}");
+        }
+        for body in [
+            serde_json::json!([m("initialize")]),
+            serde_json::json!([]),
+            serde_json::json!({"id": 1}),
+            serde_json::json!({"method": 5}),
+            serde_json::json!({"method": null}),
+            serde_json::json!("initialize"),
+            Value::Null,
+        ] {
+            assert_eq!(verifier_for(&body), (Choice::Strict, None), "{body}");
+        }
+        for params in [serde_json::json!({}), serde_json::json!({"name": 7}), serde_json::json!({"name": null}), Value::Null] {
+            let body = serde_json::json!({"method": "tools/call", "params": params});
+            assert_eq!(verifier_for(&body), (Choice::Strict, None));
+        }
+        let call = |n: &str| verifier_for(&serde_json::json!({"method": "tools/call", "params": {"name": n}}));
+        assert_eq!(call("summarise"), (Choice::Strict, Some("summarise".to_string())));
+        assert_eq!(call("kubeclaw.x"), (Choice::Strict, Some("kubeclaw/x".to_string())));
+        assert_eq!(call("kubeclaw/x"), (Choice::Strict, Some("kubeclaw/x".to_string())));
+    }
+
+    /// Whether the verifier refused the request (the shape conformance classifies: a JSON-RPC error with the rejection prefix).
+    fn refused(body: &str) -> bool {
+        serde_json::from_str::<Value>(body).is_ok_and(|v| {
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("identity token rejected: "))
+        })
+    }
+
+    #[tokio::test]
+    async fn the_verifier_choice_matrix_accepts_each_token_kind_only_where_it_belongs() {
+        use kubeclaw_capability_sdk::PrincipalClaims;
+        let gw = MockServer::start().await;
+        Mock::given(matchers::method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "content": [{"type": "text", "text": "SUM"}],
+                "jsonrpc": "2.0", "id": 1,
+                "result": {"content": [{"type": "text", "text": "ok"}], "isError": false}})))
+            .mount(&gw)
+            .await;
+        let (addr, _s, ring) = serve(gw.uri()).await;
+        let ttl = Duration::from_secs(60);
+        let purposed = |purpose: &str| {
+            ring.mint_identity_with_purpose("p", "c", "", "summarise", &PrincipalClaims::default(), Some(purpose), ttl)
+                .unwrap()
+        };
+        let tokens = vec![
+            ("none", ring.mint_identity("p", "c", "r", "summarise", ttl).unwrap()),
+            ("probe", ring.mint_probe_identity("summarise", ttl).unwrap()),
+            ("lifecycle", ring.mint_lifecycle_identity("summarise", ttl).unwrap()),
+            ("task_event", purposed(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE)),
+            ("other", purposed("other")),
+        ];
+        let all = vec!["none", "probe", "lifecycle", "task_event", "other"];
+        let tool = |name: &str| serde_json::json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": {"text": "t"}}});
+        let list = serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let mut cases: Vec<(String, Value, Vec<&str>)> = vec![
+            ("initialize".into(), serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}), all.clone()),
+            ("tools/list".into(), list.clone(), all.clone()),
+            ("notifications/initialized".into(), serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), all.clone()),
+            ("summarise".into(), tool("summarise"), vec!["none"]),
+            ("summarise_via_echo".into(), tool("summarise_via_echo"), vec!["none"]),
+            ("ping".into(), serde_json::json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}), vec!["none"]),
+            ("batch".into(), serde_json::json!([tool("summarise"), list.clone()]), vec!["none"]),
+            ("no method".into(), serde_json::json!({"jsonrpc": "2.0", "id": 4}), vec!["none"]),
+            ("nameless tools/call".into(), serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"arguments": {}}}), vec!["none"]),
+            ("non-string name".into(), serde_json::json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": 3}}), vec!["none"]),
+        ];
+        for name in ["kubeclaw.x", "kubeclaw/x", "kubeclaw.on_principal_disabled", "kubeclaw/on_task_complete"] {
+            cases.push((name.into(), tool(name), vec!["none"]));
+        }
+        for (label, body, accepted) in &cases {
+            for (kind, token) in &tokens {
+                let r = reqwest::Client::new()
+                    .post(format!("http://{addr}/mcp"))
+                    .bearer_auth(token)
+                    .header("x-kubeclaw-delegation", "tok")
+                    .json(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = r.status().as_u16();
+                let text = r.text().await.unwrap();
+                assert_eq!(!refused(&text), accepted.contains(kind), "{label} with a {kind} token: {status} {text}");
+            }
+        }
+        // Only the no-purpose token reached the gateway: summarise and summarise_via_echo, once each.
+        assert_eq!(
+            gw.received_requests().await.unwrap().len(),
+            2,
+            "probe, lifecycle, task_event and unknown-purpose tokens make zero gateway calls"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_never_dispatched_and_the_strict_paths_keep_todays_results() {
+        let gw = MockServer::start().await;
+        let (addr, _s, ring) = serve(gw.uri()).await;
+        let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "summarise", "arguments": {"text": "t"}}});
+        let (status, body) = post_raw(addr, &ring, true, serde_json::json!([call])).await;
+        assert_eq!(status, 200);
+        assert!(!body.contains("\"result\""), "{body}");
+        let (_, body) = post_raw(addr, &ring, true, serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await;
+        assert!(body.contains("unknown method: ping"), "{body}");
+        let (_, body) = post_raw(addr, &ring, true, serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "kubeclaw.x"}})).await;
+        assert!(body.contains("unknown tool: kubeclaw/x"), "{body}");
+        assert!(gw.received_requests().await.unwrap().is_empty());
     }
 }
