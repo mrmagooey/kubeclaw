@@ -2,28 +2,41 @@
 # scripts/release.sh VERSION [--publish] [--resume]
 #
 # Dry run (default): preflight, test (proto, both SDKs, both harnesses), packaging check of every publishable
-# crate, build both static harness binaries + images, write dist/, verify the built artifacts, print the
-# maintainer steps --publish would run. Outward effects: none.
+# crate, build both static harness binaries + images, build the three core images (broker, coordinator,
+# operator) and smoke-check them, write dist/, verify the built artifacts, print the maintainer steps
+# --publish would run. Outward effects: none.
 # --publish (MAINTAINER ONLY): preflight -> annotated tag -> push tag -> forgejo release -> upload
-#   assets -> push image. Every step detects completion, so --resume continues an interrupted run.
+#   assets -> push the two conformance images and the three core images. Every step detects completion,
+#   so --resume continues an interrupted run.
+#
+# Environment:
+#   RELEASE_REMOTE              your git remote that holds $RELEASE_BRANCH (default: origin)
+#   RELEASE_BRANCH              the branch the release commit must be contained in (default: main)
+#   RELEASE_CORE_IMAGE_PREFIX   registry path of the core images (default: $RELEASE_REGISTRY_HOST/mrmagooey)
+#
+# Prerequisite: the commit must be contained in $RELEASE_REMOTE/$RELEASE_BRANCH: merge programme/arch-review
+# to main and push first (the publish preflight enforces it). charts/kubeclaw/Chart.yaml version and
+# appVersion must equal VERSION.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 FORGE_URL="${RELEASE_FORGE_URL:-https://forge.example}"
 REPO="${RELEASE_REPO:-mrmagooey/kubeclaw-core}"
-REMOTE="${RELEASE_REMOTE:-forgejo}"
+REMOTE="${RELEASE_REMOTE:-origin}"
 BRANCH="${RELEASE_BRANCH:-main}"
 REGISTRY_HOST="${RELEASE_REGISTRY_HOST:-forge.example}"
 IMAGE_REPO="${RELEASE_IMAGE_REPO:-$REGISTRY_HOST/mrmagooey/kubeclaw-conformance-channel}"
 CAP_IMAGE_REPO="${RELEASE_CAP_IMAGE_REPO:-$REGISTRY_HOST/mrmagooey/kubeclaw-conformance-capability}"
+CORE_PREFIX="${RELEASE_CORE_IMAGE_PREFIX:-$REGISTRY_HOST/mrmagooey}"
+CORE_NAMES=(broker coordinator operator)
 NETRC_FILE="${NETRC:-$HOME/.netrc}"
 PACKAGING_CMD="${RELEASE_PACKAGING_CMD:-$ROOT/scripts/check-packaging.sh}"
 VERIFY_CMD="${RELEASE_VERIFY_CMD:-$ROOT/scripts/verify-release-artifacts.sh}"
 
 die() { echo "release.sh: $*" >&2; exit 1; }
 log() { echo "== $* =="; }
-usage() { sed -n '2,8p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; exit "${1:-64}"; }
+usage() { sed -n '2,/^set -euo/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//' >&2; exit "${1:-64}"; }
 
 VERSION=""; PUBLISH=0; RESUME=0
 for a in "$@"; do
@@ -52,12 +65,19 @@ workspace_version() {
   awk '/^\[/{f=($0=="[workspace.package]")} f && /^version[ ]*=/{gsub(/[" ]/,"",$0); sub(/^version=/,"",$0); print; exit}' Cargo.toml
 }
 
+chart_field() { awk -F: -v k="$1" '$1==k {gsub(/["'"'"' \r]/,"",$2); print $2; exit}' charts/kubeclaw/Chart.yaml; }
+
 # A2: the workspace version is VERSION, every publishable crate inherits it, and every first-party
 # path dependency that carries a version literal carries VERSION.
 check_versions() {
-  local wv f v bad=0
+  local wv f k v bad=0
   wv="$(workspace_version)"
-  [ "$wv" = "$VERSION" ] || die "workspace version is '$wv', not $VERSION (edit [workspace.package] in Cargo.toml)"
+  [ "$wv" = "$VERSION" ] || die "workspace version is '$wv', not $VERSION (edit [workspace.package] in Cargo.toml and charts/kubeclaw/Chart.yaml)"
+  [ -f charts/kubeclaw/Chart.yaml ] || die "charts/kubeclaw/Chart.yaml is missing"
+  for k in version appVersion; do
+    v="$(chart_field "$k")"
+    [ "$v" = "$VERSION" ] || die "charts/kubeclaw/Chart.yaml $k is '$v', not $VERSION (edit it together with [workspace.package] in Cargo.toml)"
+  done
   while IFS= read -r f; do
     [ "$f" = Cargo.toml ] && continue
     if ! grep -Eq '^publish[ ]*=[ ]*false' "$f"; then
@@ -117,6 +137,30 @@ extract_kit() {
   (cd "$DIST" && sha256sum "$out" > "$out.sha256")
 }
 
+# build_core_images: the broker, coordinator and operator targets of e2e/images.Dockerfile, tagged locally.
+build_core_images() {
+  local n
+  for n in "${CORE_NAMES[@]}"; do
+    log "build core image kubeclaw-$n:$VERSION (host docker)"
+    DOCKER_BUILDKIT=1 docker build --load --provenance=false --sbom=false --target "$n" \
+      -t "kubeclaw-$n:$VERSION" -f e2e/images.Dockerfile "$ROOT"
+  done
+}
+
+# smoke_core_images: broker and coordinator must reject an unknown subcommand (non-zero, says so); the
+# operator image has no entrypoint, so its tools are run by name.
+smoke_core_images() {
+  local n err
+  for n in broker coordinator; do
+    log "smoke check kubeclaw-$n:$VERSION"
+    err="$(docker run --rm "kubeclaw-$n:$VERSION" bogus-subcommand 2>&1 >/dev/null)" && die "kubeclaw-$n:$VERSION: an unknown subcommand exited 0"
+    grep -q 'unknown subcommand' <<<"$err" || die "kubeclaw-$n:$VERSION: an unknown subcommand did not report 'unknown subcommand' (got: $err)"
+  done
+  log "smoke check kubeclaw-operator:$VERSION"
+  docker run --rm --entrypoint kubeclaw-store "kubeclaw-operator:$VERSION" --help >/dev/null \
+    || die "kubeclaw-operator:$VERSION: kubeclaw-store --help failed"
+}
+
 build() {
   unset DOCKER_HOST DOCKER_TLS_VERIFY DOCKER_CERT_PATH DOCKER_CONTEXT MINIKUBE_ACTIVE_DOCKERD
   rm -rf "$DIST"; mkdir -p "$DIST"
@@ -126,6 +170,8 @@ build() {
   "$PACKAGING_CMD"
   extract_kit conformance-channel "$IMAGE_LOCAL" kubeclaw-conformance-channel "$BIN_NAME"
   extract_kit conformance-capability "$CAP_IMAGE_LOCAL" kubeclaw-conformance-capability "$CAP_BIN_NAME"
+  build_core_images
+  smoke_core_images
   awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md > "$DIST/RELEASE_NOTES-$TAG.md"
   grep -q '[^[:space:]]' "$DIST/RELEASE_NOTES-$TAG.md" || die "the CHANGELOG section for $VERSION is empty"
   log "verify the built artifacts"
@@ -172,7 +218,8 @@ Dry run complete. Artifacts are in $DIST. Nothing was tagged, pushed or publishe
 
 The tag $TAG versions five artifacts together: kubeclaw-proto, kubeclaw-capability-sdk, kubeclaw-channel-sdk,
 kubeclaw-conformance-channel and kubeclaw-conformance-capability (all packaged and verified above; no registry
-is used, consumers pin the tag with git = ..., tag = "$TAG").
+is used, consumers pin the tag with git = ..., tag = "$TAG"). The tag also names the three core images
+(kubeclaw-broker, kubeclaw-coordinator, kubeclaw-operator) and the Helm chart charts/kubeclaw, built and smoke-checked above.
 
 To publish (maintainer only; set the date on the CHANGELOG.md [$VERSION] heading first, commit, and merge to $BRANCH):
 
@@ -185,12 +232,16 @@ which runs, in order:
   curl --netrc-file $NETRC_FILE -X POST $API/releases
   curl --netrc-file $NETRC_FILE -X POST -F attachment=@... $API/releases/ID/assets?name=...   (both kits: binary, .sha256)
   docker tag $IMAGE_LOCAL $IMAGE_REPO:$VERSION && docker push $IMAGE_REPO:$VERSION
+  # also builds and pushes the three core images (broker, coordinator, operator) to $CORE_PREFIX
   docker tag $CAP_IMAGE_LOCAL $CAP_IMAGE_REPO:$VERSION && docker push $CAP_IMAGE_REPO:$VERSION
+  docker tag kubeclaw-broker:$VERSION $CORE_PREFIX/kubeclaw-broker:$VERSION && docker push $CORE_PREFIX/kubeclaw-broker:$VERSION
+  docker tag kubeclaw-coordinator:$VERSION $CORE_PREFIX/kubeclaw-coordinator:$VERSION && docker push $CORE_PREFIX/kubeclaw-coordinator:$VERSION
+  docker tag kubeclaw-operator:$VERSION $CORE_PREFIX/kubeclaw-operator:$VERSION && docker push $CORE_PREFIX/kubeclaw-operator:$VERSION
 TXT
 }
 
 publish() {
-  local body rel id f c url tmp
+  local body rel id f c url tmp n
   trap on_exit EXIT
   STEP="1/5 tag"; log "1/5 tag $TAG"
   if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then echo "tag exists locally; skipping"
@@ -231,11 +282,15 @@ publish() {
     else post_201 "upload $f" -F "attachment=@$DIST/$f" "$API/releases/$id/assets?name=$f"; fi
   done
 
-  STEP="5/5 image"; log "5/5 images $IMAGE_REPO:$VERSION and $CAP_IMAGE_REPO:$VERSION"
+  STEP="5/5 images"; log "5/5 images $IMAGE_REPO:$VERSION, $CAP_IMAGE_REPO:$VERSION and $CORE_PREFIX/kubeclaw-{${CORE_NAMES[*]// /,}}:$VERSION"
   if docker manifest inspect "$IMAGE_REPO:$VERSION" >/dev/null 2>&1; then echo "image exists; skipping"
   else docker tag "$IMAGE_LOCAL" "$IMAGE_REPO:$VERSION"; docker push "$IMAGE_REPO:$VERSION"; fi
   if docker manifest inspect "$CAP_IMAGE_REPO:$VERSION" >/dev/null 2>&1; then echo "capability image exists; skipping"
   else docker tag "$CAP_IMAGE_LOCAL" "$CAP_IMAGE_REPO:$VERSION"; docker push "$CAP_IMAGE_REPO:$VERSION"; fi
+  for n in "${CORE_NAMES[@]}"; do
+    if docker manifest inspect "$CORE_PREFIX/kubeclaw-$n:$VERSION" >/dev/null 2>&1; then echo "core image kubeclaw-$n exists; skipping"
+    else docker tag "kubeclaw-$n:$VERSION" "$CORE_PREFIX/kubeclaw-$n:$VERSION"; docker push "$CORE_PREFIX/kubeclaw-$n:$VERSION"; fi
+  done
   DONE=1
   echo "published $TAG"
   cat <<TXT
@@ -245,6 +300,8 @@ Next steps (before closing #41):
      (a PASS from the LAN only proves the LAN path).
   2. docker run the published image $IMAGE_REPO:$VERSION against an adapter.
   3. docker run --rm $CAP_IMAGE_REPO:$VERSION --help (the capability kit).
+  4. Install the chart: helm install kubeclaw charts/kubeclaw -n kubeclaw --create-namespace --wait
+     (charts/kubeclaw/README.md; docs/INSTALL.md "Install with Helm").
 TXT
 }
 
