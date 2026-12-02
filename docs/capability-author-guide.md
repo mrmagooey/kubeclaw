@@ -423,7 +423,9 @@ and at most once per 5 s, ONLY when a token names an unknown `kid` (a bad token 
 accepts a token with no `purpose` and nothing else; `verify_purpose_with_refresh(token, aud, Purpose::Probe | Lifecycle | TaskEvent)` is the
 check for the hooks that carry a purpose, and `verify_any_purpose_with_refresh` (unsafe for tool calls: you must fence `purpose` yourself) is
 what the reference capabilities use. Every failure is a typed, `#[non_exhaustive]` `VerifyError` whose `Display` is the rejection text.
-`VerifyingKeyRing::verify_identity` is the check itself. `reference/capability-echo/src/main.rs` and
+`VerifyingKeyRing::verify_identity` is the check itself. The SDK's typed hook arguments and results (`kubeclaw_capability_sdk::hooks`) are forward compatible: unknown fields are ignored, an
+unrecognised enum value reads as `Unknown`, and the types are `#[non_exhaustive]`; the proto schemas stay the authority for what the
+coordinator sends. `reference/capability-echo/src/main.rs` and
 `reference/capability-summarise/src/main.rs` use it; `capability-external` and `capability-auth-proxy` use the core without `fetch`.
 Depend on it from a tag (channel adapter guide, section 17):
 

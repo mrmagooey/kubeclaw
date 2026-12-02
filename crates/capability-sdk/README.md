@@ -40,4 +40,9 @@ typed `#[non_exhaustive]` `VerifyError`. On the key ring itself, `verify_identit
 `verify_call`, `verify_probe`, `verify_lifecycle` and `verify_task_event`. A TypeScript capability verifies the same tokens with a stock JOSE library against `/keys.jwks`
 (capability author guide, section 5b).
 
+The typed `hooks` are forward compatible: no type refuses an unknown field, every string enum has an `Unknown` variant that an
+unrecognised value deserialises to, and enums and structs are `#[non_exhaustive]` (build results with `HookResult::text`,
+`HookResult::veto`, `HookResult::default` and `Content::text`, then assign fields). The proto schemas remain the authority for what the
+coordinator sends.
+
 One tag versions every published artifact; see the channel adapter guide, section 17, for the versioning policy.

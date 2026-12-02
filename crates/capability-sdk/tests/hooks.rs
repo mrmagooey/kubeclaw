@@ -1,5 +1,6 @@
 //! Every hook type: a minimal and a maximal sample validate against the proto JSON Schema and round-trip through serde to an
-//! equal value; a closed enum refuses an unknown value.
+//! equal value. The types are tolerant on input (forward compatibility): an unknown field is ignored and an unknown enum value
+//! deserialises to `Unknown`; the schemas stay the authority for what the coordinator sends.
 
 use kubeclaw_capability_sdk::hooks::*;
 use kubeclaw_proto::{validate, SchemaKind};
@@ -25,6 +26,13 @@ fn check<T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug>(
     typed
 }
 
+/// Deserializes `sample` after adding an unknown field to the top-level object (it must be ignored).
+fn tolerates_extra_field<T: DeserializeOwned + std::fmt::Debug>(mut sample: Value) -> T {
+    sample["added_by_a_newer_coordinator"] = json!({"x": 1});
+    serde_json::from_value::<T>(sample.clone()).unwrap_or_else(|e| panic!("{e}: {sample}"))
+}
+
+/// Still refused: a required member of the wrong type (tolerance is not a free pass).
 fn refuses<T: DeserializeOwned + std::fmt::Debug>(sample: Value) {
     assert!(
         serde_json::from_value::<T>(sample.clone()).is_err(),
@@ -48,12 +56,12 @@ fn on_attachment() {
     assert_eq!(max.attachments[0].kind, AttachmentKind::Audio);
     let one =
         json!({"type": "image", "mimeType": "image/png", "index": 0, "sha256": SHA, "size": 1});
-    let mut bad = one.clone();
-    bad["type"] = json!("video");
-    refuses::<Attachment>(bad);
-    let mut extra = one;
-    extra["surprise"] = json!(1);
-    refuses::<Attachment>(extra);
+    let mut newer = one.clone();
+    newer["type"] = json!("video");
+    let a: Attachment = serde_json::from_value(newer).unwrap();
+    assert_eq!(a.kind, AttachmentKind::Unknown);
+    tolerates_extra_field::<Attachment>(one);
+    tolerates_extra_field::<OnAttachmentArgs>(json!({"attachments": []}));
 }
 
 #[test]
@@ -66,8 +74,13 @@ fn on_turn_pre() {
         SchemaKind::HookOnTurnPreArgs,
         json!({"turn_kind": "task_result", "first_turn": false, "text": "hi"}),
     );
-    refuses::<OnTurnPreArgs>(json!({"turn_kind": "nope", "first_turn": true}));
-    refuses::<OnTurnPreArgs>(json!({"turn_kind": "inbound", "first_turn": true, "extra": 1}));
+    let newer: OnTurnPreArgs =
+        serde_json::from_value(json!({"turn_kind": "nope", "first_turn": true})).unwrap();
+    assert_eq!(newer.turn_kind, TurnKind::Unknown);
+    let extra =
+        tolerates_extra_field::<OnTurnPreArgs>(json!({"turn_kind": "inbound", "first_turn": true}));
+    assert_eq!(extra.turn_kind, TurnKind::Inbound);
+    refuses::<OnTurnPreArgs>(json!({"turn_kind": "inbound", "first_turn": "yes"}));
 }
 
 #[test]
@@ -94,13 +107,16 @@ fn on_turn_post() {
         SchemaKind::HookOnTurnPostArgs,
         json!({"turn_kind": "inbound", "outcome": "failed", "usage": {"model_calls": 0}}),
     );
-    refuses::<OnTurnPostArgs>(json!({"turn_kind": "inbound", "outcome": "exploded"}));
-    refuses::<ToolRecord>(
-        json!({"name": "a", "source": "mystery", "outcome": "ok", "duration_ms": 1}),
-    );
-    refuses::<ToolRecord>(
-        json!({"name": "a", "source": "builtin", "outcome": "meh", "duration_ms": 1}),
-    );
+    let newer: OnTurnPostArgs =
+        serde_json::from_value(json!({"turn_kind": "inbound", "outcome": "exploded"})).unwrap();
+    assert_eq!(newer.outcome, TurnOutcome::Unknown);
+    let rec: ToolRecord = serde_json::from_value(
+        json!({"name": "a", "source": "mystery", "outcome": "meh", "duration_ms": 1, "extra": 1}),
+    )
+    .unwrap();
+    assert_eq!(rec.source, ToolRecordSource::Unknown);
+    assert_eq!(rec.outcome, ToolOutcome::Unknown);
+    tolerates_extra_field::<TurnUsage>(json!({"model_calls": 1}));
 }
 
 #[test]
@@ -123,9 +139,13 @@ fn on_turn_reply() {
         }),
     );
     assert_eq!(max.rich.unwrap().attachments[1].source, RichSource::Task);
-    refuses::<RichAttachment>(
+    let newer: RichAttachment = serde_json::from_value(
         json!({"source": "web", "mimeType": "x/y", "size": 1, "sha256": SHA}),
-    );
+    )
+    .unwrap();
+    assert_eq!(newer.source, RichSource::Unknown);
+    tolerates_extra_field::<Rich>(json!({"attachments": [], "links": []}));
+    tolerates_extra_field::<RichLink>(json!({"uri": "https://example.test"}));
 }
 
 #[test]
@@ -143,9 +163,11 @@ fn on_tool_call() {
     );
     assert_eq!(max.source, ToolSource::Capability);
     assert_eq!(max.turn_kind, TurnKind::AgentRun);
-    refuses::<OnToolCallArgs>(
-        json!({"tool": "t", "source": "alien", "turn_kind": "inbound", "arguments": {}}),
-    );
+    let newer: OnToolCallArgs = serde_json::from_value(
+        json!({"tool": "t", "source": "alien", "turn_kind": "inbound", "arguments": {}, "extra": 1}),
+    )
+    .unwrap();
+    assert_eq!(newer.source, ToolSource::Unknown);
 }
 
 #[test]
@@ -164,6 +186,9 @@ fn on_tool_result() {
     assert_eq!(max.source, ToolSource::Task);
     refuses::<OnToolResultArgs>(
         json!({"tool": "t", "source": "task", "is_error": "no", "turn_kind": "inbound"}),
+    );
+    tolerates_extra_field::<OnToolResultArgs>(
+        json!({"tool": "t", "source": "task", "is_error": false, "turn_kind": "inbound"}),
     );
 }
 
@@ -193,7 +218,8 @@ fn on_task_complete() {
         "status": "paused", "origin_capability": "c", "origin_tool": null, "channel_instance": "ci",
         "created_at": TS, "ended_at": TS, "progress_note": null, "description": "d"
     });
-    refuses::<OnTaskCompleteArgs>(bad.clone());
+    let newer: OnTaskCompleteArgs = serde_json::from_value(bad.clone()).unwrap();
+    assert_eq!(newer.status, TaskStatus::Unknown);
     bad["status"] = json!("failed");
     assert!(serde_json::from_value::<OnTaskCompleteArgs>(bad).is_ok());
 }
@@ -206,12 +232,17 @@ fn lifecycle() {
             json!({"principal": UUID, "event": event, "event_id": UUID2, "occurred_at": TS}),
         );
     }
-    refuses::<LifecycleArgs>(
+    let newer: LifecycleArgs = serde_json::from_value(
         json!({"principal": UUID, "event": "renamed", "event_id": UUID2, "occurred_at": TS}),
+    )
+    .unwrap();
+    assert_eq!(newer.event, LifecycleEvent::Unknown);
+    let extra = tolerates_extra_field::<LifecycleArgs>(
+        json!({"principal": UUID, "event": "erased", "event_id": UUID2, "occurred_at": TS}),
     );
-    refuses::<LifecycleArgs>(
-        json!({"principal": UUID, "event": "erased", "event_id": UUID2, "occurred_at": TS, "x": 1}),
-    );
+    assert_eq!(extra.event, LifecycleEvent::Erased);
+    // A missing required member is still an error.
+    refuses::<LifecycleArgs>(json!({"principal": UUID, "event": "erased"}));
 }
 
 #[test]
@@ -251,4 +282,36 @@ fn hook_result_constructors_produce_schema_valid_results() {
     assert_eq!(v["_meta"]["kubeclaw/verdict"], "deny");
     assert_eq!(v["_meta"]["kubeclaw/user_message"], "not allowed");
     assert_eq!(v["content"], json!([]));
+}
+
+#[test]
+fn result_helpers_build_schema_valid_results_from_outside_the_crate() {
+    // The types are #[non_exhaustive]: this is how an author builds a rich result.
+    let mut r = HookResult::default();
+    r.content.push(Content::text("hi"));
+    let mut meta = HookMeta::default();
+    meta.retain = Some(vec![Retain::new(0, "ocr")]);
+    meta.consumed = Some(true);
+    r.meta = Some(meta);
+    validate(SchemaKind::HookResult, &serde_json::to_value(&r).unwrap()).unwrap();
+    assert_eq!(HookResult::not_handled(), HookResult::default());
+    let v = serde_json::to_value(HookResult::default()).unwrap();
+    validate(SchemaKind::HookResult, &v).unwrap();
+    assert_eq!(v, json!({"content": []}));
+}
+
+#[test]
+fn an_unknown_value_serialises_as_unknown_and_known_values_are_unchanged() {
+    assert_eq!(
+        serde_json::to_value(TurnKind::AgentRun).unwrap(),
+        json!("agent_run")
+    );
+    assert_eq!(
+        serde_json::to_value(TurnKind::Unknown).unwrap(),
+        json!("unknown")
+    );
+    assert_eq!(
+        serde_json::from_value::<TurnKind>(json!("unknown")).unwrap(),
+        TurnKind::Unknown
+    );
 }

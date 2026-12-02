@@ -2,9 +2,23 @@
 //!
 //! The coordinator calls a capability's `kubeclaw/on_*` hooks with a JSON `arguments` object; these types are that object
 //! (and the hook's result) as Rust structs. They are validated against the proto schemas by this crate's tests
-//! (`kubeclaw_proto::validate`) and round-trip through serde. Struct members follow the schemas: `deny_unknown_fields`
-//! only where a schema says `additionalProperties: false`, optional members are `Option` and skipped when `None`, and
-//! every closed enum is a Rust enum, so an unknown value is a deserialize error.
+//! (`kubeclaw_proto::validate`) and round-trip through serde. Optional members are `Option` and skipped when `None`.
+//!
+//! # Forward compatibility
+//!
+//! The proto schemas are the authority for what the coordinator sends TODAY; these types are what a capability compiled
+//! against an older (or newer) SDK still has to be able to read. So they are tolerant on input:
+//!
+//! - no type refuses an unknown FIELD (it is ignored, and dropped when the value is serialised again), even where a schema says
+//!   `additionalProperties: false`: a newer coordinator may add members;
+//! - every string enum has an `Unknown` variant (`#[serde(other)]`) that an unrecognised value deserialises to, instead of
+//!   failing the whole hook call. Match with a wildcard arm: the enums are `#[non_exhaustive]`;
+//! - every struct is `#[non_exhaustive]`: read fields freely, but build a value through its constructor or `Default` (the result
+//!   types have them: `HookResult::text`, `HookResult::veto`, `HookResult::default`, `Content::text`, `Retain::new`), then assign
+//!   fields.
+//!
+//! Required members stay required. Tolerance is for reading: what a capability SENDS (a `HookResult`) must still satisfy the
+//! result schema.
 //!
 //! ```
 //! use kubeclaw_capability_sdk::hooks::{HookResult, OnTurnPreArgs};
@@ -17,7 +31,8 @@
 //! ```
 //!
 //! Where one enum serves several hooks (`TurnKind`, `ToolSource`) it carries the UNION of the values of those hooks'
-//! schemas; each hook's own schema is the narrower authority.
+//! schemas; each hook's own schema is the narrower authority. `Unknown` serialises as the string `unknown`, which is not a valid
+//! value of any schema: do not send one.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,6 +40,7 @@ use serde_json::Value;
 /// What kicked a turn off (`turn_kind` of the hook arguments).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TurnKind {
     /// A user message.
     Inbound,
@@ -36,11 +52,15 @@ pub enum TurnKind {
     Gateway,
     /// A subagent run (`on_tool_call` and `on_tool_result`).
     AgentRun,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a tool comes from (`source` of `on_tool_call` and `on_tool_result`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolSource {
     /// A `kubeclaw/*` builtin.
     Builtin,
@@ -52,11 +72,15 @@ pub enum ToolSource {
     Sandbox,
     /// A background task's originating tool (`on_tool_result` only).
     Task,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// How a turn ended (`outcome` of `on_turn_post`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TurnOutcome {
     /// The model finished its reply.
     Completed,
@@ -66,11 +90,15 @@ pub enum TurnOutcome {
     Failed,
     /// The turn was cancelled.
     Cancelled,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The source of a tool record in `on_turn_post` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolRecordSource {
     /// A capability's tool.
     Capability,
@@ -78,13 +106,15 @@ pub enum ToolRecordSource {
     Registry,
     /// A `kubeclaw/*` builtin.
     Builtin,
-    /// Not known.
+    /// Not known: the coordinator's own `unknown`, and also any value this version of the SDK does not know.
+    #[serde(other)]
     Unknown,
 }
 
 /// The outcome of one tool call in `on_turn_post` metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ToolOutcome {
     /// The call succeeded.
     Ok,
@@ -96,11 +126,15 @@ pub enum ToolOutcome {
     Denied,
     /// The result was withheld.
     Withheld,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The kind of an attachment block of `on_attachment`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum AttachmentKind {
     /// An image (`image/*`).
     Image,
@@ -108,21 +142,29 @@ pub enum AttachmentKind {
     Audio,
     /// A document (`application/*` or `text/*`).
     Document,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Where a rich attachment of `on_turn_reply` came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum RichSource {
     /// A tool result's user-audience block.
     Tool,
     /// A finished background task's output file.
     Task,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// The status of a finished task (`status` of `on_task_complete`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum TaskStatus {
     /// The task completed.
     Completed,
@@ -130,11 +172,15 @@ pub enum TaskStatus {
     Failed,
     /// The task timed out.
     TimedOut,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A principal-lifecycle event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LifecycleEvent {
     /// The principal was disabled.
     Disabled,
@@ -142,11 +188,14 @@ pub enum LifecycleEvent {
     Enabled,
     /// The principal was erased.
     Erased,
+    /// A value this version of the SDK does not know (a newer coordinator sent it); serialises as `unknown`.
+    #[serde(other)]
+    Unknown,
 }
 
 /// One attachment descriptor of `on_attachment`: `data` (inline) or `handle` (large items, by-handle capabilities only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Attachment {
     /// `image`, `audio` or `document`.
     #[serde(rename = "type")]
@@ -173,7 +222,7 @@ pub struct Attachment {
 
 /// The arguments of `kubeclaw/on_attachment`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OnAttachmentArgs {
     /// At least one attachment.
     pub attachments: Vec<Attachment>,
@@ -181,7 +230,7 @@ pub struct OnAttachmentArgs {
 
 /// The arguments of `kubeclaw/on_turn_pre`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OnTurnPreArgs {
     /// What started the turn.
     pub turn_kind: TurnKind,
@@ -194,7 +243,7 @@ pub struct OnTurnPreArgs {
 
 /// One tool call of the turn (`on_turn_post` metadata; never carries arguments or results).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct ToolRecord {
     /// The tool name.
     pub name: String,
@@ -208,7 +257,7 @@ pub struct ToolRecord {
 
 /// Token usage of a turn (`on_turn_post` metadata).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct TurnUsage {
     /// Input tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,7 +271,7 @@ pub struct TurnUsage {
 
 /// The arguments of `kubeclaw/on_turn_post`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OnTurnPostArgs {
     /// What started the turn.
     pub turn_kind: TurnKind,
@@ -247,7 +296,7 @@ pub struct OnTurnPostArgs {
 
 /// One attachment of the turn's `rich` view (`on_turn_reply` with `include_rich`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RichAttachment {
     /// `tool` or `task`.
     pub source: RichSource,
@@ -271,7 +320,7 @@ pub struct RichAttachment {
 
 /// One link of the turn's `rich` view.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct RichLink {
     /// The link target.
     pub uri: String,
@@ -282,7 +331,7 @@ pub struct RichLink {
 
 /// The `rich` member of `on_turn_reply`: the turn's attachments, then its links (both arrays always present).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct Rich {
     /// The turn's attachments.
     pub attachments: Vec<RichAttachment>,
@@ -292,7 +341,7 @@ pub struct Rich {
 
 /// The arguments of `kubeclaw/on_turn_reply`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OnTurnReplyArgs {
     /// What started the turn.
     pub turn_kind: TurnKind,
@@ -308,7 +357,7 @@ pub struct OnTurnReplyArgs {
 
 /// The arguments of `kubeclaw/on_tool_call`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OnToolCallArgs {
     /// The model-visible tool name.
     pub tool: String,
@@ -331,7 +380,7 @@ pub struct OnToolCallArgs {
 
 /// The arguments of `kubeclaw/on_tool_result`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct OnToolResultArgs {
     /// The model-visible tool name.
     pub tool: String,
@@ -351,6 +400,7 @@ pub struct OnToolResultArgs {
 
 /// The arguments of `kubeclaw/on_task_complete`. Unknown fields are tolerated (the schema allows them).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct OnTaskCompleteArgs {
     /// Always `task_completed`.
     pub event: String,
@@ -388,7 +438,7 @@ pub struct OnTaskCompleteArgs {
 
 /// The arguments of a principal-lifecycle hook (`on_principal_disabled`, `on_principal_enabled`, `on_principal_erased`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[non_exhaustive]
 pub struct LifecycleArgs {
     /// The principal the event is about.
     pub principal: String,
@@ -402,6 +452,7 @@ pub struct LifecycleArgs {
 
 /// One MCP content block of a hook result.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Content {
     /// The block type (`text` for a text block).
     #[serde(rename = "type")]
@@ -413,6 +464,7 @@ pub struct Content {
 
 /// Text to store with one attachment (`kubeclaw/retain`, `on_attachment` only).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Retain {
     /// The descriptor index of the attachment.
     pub index: u64,
@@ -422,6 +474,7 @@ pub struct Retain {
 
 /// The `_meta` of a hook result.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HookMeta {
     /// The message shown to the user on an `on_turn_pre` deny (or the reason of an `ask`).
     #[serde(
@@ -468,7 +521,8 @@ pub struct HookMeta {
 }
 
 /// What a capability returns from a hook call: an MCP tool result plus an optional `_meta`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HookResult {
     /// MCP `isError`.
     #[serde(rename = "isError", default, skip_serializing_if = "Option::is_none")]
@@ -480,15 +534,37 @@ pub struct HookResult {
     pub meta: Option<HookMeta>,
 }
 
+impl Content {
+    /// A `text` block.
+    pub fn text(text: impl Into<String>) -> Self {
+        Content {
+            kind: "text".to_string(),
+            text: Some(text.into()),
+        }
+    }
+}
+
+impl Retain {
+    /// Text to store with the attachment at descriptor `index`.
+    pub fn new(index: u64, text: impl Into<String>) -> Self {
+        Retain {
+            index,
+            text: text.into(),
+        }
+    }
+}
+
 impl HookResult {
+    /// The documented "not handled" reply: no content, no metadata (what `HookResult::default()` returns).
+    pub fn not_handled() -> Self {
+        HookResult::default()
+    }
+
     /// A successful result with one text block and no metadata (the context an `on_turn_pre` hook injects, for example).
     pub fn text(text: impl Into<String>) -> Self {
         HookResult {
             is_error: Some(false),
-            content: vec![Content {
-                kind: "text".to_string(),
-                text: Some(text.into()),
-            }],
+            content: vec![Content::text(text)],
             meta: None,
         }
     }
