@@ -89,6 +89,13 @@ patches:
         value:
           name: KUBECLAW_SELF_ERASE
           value: "true"
+      # docs/specs/2026-12-02-v2-agent-run-api.md: `/v1/agent-runs` on the admin listener and the system channel `kubeclaw-api`. Fail closed until an
+      # operator binds a role to the channel and sets its ceiling_role; no test but e2e/tests/agent_run_api.rs does, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_AGENT_RUN_API
+          value: "true"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:

@@ -2420,6 +2420,8 @@ A BACKGROUND run whose coordinator restarted (or was stopped for a deploy) is re
 
 Spec: `docs/specs/2026-11-23-v2-gateway-agent-runs.md`. Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin view: `docs/ADMIN-API.md`, "Subagents". A capability that is called during a live turn can start a subagent run of an operator-defined profile ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) and take its report, without the model asking for it. Background runs are not available this way: only the synchronous, in-turn form exists.
 
+**Two routes share the path `POST /v1/agent-runs`.** This section is about the one on the workload gateway: it is synchronous (the call returns the report when the run ends), a capability calls it with a capability delegation token in `x-kubeclaw-delegation`, and it works only inside a live turn. The route of the same path on the admin listener is another API for users and their automation: it is asynchronous (`202` with a run id, then `GET /v1/agent-runs/<id>`), it is called with a user session token or an API key, and it is not available to a capability. See `docs/ADMIN-API.md`, "Agent runs API", and `docs/INSTALL.md`, "The agent runs API".
+
 ### Declare it
 
 List the profiles you may start in `uses.agents` ([section 1](#1-declare-uses)); add `uses.attachments` too if you pass attachments. The user must hold `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `invoke tool:kubeclaw/read_attachment` when you pass attachments), under the channel ceiling, exactly as for a model-started run. Neither is seeded.
