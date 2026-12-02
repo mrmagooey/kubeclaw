@@ -595,6 +595,10 @@ fn live_restore(g: &mut LiveGuard) -> Result<()> {
         .trim()
         .parse()
         .with_context(|| format!("deployment/coordinator spec.replicas is not a number: {replicas:?}"))?;
+    anyhow::ensure!(
+        g.original_replicas >= 1,
+        "HARNESS_BROKEN: deployment/coordinator is at 0 replicas (an earlier aborted run?); scale it to 1 or run e2e/cluster-refresh.sh first"
+    );
     g.scaled_down = true;
     scale_coordinator(0)?;
     wait_no_coordinator_pod()?;

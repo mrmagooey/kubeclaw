@@ -51,7 +51,7 @@ conversions; the `packaging` CI job; `CoordinatorConfig::from_lookup` and the re
 budget e2e; the startup keep-forever INFO line; status files.
 
 Out: a rationale column on `authz_audit` linking policy rows to a conversation (new column; the limit is documented instead); deleting
-audit rows; a separate listener for `/v1/*`; changing any retention default; a migration (none in R2; the next stays `0097`); a needle-count
+audit rows; a separate listener for `/v1/*`; changing any retention default; a migration (none planned; review added `0097`, see the errata below); a needle-count
 ratchet; deleting all prose pins; the live-restore test in the gate; multi-replica anything.
 
 ## Decision table (effective set; G ids replace the log's E ids)
@@ -141,9 +141,9 @@ that ref). Then, in the same transaction and before the DELETE: `UPDATE approval
 conversation_ref = $2 AND rationale IS NOT NULL` and `UPDATE authz_audit SET rationale = NULL WHERE rationale IS NOT NULL AND (agent_run_id =
 ANY($run_ids) OR turn_id = ANY($turn_ids))`. No lookup through the `turn` table (its rows are deleted early in the same transaction,
 `:1932`, and pruned after 30 days anyway). Lock order stays task -> agent_run -> approval_request. The audit statement is skipped when both id
-lists are empty (the common case); no index exists on `authz_audit.agent_run_id` or `turn_id`, so a non-empty case scans the table once per
-erased conversation: accepted, stated in risk 445, and a partial index `WHERE rationale IS NOT NULL` is the follow-up if a measurement shows a
-retention pass (up to 500 conversations) is too slow. `EraseCounts` gains `rationale_scrubbed` (rows scrubbed across both statements); the
+lists are empty (the common case); review added migration `0097` with partial indexes `WHERE rationale IS NOT NULL` on `authz_audit (agent_run_id)`, `authz_audit (turn_id)` and
+`approval_request (channel_instance, conversation_ref)`, and split the audit statement into one UPDATE per key, so a non-empty case uses an
+index instead of scanning (risk 445). `EraseCounts` gains `rationale_scrubbed` (rows scrubbed across both statements); the
 conversation-erase audit reason (`:2084`) gains `rationale_scrubbed={}`; the admin and retention tracing lines print it. A conversation erase
 returns `Ok(None)` when the conversation is gone, so a re-run writes nothing. `EraseReport` (principal erase) does not aggregate the
 conversations' counts: their numbers are in their own audit rows.
@@ -397,7 +397,7 @@ empty. Defaults do not change. Unit tests: the pure function over default settin
 ## 13. Status files (G14)
 
 - `docs/PROJECT-STATE.md`: a status row "**Governance, docs and tests (goal-review remediation R2)**" after the R1 row (`:142`) with the live-restore
-  run result; a "Current numbers" bullet (no migration, no proto change; highest accepted risk 448 (next is 449); no new variables, one documented
+  run result; a "Current numbers" bullet (migration `0097`, no proto change; highest accepted risk 448 (next is 449); no new variables, one documented
   knob (`KUBECLAW_RETENTION_TICK_SECS`), the `packaging` job); risks (the highest existing is 444, `:2524`): **445** the rationale scrub scope
   (rows reachable via run id or approval turn id; policy-path rows keep theirs until a principal erase or audit retention; audit rows of
   already-pruned approvals; the per-conversation audit scan cost); **446** the agent-run API shares the admin listener (exposure needs a filtering
@@ -428,8 +428,13 @@ converted files) and `scripts/ci.sh docs`.
 
 - Rationale on ordinary chat-turn policy rows survives a conversation-only erase until a principal erase or `KUBECLAW_RETENTION_AUDIT_DAYS`;
   operators with `KUBECLAW_TOOL_RATIONALE` on and no audit retention keep it indefinitely (445).
-- A conversation erase of a conversation with runs or approvals scans `authz_audit` without an index (445).
+- A conversation erase of a conversation with runs or approvals uses the `0097` partial indexes; their first build blocks writes during the upgrade (445; INSTALL "Upgrading").
 - The agent-run API exposure needs an operator-built filtering proxy; a wholesale 9002 exposure is a documented mistake, not prevented (446).
 - Prose pins remain for trust statements, so editing those sentences still costs a test edit (447).
 - The live-restore path is exercised only on request (448).
 - The refusal wording of an erased user's later messages differs by scheme (a documented fact, not a fix).
+
+
+## Errata (review)
+
+- Migration `0097` (partial indexes for the rationale scrub) was added in review; the conversation-erase audit scrub runs as two UPDATEs (by run id, then by turn id) and the `approval_request` scrub also matches `agent_run_id`. Erases retry their transaction up to 3 times on `40P01`/`40001`.

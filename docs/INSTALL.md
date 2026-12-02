@@ -2493,7 +2493,15 @@ To get replication, point-in-time recovery or provider-managed backups, run Post
 
 The general order for every upgrade; features that have their own upgrade notes keep them in their own sections, linked below.
 
-1. **Read the release notes.** In `CHANGELOG.md` read the `Unreleased` section and every version between yours and the target for behaviour changes, new settings and one-time costs. One kind matters for planning: migrations that build an index at the first start. `0089` and `0090` build indexes that block writes to their tables while they run, before the coordinator listens, so the first start of a large install is slower; "Retention" describes how to pre-build them with `CREATE INDEX CONCURRENTLY` and when you need to.
+1. **Read the release notes.** In `CHANGELOG.md` read the `Unreleased` section and every version between yours and the target for behaviour changes, new settings and one-time costs. One kind matters for planning: migrations that build an index at the first start. `0089` and `0090` build indexes that block writes to their tables while they run, before the coordinator listens, so the first start of a large install is slower; "Retention" describes how to pre-build them with `CREATE INDEX CONCURRENTLY` and when you need to. `0097` does the same for three partial indexes used by the erase rationale scrub, on `authz_audit` (often the largest table: written on every policy decision, kept forever by default) and `approval_request`; on a large install pre-build them while the old version runs, each statement on its own (not in a transaction):
+
+   ```sql
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS authz_audit_rationale_run_idx ON authz_audit (agent_run_id) WHERE rationale IS NOT NULL;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS authz_audit_rationale_turn_idx ON authz_audit (turn_id) WHERE rationale IS NOT NULL;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS approval_request_rationale_conv_idx ON approval_request (channel_instance, conversation_ref) WHERE rationale IS NOT NULL;
+   ```
+
+   The migration's `IF NOT EXISTS` then accepts them (drop and rebuild an `INVALID` one, as described under "Retention").
 2. **Take a backup** (see "Backup and restore"); this is the restore point that makes a rollback possible, because migrations only go forward:
 
    ```bash
