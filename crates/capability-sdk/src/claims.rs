@@ -49,6 +49,7 @@ impl GroupClaim {
 /// what it is given. Every member is `None` for "not declared or not
 /// disclosed".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct PrincipalClaims {
     /// Whether the channel verified the sender.
     pub channel_verified: Option<bool>,
@@ -166,4 +167,6 @@ pub struct IdentityClaims {
     pub conversation_kind: Option<String>,
     /// `Some("probe")` for the coordinator's health probes.
     pub purpose: Option<String>,
+    /// When the token expires (`exp`, Unix seconds). Already enforced by the verifier; exposed for caches that must not outlive it.
+    pub exp: i64,
 }

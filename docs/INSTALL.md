@@ -345,7 +345,7 @@ No `kubeclaw-broker` binary on your workstation? Run it from the broker image: s
 `init-keyring` writes the file at mode 0400 itself; the Secret is
 re-mounted at mode 0440 (`deploy/base/broker.yaml`'s `defaultMode: 0440`),
 readable by the image's non-root user via the pod's `fsGroup: 65532` —
-`KeyRing::load` rejects a world-readable file but accepts group-readable.
+`KeyRing::load` accepts a file at mode 0400 or 0440 and rejects any other permission bit (so a world-readable file, and any write bit, is refused).
 Both the broker and the coordinator mount the same Secret.
 
 ## 7. Apply

@@ -34,6 +34,8 @@ fn a_valid_token_verifies_and_carries_the_pinned_context() {
     assert_eq!(claims.channel_instance, "ci");
     assert_eq!(claims.conversation_ref, "cr");
     assert_eq!(claims.purpose, None);
+    let now = KeyRing::expiry_secs(Duration::ZERO).unwrap();
+    assert!((claims.exp - now - 60).abs() <= 2, "exp is the token's expiry");
 }
 
 #[test]

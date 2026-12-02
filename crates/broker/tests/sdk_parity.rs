@@ -64,14 +64,14 @@ fn the_broker_and_the_sdk_share_one_verifying_key_ring_type() {
 #[test]
 fn an_identity_token_minted_by_the_broker_verifies_in_the_sdk_with_every_claim() {
     let ring = KeyRing::generate("k1");
-    let claims = sdk::PrincipalClaims {
-        channel_verified: Some(true),
-        channel_trust: Some("verified".into()),
-        username: Some("alice".into()),
-        email: Some(None),
-        groups: Some(vec![sdk::GroupClaim::new("ops", "local")]),
-        conversation_kind: Some("group".into()),
-    };
+    let claims = principal_claims_with(|c| {
+c.channel_verified = Some(true);
+c.channel_trust = Some("verified".into());
+c.username = Some("alice".into());
+c.email = Some(None);
+c.groups = Some(vec![sdk::GroupClaim::new("ops", "local")]);
+c.conversation_kind = Some("group".into());
+});
     let token = ring
         .mint_identity_with("p", "ci", "cr", AUD, &claims, TTL)
         .unwrap();
@@ -215,4 +215,11 @@ fn the_keys_endpoint_json_reads_back_as_the_sdk_type_and_the_jwks_agree() {
     let parsed: sdk::VerifyingKeyRing = serde_json::from_value(broker_json.clone()).unwrap();
     assert_eq!(serde_json::to_value(&parsed).unwrap(), broker_json);
     assert_eq!(parsed.to_jwks(), ring.verifying_only().to_jwks());
+}
+
+/// `sdk::PrincipalClaims` is `#[non_exhaustive]`: build one from the default by assigning fields.
+fn principal_claims_with(f: impl FnOnce(&mut sdk::PrincipalClaims)) -> sdk::PrincipalClaims {
+    let mut c = sdk::PrincipalClaims::default();
+    f(&mut c);
+    c
 }

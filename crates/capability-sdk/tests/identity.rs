@@ -153,11 +153,10 @@ fn payload_json(token: &str) -> serde_json::Value {
 fn identity_token_conversation_kind_roundtrips_and_is_absent_when_not_declared() {
     let ring = KeyRing::generate("k1");
     for kind in ["direct", "group"] {
-        let with = PrincipalClaims {
-            channel_verified: Some(true),
-            conversation_kind: Some(kind.into()),
-            ..Default::default()
-        };
+        let with = principal_claims_with(|c| {
+            c.channel_verified = Some(true);
+            c.conversation_kind = Some(kind.into());
+        });
         let tok = ring
             .mint_identity_with("p", "chan", "conv", "echo", &with, Duration::from_secs(60))
             .unwrap();
@@ -166,10 +165,9 @@ fn identity_token_conversation_kind_roundtrips_and_is_absent_when_not_declared()
         assert_eq!(c.conversation_kind.as_deref(), Some(kind));
     }
     // Positive control above; now: not declared = not serialised at all, and reads back None.
-    let without = PrincipalClaims {
-        channel_verified: Some(true),
-        ..Default::default()
-    };
+    let without = principal_claims_with(|c| {
+        c.channel_verified = Some(true);
+    });
     let tok = ring
         .mint_identity_with(
             "p",
@@ -192,21 +190,19 @@ fn identity_token_conversation_kind_roundtrips_and_is_absent_when_not_declared()
 
 #[test]
 fn names_lists_conversation_kind_after_groups() {
-    let c = PrincipalClaims {
-        channel_verified: Some(true),
-        groups: Some(vec![]),
-        conversation_kind: Some("group".into()),
-        ..Default::default()
-    };
+    let c = principal_claims_with(|c| {
+        c.channel_verified = Some(true);
+        c.groups = Some(vec![]);
+        c.conversation_kind = Some("group".into());
+    });
     assert_eq!(
         c.names(),
         vec!["channel_verified", "groups", "conversation_kind"]
     );
     assert_eq!(
-        PrincipalClaims {
-            conversation_kind: Some("direct".into()),
-            ..Default::default()
-        }
+        principal_claims_with(|c| {
+            c.conversation_kind = Some("direct".into());
+        })
         .names(),
         vec!["conversation_kind"]
     );
@@ -215,11 +211,10 @@ fn names_lists_conversation_kind_after_groups() {
 #[test]
 fn channel_trust_round_trips_and_is_absent_from_the_payload_when_none() {
     let ring = KeyRing::generate("k1");
-    let with = PrincipalClaims {
-        channel_verified: Some(false),
-        channel_trust: Some("attested".into()),
-        ..Default::default()
-    };
+    let with = principal_claims_with(|c| {
+        c.channel_verified = Some(false);
+        c.channel_trust = Some("attested".into());
+    });
     let tok = ring
         .mint_identity_with("p", "chan", "conv", "echo", &with, Duration::from_secs(60))
         .unwrap();
@@ -230,10 +225,9 @@ fn channel_trust_round_trips_and_is_absent_from_the_payload_when_none() {
         (Some(false), Some("attested"))
     );
     // Positive control: when None the key is not serialised at all.
-    let without = PrincipalClaims {
-        channel_verified: Some(true),
-        ..Default::default()
-    };
+    let without = principal_claims_with(|c| {
+        c.channel_verified = Some(true);
+    });
     let tok = ring
         .mint_identity_with(
             "p",
@@ -256,21 +250,19 @@ fn channel_trust_round_trips_and_is_absent_from_the_payload_when_none() {
 
 #[test]
 fn names_lists_channel_trust_right_after_channel_verified() {
-    let c = PrincipalClaims {
-        channel_verified: Some(false),
-        channel_trust: Some("unverified".into()),
-        username: Some("u".into()),
-        ..Default::default()
-    };
+    let c = principal_claims_with(|c| {
+        c.channel_verified = Some(false);
+        c.channel_trust = Some("unverified".into());
+        c.username = Some("u".into());
+    });
     assert_eq!(
         c.names(),
         vec!["channel_verified", "channel_trust", "username"]
     );
     assert_eq!(
-        PrincipalClaims {
-            channel_trust: Some("x".into()),
-            ..Default::default()
-        }
+        principal_claims_with(|c| {
+            c.channel_trust = Some("x".into());
+        })
         .names(),
         vec!["channel_trust"]
     );
@@ -310,14 +302,14 @@ fn absent_empty_and_null_survive_as_three_distinct_states() {
     let ring = KeyRing::generate("k1");
     let vonly = ring.verifying_only();
     // declared, nothing to disclose: email null, groups []
-    let declared_empty = PrincipalClaims {
-        channel_verified: Some(true),
-        channel_trust: None,
-        username: None,
-        email: Some(None),
-        groups: Some(vec![]),
-        conversation_kind: None,
-    };
+    let declared_empty = principal_claims_with(|c| {
+        c.channel_verified = Some(true);
+        c.channel_trust = None;
+        c.username = None;
+        c.email = Some(None);
+        c.groups = Some(vec![]);
+        c.conversation_kind = None;
+    });
     let tok = ring
         .mint_identity_with(
             "p",
@@ -469,16 +461,14 @@ fn the_claim_names_list_follows_the_documented_order_and_only_what_is_present() 
         ]
     );
     assert_eq!(PrincipalClaims::default().names(), Vec::<&str>::new());
-    let only_flag = PrincipalClaims {
-        channel_verified: Some(false),
-        ..Default::default()
-    };
+    let only_flag = principal_claims_with(|c| {
+        c.channel_verified = Some(false);
+    });
     assert_eq!(only_flag.names(), vec!["channel_verified"]);
-    let declared_empty = PrincipalClaims {
-        email: Some(None),
-        groups: Some(vec![]),
-        ..Default::default()
-    };
+    let declared_empty = principal_claims_with(|c| {
+        c.email = Some(None);
+        c.groups = Some(vec![]);
+    });
     assert_eq!(
         declared_empty.names(),
         vec!["email", "groups"],
@@ -572,12 +562,11 @@ fn an_old_verifier_view_reads_a_probe_token_and_its_ttl_is_honoured() {
 #[test]
 fn a_task_event_identity_carries_the_principal_the_purpose_and_an_empty_conversation_ref() {
     let ring = KeyRing::generate("k1");
-    let claims = PrincipalClaims {
-        channel_verified: Some(true),
-        channel_trust: Some("verified".into()),
-        email: Some(Some("alice@example.com".into())),
-        ..Default::default()
-    };
+    let claims = principal_claims_with(|c| {
+        c.channel_verified = Some(true);
+        c.channel_trust = Some("verified".into());
+        c.email = Some(Some("alice@example.com".into()));
+    });
     let p = "0b9a1f9e-1c5e-4d52-9a3e-7f1d2c3b4a5d";
     let tok = ring
         .mint_identity_with_purpose(
@@ -780,15 +769,22 @@ struct OldVerifierView {
 }
 
 fn all_claims() -> PrincipalClaims {
-    PrincipalClaims {
-        channel_verified: Some(true),
-        channel_trust: Some("verified".to_string()),
-        username: Some("alice".to_string()),
-        email: Some(Some("alice@example.com".to_string())),
-        groups: Some(vec![
+    principal_claims_with(|c| {
+        c.channel_verified = Some(true);
+        c.channel_trust = Some("verified".to_string());
+        c.username = Some("alice".to_string());
+        c.email = Some(Some("alice@example.com".to_string()));
+        c.groups = Some(vec![
             GroupClaim::new("authors", "local"),
             GroupClaim::new("authors", "oidc:https://idp.example"),
-        ]),
-        conversation_kind: None,
-    }
+        ]);
+        c.conversation_kind = None;
+    })
+}
+
+/// `PrincipalClaims` is `#[non_exhaustive]`: build one from the default by assigning fields.
+fn principal_claims_with(f: impl FnOnce(&mut PrincipalClaims)) -> PrincipalClaims {
+    let mut c = PrincipalClaims::default();
+    f(&mut c);
+    c
 }

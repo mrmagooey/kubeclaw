@@ -1960,17 +1960,24 @@ mod tests {
         assert_eq!(claims.principal, "user-1");
     }
 
+    /// `PrincipalClaims` is `#[non_exhaustive]`: build one from the default by assigning fields.
+    fn principal_claims_with(f: impl FnOnce(&mut PrincipalClaims)) -> PrincipalClaims {
+        let mut c = PrincipalClaims::default();
+        f(&mut c);
+        c
+    }
+
     #[test]
     fn whoami_echoes_exactly_the_present_claims_and_keeps_null_empty_and_absent_distinct() {
         let ring = KeyRing::generate("k1");
-        let declared_empty = PrincipalClaims {
-            channel_verified: Some(true),
-            channel_trust: None,
-            username: None,
-            email: Some(None),
-            groups: Some(vec![]),
-            conversation_kind: None,
-        };
+        let declared_empty = principal_claims_with(|c| {
+            c.channel_verified = Some(true);
+            c.channel_trust = None;
+            c.username = None;
+            c.email = Some(None);
+            c.groups = Some(vec![]);
+            c.conversation_kind = None;
+        });
         let tok = ring
             .mint_identity_with(
                 "p",
@@ -1995,14 +2002,14 @@ mod tests {
         assert_eq!(echoed, v);
         assert_eq!(r["isError"], false);
         // positive control: a token with every claim shows every claim
-        let full = PrincipalClaims {
-            channel_verified: Some(false),
-            channel_trust: Some("attested".into()),
-            username: Some("alice".into()),
-            email: Some(Some("a@example.com".into())),
-            groups: Some(vec![GroupClaim::new("authors", "local")]),
-            conversation_kind: Some("group".into()),
-        };
+        let full = principal_claims_with(|c| {
+            c.channel_verified = Some(false);
+            c.channel_trust = Some("attested".into());
+            c.username = Some("alice".into());
+            c.email = Some(Some("a@example.com".into()));
+            c.groups = Some(vec![GroupClaim::new("authors", "local")]);
+            c.conversation_kind = Some("group".into());
+        });
         let tok = ring
             .mint_identity_with("p", "c", "r", "echo", &full, Duration::from_secs(60))
             .unwrap();
@@ -2021,7 +2028,7 @@ mod tests {
     #[test]
     fn claims_json_reflects_conversation_kind_only_when_present() {
         let ring = KeyRing::generate("k1");
-        let only_kind = PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() };
+        let only_kind = principal_claims_with(|c| c.conversation_kind = Some("direct".into()));
         let tok = ring.mint_identity_with("p", "c", "r", "echo", &only_kind, Duration::from_secs(60)).unwrap();
         let v = claims_json(&ring.verifying_only().verify_identity(&tok, "echo").unwrap());
         assert_eq!(v, json!({"conversation_kind": "direct"}), "{v}");

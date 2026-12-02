@@ -58,9 +58,12 @@ pub fn principal_claims(
 ) -> PrincipalClaims {
     // D4: disclosed iff channel_verified is absent (service mode) or true.
     let disclosed = channel_verified != Some(false);
-    let mut out = PrincipalClaims {
-        channel_verified,
-        ..Default::default()
+    // `PrincipalClaims` is `#[non_exhaustive]` (other crate): start from the default and assign.
+    #[allow(clippy::field_reassign_with_default)]
+    let mut out = {
+        let mut c = PrincipalClaims::default();
+        c.channel_verified = channel_verified;
+        c
     };
     if !disclosed {
         return out;
@@ -411,13 +414,7 @@ mod tests {
         let a = attrs(&[("authors", IDP)]);
         let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
         let c = principal_claims(&all, &a, Some(false));
-        assert_eq!(
-            c,
-            PrincipalClaims {
-                channel_verified: Some(false),
-                ..Default::default()
-            }
-        );
+        assert_eq!(c.channel_verified, Some(false));
         assert_eq!(c.names(), vec!["channel_verified"]);
         // positive controls: the same declaration IS disclosed on a verified channel and in service mode
         assert_eq!(

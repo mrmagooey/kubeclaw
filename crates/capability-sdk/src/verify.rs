@@ -253,6 +253,7 @@ impl VerifyingKeyRing {
             groups: claims.groups,
             conversation_kind: claims.conversation_kind,
             purpose: claims.purpose,
+            exp: claims.exp,
         })
     }
 
