@@ -78,7 +78,22 @@ impl From<sqlx::Error> for PrincipalEraseError {
 /// and returns all-zero counts (and writes no audit row). The caller has already disabled the user and owns the
 /// conversation, service and secret steps. `actor` and `via` (`'admin'` for an operator, `'self'` for self-erasure; the audit row's
 /// `principal` and `via`) name who erases. Also deletes the principal's pending `self_erase_request` rows (uncounted).
+///
+/// The whole transaction is retried up to three times on a deadlock or serialization failure (SQLSTATE 40P01 / 40001): it is idempotent.
 pub async fn erase_principal_rows(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    actor: PrincipalId,
+    via: &str,
+) -> Result<PrincipalEraseCounts, PrincipalEraseError> {
+    crate::db::retry_tx(
+        |e: &PrincipalEraseError| matches!(e, PrincipalEraseError::Db(e) if crate::db::is_retryable_anyhow(e)),
+        || erase_principal_rows_once(pool, user, actor, via),
+    )
+    .await
+}
+
+async fn erase_principal_rows_once(
     pool: &PgPool,
     user: uuid::Uuid,
     actor: PrincipalId,

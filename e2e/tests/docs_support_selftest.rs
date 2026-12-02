@@ -326,23 +326,33 @@ fn an_empty_forbidden_needle_fails_on_an_empty_document_and_says_why() {
     );
 }
 
-const RISKS: &str = "### Accepted risks\n\n9. Not a risk of the list but a step.\n\n445. **Rationale.** Text.\n446. Plain title.\n   447. **Indented.** Text.\nSee 448. Elsewhere.\n- 449. **In a bullet.** Text.\n";
+const RISKS: &str = "## 3. What is built\n\n999. **Before the list.** A numbered line outside the accepted-risks list.\n\n## 4. Accepted risks (carried, not forgotten)\n\n9. Not a risk of the list but a step.\n\n445. **Rationale.** Text.\n446. Plain title.\n   447. **Indented.** Text.\nSee 448. Elsewhere.\n- 449. **In a bullet.** Text.\n450. **Last in the list.** Text.\n\n## 5. What to do next\n\n451. **After the list.** A numbered line past the list.\n";
 const GAPS: &str = "| # | Scenario | Status | Notes |\n| 1 | Web chat | partial | x |\n| Data governance | present | Retention. |\n|  Extension ecosystem (release tags, SDK)  |  partial  | y |\nData governance | not a row\n";
 
 #[test]
-fn risk_exists_reads_numbered_lines_ignoring_bold_and_indentation() {
-    assert!(risk_exists(RISKS, 445) && risk_exists(RISKS, 446) && risk_exists(RISKS, 447));
+fn risk_exists_reads_only_column_zero_bold_numbered_lines_of_the_accepted_risks_list() {
+    assert!(risk_exists(RISKS, 445) && risk_exists(RISKS, 450));
+    assert!(!risk_exists(RISKS, 446), "a plain (not bold) title is not a risk line");
+    assert!(!risk_exists(RISKS, 447), "an indented line is not at column 0");
+    assert!(!risk_exists(RISKS, 448), "a number inside a sentence is no risk");
+    assert!(!risk_exists(RISKS, 449), "a bullet is not a numbered risk line");
+    assert!(!risk_exists(RISKS, 9), "a non-bold step is not a risk");
     assert!(
-        !risk_exists(RISKS, 448),
-        "a number inside a sentence is no risk"
+        !risk_exists(RISKS, 999),
+        "a numbered line before the accepted-risks heading does NOT count"
     );
     assert!(
-        !risk_exists(RISKS, 449),
-        "a bullet is not a numbered risk line"
+        !risk_exists(RISKS, 451),
+        "a numbered line after the next `## ` heading does NOT count"
     );
     assert!(!risk_exists(RISKS, 444) && !risk_exists("", 1));
-    assert_eq!(highest_risk(RISKS), 447);
+    assert_eq!(highest_risk(RISKS), 450, "999 and 451 are outside the list");
     assert_eq!(highest_risk("no risks here\n"), 0);
+    assert_eq!(
+        highest_risk("445. **No heading.** Text.\n"),
+        0,
+        "without the accepted-risks heading nothing counts"
+    );
 }
 
 #[test]

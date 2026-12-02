@@ -485,7 +485,7 @@ group is 2 and unknown `NULL` reads as group) that has at least one user message
 For self-erase `also` adds the conversation the request was made in (`EraseDeps.request_conversation`) unless it is a group or another sender
 spoke in it. Why this signal: `conversation_member` rows are written only for groups (`replace_roster` requires `kind = 2`), `turn` rows are
 pruned after 30 days (`turn_days`), and `owner_principal` is empty here; `message.native_identity` is written on every inbound user row and
-lives and dies with the conversation. Known limit: the identity rows are removed by the transactional rest of the erase, after the (corrected by E17)
+lives and dies with the conversation. Known limit: the identity rows are removed by the transactional rest of the erase (corrected by E17), after the
 conversations; a re-run after that point finds no direct conversation by sender (the first run erased them). Admin erase now also erases
 such conversations: the admin user-erase text changes ("Which conversations" in ADMIN-API; INSTALL "Erasing a person").
 

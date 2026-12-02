@@ -484,7 +484,8 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
 }
 
 /// The classes whose age setting is 0 (keep forever), by `class` label: the audit log, task results, agent runs and conversations by
-/// default. The other classes have a nonzero default (and a minimum of 1 or more), so they are never listed in practice.
+/// default. The other classes have a nonzero default, but `0` (keep forever) is accepted for every one of them (`usage_daily` too: its floor of 32
+/// applies only to a nonzero value), so each is listed when set to 0.
 pub fn keep_forever_classes(s: &RetentionSettings) -> Vec<&'static str> {
     [
         ("audit", s.audit_days),
@@ -493,6 +494,7 @@ pub fn keep_forever_classes(s: &RetentionSettings) -> Vec<&'static str> {
         ("agent_run", s.agent_run_days),
         ("turn", s.turn_days),
         ("usage", s.usage_days),
+        ("usage_daily", s.usage_daily_days),
         (CONVERSATION_CLASS, s.conversation_days),
     ]
     .into_iter()
@@ -605,6 +607,8 @@ mod tests {
         };
         assert_eq!(keep_forever_classes(&defaults), ["audit", "task_result", "agent_run", "conversation"]);
         assert!(keep_forever_classes(&settings(7)).is_empty(), "every class set: nothing to log");
+        let zero_daily = RetentionSettings { usage_daily_days: 0, ..settings(7) };
+        assert_eq!(keep_forever_classes(&zero_daily), ["usage_daily"], "0 is accepted for usage_daily and keeps it forever");
     }
 
     #[test]

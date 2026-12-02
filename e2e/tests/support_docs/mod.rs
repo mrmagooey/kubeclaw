@@ -178,28 +178,50 @@ pub fn assert_table_row(name: &str, doc_raw: &str, row_prefix: &str) {
     panic!("{msg}");
 }
 
-/// The number of an accepted-risk line (`N. **Title.** text`, bold markers ignored), if `line` is one.
+/// The accepted-risks list of `docs/PROJECT-STATE.md`: the text after its `## ... Accepted risks ...` heading, up to the next `## `
+/// heading (empty when there is no such heading). A numbered line elsewhere in the file (a milestone row, a step list, a prose example)
+/// is not a risk.
+fn accepted_risks_section(project_state_raw: &str) -> &str {
+    let mut start = None;
+    let mut offset = 0;
+    for line in project_state_raw.split_inclusive('\n') {
+        let heading = line.starts_with("## ");
+        if let Some(from) = start {
+            if heading {
+                return &project_state_raw[from..offset];
+            }
+        } else if heading && line.contains("Accepted risks") {
+            start = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    start.map_or("", |from| &project_state_raw[from..])
+}
+
+/// The number of an accepted-risk line, if `line` is one: it starts at column 0 with `N. **` (a title in bold).
 fn risk_number(line: &str) -> Option<u32> {
-    let plain = line.trim_start().replace("**", "");
-    let (digits, rest) = plain.split_once(". ")?;
+    let (digits, rest) = line.split_once(". **")?;
     if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    // A risk line carries a title; a bare number would be a stray list item.
+    // A risk line carries a title; a bare marker would be a stray list item.
     (!rest.trim().is_empty())
         .then(|| digits.parse().ok())
         .flatten()
 }
 
-/// Structural pin of a risk: `project_state_raw` (the file as on disk) has a line starting `n. ` (bold markers ignored), so the
-/// title and text may be reworded freely. Docs "Structural, not prose" rule: docs/DOC-TESTS.md.
+/// Structural pin of a risk: the accepted-risks list of `project_state_raw` (the file as on disk) has a line starting `n. **` at column
+/// 0, so the title and text may be reworded freely. Docs "Structural, not prose" rule: docs/DOC-TESTS.md.
 pub fn risk_exists(project_state_raw: &str, n: u32) -> bool {
-    project_state_raw.lines().any(|l| risk_number(l) == Some(n))
+    accepted_risks_section(project_state_raw)
+        .lines()
+        .any(|l| risk_number(l) == Some(n))
 }
 
-/// The highest risk number of `project_state_raw` (0 when there is none). A test that pins it must change when a risk is added.
+/// The highest risk number of the accepted-risks list of `project_state_raw` (0 when there is none). A test that pins it must change
+/// when a risk is added.
 pub fn highest_risk(project_state_raw: &str) -> u32 {
-    project_state_raw
+    accepted_risks_section(project_state_raw)
         .lines()
         .filter_map(risk_number)
         .max()
@@ -211,7 +233,7 @@ pub fn assert_risk_exists(n: u32) {
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert!(
         risk_exists(&raw, n),
-        "docs/PROJECT-STATE.md has no accepted-risk entry {n} (a line starting `{n}. `); highest is {}",
+        "docs/PROJECT-STATE.md has no accepted-risk entry {n} (a line starting `{n}. **` in the accepted-risks list); highest is {}",
         highest_risk(&raw)
     );
 }

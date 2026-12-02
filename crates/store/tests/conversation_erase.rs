@@ -990,3 +990,54 @@ async fn conversation_erase_without_runs_or_approvals_scrubs_nothing() {
     assert_eq!(c.rationale_scrubbed, 0);
     assert_eq!(count(&pool, "SELECT count(*) FROM authz_audit WHERE rationale = 'kept'").await, 1);
 }
+
+/// L7: an API or subagent run's approval can carry a conversation_ref other than the conversation's; it is reached by `agent_run_id`, and
+/// its turn id leads to the audit row. A row reached by both the run id and the turn id is counted once (the two audit UPDATEs are split
+/// per key, the second only sees rows still carrying a rationale). Migration 0097's partial indexes exist.
+#[tokio::test]
+async fn conversation_erase_scrubs_a_run_approval_with_another_ref_and_counts_a_doubly_keyed_audit_row_once() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "c1").await;
+    let user = insert_user(&pool, "u1").await;
+    let doomed = load_or_create_conversation(&pool, "c1", "doomed").await.unwrap().0;
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO agent_run (id, profile, mode, principal, conversation_id, channel_instance_id, conversation_ref, \
+            parent_turn_id, parent_tool_use_id, status, profile_snapshot, effective_tools, task_text) \
+         VALUES ($1, 'general', 'background', $2, $3, 'c1', 'api-synthetic-ref', 'p1', 'u', 'completed', '{}', '[]', '')",
+    )
+    .bind(run).bind(user).bind(doomed)
+    .execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
+             state, expires_at, decided_at, rationale, agent_run_id) \
+         VALUES (gen_random_uuid(), $1, 'turn-api', 'c1', 'api-synthetic-ref', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', \
+                 now() + interval '1 hour', now(), 'api run approval', $2)",
+    )
+    .bind(user).bind(run)
+    .execute(&pool).await.unwrap();
+    for (resource, turn, run_id) in [("approval:api", Some("turn-api"), None), ("both:keys", Some("turn-api"), Some(run)), ("run:only", None, Some(run))] {
+        sqlx::query(
+            "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, turn_id, agent_run_id, rationale, created_at) \
+             VALUES ($1, 'invoke', $2, 'allow', 'r', $3, $4, 'model text', now())",
+        )
+        .bind(user).bind(resource).bind(turn).bind(run_id)
+        .execute(&pool).await.unwrap();
+    }
+    let c = erase(&pool, "c1", "doomed").await.unwrap().expect("erased");
+    assert_eq!(c.rationale_scrubbed, 4, "the approval row (by run id) plus three audit rows, the doubly keyed one once");
+    assert_eq!(count(&pool, "SELECT count(*) FROM approval_request WHERE rationale IS NOT NULL").await, 0);
+    assert_eq!(count(&pool, "SELECT count(*) FROM authz_audit WHERE rationale IS NOT NULL").await, 0);
+    let reason: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1")
+        .bind(format!("conversation:{doomed}")).fetch_one(&pool).await.unwrap();
+    assert!(reason.ends_with("rationale_scrubbed=4"), "{reason}");
+    assert_eq!(
+        count(
+            &pool,
+            "SELECT count(*) FROM pg_indexes WHERE indexname IN \
+             ('authz_audit_rationale_run_idx', 'authz_audit_rationale_turn_idx', 'approval_request_rationale_conv_idx')"
+        )
+        .await,
+        3
+    );
+}

@@ -460,6 +460,9 @@ fn wait_coordinator_ready() -> Result<()> {
 struct LiveGuard {
     names: Names,
     dump: Option<String>,
+    /// The coordinator Deployment's replica count before the test scaled it to 0 (read from the cluster; the main path and this guard
+    /// both scale back to exactly this number, not to a hardcoded 1).
+    original_replicas: u32,
     scaled_down: bool,
     restored: bool,
     finished: bool,
@@ -473,7 +476,10 @@ impl Drop for LiveGuard {
         }
         eprintln!("postgres_backup live restore FAILED; trying to recover");
         if let Some(dump) = self.dump.clone().filter(|_| self.scaled_down && !self.restored) {
-            // The restore is all-or-nothing, so re-applying the same dump is safe whether the first Job ran, failed or never started.
+            // The restore is all-or-nothing: restore.sh feeds pg_restore's script to psql inside ONE explicit BEGIN ... COMMIT (the COMMIT
+            // is written only after pg_restore exited 0, and the script checks the restored database is a KubeClaw one before it), so a
+            // Job that failed or was killed left the database as it was, and one that committed is replaced by the same dump again.
+            // Re-applying the same dump is therefore safe whether the first Job ran, failed or never started.
             let _ = kubectl(&["-n", NAMESPACE, "delete", "job", &self.names.live[0], "--ignore-not-found", "--wait=true"]);
             let retry = restore_job_json(&self.names.live[1], &dump, "kubeclaw")
                 .and_then(|j| kubectl_apply_in(NAMESPACE, &j));
@@ -484,7 +490,7 @@ impl Drop for LiveGuard {
             }
         }
         if self.scaled_down {
-            if let Err(e) = scale_coordinator(1) {
+            if let Err(e) = scale_coordinator(self.original_replicas) {
                 eprintln!("guard: scaling the coordinator back failed: {e:#}");
             }
         }
@@ -494,8 +500,9 @@ impl Drop for LiveGuard {
 }
 
 /// Opt-in, destructive for the shard: restores a dump over the LIVE `kubeclaw` database and checks the coordinator comes back.
-/// Skipped (it passes at once) unless `KUBECLAW_E2E_RESTORE_LIVE=1`, and `#[ignore]` besides. Run, on a shard nothing else uses
-/// (the gate is not running), then refresh the shard:
+/// `#[ignore]`, and a no-op (a loud SKIPPED line, then it passes) unless `KUBECLAW_E2E_RESTORE_LIVE=1`. Run it with `--ignored` ALONE
+/// (it must not share a run with the always-run test, which uses the same Jobs and component objects, and `--ignored` selects only the
+/// ignored tests), on a shard nothing else uses (the gate is not running), then refresh the shard:
 ///
 /// ```text
 /// cd e2e && KUBECLAW_E2E_RESTORE_LIVE=1 cargo test --test postgres_backup -- --ignored --nocapture --test-threads=1
@@ -506,14 +513,16 @@ impl Drop for LiveGuard {
 /// `KUBECLAW_DATABASE_URL`, so scaling the coordinator to 0 leaves no other session on the database (the restore Job refuses to run
 /// while there is one). Steps: the shard is quiescent (no turn queued or running, no task running or pending delivery, else
 /// `HARNESS_BROKEN`); the component is applied and its CronJob suspended; a fixture user is seeded (it must survive the restore);
-/// a dump is taken; the coordinator goes to 0; the reference restore Job runs against `kubeclaw`; the coordinator goes back to 1;
+/// a dump is taken; the coordinator goes to 0; the reference restore Job runs against `kubeclaw`; the coordinator goes back to its recorded replica count;
 /// `/readyz` answers; the restore marker holds the orphan-PVC sweep (asserted, not released: the shard is refreshed after); a chat turn is
 /// answered. A failure prints that the shard needs `e2e/cluster-refresh.sh`; the guard re-applies the same dump and scales back.
 #[test]
 #[ignore = "destructive for the shard: set KUBECLAW_E2E_RESTORE_LIVE=1 and pass --ignored"]
 fn restoring_a_dump_over_the_live_database_brings_the_coordinator_back() -> Result<()> {
     if std::env::var(LIVE_ENV).as_deref() != Ok("1") {
-        eprintln!("skipped: set {LIVE_ENV}=1 to restore a dump over the live database of this shard (destructive)");
+        eprintln!(
+            "\n*** SKIPPED: restoring_a_dump_over_the_live_database_brings_the_coordinator_back did NOT run: set {LIVE_ENV}=1 to restore a dump over the live database of this shard (destructive). This pass proves nothing about live restore. ***\n"
+        );
         return Ok(());
     }
     let (ring, _) = adopt_or_bring_up()?;
@@ -528,6 +537,7 @@ fn restoring_a_dump_over_the_live_database_brings_the_coordinator_back() -> Resu
     let mut guard = LiveGuard {
         names: names(&run),
         dump: None,
+        original_replicas: 1,
         scaled_down: false,
         restored: false,
         finished: false,
@@ -579,7 +589,12 @@ fn live_restore(g: &mut LiveGuard) -> Result<()> {
     eprintln!("live restore: dump {dump}");
     g.dump = Some(dump.clone());
 
-    // b. the coordinator to 0
+    // b. the coordinator to 0 (its replica count is recorded first; both the main path and the guard scale back to that number)
+    let replicas = kubectl(&["-n", NAMESPACE, "get", "deployment", "coordinator", "-o", "jsonpath={.spec.replicas}"])?;
+    g.original_replicas = replicas
+        .trim()
+        .parse()
+        .with_context(|| format!("deployment/coordinator spec.replicas is not a number: {replicas:?}"))?;
     g.scaled_down = true;
     scale_coordinator(0)?;
     wait_no_coordinator_pod()?;
@@ -594,7 +609,7 @@ fn live_restore(g: &mut LiveGuard) -> Result<()> {
     anyhow::ensure!(log.contains("restore: restore complete"), "restore log: {log}");
 
     // d. the coordinator back, ready, and a chat turn
-    scale_coordinator(1)?;
+    scale_coordinator(g.original_replicas)?;
     g.scaled_down = false;
     wait_coordinator_ready()?;
     anyhow::ensure!(

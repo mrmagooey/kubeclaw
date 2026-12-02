@@ -22,8 +22,12 @@ use support::*;
 
 const USER: &str = "usage-e2e-user";
 const INSTANCE: &str = "usage-e2e-http";
-const USER2: &str = "usage-e2e-user2";
-const INSTANCE2: &str = "usage-e2e-http2";
+// The group-budget test owns its own users, instances and group: it never touches USER / INSTANCE, so the two tests are safe to run in
+// parallel threads (each cleanup removes only the rows of the test that owns them).
+const GROUP_USER1: &str = "usage-e2e-group-user1";
+const GROUP_INSTANCE1: &str = "usage-e2e-group-http1";
+const GROUP_USER2: &str = "usage-e2e-group-user2";
+const GROUP_INSTANCE2: &str = "usage-e2e-group-http2";
 const GROUP: &str = "usage-e2e-group";
 const ADMIN: &str = "usage-e2e-admin";
 const ADMIN_PW: &str = "correct-horse-battery-usage-e2e";
@@ -49,10 +53,11 @@ fn broker_and_coordinator() -> &'static KeyRing {
     })
 }
 
-/// Removes this test's budget and recorded usage by direct SQL. Used before the run (a run killed mid-test would
-/// otherwise leave spend that refuses the next run's first turn) and on `Drop`, so it fires even when an assertion panics.
-fn reset_usage_state() {
-    let users = format!("'{USER}', '{USER2}'");
+/// Removes one test's budgets and recorded usage by direct SQL: the rows of exactly `users` and, when given, the group `group`. Used
+/// before the run (a run killed mid-test would otherwise leave spend that refuses the next run's first turn) and on `Drop`, so it fires
+/// even when an assertion panics. A test passes only the users and group it owns.
+fn reset_usage_state(users: &[&str], group: Option<&str>) {
+    let users = users.iter().map(|u| format!("'{u}'")).collect::<Vec<_>>().join(", ");
     for table in ["usage_budget", "llm_usage", "llm_usage_daily"] {
         let column = if table == "usage_budget" {
             "user_id"
@@ -64,14 +69,20 @@ fn reset_usage_state() {
         ));
     }
     // The group takes its budget and memberships with it (ON DELETE CASCADE).
-    let _ = psql_scalar(&format!("DELETE FROM \"group\" WHERE name = '{GROUP}'"));
+    if let Some(group) = group {
+        let _ = psql_scalar(&format!("DELETE FROM \"group\" WHERE name = '{group}'"));
+    }
 }
 
-struct UsageCleanup;
+/// Cleans the state of the test that created it (see [`reset_usage_state`]).
+struct UsageCleanup {
+    users: &'static [&'static str],
+    group: Option<&'static str>,
+}
 
 impl Drop for UsageCleanup {
     fn drop(&mut self) {
-        reset_usage_state();
+        reset_usage_state(self.users, self.group);
     }
 }
 
@@ -177,8 +188,8 @@ fn a_one_token_user_budget_answers_the_first_turn_then_refuses_the_second() -> R
     let client = reqwest::blocking::Client::new();
 
     // Idempotent re-seed (see `reset_usage_state`), then the guard that removes the budget and the usage afterwards.
-    reset_usage_state();
-    let _cleanup = UsageCleanup;
+    reset_usage_state(&[USER], None);
+    let _cleanup = UsageCleanup { users: &[USER], group: None };
 
     // A 1-token per-day budget for the fixture user. The fake LLM reports at least 2 tokens per call (message count as
     // input, 1 output), so the first turn (spent 0 before it) is allowed and pushes the spend past the limit.
@@ -310,8 +321,8 @@ fn a_group_token_budget_refuses_the_second_member_after_the_first_spends() -> Re
     let _ring = broker_and_coordinator();
 
     let tools: &[(&str, &str, &str)] = &[("http_get", "tool-http-get:e2e", "echo-passthrough")];
-    let credential1 = seed_e2e_fixture(INSTANCE, USER, &["http_get"], tools)?;
-    let credential2 = seed_e2e_fixture(INSTANCE2, USER2, &["http_get"], tools)?;
+    let credential1 = seed_e2e_fixture(GROUP_INSTANCE1, GROUP_USER1, &["http_get"], tools)?;
+    let credential2 = seed_e2e_fixture(GROUP_INSTANCE2, GROUP_USER2, &["http_get"], tools)?;
     let file1 = write_credential_file("usage-budgets-g1", &credential1);
     let file2 = write_credential_file("usage-budgets-g2", &credential2);
 
@@ -319,16 +330,16 @@ fn a_group_token_budget_refuses_the_second_member_after_the_first_spends() -> Re
     let coord_pf = PortForward::start("coordinator", 9000)?;
     let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
     let adapter1 =
-        ChannelHttpProcess::start(&channel_binary, &coordinator_addr, INSTANCE, &file1)?;
+        ChannelHttpProcess::start(&channel_binary, &coordinator_addr, GROUP_INSTANCE1, &file1)?;
     let adapter2 =
-        ChannelHttpProcess::start(&channel_binary, &coordinator_addr, INSTANCE2, &file2)?;
+        ChannelHttpProcess::start(&channel_binary, &coordinator_addr, GROUP_INSTANCE2, &file2)?;
 
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     let client = reqwest::blocking::Client::new();
 
     // Idempotent re-seed, then the guard that removes the group (with its budget and memberships) and both users' usage.
-    reset_usage_state();
-    let _cleanup = UsageCleanup;
+    reset_usage_state(&[GROUP_USER1, GROUP_USER2], Some(GROUP));
+    let _cleanup = UsageCleanup { users: &[GROUP_USER1, GROUP_USER2], group: Some(GROUP) };
 
     use reqwest::Method;
     admin_send(
@@ -338,7 +349,7 @@ fn a_group_token_budget_refuses_the_second_member_after_the_first_spends() -> Re
         "/admin/groups",
         Some(serde_json::json!({ "name": GROUP })),
     )?;
-    for user in [USER, USER2] {
+    for user in [GROUP_USER1, GROUP_USER2] {
         admin_send(
             &client,
             &admin,
