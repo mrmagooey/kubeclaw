@@ -17,6 +17,7 @@ use kubeclaw_coordinator::server::{serve, BoundAddrs};
 use kubeclaw_coordinator::singleton::{acquire, acquire_with, held, Acquired};
 use server_world::{config, wiring_with_llm};
 use sqlx::postgres::PgPoolOptions;
+use sqlx::Connection;
 use tokio::sync::watch;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -100,7 +101,27 @@ async fn serve_holds_the_lock_while_serving_and_releases_it_last() {
         "no loop ended while serving"
     );
 
+    // Through the whole shutdown (after the signal, before `serve` returns) the lock stays held: it is released LAST.
+    let mut probe = sqlx::PgConnection::connect(&url).await.unwrap();
+    let key = kubeclaw_coordinator::singleton::lock_key(&mut probe)
+        .await
+        .unwrap();
     trigger.fire();
+    while !server.is_finished() {
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(key)
+            .fetch_one(&mut probe)
+            .await
+            .unwrap();
+        assert!(
+            !got || server.is_finished(),
+            "the lock was free before serve returned"
+        );
+        if got {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     tokio::time::timeout(WAIT, server)
         .await
         .expect("serve returned")

@@ -54,6 +54,14 @@ fn fast() -> LoopTiming {
     }
 }
 
+async fn try_take(c: &mut PgConnection, key: i64) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+        .bind(key)
+        .fetch_one(c)
+        .await
+        .unwrap()
+}
+
 async fn terminate(url: &str, pid: i32) {
     let mut admin = plain(url).await;
     sqlx::query("SELECT pg_terminate_backend($1)")
@@ -160,19 +168,26 @@ async fn losing_the_lock_session_fires_the_loss_action_without_touching_the_proc
     // coordinator does not reconnect, it acts.
     terminate(&url, lock.identity().pid).await;
     let mut thief = plain(&url).await;
-    let got = tokio::time::timeout(
-        Duration::from_secs(5),
-        sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
-            .bind(lock.key())
-            .fetch_one(&mut thief),
-    )
-    .await
-    .expect("the thief's attempt is bounded")
-    .unwrap();
-    assert!(
-        got,
-        "the terminated session's lock is free for another session"
-    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            sqlx::query_scalar::<_, bool>("SELECT pg_try_advisory_lock($1)")
+                .bind(lock.key())
+                .fetch_one(&mut thief),
+        )
+        .await
+        .expect("the thief's attempt is bounded")
+        .unwrap();
+        if got {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the terminated session's lock never became free"
+        );
+        tokio::time::sleep(POLL).await;
+    }
 
     tokio::time::timeout(WAIT, lost.recv())
         .await
@@ -439,4 +454,75 @@ async fn the_gauge_renders_in_metrics_with_the_held_value() {
         text.contains("\nkubeclaw_coordinator_singleton_held 0\n"),
         "{text}"
     );
+}
+
+/// H1: a bare shutdown must leave the lock session alone: only `release()` (the last step of `serve`) frees the lock.
+#[tokio::test]
+async fn a_shutdown_leaves_the_lock_held_until_release() {
+    let _s = SERIAL.lock().await;
+    let (url, _g) = kubeclaw_test_support::fresh_db_url().await;
+    let lock = held_lock(&url).await;
+    let (on_loss, mut lost) = recorder();
+    let (trigger, shutdown) = Shutdown::channel();
+    let looped = lock.spawn_loop(shutdown, on_loss, fast());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    trigger.fire();
+    tokio::time::timeout(WAIT, looped).await.unwrap().unwrap();
+    assert!(lost.try_recv().is_err());
+
+    let mut other = plain(&url).await;
+    assert!(
+        !try_take(&mut other, lock.key()).await,
+        "the loop ended on shutdown but the lock is still held"
+    );
+    let key = lock.key();
+    lock.release().await;
+    assert!(try_take(&mut other, key).await, "free after release");
+}
+
+/// A refused connection (Postgres not up yet) is retried on the poll, not fatal; a bad URL is fatal.
+#[tokio::test]
+async fn acquire_retries_a_refused_connect_and_a_bad_url_is_fatal() {
+    let _s = SERIAL.lock().await;
+    // A port nothing listens on.
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let url = format!("postgres://u:p@127.0.0.1:{port}/db");
+    let err = acquire_with(
+        &url,
+        Shutdown::channel().1,
+        Some(Duration::from_millis(600)),
+        POLL,
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("timed out after"),
+        "retried until the wait bound, not fatal at once: {err:#}"
+    );
+    // SIGTERM while Postgres is down exits cleanly.
+    let (trigger, shutdown) = Shutdown::channel();
+    let u = url.clone();
+    let waiting = tokio::spawn(async move { acquire_with(&u, shutdown, None, POLL).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+    trigger.fire();
+    let out = tokio::time::timeout(Duration::from_secs(3), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(out, Acquired::Shutdown));
+    // A malformed URL is a configuration error: fatal.
+    let bad = acquire_with(
+        "not a url",
+        Shutdown::channel().1,
+        Some(Duration::from_secs(5)),
+        POLL,
+    )
+    .await
+    .unwrap_err();
+    assert!(!bad.to_string().contains("timed out after"), "{bad:#}");
 }

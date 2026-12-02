@@ -82,6 +82,30 @@ where
     }
 }
 
+/// A connect failure that may clear by itself (Postgres not accepting connections yet): retried by [`acquire`] on the poll. Bad URLs,
+/// authentication and other configuration errors are not retryable.
+#[derive(Debug)]
+struct ConnectRetry(String);
+
+impl std::fmt::Display for ConnectRetry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConnectRetry {}
+
+fn connect_error_is_retryable(e: &sqlx::Error) -> bool {
+    match e {
+        sqlx::Error::Io(_) | sqlx::Error::PoolTimedOut => true,
+        // 57P03 cannot_connect_now (starting up), 57P01 admin_shutdown, 53300 too_many_connections.
+        sqlx::Error::Database(d) => {
+            matches!(d.code().as_deref(), Some("57P03" | "57P01" | "53300"))
+        }
+        _ => false,
+    }
+}
+
 fn is_timeout(e: &anyhow::Error) -> bool {
     e.downcast_ref::<TimedOut>().is_some()
 }
@@ -128,6 +152,9 @@ struct Inner {
     conn: tokio::sync::Mutex<Option<PgConnection>>,
     identity: LockIdentity,
     released: AtomicBool,
+    /// Set by a drop without release: only then does the loop close the connection. A bare shutdown leaves the connection and the
+    /// lock alone, so `release()` at the end of `serve` is the only normal release.
+    abandoned: AtomicBool,
     /// Signalled by a drop without release, so the loop lets go of the connection at once.
     dropped: tokio::sync::Notify,
 }
@@ -152,6 +179,7 @@ impl Drop for SingletonLock {
             return;
         }
         HELD.set(0.0);
+        self.inner.abandoned.store(true, Ordering::SeqCst);
         // Dropping the connection closes its socket. When the loop is mid-operation it holds the mutex: wake it, it drops the connection.
         if let Ok(mut c) = self.inner.conn.try_lock() {
             drop(c.take());
@@ -215,6 +243,13 @@ async fn connect_session(url: &str) -> anyhow::Result<PgConnection> {
         .await
         .map_err(|_| anyhow::Error::from(TimedOut(CONNECT_TIMEOUT)))
         .context("connecting for the singleton lock")?
+        .map_err(|e| {
+            if connect_error_is_retryable(&e) {
+                anyhow::Error::from(ConnectRetry(e.to_string()))
+            } else {
+                anyhow::Error::from(e)
+            }
+        })
         .context("connecting for the singleton lock")?;
     let keepalives = tokio::time::timeout(
         STATEMENT_TIMEOUT,
@@ -256,7 +291,7 @@ async fn try_once(
 
 /// Takes the lock on a dedicated connection to `url`, waiting while another coordinator holds it: polls every 2 s and logs a WARN every
 /// 30 s. `wait` is `None` in production (never times out) and a bound in tests (exceeding it is an error, so a mistaken test fails
-/// instead of hanging). The shutdown signal at any point during the wait (even mid-statement) returns [`Acquired::Shutdown`]. A
+/// instead of hanging). A refused or reset connect (Postgres not up yet) is retried on the poll with a WARN every 30 s; authentication and URL errors stay fatal. The shutdown signal at any point during the wait (even mid-statement) returns [`Acquired::Shutdown`]. A
 /// statement that times out counts as an error: the connection is dropped and the attempt repeats on the next poll.
 pub async fn acquire(
     url: &str,
@@ -295,6 +330,7 @@ pub async fn acquire_with(
                         conn: tokio::sync::Mutex::new(conn.take()),
                         identity,
                         released: AtomicBool::new(false),
+                        abandoned: AtomicBool::new(false),
                         dropped: tokio::sync::Notify::new(),
                     }),
                 }));
@@ -304,6 +340,14 @@ pub async fn acquire_with(
                     tracing::warn!(waited = ?started.elapsed(), "another coordinator holds the singleton lock; waiting");
                     last_warn = Some(tokio::time::Instant::now());
                 }
+            }
+            Err(e) if e.downcast_ref::<ConnectRetry>().is_some() => {
+                // Postgres is not accepting connections yet (a fresh install): wait on the poll like a held lock.
+                if last_warn.is_none_or(|t| t.elapsed() >= WARN_EVERY) {
+                    tracing::warn!(error = %format!("{e:#}"), waited = ?started.elapsed(), "singleton lock: cannot connect to the database yet; retrying");
+                    last_warn = Some(tokio::time::Instant::now());
+                }
+                conn = None;
             }
             Err(e) if is_timeout(&e) => {
                 // A hung statement leaves the connection in an unknown state: drop it, reconnect on the next poll.
@@ -363,6 +407,12 @@ async fn ping(inner: &Inner, shutdown: &Shutdown, timeout: Duration) -> Result<(
     }
 }
 
+async fn close_if_abandoned(inner: &Inner) {
+    if inner.abandoned.load(Ordering::SeqCst) {
+        drop(inner.conn.lock().await.take());
+    }
+}
+
 /// Pings immediately, then every `ping_every`. Any ping error or timeout is a lost session: unless a shutdown (or a release) is under
 /// way, `on_loss` runs. Nothing reconnects: see the module docs.
 async fn run_loop(
@@ -374,8 +424,8 @@ async fn run_loop(
 ) {
     loop {
         if stopped(&inner, &shutdown) {
-            // Shutdown, or the lock was released or dropped: a normal end. A dropped lock's connection is closed here.
-            drop(inner.conn.lock().await.take());
+            // Shutdown, or the lock was released or dropped: a normal end. Only a dropped lock's connection is closed here.
+            close_if_abandoned(&inner).await;
             h.finish();
             return;
         }
@@ -384,7 +434,7 @@ async fn run_loop(
             Err(e) => {
                 // Re-check right before acting: a SIGTERM shutdown already under way ends the loop quietly.
                 if stopped(&inner, &shutdown) {
-                    drop(inner.conn.lock().await.take());
+                    close_if_abandoned(&inner).await;
                     h.finish();
                     return;
                 }

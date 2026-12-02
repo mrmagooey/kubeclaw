@@ -1848,8 +1848,8 @@ async fn a_background_tool_exceeding_the_workspace_caps_creates_no_job_row_and_n
 }
 
 /// #75 trace (measurement, not a design pin): an unreferenced blob older
-/// than the 1 h orphan grace is deleted by the sweep that rides on the NEXT
-/// upload (any upload to any instance); an Inbound that then references it
+/// than the 1 h orphan grace is deleted by the retention `blob` sweep (an upload
+/// never sweeps; this test runs the batch explicitly); an Inbound that then references it
 /// is refused by the ownership lookup (`fetch_owned_blob` finds no row), so
 /// the user sees `AttachmentNotOwned`'s wire text -- "attachment not found
 /// for this channel" -- NOT `AttachmentGone`'s "attachment no longer
@@ -1904,16 +1904,25 @@ async fn an_inbound_referencing_a_blob_swept_after_one_hour_gets_attachment_not_
         .execute(&pool)
         .await
         .unwrap();
-    // Control: nothing sweeps until another upload arrives.
+    // Control: nothing sweeps on its own, and an upload never sweeps.
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
         .bind(&sha)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(before, 1, "an aged orphan survives until the next upload");
+    assert_eq!(before, 1, "an aged orphan survives until the retention sweep");
 
-    // The next upload triggers the sweep.
+    // A later upload deletes nothing; the retention sweep does.
     upload(b"someone else's later upload").await;
+    let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
+        .bind(&sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(still, 1, "an upload does not sweep");
+    kubeclaw_store::attachment::sweep_orphaned_blobs_batch(&pool, 100)
+        .await
+        .unwrap();
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
         .bind(&sha)
         .fetch_one(&pool)
@@ -1921,7 +1930,7 @@ async fn an_inbound_referencing_a_blob_swept_after_one_hour_gets_attachment_not_
         .unwrap();
     assert_eq!(
         after, 0,
-        "the next upload swept the aged, unreferenced blob"
+        "the retention sweep deleted the aged, unreferenced blob"
     );
 
     // The late Inbound referencing the swept blob.

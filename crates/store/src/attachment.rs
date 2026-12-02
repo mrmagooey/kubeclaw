@@ -551,6 +551,7 @@ pub async fn sweep_orphaned_blobs_batch(pool: &PgPool, limit: i64) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn the_batch_sweep_sql_pins_the_limit_the_predicates_and_skip_locked() {
@@ -575,5 +576,38 @@ mod tests {
             assert!(del.contains(needle), "{needle} in {del}");
         }
         assert!(!del.contains("SKIP LOCKED") && !del.contains("LIMIT"), "the delete is its own statement: {del}");
+    }
+
+    #[test]
+    fn retained_from_db_is_tolerant() {
+        assert!(retained_from_db(&json!(null)).is_empty());
+        assert!(retained_from_db(&json!({"by": "a", "text": "t"})).is_empty(), "an object is not an array");
+        assert!(retained_from_db(&json!("text")).is_empty());
+        let got = retained_from_db(&json!([
+            {"by": "a", "text": "one"},
+            {"by": "b"},
+            {"text": "x"},
+            {"by": 1, "text": "x"},
+            "junk",
+            {"by": "c", "text": 5},
+            {"by": "d", "text": "two", "extra": true}
+        ]));
+        assert_eq!(
+            got,
+            vec![
+                RetainedPart { by: "a".into(), text: "one".into() },
+                RetainedPart { by: "d".into(), text: "two".into() },
+            ]
+        );
+        let ordered = retained_from_db(&json!([{"by": "z", "text": "1"}, {"by": "a", "text": "2"}]));
+        assert_eq!(ordered.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), ["z", "a"], "stored order is kept, never re-sorted");
+    }
+
+    #[test]
+    fn a_part_round_trips_through_json() {
+        let parts = vec![RetainedPart { by: "x".into(), text: "t".into() }];
+        let v = serde_json::to_value(&parts).unwrap();
+        assert_eq!(v, json!([{"by": "x", "text": "t"}]));
+        assert_eq!(retained_from_db(&v), parts);
     }
 }
