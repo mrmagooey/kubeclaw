@@ -332,10 +332,22 @@ const GAPS: &str = "| # | Scenario | Status | Notes |\n| 1 | Web chat | partial 
 #[test]
 fn risk_exists_reads_only_column_zero_bold_numbered_lines_of_the_accepted_risks_list() {
     assert!(risk_exists(RISKS, 445) && risk_exists(RISKS, 450));
-    assert!(!risk_exists(RISKS, 446), "a plain (not bold) title is not a risk line");
-    assert!(!risk_exists(RISKS, 447), "an indented line is not at column 0");
-    assert!(!risk_exists(RISKS, 448), "a number inside a sentence is no risk");
-    assert!(!risk_exists(RISKS, 449), "a bullet is not a numbered risk line");
+    assert!(
+        !risk_exists(RISKS, 446),
+        "a plain (not bold) title is not a risk line"
+    );
+    assert!(
+        !risk_exists(RISKS, 447),
+        "an indented line is not at column 0"
+    );
+    assert!(
+        !risk_exists(RISKS, 448),
+        "a number inside a sentence is no risk"
+    );
+    assert!(
+        !risk_exists(RISKS, 449),
+        "a bullet is not a numbered risk line"
+    );
     assert!(!risk_exists(RISKS, 9), "a non-bold step is not a risk");
     assert!(
         !risk_exists(RISKS, 999),

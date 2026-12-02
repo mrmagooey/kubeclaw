@@ -1543,7 +1543,11 @@ async fn ann_key(w: &W, name: &str, approvals: bool) -> String {
 
 #[tokio::test]
 async fn a_waiting_runs_approval_is_decided_with_an_approvals_flagged_api_key() {
-    let w = world(vec![tool_call("g", "reg_gated"), text("finished after approval")]).await;
+    let w = world(vec![
+        tool_call("g", "reg_gated"),
+        text("finished after approval"),
+    ])
+    .await;
     let plain = ann_key(&w, "plain", false).await;
     let approver = ann_key(&w, "approver", true).await;
     // The run is started with the approvals key and parks on the gated tool.
@@ -1572,7 +1576,12 @@ async fn a_waiting_runs_approval_is_decided_with_an_approvals_flagged_api_key() 
     let get_path = format!("/v1/approvals/{approval}");
     let decide_path = format!("/v1/approvals/{approval}/decision");
     let refused = read(&plain, Method::GET, get_path.clone(), None).await;
-    assert_eq!((refused.status, refused.code()), (403, Some("approvals_key_required")), "{}", refused.body);
+    assert_eq!(
+        (refused.status, refused.code()),
+        (403, Some("approvals_key_required")),
+        "{}",
+        refused.body
+    );
     let refused = read(
         &plain,
         Method::POST,
@@ -1580,13 +1589,25 @@ async fn a_waiting_runs_approval_is_decided_with_an_approvals_flagged_api_key() 
         Some(json!({"decision": "approve", "arguments_sha256": "x"})),
     )
     .await;
-    assert_eq!((refused.status, refused.code()), (403, Some("approvals_key_required")), "{}", refused.body);
+    assert_eq!(
+        (refused.status, refused.code()),
+        (403, Some("approvals_key_required")),
+        "{}",
+        refused.body
+    );
     execute(&w.deps).await;
-    assert_eq!(ann_get(&w, id).await.body["status"], "waiting", "a refused decision changes nothing");
+    assert_eq!(
+        ann_get(&w, id).await.body["status"],
+        "waiting",
+        "a refused decision changes nothing"
+    );
     // The approvals key reads the request; a wrong hash is refused, the right one decides.
     let one = read(&approver, Method::GET, get_path, None).await;
     assert_eq!(one.status, 200, "{}", one.body);
-    let sha = one.body["arguments_sha256"].as_str().expect("arguments_sha256").to_string();
+    let sha = one.body["arguments_sha256"]
+        .as_str()
+        .expect("arguments_sha256")
+        .to_string();
     let wrong = read(
         &approver,
         Method::POST,
@@ -1594,7 +1615,12 @@ async fn a_waiting_runs_approval_is_decided_with_an_approvals_flagged_api_key() 
         Some(json!({"decision": "approve", "arguments_sha256": "0".repeat(64)})),
     )
     .await;
-    assert_eq!((wrong.status, wrong.code()), (409, Some("arguments_mismatch")), "{}", wrong.body);
+    assert_eq!(
+        (wrong.status, wrong.code()),
+        (409, Some("arguments_mismatch")),
+        "{}",
+        wrong.body
+    );
     let decided = read(
         &approver,
         Method::POST,

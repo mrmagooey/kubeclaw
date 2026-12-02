@@ -33,7 +33,10 @@ pub fn is_retryable_sqlx(e: &sqlx::Error) -> bool {
 
 /// [`is_retryable_sqlx`] for an `anyhow` chain (a context-wrapped `sqlx::Error` anywhere in it).
 pub fn is_retryable_anyhow(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<sqlx::Error>().is_some_and(is_retryable_sqlx))
+    e.chain().any(|c| {
+        c.downcast_ref::<sqlx::Error>()
+            .is_some_and(is_retryable_sqlx)
+    })
 }
 
 /// Runs `op` (one whole transaction, begin to commit; it must be idempotent) up to [`TX_RETRY_ATTEMPTS`] times, again only while the error
@@ -70,32 +73,59 @@ mod retry_tests {
         }
         assert!(!is_retryable_sqlstate(None));
         assert!(!is_retryable_sqlx(&sqlx::Error::RowNotFound));
-        assert!(!is_retryable_anyhow(&anyhow::anyhow!("plain").context("erase: x")));
+        assert!(!is_retryable_anyhow(
+            &anyhow::anyhow!("plain").context("erase: x")
+        ));
     }
 
     #[tokio::test]
     async fn retries_a_retryable_error_up_to_three_attempts_and_never_a_permanent_one() {
         let n = AtomicU32::new(0);
-        let r: Result<u32, &str> = retry_tx(|e: &&str| *e == "deadlock", || async {
-            if n.fetch_add(1, Ordering::SeqCst) < 2 { Err("deadlock") } else { Ok(7) }
-        })
+        let r: Result<u32, &str> = retry_tx(
+            |e: &&str| *e == "deadlock",
+            || async {
+                if n.fetch_add(1, Ordering::SeqCst) < 2 {
+                    Err("deadlock")
+                } else {
+                    Ok(7)
+                }
+            },
+        )
         .await;
-        assert_eq!((r, n.load(Ordering::SeqCst)), (Ok(7), 3), "succeeds on the third attempt");
+        assert_eq!(
+            (r, n.load(Ordering::SeqCst)),
+            (Ok(7), 3),
+            "succeeds on the third attempt"
+        );
 
         let n = AtomicU32::new(0);
-        let r: Result<u32, &str> = retry_tx(|e: &&str| *e == "deadlock", || async {
-            n.fetch_add(1, Ordering::SeqCst);
-            Err("deadlock")
-        })
+        let r: Result<u32, &str> = retry_tx(
+            |e: &&str| *e == "deadlock",
+            || async {
+                n.fetch_add(1, Ordering::SeqCst);
+                Err("deadlock")
+            },
+        )
         .await;
-        assert_eq!((r, n.load(Ordering::SeqCst)), (Err("deadlock"), 3), "gives up after three attempts");
+        assert_eq!(
+            (r, n.load(Ordering::SeqCst)),
+            (Err("deadlock"), 3),
+            "gives up after three attempts"
+        );
 
         let n = AtomicU32::new(0);
-        let r: Result<u32, &str> = retry_tx(|e: &&str| *e == "deadlock", || async {
-            n.fetch_add(1, Ordering::SeqCst);
-            Err("constraint")
-        })
+        let r: Result<u32, &str> = retry_tx(
+            |e: &&str| *e == "deadlock",
+            || async {
+                n.fetch_add(1, Ordering::SeqCst);
+                Err("constraint")
+            },
+        )
         .await;
-        assert_eq!((r, n.load(Ordering::SeqCst)), (Err("constraint"), 1), "a permanent error is not retried");
+        assert_eq!(
+            (r, n.load(Ordering::SeqCst)),
+            (Err("constraint"), 1),
+            "a permanent error is not retried"
+        );
     }
 }

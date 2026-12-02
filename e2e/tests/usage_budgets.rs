@@ -57,7 +57,11 @@ fn broker_and_coordinator() -> &'static KeyRing {
 /// before the run (a run killed mid-test would otherwise leave spend that refuses the next run's first turn) and on `Drop`, so it fires
 /// even when an assertion panics. A test passes only the users and group it owns.
 fn reset_usage_state(users: &[&str], group: Option<&str>) {
-    let users = users.iter().map(|u| format!("'{u}'")).collect::<Vec<_>>().join(", ");
+    let users = users
+        .iter()
+        .map(|u| format!("'{u}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
     for table in ["usage_budget", "llm_usage", "llm_usage_daily"] {
         let column = if table == "usage_budget" {
             "user_id"
@@ -189,7 +193,10 @@ fn a_one_token_user_budget_answers_the_first_turn_then_refuses_the_second() -> R
 
     // Idempotent re-seed (see `reset_usage_state`), then the guard that removes the budget and the usage afterwards.
     reset_usage_state(&[USER], None);
-    let _cleanup = UsageCleanup { users: &[USER], group: None };
+    let _cleanup = UsageCleanup {
+        users: &[USER],
+        group: None,
+    };
 
     // A 1-token per-day budget for the fixture user. The fake LLM reports at least 2 tokens per call (message count as
     // input, 1 output), so the first turn (spent 0 before it) is allowed and pushes the spend past the limit.
@@ -307,7 +314,9 @@ fn admin_send(
     if let Some(b) = body {
         req = req.json(&b);
     }
-    let resp = req.send().with_context(|| format!("{method} {path} failed"))?;
+    let resp = req
+        .send()
+        .with_context(|| format!("{method} {path} failed"))?;
     let status = resp.status();
     let text = resp.text().unwrap_or_default();
     assert!(status.is_success(), "{method} {path} -> {status}: {text}");
@@ -339,7 +348,10 @@ fn a_group_token_budget_refuses_the_second_member_after_the_first_spends() -> Re
 
     // Idempotent re-seed, then the guard that removes the group (with its budget and memberships) and both users' usage.
     reset_usage_state(&[GROUP_USER1, GROUP_USER2], Some(GROUP));
-    let _cleanup = UsageCleanup { users: &[GROUP_USER1, GROUP_USER2], group: Some(GROUP) };
+    let _cleanup = UsageCleanup {
+        users: &[GROUP_USER1, GROUP_USER2],
+        group: Some(GROUP),
+    };
 
     use reqwest::Method;
     admin_send(
@@ -372,8 +384,12 @@ fn a_group_token_budget_refuses_the_second_member_after_the_first_spends() -> Re
     )?;
 
     // First member: nothing spent in the group yet, so the turn is answered.
-    let (first_done, first_text) =
-        send(&client, &adapter1.http_addr, "hello", "usage-e2e-group-turn-1")?;
+    let (first_done, first_text) = send(
+        &client,
+        &adapter1.http_addr,
+        "hello",
+        "usage-e2e-group-turn-1",
+    )?;
     assert!(
         first_done["error"].is_null() && first_text == "echo: hello",
         "the first member's turn must be allowed and get fake-llm's real reply: {first_done:#?}"

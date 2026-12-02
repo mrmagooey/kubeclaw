@@ -568,10 +568,8 @@ fn live_restore(g: &mut LiveGuard) -> Result<()> {
     .map_err(|e| anyhow!("HARNESS_BROKEN: not quiescent, nothing else may run on this shard: {e:#}"))?;
 
     // The only database client is the coordinator; any other Deployment holding the URL must be paused too.
-    for (kind, name) in [("deployment", "coordinator")] {
-        kubectl(&["-n", NAMESPACE, "get", kind, name])
-            .map_err(|e| anyhow!("HARNESS_BROKEN: {kind}/{name} does not exist: {e:#}"))?;
-    }
+    kubectl(&["-n", NAMESPACE, "get", "deployment", "coordinator"])
+        .map_err(|e| anyhow!("HARNESS_BROKEN: deployment/coordinator does not exist: {e:#}"))?;
 
     // The component, with its CronJob suspended for the duration (this test takes the dump itself).
     kubectl_apply_in(NAMESPACE, &render_component()?)?;
