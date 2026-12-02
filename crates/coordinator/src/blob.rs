@@ -482,8 +482,9 @@ async fn upload_blob(
     };
 
     // A7: opportunistic, best-effort -- a failed sweep must never fail
-    // the upload it happened to ride along with.
-    if let Err(e) = kubeclaw_store::attachment::sweep_orphaned_blobs(&state.pool).await {
+    // the upload it happened to ride along with. One bounded batch; the
+    // retention `blob` class does the rest.
+    if let Err(e) = kubeclaw_store::attachment::sweep_orphaned_blobs_batch(&state.pool, 100).await {
         tracing::warn!(error = %e, "opportunistic blob GC sweep failed");
     }
 

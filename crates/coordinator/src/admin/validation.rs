@@ -943,6 +943,24 @@ pub fn ungranted_credential_warnings(
         .collect()
 }
 
+/// R1 (docs/specs/2026-12-02-v2-runtime-safety.md section 5): one warning per declared credential id that is one of the coordinator's
+/// own model credentials (`llm_ids`: the `anthropic` catalog entry and the configured gateway upstream ids), sorted and deduped.
+/// A call a tool or capability makes through such a credential is not metered. Advisory: the registration is stored either way.
+/// Each match also logs one INFO audit line (`kind` is `tool` or `capability`).
+pub fn llm_credential_warnings(kind: &str, name: &str, declared: &[String], llm_ids: &[String]) -> Vec<String> {
+    let mut ids: Vec<&str> = declared.iter().map(String::as_str).filter(|d| llm_ids.iter().any(|l| l == d)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| {
+            tracing::info!(kind, name = %name, credential = %id, "manifest declares the coordinator's model credential");
+            format!(
+                "credential {id} is the coordinator's model credential: calls made through it bypass usage accounting and budgets; use uses.llm and the workload gateway instead"
+            )
+        })
+        .collect()
+}
+
 /// `user_credentials` semantic validation (the schema only checks the shape): each name must be a valid service name and
 /// the DISTINCT names may not exceed `MAX_SVC_DESCRIPTORS` (one broker token carries them all). Repeats are deduplicated at
 /// resolve time and do not count. Names are NOT looked up: a template may be created after the capability.
@@ -2362,6 +2380,20 @@ mod tests {
 
     fn warn(cap: &str, id: &str) -> String {
         format!("credential {id:?} is declared but svc:{cap} holds no credential:{id} grant; the capability gets no broker token for it until an operator binds a role granting it")
+    }
+
+    #[test]
+    fn llm_credential_warnings_table() {
+        let v = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let w = |id: &str| format!("credential {id} is the coordinator's model credential: calls made through it bypass usage accounting and budgets; use uses.llm and the workload gateway instead");
+        assert!(llm_credential_warnings("tool", "t", &v(&["anthropic"]), &[]).is_empty(), "no configured ids, no warnings");
+        assert!(llm_credential_warnings("tool", "t", &[], &v(&["anthropic"])).is_empty());
+        assert!(llm_credential_warnings("tool", "t", &v(&["github"]), &v(&["anthropic"])).is_empty(), "an unrelated id");
+        assert_eq!(
+            llm_credential_warnings("capability", "c", &v(&["zeta", "embed", "anthropic", "anthropic"]), &v(&["anthropic", "embed", "chat"])),
+            vec![w("anthropic"), w("embed")],
+            "sorted, deduped, only the matches"
+        );
     }
 
     #[test]

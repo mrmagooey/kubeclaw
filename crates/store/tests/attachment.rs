@@ -3,7 +3,7 @@
 
 use kubeclaw_store::attachment::{
     bind_attachments, fetch_blob_bytes, fetch_owned_blob, insert_blob, store_outbound_attachments,
-    sweep_orphaned_blobs, BlobGone, NewOutboundBlob,
+    sweep_orphaned_blobs, sweep_orphaned_blobs_batch, BlobGone, NewOutboundBlob,
 };
 use kubeclaw_store::conversation::{
     append_message, append_user_message_with_attachments, load_or_create_conversation,
@@ -837,4 +837,74 @@ async fn any_by_handle_attachment_hook_is_true_only_for_an_exact_true_on_on_atta
     assert!(!any_by_handle_attachment_hook(&pool).await.unwrap());
     put("dotted", vec![dotted], serde_json::json!({dotted: {"by_handle": true}})).await;
     assert!(any_by_handle_attachment_hook(&pool).await.unwrap());
+}
+
+fn sha_n(n: usize) -> String {
+    format!("{n:064x}")
+}
+
+async fn blob_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM blob").fetch_one(pool).await.unwrap()
+}
+
+#[tokio::test]
+async fn the_batch_sweep_respects_the_limit_and_deletes_oldest_first() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-batch").await;
+    for n in 1..=5usize {
+        insert_blob(&pool, "chan-batch", &sha_n(n), "image/png", 3, b"abc").await.unwrap();
+        // sha n is (n + 1) hours old: sha 5 is the oldest
+        sqlx::query("UPDATE blob SET created_at = now() - make_interval(hours => $2) WHERE sha256 = $1")
+            .bind(sha_n(n))
+            .bind(n as i32 + 1)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!(sweep_orphaned_blobs_batch(&pool, 2).await.unwrap(), 2, "the limit is respected");
+    assert_eq!(blob_count(&pool).await, 3);
+    let left: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM blob ORDER BY sha256").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec![sha_n(1), sha_n(2), sha_n(3)], "the two oldest went");
+    assert_eq!(sweep_orphaned_blobs_batch(&pool, 100).await.unwrap(), 3);
+    assert_eq!(sweep_orphaned_blobs_batch(&pool, 100).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_batch_sweep_keeps_referenced_and_young_blobs() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-keep").await;
+    insert_blob(&pool, "chan-keep", SHA_A, "image/png", 3, b"abc").await.unwrap();
+    insert_blob(&pool, "chan-keep", &sha_n(2), "image/png", 3, b"abc").await.unwrap();
+    insert_blob(&pool, "chan-keep", &sha_n(3), "image/png", 3, b"abc").await.unwrap();
+    let conv = load_or_create_conversation(&pool, "chan-keep", "conv-1").await.unwrap();
+    let content = serde_json::json!([{"type": "kubeclaw_attachment", "sha256": SHA_A, "mime": "image/png", "size": 3}]);
+    append_user_message_with_attachments(&pool, conv, &content, "chan-keep", &[SHA_A.to_string()], None).await.unwrap();
+    // SHA_A (referenced) and sha 2 (orphan) are old; sha 3 (orphan) is young
+    sqlx::query("UPDATE blob SET created_at = now() - interval '2 hours' WHERE sha256 IN ($1, $2)")
+        .bind(SHA_A)
+        .bind(sha_n(2))
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sweep_orphaned_blobs_batch(&pool, 100).await.unwrap(), 1, "only the old orphan");
+    let left: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM blob ORDER BY sha256").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec![sha_n(3), SHA_A.to_string()]);
+}
+
+#[tokio::test]
+async fn the_batch_sweep_skips_a_row_another_transaction_holds() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "chan-lock").await;
+    for n in 1..=2usize {
+        insert_blob(&pool, "chan-lock", &sha_n(n), "image/png", 3, b"abc").await.unwrap();
+    }
+    sqlx::query("UPDATE blob SET created_at = now() - interval '2 hours'").execute(&pool).await.unwrap();
+    let mut holder = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM blob WHERE sha256 = $1 FOR UPDATE").bind(sha_n(1)).fetch_all(&mut *holder).await.unwrap();
+    // would block (then fail on the 2 s lock_timeout) without SKIP LOCKED
+    assert_eq!(sweep_orphaned_blobs_batch(&pool, 100).await.unwrap(), 1, "the unlocked row went");
+    holder.commit().await.unwrap();
+    let left: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM blob").fetch_all(&pool).await.unwrap();
+    assert_eq!(left, vec![sha_n(1)], "the held row was skipped, not deleted");
+    assert_eq!(sweep_orphaned_blobs_batch(&pool, 100).await.unwrap(), 1, "a later pass takes it");
 }

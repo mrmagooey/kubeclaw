@@ -384,6 +384,10 @@ pub struct AdminState {
     /// The operator's egress profiles (`KUBECLAW_EGRESS_PROFILES_PATH`); `put_tool_route` warns a bound name
     /// registered with another image (P10). Empty = no warnings.
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
+    /// The coordinator's own model credentials: the `anthropic` catalog entry and the configured gateway upstream ids
+    /// (`KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM`, `KUBECLAW_GATEWAY_CHAT_UPSTREAM`). A tool or capability naming one is warned at PUT
+    /// (unmetered use). Empty = no warnings.
+    pub llm_credential_ids: Arc<[String]>,
     /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
     /// (G6a SD4; the `coordinator`, `broker` and `restricted-dns` ServiceAccounts live there).
     pub kubeclaw_namespace: String,
@@ -465,6 +469,7 @@ impl AdminState {
             jobs: None,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
+            llm_credential_ids: Arc::from(Vec::<String>::new()),
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
@@ -632,6 +637,12 @@ impl AdminState {
     /// The loaded profiles file `put_tool_route` warns against (P10).
     pub fn with_egress_profiles(mut self, profiles: Arc<crate::egress::EgressProfiles>) -> Self {
         self.egress_profiles = profiles;
+        self
+    }
+
+    /// The credential ids `put_tool_route` and `put_capability_route` warn about (the coordinator's model credentials).
+    pub fn with_llm_credential_ids(mut self, ids: Vec<String>) -> Self {
+        self.llm_credential_ids = ids.into();
         self
     }
 

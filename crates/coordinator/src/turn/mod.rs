@@ -3888,7 +3888,9 @@ async fn compact(
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     let mut text = String::new();
     // Compaction is recorded in the usage ledger and never refused by a usage budget (docs/specs/2026-12-01-v2-usage-budgets.md 5.3).
-    let mut ledger = crate::usage::CallUsage::default();
+    // One record per call, however it ends: below, or by the guard's drop when the turn is cancelled or past its deadline mid-stream
+    // (what was measured, else counted as unmeasured), as `agent::run::collect` does.
+    let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, usage_context(ctx, kubeclaw_store::usage::Source::Compaction), &deps.model);
     let mut streamed: anyhow::Result<()> = Ok(());
     while let Some(ev) = stream.next().await {
         match ev {
@@ -3899,7 +3901,7 @@ async fn compact(
                 cache_read_tokens,
                 output_tokens,
                 ..
-            }) => ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens),
+            }) => rec.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens),
             Ok(_) => {}
             Err(e) => {
                 streamed = Err(e);
@@ -3907,10 +3909,7 @@ async fn compact(
             }
         }
     }
-    match ledger.finish(&deps.model) {
-        Some(measured) => crate::usage::record(&deps.pool, &deps.usage, &usage_context(ctx, kubeclaw_store::usage::Source::Compaction), &measured).await,
-        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Compaction),
-    }
+    rec.finish().await;
     streamed?;
     anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
     let covers_through = ctxw.messages[cut - 1].id;

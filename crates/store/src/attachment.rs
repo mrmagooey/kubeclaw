@@ -461,12 +461,14 @@ pub(crate) async fn delete_unreferenced_blobs(
 }
 
 /// A7: deletes every blob older than the 1 hour orphan grace with no
-/// surviving `message_attachment` reference. One `DELETE`, run
-/// opportunistically on each upload (`crates/coordinator/src/blob.rs`) --
-/// this crate adds no scheduler. `DeleteConversation` (#50) deletes the
-/// blobs this conversation referenced that nothing else references now, in the erase transaction; this sweep
-/// remains the only reclaim path for blobs orphaned any other way (accepted
-/// risk R5), and message deletion still does not exist.
+/// surviving `message_attachment` reference, in ONE unbounded `DELETE`
+/// with no lock or statement timeout. Tests and tools only: the
+/// coordinator's retention `blob` class and the upload handler use
+/// [`sweep_orphaned_blobs_batch`]. `DeleteConversation` (#50) deletes the
+/// blobs this conversation referenced that nothing else references now, in
+/// the erase transaction; the sweep remains the only reclaim path for blobs
+/// orphaned any other way (accepted risk R5), and message deletion still
+/// does not exist.
 /// A finished task output survives while the task runs and until delivery (spec 4.8): the second NOT EXISTS below.
 pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
     let result = sqlx::query(&format!(
@@ -480,6 +482,38 @@ pub async fn sweep_orphaned_blobs(pool: &PgPool) -> anyhow::Result<u64> {
     .execute(pool)
     .await?;
     Ok(result.rows_affected())
+}
+
+/// One bounded batch of the orphan sweep: at most `limit` blobs, oldest first, with the same predicate as [`sweep_orphaned_blobs`]
+/// (older than 1 hour, no `message_attachment`, not held as a pending task output). Runs in a retention batch transaction
+/// (`lock_timeout` 2 s, `statement_timeout` 60 s). The rows are picked `FOR UPDATE SKIP LOCKED` (a row another transaction holds,
+/// e.g. a concurrent `bind_attachments`, is left for a later pass) and the predicate is repeated in the `DELETE`, so a row bound
+/// between pick and delete survives. Returns how many blobs went.
+pub async fn sweep_orphaned_blobs_batch(pool: &PgPool, limit: i64) -> anyhow::Result<u64> {
+    let mut tx = crate::retention::begin_batch(pool).await?;
+    let n = sqlx::query(&format!(
+        "WITH picked AS MATERIALIZED ( \
+             SELECT b.channel_instance_id, b.sha256 FROM blob b \
+             WHERE b.created_at < now() - interval '1 hour' \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM message_attachment ma \
+                   WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
+               AND {NOT_HELD_BY_TASK_OUTPUT} \
+             ORDER BY b.created_at LIMIT $1 FOR UPDATE OF b SKIP LOCKED) \
+         DELETE FROM blob b USING picked p \
+         WHERE b.channel_instance_id = p.channel_instance_id AND b.sha256 = p.sha256 \
+           AND b.created_at < now() - interval '1 hour' \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM message_attachment ma \
+               WHERE ma.channel_instance_id = b.channel_instance_id AND ma.sha256 = b.sha256) \
+           AND {NOT_HELD_BY_TASK_OUTPUT}"
+    ))
+    .bind(limit)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(n)
 }
 
 
