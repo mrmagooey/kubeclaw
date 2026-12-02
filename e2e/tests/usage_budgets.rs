@@ -22,6 +22,9 @@ use support::*;
 
 const USER: &str = "usage-e2e-user";
 const INSTANCE: &str = "usage-e2e-http";
+const USER2: &str = "usage-e2e-user2";
+const INSTANCE2: &str = "usage-e2e-http2";
+const GROUP: &str = "usage-e2e-group";
 const ADMIN: &str = "usage-e2e-admin";
 const ADMIN_PW: &str = "correct-horse-battery-usage-e2e";
 
@@ -49,6 +52,7 @@ fn broker_and_coordinator() -> &'static KeyRing {
 /// Removes this test's budget and recorded usage by direct SQL. Used before the run (a run killed mid-test would
 /// otherwise leave spend that refuses the next run's first turn) and on `Drop`, so it fires even when an assertion panics.
 fn reset_usage_state() {
+    let users = format!("'{USER}', '{USER2}'");
     for table in ["usage_budget", "llm_usage", "llm_usage_daily"] {
         let column = if table == "usage_budget" {
             "user_id"
@@ -56,9 +60,11 @@ fn reset_usage_state() {
             "principal"
         };
         let _ = psql_scalar(&format!(
-            "DELETE FROM {table} WHERE {column} IN (SELECT id FROM \"user\" WHERE username = '{USER}')"
+            "DELETE FROM {table} WHERE {column} IN (SELECT id FROM \"user\" WHERE username IN ({users}))"
         ));
     }
+    // The group takes its budget and memberships with it (ON DELETE CASCADE).
+    let _ = psql_scalar(&format!("DELETE FROM \"group\" WHERE name = '{GROUP}'"));
 }
 
 struct UsageCleanup;
@@ -120,6 +126,20 @@ fn admin_get(
     );
     serde_json::from_str(&body)
         .with_context(|| format!("GET {path_and_query} body was not JSON: {body}"))
+}
+
+/// The channel-http adapter renders the failed turn's End error as `Error { code: "turn_error", message: "<refusal>" }`; accept that
+/// shape (take the message) as well as the bare refusal text.
+fn refusal_message(text: &str) -> &str {
+    let trimmed = text.trim();
+    if trimmed.starts_with("Error { code:") {
+        trimmed
+            .split_once("message: \"")
+            .and_then(|(_, rest)| rest.rsplit_once('"'))
+            .map_or(trimmed, |(message, _)| message)
+    } else {
+        trimmed
+    }
 }
 
 /// The row for `USER` in `GET /admin/usage?group_by=user`.
@@ -217,17 +237,7 @@ fn a_one_token_user_budget_answers_the_first_turn_then_refuses_the_second() -> R
     )?;
     // Verbatim shape (spec section 7): `usage budget reached (user <USER>, day); resets at <RFC 3339 UTC>`.
     let prefix = format!("usage budget reached (user {USER}, day); resets at ");
-    // The channel-http adapter renders the failed turn's End error as `Error { code: "turn_error", message: "<refusal>" }`; accept that
-    // shape (take the message) as well as the bare refusal text.
-    let trimmed = second_text.trim();
-    let refusal: &str = if trimmed.starts_with("Error { code:") {
-        trimmed
-            .split_once("message: \"")
-            .and_then(|(_, rest)| rest.rsplit_once('"'))
-            .map_or(trimmed, |(message, _)| message)
-    } else {
-        trimmed
-    };
+    let refusal = refusal_message(&second_text);
     assert!(
         refusal.starts_with(&prefix),
         "the second turn must be refused once the 1-token budget is spent: {second_text:?}"
@@ -267,6 +277,150 @@ fn a_one_token_user_budget_answers_the_first_turn_then_refuses_the_second() -> R
         204,
         "DELETE budget: {:?}",
         del.text()
+    );
+
+    Ok(())
+}
+
+fn admin_send(
+    client: &reqwest::blocking::Client,
+    admin: &AdminSession,
+    method: reqwest::Method,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> Result<()> {
+    let mut req = client
+        .request(method.clone(), format!("{}{path}", admin.addr))
+        .bearer_auth(&admin.token)
+        .timeout(Duration::from_secs(30));
+    if let Some(b) = body {
+        req = req.json(&b);
+    }
+    let resp = req.send().with_context(|| format!("{method} {path} failed"))?;
+    let status = resp.status();
+    let text = resp.text().unwrap_or_default();
+    assert!(status.is_success(), "{method} {path} -> {status}: {text}");
+    Ok(())
+}
+
+/// A group budget is spent by every member: the first member's turn is answered and spends past the 1-token limit, so the
+/// second member's first turn (they spent nothing themselves) is refused with the group wording of the refusal.
+#[test]
+fn a_group_token_budget_refuses_the_second_member_after_the_first_spends() -> Result<()> {
+    let _ring = broker_and_coordinator();
+
+    let tools: &[(&str, &str, &str)] = &[("http_get", "tool-http-get:e2e", "echo-passthrough")];
+    let credential1 = seed_e2e_fixture(INSTANCE, USER, &["http_get"], tools)?;
+    let credential2 = seed_e2e_fixture(INSTANCE2, USER2, &["http_get"], tools)?;
+    let file1 = write_credential_file("usage-budgets-g1", &credential1);
+    let file2 = write_credential_file("usage-budgets-g2", &credential2);
+
+    let channel_binary = channel_http_binary()?;
+    let coord_pf = PortForward::start("coordinator", 9000)?;
+    let coordinator_addr = format!("http://127.0.0.1:{}", coord_pf.local_port);
+    let adapter1 =
+        ChannelHttpProcess::start(&channel_binary, &coordinator_addr, INSTANCE, &file1)?;
+    let adapter2 =
+        ChannelHttpProcess::start(&channel_binary, &coordinator_addr, INSTANCE2, &file2)?;
+
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    let client = reqwest::blocking::Client::new();
+
+    // Idempotent re-seed, then the guard that removes the group (with its budget and memberships) and both users' usage.
+    reset_usage_state();
+    let _cleanup = UsageCleanup;
+
+    use reqwest::Method;
+    admin_send(
+        &client,
+        &admin,
+        Method::POST,
+        "/admin/groups",
+        Some(serde_json::json!({ "name": GROUP })),
+    )?;
+    for user in [USER, USER2] {
+        admin_send(
+            &client,
+            &admin,
+            Method::PUT,
+            &format!("/admin/groups/{GROUP}/members/{user}"),
+            None,
+        )?;
+    }
+    admin_send(
+        &client,
+        &admin,
+        Method::PUT,
+        "/admin/usage/budgets",
+        Some(serde_json::json!({
+            "subject": { "group": GROUP },
+            "metric": "tokens",
+            "period": "day",
+            "limit": 1
+        })),
+    )?;
+
+    // First member: nothing spent in the group yet, so the turn is answered.
+    let (first_done, first_text) =
+        send(&client, &adapter1.http_addr, "hello", "usage-e2e-group-turn-1")?;
+    assert!(
+        first_done["error"].is_null() && first_text == "echo: hello",
+        "the first member's turn must be allowed and get fake-llm's real reply: {first_done:#?}"
+    );
+
+    // Wait until the first member's spend is recorded (the budget check reads recorded usage).
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let budgets = admin_get(&client, &admin, "/admin/usage/budgets")?;
+        let spent = budgets["items"]
+            .as_array()
+            .and_then(|items| {
+                items
+                    .iter()
+                    .find(|b| b["subject"]["group"].as_str() == Some(GROUP))
+            })
+            .map_or(0, |b| b["spent"].as_i64().unwrap_or(0));
+        if spent >= 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the group budget never showed the first member's spend: {budgets:#}"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+
+    // Second member: spent nothing themselves, yet refused because the group's budget is spent.
+    let (_second_done, second_text) = send(
+        &client,
+        &adapter2.http_addr,
+        "hello again",
+        "usage-e2e-group-turn-2",
+    )?;
+    let prefix = format!("usage budget reached (group {GROUP}, day); resets at ");
+    let refusal = refusal_message(&second_text);
+    assert!(
+        refusal.starts_with(&prefix),
+        "the second member's turn must be refused by the group budget: {second_text:?}"
+    );
+    chrono::DateTime::parse_from_rfc3339(&refusal[prefix.len()..]).unwrap_or_else(|e| {
+        panic!("the refusal must end with an RFC 3339 instant: {second_text:?}: {e}")
+    });
+
+    // The budget list shows the group budget with spent >= limit.
+    let budgets = admin_get(&client, &admin, "/admin/usage/budgets")?;
+    let budget = budgets["items"]
+        .as_array()
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|b| b["subject"]["group"].as_str() == Some(GROUP))
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("the budget for group {GROUP} is not listed: {budgets:#}"));
+    assert!(
+        budget["spent"].as_i64().unwrap_or(0) >= budget["limit"].as_i64().unwrap_or(1),
+        "the group budget must show spent >= limit: {budget:#}"
     );
 
     Ok(())

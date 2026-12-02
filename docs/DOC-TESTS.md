@@ -91,6 +91,12 @@ its own `kubeclaw-quickstart` profile; listed in `e2e/gate/no-cluster.txt` only 
 Run it by hand after a change under `scripts/quickstart/**` or `deploy/**/quickstart*`:
 `cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture`.
 
+The live restore (`restoring_a_dump_over_the_live_database_brings_the_coordinator_back` in `e2e/tests/postgres_backup.rs`) is also
+manual: `#[ignore]`, skipped unless `KUBECLAW_E2E_RESTORE_LIVE=1`, never run by the gate, and destructive for the shard it runs on
+(it restores a dump over the live database). Run it by hand on a quiet shard after a change to `deploy/components/postgres-backup/**`
+or `deploy/reference/postgres-restore-job.yaml`, then refresh the shard with `e2e/cluster-refresh.sh --reset-db`:
+`cd e2e && KUBECLAW_E2E_RESTORE_LIVE=1 cargo test --test postgres_backup -- --ignored --nocapture --test-threads=1`.
+
 `install_render` is cluster-free: its one test that needs an API server (`production_overlay_passes_a_server_side_dry_run`) lives in
 `install_e2e.rs`. `scripts/ci.sh docs` runs the cluster-free set with an empty kubeconfig and a context that does not exist, so a
 test that reaches for a cluster fails loudly.
