@@ -1379,14 +1379,22 @@ struct DrainCase {
 
 impl Default for DrainCase {
     fn default() -> Self {
-        Self { max_resumes: 3, resume_count: 0, acks: false, live_session: false, age_secs: 0 }
+        Self {
+            max_resumes: 3,
+            resume_count: 0,
+            acks: false,
+            live_session: false,
+            age_secs: 0,
+        }
     }
 }
 
 fn text_reply(text: &str) -> Arc<FakeLlm> {
     Arc::new(FakeLlm::scripted(vec![vec![
         StreamEvent::TextDelta(text.into()),
-        StreamEvent::End { stop_reason: "end_turn".into() },
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
     ]]))
 }
 
@@ -1394,18 +1402,22 @@ fn text_reply(text: &str) -> Arc<FakeLlm> {
 async fn drain_window_turn(pool: &PgPool, case: &DrainCase) -> (Proc, Uuid, String, TurnRow) {
     let (principal, channel, _schedule) = common::due_schedule_fixture(pool).await;
     let p1 = process_with_llm(pool, text_reply("the drained answer"));
-    p1.deps.turn_control.set_restart_policy(kubeclaw_coordinator::turn::control::RestartPolicy {
-        recovery_max_age: Duration::from_secs(900),
-        max_resumes: case.max_resumes,
-        resume_max_age: Duration::from_secs(3600),
-    });
+    p1.deps
+        .turn_control
+        .set_restart_policy(kubeclaw_coordinator::turn::control::RestartPolicy {
+            recovery_max_age: Duration::from_secs(900),
+            max_resumes: case.max_resumes,
+            resume_max_age: Duration::from_secs(3600),
+        });
     if case.acks {
         p1.registry.set_instance_acks(&channel, true);
     }
     // The instance is known to the registry (its adapter attached once); with no live session the End is only buffered. The held
     // receiver must outlive the turn when the session stays attached.
     let (tx, rx) = tokio::sync::mpsc::channel(64);
-    let token = p1.registry.attach(channel.clone(), Default::default(), tx, "h".into());
+    let token = p1
+        .registry
+        .attach(channel.clone(), Default::default(), tx, "h".into());
     let _live = if case.live_session {
         Some(rx)
     } else {
@@ -1459,23 +1471,33 @@ async fn drain_window_turn(pool: &PgPool, case: &DrainCase) -> (Proc, Uuid, Stri
 }
 
 #[tokio::test]
-async fn a_buffered_end_of_a_drain_window_completion_is_left_running_and_a_second_process_resends_it_once() {
+async fn a_buffered_end_of_a_drain_window_completion_is_left_running_and_a_second_process_resends_it_once(
+) {
     let _m = METRICS.lock().await;
     let (pool, _g) = test_pool().await;
     let (_p1, id, channel, r) = drain_window_turn(&pool, &DrainCase::default()).await;
-    assert_eq!(r.state, TurnState::Running, "the row is left for the next process: {r:?}");
+    assert_eq!(
+        r.state,
+        TurnState::Running,
+        "the row is left for the next process: {r:?}"
+    );
     assert!(r.end_routed_at.is_none(), "{r:?}");
 
     // The next process: startup recovery resumes the row (state 2: the reply is stored) and sends the End once.
     let p2 = process_with_llm(&pool, Arc::new(FakeLlm::scripted(vec![])));
     let (tx, mut rx) = tokio::sync::mpsc::channel(64);
-    p2.registry.attach(channel.clone(), Default::default(), tx, "h".into());
+    p2.registry
+        .attach(channel.clone(), Default::default(), tx, "h".into());
     p2.startup(3).await;
     let mut ends = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     while ends.is_empty() {
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let m = tokio::time::timeout(left, rx.recv()).await.expect("an End arrives").expect("open").expect("no error");
+        let m = tokio::time::timeout(left, rx.recv())
+            .await
+            .expect("an End arrives")
+            .expect("open")
+            .expect("no error");
         if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
             ends.push(e);
         }
@@ -1494,11 +1516,41 @@ async fn a_buffered_end_of_a_drain_window_completion_is_left_running_and_a_secon
 async fn max_resumes_zero_exhausted_resumes_too_old_acks_and_delivered_ends_complete_as_before() {
     let _m = METRICS.lock().await;
     let cases = [
-        ("max_resumes 0", DrainCase { max_resumes: 0, ..Default::default() }),
-        ("exhausted", DrainCase { resume_count: 3, ..Default::default() }),
-        ("too old", DrainCase { age_secs: 3500, ..Default::default() }),
-        ("acks", DrainCase { acks: true, ..Default::default() }),
-        ("delivered", DrainCase { live_session: true, ..Default::default() }),
+        (
+            "max_resumes 0",
+            DrainCase {
+                max_resumes: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "exhausted",
+            DrainCase {
+                resume_count: 3,
+                ..Default::default()
+            },
+        ),
+        (
+            "too old",
+            DrainCase {
+                age_secs: 3500,
+                ..Default::default()
+            },
+        ),
+        (
+            "acks",
+            DrainCase {
+                acks: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "delivered",
+            DrainCase {
+                live_session: true,
+                ..Default::default()
+            },
+        ),
     ];
     for (label, case) in cases {
         let (pool, _g) = test_pool().await;

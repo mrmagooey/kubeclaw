@@ -581,9 +581,15 @@ fn every_manifest_schema_field_is_documented_in_its_author_guide() {
 /// The backticked names after `marker` in the one INSTALL bullet that starts with it, up to the end of that bullet (the next line that
 /// starts with `- ` or a blank line).
 fn install_loop_bullet(marker: &str) -> Vec<String> {
-    let start = INSTALL.find(marker).unwrap_or_else(|| panic!("INSTALL.md has no bullet starting {marker:?}"));
+    let start = INSTALL
+        .find(marker)
+        .unwrap_or_else(|| panic!("INSTALL.md has no bullet starting {marker:?}"));
     let rest = &INSTALL[start..];
-    let end = rest[1..].find("\n- ").map(|i| i + 1).unwrap_or(rest.len()).min(rest.find("\n\n").unwrap_or(rest.len()));
+    let end = rest[1..]
+        .find("\n- ")
+        .map(|i| i + 1)
+        .unwrap_or(rest.len())
+        .min(rest.find("\n\n").unwrap_or(rest.len()));
     let bullet = &rest[..end];
     // Only the part before the first parenthesis group that explains a name is not needed: take every backticked token that is a
     // snake_case loop-shaped word and is not an environment variable or a section name.
@@ -595,7 +601,10 @@ fn install_loop_bullet(marker: &str) -> Vec<String> {
         match c {
             '`' if in_tick => {
                 in_tick = false;
-                if depth == 0 && !cur.is_empty() && cur.chars().all(|c| c.is_ascii_lowercase() || c == '_') {
+                if depth == 0
+                    && !cur.is_empty()
+                    && cur.chars().all(|c| c.is_ascii_lowercase() || c == '_')
+                {
                     names.push(std::mem::take(&mut cur));
                 }
                 cur.clear();

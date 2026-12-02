@@ -422,8 +422,19 @@ async fn an_upload_deletes_nothing_the_retention_class_is_the_only_sweeper() {
             .unwrap();
     }
     let addr = spawn_with_state(BlobState::new(pool.clone())).await;
-    let mut stream = connect_and_write_head(addr, "chan-sweep", "secret-sweep", "image/png", "Content-Length: 5\r\n").await;
+    let mut stream = connect_and_write_head(
+        addr,
+        "chan-sweep",
+        "secret-sweep",
+        "image/png",
+        "Content-Length: 5\r\n",
+    )
+    .await;
     stream.write_all(b"fresh").await.unwrap();
     assert_eq!(read_status_code(stream, Duration::from_secs(10)).await, 201);
-    assert_eq!(stored_blob_count(&pool, "chan-sweep").await, 150 + 1, "no orphan was deleted, the new blob was added");
+    assert_eq!(
+        stored_blob_count(&pool, "chan-sweep").await,
+        150 + 1,
+        "no orphan was deleted, the new blob was added"
+    );
 }

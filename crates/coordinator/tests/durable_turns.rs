@@ -547,27 +547,41 @@ struct Draining {
     s2: OutboundStart,
 }
 
-async fn shutdown_with_a_queued_message(recovery_max_age_secs: u64, queued_age_secs: i64) -> Draining {
+async fn shutdown_with_a_queued_message(
+    recovery_max_age_secs: u64,
+    queued_age_secs: i64,
+) -> Draining {
     let (pool, g) = test_pool().await;
     insert_channel(&pool, "chan-sd", "cred").await;
     link_identity(&pool, "chan-sd", "alice-native").await;
     let (llm, mut started, release) = gated();
     let (deps, _registry, addr) = spawn_server(pool.clone(), llm).await;
-    deps.turn_control.set_restart_policy(recovery_policy(recovery_max_age_secs));
+    deps.turn_control
+        .set_restart_policy(recovery_policy(recovery_max_age_secs));
     let (tx, mut stream) = connect_and_register(addr, "chan-sd", "cred").await;
     send_in(&tx, inbound("conv", "k1")).await;
     let s1 = recv_start(&mut stream).await;
     send_in(&tx, inbound("conv", "k2")).await;
     let s2 = recv_start(&mut stream).await;
     assert_eq!(started.recv().await, Some(1));
-    sqlx::query("UPDATE turn SET created_at = created_at - make_interval(secs => $2::float8) WHERE id = $1")
-        .bind(Uuid::parse_str(&s2.turn_id).unwrap())
-        .bind(queued_age_secs as f64)
-        .execute(&pool)
-        .await
-        .unwrap();
+    sqlx::query(
+        "UPDATE turn SET created_at = created_at - make_interval(secs => $2::float8) WHERE id = $1",
+    )
+    .bind(Uuid::parse_str(&s2.turn_id).unwrap())
+    .bind(queued_age_secs as f64)
+    .execute(&pool)
+    .await
+    .unwrap();
     deps.turn_control.shutdown();
-    Draining { pool, _g: g, stream, _tx: tx, release, s1, s2 }
+    Draining {
+        pool,
+        _g: g,
+        stream,
+        _tx: tx,
+        release,
+        s1,
+        s2,
+    }
 }
 
 /// True when nothing arrives on the stream for a while (the shutdown sent no End).
@@ -580,20 +594,32 @@ async fn no_end_follows(stream: &mut tonic::Streaming<CoordinatorMsg>) -> bool {
 #[tokio::test]
 async fn a_queued_message_ended_by_shutdown_stays_queued_with_its_key_and_no_end() {
     let mut d = shutdown_with_a_queued_message(900, 0).await;
-    assert!(no_end_follows(&mut d.stream).await, "no End is sent for the queued message");
+    assert!(
+        no_end_follows(&mut d.stream).await,
+        "no End is sent for the queued message"
+    );
     let r = row_of(&d.pool, &d.s2.turn_id).await.unwrap();
     assert_eq!(r.state, TurnState::Queued, "{r:?}");
-    assert!(r.payload.is_some(), "the payload stays for the next process");
+    assert!(
+        r.payload.is_some(),
+        "the payload stays for the next process"
+    );
     assert!(
         inbound_seen_exists(&d.pool, "chan-sd", "conv", "k2").await,
         "its dedupe key stays recorded"
     );
     // The running turn is untouched by the drain (T9): its row stays running until it ends by itself.
-    assert_eq!(row_of(&d.pool, &d.s1.turn_id).await.unwrap().state, TurnState::Running);
+    assert_eq!(
+        row_of(&d.pool, &d.s1.turn_id).await.unwrap().state,
+        TurnState::Running
+    );
     d.release.add_permits(1);
     ended_with(&d.pool, &d.s1.turn_id, EndReason::Completed).await;
     // Still queued afterwards: nothing ran it in this process.
-    assert_eq!(row_of(&d.pool, &d.s2.turn_id).await.unwrap().state, TurnState::Queued);
+    assert_eq!(
+        row_of(&d.pool, &d.s2.turn_id).await.unwrap().state,
+        TurnState::Queued
+    );
 }
 
 /// The old path: the row ends `released`, its key is freed and the queued message gets a `turn_error` End.
@@ -601,10 +627,16 @@ async fn assert_old_shutdown_path(max_age_secs: u64, queued_age_secs: i64) {
     let mut d = shutdown_with_a_queued_message(max_age_secs, queued_age_secs).await;
     let end = recv_end(&mut d.stream).await;
     assert_eq!(end.turn_id, d.s2.turn_id);
-    assert_eq!(end.error.expect("coded").code, kubeclaw_coordinator::turn::TURN_ERROR_CODE);
+    assert_eq!(
+        end.error.expect("coded").code,
+        kubeclaw_coordinator::turn::TURN_ERROR_CODE
+    );
     ended_with(&d.pool, &d.s2.turn_id, EndReason::Released).await;
     assert!(!inbound_seen_exists(&d.pool, "chan-sd", "conv", "k2").await);
-    assert_eq!(row_of(&d.pool, &d.s1.turn_id).await.unwrap().state, TurnState::Running);
+    assert_eq!(
+        row_of(&d.pool, &d.s1.turn_id).await.unwrap().state,
+        TurnState::Running
+    );
     d.release.add_permits(1);
     ended_with(&d.pool, &d.s1.turn_id, EndReason::Completed).await;
 }
@@ -625,11 +657,15 @@ async fn a_queued_message_too_old_for_a_successor_keeps_the_released_end_path() 
 async fn a_queued_message_just_inside_the_margin_is_left() {
     let mut d = shutdown_with_a_queued_message(900, 700).await;
     assert!(no_end_follows(&mut d.stream).await);
-    assert_eq!(row_of(&d.pool, &d.s2.turn_id).await.unwrap().state, TurnState::Queued);
+    assert_eq!(
+        row_of(&d.pool, &d.s2.turn_id).await.unwrap().state,
+        TurnState::Queued
+    );
 }
 
 #[tokio::test]
-async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_original_turn_id_after_the_resumed_turn() {
+async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_original_turn_id_after_the_resumed_turn(
+) {
     let mut d = shutdown_with_a_queued_message(900, 0).await;
     assert!(no_end_follows(&mut d.stream).await);
 
@@ -640,20 +676,29 @@ async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_origi
     let deps2 = Arc::new(TurnDeps {
         outbound: sink2.clone(),
         llm: Arc::new(FakeLlm::scripted(vec![
-            vec![StreamEvent::TextDelta("resumed A".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
-            vec![StreamEvent::TextDelta("queued B".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+            vec![
+                StreamEvent::TextDelta("resumed A".into()),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
+            vec![
+                StreamEvent::TextDelta("queued B".into()),
+                StreamEvent::End {
+                    stop_reason: "end_turn".into(),
+                },
+            ],
         ])),
         jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
         ..common::test_deps(d.pool.clone())
     });
     let (tx2, mut rx2) = mpsc::channel(64);
     registry2.attach("chan-sd".to_string(), Default::default(), tx2, "h".into());
-    let recovery = Recovery::new(deps2.clone(), sink2.clone(), Duration::from_secs(900)).with_resume(
-        3,
-        Duration::from_secs(3600),
-        true,
-    );
-    recover_startup(&recovery, Phase1Gate::new().signal()).await.unwrap();
+    let recovery = Recovery::new(deps2.clone(), sink2.clone(), Duration::from_secs(900))
+        .with_resume(3, Duration::from_secs(3600), true);
+    recover_startup(&recovery, Phase1Gate::new().signal())
+        .await
+        .unwrap();
 
     let mut ends = Vec::new();
     while ends.len() < 2 {
@@ -666,9 +711,15 @@ async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_origi
             ends.push(e);
         }
     }
-    assert_eq!(ends[0].turn_id, d.s1.turn_id, "the resumed running turn first");
+    assert_eq!(
+        ends[0].turn_id, d.s1.turn_id,
+        "the resumed running turn first"
+    );
     assert_eq!(ends[0].text, "resumed A");
-    assert_eq!(ends[1].turn_id, d.s2.turn_id, "the queued message under its ORIGINAL id");
+    assert_eq!(
+        ends[1].turn_id, d.s2.turn_id,
+        "the queued message under its ORIGINAL id"
+    );
     assert_eq!(ends[1].text, "queued B");
     assert!(ends.iter().all(|e| e.error.is_none()), "{ends:?}");
     ended_with(&d.pool, &d.s2.turn_id, EndReason::Completed).await;
