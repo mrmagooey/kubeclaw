@@ -108,6 +108,19 @@
 //!   `HashSet`, `AppState::retry_once_fired`) rather than a single global
 //!   flag, so two independent turns each using their own distinct trigger
 //!   text don't interfere with each other.
+//!
+//! ## Chat route, scripted path
+//!
+//! `POST /v1/chat/completions` keeps its text-only reply (`fake chat reply to: <last message>`) unless the request offers a non-empty
+//! `tools` array or its last message has `role: "tool"`: then the conversation is converted to the Messages shape (the `system`
+//! message becomes the system string, `image_url` parts `image` blocks, an assistant's `tool_calls` `tool_use` blocks, a run of tool
+//! messages one `tool_result` user message) and answered by `decide_reply`, so `CALL_TOOL:`, `CALL_TOOLS:`, `NARRATE_CALL_TOOL:`,
+//! `DELAY_MS:`, `CUT_AT_LIMIT`, `tool result received: ...` and `echo: ...` behave as on `/v1/messages`. A tool call streams as
+//! `delta.tool_calls` chunks (id `call_fake_NN`, name, then the arguments in at least two fragments); `CUT_AT_LIMIT` finishes with
+//! `length`. A directive name outside the charset is answered with the offered tool whose name is its `_`-encoded spelling
+//! (`kubeclaw/run_agent` answers as `kubeclaw_run_agent`). Every tool and tool-call name must match `^[a-zA-Z0-9_-]{1,64}$` and every
+//! tool message must answer an earlier call, else a loud `400` naming the offender: the e2e proof of the coordinator's name encoding.
+//! `max_tokens` and `max_completion_tokens` are accepted and recorded in `/debug/calls` (with `model` and the `tools` count).
 
 use axum::{
     extract::ws::{Message, WebSocketUpgrade},
@@ -1469,7 +1482,8 @@ fn chat_message_text(m: &Value) -> Option<String> {
     }
 }
 
-/// `POST /v1/chat/completions`: OpenAI-shaped, deterministic (G4b spec §6). Reply text is `fake
+/// `POST /v1/chat/completions`: OpenAI-shaped, deterministic (G4b spec §6). A request with `tools` or ending in a `role: tool`
+/// message takes the scripted path (`chat_scripted`, module docs "Chat route, scripted path"). Reply text is `fake
 /// chat reply to: <last message text>`; `usage` = 3 tokens per message in, one per reply word
 /// out. Streaming follows OpenAI's framing: a role chunk, a chunk per word, a finish chunk, the
 /// empty-`choices` usage chunk only when `stream_options.include_usage` is true, then `data:
@@ -1483,6 +1497,10 @@ async fn chat_completions(
     state.calls.lock().unwrap().push(json!({
         "path": "/v1/chat/completions",
         "headers": headers_json(&headers),
+        // additive: the request's model, the number of offered tools, and its output limit under either spelling
+        "model": req.get("model"),
+        "tools": req.get("tools").and_then(Value::as_array).map_or(0, Vec::len),
+        "max_tokens": req.get("max_tokens").or_else(|| req.get("max_completion_tokens")),
     }));
     let reject = |why: &'static str| (StatusCode::BAD_REQUEST, why).into_response();
     let Some(obj) = req.as_object() else {
@@ -1517,6 +1535,9 @@ async fn chat_completions(
         },
         Some(_) => return reject("stream_options must be an object"),
     };
+    if chat_is_scripted(obj, messages) {
+        return chat_scripted(&model, obj, messages, streaming, include_usage).await;
+    }
     // EVERY message must carry string content or text parts (a vehicle never guesses what a
     // malformed earlier message meant); the reply echoes the LAST message's text exactly.
     let texts: Option<Vec<String>> = messages.iter().map(chat_message_text).collect();
@@ -1556,6 +1577,231 @@ async fn chat_completions(
             json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk",
                                 "created": 0, "model": model, "choices": [], "usage": usage}),
         ));
+    }
+    events.push(Event::default().data("[DONE]"));
+    let body: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
+    Sse::new(body).into_response()
+}
+
+/// Whether a chat request is on the SCRIPTED path: it offers a non-empty `tools` array, or its last message is a tool result. Every
+/// other request keeps the text-only behaviour (the gateway tests and `capability_composition` count on it).
+fn chat_is_scripted(obj: &serde_json::Map<String, Value>, messages: &[Value]) -> bool {
+    obj.get("tools").and_then(Value::as_array).is_some_and(|t| !t.is_empty())
+        || messages.last().is_some_and(|m| m["role"] == "tool")
+}
+
+/// A tool name the Chat Completions API accepts: `^[a-zA-Z0-9_-]{1,64}$`.
+fn chat_tool_name_ok(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The names of the offered `tools`, each checked against the charset; a loud error names the offender.
+fn chat_offered_tools(obj: &serde_json::Map<String, Value>) -> Result<Vec<String>, String> {
+    let mut names = Vec::new();
+    for t in obj.get("tools").and_then(Value::as_array).into_iter().flatten() {
+        let name = t["function"]["name"].as_str().ok_or("every tool needs a string function.name")?;
+        if !chat_tool_name_ok(name) {
+            return Err(format!("tool name {name:?} does not match ^[a-zA-Z0-9_-]{{1,64}}$"));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// Every assistant `tool_calls[].function.name` matches the charset, and every `role: tool` message answers an EARLIER call.
+fn chat_validate_history(messages: &[Value]) -> Result<(), String> {
+    let mut seen_ids: HashSet<&str> = HashSet::new();
+    for m in messages {
+        for call in m["tool_calls"].as_array().into_iter().flatten() {
+            let name = call["function"]["name"].as_str().ok_or("every tool call needs a string function.name")?;
+            if !chat_tool_name_ok(name) {
+                return Err(format!("tool call name {name:?} does not match ^[a-zA-Z0-9_-]{{1,64}}$"));
+            }
+            seen_ids.insert(call["id"].as_str().ok_or("every tool call needs a string id")?);
+        }
+        if m["role"] == "tool" {
+            let id = m["tool_call_id"].as_str().ok_or("a tool message needs a string tool_call_id")?;
+            if !seen_ids.contains(id) {
+                return Err(format!("tool message answers tool_call_id {id:?}, which no earlier assistant tool call made"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// One content part of a user message as a Messages block: text stays text, an `image_url` becomes an `image` block.
+fn chat_part_to_block(part: &Value) -> Result<Value, String> {
+    match part["type"].as_str() {
+        Some("text") => Ok(json!({"type": "text", "text": part["text"].as_str().ok_or("a text part needs a string text")?})),
+        Some("image_url") => Ok(json!({"type": "image"})),
+        other => Err(format!("unsupported content part type {other:?}")),
+    }
+}
+
+/// An assistant message as Messages content: its text and one `tool_use` block per call (arguments parsed).
+fn chat_assistant_content(m: &Value) -> Result<Value, String> {
+    let text = m["content"].as_str().unwrap_or("");
+    let calls = m["tool_calls"].as_array().filter(|c| !c.is_empty());
+    let Some(calls) = calls else {
+        return Ok(json!(text));
+    };
+    let mut blocks = Vec::new();
+    if !text.is_empty() {
+        blocks.push(json!({"type": "text", "text": text}));
+    }
+    for c in calls {
+        let args = c["function"]["arguments"].as_str().unwrap_or("{}");
+        let input: Value = serde_json::from_str(args).map_err(|e| format!("tool call arguments are not JSON: {e}"))?;
+        blocks.push(json!({"type": "tool_use", "id": c["id"], "name": c["function"]["name"], "input": input}));
+    }
+    Ok(Value::Array(blocks))
+}
+
+/// A Chat Completions history as a Messages one: the `system` message becomes the system string, user parts become a string or
+/// blocks, an assistant with `tool_calls` becomes `tool_use` blocks, and a run of `role: tool` messages one user message of
+/// `tool_result` blocks.
+fn chat_to_wire(messages: &[Value]) -> Result<(Option<String>, Vec<WireMessage>), String> {
+    let mut system: Vec<String> = Vec::new();
+    let mut wire: Vec<WireMessage> = Vec::new();
+    let mut last_was_tool = false;
+    for m in messages {
+        let role = m["role"].as_str().unwrap_or("user");
+        let is_tool = role == "tool";
+        match role {
+            "system" => system.push(chat_message_text(m).ok_or("a system message needs text content")?),
+            "tool" => {
+                let block = json!({"type": "tool_result", "tool_use_id": m["tool_call_id"],
+                                   "content": chat_message_text(m).unwrap_or_default()});
+                match wire.last_mut().filter(|_| last_was_tool) {
+                    Some(prev) => prev.content.as_array_mut().expect("tool results are an array").push(block),
+                    None => wire.push(WireMessage { role: "user".to_string(), content: json!([block]) }),
+                }
+            }
+            "assistant" => wire.push(WireMessage { role: "assistant".to_string(), content: chat_assistant_content(m)? }),
+            _ => {
+                let content = match &m["content"] {
+                    Value::String(s) => json!(s),
+                    Value::Array(parts) => Value::Array(parts.iter().map(chat_part_to_block).collect::<Result<_, _>>()?),
+                    _ => return Err("a user message needs string content or content parts".to_string()),
+                };
+                wire.push(WireMessage { role: "user".to_string(), content });
+            }
+        }
+        last_was_tool = is_tool;
+    }
+    Ok(((!system.is_empty()).then(|| system.join("\n")), wire))
+}
+
+/// The tool calls of a scripted reply as `(name, input)`, and the text that precedes them.
+fn chat_reply_calls(reply: &ScriptedReply) -> (String, Vec<(String, Value)>) {
+    match reply {
+        ScriptedReply::Text(t) | ScriptedReply::CutAtLimit(t) => (t.clone(), Vec::new()),
+        ScriptedReply::ToolUse { name, input, .. } => (String::new(), vec![(name.clone(), input.clone())]),
+        ScriptedReply::ToolUses(calls) => (String::new(), calls.iter().map(|c| (c.name.clone(), c.input.clone())).collect()),
+        ScriptedReply::NarratedToolUse { text, name, input, .. } => (text.clone(), vec![(name.clone(), input.clone())]),
+        ScriptedReply::Thinking { rest, .. } => chat_reply_calls(rest),
+    }
+}
+
+/// The wire name a model would answer with: a directive naming `kubeclaw/run_agent` answers with the offered `kubeclaw_run_agent`
+/// (every byte outside the charset becomes `_`), so the coordinator's name decoding is exercised end to end.
+fn chat_wire_name(name: &str, offered: &[String]) -> String {
+    let encoded: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' }).collect();
+    if offered.contains(&encoded) { encoded } else { name.to_string() }
+}
+
+/// The streamed `delta` objects of a reply, then its `finish_reason`. The first chunk of each tool call carries its `id`, `type` and
+/// name with empty `arguments`; the arguments follow as fragments.
+fn chat_deltas(text: &str, calls: &[(String, Value)], offered: &[String]) -> Vec<Value> {
+    let mut out: Vec<Value> = text.split_inclusive(char::is_whitespace).map(|w| json!({"content": w})).collect();
+    for (i, (name, input)) in calls.iter().enumerate() {
+        let head = json!({"index": i, "id": format!("call_fake_{:02}", i + 1), "type": "function",
+                          "function": {"name": chat_wire_name(name, offered), "arguments": ""}});
+        out.push(json!({"tool_calls": [head]}));
+        for fragment in split_into_fragments(&input.to_string()) {
+            out.push(json!({"tool_calls": [{"index": i, "function": {"arguments": fragment}}]}));
+        }
+    }
+    out
+}
+
+fn chat_finish_reason(reply: &ScriptedReply) -> &'static str {
+    match stop_reason(reply) {
+        "tool_use" => "tool_calls",
+        "max_tokens" => "length",
+        _ => "stop",
+    }
+}
+
+/// The non-streaming assistant message of a reply.
+fn chat_message_body(text: &str, calls: &[(String, Value)], offered: &[String]) -> Value {
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(i, (name, input))| {
+            json!({"id": format!("call_fake_{:02}", i + 1), "type": "function",
+                   "function": {"name": chat_wire_name(name, offered), "arguments": input.to_string()}})
+        })
+        .collect();
+    let mut m = json!({"role": "assistant", "content": if text.is_empty() { Value::Null } else { json!(text) }});
+    if !tool_calls.is_empty() {
+        m["tool_calls"] = Value::Array(tool_calls);
+    }
+    m
+}
+
+/// The scripted chat path: validate, convert to the Messages shape, decide the reply with the same rules as `POST /v1/messages`, and
+/// render it as Chat Completions (streamed or not).
+async fn chat_scripted(
+    model: &str,
+    obj: &serde_json::Map<String, Value>,
+    messages: &[Value],
+    streaming: bool,
+    include_usage: bool,
+) -> Response {
+    let bad = |why: String| (StatusCode::BAD_REQUEST, why).into_response();
+    let offered = match chat_offered_tools(obj) {
+        Ok(o) => o,
+        Err(e) => return bad(e),
+    };
+    if let Err(e) = chat_validate_history(messages) {
+        return bad(e);
+    }
+    let (system, wire) = match chat_to_wire(messages) {
+        Ok(w) => w,
+        Err(e) => return bad(e),
+    };
+    if let Some(delay) = requested_delay(&wire) {
+        tokio::time::sleep(delay).await;
+    }
+    let reply = match decide_reply(system.as_deref(), &wire) {
+        Ok(r) => r,
+        Err(e) => return bad(e),
+    };
+    let (text, calls) = chat_reply_calls(&reply);
+    let prompt = (messages.len() as u64) * 3 + u64::from(pad_tokens(&wire));
+    let completion = text.split_whitespace().count() as u64 + 5 * calls.len() as u64;
+    let usage = json!({"prompt_tokens": prompt, "completion_tokens": completion, "total_tokens": prompt + completion});
+    let finish = chat_finish_reason(&reply);
+    if !streaming {
+        return Json(json!({
+            "id": "chatcmpl-fake", "object": "chat.completion", "created": 0, "model": model,
+            "choices": [{"index": 0, "message": chat_message_body(&text, &calls, &offered), "finish_reason": finish}],
+            "usage": usage
+        }))
+        .into_response();
+    }
+    let chunk = |delta: Value, finish: Value| {
+        json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk", "created": 0, "model": model, "usage": null,
+               "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+    };
+    let data = |v: Value| Event::default().data(v.to_string());
+    let mut events = vec![data(chunk(json!({"role": "assistant"}), Value::Null))];
+    events.extend(chat_deltas(&text, &calls, &offered).into_iter().map(|d| data(chunk(d, Value::Null))));
+    events.push(data(chunk(json!({}), json!(finish))));
+    if include_usage {
+        events.push(data(json!({"id": "chatcmpl-fake", "object": "chat.completion.chunk", "created": 0, "model": model,
+                                "choices": [], "usage": usage})));
     }
     events.push(Event::default().data("[DONE]"));
     let body: EventStream = Box::pin(stream::iter(events.into_iter().map(Ok)));
@@ -3145,5 +3391,129 @@ mod tests {
         assert_eq!(decide_reply(None, &hook_after).unwrap(), ScriptedReply::Text("images in this turn: 1".into()));
         let none = msg("user", json!([{"type": "text", "text": "COUNT_IMAGES"}]));
         assert_eq!(decide_reply(None, &[none]).unwrap(), ScriptedReply::Text("images in this turn: 0".into()));
+    }
+
+    // ---- the chat route's scripted path ------------------------------------------------------------------------------
+
+    fn sse_json(body: &str) -> Vec<Value> {
+        body.split("\n\n")
+            .filter(|b| !b.is_empty() && *b != "data: [DONE]")
+            .map(|b| serde_json::from_str(b.strip_prefix("data: ").expect("data: framing")).unwrap())
+            .collect()
+    }
+
+    fn tools_req(user: &str, extra: &str) -> String {
+        json!({"model": "fake-openai", "stream": true, "stream_options": {"include_usage": true},
+               "tools": [{"type": "function", "function": {"name": "echo__echo", "parameters": {}}},
+                         {"type": "function", "function": {"name": "kubeclaw_run_agent", "parameters": {}}}],
+               "messages": [{"role": "system", "content": "sys"}, {"role": "user", "content": user}]})
+        .to_string()
+            + extra
+    }
+
+    #[tokio::test]
+    async fn a_tools_request_streams_one_tool_call_with_fragmented_arguments() {
+        let (s, b, _) = post_chat(app(), &tools_req(r#"CALL_TOOL:echo__echo:{"a":1}"#, "")).await;
+        assert_eq!(s, 200, "{b}");
+        let chunks = sse_json(&b);
+        let calls: Vec<&Value> = chunks.iter().filter_map(|c| c["choices"][0]["delta"]["tool_calls"].get(0)).collect();
+        assert!(calls.len() >= 3, "a head and at least two argument fragments: {calls:?}");
+        assert_eq!(calls[0]["id"], "call_fake_01");
+        assert_eq!(calls[0]["type"], "function");
+        assert_eq!(calls[0]["function"]["name"], "echo__echo");
+        assert_eq!(calls[0]["function"]["arguments"], "");
+        let args: String = calls[1..].iter().map(|c| c["function"]["arguments"].as_str().unwrap()).collect();
+        assert_eq!(serde_json::from_str::<Value>(&args).unwrap(), json!({"a": 1}));
+        assert!(calls[1..].iter().all(|c| c["id"].is_null()), "only the first chunk carries the id");
+        let finish = chunks.iter().filter_map(|c| c["choices"][0]["finish_reason"].as_str()).next_back();
+        assert_eq!(finish, Some("tool_calls"));
+    }
+
+    #[tokio::test]
+    async fn a_directive_name_outside_the_charset_answers_with_its_encoded_offered_tool() {
+        let (_, b, _) = post_chat(app(), &tools_req(r#"CALL_TOOL:kubeclaw/run_agent:{"profile":"p"}"#, "")).await;
+        let head = sse_json(&b).into_iter().find_map(|c| c["choices"][0]["delta"]["tool_calls"].get(0).cloned()).unwrap();
+        assert_eq!(head["function"]["name"], "kubeclaw_run_agent");
+    }
+
+    fn follow_up(tool_msgs: Value) -> String {
+        follow_up_calling(tool_msgs, "echo__echo")
+    }
+
+    fn follow_up_calling(tool_msgs: Value, call_name: &str) -> String {
+        json!({"model": "fake-openai", "stream": false, "tools": [{"type": "function", "function": {"name": "echo__echo"}}],
+               "messages": [
+                   {"role": "system", "content": "sys"},
+                   {"role": "user", "content": "CALL_TOOL:echo__echo:{}"},
+                   {"role": "assistant", "content": "", "tool_calls": [
+                       {"id": "call_fake_01", "type": "function", "function": {"name": call_name, "arguments": "{}"}}]},
+                   tool_msgs]})
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_follow_up_with_a_tool_message_answers_with_the_tool_result_text() {
+        let req = follow_up(json!({"role": "tool", "tool_call_id": "call_fake_01", "content": "PONG"}));
+        let (s, b, _) = post_chat(app(), &req).await;
+        assert_eq!(s, 200, "{b}");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["choices"][0]["message"]["content"], "tool result received: PONG");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["usage"]["prompt_tokens"], 12);
+    }
+
+    #[tokio::test]
+    async fn an_invalid_name_or_an_unpaired_tool_message_is_a_loud_400() {
+        let (s, b, _) = post_chat(app(), &follow_up(json!({"role": "tool", "tool_call_id": "nope", "content": "x"}))).await;
+        assert_eq!(s, 400);
+        assert!(b.contains("nope"), "{b}");
+        let bad_tool = json!({"tools": [{"type": "function", "function": {"name": "a/b"}}], "messages": [{"role": "user", "content": "hi"}]});
+        let (s, b, _) = post_chat(app(), &bad_tool.to_string()).await;
+        assert_eq!(s, 400);
+        assert!(b.contains("a/b"), "{b}");
+        let bad_call = follow_up_calling(json!({"role": "tool", "tool_call_id": "call_fake_01", "content": "x"}), "a.b");
+        let (s, b, _) = post_chat(app(), &bad_call).await;
+        assert_eq!(s, 400);
+        assert!(b.contains("a.b"), "{b}");
+    }
+
+    #[tokio::test]
+    async fn the_scripted_stream_ends_with_the_finish_chunk_the_usage_chunk_and_done() {
+        let (_, b, _) = post_chat(app(), &tools_req("hello there", "")).await;
+        let lines: Vec<&str> = b.split("\n\n").filter(|b| !b.is_empty()).collect();
+        assert_eq!(*lines.last().unwrap(), "data: [DONE]");
+        let chunks = sse_json(&b);
+        let usage = chunks.last().unwrap();
+        assert_eq!(usage["choices"], json!([]));
+        assert_eq!(usage["usage"]["prompt_tokens"], 6);
+        assert_eq!(usage["usage"]["completion_tokens"], 3, "`echo: hello there` is three words");
+        assert_eq!(chunks[chunks.len() - 2]["choices"][0]["finish_reason"], "stop");
+        // without include_usage there is no usage chunk
+        let req = tools_req("hello", "").replace("\"include_usage\":true", "\"include_usage\":false");
+        let (_, b, _) = post_chat(app(), &req).await;
+        assert!(sse_json(&b).iter().all(|c| c["choices"].as_array().is_some_and(|a| !a.is_empty())));
+    }
+
+    #[tokio::test]
+    async fn both_output_limit_spellings_are_accepted_and_recorded_and_text_only_requests_are_unchanged() {
+        let app = app();
+        for key in ["max_tokens", "max_completion_tokens"] {
+            let body = tools_req("hi", "").replace("\"stream\":true", &format!("\"stream\":false,\"{key}\":50"));
+            let (s, b, _) = post_chat(app.clone(), &body).await;
+            assert_eq!(s, 200, "{key}: {b}");
+        }
+        let (s, b, _) = post_chat(app.clone(), r#"{"model":"m","messages":[{"content":"x"}]}"#).await;
+        assert_eq!(s, 200);
+        assert!(b.contains("fake chat reply to: x"), "no tools: the text-only reply, {b}");
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let resp = app.oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap()).await.unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body()).await.unwrap().to_bytes();
+        let calls: Vec<Value> = serde_json::from_slice::<Value>(&bytes).unwrap()["calls"].as_array().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        assert_eq!((calls[0]["model"].clone(), calls[0]["tools"].clone(), calls[0]["max_tokens"].clone()), (json!("fake-openai"), json!(2), json!(50)));
+        assert_eq!(calls[1]["max_tokens"], 50);
+        assert_eq!((calls[2]["tools"].clone(), calls[2]["model"].clone()), (json!(0), json!("m")));
     }
 }

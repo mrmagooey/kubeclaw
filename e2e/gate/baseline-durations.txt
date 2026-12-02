@@ -155,3 +155,4 @@
 90.00 singleton_lock 2
 0.00 docs_runtime_safety 3
 0.00 docs_governance 5
+60.00 llm_routing 2
