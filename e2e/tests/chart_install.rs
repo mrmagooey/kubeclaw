@@ -17,9 +17,9 @@ fn script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/chart/e2e-install.sh")
 }
 
-/// Runs the script's own cleanup only when the script did not exit normally (killed or timed out, so its trap never ran). A normal
-/// exit, including the refusal with exit 3 (a foreign profile that must not be deleted), means the script's trap already cleaned up
-/// or KUBECLAW_CHART_KEEP=1 asked to keep the profile.
+/// Runs the script's own cleanup after any outcome other than success (0) or the refusal with exit 3 (a foreign profile that must
+/// not be deleted), unless KUBECLAW_CHART_KEEP=1. `timeout` is the child, so a script it had to SIGKILL shows as exit 137 (no trap
+/// ran); `--cleanup` is idempotent, so running it after the script's own trap already cleaned up is harmless.
 struct Cleanup(bool);
 
 impl Drop for Cleanup {
@@ -51,7 +51,8 @@ fn helm_chart_installs_seeds_the_admin_and_upgrades() {
         String::from_utf8_lossy(&out.stderr).into_owned(),
     );
     let code = out.status.code();
-    guard.0 = code.is_none();
+    guard.0 =
+        !matches!(code, Some(0 | 3)) && std::env::var("KUBECLAW_CHART_KEEP").as_deref() != Ok("1");
     eprintln!("---- e2e-install.sh: exit {code:?}\n{o}\n{e}");
     assert_eq!(code, Some(0), "e2e-install.sh failed:\n{o}\n{e}");
     let mut at = 0;

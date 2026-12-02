@@ -245,7 +245,7 @@ TXT
 push_if_absent() {
   local local_ref="$1" remote_ref="$2" label="$3" err
   if err="$(docker manifest inspect "$remote_ref" 2>&1 >/dev/null)"; then echo "$label exists; skipping"; return 0; fi
-  if printf '%s' "$err" | grep -qiE 'no such manifest|manifest unknown|not found'; then
+  if printf '%s' "$err" | grep -qiE 'no such manifest|manifest unknown|name unknown|repository name not known|not found'; then
     docker tag "$local_ref" "$remote_ref"; docker push "$remote_ref"
   else
     die "docker manifest inspect $remote_ref failed, and not with 'not found': $err"
