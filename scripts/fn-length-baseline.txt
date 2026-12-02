@@ -38,12 +38,11 @@ crates/coordinator/src/task/agent.rs::execute 208
 crates/coordinator/src/turn/agent/api.rs::TurnAgentLauncher::start_locked 221
 crates/coordinator/src/turn/agent/mod.rs::admit_core 214
 crates/coordinator/src/turn/agent/run.rs::drive 256
-crates/coordinator/src/turn/body.rs::run_turn_body 467
+crates/coordinator/src/turn/body.rs::run_turn_body 367
 crates/coordinator/src/turn/hooks.rs::run_phase_in 409
 crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
 crates/coordinator/src/turn/mod.rs::approval_gate 345
 crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 428
-crates/coordinator/src/turn/mod.rs::run_turn_inner 278
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 214
 crates/coordinator/src/turn/warm.rs::dispatch 206
 crates/store/src/conversation.rs::erase_attempt 390
