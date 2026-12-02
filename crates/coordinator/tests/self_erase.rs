@@ -590,6 +590,14 @@ async fn request_then_confirm_erases_the_account_and_refuses_later_messages() {
             .await,
         1
     );
+    // The model's stated reasons (governance spec 2): an audit row of the policy path and an approval row of another conversation.
+    sqlx::query("INSERT INTO authz_audit (principal, verb, resource, verdict, reason, rationale, created_at) VALUES ($1, 'invoke', 'tool:t', 'allow', 'ok', 'quotes alice', now())")
+        .bind(h.alice).execute(&h.pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, state, expires_at, decided_at, rationale) \
+         VALUES (gen_random_uuid(), $1, 't-else', 'c1', 'elsewhere', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), 'about alice')",
+    )
+    .bind(h.alice).execute(&h.pool).await.unwrap();
     let (requested, erased) = (self_erase::total("requested"), self_erase::total("erased"));
 
     let e = h.say(NATIVE, "c1", "k1", "/forget-me").await;
@@ -663,11 +671,21 @@ async fn request_then_confirm_erases_the_account_and_refuses_later_messages() {
         .bind(h.alice).fetch_one(&h.pool).await.unwrap();
     assert_eq!(conv_rows, 1);
     assert_eq!(self_erase::total("erased"), erased + 1);
+    assert_eq!(
+        h.count("SELECT (SELECT count(*) FROM authz_audit WHERE principal = $1 AND rationale IS NOT NULL) + (SELECT count(*) FROM approval_request WHERE principal = $1 AND rationale IS NOT NULL)").await,
+        0,
+        "the self-erase scrubbed the model rationale of the user's audit and approval rows"
+    );
 
     // Later messages from the identity are refused; `/forget-me` is refused as a disabled user, not answered.
     let later = h.say(NATIVE, "c1", "k3", "are you there").await;
     assert!(later.error.is_some(), "{}", reply(&later));
     assert_ne!(reply(&later), "model-reply");
+    assert_eq!(code(&later).as_deref(), Some("turn_error"));
+    assert_eq!(
+        reply(&later),
+        "not permitted: this identity has no access on this channel"
+    );
     let again = h.say(NATIVE, "c1", "k4", "/forget-me").await;
     assert!(again.error.is_some(), "{}", reply(&again));
     assert_ne!(

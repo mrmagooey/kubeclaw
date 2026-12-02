@@ -1,5 +1,6 @@
 //! e2e for retention (docs/specs/2026-11-29-v2-retention.md): the always-on `retention` loop is running and the
-//! `kubeclaw_retention_deleted_total` counter family is exposed with its six classes. The deletion behaviour itself is covered by
+//! `kubeclaw_retention_deleted_total` counter family is exposed with its ten series (the nine store classes
+//! and `conversation`). The deletion behaviour itself is covered by
 //! the store and coordinator integration tests (no cluster); here the real coordinator is only scraped.
 //!
 //! Scrapes with the in-cluster labelled-pod approach of runtime_visibility.rs and metrics_endpoint.rs, so it needs a
@@ -23,7 +24,11 @@ const CLASSES: &[&str] = &[
     "task_event_outbox",
     "task_result",
     "agent_run",
+    "turn",
+    "usage",
+    "usage_daily",
     "blob",
+    "conversation",
 ];
 
 struct NamespaceGuard(String);

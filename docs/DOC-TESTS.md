@@ -7,8 +7,8 @@ document means the document and a pinned fact have parted: fix the document, or,
 
 - `e2e/tests/docs_*.rs`: prose and structure pins, one file per feature, each a no-cluster file listed in
   `e2e/gate/no-cluster.txt`. They share `e2e/tests/support_docs/mod.rs` (`read_norm`, `assert_mentions`, `assert_absent`,
-  `assert_heading`, `assert_table_row`), which is itself tested by `e2e/tests/docs_support_selftest.rs`. Example: `docs_usage_budgets.rs`
-  pins the usage budgets docs (PROJECT-STATE risks 405-410, the scenario-gaps row, the changelog entry); `docs_data_governance.rs` pins the data governance docs (risks 421-428, the INSTALL texts of retention, self-erasure, audit export and the restore hold, the scenario-gaps row now `present`, the changelog entry); `docs_ecosystem.rs` pins the extension ecosystem docs (the README ecosystem table parses with a remote, pin and status per row, the versioning policy and the `rev =` to `tag =` section, the verbatim JOSE recipe of capability guide 5b against the JWKS fields the broker and SDK tests serve, the scenario-gaps row staying `partial`, the changelog headings, risks 429-433); `docs_agent_run_api.rs` pins the agent runs API docs (the INSTALL section "The agent runs API" with the two operator steps and their commands, the `kubeclaw-admin run` paths, the ADMIN-API group, the capability guide 5q note on the two routes, the scenario-gaps row now `present`, risks 434-440, the changelog entry, the e2e overlay variable); `docs_turn_resume.rs` pins the turn resume docs (risks 411-420, the scenario-gaps row now `present`, the INSTALL texts and variables, the guide's second-Start rule, the changelog entry). `docs_runtime_safety.rs` pins the runtime-safety remediation docs (the INSTALL singleton lock, queued-message, drain-window End, loop liveness, credential bypass and blob sweep texts, the ADMIN-API `/healthz` answer, risks 441-444 and the narrowed 417, the status row, the scenario-gaps and changelog entries); the INSTALL loop lists are derived from `supervise::LOOP_NAMES` and `CONDITIONAL_LOOP_NAMES` in `crates/coordinator/tests/docs_derived.rs`.
+  `assert_heading`, `assert_table_row`, and the structural `assert_risk_exists`, `assert_scenario_status`, `assert_changelog_mentions`), which is itself tested by `e2e/tests/docs_support_selftest.rs`. Example: `docs_usage_budgets.rs`
+  pins the usage budgets docs (PROJECT-STATE risks 405-410, the scenario-gaps row, the changelog entry); `docs_data_governance.rs` pins the data governance docs (risks 421-428, the INSTALL texts of retention, self-erasure, audit export and the restore hold, the scenario-gaps row now `present`, the changelog entry); `docs_ecosystem.rs` pins the extension ecosystem docs (the README ecosystem table parses with a remote, pin and status per row, the versioning policy and the `rev =` to `tag =` section, the verbatim JOSE recipe of capability guide 5b against the JWKS fields the broker and SDK tests serve, the scenario-gaps row staying `partial`, the changelog headings, risks 429-433); `docs_agent_run_api.rs` pins the agent runs API docs (the INSTALL section "The agent runs API" with the two operator steps and their commands, the `kubeclaw-admin run` paths, the ADMIN-API group, the capability guide 5q note on the two routes, the scenario-gaps row now `present`, risks 434-440, the changelog entry, the e2e overlay variable); `docs_turn_resume.rs` pins the turn resume docs (risks 411-420, the scenario-gaps row now `present`, the INSTALL texts and variables, the guide's second-Start rule, the changelog entry). `docs_runtime_safety.rs` pins the runtime-safety remediation docs (the INSTALL singleton lock, queued-message, drain-window End, loop liveness, credential bypass and blob sweep texts, the ADMIN-API `/healthz` answer, risks 441-444 and the narrowed 417, the status row, the scenario-gaps and changelog entries); `docs_governance.rs` pins the remediation R2 docs (risks 445-448 and the highest risk, the R2 status row, the scenario statuses and a CHANGELOG keyword structurally, plus four exact trust statements: never expose 9002 wholesale, the rationale limit of ordinary policy rows, the `/forget-me` "This keeps" sentence, the audit-retention advice); the INSTALL loop lists are derived from `supervise::LOOP_NAMES` and `CONDITIONAL_LOOP_NAMES` in `crates/coordinator/tests/docs_derived.rs`.
 - `crates/coordinator/tests/docs_*.rs`: derived checks (`docs_env_reference.rs`, `docs_admin_api.rs`, `docs_derived.rs`,
   `docs_install_b2.rs`, and the per-feature files `docs_capability_credentials.rs`, `docs_capability_health.rs`,
   `docs_device_identity.rs`, `docs_registration_policy.rs`, `docs_workload_identity.rs`).
@@ -34,6 +34,10 @@ document means the document and a pinned fact have parted: fix the document, or,
 - Pin an exact sentence only for a statement a reader could be harmed by if it went missing (a safety or trust statement) or
   that was once wrong; put a comment above the needle saying which. Keep needles short (a phrase, not a paragraph) and
   normalised: `read_norm` collapses whitespace, so a re-wrap never breaks one.
+- **Structural, not prose.** A risk, a scenario status or a CHANGELOG entry is pinned with `assert_risk_exists`, `assert_scenario_status` and
+  `assert_changelog_mentions` (existence, status word, a keyword), never with the exact title, cell text or sentence; exact pins stay for
+  safety and trust statements. Prose pins that remain guard trust statements, so editing such a sentence still needs a test edit (accepted
+  risk 447 in `docs/PROJECT-STATE.md`).
 - Use `assert_absent` for wording that must not come back. Do not remove a needle to make a test pass; change it to the new
   wording, and say in the commit why.
 
@@ -51,7 +55,7 @@ INSTALL.md does not mention 1 of 9 needle(s)
 
 To update a pin: edit the needle in the `docs_*.rs` file to the new wording (copy it from the closest passage), rerun that
 test. If you refactor test files themselves, `scripts/doc-test-needles.py` prints every needle with its polarity and
-document; the output before and after must be identical (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md` section 4).
+document; for a pure refactor of the test files the output before and after must be identical (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md` section 4). A deliberate conversion to the structural helpers removes needles by design: the commit says which. There is no needle-count ratchet.
 
 ## No exemptions
 
@@ -86,6 +90,12 @@ images, so manual) and `e2e/tests/quickstart.rs` (manual: `#[ignore]` and skippe
 its own `kubeclaw-quickstart` profile; listed in `e2e/gate/no-cluster.txt` only so the gate bookkeeping holds, and the gate never runs it).
 Run it by hand after a change under `scripts/quickstart/**` or `deploy/**/quickstart*`:
 `cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture`.
+
+The live restore (`restoring_a_dump_over_the_live_database_brings_the_coordinator_back` in `e2e/tests/postgres_backup.rs`) is also
+manual: `#[ignore]`, skipped unless `KUBECLAW_E2E_RESTORE_LIVE=1`, never run by the gate, and destructive for the shard it runs on
+(it restores a dump over the live database). Run it by hand on a quiet shard after a change to `deploy/components/postgres-backup/**`
+or `deploy/reference/postgres-restore-job.yaml`, then refresh the shard with `e2e/cluster-refresh.sh --reset-db`:
+`cd e2e && KUBECLAW_E2E_RESTORE_LIVE=1 cargo test --test postgres_backup -- --ignored --nocapture --test-threads=1`.
 
 `install_render` is cluster-free: its one test that needs an API server (`production_overlay_passes_a_server_side_dry_run`) lives in
 `install_e2e.rs`. `scripts/ci.sh docs` runs the cluster-free set with an empty kubeconfig and a context that does not exist, so a

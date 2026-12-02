@@ -483,11 +483,35 @@ pub async fn run_conversation_pass(deps: &Arc<TurnDeps>, default_days: u32, opts
     r
 }
 
+/// The classes whose age setting is 0 (keep forever), by `class` label: the audit log, task results, agent runs and conversations by
+/// default. The other classes have a nonzero default, but `0` (keep forever) is accepted for every one of them (`usage_daily` too: its floor of 32
+/// applies only to a nonzero value), so each is listed when set to 0.
+pub fn keep_forever_classes(s: &RetentionSettings) -> Vec<&'static str> {
+    [
+        ("audit", s.audit_days),
+        ("lifecycle_outbox", s.outbox_days),
+        ("task_result", s.task_result_days),
+        ("agent_run", s.agent_run_days),
+        ("turn", s.turn_days),
+        ("usage", s.usage_days),
+        ("usage_daily", s.usage_daily_days),
+        (CONVERSATION_CLASS, s.conversation_days),
+    ]
+    .into_iter()
+    .filter(|(_, days)| *days == 0)
+    .map(|(class, _)| class)
+    .collect()
+}
+
 /// Starts the `retention` loop: the first pass after `tick` (or 5 minutes), then one every `tick` (or hour). A pass is the store
 /// classes, then the conversation step (own error scope, same panic guard). Started by `server::loops::spawn_background_loops`, where
 /// the turn dependencies the conversation step needs exist.
 pub fn spawn(deps: Arc<TurnDeps>, settings: RetentionSettings, tick: Option<u64>) -> tokio::task::JoinHandle<()> {
     init_metrics();
+    let forever = keep_forever_classes(&settings);
+    if !forever.is_empty() {
+        tracing::info!("retention: classes kept forever (no age limit set): {}; see KUBECLAW_RETENTION_*_DAYS", forever.join(", "));
+    }
     let (initial, period) = match tick {
         Some(t) => (Duration::from_secs(t), Duration::from_secs(t)),
         None => (DEFAULT_INITIAL_DELAY, DEFAULT_PERIOD),
@@ -563,6 +587,28 @@ mod tests {
         assert!(audit_done(o(0, 0), 5), "empty table");
         assert!(audit_done(o(3, 3), 5), "a final short window, all deleted");
         assert!(audit_done(o(3, 2), 5));
+    }
+
+    fn settings(days: u32) -> RetentionSettings {
+        RetentionSettings { audit_days: days, outbox_days: days, task_result_days: days, agent_run_days: days, turn_days: days, usage_days: days, usage_daily_days: days, conversation_days: days }
+    }
+
+    #[test]
+    fn the_default_keep_forever_classes_are_listed() {
+        let defaults = RetentionSettings {
+            audit_days: 0,
+            outbox_days: 30,
+            task_result_days: 0,
+            agent_run_days: 0,
+            turn_days: 30,
+            usage_days: 90,
+            usage_daily_days: 400,
+            conversation_days: 0,
+        };
+        assert_eq!(keep_forever_classes(&defaults), ["audit", "task_result", "agent_run", "conversation"]);
+        assert!(keep_forever_classes(&settings(7)).is_empty(), "every class set: nothing to log");
+        let zero_daily = RetentionSettings { usage_daily_days: 0, ..settings(7) };
+        assert_eq!(keep_forever_classes(&zero_daily), ["usage_daily"], "0 is accepted for usage_daily and keeps it forever");
     }
 
     #[test]

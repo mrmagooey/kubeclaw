@@ -1554,6 +1554,9 @@ pub struct EraseCounts {
     pub volumes_pending: Vec<String>,
     /// `conversation_member` (roster) rows deleted with the conversation (docs/specs/2026-11-27-v2-activity.md E13).
     pub conversation_members_removed: u64,
+    /// `approval_request` and `authz_audit` rows whose model rationale this erase set to NULL (only rows that had one; a re-run finds no
+    /// conversation). The audit rows are those reachable by the conversation's run ids or approval turn ids; policy-path rows carry neither.
+    pub rationale_scrubbed: u64,
 }
 
 /// Erases the conversation `(instance, conversation_ref)` and everything derived from it, in ONE transaction
@@ -1746,7 +1749,18 @@ pub enum EraseBy {
     Api(uuid::Uuid),
 }
 
+/// One whole erase transaction, retried up to three times when Postgres breaks a lock cycle (40P01 / 40001): the erase is idempotent
+/// (a rolled-back attempt changed nothing; a re-run of a committed one finds no conversation), so running it again is safe.
 async fn erase_core(
+    pool: &PgPool,
+    instance: &str,
+    target: EraseTarget<'_>,
+    by: EraseBy,
+) -> anyhow::Result<Option<EraseCounts>> {
+    crate::db::retry_tx(crate::db::is_retryable_anyhow, || erase_attempt(pool, instance, target, by)).await
+}
+
+async fn erase_attempt(
     pool: &PgPool,
     instance: &str,
     target: EraseTarget<'_>,
@@ -2019,6 +2033,50 @@ async fn erase_core(
         .await
         .context("erase: delete approval notices")?;
 
+    // docs/specs/2026-12-02-v2-governance-docs-tests.md 2: scrub the model's free-text rationale (set NULL; the audit facts stay). The
+    // approval rows are keyed by the conversation's ref; their `turn_id`s and the run ids reach the audit rows. Collected BEFORE the delete
+    // cascades the runs and sets approval_request.agent_run_id NULL. No lookup through `turn` (deleted early, pruned after 30 days).
+    // An API or subagent run's approval may carry a conversation_ref other than the conversation's (L7), so the rows are also reached by
+    // run id (`approval_request.agent_run_id`, still set here: the run delete comes later).
+    let approval_turn_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT turn_id FROM approval_request WHERE ((channel_instance = $1 AND conversation_ref = $2) OR agent_run_id = ANY($3)) AND turn_id IS NOT NULL",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(&run_ids)
+    .fetch_all(&mut *tx)
+    .await
+    .context("erase: collect approval turn ids")?;
+    let mut rationale_scrubbed = sqlx::query(
+        "UPDATE approval_request SET rationale = NULL WHERE rationale IS NOT NULL \
+         AND ((channel_instance = $1 AND conversation_ref = $2) OR agent_run_id = ANY($3))",
+    )
+    .bind(instance)
+    .bind(conversation_ref)
+    .bind(&run_ids)
+    .execute(&mut *tx)
+    .await
+    .context("erase: scrub approval rationale")?
+    .rows_affected();
+    // Two UPDATEs, one per key, so each uses its partial index (migration 0097) instead of scanning authz_audit on an OR. The second only
+    // sees rows still carrying a rationale, so a row reached by both keys is counted once.
+    if !run_ids.is_empty() {
+        rationale_scrubbed += sqlx::query("UPDATE authz_audit SET rationale = NULL WHERE rationale IS NOT NULL AND agent_run_id = ANY($1)")
+            .bind(&run_ids)
+            .execute(&mut *tx)
+            .await
+            .context("erase: scrub audit rationale by run")?
+            .rows_affected();
+    }
+    if !approval_turn_ids.is_empty() {
+        rationale_scrubbed += sqlx::query("UPDATE authz_audit SET rationale = NULL WHERE rationale IS NOT NULL AND turn_id = ANY($1)")
+            .bind(&approval_turn_ids)
+            .execute(&mut *tx)
+            .await
+            .context("erase: scrub audit rationale by turn")?
+            .rows_affected();
+    }
+
     // The conversation: cascades message (-> message_attachment) and conversation_summary; the trigger cancels running
     // tasks; task.conversation_id becomes NULL.
     let conversation_members_removed = sqlx::query("DELETE FROM conversation_member WHERE conversation_id = $1")
@@ -2056,6 +2114,7 @@ async fn erase_core(
         warm_pods,
         volumes_pending,
         conversation_members_removed,
+        rationale_scrubbed,
     };
     // The fact of the erasure, not its content: the uuid and counts, never the ref. principal is NULL (a channel instance
     // is not a principal); the instance rides in `via`, which the admin audit view already shows.
@@ -2081,8 +2140,8 @@ async fn erase_core(
     .bind(principal)
     .bind(format!("conversation:{conv}"))
     .bind(format!(
-        "conversation erased by {who}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={}",
-        counts.messages, counts.attachments, counts.blobs, counts.tasks_scrubbed, counts.schedules_cancelled
+        "conversation erased by {who}: messages={} attachments={} blobs={} tasks_scrubbed={} schedules_cancelled={} rationale_scrubbed={}",
+        counts.messages, counts.attachments, counts.blobs, counts.tasks_scrubbed, counts.schedules_cancelled, counts.rationale_scrubbed
     ))
     .bind(via)
     .execute(&mut *tx)

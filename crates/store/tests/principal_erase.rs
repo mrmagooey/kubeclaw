@@ -475,3 +475,80 @@ async fn principal_erase_removes_roster_rows_and_counts() {
     assert_eq!(again.conversation_members_removed, 0);
     assert!(!again.erased_something());
 }
+
+/// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: a principal erase sets the model's rationale to NULL on every `authz_audit` and
+/// `approval_request` row of the principal (a policy-path row with no turn or run id included), spares a bystander, counts only rows that
+/// had one, and a re-run counts and audits nothing.
+#[tokio::test]
+async fn principal_erase_scrubs_rationale_on_audit_and_approval_rows_and_is_idempotent() {
+    let (pool, _g, victim, bystander, _shared) = populated().await;
+    for (who, tag) in [(victim, "victim"), (bystander, "bystander")] {
+        // policy-path row: no turn id, no run id
+        sqlx::query(
+            "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, rationale, created_at) \
+             VALUES ($1, 'invoke', 'tool:t', 'deny', 'r', $2, now())",
+        )
+        .bind(who)
+        .bind(format!("quotes the {tag}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        // approval-derived row, and a row that never had a rationale
+        sqlx::query(
+            "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, turn_id, rationale, created_at) \
+             VALUES ($1, 'invoke', 'approval:t', 'allow', 'approved', 'turn-a', $2, now()), \
+                    ($1, 'invoke', 'approval:t', 'allow', 'approved', 'turn-b', NULL, now())",
+        )
+        .bind(who)
+        .bind(format!("approval about the {tag}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
+                 state, expires_at, decided_at, rationale) \
+             VALUES (gen_random_uuid(), $1, 'turn-a', 'c1', 'room', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), $2), \
+                    (gen_random_uuid(), $1, 'turn-b', 'c1', 'room', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'denied', now() + interval '1 hour', now(), NULL)",
+        )
+        .bind(who)
+        .bind(format!("request about the {tag}"))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let with_rationale = |who: Uuid| {
+        let pool = pool.clone();
+        async move {
+            let a: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND rationale IS NOT NULL")
+                .bind(who).fetch_one(&pool).await.unwrap();
+            let r: i64 = sqlx::query_scalar("SELECT count(*) FROM approval_request WHERE principal = $1 AND rationale IS NOT NULL")
+                .bind(who).fetch_one(&pool).await.unwrap();
+            (a, r)
+        }
+    };
+    assert_eq!(with_rationale(victim).await, (2, 1));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(victim).execute(&pool).await.unwrap();
+
+    let c = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
+    assert_eq!(c.rationale_scrubbed, 3, "two audit rows and one approval row had a rationale");
+    assert_eq!(with_rationale(victim).await, (0, 0));
+    assert_eq!(with_rationale(bystander).await, (2, 1), "a bystander's rows keep theirs");
+    // The facts stay.
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource IN ('tool:t', 'approval:t')")
+        .bind(victim).fetch_one(&pool).await.unwrap();
+    assert_eq!(kept, 3);
+    let reason: String = sqlx::query_scalar("SELECT reason FROM authz_audit WHERE resource = $1")
+        .bind(format!("user:{victim}")).fetch_one(&pool).await.unwrap();
+    assert!(reason.contains("rationale_scrubbed=3"), "{reason}");
+
+    // Re-run: zeros, and no second audit row.
+    let audits = |pool: PgPool| async move {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource = $1")
+            .bind(format!("user:{victim}")).fetch_one(&pool).await.unwrap()
+    };
+    let before = audits(pool.clone()).await;
+    let again = erase_principal_rows(&pool, victim, PrincipalId(bystander), "admin").await.unwrap();
+    assert_eq!(again.rationale_scrubbed, 0);
+    assert!(!again.audited);
+    assert_eq!(audits(pool.clone()).await, before);
+}

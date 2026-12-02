@@ -189,26 +189,16 @@ fn forget_me_then_erase_me_erases_the_account_through_a_real_channel() -> Result
         "the username never appears in a self-erase audit row"
     );
 
-    // Later messages from the sender are refused (the wire never says why). The identity rows are deleted, so the sender resolves to the
-    // anonymous principal, which has no access on the channel: `turn_error` "not permitted"; a cluster that still sees the disabled
-    // account answers `identity_invalid`. Either is a refusal; a model reply is not.
+    // Later messages from the sender are refused (the wire never says why). The identity rows are KEPT (the tombstone needs them), so the
+    // sender resolves to the disabled account, and on this `none` channel the turn is refused at admission with the anonymous text (the
+    // coordinator test `an_erased_users_channel_identity_is_refused_not_anonymous_not_provisioned` pins the same code and text).
     let later = env.say(&aci, &unique("conv-after"), "anyone there?")?;
-    assert!(
-        matches!(
-            later.error_code.as_deref(),
-            Some("identity_invalid") | Some("turn_error")
-        ),
-        "a later message from the erased sender is refused: {later:?}"
+    assert_eq!(later.error_code.as_deref(), Some("turn_error"), "{later:?}");
+    assert_eq!(
+        later.error_message.as_deref(),
+        Some("not permitted: this identity has no access on this channel"),
+        "{later:?}"
     );
-    if later.error_code.as_deref() == Some("turn_error") {
-        assert!(
-            later
-                .error_message
-                .as_deref()
-                .is_some_and(|m| m.contains("not permitted")),
-            "{later:?}"
-        );
-    }
     assert!(later.text.is_empty(), "no model reply: {later:?}");
     Ok(())
 }

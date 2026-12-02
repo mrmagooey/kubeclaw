@@ -178,6 +178,113 @@ pub fn assert_table_row(name: &str, doc_raw: &str, row_prefix: &str) {
     panic!("{msg}");
 }
 
+/// The accepted-risks list of `docs/PROJECT-STATE.md`: the text after its `## ... Accepted risks ...` heading, up to the next `## `
+/// heading (empty when there is no such heading). A numbered line elsewhere in the file (a milestone row, a step list, a prose example)
+/// is not a risk.
+fn accepted_risks_section(project_state_raw: &str) -> &str {
+    let mut start = None;
+    let mut offset = 0;
+    for line in project_state_raw.split_inclusive('\n') {
+        let heading = line.starts_with("## ");
+        if let Some(from) = start {
+            if heading {
+                return &project_state_raw[from..offset];
+            }
+        } else if heading && line.contains("Accepted risks") {
+            start = Some(offset + line.len());
+        }
+        offset += line.len();
+    }
+    start.map_or("", |from| &project_state_raw[from..])
+}
+
+/// The number of an accepted-risk line, if `line` is one: it starts at column 0 with `N. **` (a title in bold).
+fn risk_number(line: &str) -> Option<u32> {
+    let (digits, rest) = line.split_once(". **")?;
+    if digits.is_empty() || digits.len() > 6 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // A risk line carries a title; a bare marker would be a stray list item.
+    (!rest.trim().is_empty())
+        .then(|| digits.parse().ok())
+        .flatten()
+}
+
+/// Structural pin of a risk: the accepted-risks list of `project_state_raw` (the file as on disk) has a line starting `n. **` at column
+/// 0, so the title and text may be reworded freely. Docs "Structural, not prose" rule: docs/DOC-TESTS.md.
+pub fn risk_exists(project_state_raw: &str, n: u32) -> bool {
+    accepted_risks_section(project_state_raw)
+        .lines()
+        .any(|l| risk_number(l) == Some(n))
+}
+
+/// The highest risk number of the accepted-risks list of `project_state_raw` (0 when there is none). A test that pins it must change
+/// when a risk is added.
+pub fn highest_risk(project_state_raw: &str) -> u32 {
+    accepted_risks_section(project_state_raw)
+        .lines()
+        .filter_map(risk_number)
+        .max()
+        .unwrap_or(0)
+}
+
+/// `docs/PROJECT-STATE.md` must list accepted risk `n` (see `risk_exists`).
+pub fn assert_risk_exists(n: u32) {
+    let raw = read_raw("docs/PROJECT-STATE.md");
+    assert!(
+        risk_exists(&raw, n),
+        "docs/PROJECT-STATE.md has no accepted-risk entry {n} (a line starting `{n}. **` in the accepted-risks list); highest is {}",
+        highest_risk(&raw)
+    );
+}
+
+/// The status of the scenario-gaps table row whose first cell is `name`: its second cell, trimmed (`present`, `partial`, ...).
+pub fn scenario_status(scenario_gaps_raw: &str, name: &str) -> Option<String> {
+    scenario_gaps_raw.lines().find_map(|l| {
+        let l = l.trim_start();
+        if !l.starts_with('|') {
+            return None;
+        }
+        let mut cells = l.trim_start_matches('|').split('|');
+        let first = cells.next()?.trim();
+        let second = cells.next()?.trim();
+        (first == name).then(|| second.to_string())
+    })
+}
+
+/// `docs/scenario-gaps.md` must have a row `name` whose status cell is exactly `status`.
+pub fn assert_scenario_status(name: &str, status: &str) {
+    let raw = read_raw("docs/scenario-gaps.md");
+    match scenario_status(&raw, name) {
+        Some(s) if s == status => {}
+        Some(s) => {
+            panic!("docs/scenario-gaps.md row {name:?} has status {s:?}, expected {status:?}")
+        }
+        None => panic!("docs/scenario-gaps.md has no table row {name:?}"),
+    }
+}
+
+/// Whether the (whitespace-normalised) changelog contains `keyword`: a heading word, a migration number, a variable name; never
+/// a sentence.
+pub fn changelog_mentions(changelog_raw: &str, keyword: &str) -> bool {
+    normalise(changelog_raw).contains(&normalise(keyword))
+}
+
+/// `CHANGELOG.md` must contain every keyword (short: a heading word, a migration number, a variable name).
+pub fn assert_changelog_mentions(keywords: &[&str]) {
+    let raw = read_raw("CHANGELOG.md");
+    let missing: Vec<&&str> = keywords
+        .iter()
+        .filter(|k| !changelog_mentions(&raw, k))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "CHANGELOG.md does not mention {} of {} keyword(s): {missing:?}",
+        missing.len(),
+        keywords.len()
+    );
+}
+
 fn shares_a_word(line: &str, wanted: &str) -> bool {
     let w = alnum_words(wanted);
     let l = line.to_lowercase();

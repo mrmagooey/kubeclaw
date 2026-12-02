@@ -3,7 +3,10 @@
 //! narrowed 417. No cluster: string presence in the shipped docs, whitespace-normalised. (The INSTALL loop lists against the code's
 //! `LOOP_NAMES` / `CONDITIONAL_LOOP_NAMES` are derived in `crates/coordinator/tests/docs_derived.rs`.)
 mod support_docs;
-use support_docs::{assert_absent, assert_mentions, read_norm, repo_root};
+use support_docs::{
+    assert_absent, assert_changelog_mentions, assert_mentions, assert_risk_exists,
+    assert_scenario_status, assert_table_row, highest_risk, read_norm, read_raw,
+};
 
 const SPEC: &str = "docs/specs/2026-12-02-v2-runtime-safety.md";
 
@@ -85,38 +88,31 @@ fn install_documents_the_credential_bypass_and_the_batched_blob_sweep() {
 
 #[test]
 fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
-    let raw = std::fs::read_to_string(repo_root().join("docs/PROJECT-STATE.md"))
-        .expect("PROJECT-STATE.md");
-    for (n, title) in [
-        (
-            441,
-            "Broker access to the LLM credential bypasses the ledger and budgets.",
-        ),
-        (442, "Liveness-driven restarts can crash-loop."),
-        (
-            443,
-            "The singleton lock is released only after the keepalive on node loss",
-        ),
-        (444, "The drain-window End has residuals."),
-    ] {
-        assert!(
-            raw.lines()
-                .any(|l| l.starts_with(&format!("{n}. **{title}"))),
-            "docs/PROJECT-STATE.md has no accepted-risk entry {n}: {title}"
-        );
+    for n in 441..=444 {
+        assert_risk_exists(n);
     }
+    let raw = read_raw("docs/PROJECT-STATE.md");
+    // The highest accepted risk moves with every new risk: the remediation R2 risks end at 448 (docs_governance.rs pins them).
+    assert_eq!(
+        highest_risk(&raw),
+        448,
+        "a new accepted risk changes the highest number: update this pin and docs_governance.rs"
+    );
+    assert_table_row(
+        "docs/PROJECT-STATE.md",
+        &raw,
+        "| **Runtime safety (goal-review remediation R1)** |",
+    );
     let doc = read_norm("docs/PROJECT-STATE.md");
     assert_mentions(
         "docs/PROJECT-STATE.md",
         &doc,
         &[
+            // Risk 417's residual is a safety statement about a frozen owner.
             "Narrowed by the singleton lock (remediation R1)",
             "at most about 8 s",
             "Remediation R1 (the drain-window End)",
             "Note (singleton lock, remediation R1)",
-            "highest accepted risk 444 (next is 445)",
-            "**Runtime safety (goal-review remediation R1)**",
-            "**Built on `fix/runtime-safety` (goal-review R1), not merged to `main`**",
             SPEC,
         ],
     );
@@ -124,27 +120,27 @@ fn project_state_records_risks_441_to_444_and_the_narrowed_417() {
 
 #[test]
 fn changelog_and_scenario_gaps_record_the_remediation() {
+    assert_changelog_mentions(&[
+        "Runtime safety (remediation R1;",
+        "singleton lock",
+        "`kubeclaw_coordinator_singleton_held`",
+        "loop_ended",
+        "risk 441",
+    ]);
+    // What a second pod and a graceful SIGTERM do: safety statements.
     assert_mentions(
         "CHANGELOG.md",
         &read_norm("CHANGELOG.md"),
         &[
-            "Runtime safety (remediation R1;",
             "a second coordinator pod now WAITS",
             "exits 70 without draining",
-            "`kubeclaw_coordinator_singleton_held`",
-            "`503 {\"status\":\"loop_ended\",\"loops\":[...]}`",
             "a graceful SIGTERM leaves the queued message for the successor only when the maximum is above 120 s",
-            "risk 441",
         ],
     );
     assert_mentions(
         "docs/scenario-gaps.md",
         &read_norm("docs/scenario-gaps.md"),
-        &[
-            "enforced by a Postgres singleton lock",
-            "risk 441, remediation R1",
-            "The unreferenced-blob sweep is batched",
-            "`/healthz` fails with a 503 once a registered loop ended unexpectedly",
-        ],
+        &["singleton lock", "risk 441, remediation R1"],
     );
+    assert_scenario_status("Long-running autonomy across restarts", "present");
 }

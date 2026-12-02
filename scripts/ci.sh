@@ -13,6 +13,7 @@
 #   scripts/ci.sh docs                        the doc tests: coordinator docs_*, the e2e cluster-free set (needs kubectl on
 #                                             PATH for `kubectl kustomize`; no cluster, no Docker), release_test.sh, ci_test.sh
 #   scripts/ci.sh backup-scripts              scripts/tests/postgres_backup_test.sh with REQUIRE_DOCKER=1 (needs Docker)
+#   scripts/ci.sh packaging                   scripts/check-packaging.sh: `cargo package` of every publishable crate (needs network and jq)
 #
 # The build-trimming environment below is exported HERE ONLY, so it reaches the children of this script and nothing else:
 # scripts/test.sh and the e2e image builds never source this file. The profile variables drop debug info (the dominant part
@@ -42,7 +43,7 @@ trap ci_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-JOBS=(lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts)
+JOBS=(lint test-core test-coordinator-lib test-coordinator-it docs backup-scripts packaging)
 FMT_BASELINE="scripts/fmt-baseline.txt"
 CLIPPY_BASELINE="scripts/clippy-baseline.txt"
 IT_DIR="crates/coordinator/tests"
@@ -377,6 +378,11 @@ job_backup_scripts() {
   REQUIRE_DOCKER=1 scripts/tests/postgres_backup_test.sh
 }
 
+job_packaging() {
+  echo "+ scripts/check-packaging.sh" >&2
+  scripts/check-packaging.sh
+}
+
 # ---------------------------------------------------------------- dispatch
 # Sourced (scripts/tests/ci_test.sh does, in a subshell, to test the helper functions without cargo): define, do not run.
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then return 0; fi
@@ -391,5 +397,6 @@ case "$job" in
   test-coordinator-it) job_test_coordinator_it "$@" ;;
   docs) job_docs ;;
   backup-scripts) job_backup_scripts ;;
+  packaging) job_packaging ;;
   *) unknown "$job" ;;
 esac

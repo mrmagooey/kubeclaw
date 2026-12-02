@@ -33,6 +33,9 @@ pub struct PrincipalEraseCounts {
     pub group_memberships_removed: u64,
     /// `conversation_member` (roster) rows deleted for the principal (docs/specs/2026-11-27-v2-activity.md E13).
     pub conversation_members_removed: u64,
+    /// `authz_audit` plus `approval_request` rows of the principal whose model rationale this erase set to NULL (only rows that had one,
+    /// so a re-run counts 0).
+    pub rationale_scrubbed: u64,
     /// Pod names of the principal's warm sandboxes, whose rows this erase moved to `stopping` (docs/specs/2026-11-26-v2-warm-sandboxes.md
     /// W8). The caller deletes the pods after commit (best effort; the sweep retries). A re-run returns the pods of rows still present.
     pub warm_pods: Vec<String>,
@@ -75,7 +78,22 @@ impl From<sqlx::Error> for PrincipalEraseError {
 /// and returns all-zero counts (and writes no audit row). The caller has already disabled the user and owns the
 /// conversation, service and secret steps. `actor` and `via` (`'admin'` for an operator, `'self'` for self-erasure; the audit row's
 /// `principal` and `via`) name who erases. Also deletes the principal's pending `self_erase_request` rows (uncounted).
+///
+/// The whole transaction is retried up to three times on a deadlock or serialization failure (SQLSTATE 40P01 / 40001): it is idempotent.
 pub async fn erase_principal_rows(
+    pool: &PgPool,
+    user: uuid::Uuid,
+    actor: PrincipalId,
+    via: &str,
+) -> Result<PrincipalEraseCounts, PrincipalEraseError> {
+    crate::db::retry_tx(
+        |e: &PrincipalEraseError| matches!(e, PrincipalEraseError::Db(e) if crate::db::is_retryable_anyhow(e)),
+        || erase_principal_rows_once(pool, user, actor, via),
+    )
+    .await
+}
+
+async fn erase_principal_rows_once(
     pool: &PgPool,
     user: uuid::Uuid,
     actor: PrincipalId,
@@ -243,6 +261,18 @@ pub async fn erase_principal_rows(
         .bind(user)
         .execute(&mut *tx)
         .await?;
+    // docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the model's free-text rationale can paraphrase the user; the audit facts stay.
+    let approvals_scrubbed = sqlx::query("UPDATE approval_request SET rationale = NULL WHERE principal = $1 AND rationale IS NOT NULL")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let audit_scrubbed = sqlx::query("UPDATE authz_audit SET rationale = NULL WHERE principal = $1 AND rationale IS NOT NULL")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    c.rationale_scrubbed = approvals_scrubbed + audit_scrubbed;
     // #99: the flag and the `erased` event are the LAST steps of the transaction, so a capability is told only after KubeClaw's
     // own erase has completed; a re-run (already erased) neither moves the flag nor enqueues again.
     if !already_erased {
@@ -271,10 +301,10 @@ pub async fn erase_principal_rows(
         .bind(format!("user:{user}"))
         .bind(format!(
             "principal data erased: native_identity_scrubbed={} schedules_removed={} tasks_scrubbed={} tasks_cancelled={} \
-             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={} usage_rows_removed={}",
+             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={} usage_rows_removed={} rationale_scrubbed={}",
             c.native_identity_scrubbed, c.schedules_removed, c.tasks_scrubbed, c.tasks_cancelled,
             c.role_bindings_removed, c.api_keys_removed, c.link_codes_removed, c.quota_buckets_removed,
-            c.group_memberships_removed, c.conversation_members_removed, c.usage_rows_removed
+            c.group_memberships_removed, c.conversation_members_removed, c.usage_rows_removed, c.rationale_scrubbed
         ))
         .bind(via)
         .execute(&mut *tx)

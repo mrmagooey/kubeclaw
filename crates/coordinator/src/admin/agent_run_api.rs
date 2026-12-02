@@ -312,8 +312,8 @@ fn base_view(run: &ApiRun) -> serde_json::Map<String, Value> {
     map
 }
 
-/// An item of the list: the view without `task`, `result`, `result_source`, `pending_approval_id` and `approvals`.
-fn list_item(run: &ApiRun) -> Value {
+/// An item of the list (pub: the docs test derives the documented keys from it): the view without `task`, `result`, `result_source`, `pending_approval_id` and `approvals`.
+pub fn list_item(run: &ApiRun) -> Value {
     Value::Object(base_view(run))
 }
 
@@ -349,9 +349,9 @@ async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError>
     Ok(Value::Object(v))
 }
 
-/// The view of a run this very request started: `pending`, no result, no pending approval. Built without any read, so a database failure
+/// (pub: the docs test derives the documented keys from it.) The view of a run this very request started: `pending`, no result, no pending approval. Built without any read, so a database failure
 /// after the run exists can never turn the 202 into a 500.
-fn fresh_view(run: &ApiRun) -> Value {
+pub fn fresh_view(run: &ApiRun) -> Value {
     let mut v = base_view(run);
     v.insert("approvals".into(), json!(run.row.approvals));
     v.insert("task".into(), json!(run.row.task_text));

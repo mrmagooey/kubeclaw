@@ -288,7 +288,7 @@ row `self-erase requested` (`via` `'self'`), outcome `requested`, and the reply 
    `erase_principal(&EraseDeps{..}, user, EraseActor::SelfErase(user))`. Success: INFO (counts only) and outcome `erased`. Failure or a
    panic: ERROR log, `kubeclaw_self_erase_total{outcome="failed"}`; the account stays disabled and part-erased until the operator runs
    `kubeclaw-admin user erase <username>` (idempotent). A restart between the reply and the erase has the same remedy (risk 425).
-6. Later messages from the identity are refused (errata E14: the identity rows are deleted, so the sender is anonymous and gets `turn_error` "not permitted: this identity has no access on this channel", not `identity_invalid`).
+6. Later messages from the identity are refused (errata E14: the identity rows are deleted, so the sender is anonymous and gets `turn_error` "not permitted: this identity has no access on this channel", not `identity_invalid`). (corrected by E17)
 
 ### 8.5 The shared erase function (`crates/coordinator/src/principal_erase.rs`)
 
@@ -485,7 +485,7 @@ group is 2 and unknown `NULL` reads as group) that has at least one user message
 For self-erase `also` adds the conversation the request was made in (`EraseDeps.request_conversation`) unless it is a group or another sender
 spoke in it. Why this signal: `conversation_member` rows are written only for groups (`replace_roster` requires `kind = 2`), `turn` rows are
 pruned after 30 days (`turn_days`), and `owner_principal` is empty here; `message.native_identity` is written on every inbound user row and
-lives and dies with the conversation. Known limit: the identity rows are removed by the transactional rest of the erase, after the
+lives and dies with the conversation. Known limit: the identity rows are removed by the transactional rest of the erase (corrected by E17), after the
 conversations; a re-run after that point finds no direct conversation by sender (the first run erased them). Admin erase now also erases
 such conversations: the admin user-erase text changes ("Which conversations" in ADMIN-API; INSTALL "Erasing a person").
 
@@ -541,7 +541,7 @@ native_identity IS NOT NULL` (migration `0095`, plain `CREATE INDEX`: migrations
 sender" exclusion only to them; the query runs with `SET LOCAL statement_timeout = '60s'`. Results are unchanged. Migration `0094` is
 untouched (it is already applied on clusters; a changed checksum would crash-loop the coordinator).
 
-**E14. Later messages after a self-erase (e2e).** The identity rows are deleted, so a later message resolves to the anonymous principal,
+**E14. Later messages after a self-erase (e2e).** The identity rows are deleted, so a later message resolves to the anonymous principal, (corrected by E17)
 which has no access on the channel: the reply is `turn_error` "not permitted: this identity has no access on this channel", not
 `identity_invalid`. The e2e accepts either refusal code and requires no model reply. INSTALL and 8.x step 6 say so.
 
@@ -551,3 +551,12 @@ ends with an error instead of a clean (truncated) end; covered by a test hook (`
 **E16. Messages without a sender (F3, documented).** A user message without a recorded sender neither includes nor excludes a conversation,
 so a direct conversation where another person wrote without a recorded sender could be erased with the target's (rare; adapters that set the
 sender avoid it). Stated in ADMIN-API and INSTALL.
+
+**E17. The identity rows are kept (docs/specs/2026-12-02-v2-governance-docs-tests.md G1, G2).** E14, 8.4 step 6 and the "known limit"
+sentence above said the erase deletes the identity rows. It does not: `erase_principal_rows` never touches `identity`, and the tombstone needs
+the rows to refuse re-provisioning. A later message from the channel identity resolves to the disabled account and is refused with
+`turn_error` "not permitted: this identity has no access on this channel" on `none`, `adapter_attested`, `matrix_event` and `signed_webhook`
+channels, and with `identity_invalid` on `oidc_jwt`. The `/forget-me` prompt now says it keeps the link between the channel identity and the
+disabled account. Also: both erases now set the model's tool-call rationale to `NULL` on the user's `authz_audit` and `approval_request` rows
+(principal erase) and on the conversation's approval rows and run- and approval-turn-keyed audit rows (conversation erase), counted as
+`rationale_scrubbed`; the disabled-principal deny row no longer carries a rationale.

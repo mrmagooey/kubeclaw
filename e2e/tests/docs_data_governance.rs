@@ -1,45 +1,17 @@
 //! Docs gate for data governance (risks 421-428, the INSTALL texts and variables, the adapter guide, scenario-gaps row, changelog, the
 //! e2e overlay). No cluster: string presence in the shipped docs, whitespace-normalised.
 mod support_docs;
-use support_docs::{assert_absent, assert_mentions, read_norm};
+use support_docs::{
+    assert_absent, assert_changelog_mentions, assert_mentions, assert_risk_exists,
+    assert_scenario_status, read_norm,
+};
 
 #[test]
 fn project_state_has_risks_421_to_428_and_a_reworded_risk_33() {
-    let doc = read_norm("docs/PROJECT-STATE.md");
-    let plain = doc.replace("**", "");
-    for (n, title) in [
-        (
-            421,
-            "Conversation retention never ages an always-active conversation.",
-        ),
-        (422, "The hold is a manual per-conversation flag."),
-        (423, "Audit export can miss a late-committing row."),
-        (
-            424,
-            "Self-erasure on `none` and `adapter_attested` channels trusts the adapter-asserted identity.",
-        ),
-        (
-            425,
-            "An interrupted self-erase leaves the account disabled and partly erased.",
-        ),
-        (
-            426,
-            "Restoring an older dump resurrects erased users, deleted conversations and retention-removed data.",
-        ),
-        (
-            427,
-            "The post-restore sweep hold needs an operator release.",
-        ),
-        (
-            428,
-            "A restore that does not use `restore.sh` writes no marker and holds nothing; the retention preview is an upper bound.",
-        ),
-    ] {
-        assert!(
-            plain.contains(&format!("{n}. {title}")),
-            "docs/PROJECT-STATE.md lacks risk {n}: {title}"
-        );
+    for n in 421..=428 {
+        assert_risk_exists(n);
     }
+    let doc = read_norm("docs/PROJECT-STATE.md");
     assert_mentions(
         "docs/PROJECT-STATE.md",
         &doc,
@@ -131,12 +103,12 @@ fn the_admin_api_and_the_adapter_guide_describe_the_new_routes_and_commands() {
 
 #[test]
 fn scenario_gaps_marks_data_governance_present_with_its_limits() {
+    assert_scenario_status("Data governance", "present");
     let doc = read_norm("docs/scenario-gaps.md");
     assert_mentions(
         "docs/scenario-gaps.md",
         &doc,
         &[
-            "| Data governance | present |",
             "`/forget-me`",
             "`kubeclaw-admin audit export`",
             "post-restore sweep hold",
@@ -156,19 +128,20 @@ fn scenario_gaps_marks_data_governance_present_with_its_limits() {
 
 #[test]
 fn changelog_has_the_data_governance_entry() {
+    assert_changelog_mentions(&[
+        "Data governance",
+        "`0094`",
+        "`kubeclaw-admin volume orphans release --expected-orphans <n>`",
+        "`KUBECLAW_RETENTION_CONVERSATION_DAYS`",
+        "`KUBECLAW_SELF_ERASE`",
+        "`/forget-me`",
+        "`kubeclaw-admin audit export`",
+    ]);
+    // A restore the operator must act on: a reader could be harmed if this went missing.
     assert_mentions(
         "CHANGELOG.md",
         &read_norm("CHANGELOG.md"),
-        &[
-            "Data governance",
-            "`0094`",
-            "every restore needs an operator action",
-            "`kubeclaw-admin volume orphans release --expected-orphans <n>`",
-            "`KUBECLAW_RETENTION_CONVERSATION_DAYS`",
-            "`KUBECLAW_SELF_ERASE`",
-            "`/forget-me`",
-            "`kubeclaw-admin audit export`",
-        ],
+        &["every restore needs an operator action"],
     );
 }
 
