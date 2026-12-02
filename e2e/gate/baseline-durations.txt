@@ -152,3 +152,5 @@
 10.00 sweep_hold 1
 0.00 docs_agent_run_api 7
 90.00 agent_run_api 3
+90.00 singleton_lock 2
+0.00 docs_runtime_safety 3

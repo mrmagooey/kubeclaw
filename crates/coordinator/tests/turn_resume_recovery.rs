@@ -1365,6 +1365,201 @@ async fn a_turn_that_fails_during_the_drain_keeps_its_row_running_and_one_that_c
     );
 }
 
+// ---------- drain-window End (docs/specs/2026-12-02-v2-runtime-safety.md section 3) ----------
+
+struct DrainCase {
+    max_resumes: u32,
+    resume_count: i32,
+    acks: bool,
+    /// A live session attached to the draining process: the End is `Delivered`, not `Buffered`.
+    live_session: bool,
+    /// Seconds the row's `created_at` is moved into the past.
+    age_secs: i64,
+}
+
+impl Default for DrainCase {
+    fn default() -> Self {
+        Self {
+            max_resumes: 3,
+            resume_count: 0,
+            acks: false,
+            live_session: false,
+            age_secs: 0,
+        }
+    }
+}
+
+fn text_reply(text: &str) -> Arc<FakeLlm> {
+    Arc::new(FakeLlm::scripted(vec![vec![
+        StreamEvent::TextDelta(text.into()),
+        StreamEvent::End {
+            stop_reason: "end_turn".into(),
+        },
+    ]]))
+}
+
+/// Runs one inbound turn to completion on a process that was shut down first (a drain-window completion), and returns what is left.
+async fn drain_window_turn(pool: &PgPool, case: &DrainCase) -> (Proc, Uuid, String, TurnRow) {
+    let (principal, channel, _schedule) = common::due_schedule_fixture(pool).await;
+    let p1 = process_with_llm(pool, text_reply("the drained answer"));
+    p1.deps
+        .turn_control
+        .set_restart_policy(kubeclaw_coordinator::turn::control::RestartPolicy {
+            recovery_max_age: Duration::from_secs(900),
+            max_resumes: case.max_resumes,
+            resume_max_age: Duration::from_secs(3600),
+        });
+    if case.acks {
+        p1.registry.set_instance_acks(&channel, true);
+    }
+    // The instance is known to the registry (its adapter attached once); with no live session the End is only buffered. The held
+    // receiver must outlive the turn when the session stays attached.
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    let token = p1
+        .registry
+        .attach(channel.clone(), Default::default(), tx, "h".into());
+    let _live = if case.live_session {
+        Some(rx)
+    } else {
+        p1.registry.disconnect(&channel, &token);
+        None
+    };
+    let ctx = common::turn_ctx(pool, principal, &channel, "drain-conv").await;
+    let id = Uuid::parse_str(&ctx.turn_id.0).unwrap();
+    let mut new = running_row(
+        p1.id(),
+        TurnKind::Inbound,
+        id,
+        &channel,
+        &ctx.conversation_ref,
+        principal.0,
+        ctx.conversation.0,
+        "x".into(),
+    );
+    new.source_ref = None;
+    let mut conn = pool.acquire().await.unwrap();
+    turn_store::insert_running(&mut conn, &new).await.unwrap();
+    drop(conn);
+    sqlx::query("UPDATE turn SET resume_count = $2, created_at = created_at - make_interval(secs => $3::float8) WHERE id = $1")
+        .bind(id)
+        .bind(case.resume_count)
+        .bind(case.age_secs as f64)
+        .execute(pool)
+        .await
+        .unwrap();
+    // What an inbound turn's resume record carries besides the phase (`run_turn` itself writes the phase and the input ids).
+    assert!(turn_store::merge_resume(
+        pool,
+        id,
+        &ResumePatch {
+            direct: Some(false),
+            conversation_kind: Some(0),
+            native_identity: Some("alice-native".into()),
+            ..Default::default()
+        }
+    )
+    .await
+    .unwrap());
+    kubeclaw_coordinator::turn::OutboundSink::bind_turn(&*p1.sink, &ctx.turn_id.0, &channel);
+    p1.deps.turn_control.shutdown();
+    kubeclaw_coordinator::turn::run_turn(&p1.deps, ctx, Some("hello".into()), vec![])
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let r = row(pool, id).await;
+    (p1, id, channel, r)
+}
+
+#[tokio::test]
+async fn a_buffered_end_of_a_drain_window_completion_is_left_running_and_a_second_process_resends_it_once(
+) {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    let (_p1, id, channel, r) = drain_window_turn(&pool, &DrainCase::default()).await;
+    assert_eq!(
+        r.state,
+        TurnState::Running,
+        "the row is left for the next process: {r:?}"
+    );
+    assert!(r.end_routed_at.is_none(), "{r:?}");
+
+    // The next process: startup recovery resumes the row (state 2: the reply is stored) and sends the End once.
+    let p2 = process_with_llm(&pool, Arc::new(FakeLlm::scripted(vec![])));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    p2.registry
+        .attach(channel.clone(), Default::default(), tx, "h".into());
+    p2.startup(3).await;
+    let mut ends = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while ends.is_empty() {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let m = tokio::time::timeout(left, rx.recv())
+            .await
+            .expect("an End arrives")
+            .expect("open")
+            .expect("no error");
+        if let Some(kubeclaw_proto::channel::coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
+            ends.push(e);
+        }
+    }
+    assert_eq!(ends[0].turn_id, id.to_string());
+    assert_eq!(ends[0].text, "the drained answer", "{:?}", ends[0]);
+    assert!(ends[0].error.is_none());
+    let done = until_ended(&pool, id).await;
+    assert_eq!(done.end_reason, Some(EndReason::Completed), "{done:?}");
+    assert!(done.end_routed_at.is_some());
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rx.try_recv().is_err(), "the End is sent exactly once");
+}
+
+#[tokio::test]
+async fn max_resumes_zero_exhausted_resumes_too_old_acks_and_delivered_ends_complete_as_before() {
+    let _m = METRICS.lock().await;
+    let cases = [
+        (
+            "max_resumes 0",
+            DrainCase {
+                max_resumes: 0,
+                ..Default::default()
+            },
+        ),
+        (
+            "exhausted",
+            DrainCase {
+                resume_count: 3,
+                ..Default::default()
+            },
+        ),
+        (
+            "too old",
+            DrainCase {
+                age_secs: 3500,
+                ..Default::default()
+            },
+        ),
+        (
+            "acks",
+            DrainCase {
+                acks: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "delivered",
+            DrainCase {
+                live_session: true,
+                ..Default::default()
+            },
+        ),
+    ];
+    for (label, case) in cases {
+        let (pool, _g) = test_pool().await;
+        let (_p1, id, _channel, _r) = drain_window_turn(&pool, &case).await;
+        let r = until_ended(&pool, id).await;
+        assert_eq!(r.end_reason, Some(EndReason::Completed), "{label}: {r:?}");
+    }
+}
+
 // ---------- pending_delivery helper ----------
 
 #[tokio::test]

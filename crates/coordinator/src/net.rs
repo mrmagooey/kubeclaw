@@ -19,10 +19,31 @@ use axum::response::{IntoResponse, Response};
 use axum::Router;
 use kubeclaw_broker::shutdown::Shutdown;
 
-/// `GET /healthz`: 200 "ok", no auth, no state. Merged OUTSIDE each router's
-/// timeout/concurrency layers so a saturated upload gate never fails a probe.
-pub fn healthz_router() -> Router {
-    Router::new().route("/healthz", axum::routing::get(|| async { "ok" }))
+use crate::supervise::LoopHealth;
+
+/// `GET /healthz`: no auth. 200 "ok" while no registered background loop has ended unexpectedly; otherwise 503 with the JSON body
+/// `{"status":"loop_ended","loops":[names]}` (sorted), so the kubelet's liveness probe restarts the pod instead of leaving a dead
+/// loop silent. `health` is injected (production: [`LoopHealth::global`]). Merged OUTSIDE each router's timeout/concurrency layers so
+/// a saturated upload gate never fails a probe. The gateway listener has its own constant-`ok` `/healthz` and does not use this.
+pub fn healthz_router(health: LoopHealth) -> Router {
+    Router::new().route(
+        "/healthz",
+        axum::routing::get(move || {
+            let ended = health.ended();
+            async move {
+                if ended.is_empty() {
+                    (StatusCode::OK, "ok".to_string()).into_response()
+                } else {
+                    (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        serde_json::json!({"status": "loop_ended", "loops": ended}).to_string(),
+                    )
+                        .into_response()
+                }
+            }
+        }),
+    )
 }
 
 /// `GET /readyz`: 200 "ok" while the readiness state says the database is reachable, else 503 "database unavailable". No auth and no
@@ -366,6 +387,36 @@ async fn accept_loop<A: AcceptSource>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn healthz(health: LoopHealth) -> (u16, String) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = healthz_router(health);
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let r = reqwest::get(format!("http://{addr}/healthz"))
+            .await
+            .unwrap();
+        (r.status().as_u16(), r.text().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn healthz_is_200_ok_when_no_loop_ended() {
+        assert_eq!(
+            healthz(LoopHealth::fixed(vec![])).await,
+            (200, "ok".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn healthz_is_503_with_the_sorted_loop_names_when_a_loop_ended() {
+        let (status, body) = healthz(LoopHealth::fixed(vec!["scheduler", "retention"])).await;
+        assert_eq!(status, 503);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({"status": "loop_ended", "loops": ["retention", "scheduler"]})
+        );
+    }
 
     #[test]
     fn connection_level_errors_retry_immediately() {

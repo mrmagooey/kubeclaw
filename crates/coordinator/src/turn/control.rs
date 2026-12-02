@@ -354,8 +354,62 @@ pub struct TurnCounts {
     pub running: usize,
 }
 
+/// The restart bounds the shutdown paths consult (docs/specs/2026-12-02-v2-runtime-safety.md sections 2 and 3): the queued inbound
+/// turn left for the next process, and the drain-window End left for its resume. All zero (the `Default`) keeps today's behaviour; the
+/// coordinator binary sets them from `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, `KUBECLAW_TURN_MAX_RESUMES` and
+/// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (the same values its `Recovery` gets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// `turn_recovery_max_age_secs`: the age beyond which recovery expires a queued inbound row.
+    pub recovery_max_age: Duration,
+    /// `turn_max_resumes`.
+    pub max_resumes: u32,
+    /// `turn_resume_max_age_secs`.
+    pub resume_max_age: Duration,
+}
+
+/// The margin the successor process gets to start (image pull, lock wait) before a left row would be too old to recover.
+pub const RESTART_MARGIN: Duration = Duration::from_secs(120);
+
+/// Whether a queued inbound turn of `age` is left `queued` for the next process on shutdown: the recovery max age exceeds the margin and
+/// the row is young enough that a successor starting within the margin still finds it recoverable. Pure.
+pub fn queued_survives_restart(recovery_max_age: Duration, age: chrono::Duration) -> bool {
+    if recovery_max_age <= RESTART_MARGIN {
+        return false;
+    }
+    let budget = recovery_max_age - RESTART_MARGIN;
+    chrono::Duration::from_std(budget).is_ok_and(|b| age <= b)
+}
+
+/// The drain-window End gate (spec 3): a completed turn's End that was only buffered in memory leaves its row `running` for the next
+/// process's resume when ALL hold. Pure; every condition is an argument.
+#[allow(clippy::too_many_arguments)]
+pub fn drain_end_left_for_resend(
+    shut_down: bool,
+    acks: bool,
+    buffered_only: bool,
+    max_resumes: u32,
+    resume_count: i32,
+    resume_max_age: Duration,
+    age: chrono::Duration,
+) -> bool {
+    if !shut_down || acks || !buffered_only || max_resumes == 0 {
+        return false;
+    }
+    if i64::from(resume_count) >= i64::from(max_resumes) {
+        return false;
+    }
+    if resume_max_age <= RESTART_MARGIN {
+        return false;
+    }
+    let budget = resume_max_age - RESTART_MARGIN;
+    chrono::Duration::from_std(budget).is_ok_and(|b| age <= b)
+}
+
 pub struct TurnControl {
     inner: Mutex<Inner>,
+    /// See [`RestartPolicy`]; zero until the binary (or a test) sets it.
+    restart: Mutex<RestartPolicy>,
     /// Notified whenever a key goes idle (`wait_idle`).
     idle: Notify,
     max_turn: Duration,
@@ -496,6 +550,7 @@ impl TurnControl {
         let activity = crate::activity::ActivityHub::new(crate::activity::ActivityConfig::default());
         TurnControl {
             inner: Mutex::new(Inner::default()),
+            restart: Mutex::new(RestartPolicy::default()),
             idle: Notify::new(),
             max_turn,
             prepare_timeout: DEFAULT_PREPARE_TIMEOUT,
@@ -522,7 +577,13 @@ impl TurnControl {
     /// The registry the coordinator binary builds from its parsed configuration. One function, so a test can pin that every
     /// configured bound reaches the registry (`tests/turn_tool_concurrency_wiring.rs`).
     pub fn from_config(config: &crate::config::CoordinatorConfig) -> Self {
-        Self::new(config.turn_max)
+        let control = Self::new(config.turn_max);
+        control.set_restart_policy(RestartPolicy {
+            recovery_max_age: Duration::from_secs(config.turn_recovery_max_age_secs),
+            max_resumes: config.turn_max_resumes,
+            resume_max_age: Duration::from_secs(config.turn_resume_max_age_secs),
+        });
+        control
             .with_approval_timeout(config.approval_timeout)
             .with_agent_run_approval(config.agent_run_approval)
             .with_approval_max_args_bytes(config.approval_max_args_bytes)
@@ -1189,6 +1250,16 @@ impl TurnControl {
         }
     }
 
+    /// Sets the restart bounds (see [`RestartPolicy`]).
+    pub fn set_restart_policy(&self, policy: RestartPolicy) {
+        *self.restart.lock().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    /// The restart bounds.
+    pub fn restart_policy(&self) -> RestartPolicy {
+        *self.restart.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Whether `shutdown` ran: the shutdown flag of docs/specs/2026-12-01-v2-turn-resume.md section 11 (a cut turn's row stays `running`).
     pub fn is_shut_down(&self) -> bool {
         self.lock().shut_down
@@ -1231,6 +1302,44 @@ impl TurnControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
+
+    #[test]
+    fn the_queued_gate_needs_a_max_age_above_the_margin_and_a_young_enough_row() {
+        let max = |n| Duration::from_secs(n);
+        // Max age 0 or at most 120 s: never left.
+        assert!(!queued_survives_restart(max(0), secs(0)));
+        assert!(!queued_survives_restart(max(60), secs(0)));
+        assert!(!queued_survives_restart(max(120), secs(0)));
+        // 121 s: only a row of age 0 or 1 s.
+        assert!(queued_survives_restart(max(121), secs(1)));
+        assert!(!queued_survives_restart(max(121), secs(2)));
+        // 900 s: exactly at the margin (780 s) is left, one second more is not.
+        assert!(queued_survives_restart(max(900), secs(0)));
+        assert!(queued_survives_restart(max(900), secs(780)));
+        assert!(!queued_survives_restart(max(900), secs(781)));
+    }
+
+    #[test]
+    fn the_drain_gate_is_false_when_any_one_of_its_conditions_is_false() {
+        let max = Duration::from_secs(3600);
+        let gate = |shut, acks, buffered, max_resumes, count, age| {
+            drain_end_left_for_resend(shut, acks, buffered, max_resumes, count, max, secs(age))
+        };
+        assert!(gate(true, false, true, 3, 0, 10));
+        assert!(!gate(false, false, true, 3, 0, 10), "not shutting down");
+        assert!(!gate(true, true, true, 3, 0, 10), "an acks instance");
+        assert!(!gate(true, false, false, 3, 0, 10), "the End was not only buffered");
+        assert!(!gate(true, false, true, 0, 0, 10), "max_resumes 0");
+        assert!(!gate(true, false, true, 3, 3, 10), "resumes exhausted");
+        assert!(gate(true, false, true, 3, 2, 10), "one resume left");
+        assert!(gate(true, false, true, 3, 0, 3480), "exactly at the margin");
+        assert!(!gate(true, false, true, 3, 0, 3481), "too old");
+        assert!(!drain_end_left_for_resend(true, false, true, 3, 0, Duration::from_secs(120), secs(0)));
+    }
 
     #[test]
     fn default_turn_control_has_an_enabled_hub() {

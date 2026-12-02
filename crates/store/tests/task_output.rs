@@ -440,12 +440,13 @@ async fn the_orphan_sweep_keeps_a_pending_output_and_reclaims_a_cleared_one_past
     assert_eq!(present(sha256.clone()).await, 1, "a running task's finished output survives");
     end_with(&w, id, "completed").await;
     assert_eq!(attachment::sweep_orphaned_blobs(&w.pool).await.unwrap(), 0, "and so does a pending (undelivered) one");
+    assert_eq!(attachment::sweep_orphaned_blobs_batch(&w.pool, 100).await.unwrap(), 0, "the batch sweep keeps it too");
     sqlx::query("UPDATE task SET delivery_status = 'delivered', output_sha256 = NULL, output_size = NULL WHERE id = $1")
         .bind(id.0)
         .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(attachment::sweep_orphaned_blobs(&w.pool).await.unwrap(), 1, "cleared columns lift the exemption");
+    assert_eq!(attachment::sweep_orphaned_blobs_batch(&w.pool, 100).await.unwrap(), 1, "cleared columns lift the exemption");
     assert_eq!(present(sha256).await, 0);
 }
 

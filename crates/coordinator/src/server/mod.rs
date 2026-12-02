@@ -9,7 +9,7 @@ pub mod serve;
 pub mod wiring;
 
 pub use catalog::{load_catalog_and_keyring, CatalogAndKeyring};
-pub use db::{open_database, Database};
+pub use db::{open_database, Database, Opened};
 pub use params::StartupParams;
 pub use serve::{serve, BoundAddrs};
 pub use wiring::{bare_broker_base_url, build_wiring, Base, Externals, Wiring};

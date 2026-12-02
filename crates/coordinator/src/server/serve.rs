@@ -73,7 +73,7 @@ fn publish(bound: &Option<Arc<watch::Sender<BoundAddrs>>>, set: impl FnOnce(&mut
 /// Binds the listeners, starts the background loops, serves gRPC until shutdown and drains.
 /// `bound` is for tests (production passes `None`): each listener's address is published right after its bind.
 pub async fn serve(
-    wiring: Wiring,
+    mut wiring: Wiring,
     shutdown: Shutdown,
     serving: Arc<std::sync::atomic::AtomicBool>,
     bound: Option<watch::Sender<BoundAddrs>>,
@@ -117,8 +117,9 @@ pub async fn serve(
         });
     }
     {
-        // On shutdown `TurnControl::shutdown` refuses every NEW message (`turn_error`) and ends the
-        // queued ones (`turn_error`); it does not touch a RUNNING turn. This task runs on its own,
+        // On shutdown `TurnControl::shutdown` refuses every NEW message (`turn_error`) and tells the
+        // queued ones' waiters to stop (a queued inbound row stays `queued` for the next process when the queued gate allows, else it
+        // ends `turn_error`); it does not touch a RUNNING turn. This task runs on its own,
         // concurrently with (not after) the gRPC drain below, so an `Inbound` that arrives during
         // `GRPC_SESSION_GRACE` is already refused with `turn_error`, not run.
         let tc = turn_control.clone();
@@ -171,7 +172,8 @@ pub async fn serve(
     // registry's outbound wiring and acks flags (`wire`, `load_acks_flags`) and `set_control`, and the loop registry is up. It runs ONCE
     // here, before the gRPC listener below serves, so a recovered queued turn precedes new inbounds of its key and the Ends of the
     // previous process's turns are buffered or stored before any adapter reconnects; then the `turn_recovery` loop repeats it every 30 s.
-    // (3) Phase 1 (claim every foreign row, decide, take over, reserve the slots) runs as its own task holding a signal that fires the
+    // (3) Phase 1 (claim every foreign row, decide, take over, reserve the slots; every foreign row is dead because this process holds
+    // the singleton lock, docs/specs/2026-12-02-v2-runtime-safety.md S1) runs as its own task holding a signal that fires the
     // gate on EVERY exit (success, an error return, a panic); phase 2 (heal, End sends, the resumed runs) continues in that task.
     let recovery = crate::turn::recovery::Recovery::new(
         deps.clone(),
@@ -289,8 +291,9 @@ pub async fn serve(
     }
     // The HTTP listeners (admin, blob, gateway) drain their in-flight
     // requests. Nothing here waits for TURNS: a running turn (channel-driven or a detached
-    // scheduled one) is cut at process exit with NO OutboundEnd, queued messages were already
-    // ended `turn_error` by `TurnControl::shutdown` (above), and adapters replay what they
+    // scheduled one) is cut at process exit with NO OutboundEnd, queued inbound messages were already
+    // left `queued` for the next process (or released with `turn_error` when the queued gate says
+    // they could not survive: `TurnControl::shutdown`, above), and adapters replay what they
     // never saw an End for (at-least-once before start, spec D4). Background tasks
     // (scheduler, pruner, ...) hold no state that needs flushing -- every turn/schedule write
     // is already committed to Postgres -- so process exit ends them.
@@ -324,6 +327,13 @@ pub async fn serve(
     match kubeclaw_store::turn::release_leases(pool, deps.background.instance_id()).await {
         Ok(n) => tracing::info!(rows = n, "released this process's turn leases"),
         Err(e) => tracing::warn!(error = %e, "releasing the turn leases failed; they lapse after one lease"),
+    }
+    // Last: a successor may claim this process's rows only once nothing here writes any more (docs/specs/2026-12-02-v2-runtime-safety.md S3).
+    // The `singleton_lock` loop stopped on the shutdown signal above; an early return from `serve` drops the lock instead, which closes
+    // its connection.
+    if let Some(lock) = wiring.singleton.take() {
+        lock.release().await;
+        tracing::info!("released the singleton lock");
     }
     Ok(())
 }

@@ -330,11 +330,20 @@ async fn run_class(
                 }
             }
         }
-        _ => {
-            // The orphan sweep is one statement with its own fixed predicate (unchanged from the upload-time call).
-            let n = kubeclaw_store::attachment::sweep_orphaned_blobs(pool).await?;
-            p.record(class, n);
+        "blob" => {
+            // The orphan sweep (the ONLY blob sweeper: uploads no longer sweep) keeps its own fixed predicate (age, no reference, no pending task output), one batch at a time.
+            while !cap_reached(p.batches, opts.max_batches) {
+                if p.batches > 0 && before_next_batch(opts, stop).await {
+                    return Ok(true);
+                }
+                let n = kubeclaw_store::attachment::sweep_orphaned_blobs_batch(pool, batch).await?;
+                p.record(class, n);
+                if counted_done(n, batch) {
+                    break;
+                }
+            }
         }
+        other => anyhow::bail!("unknown retention class {other:?}"),
     }
     Ok(false)
 }

@@ -13,7 +13,7 @@ const STATEMENT_TIMEOUT: &str = "60s";
 
 /// Starts the transaction one batch runs in, with `lock_timeout` and `statement_timeout` (same pattern as the agent-run completion).
 /// A timeout is an `Err` for that class in the pass; the pass's per-class isolation handles it.
-async fn begin_batch(pool: &PgPool) -> anyhow::Result<Transaction<'static, Postgres>> {
+pub(crate) async fn begin_batch(pool: &PgPool) -> anyhow::Result<Transaction<'static, Postgres>> {
     let mut tx = pool.begin().await?;
     sqlx::query(&format!("SET LOCAL lock_timeout = '{LOCK_TIMEOUT}'")).execute(&mut *tx).await?;
     sqlx::query(&format!("SET LOCAL statement_timeout = '{STATEMENT_TIMEOUT}'")).execute(&mut *tx).await?;

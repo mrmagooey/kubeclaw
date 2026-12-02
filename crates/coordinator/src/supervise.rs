@@ -8,7 +8,7 @@
 //! A loop registers by [`spawn_loop`] (a spawner that owns the `tokio::spawn`) or by [`guarded`] (a `run_*` function that the caller
 //! spawns itself: the registration happens when the function is CALLED, the guard lives in the returned future). Each pass then calls
 //! [`LoopHandle::pass`] once. A loop whose future ends (returns, panics or is dropped) while the process is not shutting down logs an
-//! error naming it; there is no automatic restart. The binary hands its `Shutdown` to [`watch_shutdown`] (so a loop that ends on the signal itself is never mistaken for a crash); [`mark_shutting_down`] is the manual flag.
+//! error naming it and `/healthz` on the blob and admin listeners answers 503 (see [`LoopHealth`]), so the kubelet's liveness probe restarts the pod; there is no in-process restart. The binary hands its `Shutdown` to [`watch_shutdown`] (so a loop that ends on the signal itself is never mistaken for a crash); [`mark_shutting_down`] is the manual flag.
 //!
 //! Loop names are static snake_case words. [`LOOP_NAMES`] are the loops every coordinator starts (an integration test asserts each is
 //! `running` on `/metrics`); [`CONDITIONAL_LOOP_NAMES`] register only when their feature or setting starts them. A source test pins
@@ -41,8 +41,9 @@ pub const LOOP_NAMES: &[&str] = &[
     "turn_recovery",
 ];
 
-/// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled).
-pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper"];
+/// Loops started only when configured: `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled),
+/// `singleton_lock` (the singleton lock hook, on in production).
+pub const CONDITIONAL_LOOP_NAMES: &[&str] = &["parked_notice", "activity_sweeper", "singleton_lock"];
 
 /// The outcome of one pass of a loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +89,8 @@ static RUNNING: GaugeVec = GaugeVec::new(
 );
 /// Loops that called [`LoopHandle::finish`] and whose guard has not yet dropped: their end is normal and is not logged.
 static FINISHED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+/// Loops that ended unexpectedly (outside shutdown, without `finish`) and have not registered again: the set `/healthz` reports.
+static ENDED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN: std::sync::OnceLock<kubeclaw_broker::shutdown::Shutdown> =
     std::sync::OnceLock::new();
@@ -191,6 +194,7 @@ impl LoopHandle {
 /// is not enforced, so tests may re-register.
 pub fn register(name: &'static str) -> LoopHandle {
     FINISHED.lock().unwrap_or_else(|p| p.into_inner()).retain(|n| *n != name);
+    ENDED.lock().unwrap_or_else(|p| p.into_inner()).retain(|n| *n != name);
     RUNNING.set(&[name], 1.0);
     for r in [PassResult::Ok, PassResult::Failed, PassResult::Panicked] {
         PASSES.add(&[name, r.as_str()], 0);
@@ -207,6 +211,11 @@ impl Drop for EndGuard {
     fn drop(&mut self) {
         RUNNING.set(&[self.0], 0.0);
         if end_is_unexpected(self.0, is_shutting_down()) {
+            let mut ended = ENDED.lock().unwrap_or_else(|p| p.into_inner());
+            if !ended.contains(&self.0) {
+                ended.push(self.0);
+            }
+            drop(ended);
             tracing::error!(
                 name = self.0,
                 panicked = std::thread::panicking(),
@@ -222,6 +231,42 @@ fn end_is_unexpected(name: &'static str, shutting_down: bool) -> bool {
     let mut f = FINISHED.lock().unwrap_or_else(|p| p.into_inner());
     let finished = f.iter().position(|n| *n == name).map(|i| f.swap_remove(i)).is_some();
     !shutting_down && !finished
+}
+
+/// The sorted names of loops that ended unexpectedly and have not registered again (the registry view behind [`LoopHealth::global`]).
+fn ended_loops() -> Vec<&'static str> {
+    let mut v = ENDED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    v.sort_unstable();
+    v
+}
+
+/// What `/healthz` asks: which registered loops ended unexpectedly. Production uses [`LoopHealth::global`]; a test injects its own
+/// ([`LoopHealth::fixed`] or [`LoopHealth::from_fn`]) so process-global state poisoned by another test cannot fail a health test.
+#[derive(Clone)]
+pub struct LoopHealth(std::sync::Arc<dyn Fn() -> Vec<&'static str> + Send + Sync>);
+
+impl LoopHealth {
+    /// The process-global registry.
+    pub fn global() -> Self {
+        Self(std::sync::Arc::new(ended_loops))
+    }
+
+    /// A fixed set of ended loops.
+    pub fn fixed(names: Vec<&'static str>) -> Self {
+        Self(std::sync::Arc::new(move || names.clone()))
+    }
+
+    /// A caller-supplied view (a test's own set, which a loop under test can change).
+    pub fn from_fn(f: impl Fn() -> Vec<&'static str> + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// The names of the loops that ended unexpectedly, sorted.
+    pub fn ended(&self) -> Vec<&'static str> {
+        let mut v = (self.0)();
+        v.sort_unstable();
+        v
+    }
 }
 
 /// Registers `name` NOW (so it is visible as soon as this is called) and returns the loop's future, which reports running 0 when it
@@ -319,6 +364,46 @@ mod tests {
         j.await.unwrap();
         assert_eq!(RUNNING.with(&["t_finishes"]).get(), 0.0);
         assert!(end_is_unexpected("t_finishes", false), "the guard consumed the finish");
+    }
+
+    fn ended(name: &str) -> bool {
+        ended_loops().contains(&name)
+    }
+
+    #[tokio::test]
+    async fn an_unexpected_end_flips_health_and_registering_again_clears_it() {
+        let health = LoopHealth::global();
+        let j = spawn_loop("t_ended_returns", |h| async move { h.pass(PassResult::Ok) });
+        j.await.unwrap();
+        assert!(ended("t_ended_returns"));
+        assert!(health.ended().contains(&"t_ended_returns"));
+        // A panic is an unexpected end too, and the name is listed once.
+        let j = spawn_loop("t_ended_panics", |_| async move { panic!("boom") });
+        assert!(j.await.unwrap_err().is_panic());
+        assert!(ended("t_ended_panics"));
+        let j = spawn_loop("t_ended_panics", |_| async move { panic!("boom") });
+        let _ = j.await;
+        assert_eq!(ended_loops().iter().filter(|n| **n == "t_ended_panics").count(), 1);
+        // Registering the name again (a restart of the loop) clears it.
+        let _h = register("t_ended_returns");
+        assert!(!ended("t_ended_returns"));
+    }
+
+    #[tokio::test]
+    async fn an_expected_end_does_not_flip_health() {
+        let j = spawn_loop("t_ended_finishes", |h| async move { h.finish() });
+        j.await.unwrap();
+        assert!(!ended("t_ended_finishes"), "finish() is a normal end");
+        // Shutdown: the end-guard's own check, without touching the process-global flag.
+        assert!(!end_is_unexpected("t_ended_shutdown", true));
+        assert!(!ended("t_ended_shutdown"));
+    }
+
+    #[test]
+    fn loop_health_views_are_sorted_and_injectable() {
+        assert!(LoopHealth::fixed(vec![]).ended().is_empty());
+        assert_eq!(LoopHealth::fixed(vec!["b", "a"]).ended(), vec!["a", "b"]);
+        assert_eq!(LoopHealth::from_fn(|| vec!["z", "y"]).ended(), vec!["y", "z"]);
     }
 
     #[tokio::test]

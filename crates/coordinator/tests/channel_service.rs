@@ -3397,13 +3397,27 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
 
 // ---------- #171: queued key order; graceful stop waits for in-flight inbounds ----------
 
-#[tokio::test]
-async fn a_queued_message_ended_by_shutdown_releases_its_recorded_key() {
-    let (pool, _g) = test_pool().await;
+/// k1 running (held), k2 queued behind it with its key recorded; the process is shut down under `recovery_max_age_secs`.
+async fn shutdown_with_queued_k2(
+    recovery_max_age_secs: u64,
+) -> (
+    PgPool,
+    kubeclaw_test_support::Guard,
+    tonic::Streaming<CoordinatorMsg>,
+    mpsc::Sender<ChannelMsg>,
+    OutboundStart,
+) {
+    let (pool, g) = test_pool().await;
     insert_channel(&pool, "chan-qs", "cred").await;
     link_identity_with_grants(&pool, "chan-qs", "alice-native", &[]).await;
     let (llm, mut started, _release) = gated();
     let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    deps.turn_control
+        .set_restart_policy(kubeclaw_coordinator::turn::control::RestartPolicy {
+            recovery_max_age: Duration::from_secs(recovery_max_age_secs),
+            max_resumes: 3,
+            resume_max_age: Duration::from_secs(3600),
+        });
     let (tx, mut stream) = connect_and_register(addr, "chan-qs", "cred").await;
     send_in(&tx, inbound_from("alice-native", "conv", "k1")).await;
     recv_start(&mut stream).await;
@@ -3416,6 +3430,32 @@ async fn a_queued_message_ended_by_shutdown_releases_its_recorded_key() {
         "the key is recorded by the time the queued Start is out"
     );
     deps.turn_control.shutdown();
+    (pool, g, stream, tx, s2)
+}
+
+#[tokio::test]
+async fn a_queued_message_ended_by_shutdown_keeps_its_recorded_key_and_gets_no_end() {
+    let (pool, _g, mut stream, _tx, s2) = shutdown_with_queued_k2(900).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.message())
+            .await
+            .is_err(),
+        "no End is sent for the left message"
+    );
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-qs", "conv", "alice-native", "k2").await,
+        "the left message keeps its key, so a replay is deduped and the next process runs it"
+    );
+    let row = kubeclaw_store::turn::get(&pool, uuid::Uuid::parse_str(&s2.turn_id).unwrap())
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.state, kubeclaw_store::turn::TurnState::Queued, "{row:?}");
+}
+
+#[tokio::test]
+async fn a_queued_message_ended_by_shutdown_with_recovery_off_releases_its_recorded_key() {
+    let (pool, _g, mut stream, _tx, s2) = shutdown_with_queued_k2(0).await;
     let end = recv_end(&mut stream).await;
     assert_eq!(end.turn_id, s2.turn_id);
     assert_eq!(

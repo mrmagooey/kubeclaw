@@ -363,6 +363,8 @@ pub struct AdminState {
     pub request_timeout: Duration,
     /// How long `DELETE /admin/conversations/:id` waits for the conversation's turn slot (test hook below).
     pub conversation_busy_wait: Duration,
+    /// What `/healthz` reports: the process-global loop registry in production; a test injects its own.
+    pub loop_health: crate::supervise::LoopHealth,
     /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (0 = keep): the deployment default the retention preview applies to instances without an
     /// override (docs/specs/2026-12-01-v2-data-governance.md 6.5, 10).
     pub conversation_retention_days: u32,
@@ -382,6 +384,10 @@ pub struct AdminState {
     /// The operator's egress profiles (`KUBECLAW_EGRESS_PROFILES_PATH`); `put_tool_route` warns a bound name
     /// registered with another image (P10). Empty = no warnings.
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
+    /// The coordinator's own model credentials: the `anthropic` catalog entry and the configured gateway upstream ids
+    /// (`KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM`, `KUBECLAW_GATEWAY_CHAT_UPSTREAM`). A tool or capability naming one is warned at PUT
+    /// (unmetered use). Empty = no warnings.
+    pub llm_credential_ids: Arc<[String]>,
     /// The coordinator's own namespace (`KUBECLAW_NAMESPACE`): a `workload.namespace` equal to it is refused at put
     /// (G6a SD4; the `coordinator`, `broker` and `restricted-dns` ServiceAccounts live there).
     pub kubeclaw_namespace: String,
@@ -454,6 +460,7 @@ impl AdminState {
             login_limiter: login_limiter::LoginLimiter::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             conversation_busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
+            loop_health: crate::supervise::LoopHealth::global(),
             background_max_seconds: crate::config::BackgroundConfig::default().max_deadline_seconds,
             tool_scratch_max_mib: crate::config::DEFAULT_TOOL_SCRATCH_MAX_MIB,
             sandbox_warm_max_seconds: crate::config::DEFAULT_SANDBOX_WARM_MAX_SECONDS,
@@ -462,6 +469,7 @@ impl AdminState {
             jobs: None,
             tool_shm_max_mib: crate::config::DEFAULT_TOOL_SHM_MAX_MIB,
             egress_profiles: Arc::new(crate::egress::EgressProfiles::default()),
+            llm_credential_ids: Arc::from(Vec::<String>::new()),
             kubeclaw_namespace: DEFAULT_KUBECLAW_NAMESPACE.to_string(),
             health: crate::capability::health::CapabilityHealth::disabled(),
             secret_writer: Arc::new(crate::secrets::writer::UnconfiguredSecretWriter),
@@ -632,6 +640,12 @@ impl AdminState {
         self
     }
 
+    /// The credential ids `put_tool_route` and `put_capability_route` warn about (the coordinator's model credentials).
+    pub fn with_llm_credential_ids(mut self, ids: Vec<String>) -> Self {
+        self.llm_credential_ids = ids.into();
+        self
+    }
+
     /// Test-only override -- production always constructs via `new` and
     /// keeps `DEFAULT_REQUEST_TIMEOUT`.
     pub fn with_request_timeout(mut self, request_timeout: Duration) -> Self {
@@ -642,6 +656,12 @@ impl AdminState {
     /// The deployment's `KUBECLAW_RETENTION_CONVERSATION_DAYS` for the retention preview.
     pub fn with_conversation_retention_days(mut self, days: u32) -> Self {
         self.conversation_retention_days = days;
+        self
+    }
+
+    /// Test seam: the loop-health view `/healthz` answers from.
+    pub fn with_loop_health(mut self, health: crate::supervise::LoopHealth) -> Self {
+        self.loop_health = health;
         self
     }
 
@@ -668,6 +688,7 @@ pub fn route_table() -> Vec<access::RouteSpec> {
 
 pub fn router(state: Arc<AdminState>) -> Router {
     let request_timeout = state.request_timeout;
+    let health = state.loop_health.clone();
     let table = access::AccessTable::new(&route_table());
     let enforce_state = access::EnforceState { state: state.clone(), table };
     let layer = || axum::middleware::from_fn_with_state(enforce_state.clone(), access::enforce);
@@ -683,7 +704,7 @@ pub fn router(state: Arc<AdminState>) -> Router {
         ))
         .with_state(state)
         .merge(streams)
-        .merge(crate::net::healthz_router())
+        .merge(crate::net::healthz_router(health))
 }
 
 /// Any valid credential and nothing else (`logout`, `whoami`).

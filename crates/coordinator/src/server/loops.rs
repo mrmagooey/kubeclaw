@@ -32,6 +32,12 @@ pub fn spawn_background_loops(
         agent_run_lease = ?deps.background.agent_lease(),
         "agent run instance id"
     );
+    // The singleton lock's watchdog (spec section 1); a hook-off or lock-less wiring (tests) has nothing to watch. Stops on the shutdown signal.
+    if config.singleton_lock {
+        if let Some(lock) = &wiring.singleton {
+            let _singleton_loop = lock.spawn_default_loop(shutdown.clone());
+        }
+    }
     // T5: keeps this process's unfinished `turn` rows leased (every 20 s, 60 s lease); stops on the shutdown signal.
     let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone());
     // Hourly retention: the store classes, then the conversation step (needs the turn dependencies, so it starts here, not with the

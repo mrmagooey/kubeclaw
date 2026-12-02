@@ -48,6 +48,7 @@ pub mod registry;
 pub mod retention;
 pub mod schedule;
 pub mod secret_meta;
+pub mod singleton;
 pub mod self_erase;
 pub mod service;
 pub mod service_notice;

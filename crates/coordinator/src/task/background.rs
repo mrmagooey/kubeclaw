@@ -242,9 +242,13 @@ pub fn run_heartbeat(background: Arc<BackgroundJobs>, pool: PgPool) -> impl std:
                         handle.pass(crate::supervise::PassResult::Ok);
                     }
                 }
-                () = background.stopped.notified() => return,
+                () = background.stopped.notified() => {
+                    handle.finish(); // `shutdown_agents` stopped it: a normal end
+                    return;
+                }
             }
             if background.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                handle.finish();
                 return;
             }
         }

@@ -310,6 +310,29 @@ async fn each_class_uses_its_own_setting() {
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task_event_outbox").await, 2);
 }
 
+/// The `blob` class loops its batch like the others: 7 old orphans with batch 2 take four batches (the last one short), the cap
+/// bounds a pass, and a recent and a referenced blob are never touched.
+#[tokio::test]
+async fn the_blob_class_loops_batches_and_respects_the_cap() {
+    let _l = LOCK.lock().await;
+    let w = world().await;
+    blobs(&w).await;
+    for n in 0..7 {
+        let sha = format!("{:064x}", n + 1);
+        insert_blob(&w.pool, "c1", &sha, "image/png", 3, b"orp").await.unwrap();
+        sqlx::query("UPDATE blob SET created_at = now() - interval '3 hours' WHERE sha256 = $1").bind(&sha).execute(&w.pool).await.unwrap();
+    }
+    // blobs() leaves one old orphan too: 8 in all. batch 3 x max 2 batches = 6 per pass.
+    let r = run_pass_with(&w.pool, &ALL, 3, 2).await;
+    assert_eq!((r.deleted("blob"), r.batches("blob")), (6, 2), "{r:?}");
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM blob").await, 4);
+    // the rest: a short batch (2 < 3) ends the class
+    let r = run_pass_with(&w.pool, &ALL, 3, 20).await;
+    assert_eq!((r.deleted("blob"), r.batches("blob")), (2, 1), "{r:?}");
+    let left: Vec<String> = sqlx::query_scalar("SELECT sha256 FROM blob ORDER BY sha256").fetch_all(&w.pool).await.unwrap();
+    assert_eq!(left, vec![SHA_REF.to_string(), SHA_NEW.to_string()], "the referenced and the recent blob stayed");
+}
+
 #[tokio::test]
 async fn an_empty_or_short_audit_table_is_one_batch_not_the_whole_cap() {
     let _l = LOCK.lock().await;

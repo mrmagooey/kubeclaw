@@ -233,6 +233,10 @@ impl OutboundSink for RegistryOutboundSink {
             .insert(turn_id.to_string(), instance_id.to_string());
     }
 
+    fn instance_acks(&self, instance_id: &str) -> bool {
+        RegistryOutboundSink::instance_acks(self, instance_id)
+    }
+
     fn release_turn(&self, turn_id: &str) {
         self.turn_instances.lock().unwrap().remove(turn_id);
         self.forget_turn(turn_id);

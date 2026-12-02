@@ -467,6 +467,7 @@ pub async fn put_tool_route(
         &manifest.image,
         &state.egress_profiles,
     ));
+    warnings.extend(validation::llm_credential_warnings("tool", &manifest.name, &manifest.credentials, &state.llm_credential_ids));
     let stored = registry::get_tool(&state.pool, &manifest.name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -910,6 +911,9 @@ pub async fn put_capability_route(
             }
         }
     }
+    let mut declared = manifest.credentials.clone();
+    declared.extend(manifest.upstream.as_ref().map(|u| u.credential.clone()));
+    warnings.extend(validation::llm_credential_warnings("capability", &manifest.name, &declared, &state.llm_credential_ids));
     let stored = registry::get_capability(&state.pool, &manifest.name)
         .await
         .map_err(|_| AdminError::internal())?

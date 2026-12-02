@@ -6,7 +6,7 @@ use kubeclaw_broker::shutdown::Shutdown;
 use kubeclaw_broker::{Catalog, CredentialId, KeyRing};
 use kubeclaw_coordinator::config::JobRunnerKind;
 use kubeclaw_coordinator::server::{
-    bare_broker_base_url, build_wiring, load_catalog_and_keyring, open_database, serve, Base,
+    bare_broker_base_url, build_wiring, load_catalog_and_keyring, open_database, serve, Base, Opened,
     Externals, StartupParams,
 };
 use kubeclaw_coordinator::{
@@ -379,7 +379,11 @@ async fn run_server_inner(
     serving: Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<()> {
     let params = StartupParams::from_env()?;
-    let db = open_database(&params.config).await?;
+    let db = match open_database(&params.config, shutdown.clone()).await? {
+        Opened::Ready(db) => db,
+        // SIGTERM while waiting for the singleton lock: nothing was started.
+        Opened::Shutdown => return Ok(()),
+    };
     let stage = load_catalog_and_keyring(&params.config, &db.pool).await?;
     let externals = build_externals(
         &params.config,
@@ -393,6 +397,7 @@ async fn run_server_inner(
             params,
             pool: db.pool,
             readiness: db.readiness,
+            singleton: db.singleton,
             catalog: stage.catalog,
             keyring: stage.keyring,
             egress_profiles: stage.egress_profiles,

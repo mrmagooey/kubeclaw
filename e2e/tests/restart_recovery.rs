@@ -16,7 +16,11 @@
 //       `kubectl delete pod --force` is NOT a crash, kubelet still SIGTERMs the container). A second message of the same conversation
 //       waits in the queue and must run AFTER the resumed turn.
 //   (2) `kubectl rollout restart deployment/coordinator` (SIGTERM drain: running rows stay `running`, leases are released): the
-//       turn is resumed on the new pod.
+//       turn is resumed on the new pod. A second message of the same conversation waits in the queue through the drain: the queued
+//       inbound row is LEFT `queued` for the next process (no release, no `turn_error` End; docs/specs/2026-12-02-v2-runtime-safety.md
+//       section 2) and runs on the new pod under its original turn id AFTER the resumed turn, with a normal End. This holds because the
+//       e2e coordinator keeps the default `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (900, above the 120 s margin; no overlay sets it) and
+//       the message is young.
 //
 // The channel is the real `reference/channel-http` adapter, which declares `acks`, so this is the acks path (the End is stored in
 // `channel_outbound` and resent when an adapter attaches). The old adapter's port-forward dies with the old process, so the test drops
@@ -224,7 +228,7 @@ fn tool_progress(conv: &str) -> Result<(String, String)> {
 enum Interruption {
     /// SIGKILL of the container in place, with a second message queued behind the running turn.
     Kill,
-    /// `kubectl rollout restart deployment/coordinator` (SIGTERM).
+    /// `kubectl rollout restart deployment/coordinator` (SIGTERM), with a second message queued behind the running turn.
     RolloutRestart,
 }
 
@@ -254,7 +258,7 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
         &credential_file,
     )?;
 
-    // A runs and is held in its tool call; with `Kill`, B is posted once A's row is `running` and the kill only once B's row is
+    // A runs and is held in its tool call; B is posted once A's row is `running` and the interruption only once B's row is
     // `queued` and A's tool call is dangling: the arrival state is observed, not assumed.
     let a = adapter.say_in_background(NATIVE_USER, &conv, HOLD, &unique("k-a"));
     let a_id = wait_until(
@@ -270,29 +274,25 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
             )
         },
     )?;
-    let mut b = None;
-    let mut b_id = None;
-    if matches!(interruption, Interruption::Kill) {
-        b = Some(adapter.say_in_background(
-            NATIVE_USER,
-            &conv,
-            "second message after the restart",
-            &unique("k-b"),
-        ));
-        b_id = Some(wait_until(
-            "the second message's durable row being `queued`",
-            Duration::from_secs(60),
-            Duration::from_millis(500),
-            || Ok(turn_ids(channel, &conv, "queued")?.into_iter().next()),
-            || {
-                format!(
-                    "running {:?}, queued {:?}",
-                    turn_ids(channel, &conv, "running"),
-                    turn_ids(channel, &conv, "queued")
-                )
-            },
-        )?);
-    }
+    let b = adapter.say_in_background(
+        NATIVE_USER,
+        &conv,
+        "second message after the restart",
+        &unique("k-b"),
+    );
+    let b_id = wait_until(
+        "the second message's durable row being `queued`",
+        Duration::from_secs(60),
+        Duration::from_millis(500),
+        || Ok(turn_ids(channel, &conv, "queued")?.into_iter().next()),
+        || {
+            format!(
+                "running {:?}, queued {:?}",
+                turn_ids(channel, &conv, "running"),
+                turn_ids(channel, &conv, "queued")
+            )
+        },
+    )?;
     // The tool call is dangling: its `tool_use` is stored and its result is not. (The sleep lasts 10 s; this is reached within one.)
     wait_until(
         "the turn being inside its tool call (tool_use stored, no tool row)",
@@ -307,7 +307,7 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
         },
         || format!("{:?}", tool_progress(&conv)),
     )?;
-    eprintln!("turn A {a_id} is inside its tool call (B {b_id:?}); interrupting the coordinator");
+    eprintln!("turn A {a_id} is inside its tool call (B {b_id}); interrupting the coordinator");
 
     let before = coordinator_state()?;
     if !before.ready {
@@ -328,9 +328,7 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
             drop(adapter);
             drop(pf);
             join_quietly(a);
-            if let Some(b) = b {
-                join_quietly(b);
-            }
+            join_quietly(b);
             // The same pod, a new container: restartCount up and Ready again.
             wait_until(
                 "the coordinator container restarted and Ready",
@@ -360,6 +358,7 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
             drop(pf);
             restart_deployment_and_wait_stable("coordinator", "app=coordinator")?;
             join_quietly(a);
+            join_quietly(b);
             let now = coordinator_state()?;
             if now.pod == before.pod {
                 bail!("the rollout restart kept pod {}", now.pod);
@@ -452,7 +451,7 @@ fn resumed_turn_flow(channel: &'static str, interruption: Interruption) -> Resul
         "1"
     );
 
-    if let Some(b_id) = b_id {
+    {
         // The queued message ran AFTER the resumed turn, under its original turn id, with a normal End.
         let b_end = wait_until(
             "the queued message's End reaching the re-attached adapter",

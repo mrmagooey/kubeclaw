@@ -226,6 +226,10 @@ pub struct CoordinatorConfig {
     /// its lease (spec 7). Tests that run two `Wiring`s on one database set it `false`, so `serve` keeps the lapsed-only claim.
     #[doc(hidden)]
     pub startup_claim_all: bool,
+    /// Test hook (no environment variable; default `true`): `open_database` takes the Postgres singleton lock before migrating and
+    /// `serve` runs the `singleton_lock` loop (docs/specs/2026-12-02-v2-runtime-safety.md section 1). Production always has it on.
+    #[doc(hidden)]
+    pub singleton_lock: bool,
     /// `KUBECLAW_RETENTION_TICK_SECS` (test-only; `1..=3600`): both the initial delay and the period of the retention loop. `None`:
     /// 300 s initial delay, 3600 s period (T7).
     pub retention_tick_secs: Option<u64>,
@@ -380,6 +384,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("turn_max_resumes", &self.turn_max_resumes)
             .field("turn_resume_max_age_secs", &self.turn_resume_max_age_secs)
             .field("startup_claim_all", &self.startup_claim_all)
+            .field("singleton_lock", &self.singleton_lock)
             .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
@@ -763,6 +768,7 @@ impl CoordinatorConfig {
             turn_max_resumes,
             turn_resume_max_age_secs,
             startup_claim_all: true,
+            singleton_lock: true,
             retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
@@ -1830,6 +1836,7 @@ mod tests {
             turn_max_resumes: 3,
             turn_resume_max_age_secs: 3600,
             startup_claim_all: true,
+            singleton_lock: true,
             retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
@@ -2715,6 +2722,7 @@ mod tests {
         std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
         let c = CoordinatorConfig::from_env().unwrap();
         assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs, c.startup_claim_all), (3, 3600, true));
+        assert!(c.singleton_lock, "the singleton lock hook defaults on");
         for (v, want) in [("0", 0), ("10", 10), ("1", 1)] {
             std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", v);
             assert_eq!(CoordinatorConfig::from_env().unwrap().turn_max_resumes, want);

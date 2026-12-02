@@ -37,6 +37,8 @@ pub struct Base {
     pub params: StartupParams,
     pub pool: PgPool,
     pub readiness: crate::readiness::Readiness,
+    /// The singleton lock `open_database` took (carried to the end of `serve`).
+    pub singleton: Option<crate::singleton::SingletonLock>,
     pub catalog: Catalog,
     pub keyring: KeyRing,
     pub egress_profiles: Arc<crate::egress::EgressProfiles>,
@@ -55,6 +57,8 @@ pub struct Wiring {
     pub listener_tls: Option<crate::net::ListenerTls>,
     pub pool: PgPool,
     pub readiness: crate::readiness::Readiness,
+    /// Released LAST by `serve`; dropping it without that closes its connection.
+    pub singleton: Option<crate::singleton::SingletonLock>,
     pub keyring: KeyRing,
     pub registry: Arc<ConnectionRegistry>,
     pub sink: Arc<RegistryOutboundSink>,
@@ -99,6 +103,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         params,
         pool,
         readiness,
+        singleton,
         catalog,
         keyring,
         egress_profiles,
@@ -546,6 +551,11 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_jobs(jobs_for_admin.clone())
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())
+        .with_llm_credential_ids(
+            std::iter::once(crate::llm::anthropic::ANTHROPIC_CREDENTIAL.to_string())
+                .chain(config.gateway.embeddings.iter().chain(config.gateway.chat.iter()).map(|u| u.upstream.clone()))
+                .collect(),
+        )
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
             crate::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
@@ -578,6 +588,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         listener_tls,
         pool,
         readiness,
+        singleton,
         keyring,
         registry,
         sink,

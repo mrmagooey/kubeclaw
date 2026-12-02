@@ -191,6 +191,12 @@ pub trait OutboundSink: Send + Sync {
     async fn send_thinking(&self, turn_id: &str, frame: kubeclaw_proto::channel::ThinkingDelta) {
         let _ = (turn_id, frame);
     }
+    /// Whether `instance_id`'s adapter declared `acks` (its Ends are stored, not only buffered). Default `false`: a sink that does not
+    /// model sessions stores nothing.
+    fn instance_acks(&self, instance_id: &str) -> bool {
+        let _ = instance_id;
+        false
+    }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {
         let _ = turn_id;
@@ -3882,7 +3888,9 @@ async fn compact(
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     let mut text = String::new();
     // Compaction is recorded in the usage ledger and never refused by a usage budget (docs/specs/2026-12-01-v2-usage-budgets.md 5.3).
-    let mut ledger = crate::usage::CallUsage::default();
+    // One record per call, however it ends: below, or by the guard's drop when the turn is cancelled or past its deadline mid-stream
+    // (what was measured, else counted as unmeasured), as `agent::run::collect` does.
+    let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, usage_context(ctx, kubeclaw_store::usage::Source::Compaction), &deps.model);
     let mut streamed: anyhow::Result<()> = Ok(());
     while let Some(ev) = stream.next().await {
         match ev {
@@ -3893,7 +3901,7 @@ async fn compact(
                 cache_read_tokens,
                 output_tokens,
                 ..
-            }) => ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens),
+            }) => rec.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens),
             Ok(_) => {}
             Err(e) => {
                 streamed = Err(e);
@@ -3901,10 +3909,7 @@ async fn compact(
             }
         }
     }
-    match ledger.finish(&deps.model) {
-        Some(measured) => crate::usage::record(&deps.pool, &deps.usage, &usage_context(ctx, kubeclaw_store::usage::Source::Compaction), &measured).await,
-        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Compaction),
-    }
+    rec.finish().await;
     streamed?;
     anyhow::ensure!(!text.trim().is_empty(), "summarize call returned no text");
     let covers_through = ctxw.messages[cut - 1].id;
@@ -4500,6 +4505,7 @@ async fn run_turn_inner(
     if let Some(p) = trail.take_presence() {
         p.finish().await;
     }
+    let mut drain_left = false;
     let outcome = match ending {
         Ending::Finished(Ok(out)) => {
             // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
@@ -4512,9 +4518,12 @@ async fn run_turn_inner(
             } else {
                 let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
                 let sent = deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await;
+                // Spec 3 (runtime safety): a completed turn whose End is only in this draining process's memory is left for the next
+                // process's resume to resend (TR state 2): no `end_routed_at`, and the row stays `running` below.
+                drain_left = matches!(sent, Ok(RouteOutcome::Buffered)) && drain_end_left(deps, &ctx).await;
                 // Turn resume 10.2: records that the End reached the End path (delivered, or stored / buffered for the adapter), so a
                 // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
-                if matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
+                if !drain_left && matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
                     if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
                         if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
                             tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
@@ -4543,7 +4552,7 @@ async fn run_turn_inner(
     // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
     // never changes what was sent: a database error is only logged.
     // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process.
-    if row_reason == kubeclaw_store::turn::EndReason::Failed && deps.turn_control.is_shut_down() {
+    if (row_reason == kubeclaw_store::turn::EndReason::Failed && deps.turn_control.is_shut_down()) || drain_left {
         row_guard.leave_running();
     } else {
         row_guard.end(row_reason).await;
@@ -4569,6 +4578,38 @@ async fn run_turn_inner(
     notice::enqueue_buffered(deps, &ctx, &trail.notices).await;
 
     outcome
+}
+
+/// Spec 3 (runtime safety): whether the End just buffered by a draining process is left for the next process's resume: reads the row
+/// once (`resume_count`, `created_at`) and applies [`control::drain_end_left_for_resend`]. A failed or missing read says no (today's
+/// behaviour). Called only for a `Buffered` End.
+async fn drain_end_left(deps: &TurnDeps, ctx: &TurnContext) -> bool {
+    if !deps.turn_control.is_shut_down() {
+        return false;
+    }
+    let policy = deps.turn_control.restart_policy();
+    let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() else { return false };
+    let row = match kubeclaw_store::turn::get(&deps.pool, id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return false,
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "reading the turn row for the drain-window End failed; ending it as usual");
+            return false;
+        }
+    };
+    let left = control::drain_end_left_for_resend(
+        true,
+        deps.outbound.instance_acks(&ctx.channel_instance),
+        true,
+        policy.max_resumes,
+        row.resume_count,
+        policy.resume_max_age,
+        chrono::Utc::now() - row.created_at,
+    );
+    if left {
+        tracing::info!(turn_id = %ctx.turn_id.0, "the End was only buffered while draining; the row stays running for the next process to resend it");
+    }
+    left
 }
 
 /// The single cleanup for a turn whose body was dropped (spec §4.4), in this order: close the
