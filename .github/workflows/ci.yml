@@ -9,7 +9,7 @@
 #   test-coordinator-lib  the coordinator's unit tests.
 #   test-coordinator-it   the coordinator's integration test files except docs_*.rs (the docs job runs those), 4 shards (sorted
 #                         file names, round robin; needs Docker).
-#   docs                  the doc tests: coordinator docs_*, the e2e cluster-free set (kubectl kustomize, no cluster), release_test.sh, ci_test.sh.
+#   docs                  the doc tests: coordinator docs_*, the e2e cluster-free set (kubectl kustomize, no cluster), release_test.sh, ci_test.sh, quickstart_test.sh, chart_test.sh (helm, PyYAML).
 #   backup-scripts        scripts/tests/postgres_backup_test.sh against a throwaway Postgres (needs Docker).
 #   packaging             scripts/check-packaging.sh: `cargo package` of every publishable crate and out-of-workspace consumers of the
 #                         unpacked crates (NEEDS NETWORK: cargo resolves the crates.io registry; needs jq, present on ubuntu-latest).
@@ -114,6 +114,10 @@ jobs:
       - uses: azure/setup-kubectl@v4
         with:
           version: v1.31.4
+      - name: Install helm (pinned version, sha256 verified)
+        run: scripts/install-helm.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install PyYAML for the chart render test
+        run: sudo apt-get install -y python3-yaml
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
