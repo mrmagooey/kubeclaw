@@ -418,15 +418,53 @@ Every request the coordinator or gateway sends your capability carries
 `Authorization: Bearer <identity token>`. Verify it before doing any work and
 before calling the gateway; reject the request if it fails. The verified
 pattern is the capability SDK, `kubeclaw-capability-sdk` (`crates/capability-sdk`): `bearer_token` reads the header,
-`KeyClient::verify_with_refresh` (feature `fetch`) fetches `/keys` at startup (10 s timeout, 1 MiB cap), caches it and refreshes it, single-flight
+`KeyClient::load` (feature `fetch`) fetches `/keys` at startup (10 s timeout, 1 MiB cap, retrying with backoff), `KeyClient::verify_with_refresh` (feature `fetch`) caches it and refreshes it, single-flight
 and at most once per 5 s, ONLY when a token names an unknown `kid` (a bad token never causes a fetch). It is the strict tool-call check: it
 accepts a token with no `purpose` and nothing else; `verify_purpose_with_refresh(token, aud, Purpose::Probe | Lifecycle | TaskEvent)` is the
-check for the hooks that carry a purpose, and `verify_any_purpose_with_refresh` (unsafe for tool calls: you must fence `purpose` yourself) is
-what the reference capabilities use. Every failure is a typed, `#[non_exhaustive]` `VerifyError` whose `Display` is the rejection text.
+check for the hooks that carry a purpose. Every failure is a typed, `#[non_exhaustive]` `VerifyError` whose `Display` is the rejection text.
 `VerifyingKeyRing::verify_identity` is the check itself. The SDK's typed hook arguments and results (`kubeclaw_capability_sdk::hooks`) are forward compatible: unknown fields are ignored, an
 unrecognised enum value reads as `Unknown`, and the types are `#[non_exhaustive]`; the proto schemas stay the authority for what the
-coordinator sends. `reference/capability-echo/src/main.rs` and
-`reference/capability-summarise/src/main.rs` use it; `capability-external` and `capability-auth-proxy` use the core without `fetch`.
+coordinator sends. `HookResult` builds the hook results (`HookResult::text`, `HookResult::veto`), and `HookMeta::drop_rich` and
+`Content::resource_link` (with `uri` and `title`) set the `kubeclaw/drop_rich` marker and a `resource_link` block.
+
+**Choose the verifier per request, fail closed.** The reference capabilities (`capability-echo`, `capability-summarise`,
+`capability-external` and `capability-auth-proxy`) all use `KeyClient`, and they choose the verifier from the parsed request body, never from
+the token. `verify_any_purpose_with_refresh` (any `purpose`) applies ONLY to `initialize`, `tools/list`, `notifications/*` and the
+`DELETE /mcp` that ends a session, because those run no tool. The lifecycle hooks use `Purpose::Lifecycle`, the task hook uses
+`Purpose::TaskEvent`, and everything else is strict (`verify_with_refresh`, a token with no `purpose`): a `tools/call`, an unknown method such as
+`ping`, a batch body, and a `tools/call` with no string name. A probe, lifecycle or task_event token therefore never runs a tool.
+`verify_any_purpose_with_refresh` is for body-fencing proxies only (the auth-proxy is the one consumer): it is unsafe for tool calls on its own.
+The order is: read the bearer, parse the body, choose, verify, dispatch.
+
+**Worked example.** `crates/capability-sdk/examples/minimal_capability.rs` is a compiled, tested capability (`cargo run -p
+kubeclaw-capability-sdk --example minimal_capability --features fetch`). Its verifier choice is:
+
+```rust
+let (choice, tool) = verifier_for(&req);
+let verified = match choice {
+    Choice::AnyPurpose => {
+        app.keys
+            .verify_any_purpose_with_refresh(token, app.audience)
+            .await
+    }
+    Choice::Strict => app.keys.verify_with_refresh(token, app.audience).await,
+};
+```
+
+and a typed hook, parsing the arguments with the SDK type and answering with the SDK result type:
+
+```rust
+let args = match serde_json::from_value::<OnTurnPreArgs>(arguments.clone()) {
+    ...
+let result = if text.contains("forbidden") {
+    HookResult::veto("that word is not allowed here")
+} else {
+    HookResult::text(format!("turn kind: {:?}", args.turn_kind))
+};
+```
+
+The reference vehicles (`reference/capability-echo/src/main.rs`, `reference/capability-summarise/src/main.rs`,
+`reference/capability-external/src/main.rs`, `reference/capability-auth-proxy/src/proxy.rs`) follow the same shape.
 Depend on it from a tag (channel adapter guide, section 17):
 
 ```toml
@@ -458,9 +496,9 @@ does not need it, because only the broker signs tokens in production.
   claims of section 5c. `principal` is the Rust field name on `IdentityClaims` after verification; it is not a claim on the wire.
 - **Tool Jobs.** A tool Job's identity file uses `aud` = `tool:<name>`, not the bare name (see
   section 5c).
-- **Rotation.** On any verification failure (typically an unknown `kid`
-  after the broker rotated keys), refresh the key set once and retry once
-  before rejecting. A token that still fails against fresh keys is rejected.
+- **Rotation.** Refresh the key set ONLY on an unknown `kid` (after the broker rotated keys), single-flight and rate-limited to
+  once per 5 s, then retry once before rejecting; a token that still fails against fresh keys is rejected. A bad signature or an expired
+  token never causes a fetch. Always rotate under a new `kid`: a key re-issued under an existing `kid` is not picked up until restart.
 
 ### Verifying with a stock JOSE library (TypeScript)
 
@@ -1761,7 +1799,7 @@ qualified-name pattern and the `inputSchema` check.
 | C18 | task_event token refused on tools/call (5o) | with `--tool`: a `purpose` = `task_event` token is rejected on `tools/call` of that tool (a refusal at initialize is tolerated); SKIP otherwise |
 
 C15 and C16 test the purpose fence. C18 tests it for `task_event` tokens. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
-platform stops a probe, lifecycle or task_event token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
+platform stops a probe, lifecycle or task_event token from running a normal tool. The SDK does this for you: use the strict verifier for tool calls (see the worked example in section 5b). A sketch of the check, if you write it yourself, on the verified claims, before you run any tool:
 
 ```rust
 // `claims` came from verify_identity (section 5b). A token with a purpose may call only the hook it is for: a probe token never

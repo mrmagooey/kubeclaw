@@ -559,6 +559,10 @@ the shapes were settled first. Where this section and an earlier one disagree, t
   `Result<IdentityClaims, VerifyError>`. `capability-echo` (tools, hooks, session delete) and `capability-summarise` keep their previous
   behaviour by calling `verify_any_purpose_with_refresh`; `capability-external` and `capability-auth-proxy` have their own verifier and
   are unchanged.
+- **Erratum (R3b-1).** Superseded by `docs/specs/2026-12-02-v2-sdk-adoption.md`: the last sentence of E5 and the "keep their previous
+  behaviour" clause no longer hold. The vehicles no longer keep `verify_any_purpose_with_refresh`, except the auth-proxy (a body-fencing
+  proxy): `capability-echo` and `capability-summarise` choose a verifier per request, fail closed, and `capability-external` and
+  `capability-auth-proxy` now use `KeyClient`. E5's own text above is history and is not edited.
 - **E6, hook types are forward compatible (section 5).** No hook type has `deny_unknown_fields` any more (an unknown field is ignored). Every
   string enum (`TurnKind`, `ToolSource`, `TurnOutcome`, `ToolRecordSource`, `ToolOutcome`, `AttachmentKind`, `RichSource`,
   `TaskStatus`, `LifecycleEvent`) is `#[non_exhaustive]` with an `Unknown` variant (`#[serde(other)]`, serialises as `"unknown"`;
