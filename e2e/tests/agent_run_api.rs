@@ -103,7 +103,12 @@ impl Drop for Guard {
     fn drop(&mut self) {
         // The bindings and the role first (the role is referenced by the instance until the PUT below), then the instance.
         // A `ceiling_role` of this fixture's own role (left by a crashed earlier run) is not a baseline: the instance goes back to none.
-        let restore = instance_body(&self.original, self.original["ceiling_role"].as_str().filter(|r| *r != ROLE));
+        let restore = instance_body(
+            &self.original,
+            self.original["ceiling_role"]
+                .as_str()
+                .filter(|r| *r != ROLE),
+        );
         if let Err(e) = self.put_instance(&restore) {
             eprintln!("agent_run_api cleanup: restoring {API_INSTANCE} failed: {e:#}");
         }
@@ -130,12 +135,15 @@ impl Drop for Guard {
             if self.preexisting_tools.iter().any(|t| t == tool) {
                 continue;
             }
-            if let Err(e) = psql_scalar(&format!("DELETE FROM tool_manifest WHERE name = '{tool}'")) {
+            if let Err(e) = psql_scalar(&format!("DELETE FROM tool_manifest WHERE name = '{tool}'"))
+            {
                 eprintln!("agent_run_api cleanup: removing the tool {tool} failed: {e:#}");
             }
         }
         if let Some(timeout) = self.slow_timeout.as_deref().filter(|t| !t.is_empty()) {
-            if let Err(e) = psql_scalar(&format!("UPDATE tool_manifest SET timeout_seconds = {timeout} WHERE name = '{SLOW}'")) {
+            if let Err(e) = psql_scalar(&format!(
+                "UPDATE tool_manifest SET timeout_seconds = {timeout} WHERE name = '{SLOW}'"
+            )) {
                 eprintln!("agent_run_api cleanup: restoring the timeout of {SLOW} failed: {e:#}");
             }
         }
@@ -169,15 +177,27 @@ fn env() -> Result<Env> {
         original["type"]
     );
     // What the fixture will register or change, read BEFORE it does: the cleanup removes only what it created.
-    let names = FIXTURE_TOOLS.iter().map(|t| format!("'{t}'")).collect::<Vec<_>>().join(", ");
-    let preexisting_tools: Vec<String> = psql_scalar(&format!("SELECT coalesce(string_agg(name, ','), '') FROM tool_manifest WHERE name IN ({names})"))?
-        .trim()
-        .split(',')
-        .filter(|t| !t.is_empty())
-        .map(str::to_string)
-        .collect();
+    let names = FIXTURE_TOOLS
+        .iter()
+        .map(|t| format!("'{t}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let preexisting_tools: Vec<String> = psql_scalar(&format!(
+        "SELECT coalesce(string_agg(name, ','), '') FROM tool_manifest WHERE name IN ({names})"
+    ))?
+    .trim()
+    .split(',')
+    .filter(|t| !t.is_empty())
+    .map(str::to_string)
+    .collect();
     let slow_timeout = if preexisting_tools.iter().any(|t| t == SLOW) {
-        Some(psql_scalar(&format!("SELECT timeout_seconds::text FROM tool_manifest WHERE name = '{SLOW}'"))?.trim().to_string())
+        Some(
+            psql_scalar(&format!(
+                "SELECT timeout_seconds::text FROM tool_manifest WHERE name = '{SLOW}'"
+            ))?
+            .trim()
+            .to_string(),
+        )
     } else {
         None
     };

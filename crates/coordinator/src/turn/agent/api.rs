@@ -248,10 +248,15 @@ impl TurnAgentLauncher {
         // From here to the `agent_run` insert the principal's starts are serialized by a session advisory lock on a dedicated connection: the
         // API cap count, the headroom read, the same-key race and the conversation cleanup are exact against another API start of the
         // same user. The wait is bounded; a start that cannot get the lock in time is the 409 a lost same-key race already answers.
-        let Some(lock) = agent_run::lock_api_start(&deps.pool, &self.start_gate, principal.0, START_LOCK_WAIT).await? else {
+        let Some(lock) =
+            agent_run::lock_api_start(&deps.pool, &self.start_gate, principal.0, START_LOCK_WAIT)
+                .await?
+        else {
             return Ok(Refused(ApiRefusal::RequestInProgress));
         };
-        let outcome = self.start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx).await;
+        let outcome = self
+            .start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx)
+            .await;
         lock.unlock().await;
         outcome
     }
@@ -286,7 +291,9 @@ impl TurnAgentLauncher {
                 ApiRunState::Burned => {
                     if let Some(t) = task::get_task(&deps.pool, task::TaskId(run_id)).await? {
                         if t.principal == principal && t.status == task::TaskStatus::Running {
-                            if let Err(error) = task::cancel_task_as(&deps.pool, t.id, principal, "api").await {
+                            if let Err(error) =
+                                task::cancel_task_as(&deps.pool, t.id, principal, "api").await
+                            {
                                 tracing::warn!(?error, task = %t.id.0, "could not cancel the orphan task of a burned API run key");
                             }
                         }
@@ -505,7 +512,10 @@ impl TurnAgentLauncher {
 /// The refusal of a `create_task` that lost the per-user running cap to a concurrent start of a non-API source after the headroom read:
 /// the task row was born cancelled, so a key that was sent is burned.
 pub fn lost_cap_refusal(key_sent: bool) -> ApiRefusal {
-    let mut text = format!("too many running background tasks (limit {})", task::MAX_RUNNING_TASKS_PER_PRINCIPAL);
+    let mut text = format!(
+        "too many running background tasks (limit {})",
+        task::MAX_RUNNING_TASKS_PER_PRINCIPAL
+    );
     if key_sent {
         text.push_str("; this Idempotency-Key is used up, so a retry needs a new Idempotency-Key");
     }
@@ -527,7 +537,10 @@ impl ApiRunStarter for TurnAgentLauncher {
         // The start runs detached: a client that disconnects drops THIS future, and must not interrupt a start between `create_task` and
         // the run insert. The spawned body always runs to its end (including the unlock); only its answer is lost.
         // The outcome is counted and logged inside it too, so a client that disconnects cannot lose the count.
-        let launcher = TurnAgentLauncher { deps: self.deps.clone(), start_gate: self.start_gate.clone() };
+        let launcher = TurnAgentLauncher {
+            deps: self.deps.clone(),
+            start_gate: self.start_gate.clone(),
+        };
         let started = tokio::spawn(async move {
             let outcome = match launcher.start_api(request).await {
                 Ok(outcome) => outcome,
@@ -559,7 +572,11 @@ fn record_outcome(outcome: &ApiStartOutcome) {
         ApiStartOutcome::Started(run) | ApiStartOutcome::Replayed(run) => {
             tracing::info!(run = %run.row.id, outcome = label, "agent run API start")
         }
-        _ => tracing::info!(outcome = label, channel_type = API_CHANNEL_TYPE, "agent run API start refused or failed"),
+        _ => tracing::info!(
+            outcome = label,
+            channel_type = API_CHANNEL_TYPE,
+            "agent run API start refused or failed"
+        ),
     }
 }
 
