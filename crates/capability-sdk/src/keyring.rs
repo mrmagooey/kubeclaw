@@ -136,12 +136,11 @@ impl KeyRing {
     /// Loads a ring from a file on disk: the only way the `kubeclaw-broker` binary ever obtains one; it never generates its
     /// own.
     ///
-    /// The file holds a plaintext private signing key, so its mode must be AT MOST `0440`: only the owner-read (`0400`) and
-    /// group-read (`0040`) bits may be set. Any other bit (any write bit, any execute bit, any "other" bit) is refused. Group
-    /// read is allowed on purpose: a Kubernetes Secret volume is always root-owned, so group read plus `fsGroup` is the only way
-    /// a non-root container can read it (rejecting group read would force the broker to run as root, strictly worse than what
-    /// this check prevents). Write bits are refused because nothing but an operator replacing the Secret should ever change the
-    /// file.
+    /// The file holds a plaintext private signing key, so it must not be accessible to "other" users: any "other" permission
+    /// bit (`0o007`) is refused. Group read is allowed on purpose: a Kubernetes Secret volume is always root-owned, so group
+    /// read plus `fsGroup` is the only way a non-root container can read it (rejecting group read would force the broker to
+    /// run as root, strictly worse than what this check prevents). Owner and group write bits are not checked: the deployed
+    /// Secret is mounted read-only at `0440`, and a hand-made `0600` file on a single-user host is accepted.
     ///
     /// There is NO ownership check: who owns the file, and which group `fsGroup` names, is the deployment's decision.
     pub fn load(path: &std::path::Path) -> anyhow::Result<KeyRing> {
@@ -152,10 +151,10 @@ impl KeyRing {
                 .map_err(|e| anyhow::anyhow!("statting keyring at {}: {e}", path.display()))?
                 .permissions()
                 .mode();
-            if mode & 0o777 & !0o440 != 0 {
+            if mode & 0o007 != 0 {
                 anyhow::bail!(
-                    "refusing to load keyring at {}: mode {:o} is too permissive; it must be at most \
-                     0440 (owner/group read only) because it contains a plaintext private signing key",
+                    "refusing to load keyring at {}: mode {:o} gives \"other\" users access; no \"other\" bit may be \
+                     set (0400, 0440 or 0600 are fine) because it contains a plaintext private signing key",
                     path.display(),
                     mode & 0o777
                 );

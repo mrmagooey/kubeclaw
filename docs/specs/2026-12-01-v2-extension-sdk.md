@@ -565,9 +565,11 @@ the shapes were settled first. Where this section and an earlier one disagree, t
   `ToolRecordSource::Unknown` already existed and now also catches unrecognised values). Every hook struct is `#[non_exhaustive]`;
   `HookResult` derives `Default` and gains `not_handled()`, `Content::text` and `Retain::new` are new. The schemas stay the authority for
   what the coordinator sends; the negative "unknown enum/field" tests became tolerance tests.
-- **E7, `KeyRing::load` (section 5).** The mode check now matches its error text: any permission bit outside `0440` is refused
-  (`mode & 0o777 & !0o440 != 0`), so `0600`, `0640` and `0444` are refused where the old check only refused "other" bits. There is no
-  ownership check (documented). A file at `0400` (`init-keyring`) or `0440` (the Secret mount) is accepted as before.
+- **E7, `KeyRing::load` (section 5).** The mode check keeps the broker's original rule (any "other" bit is refused; owner and
+  group bits are not checked, so 0400, 0440 and 0600 load) and its error text now says exactly that ("no \"other\" bit may be
+  set"). A stricter "at most 0440" rule was tried in review and reverted by the coordinator: the original check was
+  deliberately relaxed from 0o077 to 0o007 so the broker need not run as root, and a hand-made 0600 file must keep loading.
+  No ownership check (documented).
 - **E8, packaging of tests.** The two tests that read `docs/capability-author-guide.md` moved from `crates/capability-sdk/tests/identity.rs`
   to `crates/broker/tests/sdk_guide_docs.rs`, so the unpacked `.crate`'s tests compile; `scripts/check-packaging.sh` now runs
   `cargo test --no-run --all-features` on both unpacked SDK crates. New `crates/capability-sdk/tests/forgery.rs`: algorithm confusion

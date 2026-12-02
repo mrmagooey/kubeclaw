@@ -395,7 +395,7 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
 /// user-credential, delegation and secret-admin tokens).
 ///
 /// The serialised form (`to_json`) contains the private key **in the clear**: it is written only to a Kubernetes Secret
-/// mounted at mode 0400 and must never be logged. `load` refuses any mode bit outside 0440. `Clone` because the coordinator
+/// mounted at mode 0400 and must never be logged. `load` refuses a file with any "other" permission bit. `Clone` because the coordinator
 /// loads one ring at startup and hands independent copies to every component that mints its own tokens.
 #[derive(Debug, Clone)]
 pub struct KeyRing(kubeclaw_capability_sdk::KeyRing);

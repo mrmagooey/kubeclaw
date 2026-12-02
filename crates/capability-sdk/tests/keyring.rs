@@ -18,17 +18,18 @@ fn keyring_file(mode: u32) -> (tempfile::TempDir, std::path::PathBuf) {
 fn loading_a_world_readable_keyring_file_is_refused() {
     let (_dir, path) = keyring_file(0o644);
     let err = KeyRing::load(&path).expect_err("a world-readable keyring file must be refused");
-    assert!(err.to_string().contains("at most 0440"), "{err}");
+    assert!(err.to_string().contains("no \"other\" bit"), "{err}");
 }
 
 #[test]
-fn any_mode_bit_outside_0440_is_refused() {
-    for mode in [
-        0o600, 0o640, 0o444, 0o404, 0o441, 0o460, 0o500, 0o700, 0o660,
-    ] {
+fn any_other_bit_is_refused() {
+    for mode in [0o644, 0o444, 0o404, 0o441, 0o402, 0o401, 0o606, 0o777] {
         let (_dir, path) = keyring_file(mode);
         let err = KeyRing::load(&path).expect_err(&format!("mode {mode:o} must be refused"));
-        assert!(err.to_string().contains("at most 0440"), "{mode:o}: {err}");
+        assert!(
+            err.to_string().contains("no \"other\" bit"),
+            "{mode:o}: {err}"
+        );
     }
 }
 
@@ -36,7 +37,7 @@ fn any_mode_bit_outside_0440_is_refused() {
 fn the_permitted_modes_are_accepted() {
     // Pins the property that stops someone forcing the broker back onto root: a Kubernetes Secret volume is always
     // root-owned, so group read (via `fsGroup`) is the only way a non-root container can read this file at all.
-    for mode in [0o400, 0o440] {
+    for mode in [0o400, 0o440, 0o600, 0o640, 0o660] {
         let (_dir, path) = keyring_file(mode);
         KeyRing::load(&path).unwrap_or_else(|e| panic!("mode {mode:o} must be accepted: {e}"));
     }
