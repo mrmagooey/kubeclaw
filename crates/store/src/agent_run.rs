@@ -84,12 +84,14 @@ impl From<&crate::attachment_handle::AttachmentSummary> for RunAttachment {
     }
 }
 
-/// Who started a run (G10): the parent model's tool call, or a capability through the gateway.
+/// Who started a run (G10): the parent model's tool call, a capability through the gateway, or a user through the external
+/// agent-run API (`api`, `started_via` NULL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartedBy {
     #[default]
     Model,
     Capability,
+    Api,
 }
 
 impl StartedBy {
@@ -97,6 +99,7 @@ impl StartedBy {
         match self {
             StartedBy::Model => "model",
             StartedBy::Capability => "capability",
+            StartedBy::Api => "api",
         }
     }
 }
@@ -177,7 +180,7 @@ pub struct RunRow {
     pub chain_depth: i32,
     /// `[{handle, sha256, mime, size, name}]` (A7).
     pub attachments: Value,
-    /// `model` or `capability` (G10).
+    /// `model`, `capability` or `api` (G10, agent-run API).
     pub started_by: String,
     /// `capability:<name>` when a capability started the run.
     pub started_via: Option<String>,
@@ -821,6 +824,105 @@ pub async fn list_page(
     .bind(after_id)
     .bind(limit)
     .fetch_all(pool)
+    .await?)
+}
+
+/// The system channel instance of the external agent-run API (`registry::API_CHANNEL_INSTANCE`).
+const API_INSTANCE: &str = crate::registry::API_CHANNEL_INSTANCE;
+
+/// What an API run id is for one principal ([`api_run_state`]).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // the spec's shape; a short-lived value
+pub enum ApiRunState {
+    /// No run of this principal's API has the id and no task burned it: a start may use it.
+    Free,
+    /// The principal's own API run.
+    Existing(RunRow),
+    /// The run row is gone (erased) but its task `agent:<id>` remains, and task keys are unique forever: the id may not be reused.
+    Burned,
+}
+
+/// The state of API run `id` for `principal`: their row on `kubeclaw-api` is `Existing`; else a task with `source = 'agent'` and
+/// `external_key = agent:<id>` means `Burned`; else `Free`. Another principal's row is not visible here (a row of theirs reads as
+/// `Burned` through the task key only when their run row is gone, never as `Existing`).
+pub async fn api_run_state(pool: &PgPool, id: Uuid, principal: Uuid) -> anyhow::Result<ApiRunState> {
+    if let Some(row) = sqlx::query_as::<_, RunRow>(&format!(
+        "SELECT {COLUMNS} FROM agent_run WHERE id = $1 AND channel_instance_id = $2 AND principal = $3"
+    ))
+    .bind(id)
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(ApiRunState::Existing(row));
+    }
+    let burned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE source = 'agent' AND external_key = $1)")
+        .bind(crate::task::external_key(&crate::task::agent_external_id(id)))
+        .fetch_one(pool)
+        .await?;
+    Ok(if burned { ApiRunState::Burned } else { ApiRunState::Free })
+}
+
+/// An API run with its task's deadline.
+#[derive(Debug, Clone)]
+pub struct ApiRun {
+    pub row: RunRow,
+    /// `task.deadline_at` of the run's task; `None` when the run has no task.
+    pub deadline_at: Option<DateTime<Utc>>,
+}
+
+/// The principal's API run `id` (a run of another principal, of another channel, or none is `None`), with the task's deadline.
+pub async fn get_api_run(pool: &PgPool, id: Uuid, principal: Uuid) -> anyhow::Result<Option<ApiRun>> {
+    let q = format!(
+        "SELECT {}, t.deadline_at AS api_deadline_at FROM agent_run r LEFT JOIN task t ON t.id = r.task_id \
+         WHERE r.id = $1 AND r.channel_instance_id = $2 AND r.principal = $3",
+        prefixed("r")
+    );
+    let Some(row) = sqlx::query(&q).bind(id).bind(API_INSTANCE).bind(principal).fetch_optional(pool).await? else {
+        return Ok(None);
+    };
+    let deadline_at: Option<DateTime<Utc>> = row.try_get("api_deadline_at")?;
+    Ok(Some(ApiRun { row: <RunRow as sqlx::FromRow<sqlx::postgres::PgRow>>::from_row(&row)?, deadline_at }))
+}
+
+/// One keyset page of the principal's API runs, newest first (as [`list_page`]); only `kubeclaw-api` rows of `principal`.
+pub async fn list_api_runs(
+    pool: &PgPool,
+    principal: Uuid,
+    status: Option<RunStatus>,
+    profile: Option<&str>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<RunRow>> {
+    let (after_ts, after_id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM agent_run \
+         WHERE channel_instance_id = $1 AND principal = $2 \
+           AND ($3::text IS NULL OR status = $3) \
+           AND ($4::text IS NULL OR profile = $4) \
+           AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+         ORDER BY created_at DESC, id DESC LIMIT $7"
+    ))
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .bind(status.map(RunStatus::as_str))
+    .bind(profile)
+    .bind(after_ts)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
+pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM agent_run WHERE channel_instance_id = $1 AND principal = $2 AND status IN ('pending', 'running', 'waiting')",
+    )
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .fetch_one(pool)
     .await?)
 }
 
