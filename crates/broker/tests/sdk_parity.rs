@@ -65,13 +65,13 @@ fn the_broker_and_the_sdk_share_one_verifying_key_ring_type() {
 fn an_identity_token_minted_by_the_broker_verifies_in_the_sdk_with_every_claim() {
     let ring = KeyRing::generate("k1");
     let claims = principal_claims_with(|c| {
-c.channel_verified = Some(true);
-c.channel_trust = Some("verified".into());
-c.username = Some("alice".into());
-c.email = Some(None);
-c.groups = Some(vec![sdk::GroupClaim::new("ops", "local")]);
-c.conversation_kind = Some("group".into());
-});
+        c.channel_verified = Some(true);
+        c.channel_trust = Some("verified".into());
+        c.username = Some("alice".into());
+        c.email = Some(None);
+        c.groups = Some(vec![sdk::GroupClaim::new("ops", "local")]);
+        c.conversation_kind = Some("group".into());
+    });
     let token = ring
         .mint_identity_with("p", "ci", "cr", AUD, &claims, TTL)
         .unwrap();

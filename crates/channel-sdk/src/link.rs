@@ -419,10 +419,9 @@ impl ChannelLink {
             yield frames::register(register);
             // Hold the outbox until the coordinator has answered (so a refused session consumes nothing); an old coordinator
             // that sends no first frame is given the grace period.
-            match tokio::time::timeout(FIRST_FRAME_GRACE, ready_rx).await {
+            if let Ok(Err(_)) = tokio::time::timeout(FIRST_FRAME_GRACE, ready_rx).await {
                 // The session ended without a frame (refused, dropped): nothing is pulled from the outbox.
-                Ok(Err(_)) => return,
-                _ => {}
+                return;
             }
             let mut rx = outbox.lock().await;
             while let Some(m) = rx.recv().await {
