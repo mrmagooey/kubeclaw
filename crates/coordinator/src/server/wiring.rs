@@ -96,49 +96,15 @@ pub fn bare_broker_base_url(config: &CoordinatorConfig) -> String {
         .to_string()
 }
 
-/// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
-/// listener binds. Binds nothing.
-pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
-    let Base {
-        params,
-        pool,
-        readiness,
-        singleton,
-        catalog,
-        keyring,
-        egress_profiles,
-    } = base;
-    let StartupParams {
-        config,
-        listener_tls,
-        capability_roots,
-        context_window_tokens,
-        max_output_tokens,
-        thinking_budget,
-        large_attachment_max_bytes,
-        default_system_prompt,
-    } = params;
-    let Externals {
-        jobs,
-        token_reviewer,
-        llm,
-    } = externals;
-    let broker_bare_base_url = bare_broker_base_url(&config);
+/// The connection registry, the outbound sink and the policy engine, with the registry's redelivery hook, acks flags and
+/// resend worker wired (sub-phase: registry and policy).
+struct RegistryParts {
+    registry: Arc<ConnectionRegistry>,
+    sink: Arc<RegistryOutboundSink>,
+    policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
+}
 
-    // The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6): the system channel type and the `kubeclaw-api`
-    // instance that anchor every API run are created if absent, after the migrations (the pool is migrated) and before any listener or
-    // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
-    if config.agent_run_api {
-        let ensured = kubeclaw_store::registry::ensure_api_channel(&pool)
-            .await
-            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
-        tracing::info!(
-            manifest_created = ensured.manifest_created,
-            instance_created = ensured.instance_created,
-            "agent runs API enabled; system channel ensured"
-        );
-    }
-
+async fn build_registry_parts(pool: PgPool) -> anyhow::Result<RegistryParts> {
     let registry = Arc::new(ConnectionRegistry::new());
 
     // Fix A (final review round): wires `ConnectionRegistry`'s redelivery
@@ -187,38 +153,19 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
 
     let policy: Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync> =
         Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone()));
+    Ok(RegistryParts { registry, sink, policy })
+}
 
-    // Kept by name: its activity hub is set once the turn control exists (below).
-    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
-    let mut builtins: Vec<Arc<dyn crate::turn::tools::BuiltinTool>> = vec![
-        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
-        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
-        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
-        Arc::new(ListTasksBuiltin::new(pool.clone())),
-        cancel_task_tool.clone(),
-        Arc::new(JoinTasksBuiltin::new(pool.clone())),
-        Arc::new(ReadMessageBuiltin::new(
-            pool.clone(),
-            policy.clone(),
-            context_window_tokens,
-        )),
-        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
-        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
-        Arc::new(crate::identity_link::LinkDeviceBuiltin::new(
-            pool.clone(),
-            policy.clone(),
-        )),
-    ];
+/// The channel and admin credential verifiers (sub-phase: verifiers).
+struct VerifierSet {
+    oidc: Option<Arc<crate::OidcVerifier>>,
+    matrix: Option<Arc<MatrixVerifier>>,
+    signed_webhook: Option<Arc<crate::SignedWebhookVerifier>>,
+    channel_verifiers: crate::admin::ChannelVerifiers,
+    oidc_authenticator: Option<Arc<dyn crate::auth::Authenticator>>,
+}
 
-    let capabilities: Arc<dyn CapabilityClient> = Arc::new(
-        HttpMcpClient::with_extra_roots(
-            crate::capability::CAPABILITY_CALL_TIMEOUT,
-            capability_roots,
-        )
-        // The broker base the gateway's `UpstreamClient` uses; an upstream capability is reached through it.
-        .with_broker(broker_bare_base_url.clone(), keyring.clone()),
-    );
-
+fn build_verifiers(config: &CoordinatorConfig, keyring: &KeyRing, pool: &PgPool) -> VerifierSet {
     // `oidc_issuer`/`oidc_audience`/`broker_oidc_jwks_url` are optional as a
     // group (`CoordinatorConfig::from_env`'s doc comment) -- a deployment
     // with no OIDC IdP configured wires no verifier at all, and any channel
@@ -314,6 +261,25 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
                 pool.clone(),
             )) as Arc<dyn crate::auth::Authenticator>
         });
+    VerifierSet { oidc, matrix, signed_webhook, channel_verifiers, oidc_authenticator }
+}
+
+/// The process-wide turn state: live turns, pending attachments, the large-read bound, the output rules, the turn control and the
+/// capability health (sub-phase: turn control).
+struct ControlParts {
+    live_turns: Arc<crate::turn::live::LiveTurns>,
+    pending_attachments: Arc<crate::turn::live::PendingAttachments>,
+    large_reads: Arc<tokio::sync::Semaphore>,
+    output_rules: Arc<crate::output_rules::OutputRules>,
+    turn_control: Arc<crate::turn::control::TurnControl>,
+    health: crate::capability::health::CapabilityHealth,
+}
+
+async fn build_control_parts(
+    pool: &PgPool,
+    config: &CoordinatorConfig,
+    cancel_task_tool: &CancelTaskBuiltin,
+) -> anyhow::Result<ControlParts> {
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(crate::turn::live::LiveTurns::default());
     // C17: shared the same way, between the turn loop (registers) and the gateway (serves).
@@ -326,11 +292,11 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     // G5a: one registry per process for per-conversation ordering, cancellation and the turn
     // deadline; shared with the channel service (via `deps`) and the admin surface.
     // Tool output rules: the first snapshot is built BEFORE any listener opens (an unreadable table fails startup).
-    let output_rules = crate::output_rules::OutputRules::load(&pool, config.tool_output_scan_budget)
+    let output_rules = crate::output_rules::OutputRules::load(pool, config.tool_output_scan_budget)
         .await
         .context("loading tool output rules")?;
     let turn_control = Arc::new(
-        crate::turn::control::TurnControl::from_config(&config).with_output_rules(output_rules.clone()),
+        crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()),
     );
     crate::turn::metrics::set_control(&turn_control);
     cancel_task_tool.set_activity(turn_control.activity().clone());
@@ -340,6 +306,24 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     let health = crate::capability::health::CapabilityHealth::load(pool.clone())
         .await
         .context("loading capability health")?;
+    Ok(ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health })
+}
+
+/// The secret backend, the service boundary policy and the user service tools (sub-phase: secrets and services).
+struct SecretsParts {
+    secrets_cfg: Arc<crate::secrets::SecretsConfig>,
+    secret_writer: Arc<dyn crate::secrets::writer::SecretWriter>,
+    service_ctx: Arc<crate::secrets::resolve::ServiceContext>,
+}
+
+fn build_secrets(
+    pool: &PgPool,
+    policy: &Arc<dyn kubeclaw_policy::PolicyEngine + Send + Sync>,
+    catalog: &Catalog,
+    keyring: &KeyRing,
+    broker_bare_base_url: &str,
+    builtins: &mut Vec<Arc<dyn crate::turn::tools::BuiltinTool>>,
+) -> anyhow::Result<SecretsParts> {
     // Secret backends: the broker's internal write endpoint is the ONLY way this process stores a secret value; the coordinator
     // never reads one. A malformed `KUBECLAW_SECRET_BACKEND` / `KUBECLAW_BROKER_INTERNAL_URL` aborts startup.
     let secrets_cfg = Arc::new(
@@ -383,7 +367,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
     let service_ctx = Arc::new(crate::secrets::resolve::ServiceContext {
         catalog: Arc::new(catalog.clone()),
         policy: service_policy.clone(),
-        broker_base_url: broker_bare_base_url.clone(),
+        broker_base_url: broker_bare_base_url.to_string(),
     });
     // Spec 5.4: the user service tools. Offered only in DIRECT turns; without the boundary policy (`service_policy` None) `service_add`
     // refuses in every mode, grants or not (P10).
@@ -420,6 +404,11 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
             user_services_ctx.clone(),
         ),
     ));
+    Ok(SecretsParts { secrets_cfg, secret_writer, service_ctx })
+}
+
+/// Spawns the service, hook and parked-approval notice workers, in that order.
+fn spawn_notice_workers(pool: &PgPool, sink: &Arc<RegistryOutboundSink>, config: &CoordinatorConfig) {
     // Spec 5.6: approve / reject notices to the service's origin conversation (deferred while the adapter is offline, dropped after 24 h).
     let _service_notice_worker = crate::secrets::notice::spawn_service_notice_worker(
         pool.clone(),
@@ -443,6 +432,91 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
             crate::parked_notice::TICK,
         )
     });
+}
+
+/// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
+/// listener binds. Binds nothing.
+pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
+    let Base {
+        params,
+        pool,
+        readiness,
+        singleton,
+        catalog,
+        keyring,
+        egress_profiles,
+    } = base;
+    let StartupParams {
+        config,
+        listener_tls,
+        capability_roots,
+        context_window_tokens,
+        max_output_tokens,
+        thinking_budget,
+        large_attachment_max_bytes,
+        default_system_prompt,
+    } = params;
+    let Externals {
+        jobs,
+        token_reviewer,
+        llm,
+    } = externals;
+    let broker_bare_base_url = bare_broker_base_url(&config);
+
+    // The external agent-run API (docs/specs/2026-12-02-v2-agent-run-api.md section 6): the system channel type and the `kubeclaw-api`
+    // instance that anchor every API run are created if absent, after the migrations (the pool is migrated) and before any listener or
+    // worker starts. Never an overwrite; an error (for example another type under the instance's id) aborts startup, failing closed.
+    if config.agent_run_api {
+        let ensured = kubeclaw_store::registry::ensure_api_channel(&pool)
+            .await
+            .context("ensuring the agent runs API channel (KUBECLAW_AGENT_RUN_API=true)")?;
+        tracing::info!(
+            manifest_created = ensured.manifest_created,
+            instance_created = ensured.instance_created,
+            "agent runs API enabled; system channel ensured"
+        );
+    }
+
+    let RegistryParts { registry, sink, policy } = build_registry_parts(pool.clone()).await?;
+
+    // Kept by name: its activity hub is set once the turn control exists (below).
+    let cancel_task_tool = Arc::new(CancelTaskBuiltin::new(pool.clone()));
+    let mut builtins: Vec<Arc<dyn crate::turn::tools::BuiltinTool>> = vec![
+        Arc::new(ScheduleTurnBuiltin::new(pool.clone())),
+        Arc::new(ListSchedulesBuiltin::new(pool.clone())),
+        Arc::new(CancelScheduleBuiltin::new(pool.clone())),
+        Arc::new(ListTasksBuiltin::new(pool.clone())),
+        cancel_task_tool.clone(),
+        Arc::new(JoinTasksBuiltin::new(pool.clone())),
+        Arc::new(ReadMessageBuiltin::new(
+            pool.clone(),
+            policy.clone(),
+            context_window_tokens,
+        )),
+        Arc::new(ReadAttachmentBuiltin::new(pool.clone())),
+        Arc::new(ListAttachmentsBuiltin::new(pool.clone())),
+        Arc::new(crate::identity_link::LinkDeviceBuiltin::new(
+            pool.clone(),
+            policy.clone(),
+        )),
+    ];
+
+    let capabilities: Arc<dyn CapabilityClient> = Arc::new(
+        HttpMcpClient::with_extra_roots(
+            crate::capability::CAPABILITY_CALL_TIMEOUT,
+            capability_roots,
+        )
+        // The broker base the gateway's `UpstreamClient` uses; an upstream capability is reached through it.
+        .with_broker(broker_bare_base_url.clone(), keyring.clone()),
+    );
+
+    let VerifierSet { oidc, matrix, signed_webhook, channel_verifiers, oidc_authenticator } =
+        build_verifiers(&config, &keyring, &pool);
+    let ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health } =
+        build_control_parts(&pool, &config, &cancel_task_tool).await?;
+    let SecretsParts { secrets_cfg, secret_writer, service_ctx } =
+        build_secrets(&pool, &policy, &catalog, &keyring, &broker_bare_base_url, &mut builtins)?;
+    spawn_notice_workers(&pool, &sink, &config);
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let jobs_for_admin = jobs.clone();
     let usage = Arc::new(crate::usage::UsageSettings::new(

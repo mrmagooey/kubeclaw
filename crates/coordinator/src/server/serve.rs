@@ -80,30 +80,11 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let bound = bound.map(Arc::new);
     let config = &wiring.config;
-    let pool = &wiring.pool;
     let turn_control = &wiring.turn_control;
     let listener_tls = &wiring.listener_tls;
     let deps = &wiring.deps;
     let secret_writer = &wiring.secret_writer;
-    // Bound inline: a bind failure aborts startup rather than leaving a
-    // coordinator running with no gateway.
-    let gateway_bind = config.gateway_bind;
-    let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
-        .await
-        .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
-    publish(&bound, |b| b.gateway = gateway_listener.local_addr().ok());
-    // Opt-in (`KUBECLAW_METRICS_BIND`), bound inline for the same reason: a configured listener that cannot bind is fatal.
-    let metrics_listener = match config.metrics_bind {
-        Some(bind) => Some(
-            tokio::net::TcpListener::bind(bind)
-                .await
-                .with_context(|| format!("binding metrics listener on {bind}"))?,
-        ),
-        None => None,
-    };
-    if let Some(l) = &metrics_listener {
-        publish(&bound, |b| b.metrics = l.local_addr().ok());
-    }
+    let Listeners { gateway: gateway_listener, metrics: metrics_listener } = bind_listeners(config, &bound).await?;
     // Graceful shutdown (the signal handler is installed by the binary's `run_server`): stop accepting on
     // every listener and let in-flight HTTP exchanges finish, bounded by
     // `drain_deadline()` (see the end of `serve`). gRPC sessions and
@@ -240,24 +221,7 @@ pub async fn serve(
     // would burn the whole drain deadline on every rollout. The server stops
     // accepting (GOAWAY) at once; sessions get `GRPC_SESSION_GRACE` to wind
     // down and are then severed (adapters reconnect, as after any restart).
-    // Standard gRPC health service (grpc.health.v1) for the kubelet's grpc probe: SERVING from
-    // here on, since every dependency the listener needs was initialised above.
-    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
-    health_reporter
-        .set_serving::<ChannelServiceServer<ChannelServiceImpl>>()
-        .await;
-    let mut grpc_builder = Server::builder();
-    if let Some(t) = &listener_tls {
-        grpc_builder = grpc_builder
-            .tls_config(t.grpc.clone())
-            .context("configuring gRPC listener TLS")?;
-    }
-    let grpc_router = grpc_builder
-        .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
-        .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
-        .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
-        .add_service(health_service)
-        .add_service(crate::channel::channel_server(service));
+    let router = grpc_router(listener_tls.as_ref(), service).await?;
     let grpc_signal = shutdown.clone().wait();
     // Production (`bound` None) binds inside tonic exactly as before. When a test asks for the bound addresses, the same
     // bind is made here (tokio bind, then tonic's `TcpIncoming::from_listener` with the nodelay default and the keepalive above),
@@ -266,7 +230,7 @@ pub async fn serve(
     let grpc: std::pin::Pin<
         Box<dyn std::future::Future<Output = Result<(), tonic::transport::Error>> + Send>,
     > = match &bound {
-        None => Box::pin(grpc_router.serve_with_shutdown(config.grpc_bind, grpc_signal)),
+        None => Box::pin(router.serve_with_shutdown(config.grpc_bind, grpc_signal)),
         Some(_) => {
             let listener = tokio::net::TcpListener::bind(config.grpc_bind)
                 .await
@@ -278,7 +242,7 @@ pub async fn serve(
                 Some(GRPC_TCP_KEEPALIVE),
             )
             .map_err(|e| anyhow::anyhow!("binding the gRPC listener on {}: {e}", config.grpc_bind))?;
-            Box::pin(grpc_router.serve_with_incoming_shutdown(incoming, grpc_signal))
+            Box::pin(router.serve_with_incoming_shutdown(incoming, grpc_signal))
         }
     };
     match kubeclaw_broker::shutdown::with_deadline(grpc, shutdown.clone(), GRPC_SESSION_GRACE).await
@@ -289,6 +253,86 @@ pub async fn serve(
             "gRPC sessions still open after the grace period; severing them"
         ),
     }
+    shutdown_sequence(&mut wiring, shutdown, (admin_task, blob_task, gateway_task), background_for_shutdown, turn_lease_loop).await;
+    Ok(())
+}
+
+/// The gRPC server: the health service (grpc.health.v1) and the `ChannelService`, with the listener TLS and keepalives.
+async fn grpc_router(
+    listener_tls: Option<&crate::net::ListenerTls>,
+    service: ChannelServiceImpl,
+) -> anyhow::Result<tonic::transport::server::Router> {
+    // Standard gRPC health service (grpc.health.v1) for the kubelet's grpc probe: SERVING from
+    // here on, since every dependency the listener needs was initialised above.
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<ChannelServiceServer<ChannelServiceImpl>>()
+        .await;
+    let mut grpc_builder = Server::builder();
+    if let Some(t) = listener_tls {
+        grpc_builder = grpc_builder
+            .tls_config(t.grpc.clone())
+            .context("configuring gRPC listener TLS")?;
+    }
+    Ok(grpc_builder
+        .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+        .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+        .tcp_keepalive(Some(GRPC_TCP_KEEPALIVE))
+        .add_service(health_service)
+        .add_service(crate::channel::channel_server(service)))
+}
+
+/// The early-bound listeners (gateway, metrics), returned by [`bind_listeners`].
+struct Listeners {
+    gateway: tokio::net::TcpListener,
+    metrics: Option<tokio::net::TcpListener>,
+}
+
+/// Binds the gateway listener and, when configured, the metrics listener, publishing each address to `bound`.
+async fn bind_listeners(
+    config: &crate::CoordinatorConfig,
+    bound: &Option<Arc<watch::Sender<BoundAddrs>>>,
+) -> anyhow::Result<Listeners> {
+    // Bound inline: a bind failure aborts startup rather than leaving a
+    // coordinator running with no gateway.
+    let gateway_bind = config.gateway_bind;
+    let gateway_listener = tokio::net::TcpListener::bind(gateway_bind)
+        .await
+        .with_context(|| format!("binding workload gateway listener on {gateway_bind}"))?;
+    publish(bound, |b| b.gateway = gateway_listener.local_addr().ok());
+    // Opt-in (`KUBECLAW_METRICS_BIND`), bound inline for the same reason: a configured listener that cannot bind is fatal.
+    let metrics_listener = match config.metrics_bind {
+        Some(bind) => Some(
+            tokio::net::TcpListener::bind(bind)
+                .await
+                .with_context(|| format!("binding metrics listener on {bind}"))?,
+        ),
+        None => None,
+    };
+    if let Some(l) = &metrics_listener {
+        publish(bound, |b| b.metrics = l.local_addr().ok());
+    }
+    Ok(Listeners { gateway: gateway_listener, metrics: metrics_listener })
+}
+
+/// The end of [`serve`], run once the shutdown signal has fired and the gRPC server has returned (an early error return of `serve`
+/// skips it). In order: the admin, blob and gateway HTTP listeners drain, bounded by the drain deadline; the background subagent
+/// runs stop; the `turn_lease` loop is awaited and this process's turn leases are released; last, the singleton lock is released,
+/// so a successor claims this process's rows only after nothing here writes any more.
+async fn shutdown_sequence(
+    wiring: &mut Wiring,
+    shutdown: Shutdown,
+    http_tasks: (
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ),
+    background_for_shutdown: Arc<crate::task::background::BackgroundJobs>,
+    turn_lease_loop: tokio::task::JoinHandle<()>,
+) {
+    let (admin_task, blob_task, gateway_task) = http_tasks;
+    let pool = &wiring.pool;
+    let deps = &wiring.deps;
     // The HTTP listeners (admin, blob, gateway) drain their in-flight
     // requests. Nothing here waits for TURNS: a running turn (channel-driven or a detached
     // scheduled one) is cut at process exit with NO OutboundEnd, queued inbound messages were already
@@ -335,7 +379,6 @@ pub async fn serve(
         lock.release().await;
         tracing::info!("released the singleton lock");
     }
-    Ok(())
 }
 
 /// Serves the admin REST API (architecture §8) on its own bind address --

@@ -4301,6 +4301,105 @@ fn follow_up_depth(max_stored: Option<i32>) -> u32 {
     u32::try_from(max_stored.unwrap_or(0)).unwrap_or(0).saturating_add(1).min(MAX_CHAIN_DEPTH)
 }
 
+/// The depth of this turn in a follow-up chain (0 for inbound and scheduled turns).
+async fn follow_up_chain_depth(deps: &TurnDeps, ctx: &TurnContext, injections: &[TaskInjection], resume: Option<&resume::ResumeEntry>) -> u32 {
+    // D1: a follow-up is one level deeper than the deepest task it delivers (any source, single or group); inbound and scheduled
+    // turns are 0. Computed BEFORE the turn goes live so every task or run it creates is stamped with it. A failed read refuses
+    // nothing here but counts as the deepest possible, so a chain cannot grow through a database error.
+    // A continued follow-up's tasks come from its resume record (its injections were committed before the restart).
+    let chain_ids: Vec<kubeclaw_store::task::TaskId> = if injections.is_empty() {
+        resume
+            .iter()
+            .flat_map(|r| r.record.task_ids.iter().map(|id| kubeclaw_store::task::TaskId(*id)))
+            .collect()
+    } else {
+        injections.iter().map(|i| i.task_id).collect()
+    };
+    if chain_ids.is_empty() {
+        0
+    } else {
+        match kubeclaw_store::task::max_chain_depth(&deps.pool, &chain_ids).await {
+            Ok(max) => follow_up_depth(max),
+            Err(error) => {
+                tracing::error!(?error, turn_id = %ctx.turn_id.0, "reading the chain depth of a follow-up's tasks failed; counting it as the deepest");
+                MAX_CHAIN_DEPTH
+            }
+        }
+    }
+}
+
+/// Sends the terminal message of the ending (the End, the generic error or the interrupt's End). Returns the route outcome and
+/// whether a completed turn's End was left for the next process's resume (`drain_left`).
+async fn send_ending(deps: &TurnDeps, ctx: &TurnContext, ending: Ending, trail: &TurnTrail) -> (anyhow::Result<RouteOutcome>, bool) {
+    let mut drain_left = false;
+    let outcome = match ending {
+        Ending::Finished(Ok(out)) => {
+            // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
+            // keep the platform's classification of what failed (spec 4.4, 4.12).
+            if out.routed {
+                // A resumed turn whose End the previous process already routed: nothing is sent again (the stored End of an `acks`
+                // instance is resent by the outbox worker); the row ends `completed` below.
+                tracing::info!(turn_id = %ctx.turn_id.0, "turn resume: the End was already routed; not sending it again");
+                Ok(RouteOutcome::Deduped)
+            } else {
+                let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
+                let sent = deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await;
+                // Spec 3 (runtime safety): a completed turn whose End is only in this draining process's memory is left for the next
+                // process's resume to resend (TR state 2): no `end_routed_at`, and the row stays `running` below.
+                drain_left = matches!(sent, Ok(RouteOutcome::Buffered)) && drain_end_left(deps, ctx).await;
+                // Turn resume 10.2: records that the End reached the End path (delivered, or stored / buffered for the adapter), so a
+                // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
+                if !drain_left && matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
+                    if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
+                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
+                            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
+                        }
+                    }
+                }
+                sent
+            }
+        }
+        Ending::Finished(Err(e)) => {
+            // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
+            // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
+            tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
+            let wire = wire_error_text(&e);
+            deps.outbound
+                .send_end(
+                    &ctx.turn_id.0,
+                    "",
+                    Some(wire),
+                    OutboundRich { tool_failures: trail.failures(), ..Default::default() },
+                )
+                .await
+        }
+        Ending::Interrupted(why) => end_interrupted(deps, ctx, why, trail).await,
+    };
+    (outcome, drain_left)
+}
+
+/// Step 10 of a turn: `on_turn_post`, then the buffered notices.
+async fn run_turn_post(deps: &TurnDeps, ctx: &TurnContext, end_outcome: &'static str, post_text: Option<String>, post_reply: Option<String>, trail: &TurnTrail) {
+    // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
+    // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below
+    // (docs/specs/2026-10-30-v2-hook-notices.md 4.5). This runs on EVERY ending path (completed, errored, cancelled, timed out,
+    // guard-refused, reply denied or replaced), so each of them delivers its notices.
+    match hooks::run_turn_post_hooks(
+        deps,
+        ctx,
+        hooks::turn_post_args(ctx.kind, end_outcome),
+        post_text,
+        post_reply,
+        Some(trail.metadata()),
+    )
+    .await
+    {
+        Ok(records) => trail.add_notices(hooks::notices_from(&records, hooks::HookKind::OnTurnPost), notice::POST_POS),
+        Err(e) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed"),
+    }
+    notice::enqueue_buffered(deps, ctx, &trail.notices).await;
+}
+
 async fn run_turn_inner(
     deps: &TurnDeps,
     ctx: TurnContext,
@@ -4327,36 +4426,13 @@ async fn run_turn_inner(
         turn_id = %ctx.turn_id.0, instance_id = %ctx.channel_instance, principal_id = %ctx.principal.0,
         "turn started"
     );
+    let depth = follow_up_chain_depth(deps, &ctx, &injections, resume.as_ref()).await;
     // Spec §4.7: the turn is LIVE from here until `on_turn_post` returns
     // (the guard drops at function end -- every exit path, incl. panic).
     // A duplicate id (a bug upstream) is REFUSED: the gateway's liveness check is
     // keyed by turn id alone, so a second run under the same id would pass it and
     // spend the first turn's budget. No LLM/tool/hook work, no tokens minted; the
     // channel still gets its terminal message, with the fixed generic error.
-    // D1: a follow-up is one level deeper than the deepest task it delivers (any source, single or group); inbound and scheduled
-    // turns are 0. Computed BEFORE the turn goes live so every task or run it creates is stamped with it. A failed read refuses
-    // nothing here but counts as the deepest possible, so a chain cannot grow through a database error.
-    // A continued follow-up's tasks come from its resume record (its injections were committed before the restart).
-    let chain_ids: Vec<kubeclaw_store::task::TaskId> = if injections.is_empty() {
-        resume
-            .iter()
-            .flat_map(|r| r.record.task_ids.iter().map(|id| kubeclaw_store::task::TaskId(*id)))
-            .collect()
-    } else {
-        injections.iter().map(|i| i.task_id).collect()
-    };
-    let depth = if chain_ids.is_empty() {
-        0
-    } else {
-        let ids = chain_ids;
-        match kubeclaw_store::task::max_chain_depth(&deps.pool, &ids).await {
-            Ok(max) => follow_up_depth(max),
-            Err(error) => {
-                tracing::error!(?error, turn_id = %ctx.turn_id.0, "reading the chain depth of a follow-up's tasks failed; counting it as the deepest");
-                MAX_CHAIN_DEPTH
-            }
-        }
-    };
     let _live = match deps.live_turns.register(&ctx.turn_id.0, ctx.principal, depth, deps.turn_control.tool_concurrency()) {
         Ok(g) => g,
         Err(_) => {
@@ -4505,50 +4581,7 @@ async fn run_turn_inner(
     if let Some(p) = trail.take_presence() {
         p.finish().await;
     }
-    let mut drain_left = false;
-    let outcome = match ending {
-        Ending::Finished(Ok(out)) => {
-            // Attached here, not inside `TurnOutput`: a covered turn's Replaced / Withheld verdicts drop staged rich content but
-            // keep the platform's classification of what failed (spec 4.4, 4.12).
-            if out.routed {
-                // A resumed turn whose End the previous process already routed: nothing is sent again (the stored End of an `acks`
-                // instance is resent by the outbox worker); the row ends `completed` below.
-                tracing::info!(turn_id = %ctx.turn_id.0, "turn resume: the End was already routed; not sending it again");
-                Ok(RouteOutcome::Deduped)
-            } else {
-                let rich = OutboundRich { tool_failures: trail.failures(), ..out.rich };
-                let sent = deps.outbound.send_end(&ctx.turn_id.0, &out.text, None, rich).await;
-                // Spec 3 (runtime safety): a completed turn whose End is only in this draining process's memory is left for the next
-                // process's resume to resend (TR state 2): no `end_routed_at`, and the row stays `running` below.
-                drain_left = matches!(sent, Ok(RouteOutcome::Buffered)) && drain_end_left(deps, &ctx).await;
-                // Turn resume 10.2: records that the End reached the End path (delivered, or stored / buffered for the adapter), so a
-                // crash before the row's end write below is not followed, on resume, by a second End. Best effort, only logged.
-                if !drain_left && matches!(sent, Ok(RouteOutcome::Delivered | RouteOutcome::Buffered)) {
-                    if let Ok(id) = ctx.turn_id.0.parse::<uuid::Uuid>() {
-                        if let Err(e) = kubeclaw_store::turn::set_end_routed(&deps.pool, id).await {
-                            tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "recording end_routed_at of a live End failed");
-                        }
-                    }
-                }
-                sent
-            }
-        }
-        Ending::Finished(Err(e)) => {
-            // Never relay `e`'s text to the channel (unchanged rule): full detail to the log,
-            // a fixed generic message on the wire, chosen by the pure `wire_error_text`.
-            tracing::error!(error = %e, reason = refusal_reason(&e), turn_id = %ctx.turn_id.0, "run_turn_body failed");
-            let wire = wire_error_text(&e);
-            deps.outbound
-                .send_end(
-                    &ctx.turn_id.0,
-                    "",
-                    Some(wire),
-                    OutboundRich { tool_failures: trail.failures(), ..Default::default() },
-                )
-                .await
-        }
-        Ending::Interrupted(why) => end_interrupted(deps, &ctx, why, &trail).await,
-    };
+    let (outcome, drain_left) = send_ending(deps, &ctx, ending, &trail).await;
     // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
     // never changes what was sent: a database error is only logged.
     // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process.
@@ -4558,24 +4591,7 @@ async fn run_turn_inner(
         row_guard.end(row_reason).await;
     }
 
-    // Step 10: on_turn_post, after send_end, never before. Its result cannot change what the turn reported; the only thing read from
-    // it is an optional `_meta["kubeclaw/notice"]`, which is buffered with the tool-result notices and queued for the user below
-    // (docs/specs/2026-10-30-v2-hook-notices.md 4.5). This runs on EVERY ending path (completed, errored, cancelled, timed out,
-    // guard-refused, reply denied or replaced), so each of them delivers its notices.
-    match hooks::run_turn_post_hooks(
-        deps,
-        &ctx,
-        hooks::turn_post_args(ctx.kind, end_outcome),
-        post_text,
-        post_reply,
-        Some(trail.metadata()),
-    )
-    .await
-    {
-        Ok(records) => trail.add_notices(hooks::notices_from(&records, hooks::HookKind::OnTurnPost), notice::POST_POS),
-        Err(e) => tracing::warn!(error = %e, turn_id = %ctx.turn_id.0, "on_turn_post hook failed"),
-    }
-    notice::enqueue_buffered(deps, &ctx, &trail.notices).await;
+    run_turn_post(deps, &ctx, end_outcome, post_text, post_reply, &trail).await;
 
     outcome
 }

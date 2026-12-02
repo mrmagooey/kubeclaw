@@ -15,7 +15,7 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
-        448,
+        449,
         "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
     );
     assert_table_row(
@@ -61,4 +61,22 @@ fn the_trust_statements_of_r2_stay_worded_as_they_are() {
             "Ordinary chat-turn policy audit rows carry neither a run id nor a turn id and keep their rationale until a principal erase or `KUBECLAW_RETENTION_AUDIT_DAYS`",
         ],
     );
+}
+
+#[test]
+fn project_state_records_risk_449_and_the_r3a_status_row_and_the_changelog_entry() {
+    // The R3a (structure) risk: the EXEMPT ceiling of the function-length ratchet. The highest-risk pin above moved to 449 with it.
+    assert_risk_exists(449);
+    let raw = read_raw("docs/PROJECT-STATE.md");
+    assert_table_row(
+        "docs/PROJECT-STATE.md",
+        &raw,
+        "| **Structure (goal-review remediation R3a)** |",
+    );
+    assert_table_row("docs/PROJECT-STATE.md", &raw, "| **God-module split** |");
+    assert_changelog_mentions(&[
+        "Structure (remediation R3a",
+        "PutInstanceConflict",
+        "ratchet",
+    ]);
 }

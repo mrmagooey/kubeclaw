@@ -96,62 +96,8 @@ pub(super) async fn run_turn_body(
         None => inject_task_followups(deps, ctx, trail, injections, &group).await?,
     };
 
-    // Step 6: visible tool list.
-    let visible_tools = visible_tool_list_with_agent_models(
-        &deps.pool,
-        deps.policy.as_ref(),
-        ctx,
-        &deps.builtins,
-        deps.capabilities.as_ref(),
-        deps.keyring.as_ref(),
-        deps.capability_token_ttl,
-        &deps.health,
-        Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
-        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref(), volumes: volume::available(deps) }),
-    )
-    .await?;
-    let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
-
-    // Step 7: on_attachment (A9), then on_turn_pre (architecture §6.3).
-    //
-    // Injected context is never persisted via `append_message` -- it is a
-    // per-turn contribution from the capability, not part of the stored
-    // conversation history: a stale or since-revoked hook's output must
-    // not leak into later turns. It is instead spliced into every prompt
-    // this turn builds, by `splice_prompt` via `hook_mark` below.
-    // The one exception is text an opted-in `on_attachment` hook returns in `_meta["kubeclaw/retain"]`: it is stored with the
-    // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
-    // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
-    let HookSeed { native_documents, inbound_documents, mut injected_context, mut hook_links, consumed_shas, retained, retained_log } =
-        run_attachment_hooks(deps, ctx, &owned_blobs, &resolved, &names).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
-    // Spec 10.4: a continued turn re-runs the hooks against the stored input, and any text they ask to retain is discarded (never written).
-    let retained = if continuing.is_some() { Vec::new() } else { retained };
-    // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
-    // or a turn with no user text is never first. A continued turn asks whether any row precedes its stored input.
-    let first_turn = match &user_message {
-        Some(_) if ctx.kind != TurnKind::TaskResult => match continuing.and_then(|r| r.record.user_message_id) {
-            Some(input) => kubeclaw_store::conversation::has_no_messages_before(&deps.pool, ctx.conversation, input).await?,
-            None => kubeclaw_store::conversation::has_no_messages(&deps.pool, ctx.conversation).await?,
-        },
-        _ => false,
-    };
-    let pre_text = match ctx.kind {
-        TurnKind::TaskResult => None,
-        _ => user_message.clone(),
-    };
-    let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
-    let (pre_injected, pre_links) = hooks::injected_content_with_links(
-        &hooks::run_turn_pre_hooks(
-            deps,
-            ctx,
-            hooks::turn_pre_args(ctx.kind, first_turn),
-            pre_text,
-        )
-        .await
-        .map_err(|e| resume::entry_error(continuing.is_some(), e))?,
-    );
-    injected_context.extend(pre_injected);
-    hook_links.extend(pre_links);
+    let Prologue { visible, unavailable, native_documents, inbound_documents, injected_context, hook_links, consumed_shas, retained, retained_log, reply_text } =
+        visible_tools_and_hook_seed(deps, ctx, &user_message, &owned_blobs, &resolved, &names, continuing).await?;
     // The user row is persisted only now: a message refused by a closed on_attachment, the audio check or a guard deny / closed
     // failure above never reaches the history (spec 7.2), and `load_context` below still sees it LAST.
     let current_message_id = match &user_message {
@@ -224,43 +170,7 @@ pub(super) async fn run_turn_body(
         None => (0, 0),
     };
 
-    // `kubeclaw_rationale` (docs/specs/2026-11-21-v2-tool-call-rationale.md D5) goes into this request-time COPY only: `visible`'s
-    // `input_schema` (args validation, pin digests) is never modified. Schemas that cannot take it are skipped, named once per turn.
-    let inject_rationale = deps.turn_control.tool_rationale();
-    let mut rationale_skipped: Vec<&str> = Vec::new();
-    let mut tool_defs: Vec<ToolDef> = visible
-        .iter()
-        .map(|t| {
-            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
-            if inject_rationale && injected.is_none() {
-                rationale_skipped.push(&t.name);
-            }
-            ToolDef {
-                name: t.name.clone(),
-                description: t.description.clone(),
-                input_schema: injected.unwrap_or_else(|| t.input_schema.clone()),
-            }
-        })
-        .collect();
-    if !rationale_skipped.is_empty() {
-        tracing::debug!(turn_id = %ctx.turn_id.0, tools = ?rationale_skipped, "kubeclaw_rationale not injected into these tools");
-    }
-    // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
-    // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
-    // holds one also carries an inert definition (a model that calls it is refused, `admit_call`).
-    if ctxw.messages.iter().any(|m| {
-        m.role == StoreRole::Assistant && crate::task::has_task_result_tool_use(&m.content)
-    }) {
-        tool_defs.push(ToolDef {
-            name: crate::task::TASK_RESULT_TOOL.to_string(),
-            description: crate::task::TASK_RESULT_TOOL_DESCRIPTION.to_string(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {"task_id": {"type": "string"}},
-                "required": ["task_id"],
-            }),
-        });
-    }
+    let tool_defs = request_tool_defs(deps, ctx, &visible, &ctxw);
 
     // Spec §4.1: the turn's rich side outputs. `images_enabled` is asked once.
     let images_enabled = deps.llm.supports_images();
@@ -407,17 +317,7 @@ pub(super) async fn run_turn_body(
             )
             .await;
             if let Some(summary) = &delivery.summary {
-                match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        channel_output::count_summary_store_failure();
-                        tracing::warn!(turn_id = %ctx.turn_id.0, summary_store = "no_row", "the delivered summary matched no row; History omits that reply in summary mode");
-                    }
-                    Err(error) => {
-                        channel_output::count_summary_store_failure();
-                        tracing::warn!(%error, turn_id = %ctx.turn_id.0, summary_store = "error", "storing the delivered summary failed; History omits that reply in summary mode");
-                    }
-                }
+                store_delivered_summary(deps, ctx, assistant_id, summary).await;
             }
             return finish_turn(deps, ctx, assistant_id, delivery.text, turn_rich).await;
         }
@@ -474,6 +374,147 @@ pub(super) async fn run_turn_body(
     anyhow::bail!(
         "turn exceeded the maximum of {MAX_TURN_ITERATIONS} LLM/tool round trips without completing"
     )
+}
+
+/// What `visible_tools_and_hook_seed` hands back: the step 6 tool list and the step 7 hook outputs.
+struct Prologue {
+    visible: Vec<tools::VisibleTool>,
+    unavailable: Vec<String>,
+    native_documents: HashSet<String>,
+    inbound_documents: Vec<(String, u64)>,
+    injected_context: Vec<serde_json::Value>,
+    hook_links: Vec<rich::ConsultedLink>,
+    consumed_shas: HashSet<String>,
+    retained: Vec<kubeclaw_store::attachment::RetainedText>,
+    retained_log: Vec<RetainedLog>,
+    reply_text: Option<String>,
+}
+
+/// Steps 6 and 7 of `run_turn_body`: the visible tool list, the `on_attachment` hooks and the `on_turn_pre` seed.
+async fn visible_tools_and_hook_seed(
+    deps: &TurnDeps,
+    ctx: &TurnContext,
+    user_message: &Option<String>,
+    owned_blobs: &[kubeclaw_store::attachment::BlobRow],
+    resolved: &HashMap<String, String>,
+    names: &HashMap<String, String>,
+    continuing: Option<&resume::ResumeEntry>,
+) -> anyhow::Result<Prologue> {
+    // Step 6: visible tool list.
+    let visible_tools = visible_tool_list_with_agent_models(
+        &deps.pool,
+        deps.policy.as_ref(),
+        ctx,
+        &deps.builtins,
+        deps.capabilities.as_ref(),
+        deps.keyring.as_ref(),
+        deps.capability_token_ttl,
+        &deps.health,
+        Some((deps.model.as_str(), deps.turn_control.agent_run_limits().allowed_models.as_slice())),
+        Some(sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable: agent::user_present(ctx), jobs: deps.jobs.as_ref(), volumes: volume::available(deps) }),
+    )
+    .await?;
+    let (visible, unavailable) = (visible_tools.tools, visible_tools.unavailable);
+
+    // Step 7: on_attachment (A9), then on_turn_pre (architecture §6.3).
+    //
+    // Injected context is never persisted via `append_message` -- it is a
+    // per-turn contribution from the capability, not part of the stored
+    // conversation history: a stale or since-revoked hook's output must
+    // not leak into later turns. It is instead spliced into every prompt
+    // this turn builds, by `splice_prompt` via `hook_mark` below.
+    // The one exception is text an opted-in `on_attachment` hook returns in `_meta["kubeclaw/retain"]`: it is stored with the
+    // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
+    // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
+    let HookSeed { native_documents, inbound_documents, mut injected_context, mut hook_links, consumed_shas, retained, retained_log } =
+        run_attachment_hooks(deps, ctx, owned_blobs, resolved, names).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
+    // Spec 10.4: a continued turn re-runs the hooks against the stored input, and any text they ask to retain is discarded (never written).
+    let retained = if continuing.is_some() { Vec::new() } else { retained };
+    // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
+    // or a turn with no user text is never first. A continued turn asks whether any row precedes its stored input.
+    let first_turn = match user_message {
+        Some(_) if ctx.kind != TurnKind::TaskResult => match continuing.and_then(|r| r.record.user_message_id) {
+            Some(input) => kubeclaw_store::conversation::has_no_messages_before(&deps.pool, ctx.conversation, input).await?,
+            None => kubeclaw_store::conversation::has_no_messages(&deps.pool, ctx.conversation).await?,
+        },
+        _ => false,
+    };
+    let pre_text = match ctx.kind {
+        TurnKind::TaskResult => None,
+        _ => user_message.clone(),
+    };
+    let reply_text = pre_text.clone(); // the same text an opted-in on_turn_reply row gets (spec 3.3)
+    let (pre_injected, pre_links) = hooks::injected_content_with_links(
+        &hooks::run_turn_pre_hooks(
+            deps,
+            ctx,
+            hooks::turn_pre_args(ctx.kind, first_turn),
+            pre_text,
+        )
+        .await
+        .map_err(|e| resume::entry_error(continuing.is_some(), e))?,
+    );
+    injected_context.extend(pre_injected);
+    hook_links.extend(pre_links);
+    Ok(Prologue { visible, unavailable, native_documents, inbound_documents, injected_context, hook_links, consumed_shas, retained, retained_log, reply_text })
+}
+
+/// The request-time tool definitions of a turn: `visible` with the rationale argument injected, plus the inert `task_result`
+/// definition when the history holds one.
+fn request_tool_defs(deps: &TurnDeps, ctx: &TurnContext, visible: &[tools::VisibleTool], ctxw: &LoadedContext) -> Vec<ToolDef> {
+    // `kubeclaw_rationale` (docs/specs/2026-11-21-v2-tool-call-rationale.md D5) goes into this request-time COPY only: `visible`'s
+    // `input_schema` (args validation, pin digests) is never modified. Schemas that cannot take it are skipped, named once per turn.
+    let inject_rationale = deps.turn_control.tool_rationale();
+    let mut rationale_skipped: Vec<&str> = Vec::new();
+    let mut tool_defs: Vec<ToolDef> = visible
+        .iter()
+        .map(|t| {
+            let injected = if inject_rationale { rationale::inject(&t.input_schema) } else { None };
+            if inject_rationale && injected.is_none() {
+                rationale_skipped.push(&t.name);
+            }
+            ToolDef {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                input_schema: injected.unwrap_or_else(|| t.input_schema.clone()),
+            }
+        })
+        .collect();
+    if !rationale_skipped.is_empty() {
+        tracing::debug!(turn_id = %ctx.turn_id.0, tools = ?rationale_skipped, "kubeclaw_rationale not injected into these tools");
+    }
+    // A delivered background task result is a synthetic `tool_use` named `kubeclaw/task_result` in the history. The
+    // real Messages API expects every `tool_use` name in history to be a defined tool, so a request whose history
+    // holds one also carries an inert definition (a model that calls it is refused, `admit_call`).
+    if ctxw.messages.iter().any(|m| {
+        m.role == StoreRole::Assistant && crate::task::has_task_result_tool_use(&m.content)
+    }) {
+        tool_defs.push(ToolDef {
+            name: crate::task::TASK_RESULT_TOOL.to_string(),
+            description: crate::task::TASK_RESULT_TOOL_DESCRIPTION.to_string(),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"task_id": {"type": "string"}},
+                "required": ["task_id"],
+            }),
+        });
+    }
+    tool_defs
+}
+
+/// O8: stores the delivered summary on the final row; a miss is counted and logged, never an error (History fails closed, O9).
+async fn store_delivered_summary(deps: &TurnDeps, ctx: &TurnContext, assistant_id: i64, summary: &str) {
+    match kubeclaw_store::conversation::set_delivered_summary(&deps.pool, ctx.conversation, assistant_id, summary).await {
+        Ok(true) => {}
+        Ok(false) => {
+            channel_output::count_summary_store_failure();
+            tracing::warn!(turn_id = %ctx.turn_id.0, summary_store = "no_row", "the delivered summary matched no row; History omits that reply in summary mode");
+        }
+        Err(error) => {
+            channel_output::count_summary_store_failure();
+            tracing::warn!(%error, turn_id = %ctx.turn_id.0, summary_store = "error", "storing the delivered summary failed; History omits that reply in summary mode");
+        }
+    }
 }
 
 /// What `admit_input` hands back: the owned blob rows, the sanitised wire names, the inlined bytes and the

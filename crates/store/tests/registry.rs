@@ -7,7 +7,7 @@ use kubeclaw_store::registry::{
     get_channel, get_channel_instance, get_tool, hash_credential, list_capabilities, list_channels,
     list_tools, put_capability, put_channel, put_channel_instance, put_tool,
     rotate_channel_instance_credential, CapabilityManifest, ChannelInstance,
-    ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutOutcome,
+    ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutInstanceConflict, PutOutcome,
     RunAs, ScheduleInUse, ToolManifest, TypeChanged, Uses,
 };
 use kubeclaw_store::{channel_group_policy, GroupPolicy};
@@ -904,13 +904,37 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
     )
     .await
     .unwrap_err();
-    let db_err = err
-        .downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error);
     assert_eq!(
-        db_err.and_then(|d| d.code().map(|c| c.to_string())),
-        Some("23505".to_string()),
+        err.downcast_ref::<PutInstanceConflict>().copied(),
+        Some(PutInstanceConflict::VerificationCredentialInUse),
         "a second instance naming an already-claimed verification_credential must violate the partial unique index"
+    );
+}
+
+/// A type with no `channel_manifest` row trips the FK (23503) and comes
+/// back classified as `UnknownChannelType`.
+#[tokio::test]
+async fn put_channel_instance_with_an_unknown_type_is_classified() {
+    let (pool, _c) = test_pool().await;
+    let err = put_channel_instance(
+        &pool,
+        "orphan",
+        "no-such-type",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+        None,
+        GroupPolicy::DmOnly,
+        &Default::default(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<PutInstanceConflict>().copied(),
+        Some(PutInstanceConflict::UnknownChannelType)
     );
 }
 

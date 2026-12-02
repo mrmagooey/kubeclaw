@@ -11,16 +11,16 @@
 //!   part of that call's site, not a site of its own;
 //! - an `as` alias in a `use sqlx..` path (`use sqlx::query as q;`), which would hide a call from the name match.
 //!
-//! Two further guards live here: the text after the shared test-module cut holds nothing but test items
-//! (`after_the_cut_there_are_only_test_items`), and the store's `fixture` module is referenced only by the coordinator
-//! binary (`store_fixture_is_only_used_by_the_coordinator_binary`).
+//! A further guard lives here: the store's `fixture` module is referenced only by the coordinator binary
+//! (`store_fixture_is_only_used_by_the_coordinator_binary`). The shared cut removes only the test module's own brace group, so
+//! production code placed after an inline test module is scanned like the rest.
 //!
 //! Deliberate remaining gaps: a literal that starts with SET/LOCK/TRUNCATE/CREATE or `--` and is passed to a non-sqlx
 //! helper is not detected (widening the verb list would hit ordinary prose). A call through `sqlx` itself is always seen.
 //!
 //! There are no exceptions: the counted allow-list the migration started from is gone, and any site fails the guard.
 
-use crate::source_scan::{non_test_code, production_sources};
+use crate::source_scan::{lex, non_test_code, production_sources, Tok};
 use std::collections::{BTreeMap, BTreeSet};
 
 const CALLS: &[&str] = &[
@@ -34,156 +34,6 @@ const CALLS: &[&str] = &[
 ];
 const VERBS: &[&str] = &["select", "insert", "update", "delete", "with"];
 const KEYWORDS: &[&str] = &["from", "into", "set", "where", "values", "returning"];
-
-#[derive(Debug, Clone, PartialEq)]
-enum Tok {
-    Ident(String),
-    Punct(String),
-    Str(String),
-}
-
-/// Lexes Rust source into tokens with their 1-based line: comments dropped, string contents kept (escapes undone
-/// loosely, a `\` line continuation removed).
-fn lex(src: &str) -> Vec<(Tok, usize)> {
-    let c: Vec<char> = src.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    let mut line = 1;
-    let is_ident = |ch: char| ch.is_alphanumeric() || ch == '_';
-    while i < c.len() {
-        let ch = c[i];
-        if ch == '\n' {
-            line += 1;
-            i += 1;
-        } else if ch.is_whitespace() {
-            i += 1;
-        } else if ch == '/' && c.get(i + 1) == Some(&'/') {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
-            }
-        } else if ch == '/' && c.get(i + 1) == Some(&'*') {
-            let mut depth = 0;
-            while i < c.len() {
-                if c[i] == '/' && c.get(i + 1) == Some(&'*') {
-                    depth += 1;
-                    i += 2;
-                } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    if c[i] == '\n' {
-                        line += 1;
-                    }
-                    i += 1;
-                }
-            }
-        } else if let Some((prefix, hashes)) = raw_string_start(&c, i) {
-            let start_line = line;
-            i += prefix + hashes + 1;
-            let mut s = String::new();
-            while i < c.len() {
-                if c[i] == '"' && (0..hashes).all(|k| c.get(i + 1 + k) == Some(&'#')) {
-                    i += 1 + hashes;
-                    break;
-                }
-                if c[i] == '\n' {
-                    line += 1;
-                }
-                s.push(c[i]);
-                i += 1;
-            }
-            out.push((Tok::Str(s), start_line));
-        } else if ch == '"' || (ch == 'b' && c.get(i + 1) == Some(&'"')) {
-            let start_line = line;
-            i += if ch == 'b' { 2 } else { 1 };
-            let mut s = String::new();
-            while i < c.len() && c[i] != '"' {
-                if c[i] == '\\' {
-                    match c.get(i + 1) {
-                        Some('\n') => {
-                            // Line continuation: the newline and the next line's leading whitespace vanish.
-                            line += 1;
-                            i += 2;
-                            while i < c.len() && c[i].is_whitespace() {
-                                if c[i] == '\n' {
-                                    line += 1;
-                                }
-                                i += 1;
-                            }
-                            continue;
-                        }
-                        Some('n') | Some('t') | Some('r') => s.push(' '),
-                        Some(&e) => s.push(e),
-                        None => {}
-                    }
-                    i += 2;
-                    continue;
-                }
-                if c[i] == '\n' {
-                    line += 1;
-                }
-                s.push(c[i]);
-                i += 1;
-            }
-            i += 1;
-            out.push((Tok::Str(s), start_line));
-        } else if ch == '\'' {
-            // A char literal ('a', '\n', '"') or a lifetime ('a).
-            if c.get(i + 1) == Some(&'\\') {
-                i += 3;
-                while i < c.len() && c[i] != '\'' {
-                    i += 1;
-                }
-                i += 1;
-            } else if c.get(i + 2) == Some(&'\'') {
-                i += 3;
-            } else {
-                i += 1;
-                while i < c.len() && is_ident(c[i]) {
-                    i += 1;
-                }
-            }
-            out.push((Tok::Punct("'".into()), line));
-        } else if is_ident(ch) {
-            let s = i;
-            if ch == 'r' && c.get(i + 1) == Some(&'#') {
-                i += 2; // raw identifier r#name
-            }
-            while i < c.len() && is_ident(c[i]) {
-                i += 1;
-            }
-            let word: String = c[s..i].iter().collect();
-            out.push((Tok::Ident(word.trim_start_matches("r#").to_string()), line));
-        } else if ch == ':' && c.get(i + 1) == Some(&':') {
-            out.push((Tok::Punct("::".into()), line));
-            i += 2;
-        } else {
-            out.push((Tok::Punct(ch.to_string()), line));
-            i += 1;
-        }
-    }
-    out
-}
-
-/// At `i`, a raw string `r"`, `r#"`, `br"`, `br#"`..: (prefix length, number of `#`).
-fn raw_string_start(c: &[char], i: usize) -> Option<(usize, usize)> {
-    if i > 0 && (c[i - 1].is_alphanumeric() || c[i - 1] == '_') {
-        return None;
-    }
-    let prefix = match (c.get(i), c.get(i + 1)) {
-        (Some('r'), _) => 1,
-        (Some('b'), Some('r')) => 2,
-        _ => return None,
-    };
-    let mut j = i + prefix;
-    while c.get(j) == Some(&'#') {
-        j += 1;
-    }
-    (c.get(j) == Some(&'"')).then_some((prefix, j - i - prefix))
-}
 
 /// A literal whose whitespace-normalised content starts with a SQL verb and contains a structural keyword as a word
 /// (case-insensitive). DELETE and INSERT need their own keyword next (`DELETE FROM`, `INSERT INTO`), so prose such as
@@ -251,7 +101,7 @@ fn sqlx_imports(toks: &[(Tok, usize)]) -> (BTreeSet<String>, Vec<usize>) {
 
 /// Every SQL site in the production code of `src` as (line, kind).
 fn sql_sites(src: &str) -> Vec<(usize, String)> {
-    let toks = lex(non_test_code(src));
+    let toks = lex(&non_test_code(src));
     let (imports, aliases) = sqlx_imports(&toks);
     let tok = |k: usize| toks.get(k).map(|t| &t.0);
     let punct = |k: usize, p: &str| tok(k) == Some(&Tok::Punct(p.into()));
@@ -379,116 +229,13 @@ fn production_sql_lives_in_the_store() {
     );
 }
 
-/// Whether the attribute starting at token `k` (a `#`) is `#[cfg(test)]`; returns (is_cfg_test, index after its `]`).
-fn attribute_at(toks: &[(Tok, usize)], k: usize) -> (bool, usize) {
-    let p = |i: usize, s: &str| toks.get(i).map(|t| &t.0) == Some(&Tok::Punct(s.into()));
-    let start = k + 1;
-    // Not an outer attribute (`#!` or a stray `#`): count it as a non-test item and keep scanning after it, so a
-    // malformed or inner attribute can never swallow the rest of the tail.
-    if !p(start, "[") {
-        return (false, k + 1);
-    }
-    let mut j = start;
-    let mut depth = 0;
-    while j < toks.len() {
-        if p(j, "[") {
-            depth += 1;
-        } else if p(j, "]") {
-            depth -= 1;
-            if depth == 0 {
-                break;
-            }
-        }
-        j += 1;
-    }
-    if j >= toks.len() {
-        // Unclosed `[`: treat as a non-test item rather than consuming the tail.
-        return (false, k + 1);
-    }
-    let body: Vec<&Tok> = toks[start..j].iter().map(|t| &t.0).collect();
-    let is_test = body
-        == [
-            &Tok::Punct("[".into()),
-            &Tok::Ident("cfg".into()),
-            &Tok::Punct("(".into()),
-            &Tok::Ident("test".into()),
-            &Tok::Punct(")".into()),
-        ];
-    (is_test, j + 1)
-}
-
-/// The lines of top-level items in `tail` (the text after the test-module cut) that are not `#[cfg(test)]`-attributed.
-/// Comments, strings and chars are skipped by `lex`; an item ends at a `;` or at the `}` closing its first `{`, with
-/// parentheses and brackets balanced.
-fn non_test_items_after_cut(tail: &str) -> Vec<usize> {
-    let toks = lex(tail);
-    let mut bad = Vec::new();
-    let mut k = 0;
-    while k < toks.len() {
-        let first_line = toks[k].1;
-        let mut is_test = false;
-        while k < toks.len() && toks[k].0 == Tok::Punct("#".into()) {
-            let (t, next) = attribute_at(&toks, k);
-            is_test |= t;
-            k = next;
-        }
-        let (mut brace, mut other) = (0i32, 0i32);
-        while k < toks.len() {
-            match &toks[k].0 {
-                Tok::Punct(p) if p == "{" => brace += 1,
-                Tok::Punct(p) if p == "(" || p == "[" => other += 1,
-                Tok::Punct(p) if p == ")" || p == "]" => other -= 1,
-                Tok::Punct(p) if p == "}" => {
-                    brace -= 1;
-                    if brace == 0 && other == 0 {
-                        k += 1;
-                        break;
-                    }
-                }
-                Tok::Punct(p) if p == ";" && brace == 0 && other == 0 => {
-                    k += 1;
-                    break;
-                }
-                _ => {}
-            }
-            k += 1;
-        }
-        if !is_test {
-            bad.push(first_line);
-        }
-    }
-    bad
-}
-
-/// The shared cut (`non_test_code`) drops everything after the first `#[cfg(test)] mod`. That is only sound when nothing
-/// but test items follows, so production code placed after the test module would escape every scanner.
-#[test]
-fn after_the_cut_there_are_only_test_items() {
-    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-    let mut found = Vec::new();
-    for krate in ["coordinator", "policy"] {
-        for (rel, src) in production_sources(&crates.join(krate).join("src")) {
-            let cut = non_test_code(&src).len();
-            let line0 = src[..cut].matches('\n').count();
-            for l in non_test_items_after_cut(&src[cut..]) {
-                found.push(format!("{krate}/src/{rel}:{}", line0 + l));
-            }
-        }
-    }
-    assert!(
-        found.is_empty(),
-        "non-test items after the first `#[cfg(test)] mod` (the source scanners cut the file there, so they never see \
-         these): move them above the test module.\n{found:#?}"
-    );
-}
-
 /// The files (relative to `crates/`) allowed to reference the store's `fixture` module.
 const FIXTURE_USERS: &[&str] = &["coordinator/src/bin/kubeclaw-coordinator.rs"];
 
 /// The lines where the production part of `src` references the store's `fixture` module: `fixture::`,
 /// `kubeclaw_store::fixture`, or `fixture` inside a `use kubeclaw_store..` statement.
 fn fixture_references(src: &str) -> Vec<usize> {
-    let toks = lex(non_test_code(src));
+    let toks = lex(&non_test_code(src));
     let tok = |k: usize| toks.get(k).map(|t| &t.0);
     let mut lines = Vec::new();
     let mut from_store = false;
@@ -646,16 +393,9 @@ mod meta {
     }
 
     #[test]
-    fn after_cut_items_are_classified() {
-        assert!(non_test_items_after_cut("").is_empty());
-        let ok = "#[cfg(test)]\nmod tests { fn a() { let s = \"}\"; /* } */ } }\n// c\n#[cfg(test)]\nuse x::y;\n#[cfg(test)]\n#[allow(x)]\nfn g(a: [u8; 4]) { }\n";
-        assert!(non_test_items_after_cut(ok).is_empty());
-        let bad = "#[cfg(test)]\nmod tests { }\n\nfn prod() {}\n";
-        assert_eq!(non_test_items_after_cut(bad), [4]);
-        assert_eq!(non_test_items_after_cut("mod tests { }"), [1]);
-        // An inner or unclosed attribute never swallows the production code after it.
-        assert!(!non_test_items_after_cut("#![allow(x)]\nfn prod() {}\n").is_empty());
-        assert!(!non_test_items_after_cut("# fn prod() {}\n").is_empty());
+    fn production_sql_after_an_inline_test_module_is_seen() {
+        let src = "fn a() {}\n#[cfg(test)]\nmod tests { fn t() { sqlx::query(\"x\"); } }\nfn prod() { sqlx::query(\"y\"); }\n";
+        assert_eq!(sql_sites(src), [(4, "sqlx::query".to_string())]);
     }
 
     #[test]
