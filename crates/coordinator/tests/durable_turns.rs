@@ -14,7 +14,9 @@ use common::gated;
 use kubeclaw_coordinator::channel::auth::CRED_HEADER;
 use kubeclaw_coordinator::channel::ChannelServiceImpl;
 use kubeclaw_coordinator::llm::{FakeLlm, StreamEvent};
-use kubeclaw_coordinator::turn::control::{Canceller, TurnCancel};
+use kubeclaw_coordinator::turn::control::{Canceller, RestartPolicy, TurnCancel};
+use kubeclaw_coordinator::turn::durable::Phase1Gate;
+use kubeclaw_coordinator::turn::recovery::{recover_startup, Recovery};
 use kubeclaw_coordinator::turn::{TurnDeps, TURN_CANCELLED_CODE};
 use kubeclaw_coordinator::{ConnectionRegistry, FakeJobRunner, RegistryOutboundSink};
 use kubeclaw_proto::channel::channel_service_client::ChannelServiceClient;
@@ -524,36 +526,156 @@ async fn a_queued_message_whose_credential_was_revoked_ends_its_row_released_and
     drop(tx);
 }
 
-#[tokio::test]
-async fn a_queued_message_ended_by_shutdown_is_released_and_its_key_freed() {
-    let (pool, _g) = test_pool().await;
+// ---------- queued inbound on SIGTERM (docs/specs/2026-12-02-v2-runtime-safety.md section 2) ----------
+
+fn recovery_policy(recovery_max_age_secs: u64) -> RestartPolicy {
+    RestartPolicy {
+        recovery_max_age: Duration::from_secs(recovery_max_age_secs),
+        max_resumes: 3,
+        resume_max_age: Duration::from_secs(3600),
+    }
+}
+
+/// k1 running (held at the model), k2 queued behind it and backdated `queued_age_secs`, the process then shut down.
+struct Draining {
+    pool: PgPool,
+    _g: kubeclaw_test_support::Guard,
+    stream: tonic::Streaming<CoordinatorMsg>,
+    _tx: mpsc::Sender<ChannelMsg>,
+    release: Arc<tokio::sync::Semaphore>,
+    s1: OutboundStart,
+    s2: OutboundStart,
+}
+
+async fn shutdown_with_a_queued_message(recovery_max_age_secs: u64, queued_age_secs: i64) -> Draining {
+    let (pool, g) = test_pool().await;
     insert_channel(&pool, "chan-sd", "cred").await;
     link_identity(&pool, "chan-sd", "alice-native").await;
     let (llm, mut started, release) = gated();
     let (deps, _registry, addr) = spawn_server(pool.clone(), llm).await;
+    deps.turn_control.set_restart_policy(recovery_policy(recovery_max_age_secs));
     let (tx, mut stream) = connect_and_register(addr, "chan-sd", "cred").await;
     send_in(&tx, inbound("conv", "k1")).await;
     let s1 = recv_start(&mut stream).await;
     send_in(&tx, inbound("conv", "k2")).await;
     let s2 = recv_start(&mut stream).await;
     assert_eq!(started.recv().await, Some(1));
-
+    sqlx::query("UPDATE turn SET created_at = created_at - make_interval(secs => $2::float8) WHERE id = $1")
+        .bind(Uuid::parse_str(&s2.turn_id).unwrap())
+        .bind(queued_age_secs as f64)
+        .execute(&pool)
+        .await
+        .unwrap();
     deps.turn_control.shutdown();
-    let end = recv_end(&mut stream).await;
-    assert_eq!(end.turn_id, s2.turn_id);
-    assert_eq!(
-        end.error.expect("coded").code,
-        kubeclaw_coordinator::turn::TURN_ERROR_CODE
+    Draining { pool, _g: g, stream, _tx: tx, release, s1, s2 }
+}
+
+/// True when nothing arrives on the stream for a while (the shutdown sent no End).
+async fn no_end_follows(stream: &mut tonic::Streaming<CoordinatorMsg>) -> bool {
+    tokio::time::timeout(Duration::from_millis(500), stream.message())
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn a_queued_message_ended_by_shutdown_stays_queued_with_its_key_and_no_end() {
+    let mut d = shutdown_with_a_queued_message(900, 0).await;
+    assert!(no_end_follows(&mut d.stream).await, "no End is sent for the queued message");
+    let r = row_of(&d.pool, &d.s2.turn_id).await.unwrap();
+    assert_eq!(r.state, TurnState::Queued, "{r:?}");
+    assert!(r.payload.is_some(), "the payload stays for the next process");
+    assert!(
+        inbound_seen_exists(&d.pool, "chan-sd", "conv", "k2").await,
+        "its dedupe key stays recorded"
     );
-    ended_with(&pool, &s2.turn_id, EndReason::Released).await;
-    assert!(!inbound_seen_exists(&pool, "chan-sd", "conv", "k2").await);
     // The running turn is untouched by the drain (T9): its row stays running until it ends by itself.
-    assert_eq!(
-        row_of(&pool, &s1.turn_id).await.unwrap().state,
-        TurnState::Running
+    assert_eq!(row_of(&d.pool, &d.s1.turn_id).await.unwrap().state, TurnState::Running);
+    d.release.add_permits(1);
+    ended_with(&d.pool, &d.s1.turn_id, EndReason::Completed).await;
+    // Still queued afterwards: nothing ran it in this process.
+    assert_eq!(row_of(&d.pool, &d.s2.turn_id).await.unwrap().state, TurnState::Queued);
+}
+
+/// The old path: the row ends `released`, its key is freed and the queued message gets a `turn_error` End.
+async fn assert_old_shutdown_path(max_age_secs: u64, queued_age_secs: i64) {
+    let mut d = shutdown_with_a_queued_message(max_age_secs, queued_age_secs).await;
+    let end = recv_end(&mut d.stream).await;
+    assert_eq!(end.turn_id, d.s2.turn_id);
+    assert_eq!(end.error.expect("coded").code, kubeclaw_coordinator::turn::TURN_ERROR_CODE);
+    ended_with(&d.pool, &d.s2.turn_id, EndReason::Released).await;
+    assert!(!inbound_seen_exists(&d.pool, "chan-sd", "conv", "k2").await);
+    assert_eq!(row_of(&d.pool, &d.s1.turn_id).await.unwrap().state, TurnState::Running);
+    d.release.add_permits(1);
+    ended_with(&d.pool, &d.s1.turn_id, EndReason::Completed).await;
+}
+
+#[tokio::test]
+async fn a_max_age_of_zero_or_at_most_the_margin_keeps_the_released_end_path() {
+    assert_old_shutdown_path(0, 0).await;
+    assert_old_shutdown_path(120, 0).await;
+}
+
+#[tokio::test]
+async fn a_queued_message_too_old_for_a_successor_keeps_the_released_end_path() {
+    // max age 900: the margin leaves 780 s; a row 800 s old would be expired by a successor that starts after the margin.
+    assert_old_shutdown_path(900, 800).await;
+}
+
+#[tokio::test]
+async fn a_queued_message_just_inside_the_margin_is_left() {
+    let mut d = shutdown_with_a_queued_message(900, 700).await;
+    assert!(no_end_follows(&mut d.stream).await);
+    assert_eq!(row_of(&d.pool, &d.s2.turn_id).await.unwrap().state, TurnState::Queued);
+}
+
+#[tokio::test]
+async fn the_next_process_runs_a_queued_message_left_by_shutdown_under_its_original_turn_id_after_the_resumed_turn() {
+    let mut d = shutdown_with_a_queued_message(900, 0).await;
+    assert!(no_end_follows(&mut d.stream).await);
+
+    // A second process on the same database (the first one's running turn is still held at its model: a dead owner).
+    let registry2 = Arc::new(ConnectionRegistry::new());
+    let sink2 = Arc::new(RegistryOutboundSink::new(registry2.clone()));
+    sink2.set_pool(d.pool.clone());
+    let deps2 = Arc::new(TurnDeps {
+        outbound: sink2.clone(),
+        llm: Arc::new(FakeLlm::scripted(vec![
+            vec![StreamEvent::TextDelta("resumed A".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+            vec![StreamEvent::TextDelta("queued B".into()), StreamEvent::End { stop_reason: "end_turn".into() }],
+        ])),
+        jobs: Arc::new(FakeJobRunner::new(HashMap::new())),
+        ..common::test_deps(d.pool.clone())
+    });
+    let (tx2, mut rx2) = mpsc::channel(64);
+    registry2.attach("chan-sd".to_string(), Default::default(), tx2, "h".into());
+    let recovery = Recovery::new(deps2.clone(), sink2.clone(), Duration::from_secs(900)).with_resume(
+        3,
+        Duration::from_secs(3600),
+        true,
     );
-    release.add_permits(1);
-    ended_with(&pool, &s1.turn_id, EndReason::Completed).await;
+    recover_startup(&recovery, Phase1Gate::new().signal()).await.unwrap();
+
+    let mut ends = Vec::new();
+    while ends.len() < 2 {
+        let m = tokio::time::timeout(Duration::from_secs(20), rx2.recv())
+            .await
+            .expect("an End arrives")
+            .expect("open")
+            .expect("no stream error");
+        if let Some(coordinator_msg::Payload::OutboundEnd(e)) = m.payload {
+            ends.push(e);
+        }
+    }
+    assert_eq!(ends[0].turn_id, d.s1.turn_id, "the resumed running turn first");
+    assert_eq!(ends[0].text, "resumed A");
+    assert_eq!(ends[1].turn_id, d.s2.turn_id, "the queued message under its ORIGINAL id");
+    assert_eq!(ends[1].text, "queued B");
+    assert!(ends.iter().all(|e| e.error.is_none()), "{ends:?}");
+    ended_with(&d.pool, &d.s2.turn_id, EndReason::Completed).await;
+    assert!(
+        inbound_seen_exists(&d.pool, "chan-sd", "conv", "k2").await,
+        "a run message keeps its key"
+    );
 }
 
 #[tokio::test]

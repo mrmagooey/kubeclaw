@@ -2341,6 +2341,9 @@ pub(crate) enum Dequeued {
     Cancelled,
     /// A recovered row had no readable payload (row `failed`); never produced by the live waiter path.
     Failed,
+    /// The process is shutting down and the queued message was left `queued` with its dedupe key and NO End, for the next process's
+    /// startup recovery to run under its original turn id (docs/specs/2026-12-02-v2-runtime-safety.md section 2).
+    LeftForRecovery,
 }
 
 /// What happens to a queued inbound turn once its wait ended (docs/specs/2026-11-30-v2-durable-turns.md T6): the ONE function the
@@ -2413,6 +2416,12 @@ async fn run_dequeued(
             Dequeued::Cancelled
         }
         Err(Denied::Shutdown) => {
+            if queued_left_for_recovery(deps, turn_id).await {
+                // Nothing is written: the row stays `queued` with its recorded key, so the next process's startup recovery runs it
+                // under its original id; no End (the adapter's Start stays open until it reattaches and the turn runs there).
+                tracing::info!(instance_id = %instance_id, turn_id = %turn_id, "shutdown: a queued message is left for the next process");
+                return Dequeued::LeftForRecovery;
+            }
             release_turn_and_seen(deps, instance_id, turn_id, &m.idem).await;
             end_coded(sink, turn_id, crate::turn::TURN_ERROR_CODE, crate::turn::TURN_ERROR_MESSAGE).await;
             Dequeued::Released
@@ -2445,6 +2454,30 @@ pub(crate) async fn run_recovered_inbound(
     let settled = run_dequeued(deps, sink, &row.channel_instance_id, &turn_id, row.conversation_ref, m, &verified_hash, grant).await;
     sink.forget_turn(&turn_id);
     settled
+}
+
+/// Spec 2 (runtime safety): whether a queued inbound turn denied by the shutdown stays `queued` for the next process. All must hold: the
+/// recovery max age exceeds the 120 s margin, the turn has a durable row that is still `queued` (its dedupe key was recorded with it, in
+/// the admission transaction), and its age is within `max age - 120 s` ([`crate::turn::control::queued_survives_restart`]). A failed
+/// read says no (the old release path).
+async fn queued_left_for_recovery(deps: &TurnDeps, turn_id: &str) -> bool {
+    let max_age = deps.turn_control.restart_policy().recovery_max_age;
+    if max_age <= crate::turn::control::RESTART_MARGIN {
+        return false;
+    }
+    let Some(id) = crate::turn::durable::turn_uuid(turn_id) else { return false };
+    match kubeclaw_store::turn::get(&deps.pool, id).await {
+        Ok(Some(row)) => {
+            row.kind == kubeclaw_store::turn::TurnKind::Inbound
+                && row.state == kubeclaw_store::turn::TurnState::Queued
+                && crate::turn::control::queued_survives_restart(max_age, chrono::Utc::now() - row.created_at)
+        }
+        Ok(None) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, turn_id = %turn_id, "shutdown: reading a queued turn's row failed; releasing it");
+            false
+        }
+    }
 }
 
 /// Releases a recorded dedupe key for a queued message that never ran, so the adapter's replay is not dropped, AND ends its `turn` row
