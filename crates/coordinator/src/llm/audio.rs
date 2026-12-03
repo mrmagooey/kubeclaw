@@ -15,6 +15,8 @@ use std::time::Duration;
 
 /// Ceiling on one speech round trip.
 const TTS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Ceiling on one synthesis including its retries; recorded as `timeout` when it fires.
+pub const TTS_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 /// A transcription answer is a small JSON object.
 pub const STT_RESPONSE_CAP: usize = 1024 * 1024;
 /// A synthesized reply must fit one outbound attachment.
@@ -30,6 +32,7 @@ pub struct AudioClient {
     keyring: KeyRing,
     stt_http: reqwest::Client,
     tts_http: reqwest::Client,
+    tts_total: Duration,
 }
 
 impl AudioClient {
@@ -46,7 +49,19 @@ impl AudioClient {
     }
 
     fn with_timeouts(bare: String, keyring: KeyRing, stt: Duration, tts: Duration) -> Self {
+        Self::with_all_timeouts(bare, keyring, stt, tts, TTS_TOTAL_TIMEOUT)
+    }
+
+    /// Every bound given (tests shorten the synthesis total).
+    pub(crate) fn with_all_timeouts(
+        bare: String,
+        keyring: KeyRing,
+        stt: Duration,
+        tts: Duration,
+        tts_total: Duration,
+    ) -> Self {
         Self {
+            tts_total,
             bare,
             keyring,
             stt_http: http_client_with(stt),
@@ -110,7 +125,17 @@ impl AudioClient {
                 .await?;
             read_capped(resp, TTS_RESPONSE_CAP).await
         };
-        timed("tts", call).await
+        let bounded = async {
+            tokio::time::timeout(self.tts_total, call)
+                .await
+                .map_err(|_| {
+                    LlmRequestError::new(
+                        "speech synthesis exceeded its total time".to_string(),
+                        RequestFailure::Timeout,
+                    )
+                })?
+        };
+        timed("tts", bounded).await
     }
 
     /// One POST with a token minted per attempt; `shape` adds the body and its content type. Retried attempts are counted here.
@@ -239,9 +264,17 @@ fn magic_extension(b: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// An MPEG audio frame header: 11 sync bits and layer bits other than `00` (layer `00` with the same sync is ADTS AAC, not mp3).
+/// An MPEG audio frame header: 11 sync bits, version not the reserved `01`, layer II or III (layer `00` with the same sync is ADTS AAC;
+/// layer I, `11`, is not mp3 and would also match a UTF-16LE byte order mark `FF FE`), and, when the third byte is there, a bitrate
+/// index other than `1111` and a sample-rate index other than `11` (both invalid).
 fn mpeg_frame_sync(b: &[u8]) -> bool {
-    matches!(b, [0xFF, second, ..] if second & 0xE0 == 0xE0 && (second >> 1) & 0b11 != 0)
+    let [0xFF, second, ..] = b else { return false };
+    let (version, layer) = ((second >> 3) & 0b11, (second >> 1) & 0b11);
+    if second & 0xE0 != 0xE0 || version == 0b01 || !matches!(layer, 0b01 | 0b10) {
+        return false;
+    }
+    b.get(2)
+        .is_none_or(|third| third >> 4 != 0xF && (third >> 2) & 0b11 != 0b11)
 }
 
 fn mime_extension(mime: &str) -> Option<&'static str> {
@@ -391,6 +424,7 @@ mod tests {
             (&[0xFF, 0xFB, 0x90, 0x00], "audio/aac", "mp3"),
             (&[0xFF, 0xF3, 0x90, 0x00], "", "mp3"),
             (&[0xFF, 0xE5, 0x00], "", "mp3"),
+            (&[0xFF, 0xF5, 0x90, 0x00], "", "mp3"),
             (b"fLaC\0\0".as_slice(), "audio/aac", "flac"),
             (&[0x1A, 0x45, 0xDF, 0xA3, 1], "audio/aac", "webm"),
         ] {
@@ -408,6 +442,20 @@ mod tests {
         // ADTS: sync 0xFFF with layer bits 00 (0xF1 = MPEG-4, 0xF9 = MPEG-2): not mp3, and `audio/aac` has no MIME entry.
         for head in [[0xFF, 0xF1, 0x50, 0x80], [0xFF, 0xF9, 0x50, 0x80]] {
             assert_eq!(upload_extension("audio/aac", &with_magic(&head)), None);
+        }
+        // Not mp3: a UTF-16LE byte order mark, the reserved version, bitrate index 1111, sample-rate index 11.
+        for head in [
+            &[0xFF, 0xFE, b'A', 0][..],
+            &[0xFF, 0xFE, 0x00, 0x00],
+            &[0xFF, 0xEB, 0x90, 0x00],
+            &[0xFF, 0xFB, 0xF0, 0x00],
+            &[0xFF, 0xFB, 0x9C, 0x00],
+        ] {
+            assert_eq!(
+                upload_extension("audio/aac", &with_magic(head)),
+                None,
+                "{head:?}"
+            );
         }
         assert_eq!(upload_extension("audio/aac", b"abc"), None);
         assert_eq!(upload_extension("audio/unknown", b"abc"), None);

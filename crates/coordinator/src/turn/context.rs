@@ -728,8 +728,15 @@ fn is_audio_attachment(b: &serde_json::Value) -> bool {
 }
 
 /// `[Voice note k/N transcript]: <text>`: what an earlier row's voice note said, shown inline in history (the live turn already
-/// carries the injected `[Voice note k/N (<mime>)]` line, so the message being answered never gets this).
+/// carries the injected `[Voice note k/N (<mime>)]` line, so the message being answered never gets this). The two fixed sentinels the
+/// fallback stores when nothing was transcribed read as `[Voice note k/N: <what happened>]` instead, never as something the user said.
 pub fn history_transcript_line(k: usize, n: usize, text: &str) -> String {
+    use crate::turn::stt::{BLANK_TRANSCRIPT, UNSUPPORTED_FORMAT};
+    for sentinel in [BLANK_TRANSCRIPT, UNSUPPORTED_FORMAT] {
+        if text == sentinel {
+            return format!("[Voice note {k}/{n}: {}]", sentinel.trim_matches(['[', ']']));
+        }
+    }
     format!("[Voice note {k}/{n} transcript]: {text}")
 }
 
@@ -2070,13 +2077,15 @@ mod attachment_tests {
             ]),
             prompt_tokens: None,
         };
-        let said = HashMap::from([("ef".to_string(), "second words".to_string())]);
+        let said = HashMap::from([("ef".to_string(), "second words".to_string()), ("ab".to_string(), "[unsupported audio format]".to_string())]);
         let out = resolve_attachment_blocks_with(&[msg(1), msg(2)], 2, &HashMap::new(), &HashSet::new(), &said);
         let texts = |m: &StoredMessage| m.content.as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
         let old = texts(&out[0]);
-        assert_eq!(old.len(), 5, "{old:?}");
-        assert!(old[3].starts_with("[attachment att_"), "{old:?}");
-        assert_eq!(old[4], "[Voice note 2/2 transcript]: second words");
+        assert_eq!(old.len(), 6, "{old:?}");
+        assert_eq!(old[2], "[Voice note 1/2: unsupported audio format]");
+        assert!(old[4].starts_with("[attachment att_"), "{old:?}");
+        assert_eq!(old[5], "[Voice note 2/2 transcript]: second words");
+        assert_eq!(history_transcript_line(1, 1, "[no speech recognised]"), "[Voice note 1/1: no speech recognised]");
         assert_eq!(texts(&out[1]).len(), 4, "the current message gets no history line");
     }
 

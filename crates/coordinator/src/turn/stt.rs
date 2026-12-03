@@ -61,7 +61,7 @@ impl Stt {
     }
 }
 
-fn finish_transcript(text: &str) -> String {
+pub(super) fn finish_transcript(text: &str) -> String {
     // Postgres jsonb rejects \u0000: filter it as the capability retain path does.
     let text: String = text.chars().filter(|c| *c != '\0').collect();
     let text = text.trim();
@@ -71,7 +71,9 @@ fn finish_transcript(text: &str) -> String {
     if text.chars().count() <= hooks::RETAIN_MAX_CHARS {
         return text.to_string();
     }
-    let mut cut: String = text.chars().take(hooks::RETAIN_MAX_CHARS).collect();
+    // The marker counts against the cap, so the stored text is never cut again by `cap_retained`.
+    let keep = hooks::RETAIN_MAX_CHARS - TRUNCATED_MARKER.chars().count();
+    let mut cut: String = text.chars().take(keep).collect();
     cut.push_str(TRUNCATED_MARKER);
     cut
 }
@@ -426,10 +428,7 @@ mod tests {
         assert_eq!(finish_transcript("\0 \0"), BLANK_TRANSCRIPT);
         let long = "é".repeat(hooks::RETAIN_MAX_CHARS + 10);
         let cut = finish_transcript(&long);
-        assert_eq!(
-            cut.chars().count(),
-            hooks::RETAIN_MAX_CHARS + TRUNCATED_MARKER.chars().count()
-        );
+        assert_eq!(cut.chars().count(), hooks::RETAIN_MAX_CHARS);
         assert!(cut.ends_with("[transcript truncated]"));
         let exact = "é".repeat(hooks::RETAIN_MAX_CHARS);
         assert_eq!(
