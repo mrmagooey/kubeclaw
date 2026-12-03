@@ -377,6 +377,48 @@ async fn a_refused_session_loses_no_queued_frame() {
 }
 
 #[tokio::test]
+async fn a_frame_queued_between_sessions_goes_to_the_next_session_not_the_ended_one() {
+    let (addr, mut sessions) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    // A long wait between sessions: the frame is queued while the first session's request body is still open on the server.
+    let b = Backoff::new(Duration::from_millis(300)).initial(Duration::from_millis(300));
+    let (link, sender) =
+        ChannelLink::new(LinkConfig::new(addr, credential(dir.path(), "c"), register()).backoff(b));
+    link.spawn(|_| async {});
+
+    let mut s1 = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut s1).await));
+    s1.to_client.send(Ok(registered())).await.unwrap();
+    // The coordinator ends the session cleanly. `s1.frames` stays alive, so the server keeps reading the request body: a stream
+    // that kept pulling from the outbox would deliver the next frame to it.
+    let Session {
+        frames: mut s1_frames,
+        to_client,
+        ..
+    } = s1;
+    drop(to_client);
+
+    let mut s2 = next(&mut sessions).await;
+    assert!(is_register(&first_frame(&mut s2).await));
+    // Between the sessions: the second one has registered but the coordinator has not answered, so the outbox is idle.
+    sender
+        .send_inbound(Inbound {
+            text: "between".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    s2.to_client.send(Ok(registered())).await.unwrap();
+    assert_eq!(inbound_text(&first_frame(&mut s2).await), Some("between"));
+    while let Ok(m) = s1_frames.try_recv() {
+        assert!(
+            inbound_text(&m).is_none(),
+            "the ended session's stream consumed a frame: {m:?}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_outbox_is_held_until_the_coordinators_first_frame() {
     let (addr, mut sessions) = serve().await;
     let dir = tempfile::tempdir().unwrap();

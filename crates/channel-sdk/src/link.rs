@@ -86,7 +86,9 @@ pub const LINK_TUNING: LinkTuning = LinkTuning {
     connect_timeout: Duration::from_secs(10),
 };
 
-/// The ONLY place a coordinator endpoint is built.
+/// The one place the SDK builds a coordinator endpoint (keep-alive and connect tuning, [`LINK_TUNING`]). `ChannelLink` uses it, and an adapter
+/// that does not use `ChannelLink` can call it too; of the seven reference adapters only `channel-webhook` and `channel-device` use the SDK, so
+/// `channel-http`, `channel-irc`, `channel-matrix` and `channel-web` still build their own endpoint (risk 431).
 pub fn coordinator_endpoint(addr: &str) -> Result<Endpoint, TransportError> {
     Ok(Endpoint::from_shared(addr.to_string())?
         .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)
@@ -413,6 +415,10 @@ impl ChannelLink {
             .to_string();
         // Fires when the coordinator's first frame arrives: only then does the outbox start draining.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        // Held until this function returns, however it returns: the outbound stream of THIS session stops pulling from the outbox then,
+        // so a frame queued between two sessions goes to the next session, not to a stream the transport has not dropped yet.
+        let (session_over, mut over) = tokio::sync::oneshot::channel::<()>();
+        let _session_over = session_over;
         // The whole connect + open is raced against shutdown, so a shutdown during a connect to an unreachable coordinator
         // returns promptly instead of waiting for the connect to fail.
         let connecting = async {
@@ -431,8 +437,18 @@ impl ChannelLink {
                     // The session ended without a frame (refused, dropped): nothing is pulled from the outbox.
                     return;
                 }
-                let mut rx = outbox.lock().await;
-                while let Some(m) = rx.recv().await {
+                let mut rx = tokio::select! {
+                    biased;
+                    _ = &mut over => return,
+                    rx = outbox.lock() => rx,
+                };
+                loop {
+                    let m = tokio::select! {
+                        biased;
+                        _ = &mut over => break,
+                        m = rx.recv() => m,
+                    };
+                    let Some(m) = m else { break };
                     yield m;
                 }
             };
