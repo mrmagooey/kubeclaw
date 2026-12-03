@@ -3698,8 +3698,13 @@ fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_ad
     }
     assert_eq!(
         forwarded,
-        ["^~ /v1/agent-runs", "^~ /v1/approvals"],
-        "{conf}"
+        [
+            "= /v1/agent-runs",
+            "^~ /v1/agent-runs/",
+            "= /v1/approvals",
+            "^~ /v1/approvals/"
+        ],
+        "exact and slash-prefix locations only, so /v1/agent-runsX is a 404: {conf}"
     );
     assert!(
         default_denies,

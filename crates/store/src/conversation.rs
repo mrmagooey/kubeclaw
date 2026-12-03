@@ -542,7 +542,7 @@ pub async fn idle_counts(pool: &PgPool, default_days: i32, scope: Scope<'_>) -> 
 
 /// Whether the conversation has work retention must not destroy (spec 6.3 step 3): a pending `approval_request` for its instance and
 /// ref, a running task, an `agent_run` that is not terminal (`pending`, `running`, `waiting`; the `agent_run_status_check` set of
-/// migration 0078), a live schedule (`cancelled_at` and `failed_reason` both NULL: the erase would cancel it and a reminder months away would never fire), or a durable `turn` row that is not `ended` (`queued` or `running`), matched by `conversation_id` AND by the
+/// migration 0078), a live schedule (`cancelled_at` and `failed_reason` both NULL and a finite `next_fire_at`, a fired one-shot being retired at `infinity`: the erase would cancel it and a reminder months away would never fire), or a durable `turn` row that is not `ended` (`queued` or `running`), matched by `conversation_id` AND by the
 /// (instance, ref) pair: a queued inbound row has no `conversation_id` yet, and a row of another or a dead process is invisible to this
 /// process's in-memory turn control. Deleting such a row would drop a queued message's text and the resume record of a cut turn. The caller holds the conversation's turn slot. A read error is an `Err`: the caller skips the conversation.
 pub async fn has_open_work(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool> {
@@ -556,7 +556,7 @@ pub async fn has_open_work(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool
                               OR (t.channel_instance_id = c.channel_instance_id AND t.conversation_ref = c.conversation_ref))) \
              OR EXISTS (SELECT 1 FROM schedule s JOIN conversation c ON c.id = $1 \
                         WHERE s.channel_instance_id = c.channel_instance_id AND s.conversation_ref = c.conversation_ref \
-                          AND s.cancelled_at IS NULL AND s.failed_reason IS NULL)",
+                          AND s.cancelled_at IS NULL AND s.failed_reason IS NULL AND s.next_fire_at < 'infinity'::timestamptz)",
     )
     .bind(id)
     .fetch_one(pool)

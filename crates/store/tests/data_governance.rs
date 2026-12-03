@@ -736,6 +736,16 @@ async fn a_live_schedule_is_open_work_and_a_cancelled_or_failed_one_is_not() {
         .await
         .unwrap();
     assert!(has_open_work(&pool, c).await.unwrap(), "live again");
+    // A one-shot that already fired is retired at `infinity` with no cancel or failure: it is finished, not open work.
+    sqlx::query("UPDATE schedule SET next_fire_at = 'infinity'::timestamptz WHERE id = $1")
+        .bind(sched)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        !has_open_work(&pool, c).await.unwrap(),
+        "a fired one-shot is retired"
+    );
 }
 
 // ---------------------------------------------------------------- self_erase pending table
