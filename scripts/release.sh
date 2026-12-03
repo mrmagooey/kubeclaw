@@ -99,7 +99,9 @@ check_changelog_tagged() {
   if grep -qiE -- ' - unreleased[[:space:]]*$' <<<"$heading"; then
     die "CHANGELOG.md heading is '$heading': set its date (## [$VERSION] - YYYY-MM-DD) and follow docs/RELEASING.md before --publish"
   fi
-  if awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md | grep -qi 'Not tagged yet'; then
+  local section
+  section="$(awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md)"
+  if grep -qi 'Not tagged yet' <<<"$section"; then
     die "the CHANGELOG.md [$VERSION] section still says 'Not tagged yet': remove that paragraph (it would open the release notes) and follow docs/RELEASING.md"
   fi
 }
