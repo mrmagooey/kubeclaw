@@ -1274,6 +1274,166 @@ async fn repeated_crashes_consume_one_resume_each_and_the_last_one_ends_interrup
     assert_eq!(resumes_total("inbound", "exhausted"), exhausted + 1);
 }
 
+/// S3-1, T1: the execution epoch is part of a turn-mode token. A token the cut attempt minted (no epoch claim = epoch 0) is refused
+/// `turn_ended` (401) by the gateway once the turn is live again under its own id; the resumed attempt's own epoch is accepted.
+#[tokio::test]
+async fn a_token_minted_before_the_takeover_is_refused_by_the_gateway_after_the_resume() {
+    use kubeclaw_coordinator::gateway::{router, GatewayConfig, GatewayState};
+    let _m = METRICS.lock().await;
+    let w = world(vec![]).await;
+    let (s, _) = seed_inbound(&w, "c-epoch", json!("do the thing"), &[]).await;
+    assert_eq!(
+        row(&w.pool, s.id).await.execution,
+        0,
+        "the cut attempt ran as epoch 0"
+    );
+    let (entered, mut rx) = mpsc::unbounded_channel();
+    let registry = Arc::new(ConnectionRegistry::new());
+    let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
+    sink.set_pool(w.pool.clone());
+    let _frames = attach(&registry, CHAN);
+    let deps = build_deps(
+        &w.pool,
+        Arc::new(HangLlm { entered }),
+        w.cap.clone(),
+        sink.clone(),
+        w.pings.clone(),
+    );
+    let state = Arc::new(
+        GatewayState::try_new(
+            w.pool.clone(),
+            deps.policy.clone(),
+            deps.keyring.clone(),
+            deps.live_turns.clone(),
+            GatewayConfig::from_lookup(|_| None)
+                .unwrap()
+                .with_default_model("m"),
+            "http://127.0.0.1:1",
+        )
+        .unwrap(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router(state)).await.unwrap() });
+    let mint = |epoch: Option<i32>| {
+        deps.keyring
+            .as_ref()
+            .unwrap()
+            .mint_delegation(
+                &kubeclaw_broker::DelegationClaims {
+                    agent_run: None,
+                    sub: w.alice.0.to_string(),
+                    via: "capability:echo".into(),
+                    mode: kubeclaw_broker::DelegationMode::Turn,
+                    turn_id: Some(s.id.to_string()),
+                    channel_instance: Some(CHAN.into()),
+                    conversation_ref: Some("c-epoch".into()),
+                    depth: 1,
+                    epoch,
+                    task_id: None,
+                },
+                Duration::from_secs(120),
+            )
+            .unwrap()
+    };
+    let status = |token: String| {
+        let base = base.clone();
+        async move {
+            reqwest::Client::new()
+                .get(format!("{base}/v1/attachments/none"))
+                .header("x-kubeclaw-delegation", token)
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    // The token the cut attempt minted before the kill; the resumed attempt is not live yet.
+    let old = mint(None);
+    startup_of(&deps, &sink, 3).await;
+    rx.recv().await.expect("the resumed turn reached the model");
+    let r = row(&w.pool, s.id).await;
+    assert_eq!(
+        (r.state, r.resume_count, r.execution),
+        (TurnState::Running, 1, 1),
+        "{r:?}"
+    );
+    assert_eq!(
+        deps.live_turns.epoch(&s.id.to_string()),
+        Some(1),
+        "the resumed registration took the row's epoch"
+    );
+    assert_eq!(
+        status(old).await,
+        401,
+        "the cut attempt's token is turn_ended once the turn is live again"
+    );
+    assert_eq!(
+        status(mint(Some(0))).await,
+        401,
+        "an explicit epoch 0 is the same stale epoch"
+    );
+    assert_ne!(
+        status(mint(Some(1))).await,
+        401,
+        "positive control: the resumed attempt's own token passes the liveness check"
+    );
+}
+
+/// S3-7: the model or the routes changed with the restart that caused the resume. The pre-restart rows (an assistant row with a thinking
+/// block signed elsewhere and a completed tool call) replay into the new provider's request, the turn runs on the new model and completes.
+#[tokio::test]
+async fn a_turn_resumed_after_the_model_changed_replays_its_history_and_completes_on_the_new_model()
+{
+    let _m = METRICS.lock().await;
+    let mut w = world(vec![text_turn("done on the new model")]).await;
+    let assistant = json!([
+        {"type": "thinking", "thinking": "plan the call", "signature": "sig-from-the-old-provider"},
+        {"type": "text", "text": "calling"},
+        tool_use("tu-1", "ping", json!({}))
+    ]);
+    let (s, _) = seed_inbound(
+        &w,
+        "c-route",
+        json!("do the thing"),
+        &[("assistant", assistant), ("tool", tool_row("tu-1", "pong"))],
+    )
+    .await;
+    // The restarted process runs another model (and, in production, other routes) on its own provider.
+    w.deps = Arc::new(TurnDeps {
+        model: "model-after-the-change".to_string(),
+        builtins: vec![Arc::new(Ping(w.pings.clone()))],
+        ..common::rich_deps(w.pool.clone(), w.llm.clone(), w.cap.clone(), w.sink.clone())
+    });
+    w.startup(3).await;
+    let frames = w.until_end().await;
+    assert_reply(&frames, s.id, "done on the new model");
+    let reqs = w.llm.requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].model, "model-after-the-change");
+    assert_eq!(
+        reqs[0].messages.len(),
+        3,
+        "user, assistant and tool rows replayed: {:?}",
+        reqs[0].messages
+    );
+    assert_eq!(reqs[0].messages[0].content, json!("do the thing"));
+    assert_eq!(common::result_text(&reqs[0], "tu-1"), "pong");
+    let replayed = reqs[0].messages[1].content.to_string();
+    assert!(
+        replayed.contains("tu-1") && replayed.contains("calling"),
+        "the assistant row's call and text replay: {replayed}"
+    );
+    assert_eq!(w.pings.load(Ordering::SeqCst), 0, "no tool re-ran");
+    let r = until_ended(&w.pool, s.id).await;
+    assert_eq!(
+        (r.end_reason, r.execution),
+        (Some(EndReason::Completed), 1),
+        "{r:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_usage_budget_exhausted_during_the_downtime_refuses_the_resumed_model_call() {
     use kubeclaw_store::usage::{BudgetSubject, Metric, Period, Source};

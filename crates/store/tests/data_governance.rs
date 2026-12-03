@@ -542,6 +542,65 @@ async fn self_erase_and_admin_erase_audit_their_actor() {
 
 // ---------------------------------------------------------------- has_open_work
 
+/// S4-3 (docs/specs/2026-12-03-v2-scenario-review-fixes.md): an unfinished durable `turn` row is open work, found by `conversation_id` and
+/// by (instance, ref) (a queued inbound row has no conversation id yet); an ended row and another conversation's row are not.
+#[tokio::test]
+async fn has_open_work_counts_unfinished_turn_rows_by_id_and_by_ref() {
+    use kubeclaw_store::turn::{end, insert_running, EndReason, NewTurn, TurnKind};
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "dev", "none").await;
+    let user = insert_user(&pool, "u", None, "active").await;
+    let c = conv(&pool, "dev", "room").await;
+    let _other = conv(&pool, "dev", "elsewhere").await;
+    let new = |r: &str, conversation_id: Option<Uuid>| NewTurn {
+        id: Uuid::new_v4(),
+        kind: TurnKind::Inbound,
+        channel_instance_id: "dev".into(),
+        conversation_ref: r.into(),
+        principal_id: user,
+        conversation_id,
+        source_ref: None,
+        payload: Some(serde_json::json!({"text": "hello"})),
+        owner: Uuid::new_v4(),
+        lease: std::time::Duration::from_secs(60),
+        resume: None,
+    };
+    let put = |row: NewTurn| {
+        let pool = pool.clone();
+        async move {
+            let mut conn = pool.acquire().await.unwrap();
+            insert_running(&mut conn, &row).await.unwrap();
+            row.id
+        }
+    };
+    assert!(!has_open_work(&pool, c).await.unwrap());
+    // Another conversation's unfinished row does not count.
+    put(new("elsewhere", None)).await;
+    assert!(
+        !has_open_work(&pool, c).await.unwrap(),
+        "another conversation's turn"
+    );
+    // By ref only (no conversation_id yet).
+    let by_ref = put(new("room", None)).await;
+    assert!(
+        has_open_work(&pool, c).await.unwrap(),
+        "an unfinished turn found by (instance, ref)"
+    );
+    assert!(end(&pool, by_ref, EndReason::Completed).await.unwrap());
+    assert!(
+        !has_open_work(&pool, c).await.unwrap(),
+        "an ended turn is finished work"
+    );
+    // By conversation id.
+    let by_id = put(new("room", Some(c))).await;
+    assert!(
+        has_open_work(&pool, c).await.unwrap(),
+        "an unfinished turn found by conversation id"
+    );
+    assert!(end(&pool, by_id, EndReason::Failed).await.unwrap());
+    assert!(!has_open_work(&pool, c).await.unwrap());
+}
+
 #[tokio::test]
 async fn has_open_work_sees_each_cause_and_ignores_finished_work() {
     let (pool, _g) = db().await;

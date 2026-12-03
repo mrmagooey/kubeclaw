@@ -541,14 +541,19 @@ pub async fn idle_counts(pool: &PgPool, default_days: i32, scope: Scope<'_>) -> 
 }
 
 /// Whether the conversation has work retention must not destroy (spec 6.3 step 3): a pending `approval_request` for its instance and
-/// ref, a running task, or an `agent_run` that is not terminal (`pending`, `running`, `waiting`; the `agent_run_status_check` set of
-/// migration 0078). The caller holds the conversation's turn slot. A read error is an `Err`: the caller skips the conversation.
+/// ref, a running task, an `agent_run` that is not terminal (`pending`, `running`, `waiting`; the `agent_run_status_check` set of
+/// migration 0078), or a durable `turn` row that is not `ended` (`queued` or `running`), matched by `conversation_id` AND by the
+/// (instance, ref) pair: a queued inbound row has no `conversation_id` yet, and a row of another or a dead process is invisible to this
+/// process's in-memory turn control. Deleting such a row would drop a queued message's text and the resume record of a cut turn. The caller holds the conversation's turn slot. A read error is an `Err`: the caller skips the conversation.
 pub async fn has_open_work(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<bool> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM approval_request a JOIN conversation c ON c.id = $1 \
                         WHERE a.channel_instance = c.channel_instance_id AND a.conversation_ref = c.conversation_ref AND a.state = 'pending') \
              OR EXISTS (SELECT 1 FROM task WHERE conversation_id = $1 AND status = 'running') \
-             OR EXISTS (SELECT 1 FROM agent_run WHERE conversation_id = $1 AND status IN ('pending', 'running', 'waiting'))",
+             OR EXISTS (SELECT 1 FROM agent_run WHERE conversation_id = $1 AND status IN ('pending', 'running', 'waiting')) \
+             OR EXISTS (SELECT 1 FROM turn t JOIN conversation c ON c.id = $1 \
+                        WHERE t.state <> 'ended' AND (t.conversation_id = $1 \
+                              OR (t.channel_instance_id = c.channel_instance_id AND t.conversation_ref = c.conversation_ref)))",
     )
     .bind(id)
     .fetch_one(pool)

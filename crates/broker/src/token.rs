@@ -320,7 +320,7 @@ fn nonempty(v: &Option<String>) -> bool {
 }
 
 /// Shape rules (spec §4.1; task mode: background-tasks spec §8), enforced at BOTH mint and verify. Three
-/// modes: turn (turn_id), service (epoch) and task (task_id + the service epoch); each forbids the other modes' fields.
+/// modes: turn (turn_id; an optional epoch is the turn's execution epoch), service (epoch) and task (task_id + the service epoch); each forbids the other modes' fields.
 fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
     if c.sub.is_empty() {
         anyhow::bail!("delegation sub must not be empty");
@@ -349,8 +349,10 @@ fn check_delegation_shape(c: &DelegationClaims) -> anyhow::Result<()> {
                     "turn-mode delegation requires turn_id, channel_instance and conversation_ref"
                 );
             }
-            if c.epoch.is_some() {
-                anyhow::bail!("turn-mode delegation must not carry an epoch");
+            // A turn-mode `epoch` is the turn's EXECUTION epoch (docs/specs/2026-12-03-v2-scenario-review-fixes.md SR5), not a service
+            // principal's `token_epoch`: absent means 0; a negative one is forged.
+            if c.epoch.is_some_and(|e| e < 0) {
+                anyhow::bail!("turn-mode delegation epoch (the execution epoch) must not be negative");
             }
             if c.task_id.is_some() {
                 anyhow::bail!("turn-mode delegation must not carry a task_id");
@@ -1563,9 +1565,11 @@ mod tests {
         let mut c = turn_claims("tool:t");
         c.conversation_ref = Some(String::new());
         assert!(ring.mint_delegation(&c, ttl).is_err());
-        // turn carrying an epoch
+        // a turn-mode epoch is the turn's execution epoch (SR5): a positive one is valid, a negative one is forged
         let mut c = turn_claims("tool:t");
         c.epoch = Some(1);
+        assert!(ring.mint_delegation(&c, ttl).is_ok(), "the execution epoch of a re-executed turn");
+        c.epoch = Some(-1);
         assert!(ring.mint_delegation(&c, ttl).is_err());
         // service without epoch
         let mut c = service_claims();
@@ -1939,9 +1943,9 @@ mod tests {
                 },
             ),
             (
-                "turn with epoch",
+                "turn with a negative execution epoch",
                 ShapeWire {
-                    epoch: Some(1),
+                    epoch: Some(-1),
                     ..valid_turn_wire()
                 },
             ),

@@ -2481,7 +2481,7 @@ async fn dispatch_external_tool_call(
             let delegation = match deps.keyring.as_ref() {
                 Some(keyring) => match delegation::turn_delegation(
                     keyring,
-                    ctx,
+                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
                     format!("tool:{}", manifest.name),
                     &manifest.uses,
                     std::time::Duration::from_secs(manifest.timeout_seconds as u64)
@@ -2666,7 +2666,7 @@ async fn dispatch_external_tool_call(
             } else {
                 match delegation::turn_delegation(
                     keyring,
-                    ctx,
+                    ctx, deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
                     format!("capability:{}", capability.name),
                     &capability.uses,
                     crate::capability::delegation_ttl(),
@@ -4649,11 +4649,13 @@ async fn run_turn_inner(
     if let Some(p) = trail.take_presence() {
         p.finish().await;
     }
+    let ending_error_kind = EndingError::of(&ending);
     let (outcome, drain_left) = send_ending(deps, &ctx, ending, &trail).await;
     // Written AFTER the End went out (a crash between the two is settled by recovery as `interrupted`, never as a lost End), and
     // never changes what was sent: a database error is only logged.
-    // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process.
-    if (row_reason == kubeclaw_store::turn::EndReason::Failed && deps.turn_control.is_shut_down()) || drain_left {
+    // The shutdown flag (spec 11 item 2): a turn that FAILED while the process drains keeps its row `running` for the next process,
+    // unless the failure is a refusal (S3-6).
+    if failed_row_left_running(row_reason, &ending_error_kind, deps.turn_control.is_shut_down()) || drain_left {
         row_guard.leave_running();
     } else {
         row_guard.end(row_reason).await;
@@ -4662,6 +4664,34 @@ async fn run_turn_inner(
     run_turn_post(deps, &ctx, end_outcome, post_text, post_reply, &trail).await;
 
     outcome
+}
+
+/// What kind of error a turn ended with, read before `send_ending` consumes the ending (S3-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndingError {
+    /// Not an error ending (completed, cancelled, timed out).
+    None,
+    /// A deterministic refusal (quota, budget, anonymous denial, disabled principal, guard deny or guard-hook failure): the next process
+    /// would only refuse again and answer a second time, so the row ends `failed` even while draining.
+    Refusal,
+    /// Any other failure: during the drain it may be the shutdown itself, so the row stays `running`.
+    Other,
+}
+
+impl EndingError {
+    fn of(ending: &Ending) -> Self {
+        match ending {
+            Ending::Finished(Err(e)) if is_refusal(e) || withholds_post_text(e) => Self::Refusal,
+            Ending::Finished(Err(_)) => Self::Other,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Whether a turn that ended with `reason` leaves its row `running` for the next process: only a non-refusal failure while the process
+/// drains (spec 11 item 2; a refusal ends `failed` like outside the drain, S3-6).
+fn failed_row_left_running(reason: kubeclaw_store::turn::EndReason, error: &EndingError, shut_down: bool) -> bool {
+    reason == kubeclaw_store::turn::EndReason::Failed && shut_down && *error != EndingError::Refusal
 }
 
 /// Spec 3 (runtime safety): whether the End just buffered by a draining process is left for the next process's resume: reads the row
@@ -6754,6 +6784,21 @@ mod ending_outcome_tests {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_non_refusal_failure_leaves_the_row_running_during_the_drain() {
+        use super::{failed_row_left_running as left, Ending, EndingError};
+        use kubeclaw_store::turn::EndReason::{Completed, Failed};
+        let refusal = Ending::Finished(Err(super::PrincipalDisabled.into()));
+        let other = Ending::Finished(Err(anyhow::anyhow!("provider down")));
+        assert_eq!(EndingError::of(&refusal), EndingError::Refusal);
+        assert_eq!(EndingError::of(&other), EndingError::Other);
+        assert_eq!(EndingError::of(&Ending::Finished(Ok(super::TurnOutput { text: String::new(), rich: Default::default(), routed: false }))), EndingError::None);
+        assert!(left(Failed, &EndingError::Other, true), "a failure while draining may be the shutdown itself");
+        assert!(!left(Failed, &EndingError::Refusal, true), "a refusal is final");
+        assert!(!left(Failed, &EndingError::Other, false), "outside the drain every failure ends the row");
+        assert!(!left(Completed, &EndingError::None, true));
+    }
+
     #[test]
     fn follow_up_depth_saturates_and_never_wraps() {
         assert_eq!(super::follow_up_depth(None), 1);

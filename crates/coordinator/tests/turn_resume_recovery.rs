@@ -2102,14 +2102,25 @@ async fn a_row_whose_settle_fails_is_skipped_by_the_later_batches_of_the_pass_an
     .await
     .unwrap();
     let p = process(&pool);
-    let counts = p.startup(3).await;
+    let mut rec = p.recovery(3, 3600, true);
+    rec.retry_base = Duration::from_millis(5);
+    let counts = recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
     assert_eq!(counts.interrupted, (n - 1) as u64, "{counts:?}");
     let (attempts, called): (i64, bool) =
         sqlx::query_as("SELECT last_value, is_called FROM settle_attempts")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!((attempts, called), (1, true), "tried once in the pass");
+    // Once per claim attempt (never by a later batch of the same attempt); the startup pass makes its claim again
+    // `STARTUP_CLAIM_RETRIES` times for a row it left (S3-2).
+    let tries = 1 + i64::from(kubeclaw_coordinator::turn::recovery::STARTUP_CLAIM_RETRIES);
+    assert_eq!(
+        (attempts, called),
+        (tries, true),
+        "tried once per claim attempt"
+    );
     let ended: i64 =
         sqlx::query_scalar("SELECT count(*) FROM turn WHERE id = ANY($1) AND state = 'ended'")
             .bind(&ids[1..])
@@ -2206,4 +2217,239 @@ async fn queued_rows_over_several_batches_are_all_admitted_in_per_key_order() {
             "key {k} started out of order: {started:?}"
         );
     }
+}
+
+// ---------- scenario review SR5 (docs/specs/2026-12-03-v2-scenario-review-fixes.md) ----------
+
+/// An adapter session attached to `instance`: the frames the coordinator sends it.
+fn attach_frames(
+    p: &Proc,
+    instance: &str,
+) -> tokio::sync::mpsc::Receiver<Result<kubeclaw_proto::channel::CoordinatorMsg, tonic::Status>> {
+    let (tx, rx) = tokio::sync::mpsc::channel(64);
+    p.registry
+        .attach(instance.to_string(), Default::default(), tx, "h".into());
+    rx
+}
+
+/// The `(turn id, error code, error message)` of every End waiting on `rx`.
+fn ends_on(
+    rx: &mut tokio::sync::mpsc::Receiver<
+        Result<kubeclaw_proto::channel::CoordinatorMsg, tonic::Status>,
+    >,
+) -> Vec<(String, String, String)> {
+    use kubeclaw_proto::channel::coordinator_msg::Payload;
+    let mut out = Vec::new();
+    while let Ok(m) = rx.try_recv() {
+        if let Some(Payload::OutboundEnd(e)) = m.unwrap().payload {
+            let (code, message) = e.error.map(|x| (x.code, x.message)).unwrap_or_default();
+            out.push((e.turn_id, code, message));
+        }
+    }
+    out
+}
+
+/// S3-2: a failed claim transaction is retried with backoff before the startup pass gives up; the row is taken over by the retry.
+#[tokio::test]
+async fn the_startup_claim_is_retried_after_a_transient_failure_and_the_row_is_still_resumed() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-retry", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-retry", "c1", user).await;
+    let p = process(&pool);
+    let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let mut rec = p.recovery(3, 3600, true);
+    rec.retry_base = Duration::from_millis(5);
+    let seen = calls.clone();
+    // The first two claim transactions fail (a database that is still warming up), the third works.
+    rec.claim_fault = Some(Arc::new(move || {
+        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 2
+    }));
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .expect("a transient claim failure is retried, not returned");
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
+    assert_taken_over(&p, id).await;
+    until_ended(&pool, id).await;
+
+    // Every attempt failing: the pass returns the error and the row is left untouched (the periodic loop ends it; it never resumes it).
+    let other = seed_plain_inbound(&pool, "chan-retry", "c2", user).await;
+    let mut rec = p.recovery(3, 3600, true);
+    rec.retry_base = Duration::from_millis(5);
+    rec.claim_fault = Some(Arc::new(|| true));
+    assert!(recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .is_err());
+    let r = row(&pool, other).await;
+    assert_eq!((r.state, r.resume_count), (TurnState::Running, 0), "{r:?}");
+}
+
+/// S3-2: a failed fact read says nothing about the row. It stays `running` under its dead owner (never ended `interrupted`), and a later
+/// pass resumes it.
+#[tokio::test]
+async fn a_fact_read_error_leaves_the_row_for_a_later_pass_instead_of_ending_it() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-facts", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-facts", "c1", user).await;
+    let p = process(&pool);
+    sqlx::query("ALTER TABLE authz_audit RENAME TO authz_audit_away")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut rec = p.recovery(3, 3600, true);
+    rec.retry_base = Duration::from_millis(5);
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .expect("a row-level read failure is not a pass failure");
+    let r = row(&pool, id).await;
+    assert_eq!(
+        (r.state, r.resume_count, r.end_reason),
+        (TurnState::Running, 0, None),
+        "left as it was: {r:?}"
+    );
+    assert_ne!(r.owner_instance, p.id());
+    sqlx::query("ALTER TABLE authz_audit_away RENAME TO authz_audit")
+        .execute(&pool)
+        .await
+        .unwrap();
+    recover_startup(&p.recovery(3, 3600, true), Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    assert_taken_over(&p, id).await;
+}
+
+/// S3-3: a panic in a resumed turn ends the row `failed` and sends the generic error End the adapter's open Start is waiting for.
+#[tokio::test]
+async fn a_panic_in_a_resumed_turn_ends_the_row_failed_and_sends_the_generic_error_end() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-panic", "none").await;
+    let user = insert_active_user(&pool).await;
+    let id = seed_plain_inbound(&pool, "chan-panic", "c1", user).await;
+    let p = process(&pool);
+    let mut rx = attach_frames(&p, "chan-panic");
+    let mut rec = p.recovery(3, 3600, true);
+    let sink = p.sink.clone();
+    // The turn was bound by the body before it panicked; the hook binds it the same way.
+    rec.resume_fault = Some(Arc::new(move || {
+        kubeclaw_coordinator::turn::OutboundSink::bind_turn(&*sink, &id.to_string(), "chan-panic");
+        panic!("injected panic in a resumed turn");
+    }));
+    recover_startup(&rec, Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    let r = until_ended(&pool, id).await;
+    assert_eq!(r.end_reason, Some(EndReason::Failed), "{r:?}");
+    let mut ends = Vec::new();
+    for _ in 0..100 {
+        ends.extend(ends_on(&mut rx));
+        if !ends.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        ends,
+        vec![(
+            id.to_string(),
+            "turn_error".to_string(),
+            "internal error".to_string()
+        )],
+        "the generic error End, the same text as a live inbound panic"
+    );
+}
+
+/// S3-4: a `running` row whose End was already routed (`end_routed_at`, or a stored `channel_outbound` row) that recovery cannot resume
+/// ends `completed` and no coded `coordinator_restarted` End follows the reply the user has.
+#[tokio::test]
+async fn a_non_resumable_row_whose_end_was_already_routed_ends_completed_and_sends_nothing() {
+    let _m = METRICS.lock().await;
+    let (pool, _g) = test_pool().await;
+    insert_instance(&pool, "chan-routed", "none").await;
+    let user = insert_active_user(&pool).await;
+    let routed = seed_plain_inbound(&pool, "chan-routed", "c-routed", user).await;
+    let stored = seed_plain_inbound(&pool, "chan-routed", "c-stored", user).await;
+    let plain = seed_plain_inbound(&pool, "chan-routed", "c-plain", user).await;
+    assert!(turn_store::set_end_routed(&pool, routed).await.unwrap());
+    kubeclaw_store::channel_outbound::enqueue(
+        &pool,
+        "chan-routed",
+        &stored.to_string(),
+        "c-stored",
+        b"end-frame",
+    )
+    .await
+    .unwrap();
+    let p = process(&pool);
+    let mut rx = attach_frames(&p, "chan-routed");
+    // Resume off (KUBECLAW_TURN_MAX_RESUMES=0): no row is resumable.
+    let counts = recover_startup(&p.recovery(0, 3600, true), Phase1Gate::new().signal())
+        .await
+        .unwrap();
+    for id in [routed, stored] {
+        let r = until_ended(&pool, id).await;
+        assert_eq!(r.end_reason, Some(EndReason::Completed), "{r:?}");
+    }
+    let r = until_ended(&pool, plain).await;
+    assert_eq!(
+        r.end_reason,
+        Some(EndReason::Interrupted),
+        "positive control: a row with no routed End: {r:?}"
+    );
+    assert_eq!(counts.interrupted, 1, "{counts:?}");
+    let ends = ends_on(&mut rx);
+    assert_eq!(
+        ends.len(),
+        1,
+        "only the control row gets the coded End: {ends:?}"
+    );
+    assert_eq!(
+        (ends[0].0.as_str(), ends[0].1.as_str()),
+        (plain.to_string().as_str(), "coordinator_restarted")
+    );
+}
+
+/// S3-6: while the process drains, a turn that ends with a REFUSAL (here a disabled principal) ends its row `failed` like outside the
+/// drain; the next process would only refuse again and answer a second time. (A non-refusal failure keeps the row `running`:
+/// `a_failing_scheduled_turn_ends_failed_but_stays_running_during_the_drain`.)
+#[tokio::test]
+async fn a_refusal_during_the_drain_ends_the_row_failed() {
+    let (pool, _g) = test_pool().await;
+    let (principal, channel, _schedule) = common::due_schedule_fixture(&pool).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(principal.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let p1 = process_with_llm(&pool, text_reply("never asked"));
+    let _frames = attach_frames(&p1, &channel);
+    let ctx = common::turn_ctx(&pool, principal, &channel, "drain-refusal").await;
+    let id = Uuid::parse_str(&ctx.turn_id.0).unwrap();
+    let new = running_row(
+        p1.id(),
+        TurnKind::Inbound,
+        id,
+        &channel,
+        &ctx.conversation_ref,
+        principal.0,
+        ctx.conversation.0,
+        "x".into(),
+    );
+    let mut conn = pool.acquire().await.unwrap();
+    turn_store::insert_running(&mut conn, &new).await.unwrap();
+    drop(conn);
+    kubeclaw_coordinator::turn::OutboundSink::bind_turn(&*p1.sink, &ctx.turn_id.0, &channel);
+    p1.deps.turn_control.shutdown();
+    kubeclaw_coordinator::turn::run_turn(&p1.deps, ctx, Some("hello".into()), vec![])
+        .await
+        .unwrap();
+    let r = until_ended(&pool, id).await;
+    assert_eq!(
+        r.end_reason,
+        Some(EndReason::Failed),
+        "a refusal is final even while draining: {r:?}"
+    );
 }

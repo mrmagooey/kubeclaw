@@ -690,3 +690,40 @@ async fn the_schedule_transaction_variants_roll_back_together() {
         ScheduleWrite::SkippedCancelled
     );
 }
+
+/// S3-1, T1 (migration 0098): the execution epoch is 0 at insert and increases by one on EVERY re-execution under the same id: a plain
+/// takeover (a young queued re-run) and a takeover for resume (a resume, a scheduled `pre_input` re-run) alike. `resume_count` moves only
+/// with the second, so it cannot be the epoch.
+#[tokio::test]
+async fn the_execution_epoch_increases_on_every_takeover() {
+    let w = world().await;
+    let t = new_turn(&w, OTHER);
+    admit(&w, None, &t, true).await;
+    let get_row = || async { get(&w.pool, t.id).await.unwrap().unwrap() };
+    let r = get_row().await;
+    assert_eq!((r.execution, r.resume_count), (0, 0), "a first execution");
+    assert!(take_over(&w.pool, t.id, ME, LEASE).await.unwrap());
+    let r = get_row().await;
+    assert_eq!(
+        (r.execution, r.resume_count),
+        (1, 0),
+        "a plain takeover bumps the epoch only"
+    );
+    assert!(take_over_for_resume(&w.pool, t.id, ME, LEASE, 3)
+        .await
+        .unwrap());
+    let r = get_row().await;
+    assert_eq!(
+        (r.execution, r.resume_count),
+        (2, 1),
+        "a takeover for resume bumps both"
+    );
+    // A refused takeover (no resume left) changes nothing.
+    assert!(!take_over_for_resume(&w.pool, t.id, ME, LEASE, 1)
+        .await
+        .unwrap());
+    assert_eq!(get_row().await.execution, 2);
+    // A lease renewal is not a re-execution.
+    renew_leases(&w.pool, ME, LEASE).await.unwrap();
+    assert_eq!(get_row().await.execution, 2);
+}

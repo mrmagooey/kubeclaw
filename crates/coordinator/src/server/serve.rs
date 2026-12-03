@@ -175,8 +175,9 @@ pub async fn serve(
             match crate::turn::recovery::recover_startup(&recovery, signal).await {
                 Ok(c) if c != Default::default() => tracing::info!(?c, "startup turn recovery settled rows"),
                 Ok(_) => {}
-                // Not fatal: the 30 s loop retries, and the lazy heal still covers an orphan `tool_use`.
-                Err(e) => tracing::error!(error = %e, "startup turn recovery failed; the turn_recovery loop will retry"),
+                // Not fatal, but not retried either: the claim was already retried with backoff, and the 30 s loop only SETTLES what is left
+                // (it ends a `running` row `interrupted` and never resumes it); the lazy heal still covers an orphan `tool_use`.
+                Err(e) => tracing::error!(error = %e, "startup turn recovery failed after its retries; the rows it did not reach will be ended interrupted by the periodic turn_recovery loop (it does not resume them)"),
             }
         });
     }

@@ -92,10 +92,13 @@ pub struct TurnRow {
     pub resume: Option<Value>,
     /// Takeovers for resume so far ([`take_over_for_resume`]).
     pub resume_count: i32,
+    /// The execution epoch (migration 0098): 0 for the first execution, +1 for every re-execution under this id ([`take_over`],
+    /// [`take_over_for_resume`]). A turn-mode delegation token carries it; the gateway refuses a token of an earlier execution.
+    pub execution: i32,
 }
 
 const COLUMNS: &str = "id, kind, channel_instance_id, conversation_ref, principal_id, conversation_id, source_ref, payload, state, \
-                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count";
+                       end_reason, end_routed_at, owner_instance, lease_until, created_at, started_at, ended_at, resume, resume_count, execution";
 
 fn decode<T>(col: &str, v: Option<T>) -> Result<T, sqlx::Error> {
     v.ok_or_else(|| sqlx::Error::Decode(format!("turn.{col}: unknown value").into()))
@@ -128,6 +131,7 @@ impl TurnRow {
             ended_at: r.try_get("ended_at")?,
             resume: r.try_get("resume")?,
             resume_count: r.try_get("resume_count")?,
+            execution: r.try_get("execution")?,
         })
     }
 
@@ -512,8 +516,8 @@ pub async fn claim_lapsed_excluding(
     rows.iter().map(TurnRow::from_row).collect()
 }
 
-/// Makes `self_owner` the owner of an unfinished row with a fresh lease (the former owner's renewals then touch nothing). `false`
-/// when the row is ended or absent.
+/// Makes `self_owner` the owner of an unfinished row with a fresh lease (the former owner's renewals then touch nothing) and bumps its
+/// execution epoch (every caller re-runs the row). `false` when the row is ended or absent.
 pub async fn take_over(
     exec: impl PgExecutor<'_>,
     id: Uuid,
@@ -521,7 +525,8 @@ pub async fn take_over(
     lease: Duration,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3) WHERE id = $1 AND state <> 'ended'",
+        "UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3), execution = execution + 1 \
+         WHERE id = $1 AND state <> 'ended'",
     )
     .bind(id)
     .bind(self_owner)
@@ -572,8 +577,8 @@ pub async fn take_over_for_resume(
     max_resumes: i32,
 ) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3), resume_count = resume_count + 1 \
-         WHERE id = $1 AND state = 'running' AND resume_count < $4",
+        "UPDATE turn SET owner_instance = $2, lease_until = now() + make_interval(secs => $3), resume_count = resume_count + 1, \
+         execution = execution + 1 WHERE id = $1 AND state = 'running' AND resume_count < $4",
     )
     .bind(id)
     .bind(self_owner)
