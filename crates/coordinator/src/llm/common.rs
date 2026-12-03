@@ -166,8 +166,13 @@ pub(crate) fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
 /// The one HTTP client every provider uses: bounded by `REQUEST_TIMEOUT`, never following a redirect (the broker is the only
 /// upstream; the gateway passes responses through as-is).
 pub(crate) fn http_client() -> reqwest::Client {
+    http_client_with(REQUEST_TIMEOUT)
+}
+
+/// [`http_client`] with a caller-chosen total timeout (the audio client uses shorter ones); still never follows a redirect.
+pub(crate) fn http_client_with(timeout: Duration) -> reqwest::Client {
     reqwest::Client::builder()
-        .timeout(REQUEST_TIMEOUT)
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("reqwest client with only a timeout set cannot fail to build")
@@ -190,14 +195,44 @@ pub(crate) async fn send_with_retry(
     provider: &str,
     headers: impl Fn() -> anyhow::Result<Vec<(&'static str, String)>>,
 ) -> anyhow::Result<reqwest::Response> {
+    send_with_retry_with(
+        "LLM",
+        url,
+        retryable,
+        || {
+            let mut request = http.post(url);
+            for (name, value) in headers()? {
+                request = request.header(name, value);
+            }
+            Ok(request.json(body))
+        },
+        // A retried attempt is its own request for the metrics; the final attempt is counted by the caller of `complete`.
+        |status, secs| {
+            crate::turn::metrics::record_llm_request(
+                crate::turn::metrics::LlmOutcome::from_status(status.as_u16()),
+                provider,
+                secs,
+            )
+        },
+    )
+    .await
+}
+
+/// The retry loop behind [`send_with_retry`], free of the request shape: `build` makes a fresh request for every attempt (so a
+/// token or a body is rebuilt, never reused), `what` names the call in the final error (`broker rejected {what} request`) and in the
+/// retry log, and `on_retry` is told the status and the seconds of each attempt that is about to be retried.
+pub(crate) async fn send_with_retry_with(
+    what: &str,
+    url: &str,
+    retryable: fn(reqwest::StatusCode) -> bool,
+    build: impl Fn() -> anyhow::Result<reqwest::RequestBuilder>,
+    on_retry: impl Fn(reqwest::StatusCode, f64),
+) -> anyhow::Result<reqwest::Response> {
     let mut attempt = 0u32;
     loop {
-        let mut request = http.post(url);
-        for (name, value) in headers()? {
-            request = request.header(name, value);
-        }
+        let request = build()?;
         let attempt_started = std::time::Instant::now();
-        let resp = request.json(body).send().await.map_err(|e| {
+        let resp = request.send().await.map_err(|e| {
             LlmRequestError::from_reqwest(&e, format!("calling broker at {url}: {e}"))
         })?;
 
@@ -210,23 +245,18 @@ pub(crate) async fn send_with_retry(
                 .error_for_status()
                 .expect_err("a non-success status must produce an error here");
             return Err(LlmRequestError::new(
-                format!("broker rejected LLM request: {err}"),
+                format!("broker rejected {what} request: {err}"),
                 RequestFailure::Status(status.as_u16()),
             ));
         }
-        // A retried attempt is its own request for the metrics; the final attempt is counted by the caller of `complete`.
-        crate::turn::metrics::record_llm_request(
-            crate::turn::metrics::LlmOutcome::from_status(status.as_u16()),
-            provider,
-            attempt_started.elapsed().as_secs_f64(),
-        );
+        on_retry(status, attempt_started.elapsed().as_secs_f64());
         let delay = retry_delay(attempt, parse_retry_after(resp.headers()));
         tracing::warn!(
             %status,
             attempt = attempt + 1,
             max_retries = MAX_RETRIES,
             delay_ms = delay.as_millis() as u64,
-            "LLM request failed with a retryable status; retrying"
+            "{what} request failed with a retryable status; retrying"
         );
         tokio::time::sleep(delay).await;
         attempt += 1;
@@ -427,5 +457,62 @@ mod tests {
             err.downcast_ref::<LlmRequestError>().unwrap().failure,
             RequestFailure::Status(503)
         );
+    }
+
+    #[tokio::test]
+    async fn send_with_retry_with_builds_every_attempt_and_reports_retries() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/x"))
+            .respond_with(ResponseTemplate::new(503))
+            .up_to_n_times(2)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/x"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let http = http_client();
+        let url = format!("{}/x", server.uri());
+        let built = AtomicUsize::new(0);
+        let retried = std::sync::Mutex::new(Vec::new());
+        let resp = send_with_retry_with(
+            "audio",
+            &url,
+            only_503,
+            || {
+                built.fetch_add(1, Ordering::SeqCst);
+                Ok(http.post(&url).body("raw"))
+            },
+            |status, secs| {
+                assert!(secs >= 0.0);
+                retried.lock().unwrap().push(status.as_u16());
+            },
+        )
+        .await
+        .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(built.load(Ordering::SeqCst), 3);
+        assert_eq!(*retried.lock().unwrap(), vec![503, 503]);
+        assert_eq!(server.received_requests().await.unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn send_with_retry_with_names_what_in_the_final_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/x"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        let http = http_client();
+        let url = format!("{}/x", server.uri());
+        let err = send_with_retry_with("audio", &url, only_503, || Ok(http.post(&url)), |_, _| {})
+            .await
+            .unwrap_err();
+        let e = err.downcast_ref::<LlmRequestError>().expect("typed error");
+        assert_eq!(e.failure, RequestFailure::Status(400));
+        assert!(e.to_string().starts_with("broker rejected audio request:"));
     }
 }
