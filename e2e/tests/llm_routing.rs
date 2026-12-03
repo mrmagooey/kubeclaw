@@ -255,20 +255,9 @@ fn run_down_profile(env: &Env, task: &str) -> Result<(String, Vec<Value>)> {
 /// The coordinator's `/metrics` body, read through a `kubectl port-forward` to its metrics listener (inside the pod's network namespace,
 /// so the metrics NetworkPolicy does not apply).
 fn coordinator_metrics() -> Result<String> {
-    let local_port = free_port();
-    let mut child = kubectl_cmd()
-        .args([
-            "port-forward",
-            "-n",
-            NAMESPACE,
-            "deploy/coordinator",
-            &format!("{local_port}:9004"),
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .context("spawn kubectl port-forward to the coordinator's metrics listener")?;
-    let body = wait_until(
+    let pf = PortForward::start_target(NAMESPACE, "deploy/coordinator", 9004)?;
+    let local_port = pf.local_port;
+    wait_until(
         "the coordinator's metrics listener",
         Duration::from_secs(30),
         Duration::from_millis(500),
@@ -281,10 +270,7 @@ fn coordinator_metrics() -> Result<String> {
             )
         },
         || format!("port {local_port}"),
-    );
-    let _ = child.kill();
-    let _ = child.wait();
-    body
+    )
 }
 
 /// The value of `kubeclaw_llm_fallbacks_total` for the hop `DOWN_MODEL` to `ROUTED_MODEL`, summed over its reasons.
@@ -384,7 +370,7 @@ fn a_run_on_a_failing_primary_is_answered_by_the_fallback_and_the_ledger_names_t
         "the fallback counter to count the hops",
         BUDGET,
         Duration::from_millis(500),
-        || Ok(Some(fallback_hops()?).filter(|n| *n >= hops_before + 1.0)),
+        || Ok(fallback_hops().ok().filter(|n| *n >= hops_before + 1.0)),
         || format!("before {hops_before}, now {:?}", fallback_hops()),
     )?;
     ensure!(
