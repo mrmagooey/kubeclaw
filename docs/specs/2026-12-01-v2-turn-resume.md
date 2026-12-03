@@ -467,3 +467,26 @@ listener) stand; startup recovery now claims every foreign row (R5) and gates th
 - **Inbound record without `conversation_kind` is not resumable.** `InboundTurnPayload.conversation_kind` is not optional, so a stored inbound
   record always carries it; one without is damaged and ends `interrupted` with outcome `not_resumable` instead of being read as a direct chat by
   the group gate. A user-row write that finds no `running` row to record the resume state on logs a warning (the turn then has no resume record).
+- **R14 corrected: an old token is NOT dead (scenario review S3-1, cycle SR5).** The row above claimed "old tokens are dead with the old process". That held
+  only while a cut turn's id never became live again. A resumed turn registers under the SAME id, the signing key ring is loaded from a file (it survives a
+  restart) and a Job or capability pod outlives the coordinator, so a turn-mode delegation token minted before the restart passed the gateway's liveness
+  check again and its calls landed in a turn that no longer waited for them. Fix: every re-execution of a turn row under the same id (a resume takeover, a
+  scheduled `pre_input` re-run, a young queued re-run) bumps `turn.execution` (migration 0098; `take_over` and `take_over_for_resume`), recovery announces
+  that epoch to `LiveTurns` (`expect_epoch`) before the run starts, the registration stores it, every turn-mode token minted afterwards carries it as the
+  claim `epoch` (omitted when 0; the shape rule now lets a turn-mode token carry an `epoch`, which is the execution epoch there and not a service
+  principal's `token_epoch`), and the gateway's liveness check (`LiveTurns::is_live_at`) refuses a token whose epoch differs from the live one
+  (`turn_ended`, 401). `resume_count` could not serve: it moves only on a takeover for resume and is bounded by `KUBECLAW_TURN_MAX_RESUMES`. Child tokens a
+  capability derives from a parent token inherit its epoch. New residual (risk 478): the per-turn nested-call counter and the agent-slot counter live in
+  `LiveTurns` and start from zero at each re-execution, so one turn can spend up to `KUBECLAW_TURN_MAX_RESUMES + 1` times the cap.
+- **Startup claim retried (S3-2).** The startup claim is retried up to 3 times (waits of 1 s, 2 s and 4 s) when a claim transaction fails or a row was left by
+  a failed per-row step, before `startup_done` is released; a failed fact read in `decide` leaves the row as it is (it is not ended `interrupted`) for the retry.
+  The periodic pass never resumes, so a row the startup pass leaves ends `interrupted` there.
+- **Panic of a resumed turn (S3-3).** The panic arm of `spawn_resume_run` ends the row `failed` (unless draining), sends the generic error End
+  (`turn_error`, "internal error", as `handle_inbound` does) and settles a scheduled row's pending delivery.
+- **A routed End is respected by the settle path (S3-4).** `settle_row` ends a `running` row whose `end_routed_at` is set, or that has a
+  `channel_outbound` row, as `completed` and sends no coded End.
+- **Drain refusals (S3-6).** During the drain only a non-refusal failure leaves the row `running`; a refusal (`is_refusal` and the guard-withhold errors)
+  ends it `failed` as outside the drain.
+- **Inbound pre-input window (S3-5, documented, not changed).** An inbound turn cut while its attachment hooks, speech-to-text or `on_turn_pre` run (before
+  its user row is stored) has no resume record and is not resumed; the user must send the message again. Re-running it from the payload would repeat the
+  paid transcription and hook spend.

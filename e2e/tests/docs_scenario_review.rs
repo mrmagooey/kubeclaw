@@ -226,3 +226,47 @@ fn risk_165_says_every_line_ending_frames_events() {
         ],
     );
 }
+
+/// SR5 (S3, S4-3): the turn-resume fixes. Risk 478, the corrected R14, the INSTALL and scenario-gaps sentences about the unresumed pre-input window,
+/// the retry of the startup claim and the epoch of a turn's tokens.
+#[test]
+fn turn_resume_epoch_retry_and_pre_input_window_are_documented() {
+    assert_risk_exists(478);
+    assert!(highest_risk(&read_raw("docs/PROJECT-STATE.md")) >= 478);
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &read_norm("docs/PROJECT-STATE.md"),
+        &[
+            "478. **A re-executed turn starts with fresh gateway budgets, and the workloads of the cut attempt lose their calls.**",
+            "bumps the row's execution epoch",
+            "`KUBECLAW_TURN_MAX_RESUMES + 1` times those caps",
+            "a refusal (quota, usage budget, disabled principal, guard deny) ends the row `failed` as outside the drain",
+        ],
+    );
+    assert_mentions(
+        "docs/INSTALL.md",
+        &read_norm("docs/INSTALL.md"),
+        &[
+            "An inbound message cut while its hooks or its transcription run is NOT resumed, and the user must send it again.",
+            "after the `on_attachment` hooks, the speech-to-text of voice notes and the `on_turn_pre` hooks have run",
+            "a claim that fails (a database still warming up after a restart) is retried up to 3 times, after 1 s, 2 s and 4 s",
+            "The tokens of the cut attempt stop working.",
+            "(risk 478)",
+            "no `coordinator_restarted` End follows the reply",
+        ],
+    );
+    assert_mentions(
+        "docs/scenario-gaps.md",
+        &read_norm("docs/scenario-gaps.md"),
+        &[
+            "an inbound turn cut while its attachment hooks, speech-to-text or `on_turn_pre` run (before its user message is stored) is NOT resumed and the user must send the message again",
+            "the delegation tokens of a cut attempt are refused after a resume",
+            "(risk 478)",
+        ],
+    );
+    assert_mentions(
+        "docs/specs/2026-12-01-v2-turn-resume.md",
+        &read_norm("docs/specs/2026-12-01-v2-turn-resume.md"),
+        &["R14 corrected: an old token is NOT dead"],
+    );
+}
