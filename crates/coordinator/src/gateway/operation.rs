@@ -74,6 +74,20 @@ pub(crate) trait Operation: Send + Sync + 'static {
     /// The usage ledger's view of a read usage (docs/specs/2026-12-01-v2-usage-budgets.md 5.3): `None` = the call carried no usable
     /// usage block (counted as unmeasured, no row).
     fn measured(usage: &Self::Usage, model: &str) -> Option<crate::usage::Measured>;
+    /// The body sent upstream (default: the caller's bytes, verbatim). An operation that must change
+    /// the request (chat: `stream_options.include_usage`) prepared the replacement while validating.
+    fn upstream_body(_parsed: &Self::Parsed, body: bytes::Bytes) -> bytes::Bytes {
+        body
+    }
+    /// True when the stream the CALLER sees must drop the events `is_usage_only_event` names (the
+    /// gateway asked for them, the caller did not). They are still scanned for metering.
+    fn strips_usage_events(_parsed: &Self::Parsed) -> bool {
+        false
+    }
+    /// One complete SSE event block that carries only the usage the gateway itself requested.
+    fn is_usage_only_event(_block: &str) -> bool {
+        false
+    }
     /// The operation's own tracing target/line.
     fn log_completed(log: &RequestLog, usage: Self::Usage);
 }
@@ -301,6 +315,102 @@ fn upstream_failure<Op: Operation>(e: UpstreamError) -> Reason {
     }
 }
 
+/// Drops the usage-only events the gateway requested but the caller did not (see
+/// `Operation::strips_usage_events`). Only COMPLETE events are released, so a client sees whole
+/// events; both `\n\n` and `\r\n\r\n` terminate one. An event that never terminates within the
+/// SSE bound turns stripping off and is passed through.
+struct EventStripper<Op: Operation> {
+    buf: Vec<u8>,
+    off: bool,
+    _op: std::marker::PhantomData<Op>,
+}
+
+impl<Op: Operation> Default for EventStripper<Op> {
+    fn default() -> Self {
+        EventStripper {
+            buf: Vec::new(),
+            off: false,
+            _op: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<Op: Operation> EventStripper<Op> {
+    /// End offset (after the terminator) of the first complete event in `buf`.
+    fn first_event_end(buf: &[u8]) -> Option<usize> {
+        let find = |pat: &[u8]| {
+            buf.windows(pat.len())
+                .position(|w| w == pat)
+                .map(|i| i + pat.len())
+        };
+        match (find(b"\n\n"), find(b"\r\n\r\n")) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
+    /// The bytes to send on for one upstream read.
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.off {
+            return chunk.to_vec();
+        }
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        while let Some(end) = Self::first_event_end(&self.buf) {
+            let event: Vec<u8> = self.buf.drain(..end).collect();
+            if !Op::is_usage_only_event(&String::from_utf8_lossy(&event)) {
+                out.extend_from_slice(&event);
+            }
+        }
+        if self.buf.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES {
+            self.off = true;
+            out.append(&mut self.buf);
+        }
+        out
+    }
+
+    /// The unterminated tail left when the upstream ended.
+    fn finish(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+}
+
+/// The caller's stream: every upstream read passes through the usage scan and the optional stripper;
+/// the call is recorded once, before the caller sees the end of the body.
+fn tee<Op: Operation>(
+    upstream: reqwest::Response,
+    mut guard: StreamGuard<Op>,
+    mut strip: Option<EventStripper<Op>>,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    async_stream::stream! {
+        let mut upstream = Box::pin(upstream.bytes_stream());
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    guard.scan(&bytes);
+                    let out = match strip.as_mut() {
+                        Some(s) => bytes::Bytes::from(s.push(&bytes)),
+                        None => bytes,
+                    };
+                    if !out.is_empty() {
+                        yield Ok::<bytes::Bytes, std::io::Error>(out);
+                    }
+                }
+                Err(e) => {
+                    guard.finish().await;
+                    yield Err(std::io::Error::other(e));
+                    return;
+                }
+            }
+        }
+        // The upstream ended: the call is recorded once, here, before the caller sees the end of the body.
+        guard.finish().await;
+        if let Some(tail) = strip.as_mut().map(EventStripper::finish).filter(|t| !t.is_empty()) {
+            yield Ok(bytes::Bytes::from(tail));
+        }
+    }
+}
+
 async fn perform<Op: Operation>(
     state: &Arc<GatewayState>,
     route: &UpstreamRoute,
@@ -315,6 +425,8 @@ async fn perform<Op: Operation>(
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
+    let strip = Op::strips_usage_events(&parsed).then(EventStripper::<Op>::default);
+    let body = Op::upstream_body(&parsed, body);
     let upstream = match state.upstream.forward(route, body, &extra).await {
         Ok(r) => r,
         Err(e) => {
@@ -351,27 +463,9 @@ async fn perform<Op: Operation>(
     };
 
     if status.is_success() && Op::wants_stream(&parsed) {
-        let mut guard = StreamGuard::<Op>::new(log, permit).with_ledger(ledger);
-        let tee = async_stream::stream! {
-            let mut upstream = Box::pin(upstream.bytes_stream());
-            while let Some(chunk) = upstream.next().await {
-                match chunk {
-                    Ok(bytes) => {
-                        guard.scan(&bytes);
-                        yield Ok::<bytes::Bytes, std::io::Error>(bytes);
-                    }
-                    Err(e) => {
-                        guard.finish().await;
-                        yield Err(std::io::Error::other(e));
-                        return;
-                    }
-                }
-            }
-            // The upstream ended: the call is recorded once, here, before the caller sees the end of the body.
-            guard.finish().await;
-        };
+        let guard = StreamGuard::<Op>::new(log, permit).with_ledger(ledger);
         return builder
-            .body(Body::from_stream(tee))
+            .body(Body::from_stream(tee(upstream, guard, strip)))
             .map_err(|_| Reason::Internal);
     }
 
@@ -512,5 +606,32 @@ mod tests {
             Some(7),
             "control: LF framing is scanned"
         );
+    }
+
+    #[test]
+    fn the_stripper_releases_whole_events_and_drops_only_the_usage_chunk() {
+        use super::super::chat::Chat;
+        let usage =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n";
+        let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n";
+        let all = format!("{delta}{usage}data: [DONE]\n\n");
+        // split at every byte: the result is the same
+        for cut in 0..all.len() {
+            let mut s = EventStripper::<Chat>::default();
+            let mut out = s.push(&all.as_bytes()[..cut]);
+            out.extend(s.push(&all.as_bytes()[cut..]));
+            out.extend(s.finish());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{delta}data: [DONE]\n\n"),
+                "cut {cut}"
+            );
+        }
+        // CRLF framing is stripped too; an unterminated tail is flushed at the end
+        let crlf = usage.replace("\n\n", "\r\n\r\n");
+        let mut s = EventStripper::<Chat>::default();
+        let mut out = s.push(format!("{crlf}data: [DONE]").as_bytes());
+        out.extend(s.finish());
+        assert_eq!(out, b"data: [DONE]");
     }
 }

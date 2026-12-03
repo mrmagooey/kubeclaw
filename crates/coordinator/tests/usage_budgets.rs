@@ -1229,6 +1229,71 @@ async fn gateway_streams_are_recorded_once_at_their_end() {
     assert_eq!((c.input, c.output), (13, 2));
 }
 
+/// S2-1: the default OpenAI-SDK streamed call (no `stream_options`) is metered because the gateway asks for usage itself, trips a
+/// budget at its limit, and the caller who did not ask never sees the usage-only chunk.
+#[tokio::test]
+async fn a_streamed_chat_call_without_stream_options_is_metered_and_trips_a_budget_and_hides_the_usage_chunk(
+) {
+    let gw = gateway(PRICES).await;
+    let (_user, tok) = turn_world(&gw).await;
+    mock(&gw, CHAT_PATH, 200, CHAT_SSE, "text/event-stream").await;
+    let mut asked = chat_body(true);
+    asked["stream_options"] = json!({"include_usage": true, "other": 1});
+    for (i, (body, wants)) in [(chat_body(true), false), (asked, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let (s, text, _) = post(&gw, "/v1/chat/completions", &tok, &body).await;
+        assert_eq!(s, 200);
+        assert_eq!(text.contains("\"completion_tokens\""), wants, "{i}: {text}");
+        assert!(
+            text.contains("\"delta\"") && text.ends_with("data: [DONE]\n\n"),
+            "{text}"
+        );
+        if !wants {
+            assert_eq!(
+                text.matches("data:").count(),
+                2,
+                "content chunk and [DONE] only: {text}"
+            );
+        } else {
+            assert_eq!(text, CHAT_SSE, "asked: passed through unchanged");
+        }
+    }
+    let up = gw.upstream.received_requests().await.unwrap();
+    let sent: Vec<Value> = up
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(sent[0]["stream_options"], json!({"include_usage": true}));
+    assert_eq!(
+        sent[1]["stream_options"],
+        json!({"include_usage": true, "other": 1})
+    );
+    let rows = ledger(&gw.pool).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| (r.input, r.output) == (13, 2)),
+        "{rows:?}"
+    );
+    // the budget now counts that spend: a limit at what was spent refuses the next call
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        30,
+    )
+    .await;
+    let (s, text, _) = post(&gw, "/v1/chat/completions", &tok, &chat_body(true)).await;
+    assert_eq!(s, 429, "{text}");
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        2,
+        "nothing went upstream"
+    );
+}
+
 #[tokio::test]
 async fn a_gateway_stream_without_a_usage_block_and_an_upstream_error_write_no_row_and_count_unmeasured(
 ) {

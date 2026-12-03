@@ -80,6 +80,15 @@ fn chat_body() -> Value {
     json!({"model": CHAT_MODEL, "max_tokens": 10, "messages": [{"role": "user", "content": CHAT_SECRET}]})
 }
 
+/// A streamed chat body whose caller asks for the usage chunk, so the gateway relays the upstream stream byte for byte
+/// (a caller that does not ask has the usage-only chunk stripped: `usage_budgets.rs`).
+fn chat_stream_asking_usage() -> Value {
+    let mut b = chat_body();
+    b["stream"] = json!(true);
+    b["stream_options"] = json!({"include_usage": true});
+    b
+}
+
 /// Captures every tracing event of this test binary (global subscriber,
 /// installed once) so refusals' log lines can be asserted on.
 static LOGS: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
@@ -5389,9 +5398,9 @@ async fn chat_streaming_passes_through_in_order_with_its_content_type_and_logs_u
     );
     let up = gw.upstream.received_requests().await.unwrap();
     assert_eq!(
-        up.last().unwrap().body,
-        raw_req.as_bytes(),
-        "the gateway forwards the body VERBATIM (no injected stream_options)"
+        serde_json::from_slice::<serde_json::Value>(&up.last().unwrap().body).unwrap(),
+        serde_json::from_str::<serde_json::Value>(raw_req).unwrap(),
+        "the caller asked for usage: the body is unchanged in content"
     );
     let line = wait_for_line(&buf, "gateway.chat").await;
     for want in [
@@ -5419,8 +5428,7 @@ async fn chat_stream_without_a_usage_chunk_logs_no_usage_and_done_never_invents_
     let (buf, _guard) = capture();
     let gw = start(cfg_chat(), None).await;
     let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
-    let mut b = chat_body();
-    b["stream"] = json!(true);
+    let b = chat_stream_asking_usage();
     for (sse, expect_usage) in [(CHAT_SSE_NO_USAGE, false), (CHAT_SSE, true)] {
         buf.lock().unwrap().clear();
         Mock::given(matchers::method("POST"))
@@ -5458,11 +5466,7 @@ async fn dropping_a_streaming_chat_response_releases_the_permit_and_still_logs()
         uses: json!({"chat": true}),
         resource: "llm:chat",
         valid_body: chat_body(),
-        stream_body: {
-            let mut b = chat_body();
-            b["stream"] = json!(true);
-            b
-        },
+        stream_body: chat_stream_asking_usage(),
         refused_body: json!({"model": "evil", "max_tokens": 1, "messages": [{}]}),
         first_event: "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n",
         first_marker: "prompt_tokens",
@@ -5579,8 +5583,7 @@ data: [DONE]\n\n";
     let (buf, _guard) = capture();
     let gw = start(cfg_chat(), None).await;
     let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
-    let mut b = chat_body();
-    b["stream"] = json!(true);
+    let b = chat_stream_asking_usage();
     for (sse, expect_usage) in [(JUNK.to_string(), false), (with_usage, true)] {
         buf.lock().unwrap().clear();
         Mock::given(matchers::method("POST"))
@@ -5627,8 +5630,7 @@ async fn chat_stream_true_with_a_non_2xx_upstream_passes_the_error_through_buffe
     let (buf, _guard) = capture();
     let gw = start(cfg_chat(), None).await;
     let (_svc, tok) = op_world(&gw, &CHAT_OP).await;
-    let mut b = chat_body();
-    b["stream"] = json!(true);
+    let b = chat_stream_asking_usage();
     let err = "{\"error\":{\"message\":\"model overloaded\",\"type\":\"server_error\"},\"usage\":{\"total_tokens\":99}}";
     Mock::given(matchers::method("POST"))
         .and(matchers::path("/chat/v1/chat/completions"))

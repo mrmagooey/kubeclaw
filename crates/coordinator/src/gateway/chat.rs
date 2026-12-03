@@ -21,6 +21,42 @@ const REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
 pub(crate) struct ParsedChat {
     pub model: String,
     pub stream: bool,
+    /// A streamed call's body with `stream_options.include_usage = true` (the gateway always asks, so metering never depends on
+    /// the caller). `None` for a buffered call (forwarded verbatim).
+    pub upstream_body: Option<bytes::Bytes>,
+    /// The caller itself asked for the usage chunk; when not, the gateway drops it from the stream it relays.
+    pub caller_wants_usage: bool,
+}
+
+/// `body` with `stream_options.include_usage = true` merged in (other options kept), and whether the caller already had it `true`.
+/// `None` when the body cannot be re-encoded (it then goes verbatim: the call is merely unmeasured).
+fn with_include_usage(body: &[u8]) -> Option<(bytes::Bytes, bool)> {
+    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let obj = v.as_object_mut()?;
+    let opts = obj
+        .entry("stream_options")
+        .or_insert_with(|| serde_json::json!({}))
+        .as_object_mut()?;
+    let asked = opts.get("include_usage") == Some(&serde_json::Value::Bool(true));
+    opts.insert("include_usage".into(), serde_json::Value::Bool(true));
+    Some((bytes::Bytes::from(serde_json::to_vec(&v).ok()?), asked))
+}
+
+/// An SSE event block that is the trailing usage-only chunk: `choices` empty and a `usage` object.
+fn is_usage_only_chunk(block: &str) -> bool {
+    let Some(data) = block.lines().find_map(|l| l.strip_prefix("data:")) else {
+        return false;
+    };
+    if !data.contains("usage") {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(data.trim()) else {
+        return false;
+    };
+    v.get("choices")
+        .and_then(|c| c.as_array())
+        .is_some_and(Vec::is_empty)
+        && v.get("usage").is_some_and(serde_json::Value::is_object)
 }
 
 pub(crate) use super::wire::Usage;
@@ -168,7 +204,17 @@ pub(crate) fn validate(config: &GatewayConfig, body: &[u8]) -> Result<ParsedChat
             "invalid_request_error: stream_options must be an object",
         ));
     }
-    Ok(ParsedChat { model, stream })
+    let rewritten = if stream {
+        with_include_usage(body)
+    } else {
+        None
+    };
+    Ok(ParsedChat {
+        model,
+        stream,
+        caller_wants_usage: rewritten.as_ref().is_some_and(|(_, asked)| *asked),
+        upstream_body: rewritten.map(|(b, _)| b),
+    })
 }
 
 /// Usage out of a buffered 2xx body; typed, never panics, absent or ill-typed => omitted.
@@ -230,6 +276,16 @@ impl Operation for Chat {
     fn usage_from_body(body: &[u8]) -> Usage {
         usage_from_chat_json(body)
     }
+    fn upstream_body(parsed: &ParsedChat, body: bytes::Bytes) -> bytes::Bytes {
+        parsed.upstream_body.clone().unwrap_or(body)
+    }
+    fn strips_usage_events(parsed: &ParsedChat) -> bool {
+        // Only when the gateway's own rewrite is what asked for the chunk.
+        parsed.upstream_body.is_some() && !parsed.caller_wants_usage
+    }
+    fn is_usage_only_event(block: &str) -> bool {
+        is_usage_only_chunk(block)
+    }
     fn scan_sse_block(block: &str, usage: &mut Usage) {
         scan_sse_block(block, usage)
     }
@@ -239,12 +295,15 @@ impl Operation for Chat {
             return None;
         }
         let sat = |n: Option<u64>| u32::try_from(n.unwrap_or(0)).unwrap_or(u32::MAX);
+        // Cached prompt tokens are split out exactly like the coordinator's own Chat Completions decoder (`llm/openai_chat.rs`).
+        let prompt = sat(usage.prompt_tokens);
+        let cached = sat(usage.cached_tokens).min(prompt);
         Some(crate::usage::Measured {
             model: model.to_string(),
             split: crate::usage::Split {
-                uncached_input: sat(usage.prompt_tokens),
+                uncached_input: prompt - cached,
                 cache_creation: 0,
-                cache_read: 0,
+                cache_read: cached,
                 output: sat(usage.completion_tokens),
             },
         })
@@ -612,7 +671,8 @@ mod tests {
             Usage {
                 prompt_tokens: Some(5),
                 completion_tokens: Some(2),
-                total_tokens: Some(7)
+                total_tokens: Some(7),
+                ..Default::default()
             }
         );
         assert_eq!(
@@ -622,7 +682,8 @@ mod tests {
             Usage {
                 prompt_tokens: Some(5),
                 completion_tokens: None,
-                total_tokens: None
+                total_tokens: None,
+                ..Default::default()
             },
             "the well-typed count is kept, the ill-typed ones omitted"
         );
@@ -666,6 +727,7 @@ mod tests {
             prompt_tokens: Some(3),
             completion_tokens: Some(4),
             total_tokens: Some(7),
+            ..Default::default()
         };
         // the real OpenAI order: content chunks (usage null), the empty-choices usage chunk, [DONE]
         assert_eq!(scan(&[content, content, usage, "data: [DONE]\n\n"]), want);
@@ -745,7 +807,8 @@ mod tests {
             Usage {
                 prompt_tokens: Some(9),
                 completion_tokens: Some(9),
-                total_tokens: Some(18)
+                total_tokens: Some(18),
+                ..Default::default()
             }
         );
         // a partially well-typed usage is kept as far as it goes
@@ -754,7 +817,8 @@ mod tests {
             Usage {
                 prompt_tokens: None,
                 completion_tokens: None,
-                total_tokens: Some(4)
+                total_tokens: Some(4),
+                ..Default::default()
             }
         );
         // `choices` and everything else are never inspected
@@ -778,11 +842,15 @@ mod tests {
         assert_eq!(Chat::ERROR_SHAPE, ErrorShape::OpenAi);
         assert!(Chat::wants_stream(&ParsedChat {
             model: "m".into(),
-            stream: true
+            stream: true,
+            upstream_body: None,
+            caller_wants_usage: false
         }));
         assert!(!Chat::wants_stream(&ParsedChat {
             model: "m".into(),
-            stream: false
+            stream: false,
+            upstream_body: None,
+            caller_wants_usage: false
         }));
         // No caller header is derived for the upstream, whatever the caller sent (R5, D9).
         let mut h = HeaderMap::new();
@@ -798,5 +866,84 @@ mod tests {
             );
         }
         assert!(Chat::forward_headers(&h).is_empty());
+    }
+
+    /// S2-1: a streamed call always asks the upstream for usage, merging into an existing object.
+    #[test]
+    fn a_streamed_call_gets_include_usage_merged_into_its_stream_options() {
+        let body = |extra: serde_json::Value| {
+            let mut b = ok_body();
+            b["stream"] = true.into();
+            if !extra.is_null() {
+                b["stream_options"] = extra;
+            }
+            b
+        };
+        let sent = |p: &ParsedChat| -> serde_json::Value {
+            serde_json::from_slice(p.upstream_body.as_ref().unwrap()).unwrap()
+        };
+        let p = v(body(serde_json::Value::Null)).unwrap();
+        assert_eq!(
+            sent(&p)["stream_options"],
+            serde_json::json!({"include_usage": true})
+        );
+        assert!(!p.caller_wants_usage && Chat::strips_usage_events(&p));
+        assert_eq!(
+            sent(&p)["messages"],
+            ok_body()["messages"],
+            "the rest is kept"
+        );
+        let p = v(body(serde_json::json!({"include_usage": false, "x": 1}))).unwrap();
+        assert_eq!(
+            sent(&p)["stream_options"],
+            serde_json::json!({"include_usage": true, "x": 1})
+        );
+        assert!(Chat::strips_usage_events(&p));
+        let p = v(body(serde_json::json!({"include_usage": true, "x": 1}))).unwrap();
+        assert_eq!(
+            sent(&p)["stream_options"],
+            serde_json::json!({"include_usage": true, "x": 1})
+        );
+        assert!(p.caller_wants_usage && !Chat::strips_usage_events(&p));
+        let p = v(ok_body()).unwrap();
+        assert!(
+            p.upstream_body.is_none() && !Chat::strips_usage_events(&p),
+            "buffered: verbatim"
+        );
+    }
+
+    #[test]
+    fn only_the_usage_only_chunk_is_stripped() {
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3}}\n\n";
+        assert!(is_usage_only_chunk(usage));
+        for keep in [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"delta\":{}}],\"usage\":{\"prompt_tokens\":3}}\n\n",
+            "data: {\"choices\":[]}\n\n",
+            "data: [DONE]\n\n",
+            ": keep-alive\n\n",
+        ] {
+            assert!(!is_usage_only_chunk(keep), "{keep}");
+        }
+    }
+
+    /// S2-5: cached prompt tokens are read and split like the coordinator's own decoder.
+    #[test]
+    fn cached_prompt_tokens_become_cache_read() {
+        let u = usage_from_chat_json(
+            br#"{"usage":{"prompt_tokens":100,"completion_tokens":7,"prompt_tokens_details":{"cached_tokens":40,"audio_tokens":1}}}"#,
+        );
+        assert_eq!(u.cached_tokens, Some(40));
+        let m = Chat::measured(&u, "m").unwrap().split;
+        assert_eq!((m.uncached_input, m.cache_read, m.output), (60, 40, 7));
+        // cached never exceeds the prompt; ill-typed details are ignored
+        let u = usage_from_chat_json(
+            br#"{"usage":{"prompt_tokens":5,"prompt_tokens_details":{"cached_tokens":9}}}"#,
+        );
+        let m = Chat::measured(&u, "m").unwrap().split;
+        assert_eq!((m.uncached_input, m.cache_read), (0, 5));
+        let u =
+            usage_from_chat_json(br#"{"usage":{"prompt_tokens":5,"prompt_tokens_details":"x"}}"#);
+        assert_eq!(Chat::measured(&u, "m").unwrap().split.uncached_input, 5);
     }
 }
