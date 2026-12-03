@@ -171,7 +171,7 @@ impl LlmProvider for RoutingProvider {
 }
 
 /// Whether a failure before the first stream event may hop to the next model (E11): a typed request error that is a 429, any 5xx, a
-/// timeout or a transport failure, or a bare `reqwest` error. Every other error is final.
+/// timeout or a transport failure, or a bare `reqwest` timeout, connect or request error (not a builder, body or decode error). Every other error is final.
 fn fallback_eligible(e: &anyhow::Error) -> bool {
     e.chain().any(|cause| {
         if let Some(r) = cause.downcast_ref::<LlmRequestError>() {
@@ -182,7 +182,9 @@ fn fallback_eligible(e: &anyhow::Error) -> bool {
                     | RequestFailure::Transport
             );
         }
-        cause.is::<reqwest::Error>()
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|r| r.is_timeout() || r.is_connect() || r.is_request())
     })
 }
 
@@ -268,6 +270,13 @@ mod tests {
     use std::sync::Mutex;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn a_bare_reqwest_builder_error_is_not_fallback_eligible() {
+        let e = reqwest::Client::new().get("not a url").build().unwrap_err();
+        assert!(e.is_builder());
+        assert!(!fallback_eligible(&anyhow::Error::new(e)));
+    }
 
     /// Records the models it was asked for; capabilities are fixed per instance.
     type Seen = Arc<Mutex<Vec<(String, String)>>>;

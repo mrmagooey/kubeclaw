@@ -11,7 +11,7 @@
 // outside `^[a-zA-Z0-9_-]{1,64}$`), and the usage ledger names the routed model with source `agent`.
 // (c) Fallback (cycle 7b): `KUBECLAW_MODEL_FALLBACKS=fake-down=fake-openai`. fake-llm answers the model `fake-down` 503 on every route, so a run
 // on a profile of that model retries it, hops to `fake-openai` and finishes there; the ledger names the served model. A 400 is final (no hop),
-// and `FAIL_STATUS:503` (stateless: the fallback sees it too) exhausts the chain and fails the run.
+// and a run task starting with `FAIL_STATUS:503` (stateless: the fallback sees it too) exhausts the chain and fails the run.
 // (b) A profile on a model that is neither the coordinator's, in the allow-list nor routed is refused at put time.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` built from this branch and `--test-threads=1`.
@@ -252,6 +252,53 @@ fn run_down_profile(env: &Env, task: &str) -> Result<(String, Vec<Value>)> {
     Ok((reply, delta))
 }
 
+/// The coordinator's `/metrics` body, read through a `kubectl port-forward` to its metrics listener (inside the pod's network namespace,
+/// so the metrics NetworkPolicy does not apply).
+fn coordinator_metrics() -> Result<String> {
+    let local_port = free_port();
+    let mut child = kubectl_cmd()
+        .args([
+            "port-forward",
+            "-n",
+            NAMESPACE,
+            "deploy/coordinator",
+            &format!("{local_port}:9004"),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("spawn kubectl port-forward to the coordinator's metrics listener")?;
+    let body = wait_until(
+        "the coordinator's metrics listener",
+        Duration::from_secs(30),
+        Duration::from_millis(500),
+        || {
+            Ok(
+                reqwest::blocking::get(format!("http://127.0.0.1:{local_port}/metrics"))
+                    .ok()
+                    .filter(|r| r.status().is_success())
+                    .and_then(|r| r.text().ok()),
+            )
+        },
+        || format!("port {local_port}"),
+    );
+    let _ = child.kill();
+    let _ = child.wait();
+    body
+}
+
+/// The value of `kubeclaw_llm_fallbacks_total` for the hop `DOWN_MODEL` to `ROUTED_MODEL`, summed over its reasons.
+fn fallback_hops() -> Result<f64> {
+    let prefix = format!(
+        "kubeclaw_llm_fallbacks_total{{from_model=\"{DOWN_MODEL}\",to_model=\"{ROUTED_MODEL}\",reason="
+    );
+    Ok(coordinator_metrics()?
+        .lines()
+        .filter(|l| l.starts_with(&prefix))
+        .filter_map(|l| l.rsplit(' ').next()?.parse::<f64>().ok())
+        .sum())
+}
+
 /// Calls on `path` whose model is `model`.
 fn calls_of(calls: &[Value], path: &str, model: &str) -> usize {
     calls_to(calls, path)
@@ -266,10 +313,16 @@ fn usage_rows(model: &str) -> Result<u32> {
     Ok(psql_scalar(&sql)?.parse()?)
 }
 
-/// The status of the most recent run of the profile `DOWN_PROFILE`, once it has left `running`.
-fn down_run_status() -> Result<String> {
+/// The database clock now, to scope `down_run_status` to the runs a test creates.
+fn db_now() -> Result<String> {
+    psql_scalar("SELECT clock_timestamp()")
+}
+
+/// The status of the most recent run of the profile `DOWN_PROFILE` created after `since` (`db_now()` at the test's start), once it has
+/// left `running`.
+fn down_run_status(since: &str) -> Result<String> {
     let sql = format!(
-        "SELECT status FROM agent_run WHERE profile = '{DOWN_PROFILE}' ORDER BY created_at DESC LIMIT 1"
+        "SELECT status FROM agent_run WHERE profile = '{DOWN_PROFILE}' AND created_at > '{since}' ORDER BY created_at DESC LIMIT 1"
     );
     wait_until(
         "the run on the failing primary to end",
@@ -289,6 +342,7 @@ fn a_run_on_a_failing_primary_is_answered_by_the_fallback_and_the_ledger_names_t
     let env = env()?;
     put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
     let task = r#"CALL_TOOL:http_get:{"path":"/get?m=llm-fallback-7b"}"#;
+    let hops_before = fallback_hops()?;
     let (reply, delta) = run_down_profile(&env, task)?;
     ensure!(
         reply.contains("llm-fallback-7b"),
@@ -326,6 +380,17 @@ fn a_run_on_a_failing_primary_is_answered_by_the_fallback_and_the_ledger_names_t
         || format!("{:?}", usage_rows(ROUTED_MODEL)),
     )?;
     ensure!(served >= 2, "{served}");
+    let hops = wait_until(
+        "the fallback counter to count the hops",
+        BUDGET,
+        Duration::from_millis(500),
+        || Ok(Some(fallback_hops()?).filter(|n| *n >= hops_before + 1.0)),
+        || format!("before {hops_before}, now {:?}", fallback_hops()),
+    )?;
+    ensure!(
+        hops >= hops_before + chat as f64,
+        "kubeclaw_llm_fallbacks_total{{from_model=\"{DOWN_MODEL}\",to_model=\"{ROUTED_MODEL}\"}} rose by one per hopped call ({hops_before} -> {hops}, {chat} fallback calls)"
+    );
     ensure!(
         usage_rows(DOWN_MODEL)? == 0,
         "the ledger never names the model that did not serve"
@@ -336,6 +401,7 @@ fn a_run_on_a_failing_primary_is_answered_by_the_fallback_and_the_ledger_names_t
 #[test]
 fn a_400_from_the_primary_is_final_and_no_fallback_is_tried() -> Result<()> {
     let env = env()?;
+    let since = db_now()?;
     put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
     let served_before = usage_rows(ROUTED_MODEL)?;
     let (_reply, delta) = run_down_profile(&env, "FAIL_STATUS:400 please")?;
@@ -347,7 +413,7 @@ fn a_400_from_the_primary_is_final_and_no_fallback_is_tried() -> Result<()> {
         calls_of(&delta, "/v1/messages", DOWN_MODEL) == 1,
         "a 400 is never retried: {delta:#?}"
     );
-    let status = down_run_status()?;
+    let status = down_run_status(&since)?;
     ensure!(status == "failed", "the run failed: {status}");
     ensure!(
         usage_rows(ROUTED_MODEL)? == served_before,
@@ -359,6 +425,7 @@ fn a_400_from_the_primary_is_final_and_no_fallback_is_tried() -> Result<()> {
 #[test]
 fn an_exhausted_chain_fails_the_run_after_both_hops() -> Result<()> {
     let env = env()?;
+    let since = db_now()?;
     put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
     // stateless: the fallback target receives the same history, so it fails too
     let (_reply, delta) = run_down_profile(&env, "FAIL_STATUS:503 please")?;
@@ -370,7 +437,7 @@ fn an_exhausted_chain_fails_the_run_after_both_hops() -> Result<()> {
         calls_of(&delta, "/v1/chat/completions", ROUTED_MODEL) == 4,
         "the fallback's four attempts: {delta:#?}"
     );
-    let status = down_run_status()?;
+    let status = down_run_status(&since)?;
     ensure!(status == "failed", "the run failed: {status}");
     Ok(())
 }

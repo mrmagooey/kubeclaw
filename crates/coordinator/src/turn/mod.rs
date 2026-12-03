@@ -3890,12 +3890,12 @@ async fn compact(
         max_tokens: context::SUMMARY_MAX_TOKENS,
         thinking_budget: None,
     };
-    let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     let mut text = String::new();
     // Compaction is recorded in the usage ledger and never refused by a usage budget (docs/specs/2026-12-01-v2-usage-budgets.md 5.3).
     // One record per call, however it ends: below, or by the guard's drop when the turn is cancelled or past its deadline mid-stream
     // (what was measured, else counted as unmeasured), as `agent::run::collect` does.
     let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, usage_context(ctx, kubeclaw_store::usage::Source::Compaction), &deps.model);
+    let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     let mut streamed: anyhow::Result<()> = Ok(());
     while let Some(ev) = stream.next().await {
         match ev {

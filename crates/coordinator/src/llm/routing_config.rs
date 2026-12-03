@@ -333,7 +333,7 @@ impl LlmRouting {
             for target in chain {
                 if let Some(&w) = windows.get(target).filter(|&&w| w < p) {
                     out.push(format!(
-                        "model \"{target}\" is a fallback of \"{primary}\" but its configured context window {w} is smaller than {p} (risk 459): a request sized for the primary may be rejected"
+                        "model \"{target}\" is a fallback of \"{primary}\" but its configured context window {w} is smaller than {p} (see \"Multiple providers, routing and fallback\" in docs/INSTALL.md): a request sized for the primary may be rejected"
                     ));
                 }
             }

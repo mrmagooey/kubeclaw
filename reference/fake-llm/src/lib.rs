@@ -51,7 +51,9 @@
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
 //!   sleep: if the client disconnects, the handler is dropped and stops.
-//! - `FAIL_STATUS:<code>` -- anywhere in the LAST user message, answers that status (`400..=599`; anything else is a loud 400) on
+//! - `FAIL_STATUS:<code>` -- at the START of the LAST user message (after trimming; a subagent run's first user message is its bare task
+//!   text, so a run's task that begins with it fails the run's calls, while a parent turn whose `CALL_TOOL:...` text merely embeds it
+//!   in a tool argument is not failed), answers that status (`400..=599`; anything else is a loud 400) on
 //!   BOTH the Messages and the chat route, every time (stateless: retries and a fallback target that receives the same history fail
 //!   too, so use the `fake-down` model fault when a fallback must answer). Recorded in `/debug/calls` like any request.
 //! - The model `fake-down` -- answered 503 on both routes; the `FAIL_STATUS` directive wins over it.
@@ -242,7 +244,7 @@ const DOWN_MODEL: &str = "fake-down";
 /// The status a `FAIL_STATUS:<code>` directive in `text` asks for: `None` when absent, `Ok` for a code in
 /// `400..=599`, `Err` (a loud 400 message) for anything else. Stateless: no memory between requests.
 fn requested_fail_status(text: &str) -> Option<Result<StatusCode, String>> {
-    let rest = &text[text.find(FAIL_STATUS_PREFIX)? + FAIL_STATUS_PREFIX.len()..];
+    let rest = text.trim().strip_prefix(FAIL_STATUS_PREFIX)?;
     let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
     let code = digits
         .parse::<u16>()
@@ -3638,7 +3640,7 @@ mod tests {
         for _ in 0..2 {
             for path in ["/v1/messages", "/v1/chat/completions"] {
                 let status =
-                    post_status(app.clone(), path, msgs_body("m", "x FAIL_STATUS:503 y")).await;
+                    post_status(app.clone(), path, msgs_body("m", "FAIL_STATUS:503 y")).await;
                 assert_eq!(status, 503, "{path}");
             }
         }
@@ -3647,6 +3649,27 @@ mod tests {
             429
         );
         assert_eq!(calls_count(app).await, 5, "every failed attempt is recorded");
+    }
+
+    #[tokio::test]
+    async fn fail_status_embedded_mid_text_is_not_honoured() {
+        for text in [
+            "x FAIL_STATUS:503 y",
+            r#"CALL_TOOL:kubeclaw/run_agent:{"task":"FAIL_STATUS:503 please"}"#,
+        ] {
+            for path in ["/v1/messages", "/v1/chat/completions"] {
+                assert_eq!(
+                    post_status(app(), path, msgs_body("m", text)).await,
+                    200,
+                    "{text} on {path}"
+                );
+            }
+        }
+        assert_eq!(
+            post_status(app(), "/v1/messages", msgs_body("m", "  FAIL_STATUS:503")).await,
+            503,
+            "leading whitespace is trimmed"
+        );
     }
 
     #[tokio::test]
