@@ -236,6 +236,7 @@ impl IdMap {
     /// Every `tool_use.id` and `tool_result.tool_use_id` of the history; valid ids claim their own spelling first.
     pub(crate) fn build(messages: &[Message]) -> Self {
         let mut ids: Vec<&str> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for b in messages.iter().filter_map(|m| m.content.as_array()).flatten() {
             let key = match b.get("type").and_then(serde_json::Value::as_str) {
                 Some("tool_use") => "id",
@@ -243,7 +244,7 @@ impl IdMap {
                 _ => continue,
             };
             if let Some(id) = b.get(key).and_then(serde_json::Value::as_str) {
-                if !ids.contains(&id) {
+                if seen.insert(id) {
                     ids.push(id);
                 }
             }

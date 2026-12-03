@@ -208,7 +208,7 @@ impl LlmProvider for RoutingProvider {
             // A cooled model is skipped straight to the next target, which counts like a hop; the last target is always tried.
             if let (Some(next), Some(reason)) = (next, self.cooled_reason(model)) {
                 record_llm_fallback(model, next, reason);
-                tracing::warn!(
+                tracing::info!(
                     from_model = %model, to_model = %next, reason = reason.as_str(),
                     "LLM model is cooling down after a failure; skipping it for the fallback model"
                 );
@@ -882,27 +882,30 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
 
     #[tokio::test]
     async fn an_empty_stream_is_a_transport_error_that_hops_and_is_not_recorded_ok() {
-        let ok_before = requests("ok", "anthropic");
+        // a provider name no other test uses: the request counters are process-global
+        let (ok_before, tr_before) = (requests("ok", "ec-p"), requests("transport", "ec-p"));
         let before = fallbacks_total("empty-a", "empty-b", "transport");
         let (r, calls) = scripted_router(
-            vec![("anthropic", vec![Ok(vec![])])],
-            &[],
+            vec![("anthropic", vec![]), ("ec-p", vec![Ok(vec![])])],
+            &[("empty-a", "ec-p"), ("empty-b", "ec-p")],
             &[("empty-a", &["empty-b"])],
         );
         let got = drain(r.complete(request("empty-a")).await.unwrap()).await;
-        assert_eq!(
-            got,
-            vec![served("empty-b", "anthropic"), format!("{:?}", end())]
-        );
+        assert_eq!(got, vec![served("empty-b", "ec-p"), format!("{:?}", end())]);
         assert_eq!(models(&calls), ["empty-a", "empty-b"]);
         assert_eq!(
             fallbacks_total("empty-a", "empty-b", "transport") - before,
             1
         );
         assert_eq!(
-            requests("ok", "anthropic") - ok_before,
+            requests("ok", "ec-p") - ok_before,
             1.0,
             "only the answered hop is ok"
+        );
+        assert_eq!(
+            requests("transport", "ec-p") - tr_before,
+            1.0,
+            "the empty stream is a transport failure"
         );
     }
 
@@ -939,7 +942,7 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
-    async fn the_cooldown_ends_and_a_success_clears_it() {
+    async fn the_cooldown_expires() {
         let (r, calls) = scripted_router(
             vec![("anthropic", vec![Err(status(503))])],
             &[],
@@ -951,6 +954,33 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
         let got = drain(r.complete(request("cool-c")).await.unwrap()).await;
         assert_eq!(got[0], served("cool-c", "anthropic"), "the primary is back");
         assert_eq!(models(&calls), ["cool-c", "cool-d", "cool-c"]);
+    }
+
+    #[tokio::test]
+    async fn a_success_clears_a_long_cooldown() {
+        // cl-a is cooled by its 503, then answers as the LAST target of another chain (never skipped there), which clears it
+        let (r, calls) = scripted_router(
+            vec![(
+                "anthropic",
+                vec![
+                    Err(status(503)),
+                    Ok(vec![Ok(end())]),
+                    Err(status(503)),
+                    Ok(vec![Ok(end())]),
+                ],
+            )],
+            &[],
+            &[("cl-a", &["cl-b"]), ("cl-c", &["cl-a"])],
+        );
+        let r = cool(r, 3600);
+        drain(r.complete(request("cl-a")).await.unwrap()).await;
+        drain(r.complete(request("cl-c")).await.unwrap()).await;
+        drain(r.complete(request("cl-a")).await.unwrap()).await;
+        assert_eq!(
+            models(&calls),
+            ["cl-a", "cl-b", "cl-c", "cl-a", "cl-a"],
+            "the last call tries cl-a again instead of skipping it"
+        );
     }
 
     #[tokio::test]

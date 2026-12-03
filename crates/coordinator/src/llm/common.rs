@@ -100,7 +100,9 @@ fn stream_error_failure(kind: &str, code: Option<u64>) -> Option<RequestFailure>
         return Some(RequestFailure::Status(c as u16));
     }
     let k = kind.to_ascii_lowercase();
-    if k.contains("overloaded") {
+    if k.contains("timeout") || k.contains("timed_out") {
+        Some(RequestFailure::Timeout)
+    } else if k.contains("overloaded") {
         Some(RequestFailure::Status(529))
     } else if k.contains("rate_limit") {
         Some(RequestFailure::Status(429))
@@ -334,6 +336,8 @@ mod tests {
         assert_eq!(class("", Some(503)), Some(Status(503)));
         assert_eq!(class("", Some(429)), Some(Status(429)));
         assert_eq!(class("rate_limit_exceeded", None), Some(Status(429)));
+        assert_eq!(class("timeout_error", None), Some(RequestFailure::Timeout));
+        assert_eq!(class("timeout", None), Some(RequestFailure::Timeout));
         assert_eq!(class("invalid_request_error", None), None);
         assert_eq!(class("", Some(400)), None);
     }

@@ -753,7 +753,7 @@ KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
   `KUBECLAW_LLM_HEAD_TIMEOUT_SECS` (default 60) and counts as a `timeout` hop; the last target of a chain keeps the 300 s. A model that failed
   eligibly is then skipped for `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` (default 30, `0` turns it off) by later calls that have another target left (it is
   counted in `kubeclaw_llm_fallbacks_total` like a hop, and the cooldown never skips the last target of a chain nor a model without a chain), so
-  during an outage only one call in each cooldown period pays the primary's wait. Both are per coordinator process; a bad value stops startup.
+  during an outage only one call in each cooldown period pays the primary's wait. The cooldown is not per request: one eligible failure of a model (even one caused by a single oversized or malformed request) cools it for every caller for the whole period, so `0` turns it off where that matters. Both are per coordinator process; a bad value stops startup.
 - **Metrics.** `kubeclaw_llm_requests_total` and `kubeclaw_llm_request_seconds` carry the `provider` label, a hop is counted as its own request, and
   `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` counts the hops (see the metrics table).
 

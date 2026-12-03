@@ -538,7 +538,14 @@ fn decode_block(
             data.chars().take(200).collect::<String>()
         )
     })?;
-    if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
+    // `"error": null`, `{}` and `""` are placeholders some servers send on every chunk, not errors.
+    let real_error = |e: &Value| match e {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    if let Some(err) = chunk.get("error").filter(|e| real_error(e)) {
         return Err(chunk_error(err));
     }
     let mut out = Vec::new();
@@ -1617,6 +1624,21 @@ mod tests {
             (failure_of(e), e.to_string().contains("boom")),
             (None, true)
         );
+    }
+
+    #[tokio::test]
+    async fn empty_error_placeholders_are_not_errors() {
+        for placeholder in [json!(null), json!({}), json!("")] {
+            let events = ok(run(vec![
+                data(json!({"error": placeholder, "choices": [{"index": 0, "delta": {"content": "hi"}}]})),
+                delta(json!({}), Some("stop")),
+            ])
+            .await);
+            assert_eq!(
+                events,
+                vec![StreamEvent::TextDelta("hi".into()), end("end_turn")]
+            );
+        }
     }
 
     #[tokio::test]
