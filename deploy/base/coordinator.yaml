@@ -30,7 +30,7 @@
 # NetworkPolicy (networkpolicy.yaml) permits DNS egress only to that one
 # address, never to the cluster's default kube-dns, so a Job with no
 # explicit dnsConfig could never resolve TOOL_BASE_URL's hostname at all.
-# 10.96.0.53 matches restricted-dns.yaml's own pinned clusterIP.
+# 10.96.0.53 matches restricted-dns.yaml's own pinned clusterIP. An install in a shared cluster sets this in the overlay's install-network.yaml; this literal is the default.
 apiVersion: apps/v1
 kind: Deployment
 metadata:

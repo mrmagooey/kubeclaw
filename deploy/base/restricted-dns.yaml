@@ -94,7 +94,7 @@ metadata:
     app: restricted-dns
 spec:
   # Pinned so workload Pods can point dnsConfig.nameservers at a fixed IP
-  # instead of discovering it — 10.96.0.0/12 is minikube's default service CIDR.
+  # instead of discovering it — 10.96.0.0/12 is minikube's default service CIDR. An install in a shared cluster sets this in the overlay's install-network.yaml; this literal is the default.
   clusterIP: 10.96.0.53
   selector:
     app: restricted-dns

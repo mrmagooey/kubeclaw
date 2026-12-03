@@ -1,7 +1,48 @@
 # Standalone: apply with `kubectl apply -k deploy/secret-namespaces`. Deliberately NOT part of
 # deploy/base or an overlay: a root `namespace:` field would overwrite the namespaces of the
-# Roles below. The only thing an operator edits is the RoleBinding subject namespace in
-# broker-rbac.yaml (default `kubeclaw`).
+# Roles below. The one edit a tenant makes is `data.namespace` in install-namespace.yaml (default
+# `kubeclaw`; use a copy of this directory per install): the Namespaces become <namespace>-secrets and
+# <namespace>-secrets-external, the Roles and RoleBindings <namespace>-broker-secrets[-external], and the
+# RoleBinding subject (the broker's ServiceAccount) follows the install's namespace. The broker must run
+# with the matching KUBECLAW_SECRETS_NAMESPACE and KUBECLAW_SECRETS_EXTERNAL_NAMESPACE
+# (deploy/components/secret-backend-kubernetes included from a layer above the install's overlay sets them).
 resources:
+  - install-namespace.yaml
   - namespaces.yaml
   - broker-rbac.yaml
+replacements:
+  # First dash-segment of every kubeclaw-... name becomes the install namespace (kubeclaw stays kubeclaw).
+  - source:
+      kind: ConfigMap
+      name: kubeclaw-install-namespace
+      fieldPath: data.namespace
+    targets:
+      - select:
+          kind: Namespace
+        fieldPaths:
+          - metadata.name
+        options:
+          delimiter: "-"
+          index: 0
+      - select:
+          kind: Role
+        fieldPaths:
+          - metadata.name
+          - metadata.namespace
+        options:
+          delimiter: "-"
+          index: 0
+      - select:
+          kind: RoleBinding
+        fieldPaths:
+          - metadata.name
+          - metadata.namespace
+          - roleRef.name
+        options:
+          delimiter: "-"
+          index: 0
+      # The broker's ServiceAccount lives in the install's own namespace: the whole value.
+      - select:
+          kind: RoleBinding
+        fieldPaths:
+          - subjects.0.namespace

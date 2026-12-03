@@ -123,7 +123,7 @@ metadata:
     app: broker-dns
 spec:
   # Pinned (spec delta #1: 10.96.0.54) so broker.yaml's dnsConfig can
-  # name it by IP -- same reasoning as restricted-dns's own pin.
+  # name it by IP -- same reasoning as restricted-dns's own pin. An install in a shared cluster sets this in the overlay's install-network.yaml; this literal is the default.
   clusterIP: 10.96.0.54
   selector:
     app: broker-dns
