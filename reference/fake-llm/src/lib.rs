@@ -51,6 +51,10 @@
 //!   for `n` ms (cap 600000) before the normal reply, so a turn can be kept
 //!   open (e.g. to cancel it) without a cluster tool. The wait is an async
 //!   sleep: if the client disconnects, the handler is dropped and stops.
+//! - `FAIL_STATUS:<code>` -- anywhere in the LAST user message, answers that status (`400..=599`; anything else is a loud 400) on
+//!   BOTH the Messages and the chat route, every time (stateless: retries and a fallback target that receives the same history fail
+//!   too, so use the `fake-down` model fault when a fallback must answer). Recorded in `/debug/calls` like any request.
+//! - The model `fake-down` -- answered 503 on both routes; the `FAIL_STATUS` directive wins over it.
 //! - `PAD_TOKENS:<n>` -- inflates reported `usage.input_tokens` by `n`.
 //! - `RECALL` (as the last user message) -- replies with the first message's text.
 //! - `RETRY_ONCE_429` -- answers the first request with this text with a bare 429.
@@ -229,6 +233,37 @@ fn requested_delay(messages: &[WireMessage]) -> Option<std::time::Duration> {
         .parse::<u64>()
         .unwrap_or(if digits.is_empty() { 0 } else { u64::MAX });
     (!digits.is_empty()).then(|| std::time::Duration::from_millis(ms.min(DELAY_MS_CAP)))
+}
+
+const FAIL_STATUS_PREFIX: &str = "FAIL_STATUS:";
+/// A request naming this model is answered 503 on both routes.
+const DOWN_MODEL: &str = "fake-down";
+
+/// The status a `FAIL_STATUS:<code>` directive in `text` asks for: `None` when absent, `Ok` for a code in
+/// `400..=599`, `Err` (a loud 400 message) for anything else. Stateless: no memory between requests.
+fn requested_fail_status(text: &str) -> Option<Result<StatusCode, String>> {
+    let rest = &text[text.find(FAIL_STATUS_PREFIX)? + FAIL_STATUS_PREFIX.len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    let code = digits
+        .parse::<u16>()
+        .ok()
+        .filter(|c| (400..=599).contains(c))
+        .and_then(|c| StatusCode::from_u16(c).ok());
+    Some(code.ok_or_else(|| {
+        format!("FAIL_STATUS needs a status code in 400..=599, got {digits:?}")
+    }))
+}
+
+/// The injected failure for a request, if any: the `FAIL_STATUS` directive in the last user-role message text
+/// wins over the `fake-down` model fault. Shared by both routes.
+fn injected_failure(model: Option<&str>, last_user_text: &str) -> Option<Response> {
+    match requested_fail_status(last_user_text) {
+        Some(Ok(code)) => return Some((code, "FAIL_STATUS directive").into_response()),
+        Some(Err(why)) => return Some((StatusCode::BAD_REQUEST, why).into_response()),
+        None => {}
+    }
+    (model == Some(DOWN_MODEL))
+        .then(|| (StatusCode::SERVICE_UNAVAILABLE, "fake-down model").into_response())
 }
 
 /// The content blocks of a single message, or `&[]` for a bare-string
@@ -1332,6 +1367,17 @@ async fn messages(
         })
         .collect();
 
+    let last_user_text = req
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| extract_text(&m.content))
+        .unwrap_or_default();
+    if let Some(failure) = injected_failure(req.model.as_deref(), &last_user_text) {
+        return failure;
+    }
+
     if let Some(retry_once) = maybe_retry_once_429(&state, &req.messages) {
         return retry_once;
     }
@@ -1514,6 +1560,19 @@ async fn chat_completions(
     };
     if model == "fake-chat-fail" {
         return (StatusCode::INTERNAL_SERVER_ERROR, "chat backend exploded").into_response();
+    }
+    let last_user_text = obj
+        .get("messages")
+        .and_then(Value::as_array)
+        .and_then(|m| {
+            m.iter()
+                .rev()
+                .find(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+        })
+        .and_then(chat_message_text)
+        .unwrap_or_default();
+    if let Some(failure) = injected_failure(Some(&model), &last_user_text) {
+        return failure;
     }
     let Some(messages) = obj
         .get("messages")
@@ -3533,5 +3592,104 @@ mod tests {
         assert_eq!((calls[0]["model"].clone(), calls[0]["tools"].clone(), calls[0]["max_tokens"].clone()), (json!("fake-openai"), json!(2), json!(50)));
         assert_eq!(calls[1]["max_tokens"], 50);
         assert_eq!((calls[2]["tools"].clone(), calls[2]["model"].clone()), (json!(0), json!("m")));
+    }
+    /// POST a body to a route and return the status.
+    async fn post_status(app: Router, path: &str, body: String) -> u16 {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        app.oneshot(
+            Request::post(path)
+                .header("content-type", "application/json")
+                .header("x-api-key", "k")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+    }
+
+    fn msgs_body(model: &str, text: &str) -> String {
+        json!({"model": model, "messages": [{"role": "user", "content": text}]}).to_string()
+    }
+
+    async fn calls_count(app: Router) -> u64 {
+        use axum::body::Body;
+        use axum::http::Request;
+        use tower::ServiceExt;
+        let resp = app
+            .oneshot(Request::get("/debug/calls").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = http_body_util::BodyExt::collect(resp.into_body())
+            .await
+            .unwrap()
+            .to_bytes();
+        serde_json::from_slice::<Value>(&bytes).unwrap()["count"]
+            .as_u64()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn fail_status_answers_that_status_on_both_routes_every_time() {
+        let app = app();
+        for _ in 0..2 {
+            for path in ["/v1/messages", "/v1/chat/completions"] {
+                let status =
+                    post_status(app.clone(), path, msgs_body("m", "x FAIL_STATUS:503 y")).await;
+                assert_eq!(status, 503, "{path}");
+            }
+        }
+        assert_eq!(
+            post_status(app.clone(), "/v1/messages", msgs_body("m", "FAIL_STATUS:429")).await,
+            429
+        );
+        assert_eq!(calls_count(app).await, 5, "every failed attempt is recorded");
+    }
+
+    #[tokio::test]
+    async fn fail_status_with_a_bad_code_is_a_loud_400() {
+        for text in ["FAIL_STATUS:", "FAIL_STATUS:200", "FAIL_STATUS:700"] {
+            for path in ["/v1/messages", "/v1/chat/completions"] {
+                assert_eq!(
+                    post_status(app(), path, msgs_body("m", text)).await,
+                    400,
+                    "{text} on {path}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn fail_status_only_reads_the_last_user_message() {
+        let body = json!({"model": "m", "messages": [
+            {"role": "user", "content": "FAIL_STATUS:503"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "fine"},
+        ]})
+        .to_string();
+        for path in ["/v1/messages", "/v1/chat/completions"] {
+            assert_eq!(post_status(app(), path, body.clone()).await, 200, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_fake_down_model_is_503_on_both_routes_and_other_models_are_unaffected() {
+        for path in ["/v1/messages", "/v1/chat/completions"] {
+            assert_eq!(
+                post_status(app(), path, msgs_body("fake-down", "hi")).await,
+                503,
+                "{path}"
+            );
+            assert_eq!(post_status(app(), path, msgs_body("m", "hi")).await, 200, "{path}");
+            // the directive beats the model fault
+            assert_eq!(
+                post_status(app(), path, msgs_body("fake-down", "FAIL_STATUS:400")).await,
+                400,
+                "{path}"
+            );
+        }
     }
 }
