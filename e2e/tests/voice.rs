@@ -135,7 +135,7 @@ fn an_uncovered_voice_note_is_transcribed_and_readable_later() -> Result<()> {
     let channels: &'static [&'static str] = &[CH_STT];
     Cleanup::sweep(channels);
     let _cleanup = Cleanup(channels);
-    let (adapter, _pf, _cred) = adapter(CH_STT, USER_STT, &["tool:kubeclaw/read_attachment"], &[])?;
+    let (adapter, _pf, _cred) = adapter(CH_STT, USER_STT, &["kubeclaw/read_attachment"], &[])?;
 
     let before = calls_on(STT_PATH)?;
     let done = say_with(
@@ -184,7 +184,7 @@ fn speak_attaches_an_mp3_to_the_reply() -> Result<()> {
     let channels: &'static [&'static str] = &[CH_SPEAK];
     Cleanup::sweep(channels);
     let _cleanup = Cleanup(channels);
-    let (adapter, _pf, credential) = adapter(CH_SPEAK, USER_SPEAK, &["tool:kubeclaw/speak"], &[])?;
+    let (adapter, _pf, credential) = adapter(CH_SPEAK, USER_SPEAK, &["kubeclaw/speak"], &[])?;
 
     let before = calls_on(TTS_PATH)?;
     let done = adapter.say_done(NATIVE_USER, "conv-speak-1", &speak_call("hi"), "speak-1")?;
@@ -234,7 +234,7 @@ fn speak_on_a_channel_without_attachments_is_a_tool_error_and_spends_nothing() -
     Cleanup::sweep(channels);
     let _cleanup = Cleanup(channels);
     let env = [("KUBECLAW_CHANNEL_DECLARE_ATTACHMENTS", "false")];
-    let (adapter, _pf, _cred) = adapter(CH_NOATT, USER_NOATT, &["tool:kubeclaw/speak"], &env)?;
+    let (adapter, _pf, _cred) = adapter(CH_NOATT, USER_NOATT, &["kubeclaw/speak"], &env)?;
 
     let before = calls_on(TTS_PATH)?;
     let done = adapter.say_done(NATIVE_USER, "conv-noatt-1", &speak_call("hi"), "noatt-1")?;
@@ -260,7 +260,7 @@ fn speak_without_the_grant_is_not_offered() -> Result<()> {
     let (adapter, _pf, _cred) = adapter(
         CH_NOGRANT,
         USER_NOGRANT,
-        &["tool:kubeclaw/read_attachment"],
+        &["kubeclaw/read_attachment"],
         &[],
     )?;
 
