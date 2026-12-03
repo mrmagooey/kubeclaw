@@ -604,6 +604,7 @@ async fn summarise(
                     StreamEvent::End { stop_reason } => {
                         limit_cut = super::is_output_truncation(Some(&stop_reason))
                     }
+                    StreamEvent::Served { model, .. } => rec.set_model(&model),
                     _ => {}
                 }
             }

@@ -1544,13 +1544,18 @@ impl PortForward {
     }
 
     pub fn start_in(namespace: &str, service: &str, remote_port: u16) -> Result<PortForward> {
+        Self::start_target(namespace, &format!("svc/{service}"), remote_port)
+    }
+
+    /// As `start_in`, for any port-forward target (`svc/<name>`, `deploy/<name>`, `pod/<name>`).
+    pub fn start_target(namespace: &str, target: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
         let mut cmd = kubectl_cmd();
         cmd.args([
                 "port-forward",
                 "-n",
                 namespace,
-                &format!("svc/{service}"),
+                target,
                 &format!("{local_port}:{remote_port}"),
             ])
             .stdout(Stdio::null())
@@ -1565,7 +1570,7 @@ impl PortForward {
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "HARNESS_BROKEN: kubectl port-forward to {namespace}/svc/{service}:{remote_port} never \
+                    "HARNESS_BROKEN: kubectl port-forward to {namespace}/{target}:{remote_port} never \
                      accepted a local connection on 127.0.0.1:{local_port} (if this is the \
                      coordinator, it may not be up: call support::ensure_control_plane() or \
                      bring_up_broker_and_coordinator() first)"

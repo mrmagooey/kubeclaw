@@ -187,6 +187,7 @@ pub(crate) async fn send_with_retry(
     url: &str,
     body: &serde_json::Value,
     retryable: fn(reqwest::StatusCode) -> bool,
+    provider: &str,
     headers: impl Fn() -> anyhow::Result<Vec<(&'static str, String)>>,
 ) -> anyhow::Result<reqwest::Response> {
     let mut attempt = 0u32;
@@ -216,6 +217,7 @@ pub(crate) async fn send_with_retry(
         // A retried attempt is its own request for the metrics; the final attempt is counted by the caller of `complete`.
         crate::turn::metrics::record_llm_request(
             crate::turn::metrics::LlmOutcome::from_status(status.as_u16()),
+            provider,
             attempt_started.elapsed().as_secs_f64(),
         );
         let delay = retry_delay(attempt, parse_retry_after(resp.headers()));
@@ -297,6 +299,7 @@ mod tests {
             &format!("{}/x", server.uri()),
             &serde_json::json!({"a": 1}),
             retryable,
+            "test",
             || {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(vec![("x-test", "v".to_string())])
@@ -329,6 +332,45 @@ mod tests {
         );
         let reqs = server.received_requests().await.unwrap();
         assert!(reqs.iter().all(|r| r.headers.get("x-test").is_some()));
+    }
+
+    #[tokio::test]
+    async fn a_retried_attempt_is_counted_under_its_provider() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/x"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/x"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let count = |outcome: &str| {
+            let mut out = String::new();
+            crate::turn::metrics::render(&mut out);
+            let key = format!(
+                "kubeclaw_llm_requests_total{{outcome=\"{outcome}\",provider=\"common-retry-test\"}} "
+            );
+            out.lines()
+                .find_map(|l| l.strip_prefix(key.as_str()))
+                .map_or(0, |v| v.parse::<u64>().unwrap())
+        };
+        let resp = send_with_retry(
+            &http_client(),
+            &format!("{}/x", server.uri()),
+            &serde_json::json!({"a": 1}),
+            |s| s.as_u16() == 429,
+            "common-retry-test",
+            || Ok(vec![]),
+        )
+        .await
+        .unwrap();
+        assert!(resp.status().is_success());
+        assert_eq!(count("http_429"), 1);
+        assert_eq!(count("ok"), 0, "the final attempt is counted by the caller");
     }
 
     #[tokio::test]

@@ -599,11 +599,11 @@ What else follows from it:
 
 ### Multiple providers, routing and fallback
 
-By default every model call goes to the `anthropic` provider (the entry above). Two variables add further providers and send chosen models to them.
+By default every model call goes to the `anthropic` provider (the entry above). Three variables add further providers, send chosen models to them and name fallbacks.
 Nothing changes for an install that sets neither: the router holds the built-in provider only and `AnthropicProvider` behaves as before. The
 second provider kind, `openai_chat`, speaks the Chat Completions streaming protocol, which reaches OpenAI, Azure OpenAI, OpenRouter, vLLM, Ollama,
-LiteLLM, Groq and most self-hosted servers. Fallback between providers and served-model accounting arrive in the next cycle; this section covers
-provider and routing only (`docs/specs/2026-12-02-v2-multi-llm.md`).
+LiteLLM, Groq and most self-hosted servers. A third variable names fallback models, and the usage ledger follows the model that answered; this
+section covers providers, routing and fallback (`docs/specs/2026-12-02-v2-multi-llm.md`).
 
 **1. A catalog entry per provider.** Each provider is a broker catalog entry, like `anthropic`. The coordinator posts to
 `<broker>/<entry><path>` with a per-call token naming the entry's credential and **no key**; the broker stamps the key. The `position` decides
@@ -657,23 +657,59 @@ KUBECLAW_MODEL_ROUTES="<an OpenAI model id>=openai;<the Azure deployment's model
 The request URL for `local` is `<broker>/vllm/v1/chat/completions`. `KUBECLAW_MODEL` itself can be a routed model; then the default turn model goes
 to that provider. Both variables are in the environment reference.
 
+**4. `KUBECLAW_MODEL_FALLBACKS`: the fallbacks.** `;`-separated `model=fallback1,fallback2`: when a call to `model` fails in an eligible way, the next
+model in the chain answers instead. A chain has 1 to 3 targets; a model may not name itself or repeat a target; a repeated primary or an empty element
+stops startup, naming the variable and the entry. Unset or empty means no fallbacks. A target may be on any provider (it is routed by
+`KUBECLAW_MODEL_ROUTES` like any model). Chains are not followed transitively: only the chain of the model that was requested is tried, never the chain
+of a target.
+
+```
+KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
+```
+
+**What fallback does.**
+
+- **When a call hops.** Only before any stream event, and after the provider's own retries: a 429, a 5xx (529 included), a client timeout or a
+  transport failure. A 400, 401, 403, 404, 422 or any other 4xx is final, and so is an error that is not one of those: a token that could not be minted,
+  a request the adapter could not map, a malformed chunk. The Anthropic provider retries only 429, 503 and 529, so a 500 or 502 from it hops after one
+  attempt.
+- **Never mid-stream.** A failure after the first stream event, an SSE `error` event, or a stream that ends with no event at all is not retried or
+  failed over, because a second answer would duplicate text or tool calls: the turn ends or errors as it does without fallback (risk 460).
+- **Thinking is stripped on a hop.** A hop drops the thinking budget and every stored `thinking` and `redacted_thinking` block from the request
+  (signatures are bound to the model that produced them); the messages and the output limit are otherwise unchanged.
+- **The served model is accounted.** The first event of every routed stream names the model and provider that answer. The usage ledger,
+  `kubeclaw_llm_calls_total{model}`, the price and the budget spend all use the served model. A cost budget check before the call uses the requested
+  model's counters, and the spend lands at the served model's price. The activity stream's `model_call` keeps the requested model.
+- **Context window caveat.** The turn's compaction threshold and the budget estimate stay the primary's, so a target with a smaller window can answer
+  400 to a request sized for the primary. Startup logs a WARN for a target whose `KUBECLAW_MODEL_CONTEXT_WINDOWS` entry is smaller than the primary's
+  window (its entry, else `KUBECLAW_CONTEXT_WINDOW_TOKENS`); a target with no entry is not known and is not warned about (risk 459).
+- **Profiles.** A fallback primary and every fallback target are accepted profile models (the error text says "or named in `KUBECLAW_MODEL_FALLBACKS`")
+  and need prices in `KUBECLAW_MODEL_PRICES` for cost budgets, like routed ones.
+- **Worst case.** One call can spend up to 4 attempts per hop over up to 4 models, with the backoff of each, before the turn errors; a hop spends
+  against the served model's price (risk 461).
+- **Metrics.** `kubeclaw_llm_requests_total` and `kubeclaw_llm_request_seconds` carry the `provider` label, a hop is counted as its own request, and
+  `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` counts the hops (see the metrics table).
+
 **What routing affects.**
 
 - **Profiles.** An agent profile's `model` may name a routed model without it being on `KUBECLAW_GATEWAY_ALLOWED_MODELS`: a profile PUT, a run
   admission and the subagent tool offer accept the coordinator model, the gateway list and every routed model (the error text says "or routed in
   `KUBECLAW_MODEL_ROUTES`"). The workload gateway (`/v1/messages`, `/v1/chat/completions`) still has one upstream per operation; routing applies to the coordinator's own calls only (risk 457).
-- **Prices.** Give every routed model a price in `KUBECLAW_MODEL_PRICES`: a model without one is recorded unpriced, and cost budgets (`PUT /admin/usage/budgets`) are refused with `unpriced_models` until every model the deployment can call, routed ones included, has a price (the startup warning lists them too). `kubeclaw_llm_calls_total{model}` carries the routed model names.
+- **Prices.** Give every routed model and every fallback model a price in `KUBECLAW_MODEL_PRICES`: a model without one is recorded unpriced, and cost budgets (`PUT /admin/usage/budgets`) are refused with `unpriced_models` until every model the deployment can call, routed ones included, has a price (the startup warning lists them too). `kubeclaw_llm_calls_total{model}` carries the routed model names.
 - **Context windows.** A routed model has the window `KUBECLAW_CONTEXT_WINDOW_TOKENS` gives unless `KUBECLAW_MODEL_CONTEXT_WINDOWS` lists it; list each routed model whose window differs (a subagent run uses its profile model's window, the turn the global one).
 - **Capabilities.** A capability whose upstream credential is any provider entry gets the "bypasses accounting" registration warning, as for `anthropic`.
 
-**Mapping limits to know (accepted risks 453 to 458).**
+**Mapping limits to know (accepted risks 453 to 461).**
 
 - **Thinking is dropped.** The `openai_chat` provider never sends a thinking budget and drops stored `thinking` blocks from the history it sends; a conversation moving to a routed model loses that reasoning from the request (it stays stored).
 - **Tool names are encoded.** Characters outside `[a-zA-Z0-9_-]` in a tool name become `_` (`kubeclaw/list_schedules` is sent as `kubeclaw_list_schedules`), a clash gets a numeric suffix, and the reply is mapped back. Providers that restrict tool-call ids (Mistral's nine characters, OpenAI's 40) reject history carrying longer ids from another provider and are not supported.
 - **Documents are degraded.** Documents are never sent to an `openai_chat` provider: a turn degrades through its existing opt-in path, and a document already in history becomes the text `[document omitted]`.
 - **Vision is per provider, not per model.** `openai_chat` accepts images unless the provider is declared `noimages`. A text-only model behind a vision-capable provider answers 400 to an image; declare a separate provider with `noimages` for it, as `local` above.
-- **Routing is exact and has no fallback yet.** There is no per-channel, per-principal, pattern or load routing. A mistyped route model never matches, and its calls go to `anthropic`; a model neither routed nor served by `anthropic` fails at the upstream with a final 4xx.
+- **Routing is exact.** There is no per-channel, per-principal, pattern or load routing. A mistyped route model never matches, and its calls go to `anthropic`; a model neither routed nor served by `anthropic` fails at the upstream with a final 4xx.
 - **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for. A server that omits tool-call ids gets synthesised ids `call_<nonce>_<n>` (`nonce` is a short random value per reply, `n` is the call's index in the reply), so ids never repeat across replies.
+- **A fallback target may have a smaller context window.** The compaction threshold and the budget estimate stay the primary's; a request sized for the primary can be rejected (400, final) by a smaller target. Startup warns only about windows you configured.
+- **Mid-stream failures are not covered by fallback.** A failure after the first event, an SSE `error` event or a stream with no event is neither retried nor failed over.
+- **Fallback multiplies worst-case latency and cost.** Up to 4 attempts per hop over up to 4 models, with backoff, before the turn errors; a hop spends against the served model's price while the budget check used the requested model's counters.
 
 ### Several hosts for one `local` channel (#149)
 
@@ -3180,6 +3216,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` | `400` | Days to keep rows of the daily usage rollup `llm_usage_daily`, which usage budgets read. `0` keeps them forever; otherwise `32..=3650` (at least the longest month, so a month's budget is never cut), digits only; `1..=31`, or anything else, aborts startup. | all |
 | `KUBECLAW_LLM_PROVIDERS` | empty | Extra model providers: `;`-separated `name=kind:catalog_entry[:path][:option]`; kind `anthropic` or `openai_chat`; options `noimages` and `max_completion_tokens` (`openai_chat` only); a path starts with `/`. Empty or unset means only the built-in `anthropic=anthropic:anthropic`; an explicit `anthropic` entry replaces it. A repeated name, unknown kind or option, bad path, empty segment or a catalog entry the broker does not define aborts startup, naming the variable and the entry. See "Multiple providers, routing and fallback". | all |
 | `KUBECLAW_MODEL_ROUTES` | empty | Which provider serves which model: `;`-separated `model=provider`, exact model ids; a model without a route goes to `anthropic`. A route to an undefined provider, a repeated model or an empty entry aborts startup. Routed models are also accepted as agent profile models and need prices for cost budgets. | all |
+| `KUBECLAW_MODEL_FALLBACKS` | empty | Fallback models: `;`-separated `model=fallback1,fallback2`, 1 to 3 targets per model, exact model ids; a target may be on any provider. A call to `model` that fails before any stream event with a 429, a 5xx, a timeout or a transport failure moves to the next target; never mid-stream, never on another 4xx; thinking is dropped on a hop. A model naming itself, a repeated target or primary, more than 3 targets or an empty element aborts startup. Chains are not transitive. See "Multiple providers, routing and fallback". | all |
 | `KUBECLAW_MODEL_PRICES` | empty | USD per million tokens by model id, used to cost recorded model calls: `;`-separated entries `<model>=<input>,<output>,<cache_write>,<cache_read>`, each a decimal of at least 0 with up to 6 fractional digits (example: `claude-sonnet-4-5=3,15,3.75,0.30;embed-small=0.02,0,0,0`). A model without an entry is recorded with no cost. A bad entry, a repeated model, a wrong number count or an empty model aborts startup, naming the entry. | all |
 | `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` | `900` | How old a `queued` inbound turn row may be, after a coordinator restart, to be resumed (run through the same credential, re-link and group checks as a message leaving the queue, under its original turn id). Older rows end `expired` with the `coordinator_restarted` End and their dedupe key kept, so the sender sends the message again. `0` never resumes (every queued row expires). Whole seconds `0..=86400`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_TURN_MAX_RESUMES` | `3` | How many times a turn that was `running` when the coordinator stopped (inbound, scheduled, task follow-up) is continued from its stored transcript after a restart, under its own turn id, instead of ending `interrupted`. `0` turns resume off (every running turn ends `interrupted` with the `coordinator_restarted` End, as before); set it when your tools are not idempotent, because a resumed model may repeat a side effect. Every restart that stops a running turn consumes one resume ("High availability and restarts"). Whole number `0..=10`, digits only; anything else aborts startup. | all |
@@ -4402,8 +4439,9 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 | `kubeclaw_tool_output_rule_refresh_failures_total` | counter | failed refreshes of the stored output rules; the replica keeps its last good rules |
 | `kubeclaw_turns_total{kind,outcome}` | counter | turn executions; `kind` `inbound`, `scheduled`, `task_result` or `agent_run`; `outcome` `completed`, `refused`, `failed`, `cancelled`, `timed_out` or `aborted` |
 | `kubeclaw_turn_seconds` | histogram | execution time of a turn; queue wait is not included |
-| `kubeclaw_llm_requests_total{outcome}` | counter | LLM requests; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled` (a request abandoned by turn cancellation or the turn deadline before it ended); each retried provider attempt counts as its own request |
-| `kubeclaw_llm_request_seconds` | histogram | duration of an LLM request, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff |
+| `kubeclaw_llm_requests_total{outcome,provider}` | counter | LLM requests; `provider` is the configured provider name (a hop to a fallback counts as its own request; the label is new, so series are re-keyed: update recording rules and alerts that match them exactly); `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled` (a request abandoned by turn cancellation or the turn deadline before it ended); each retried provider attempt counts as its own request |
+| `kubeclaw_llm_request_seconds{provider}` | histogram | duration of an LLM request, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff |
+| `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` | counter | LLM calls that moved to a fallback model because the attempt failed before any stream event; `reason` is `http_429`, `http_5xx`, `timeout` or `transport`; the series is absent until the first hop |
 | `kubeclaw_turn_queue_depth` | gauge | turns queued behind a running turn of their conversation, summed over all conversations (appears once the turn control is up) |
 | `kubeclaw_turns_in_flight` | gauge | turns currently holding a conversation slot (appears with `kubeclaw_turn_queue_depth`) |
 | `kubeclaw_turns_recovered_total{outcome}` | counter | durable turn rows settled by restart recovery (at startup and by the 30 s `turn_recovery` loop); `outcome` `resumed` (a queued inbound turn was run again), `interrupted` (a running turn was ended with the `coordinator_restarted` End), `expired` (a queued turn was too old, or its conversation queue was full, and ended with that End) or `released` (a resumed turn was refused by a dequeue check: credential revoked, re-link needed, group conversations refused) |
@@ -4528,6 +4566,10 @@ kubeclaw_db_pool_in_use_connections / kubeclaw_db_pool_max_connections > 0.9
 
 # EXAMPLE: more than 10% of LLM requests fail (`cancelled` counts as a failure here; use outcome!~"ok|cancelled" to leave user cancellations out)
 sum(rate(kubeclaw_llm_requests_total{outcome!="ok"}[5m])) / sum(rate(kubeclaw_llm_requests_total[5m])) > 0.1
+# (a hop that later answers counts one failed request, so this ratio rises during a primary outage even though turns succeed)
+
+# EXAMPLE: calls are moving to a fallback model
+sum by (from_model, to_model) (rate(kubeclaw_llm_fallbacks_total[5m])) > 0
 
 # EXAMPLE: p95 turn latency above 2 minutes
 histogram_quantile(0.95, sum by (le) (rate(kubeclaw_turn_seconds_bucket[10m]))) > 120

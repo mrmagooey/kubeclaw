@@ -1380,7 +1380,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             if *m != limits.coordinator_model && !limits.allowed_models.contains(m) {
                 errs.push((
                     "model",
-                    format!("model {m:?} is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES"),
+                    format!("model {m:?} is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"),
                 ));
             }
         }
@@ -4124,8 +4124,22 @@ mod agent_profile_tests {
         let errs = agent_profile_errors("p", &b, &l);
         assert_eq!(
             errs[0].1,
-            "model \"nope\" is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES"
+            "model \"nope\" is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"
         );
+    }
+
+    #[test]
+    fn a_model_named_only_as_a_fallback_primary_or_target_is_accepted_through_the_allow_list() {
+        // `profile_allowed_models` appends `LlmRouting::models()` to the gateway list; with no gateway list it is that list.
+        let routing = crate::llm::routing_config::LlmRouting::default()
+            .with_fallbacks(Some(std::ffi::OsStr::new("primary-only=target-only")))
+            .unwrap();
+        let l = AgentLimits { allowed_models: routing.models(), ..limits() };
+        for m in ["primary-only", "target-only"] {
+            let mut b = good();
+            b["model"] = json!(m);
+            assert!(agent_profile_errors("p", &b, &l).is_empty(), "{m}");
+        }
     }
 
     #[test]

@@ -537,7 +537,7 @@ impl CoordinatorConfig {
     }
 
     /// The models an agent profile's `model` may name besides the coordinator model: `KUBECLAW_GATEWAY_ALLOWED_MODELS` followed by every
-    /// routed model (`KUBECLAW_MODEL_ROUTES`) not already listed. One list feeds the admin PUT check, run admission and the tool offer.
+    /// routed model (`KUBECLAW_MODEL_ROUTES`), fallback primary and fallback target (`KUBECLAW_MODEL_FALLBACKS`) not already listed. One list feeds the admin PUT check, run admission and the tool offer.
     pub fn profile_allowed_models(&self) -> Vec<String> {
         let mut out = self.gateway.allowed_models.clone();
         out.extend(self.llm.models().into_iter().filter(|m| !self.gateway.allowed_models.contains(m)));
@@ -1507,6 +1507,7 @@ mod tests {
         "KUBECLAW_MODEL_CONTEXT_WINDOWS",
         "KUBECLAW_LLM_PROVIDERS",
         "KUBECLAW_MODEL_ROUTES",
+        "KUBECLAW_MODEL_FALLBACKS",
         "KUBECLAW_MODEL_PRICES",
         "KUBECLAW_RETENTION_USAGE_DAYS",
         "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
@@ -2611,7 +2612,11 @@ mod tests {
         assert_eq!(cfg.llm.providers["openai"].entry, "chat");
         let cfg = llm_cfg(&[("KUBECLAW_LLM_PROVIDERS", ""), ("KUBECLAW_MODEL_ROUTES", "")]).unwrap();
         assert!(cfg.llm.routes.is_empty(), "empty means none");
-        for (var, bad) in [("KUBECLAW_LLM_PROVIDERS", "x=nope:y"), ("KUBECLAW_MODEL_ROUTES", "m=undefined")] {
+        for (var, bad) in [
+            ("KUBECLAW_LLM_PROVIDERS", "x=nope:y"),
+            ("KUBECLAW_MODEL_ROUTES", "m=undefined"),
+            ("KUBECLAW_MODEL_FALLBACKS", "m=m"),
+        ] {
             let e = llm_cfg(&[(var, bad)]).unwrap_err().to_string();
             assert!(e.contains(var), "{var}: {e}");
         }
@@ -2633,6 +2638,19 @@ mod tests {
         assert_eq!(cfg.llm_credential_ids(), ["anthropic", "chat", "other", "emb"]);
         let plain = llm_cfg(&[]).unwrap();
         assert_eq!(plain.llm_credential_ids(), ["anthropic"]);
+    }
+
+    #[test]
+    fn profile_allowed_models_and_callable_models_include_fallback_primaries_and_targets() {
+        let cfg = llm_cfg(&[
+            ("KUBECLAW_LLM_PROVIDERS", "openai=openai_chat:chat"),
+            ("KUBECLAW_MODEL_ROUTES", "routed-b=openai"),
+            ("KUBECLAW_MODEL_FALLBACKS", "primary-x=routed-b,target-y;routed-b=target-y"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.profile_allowed_models(), ["primary-x", "routed-b", "target-y"]);
+        assert_eq!(cfg.llm.models(), ["primary-x", "routed-b", "target-y"], "what callable_models is built from");
+        assert_eq!(cfg.llm_credential_ids(), ["anthropic", "chat"], "a fallback adds no credential");
     }
 
     #[test]

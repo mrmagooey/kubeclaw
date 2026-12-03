@@ -649,17 +649,19 @@ pub fn run_cli(args: &[&str], stdin_input: Option<&str>) -> CliOutput {
 
 /// HTTP login against the admin server (the CLI path is `run_cli`'s `login`).
 pub async fn http_login(addr: std::net::SocketAddr, username: &str, password: &str) -> String {
-    reqwest::Client::new()
+    let resp = reqwest::Client::new()
         .post(format!("http://{addr}/authenticate"))
         .json(&serde_json::json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await
-        .unwrap()
-        .json::<serde_json::Value>()
-        .await
-        .unwrap()["token"]
+        .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .unwrap_or_else(|e| panic!("login of {username:?} answered {status} with a non-JSON body {body:?}: {e}"));
+    v["token"]
         .as_str()
-        .expect("login must return a token")
+        .unwrap_or_else(|| panic!("login of {username:?} answered {status} without a token: {body}"))
         .to_string()
 }
 

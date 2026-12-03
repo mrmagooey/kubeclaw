@@ -1,4 +1,4 @@
-//! `KUBECLAW_LLM_PROVIDERS` and `KUBECLAW_MODEL_ROUTES` (docs/specs/2026-12-02-v2-multi-llm.md section 4): pure parsing, no I/O.
+//! `KUBECLAW_LLM_PROVIDERS`, `KUBECLAW_MODEL_ROUTES` and `KUBECLAW_MODEL_FALLBACKS` (docs/specs/2026-12-02-v2-multi-llm.md section 4): pure parsing, no I/O.
 //!
 //! The built-in provider `anthropic` (kind `anthropic`, catalog entry `anthropic`) always exists unless an explicit entry of the same name
 //! replaces it. A model without a route goes to the provider named `anthropic`.
@@ -8,6 +8,9 @@ use std::ffi::{OsStr, OsString};
 
 const PROVIDERS_VAR: &str = "KUBECLAW_LLM_PROVIDERS";
 const ROUTES_VAR: &str = "KUBECLAW_MODEL_ROUTES";
+const FALLBACKS_VAR: &str = "KUBECLAW_MODEL_FALLBACKS";
+/// The longest fallback chain of one model.
+pub const MAX_FALLBACKS: usize = 3;
 /// The name of the built-in provider, and of the default route target.
 pub const DEFAULT_PROVIDER: &str = "anthropic";
 
@@ -39,11 +42,13 @@ pub struct ProviderSpec {
     pub max_completion_tokens: bool,
 }
 
-/// Both variables, parsed. `Default` is the built-in `anthropic` provider only and no routes.
+/// The variables, parsed. `Default` is the built-in `anthropic` provider only, no routes and no fallbacks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmRouting {
     pub providers: BTreeMap<String, ProviderSpec>,
     pub routes: BTreeMap<String, String>,
+    /// Primary model to its fallback models, in order. Chains are not followed transitively.
+    pub fallbacks: BTreeMap<String, Vec<String>>,
 }
 
 fn builtin() -> ProviderSpec {
@@ -63,6 +68,7 @@ impl Default for LlmRouting {
         Self {
             providers: BTreeMap::from([(b.name.clone(), b)]),
             routes: BTreeMap::new(),
+            fallbacks: BTreeMap::new(),
         }
     }
 }
@@ -217,25 +223,122 @@ fn parse_routes(
     Ok(out)
 }
 
+fn valid_model_id(m: &str) -> bool {
+    !m.is_empty()
+        && !m
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '=' | ';' | ','))
+}
+
+/// `model=fb1,fb2;...`: unset or empty means none. A chain has 1 to `MAX_FALLBACKS` models, none equal to its primary or repeated.
+fn parse_fallbacks(raw: Option<&OsStr>) -> anyhow::Result<BTreeMap<String, Vec<String>>> {
+    let mut out = BTreeMap::new();
+    let Some(raw) = raw else { return Ok(out) };
+    let s = raw
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("{FALLBACKS_VAR} must be UTF-8"))?;
+    if s.is_empty() {
+        return Ok(out);
+    }
+    for entry in s.split(';') {
+        let bad = |why: &str| {
+            anyhow::anyhow!(
+                "{FALLBACKS_VAR}: entry {entry:?} {why} (expected model=fallback1,fallback2)"
+            )
+        };
+        let (model, targets) = entry.split_once('=').ok_or_else(|| bad("has no `=`"))?;
+        if !valid_model_id(model) {
+            return Err(bad("has an empty or malformed model name"));
+        }
+        let mut chain: Vec<String> = Vec::new();
+        for target in targets.split(',') {
+            if !valid_model_id(target) {
+                return Err(bad("has an empty or malformed fallback model name"));
+            }
+            if target == model {
+                return Err(bad("falls back to itself"));
+            }
+            if chain.iter().any(|t| t == target) {
+                return Err(bad("repeats a fallback model"));
+            }
+            chain.push(target.to_string());
+        }
+        if chain.len() > MAX_FALLBACKS {
+            return Err(bad(&format!("has more than {MAX_FALLBACKS} fallbacks")));
+        }
+        if out.insert(model.to_string(), chain).is_some() {
+            return Err(bad("repeats a model"));
+        }
+    }
+    Ok(out)
+}
+
 impl LlmRouting {
-    /// Parses both variables (unset or empty means none); every violation is a startup error naming the variable and the entry.
+    /// Parses the two provider variables (unset or empty means none); every violation is a startup error naming the variable and
+    /// the entry. Fallbacks are applied separately by [`with_fallbacks`](Self::with_fallbacks).
     pub fn parse(providers: Option<&OsStr>, routes: Option<&OsStr>) -> anyhow::Result<Self> {
         let providers = parse_providers(providers)?;
         let routes = parse_routes(routes, &providers)?;
-        Ok(Self { providers, routes })
+        Ok(Self {
+            providers,
+            routes,
+            fallbacks: BTreeMap::new(),
+        })
     }
 
-    /// Reads both variables through `lookup` and parses them.
+    /// Sets the fallback chains from `KUBECLAW_MODEL_FALLBACKS` (unset or empty means none).
+    pub fn with_fallbacks(mut self, raw: Option<&OsStr>) -> anyhow::Result<Self> {
+        self.fallbacks = parse_fallbacks(raw)?;
+        Ok(self)
+    }
+
+    /// Reads the three variables through `lookup` and parses them.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Self> {
         Self::parse(
             lookup(PROVIDERS_VAR).as_deref(),
             lookup(ROUTES_VAR).as_deref(),
-        )
+        )?
+        .with_fallbacks(lookup(FALLBACKS_VAR).as_deref())
     }
 
-    /// The routed model ids, sorted.
+    /// Every model id the configuration names: routed models, fallback primaries and fallback targets, sorted and deduplicated.
     pub fn models(&self) -> Vec<String> {
-        self.routes.keys().cloned().collect()
+        let mut out: Vec<String> = self
+            .routes
+            .keys()
+            .chain(self.fallbacks.keys())
+            .chain(self.fallbacks.values().flatten())
+            .cloned()
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The fallback chain of `model` (empty when none). Only the requested model's own chain is ever used, never a target's.
+    pub fn chain_for(&self, model: &str) -> &[String] {
+        self.fallbacks.get(model).map_or(&[], Vec::as_slice)
+    }
+
+    /// One warning per fallback target whose configured context window is smaller than its primary's effective window (the primary's
+    /// entry, else `default_window`). A target without a configured window is not known and is not warned about.
+    pub fn fallback_window_warnings(
+        &self,
+        windows: &std::collections::HashMap<String, u32>,
+        default_window: u32,
+    ) -> Vec<String> {
+        let mut out = Vec::new();
+        for (primary, chain) in &self.fallbacks {
+            let p = windows.get(primary).copied().unwrap_or(default_window);
+            for target in chain {
+                if let Some(&w) = windows.get(target).filter(|&&w| w < p) {
+                    out.push(format!(
+                        "model \"{target}\" is a fallback of \"{primary}\" but its configured context window {w} is smaller than {p} (see \"Multiple providers, routing and fallback\" in docs/INSTALL.md): a request sized for the primary may be rejected"
+                    ));
+                }
+            }
+        }
+        out
     }
 
     /// Every provider's catalog entry id, deduplicated, the built-in `anthropic` first.
@@ -288,6 +391,141 @@ mod tests {
 
     fn os(s: &str) -> Option<&OsStr> {
         Some(OsStr::new(s))
+    }
+
+    fn fb(raw: &str) -> anyhow::Result<LlmRouting> {
+        LlmRouting::default().with_fallbacks(os(raw))
+    }
+
+    #[test]
+    fn the_fallback_grammar_accepts_good_values() {
+        assert!(LlmRouting::default()
+            .with_fallbacks(None)
+            .unwrap()
+            .fallbacks
+            .is_empty());
+        assert!(fb("").unwrap().fallbacks.is_empty());
+        assert_eq!(fb("a=b").unwrap().chain_for("a"), ["b"]);
+        assert_eq!(fb("a=b,c,d").unwrap().chain_for("a"), ["b", "c", "d"]);
+        let two = fb("a=b;c=d,e").unwrap();
+        assert_eq!(
+            (two.chain_for("a"), two.chain_for("c")),
+            (
+                &["b".to_string()][..],
+                &["d".to_string(), "e".to_string()][..]
+            )
+        );
+        assert!(two.chain_for("zz").is_empty());
+    }
+
+    #[test]
+    fn the_fallback_grammar_refuses_bad_values_naming_the_variable_and_entry() {
+        for bad in [
+            "a",
+            "=b",
+            "a=",
+            "a=b,",
+            "a=,b",
+            "a=a",
+            "a=b,b",
+            "a=b,c,d,e",
+            "a=b;a=c",
+            "a b=c",
+            "a=b c",
+            "a,b=c",
+            "a=b;",
+            ";a=b",
+            "a=b=c",
+            "a\t=b",
+        ] {
+            let e = fb(bad).unwrap_err().to_string();
+            assert!(
+                e.starts_with("KUBECLAW_MODEL_FALLBACKS: entry \""),
+                "{bad:?}: {e}"
+            );
+            assert!(
+                e.ends_with("(expected model=fallback1,fallback2)"),
+                "{bad:?}: {e}"
+            );
+        }
+        assert!(fb("a=b,c,d,e")
+            .unwrap_err()
+            .to_string()
+            .contains("has more than 3 fallbacks"));
+        assert!(fb("a=a")
+            .unwrap_err()
+            .to_string()
+            .contains("falls back to itself"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let e = LlmRouting::default()
+                .with_fallbacks(Some(OsStr::from_bytes(&[b'a', b'=', 0xff])))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                e.starts_with("KUBECLAW_MODEL_FALLBACKS must be UTF-8"),
+                "{e}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_lookup_reads_the_fallbacks_variable() {
+        let get = |v: &'static str| {
+            move |k: &str| (k == "KUBECLAW_MODEL_FALLBACKS").then(|| OsString::from(v))
+        };
+        assert_eq!(
+            LlmRouting::from_lookup(&get("a=b")).unwrap().chain_for("a"),
+            ["b"]
+        );
+        assert!(LlmRouting::from_lookup(&get("a=a"))
+            .unwrap_err()
+            .to_string()
+            .contains("KUBECLAW_MODEL_FALLBACKS"));
+    }
+
+    #[test]
+    fn a_chain_is_not_followed_transitively() {
+        let r = fb("a=b;b=c").unwrap();
+        assert_eq!(r.chain_for("a"), ["b"]);
+        assert_eq!(r.chain_for("b"), ["c"]);
+    }
+
+    #[test]
+    fn models_lists_routed_primaries_and_targets_once_sorted() {
+        let r = LlmRouting::parse(os("o=openai_chat:openai"), os("z=o;m=o"))
+            .unwrap()
+            .with_fallbacks(os("q=m,x;m=y"))
+            .unwrap();
+        assert_eq!(r.models(), ["m", "q", "x", "y", "z"]);
+        assert!(LlmRouting::default().models().is_empty());
+    }
+
+    #[test]
+    fn window_warnings_name_only_configured_smaller_targets() {
+        let r = fb("p=small,big,unset;q=small").unwrap();
+        let w = std::collections::HashMap::from([
+            ("p".to_string(), 200_000),
+            ("small".to_string(), 8_000),
+            ("big".to_string(), 300_000),
+        ]);
+        let got = r.fallback_window_warnings(&w, 100_000);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            got[0].contains("\"small\" is a fallback of \"p\"")
+                && got[0].contains("window 8000 is smaller than 200000"),
+            "{got:?}"
+        );
+        // `q` has no entry: its effective window is the default.
+        assert!(
+            got[1].contains("\"small\" is a fallback of \"q\"")
+                && got[1].contains("smaller than 100000"),
+            "{got:?}"
+        );
+        assert!(r
+            .fallback_window_warnings(&Default::default(), 100_000)
+            .is_empty());
     }
 
     #[test]

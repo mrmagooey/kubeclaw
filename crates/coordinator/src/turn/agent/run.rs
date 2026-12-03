@@ -445,16 +445,14 @@ async fn collect(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool
     // One record per call, however it ends: at its end below, or by the guard's drop when the call is cancelled (the run's deadline,
     // the summariser's timeout); a call with no usage block is counted as unmeasured.
     let mut rec = led.map(|led| crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, led, &model));
-    let mut scratch = crate::usage::CallUsage::default();
-    let ledger = rec.as_mut().map_or(&mut scratch, |r| &mut r.usage);
-    let out = collect_stream(deps, req, visible, trail, scope, ledger).await;
+    let out = collect_stream(deps, req, visible, trail, scope, rec.as_mut()).await;
     if let Some(rec) = rec {
         rec.finish().await;
     }
     out
 }
 
-async fn collect_stream(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, mut scope: Option<&mut ModelCallScope>, ledger: &mut crate::usage::CallUsage) -> anyhow::Result<Collected> {
+async fn collect_stream(deps: &TurnDeps, req: CompletionRequest, visible: &[VisibleTool], trail: &TurnTrail, mut scope: Option<&mut ModelCallScope>, mut rec: Option<&mut crate::usage::RecordOnDrop>) -> anyhow::Result<Collected> {
     let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
     trail.metrics().begin_call();
     let mut usage = metrics::CallUsage::new(&trail.metrics);
@@ -479,11 +477,18 @@ async fn collect_stream(deps: &TurnDeps, req: CompletionRequest, visible: &[Visi
                 out.stop_reason = Some(stop_reason);
             }
             StreamEvent::Usage { input_tokens, uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens } => {
-                ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+                if let Some(r) = rec.as_deref_mut() {
+                    r.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+                }
                 out.measured = Some(i32::try_from(input_tokens).unwrap_or(i32::MAX));
                 usage.set(input_tokens, output_tokens);
                 if let Some(scope) = scope.as_deref_mut() {
                     scope.usage(input_tokens, output_tokens);
+                }
+            }
+            StreamEvent::Served { model, .. } => {
+                if let Some(r) = rec.as_deref_mut() {
+                    r.set_model(&model);
                 }
             }
         }

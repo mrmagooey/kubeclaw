@@ -229,7 +229,7 @@ fn coordinator_metrics_show_turn_llm_loop_pool_and_outbox_families() -> Result<(
         assert!(v >= min, "`{series}` is {v}, expected >= {min}: {body}");
     };
     at_least("kubeclaw_turns_total{kind=\"inbound\",outcome=\"completed\"}", 1.0);
-    at_least("kubeclaw_llm_requests_total{outcome=\"ok\"}", 1.0);
+    at_least("kubeclaw_llm_requests_total{outcome=\"ok\",provider=\"anthropic\"}", 1.0);
     at_least("kubeclaw_turn_seconds_count", 1.0);
     for name in ALWAYS_ON_LOOPS {
         let series = format!("kubeclaw_loop_running{{loop=\"{name}\"}}");

@@ -361,6 +361,74 @@ impl Histogram {
     }
 }
 
+/// Histogram family with fixed label names and fixed, ascending upper bounds (`+Inf` is implicit).
+#[derive(Debug)]
+pub struct HistogramVec {
+    name: &'static str,
+    help: &'static str,
+    labels: &'static [&'static str],
+    bounds: &'static [f64],
+    map: Mutex<BTreeMap<Vec<String>, HistInner>>,
+}
+
+impl HistogramVec {
+    pub const fn new(
+        name: &'static str,
+        help: &'static str,
+        labels: &'static [&'static str],
+        bounds: &'static [f64],
+    ) -> Self {
+        Self {
+            name,
+            help,
+            labels,
+            bounds,
+            map: Mutex::new(BTreeMap::new()),
+        }
+    }
+    /// Records one observation in the series for `values`. NaN is ignored. Wrong arity: panics in debug, no-op in release.
+    pub fn observe(&self, values: &[&str], v: f64) {
+        if v.is_nan() {
+            return;
+        }
+        if values.len() != self.labels.len() {
+            debug_assert!(false, "wrong number of label values");
+            return;
+        }
+        let key: Vec<String> = values.iter().map(|s| s.to_string()).collect();
+        let mut g = lock(&self.map);
+        let h = g.entry(key).or_insert_with(|| HistInner {
+            counts: vec![0; self.bounds.len() + 1],
+            sum: 0.0,
+            count: 0,
+        });
+        let idx = self
+            .bounds
+            .iter()
+            .position(|b| v <= *b)
+            .unwrap_or(self.bounds.len());
+        h.counts[idx] += 1;
+        h.sum += v;
+        h.count += 1;
+    }
+    pub fn render(&self, out: &mut String) {
+        header(out, self.name, self.help, "histogram");
+        for (k, h) in lock(&self.map).iter() {
+            let mut cum = 0u64;
+            for (i, b) in self.bounds.iter().enumerate() {
+                cum += h.counts.get(i).copied().unwrap_or(0);
+                let l = labels_str(self.labels, k, Some(("le", &fmt_f64(*b))));
+                let _ = writeln!(out, "{}_bucket{l} {cum}", self.name);
+            }
+            let l = labels_str(self.labels, k, Some(("le", "+Inf")));
+            let _ = writeln!(out, "{}_bucket{l} {}", self.name, h.count);
+            let l = labels_str(self.labels, k, None);
+            let _ = writeln!(out, "{}_sum{l} {}", self.name, fmt_f64(h.sum));
+            let _ = writeln!(out, "{}_count{l} {}", self.name, h.count);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +444,51 @@ mod tests {
         let mut s = String::new();
         h.render(&mut s);
         assert!(s.contains("h_nan_count 1\n") && s.contains("h_nan_sum 0.5\n"), "{s}");
+    }
+
+    #[test]
+    fn histogram_vec_renders_sorted_series_with_cumulative_buckets() {
+        static B: [f64; 2] = [1.0, 10.0];
+        let h = HistogramVec::new("hv", "h", &["p"], &B);
+        h.observe(&["b"], 5.0);
+        h.observe(&["a"], 0.5);
+        h.observe(&["a"], 50.0);
+        h.observe(&["a"], f64::NAN);
+        let mut s = String::new();
+        h.render(&mut s);
+        assert_eq!(
+            s,
+            "# HELP hv h\n# TYPE hv histogram\n\
+             hv_bucket{p=\"a\",le=\"1\"} 1\nhv_bucket{p=\"a\",le=\"10\"} 1\nhv_bucket{p=\"a\",le=\"+Inf\"} 2\n\
+             hv_sum{p=\"a\"} 50.5\nhv_count{p=\"a\"} 2\n\
+             hv_bucket{p=\"b\",le=\"1\"} 0\nhv_bucket{p=\"b\",le=\"10\"} 1\nhv_bucket{p=\"b\",le=\"+Inf\"} 1\n\
+             hv_sum{p=\"b\"} 5\nhv_count{p=\"b\"} 1\n"
+        );
+    }
+
+    #[test]
+    fn empty_histogram_vec_renders_header_only() {
+        let h = HistogramVec::new("hv0", "h", &["p"], &[1.0]);
+        let mut s = String::new();
+        h.render(&mut s);
+        assert_eq!(s, "# HELP hv0 h\n# TYPE hv0 histogram\n");
+    }
+
+    #[test]
+    #[cfg(not(debug_assertions))]
+    fn histogram_vec_wrong_arity_is_a_noop() {
+        let h = HistogramVec::new("hv1", "h", &["p"], &[1.0]);
+        h.observe(&["a", "b"], 1.0);
+        let mut s = String::new();
+        h.render(&mut s);
+        assert_eq!(s, "# HELP hv1 h\n# TYPE hv1 histogram\n");
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic]
+    fn histogram_vec_wrong_arity_panics_in_debug() {
+        HistogramVec::new("hv2", "h", &["p"], &[1.0]).observe(&["a", "b"], 1.0);
     }
 
     #[test]

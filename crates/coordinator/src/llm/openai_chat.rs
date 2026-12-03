@@ -33,6 +33,8 @@ pub enum TokensField {
 pub struct OpenAiChatProvider {
     bare: String,
     entry: String,
+    /// The `provider` metric label: the entry id until `with_provider_name` sets the configured provider name.
+    provider: String,
     path: String,
     images: bool,
     tokens_field: TokensField,
@@ -53,6 +55,7 @@ impl OpenAiChatProvider {
         OpenAiChatProvider {
             bare,
             entry: entry.to_string(),
+            provider: entry.to_string(),
             path: path.to_string(),
             images,
             tokens_field,
@@ -60,6 +63,12 @@ impl OpenAiChatProvider {
             keyring: OnceLock::new(),
             thinking_logged: Mutex::new(HashSet::new()),
         }
+    }
+
+    /// Sets the `provider` metric label (the configured provider name; the default is the entry id).
+    pub fn with_provider_name(mut self, name: &str) -> Self {
+        self.provider = name.to_string();
+        self
     }
 
     /// Supplies the `KeyRing` used to mint this process's capability tokens; call once before the first `complete()`.
@@ -114,13 +123,22 @@ impl LlmProvider for OpenAiChatProvider {
         false
     }
 
+    fn provider_label(&self) -> &str {
+        &self.provider
+    }
+
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         let (body, names) = build_request(&req, self.images, self.tokens_field)?;
         self.note_ignored_thinking(&req);
         let url = format!("{}/{}{}", self.bare, self.entry, self.path);
-        let resp = send_with_retry(&self.http, &url, &body, is_retryable_status, || {
-            Ok(vec![(kubeclaw_proto::TOKEN_HEADER, self.mint_token()?)])
-        })
+        let resp = send_with_retry(
+            &self.http,
+            &url,
+            &body,
+            is_retryable_status,
+            &self.provider,
+            || Ok(vec![(kubeclaw_proto::TOKEN_HEADER, self.mint_token()?)]),
+        )
         .await?;
         Ok(Box::pin(sse_to_events(resp.bytes_stream(), names)))
     }
@@ -1599,6 +1617,13 @@ mod broker_tests {
         let server = MockServer::start().await;
         ok_mock("/openai/v1/chat/completions").mount(&server).await;
         let ring = KeyRing::generate("k1");
+        let p = provider(&server, &ring);
+        assert_eq!(
+            p.provider_label(),
+            "openai",
+            "the label defaults to the entry id"
+        );
+        assert_eq!(p.with_provider_name("named").provider_label(), "named");
         let events = drain(&provider(&server, &ring)).await;
         assert_eq!(
             events,

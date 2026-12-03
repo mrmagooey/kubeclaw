@@ -784,6 +784,31 @@ async fn a_summary_stream_that_errors_after_its_usage_event_still_records_that_c
 }
 
 #[tokio::test]
+async fn the_summary_call_is_recorded_under_the_model_that_served_it() {
+    let served = vec![
+        StreamEvent::Served { model: "served-x".into(), provider: "p".into() },
+        StreamEvent::TextDelta("SUM".into()),
+        StreamEvent::usage(10, Some(3)),
+        StreamEvent::End { stop_reason: "end_turn".into() },
+    ];
+    let mut w = world(vec![say("the final answer"), served], declares(SUMMARY, 0)).await;
+    run(&w).await;
+    assert_eq!(drain(&mut w).end.text, "SUM");
+    let mut rows: Vec<(String, String)> = Vec::new();
+    for _ in 0..100 {
+        rows = sqlx::query_as("SELECT source, model FROM llm_usage WHERE input_tokens = 10")
+            .fetch_all(&w.pool)
+            .await
+            .unwrap();
+        if !rows.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows, vec![("turn".to_string(), "served-x".to_string())], "the ledger names the served model, not the requested one");
+}
+
+#[tokio::test]
 async fn an_empty_summary_is_a_failure_too() {
     let mut w = world(
         vec![say("the final answer"), silent()],
