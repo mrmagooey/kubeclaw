@@ -115,6 +115,19 @@ patches:
         value:
           name: KUBECLAW_MODEL_FALLBACKS
           value: "fake-down=fake-openai"
+      # docs/specs/2026-12-03-v2-voice.md: speech-to-text for uncovered voice notes and the `kubeclaw/speak` tool, both on fake-llm
+      # (catalog entries `stt` and `tts`; model and voice keep their defaults); no test but e2e/tests/voice.rs (and the audio cases of
+      # e2e/tests/attachments.rs) sends audio or grants the tool, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_STT_UPSTREAM
+          value: "stt"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_TTS_UPSTREAM
+          value: "tts"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:

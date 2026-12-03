@@ -127,6 +127,13 @@
 //! (`kubeclaw/run_agent` answers as `kubeclaw_run_agent`). Every tool and tool-call name must match `^[a-zA-Z0-9_-]{1,64}$` and every
 //! tool message must answer an earlier call, else a loud `400` naming the offender: the e2e proof of the coordinator's name encoding.
 //! `max_tokens` and `max_completion_tokens` are accepted and recorded in `/debug/calls` (with `model` and the `tools` count).
+//! `POST /v1/audio/transcriptions` (docs/specs/2026-12-03-v2-voice.md, the OpenAI speech-to-text shape) takes the coordinator's hand-built
+//! multipart body, finds the `file` part and answers `{"text": "fake transcript of <n> bytes"}` with `<n>` the length of the file part. A file
+//! part that contains `FAIL_STT` answers `500` with a plain body (the e2e proof that a failing transcription fails the turn). The call is
+//! recorded in `/debug/calls` as `{"path": "/v1/audio/transcriptions", "headers": .., "bytes": <n>}`.
+//! `POST /v1/audio/speech` takes `{"model", "input", "voice", "response_format"}` and answers `audio/mpeg` with a fixed 427-byte MP3 (an `ID3`
+//! header and one empty frame) for `response_format` `mp3` (or absent), `400` for any other format, and `500` when `input` contains `FAIL_TTS`.
+//! Recorded as `{"path": "/v1/audio/speech", "headers": .., "format": ..}`.
 
 use axum::{
     extract::ws::{Message, WebSocketUpgrade},
@@ -1876,6 +1883,76 @@ async fn chat_scripted(
     Sse::new(body).into_response()
 }
 
+/// 427 bytes: an `ID3` v2.3 header (10 bytes, tag size 0) and one MPEG-1 Layer III frame (header `FF FB 90 00`, 417 bytes in all). A copy of
+/// the coordinator tests' fixture (this crate is built on its own).
+pub fn tiny_mp3() -> Vec<u8> {
+    let mut v = b"ID3\x03\x00\x00\x00\x00\x00\x00".to_vec();
+    v.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    v.resize(10 + 417, 0);
+    v
+}
+
+fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+    if needle.is_empty() || hay.len() < needle.len() || from > hay.len() - needle.len() {
+        return None;
+    }
+    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+}
+
+/// The bytes of the `file` part of a `multipart/form-data` body: the boundary comes from `content_type`, parts are split on
+/// `--<boundary>`, and the part's bytes run from the blank line after its headers to the CRLF before the next delimiter.
+pub fn multipart_file_part<'a>(content_type: &str, body: &'a [u8]) -> Option<&'a [u8]> {
+    let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary="))?.trim_matches('"');
+    let delim = format!("--{boundary}").into_bytes();
+    let mut at = find_sub(body, &delim, 0)?;
+    while let Some(next) = find_sub(body, &delim, at + delim.len()) {
+        let part = &body[at + delim.len()..next];
+        if let Some(split) = find_sub(part, b"\r\n\r\n", 0) {
+            let headers = String::from_utf8_lossy(&part[..split]);
+            if headers.contains("name=\"file\"") {
+                let data = &part[split + 4..];
+                return Some(data.strip_suffix(b"\r\n").unwrap_or(data));
+            }
+        }
+        at = next;
+    }
+    None
+}
+
+/// `POST /v1/audio/transcriptions`: see the module doc.
+async fn transcriptions(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
+    let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    let Some(file) = multipart_file_part(&content_type, &body) else {
+        return (StatusCode::BAD_REQUEST, "no file part in the multipart body").into_response();
+    };
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/audio/transcriptions",
+        "headers": headers_json(&headers),
+        "bytes": file.len(),
+    }));
+    if find_sub(file, b"FAIL_STT", 0).is_some() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "transcription backend exploded").into_response();
+    }
+    Json(json!({ "text": format!("fake transcript of {} bytes", file.len()) })).into_response()
+}
+
+/// `POST /v1/audio/speech`: see the module doc.
+async fn speech(State(state): State<AppState>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+    let format = req["response_format"].as_str().unwrap_or("mp3").to_string();
+    state.calls.lock().unwrap().push(json!({
+        "path": "/v1/audio/speech",
+        "headers": headers_json(&headers),
+        "format": format,
+    }));
+    if req["input"].as_str().is_some_and(|t| t.contains("FAIL_TTS")) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "speech backend exploded").into_response();
+    }
+    if format != "mp3" {
+        return (StatusCode::BAD_REQUEST, "only response_format mp3 is served").into_response();
+    }
+    ([(axum::http::header::CONTENT_TYPE, "audio/mpeg")], tiny_mp3()).into_response()
+}
+
 pub fn app() -> Router {
     Router::new()
         .route("/v1/messages", post(messages))
@@ -1883,6 +1960,8 @@ pub fn app() -> Router {
         .route("/anthropic/v1/messages", post(messages))
         .route("/v1/embeddings", post(embeddings))
         .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/audio/transcriptions", post(transcriptions))
+        .route("/v1/audio/speech", post(speech))
         .route("/healthz", get(healthz))
         .route("/debug/headers", get(debug_headers))
         .route("/debug/calls", get(debug_calls))
