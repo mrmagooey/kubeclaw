@@ -330,7 +330,7 @@ fn release_and_chart_docs_are_pinned() {
             "## Install with Helm",
             "the Helm chart ([Install with Helm](#install-with-helm)) offers an opt-in post-install hook that seeds the admin from a Secret you create (still no default credential)",
             "It is opt-in: with the value empty there is no hook and no default admin credential",
-            "**One release per cluster.**",
+            "**One release per namespace.**",
             "The operator tools image `kubeclaw-operator` carries `kubeclaw-admin` and `kubeclaw-store` and has no default entrypoint",
         ],
     );
@@ -346,7 +346,7 @@ fn release_and_chart_docs_are_pinned() {
             "`postgres-credentials`",
             "`broker-credentials`",
             "`broker-signing-key`",
-            "**One release per cluster.**",
+            "**One release per namespace.**",
             "`--wait`",
         ],
     );

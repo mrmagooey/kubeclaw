@@ -33,7 +33,7 @@ done
 "${GEN[@]}" --lenient --check >/dev/null 2>"$T/ln.err"; rc=$?
 { [ "$rc" != 0 ] && grep -q -- '--lenient is for fixtures' "$T/ln.err"; }; check "--lenient without --stdout or --input is refused" $?
 "${GEN[@]}" --stdout --input "$FIX/bad-count.in.yaml" >/dev/null 2>"$T/bc.err"; rc=$?
-{ [ "$rc" = 1 ] && grep -q 'row 2 namespace-lines: expected 38 match(es), found 1' "$T/bc.err"; }; check "a count mismatch exits 1 and names the row, expected and found" $?
+{ [ "$rc" = 1 ] && grep -q 'row 2 namespace-lines: expected 39 match(es), found 1' "$T/bc.err"; }; check "a count mismatch exits 1 and names the row, expected and found" $?
 "${GEN[@]}" --stdout --input "$FIX/residue.in.yaml" >/dev/null 2>"$T/rs.err"; rc=$?
 { [ "$rc" = 1 ] && grep -q "residue 'REGISTRY/'" "$T/rs.err"; }; check "a surviving residue exits 1 and names it" $?
 "${GEN[@]}" --stdout --input "$FIX/model-existing.in.yaml" >/dev/null 2>"$T/me.err"; rc=$?
@@ -53,6 +53,7 @@ cat >"$T/rows.want" <<'ROWS'
 14 oidc-env
 3 svc-namespace
 4 namespace-env
+15 cluster-scoped-names
 12 model-env
 13 catalog-json
 5a image-broker
@@ -104,7 +105,7 @@ PY
 ! grep -q . "$T/actions"; check "the generated templates hold only the table's actions" $?
 grep -q . "$T/actions" && sed 's/^/       /' "$T/actions"
 n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v bootstrap-job) | wc -l)"
-[ "$n" = 39 ]; check "39 generated objects (the render's 40 minus the Namespace): $n" $?
+[ "$n" = 40 ]; check "40 generated objects (the render's 41 minus the Namespace): $n" $?
 grep -q '^kind: Namespace' charts/kubeclaw/templates/*.yaml; [ "$?" = 1 ]; check "no Namespace object in the chart" $?
 head -1 charts/kubeclaw/templates/deployments.yaml | grep -q 'DO NOT EDIT'; check "generated files carry the DO NOT EDIT header" $?
 grep -q 'anthropic' charts/kubeclaw/README.md && grep -q 'minimal-values:start' charts/kubeclaw/README.md; check "the README shows the minimal values file" $?
@@ -158,6 +159,11 @@ else
   check "helm template (oidc values)" $?
   render storage --set postgres.storage.size=20Gi --set postgres.storage.storageClassName=fast; check "helm template (storage)" $?
   CHART_TEST_NS=other render other; check "helm template (-n other)" $?
+  # a second release in one cluster: its own namespace and its own two DNS Service addresses (the chart's network.* values)
+  render_tenant() { local ns="$1" a="$2" b="$3"; helm template kubeclaw "$C" -n "$ns" --set network.restrictedDnsIP="$a" --set network.brokerDnsIP="$b" \
+    >"$R/$ns.yaml" 2>"$R/$ns.err"; }
+  render_tenant tenant-a 10.96.1.53 10.96.1.54; check "helm template -n tenant-a (its own DNS addresses)" $?
+  render_tenant tenant-b 10.96.2.53 10.96.2.54; check "helm template -n tenant-b (its own DNS addresses)" $?
   python3 -I - "$C/README.md" >"$T/minimal.yaml" <<'PY'
 import re, sys
 t = open(sys.argv[1]).read()
@@ -215,7 +221,7 @@ check("default render has the same object keys as the kustomize render", set(kz)
       f"only kustomize: {sorted(set(kz) - set(d))}; only chart: {sorted(set(d) - set(kz))}")
 mism = [k for k in kz if k in d and kz[k] != d[k]]
 check("every default-render object equals the kustomize object", not mism, "\n".join(f"{k}: {leafdiff({k: kz[k]}, {k: d[k]})[:3]}" for k in mism))
-check("39 objects in the default render", len(d) == 39, str(len(d)))
+check("40 objects in the default render", len(d) == 40, str(len(d)))
 check("no hook in the default render", not any(k.startswith("Job/") for k in d))
 check("the default render has no storageClassName", "storageClassName" not in d["PersistentVolumeClaim/kubeclaw/postgres-data"]["spec"])
 check("the default render has no KUBECLAW_MODEL", "KUBECLAW_MODEL" not in json.dumps(d))
@@ -314,16 +320,48 @@ check("storage values change nothing else", {p for _, p, _, _ in ld} == {"/spec/
 # namespace
 ot = load("other")
 dd = {k.replace("/kubeclaw/", "/other/"): v for k, v in d.items()}
+# the cluster-scoped objects carry the release namespace as the first segment of their names (ClusterRole//kubeclaw-x becomes ClusterRole//other-x)
+dd = {(k.replace("//kubeclaw-", "//other-") if k.startswith("Cluster") else k): v for k, v in dd.items()}
 ld = leafdiff(dd, ot)
 def ns_ok(o, n):
+    if isinstance(o, str) and o.startswith("kubeclaw-") and o[9:] in ("broker-dns", "restricted-dns", "coordinator-auth-delegator"):
+        return n == "other-" + o[9:]
     return n == o.replace(".kubeclaw.svc.", ".other.svc.") and o != n or (o == "kubeclaw" and n == "other")
-# ClusterRole/ClusterRoleBinding keys carry no namespace; re-key only namespaced ones already done by the replace above
 bad_ld = [x for x in ld if not ns_ok(x[2], x[3]) and x[2] != x[3]]
 n_leaf = len([x for x in ld if x[2] != x[3]])
-check("-n other changes only namespace occurrences (38 namespace lines, 6 service URLs, 2 OIDC defaults, 1 env: 47 leaves)",
-      not bad_ld and n_leaf == 47, f"{n_leaf} leaves; unexpected: {bad_ld[:5]}")
+check("-n other changes only namespace occurrences (39 namespace lines, 6 service URLs, 2 OIDC defaults, 1 env, 7 cluster-scoped names: 55 leaves)",
+      not bad_ld and n_leaf == 55, f"{n_leaf} leaves; unexpected: {bad_ld[:5]}")
 check("-n other keeps the Postgres user and database values",
       all(e["value"] == "kubeclaw" for e in ot["Deployment/other/postgres"]["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"] in ("POSTGRES_USER", "POSTGRES_DB")))
+
+# two releases in one cluster: no shared cluster-scoped name, no shared ClusterIP, each carries its own DNS addresses
+ta, tb = load("tenant-a"), load("tenant-b")
+def cluster_names(r):
+    return {k for k in r if k.split("/")[0] in ("ClusterRole", "ClusterRoleBinding")}
+want = lambda ns: {f"ClusterRole//{ns}-broker-dns", f"ClusterRole//{ns}-restricted-dns", f"ClusterRoleBinding//{ns}-broker-dns",
+                   f"ClusterRoleBinding//{ns}-restricted-dns", f"ClusterRoleBinding//{ns}-coordinator-auth-delegator"}
+check("-n tenant-a: the ClusterRole and ClusterRoleBinding names are tenant-a-{broker-dns,restricted-dns,coordinator-auth-delegator}",
+      cluster_names(ta) == want("tenant-a"), str(sorted(cluster_names(ta))))
+ref = ta["ClusterRoleBinding//tenant-a-coordinator-auth-delegator"]["roleRef"]["name"]
+check("-n tenant-a: the auth-delegator binding still names system:auth-delegator", ref == "system:auth-delegator", ref)
+check("-n tenant-a: the DNS bindings name the tenant-a ClusterRoles",
+      all(ta[f"ClusterRoleBinding//tenant-a-{x}"]["roleRef"]["name"] == f"tenant-a-{x}" for x in ("broker-dns", "restricted-dns")))
+def cip(r):
+    return {k: o["spec"]["clusterIP"] for k, o in r.items() if o["kind"] == "Service" and o["spec"].get("clusterIP")}
+def dns_sites(r, ns):
+    c = r[f"Deployment/{ns}/coordinator"]["spec"]["template"]["spec"]
+    env = {e["name"]: e.get("value") for e in c["containers"][0]["env"]}
+    return (r[f"Service/{ns}/restricted-dns"]["spec"]["clusterIP"], r[f"Service/{ns}/broker-dns"]["spec"]["clusterIP"],
+            c["dnsConfig"]["nameservers"][0], r[f"Deployment/{ns}/broker"]["spec"]["template"]["spec"]["dnsConfig"]["nameservers"][0],
+            env["KUBECLAW_RESTRICTED_DNS_IP"])
+check("-n tenant-a: the Service ClusterIPs, the nameservers and KUBECLAW_RESTRICTED_DNS_IP equal the values",
+      dns_sites(ta, "tenant-a") == ("10.96.1.53", "10.96.1.54", "10.96.1.53", "10.96.1.54", "10.96.1.53"), str(dns_sites(ta, "tenant-a")))
+check("-n tenant-b: the same sites carry tenant-b's values",
+      dns_sites(tb, "tenant-b") == ("10.96.2.53", "10.96.2.54", "10.96.2.53", "10.96.2.54", "10.96.2.53"), str(dns_sites(tb, "tenant-b")))
+check("tenant-a and tenant-b share no cluster-scoped name", not (cluster_names(ta) & cluster_names(tb)))
+check("tenant-a and tenant-b share no ClusterIP", not (set(cip(ta).values()) & set(cip(tb).values())), f"{cip(ta)} {cip(tb)}")
+check("the default render's cluster-scoped names keep the kubeclaw prefix",
+      cluster_names(d) == {k.replace("tenant-a-", "kubeclaw-") for k in want("tenant-a")}, str(sorted(cluster_names(d))))
 
 # the README's minimal values
 mi = load("minimal")

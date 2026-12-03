@@ -1,0 +1,42 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeclaw-broker-dns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: kubeclaw-restricted-dns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-broker-dns
+roleRef:
+  kind: ClusterRole
+  name: kubeclaw-broker-dns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-restricted-dns
+roleRef:
+  kind: ClusterRole
+  name: kubeclaw-restricted-dns
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: kubeclaw-coordinator-auth-delegator
+  # name: kubeclaw-restricted-dns in a comment is not an anchored line
+roleRef:
+  kind: ClusterRole
+  name: system:auth-delegator
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeclaw-broker-dns-x
+data:
+  near-miss: |
+    name: x-kubeclaw-broker-dns

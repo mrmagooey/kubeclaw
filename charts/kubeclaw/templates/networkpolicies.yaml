@@ -81,7 +81,15 @@ metadata:
   namespace: {{ .Release.Namespace }}
 spec:
   ingress:
-  - ports:
+  - from:
+    - podSelector: {}
+    - namespaceSelector:
+        matchLabels:
+          kubeclaw.io/capability-namespace: "true"
+      podSelector:
+        matchLabels:
+          kubeclaw.io/role: capability
+    ports:
     - port: 8443
       protocol: TCP
   - from:
@@ -315,3 +323,23 @@ spec:
       app: restricted-dns
   policyTypes:
   - Egress
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: restricted-dns-ingress
+  namespace: {{ .Release.Namespace }}
+spec:
+  ingress:
+  - from:
+    - podSelector: {}
+    ports:
+    - port: 53
+      protocol: UDP
+    - port: 53
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app: restricted-dns
+  policyTypes:
+  - Ingress

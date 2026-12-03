@@ -148,8 +148,8 @@ and build the images yourself ([1](#1-build-and-push-images-to-a-real-registry))
 **Prerequisites.**
 
 - Kubernetes 1.27 or newer with **Cilium** as the CNI (the chart contains `CiliumNetworkPolicy` objects), and helm 3.8 or newer.
-- **One release per cluster.** ClusterRole and ClusterRoleBinding names are cluster-scoped and not templated, so a second release in the same
-  cluster collides.
+- **One release per namespace.** Several releases can share a cluster: each needs its own namespace and its own `network.restrictedDnsIP` and
+  `network.brokerDnsIP`; the cluster-scoped ClusterRole and ClusterRoleBinding names carry the release namespace.
 - The three Secrets in the release namespace, created before the install ([5](#5-secrets-the-manifests-reference-but-do-not-create),
   [6](#6-the-brokers-signing-key)): `postgres-credentials` (keys `password` and `database-url`; the URL names the `postgres` Service of the
   release namespace), `broker-credentials` and `broker-signing-key`. Without them the pods stay in `CreateContainerConfigError`.

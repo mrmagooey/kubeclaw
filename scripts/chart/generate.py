@@ -42,7 +42,11 @@ KIND_FILE = {
     "PersistentVolumeClaim": "postgres-pvc.yaml",
 }
 
-RESIDUE = re.compile(r"REGISTRY/|CHANGEME|namespace: kubeclaw$|\.kubeclaw\.svc\.|10\.96\.|10\.244\.", re.M)
+RESIDUE = re.compile(
+    r"REGISTRY/|CHANGEME|namespace: kubeclaw$|\.kubeclaw\.svc\.|10\.96\.|10\.244\."
+    r"|^[ \t]*name: kubeclaw-(?:broker-dns|restricted-dns|coordinator-auth-delegator)$",
+    re.M,
+)
 
 NS = "{{ .Release.Namespace }}"
 TAG = "{{ .Values.image.tag | default .Chart.AppVersion }}"
@@ -104,10 +108,11 @@ def _row(name, pattern, repl, count, kind=None, flags=re.M):
 
 # The substitution table: ONE list, in EXECUTION order (a test pins the names). Numbers are the rows of the spec table. Row 11 (the escape
 # of every pre-existing `{{`) runs first so that the actions inserted below are not escaped; row 14 runs before row 3 (so row 3 does not
-# first rewrite the two OIDC URLs and expects 9 - 2 = 7), row 13 after row 3, row 12 after row 4, rows 6 > 7 > 8 and 9 for the CIDRs.
+# first rewrite the two OIDC URLs and expects 9 - 2 = 7), row 13 after row 3, row 15 (the seven `kubeclaw-...` ClusterRole and
+# ClusterRoleBinding names a second release must not share) and row 12 after row 4, rows 6 > 7 > 8 and 9 for the CIDRs.
 TABLE = [
     _row("11 escape-braces", r"\{\{", '{{ "{{" }}', 0),
-    _row("2 namespace-lines", r"^([ \t]*namespace: )kubeclaw$", lambda m: m.group(1) + NS, 38),
+    _row("2 namespace-lines", r"^([ \t]*namespace: )kubeclaw$", lambda m: m.group(1) + NS, 39),
     _row(
         "14 oidc-env",
         r"(?P<ind>[ ]*)- name: KUBECLAW_OIDC_ISSUER\n[ ]+value: .*\n"
@@ -119,6 +124,12 @@ TABLE = [
     ),
     _row("3 svc-namespace", r"\.kubeclaw\.svc\.", f".{NS}.svc.", 7),
     _row("4 namespace-env", r"(- name: KUBECLAW_NAMESPACE\n[ ]+value: )kubeclaw$", lambda m: m.group(1) + NS, 1),
+    _row(
+        "15 cluster-scoped-names",
+        r"^([ \t]*name: )kubeclaw-(broker-dns|restricted-dns|coordinator-auth-delegator)$",
+        lambda m: m.group(1) + NS + "-" + m.group(2),
+        7,
+    ),
     _row(
         "12 model-env",
         r"(?P<ind>[ ]*)- name: KUBECLAW_NAMESPACE\n[ ]+value: " + re.escape(NS) + r"\n",
