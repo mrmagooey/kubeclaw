@@ -427,7 +427,7 @@ async fn visible_tools_and_hook_seed(
     // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
     // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
     let HookSeed { native_documents, inbound_documents, mut injected_context, mut hook_links, consumed_shas, retained, retained_log } =
-        run_attachment_hooks(deps, ctx, owned_blobs, resolved, names).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
+        run_attachment_hooks(deps, ctx, owned_blobs, resolved, names, continuing.is_some()).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
     // Spec 10.4: a continued turn re-runs the hooks against the stored input, and any text they ask to retain is discarded (never written).
     let retained = if continuing.is_some() { Vec::new() } else { retained };
     // `first_turn` is "the conversation has no message rows", read BEFORE this turn's user row exists (spec 7.2); a task result
@@ -788,6 +788,7 @@ async fn run_attachment_hooks(
     owned_blobs: &[kubeclaw_store::attachment::BlobRow],
     resolved: &HashMap<String, String>,
     names: &HashMap<String, String>,
+    continuing: bool,
 ) -> anyhow::Result<HookSeed> {
     let mut native_documents: HashSet<String> = HashSet::new();
     let mut inbound_documents: Vec<(String, u64)> = Vec::new();
@@ -807,14 +808,10 @@ async fn run_attachment_hooks(
             .filter_map(|i| owned_blobs.get(i))
             .map(|b| b.sha256.clone())
             .collect();
-        // #124: audio needs a capability that RECEIVED audio and answered with real text; an empty reply is the documented
-        // "not handled". Checked first (6.3), so when audio is uncovered its error wins over any document error.
-        let has_audio = owned_blobs.iter().any(|b| {
-            crate::blob::attachment_kind(&b.mime) == Some(crate::blob::AttachmentKind::Audio)
-        });
-        if has_audio && !hooks::audio_covered(&records) {
-            return Err(AudioTranscriptionUnavailable.into());
-        }
+        // #124: audio needs a capability that RECEIVED audio and answered with real text (or, with STT configured, the fallback
+        // transcribes it). Checked first (6.3), so when audio is uncovered its error wins over any document error. Only the pure
+        // checks run here; the transcription (which spends) runs after every later refusal.
+        let audio_plan = stt::check_audio(deps, owned_blobs, &records)?;
         // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
         // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
         if let Some(index) = owned_blobs
@@ -842,6 +839,8 @@ async fn run_attachment_hooks(
         if !context::native_documents_fit(deps.context_window_tokens, &sizes) {
             return Err(DocumentTooLargeForModel.into());
         }
+        // Every pure refusal has passed: now the fallback may spend.
+        let stt = stt::cover_audio(deps, ctx, owned_blobs, audio_plan, continuing).await?;
         native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
         inbound_documents = native
             .iter()
@@ -853,7 +852,9 @@ async fn run_attachment_hooks(
             })
             .collect();
         (retained, retained_log) = retained_for_row(&records);
+        (retained, retained_log) = merge_retained(retained, retained_log, stt.retained);
         injected_context.extend(attachment_injected);
+        injected_context.extend(stt.injected);
         hook_links.extend(attachment_links);
     }
     Ok(HookSeed { native_documents, inbound_documents, injected_context, hook_links, consumed_shas, retained, retained_log })

@@ -82,16 +82,19 @@ pub(crate) fn retained_result(
 
 /// The D19 read-time gate, pure half: a part is shown only if a manifest named `part.by` exists, still declares
 /// `kubeclaw/on_attachment` (either spelling) and has `hook_config.retain` exactly `true`. There is no "enabled" flag on a capability
-/// manifest (C1). Reads do not recheck `hook_scope` or the invoke grant.
+/// manifest (C1). Reads do not recheck `hook_scope` or the invoke grant. The one built-in exemption is the speech-to-text fallback's
+/// own tag, `stt::RETAINED_BY` (docs/specs/2026-12-03-v2-voice.md E1): it is not a capability name (a `/` never is), so no manifest
+/// can claim it.
 fn parts_visible(parts: Vec<RetainedPart>, rows: &[CapabilityRow]) -> Vec<RetainedPart> {
     parts
         .into_iter()
         .filter(|p| {
-            rows.iter().any(|r| {
-                r.name == p.by
-                    && kubeclaw_store::hook_names::declared_spelling(&r.hooks, HookKind::OnAttachment).is_some()
-                    && r.hook_retain(HookKind::OnAttachment)
-            })
+            p.by == super::stt::RETAINED_BY
+                || rows.iter().any(|r| {
+                    r.name == p.by
+                        && kubeclaw_store::hook_names::declared_spelling(&r.hooks, HookKind::OnAttachment).is_some()
+                        && r.hook_retain(HookKind::OnAttachment)
+                })
         })
         .collect()
 }
@@ -431,6 +434,13 @@ mod tests {
         let kept: Vec<String> = parts_visible(all, &rows).into_iter().map(|p| p.by).collect();
         assert_eq!(kept, ["dotted", "slash", "mixed"], "absent row, row without the hook, hook without retain and retain false are all hidden");
         assert!(parts_visible(vec![part("dotted", "t")], &[]).is_empty(), "no manifests at all: nothing is visible");
+    }
+
+    #[test]
+    fn the_stt_tag_is_visible_without_a_manifest_and_an_unknown_name_is_not() {
+        let parts = vec![part("kubeclaw/stt", "heard"), part("kubeclaw/other", "x"), part("stt", "y")];
+        let kept: Vec<String> = parts_visible(parts, &[]).into_iter().map(|p| p.by).collect();
+        assert_eq!(kept, ["kubeclaw/stt"]);
     }
 
     #[tokio::test]

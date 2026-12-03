@@ -288,6 +288,8 @@ impl TurnOutcome {
 
 const TURN_BUCKETS: &[f64] = &[0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0];
 const LLM_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0];
+/// Speech calls last seconds, bounded by the 120 s transcription timeout.
+const AUDIO_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0, 60.0, 120.0];
 
 static TURNS: CounterVec = CounterVec::new(
     "kubeclaw_turns_total",
@@ -365,6 +367,17 @@ static LLM_SECONDS: HistogramVec = HistogramVec::new(
     "Duration of an LLM request in seconds, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff.",
     &["provider"],
     LLM_BUCKETS,
+);
+static AUDIO_REQUESTS: CounterVec = CounterVec::new(
+    "kubeclaw_audio_requests_total",
+    "Speech-to-text and text-to-speech requests by operation (stt, tts) and outcome (ok, http_4xx, http_429, http_5xx, timeout, transport, cancelled); each attempt that is retried counts as its own request.",
+    &["op", "outcome"],
+);
+static AUDIO_SECONDS: HistogramVec = HistogramVec::new(
+    "kubeclaw_audio_request_seconds",
+    "Duration of a speech request in seconds by operation (stt, tts); a retried request's final observation includes earlier attempts and backoff.",
+    &["op"],
+    AUDIO_BUCKETS,
 );
 
 /// Records one turn execution when dropped, on every exit path (return, `?`, panic, the future being dropped). Created at the
@@ -519,6 +532,59 @@ impl Drop for LlmTimer<'_> {
     }
 }
 
+/// Counts one speech request of `op` (`stt` or `tts`) and observes its duration.
+pub fn record_audio_request(op: &str, outcome: LlmOutcome, seconds: f64) {
+    record_audio_into(&AUDIO_REQUESTS, &AUDIO_SECONDS, op, outcome, seconds);
+}
+
+/// The audio request counter's current value (tests assert deltas: the static is process-global).
+pub fn audio_requests_total(op: &str, outcome: &str) -> u64 {
+    AUDIO_REQUESTS.with(&[op, outcome]).get()
+}
+
+fn record_audio_into(requests: &CounterVec, hist: &HistogramVec, op: &str, outcome: LlmOutcome, seconds: f64) {
+    requests.inc(&[op, outcome.as_str()]);
+    hist.observe(&[op], seconds);
+}
+
+/// Times one speech request; records exactly once, through [`AudioTimer::finish`] or, when dropped unfinished (the turn was
+/// cancelled while the call was pending), as `cancelled`.
+#[derive(Debug)]
+pub struct AudioTimer<'a> {
+    started: Instant,
+    done: bool,
+    requests: &'a CounterVec,
+    seconds: &'a HistogramVec,
+    op: String,
+}
+
+impl AudioTimer<'static> {
+    /// Records into the process-wide audio families under `op`.
+    pub fn start(op: &str) -> Self {
+        Self::start_into(&AUDIO_REQUESTS, &AUDIO_SECONDS, op)
+    }
+}
+
+impl<'a> AudioTimer<'a> {
+    /// Records into the given families (local ones in tests).
+    pub fn start_into(requests: &'a CounterVec, seconds: &'a HistogramVec, op: &str) -> Self {
+        AudioTimer { started: Instant::now(), done: false, requests, seconds, op: op.to_string() }
+    }
+
+    pub fn finish(&mut self, outcome: LlmOutcome) {
+        if !self.done {
+            self.done = true;
+            record_audio_into(self.requests, self.seconds, &self.op, outcome, self.started.elapsed().as_secs_f64());
+        }
+    }
+}
+
+impl Drop for AudioTimer<'_> {
+    fn drop(&mut self) {
+        self.finish(LlmOutcome::Cancelled);
+    }
+}
+
 static CONTROL: OnceLock<Weak<super::control::TurnControl>> = OnceLock::new();
 
 /// Registers the live `TurnControl` for the queue gauges. Only the first call has an effect; the registration is weak, so the
@@ -545,6 +611,8 @@ pub fn render(out: &mut String) {
     LLM_REQUESTS.render(out);
     LLM_SECONDS.render(out);
     LLM_FALLBACKS.render(out);
+    AUDIO_REQUESTS.render(out);
+    AUDIO_SECONDS.render(out);
     if let Some(control) = CONTROL.get().and_then(Weak::upgrade) {
         render_counts(control.counts(), out);
     }
@@ -747,6 +815,20 @@ mod runtime_tests {
         let c = |o: &str| local(|out| req.render(out), &format!("l_total{{outcome=\"{o}\",provider=\"p\"}}"));
         assert_eq!((c("http_4xx"), c("ok"), c("cancelled")), (1.0, 0.0, 1.0));
         assert_eq!(local(|o| secs.render(o), "l_seconds_count{provider=\"p\"}"), 2.0);
+    }
+
+    #[test]
+    fn an_audio_timer_records_once_and_an_abandoned_one_records_cancelled() {
+        let req = CounterVec::new("a_total", "h", &["op", "outcome"]);
+        let secs = HistogramVec::new("a_seconds", "h", &["op"], AUDIO_BUCKETS);
+        let mut t = AudioTimer::start_into(&req, &secs, "stt");
+        t.finish(LlmOutcome::Http5xx);
+        t.finish(LlmOutcome::Ok);
+        drop(t); // finished: the drop adds nothing
+        let _ = AudioTimer::start_into(&req, &secs, "stt"); // abandoned
+        let c = |o: &str| local(|out| req.render(out), &format!("a_total{{op=\"stt\",outcome=\"{o}\"}}"));
+        assert_eq!((c("http_5xx"), c("ok"), c("cancelled")), (1.0, 0.0, 1.0));
+        assert_eq!(local(|o| secs.render(o), "a_seconds_count{op=\"stt\"}"), 2.0);
     }
 
     #[test]

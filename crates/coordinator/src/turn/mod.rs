@@ -15,6 +15,7 @@ pub mod durable;
 pub(crate) mod delegation;
 pub mod failure;
 mod body;
+pub mod stt;
 mod held;
 pub mod hooks;
 pub mod live;
@@ -29,6 +30,7 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
+pub mod speak;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
@@ -196,6 +198,13 @@ pub trait OutboundSink: Send + Sync {
     fn instance_acks(&self, instance_id: &str) -> bool {
         let _ = instance_id;
         false
+    }
+    /// Whether `instance_id`'s adapter declared `attachments`; asked by `kubeclaw/speak` before it spends (docs/specs/2026-12-03-v2-voice.md
+    /// E10). Default `true`: a sink that does not model sessions delivers whatever it is given.
+    /// `turn_id` pins the session whose features delivery uses.
+    fn accepts_attachments(&self, turn_id: &str, instance_id: &str) -> bool {
+        let _ = (turn_id, instance_id);
+        true
     }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {
@@ -4069,6 +4078,56 @@ fn retained_for_row(records: &[hooks::HookRecord]) -> (Vec<kubeclaw_store::attac
     (rows, logs)
 }
 
+/// Folds extra parts (the speech-to-text fallback's, `(ord, part)`) into the rows `retained_for_row` returned: an existing `ord` gets the
+/// part appended after the capabilities' parts, a new `ord` becomes a new row, the parts go through `cap_retained` again, rows are
+/// ascending by `ord` and the logs are rebuilt (an item already cut is left as it was: no part is added, nothing is re-capped). With no extra parts the inputs come back as is.
+fn merge_retained(
+    rows: Vec<kubeclaw_store::attachment::RetainedText>,
+    logs: Vec<RetainedLog>,
+    extra: Vec<(usize, kubeclaw_store::attachment::RetainedPart)>,
+) -> (Vec<kubeclaw_store::attachment::RetainedText>, Vec<RetainedLog>) {
+    if extra.is_empty() {
+        return (rows, logs);
+    }
+    let was_cut: std::collections::HashSet<usize> = logs.iter().filter(|l| l.truncated).map(|l| l.index).collect();
+    let mut by_ord: std::collections::BTreeMap<usize, Vec<kubeclaw_store::attachment::RetainedPart>> =
+        rows.into_iter().map(|r| (r.ord, r.parts)).collect();
+    for (ord, part) in extra {
+        // An item already cut keeps its marked log as is: nothing more is appended and nothing is re-capped.
+        if was_cut.contains(&ord) {
+            continue;
+        }
+        by_ord.entry(ord).or_default().push(part);
+    }
+    let mut out = Vec::new();
+    let mut out_logs = Vec::new();
+    for (index, parts) in by_ord {
+        if was_cut.contains(&index) {
+            if let Some(log) = logs.iter().find(|l| l.index == index) {
+                out_logs.push(log.clone());
+                out.push(kubeclaw_store::attachment::RetainedText { ord: index, parts });
+            }
+            continue;
+        }
+        let (parts, cut) = hooks::cap_retained(parts);
+        if parts.is_empty() {
+            continue;
+        }
+        if cut > 0 {
+            let owner = parts.last().map(|p| p.by.as_str()).unwrap_or_default();
+            tracing::warn!(capability = %owner, index, chars_not_retained = cut, "retained text cut");
+        }
+        out_logs.push(RetainedLog {
+            index,
+            capabilities: parts.iter().map(|p| p.by.clone()).collect(),
+            chars: parts.iter().map(|p| p.text.chars().count()).sum(),
+            truncated: cut > 0 || was_cut.contains(&index),
+        });
+        out.push(kubeclaw_store::attachment::RetainedText { ord: index, parts });
+    }
+    (out, out_logs)
+}
+
 /// What triggered the turn, as the model saw it (the summary call's input, O6): the Inbound text, else the text of the newest user row
 /// (a scheduled prompt, a delivered task result, an agent turn's prompt).
 fn delivery_trigger(user_message: &Option<String>, ctxw: &LoadedContext) -> String {
@@ -4182,6 +4241,9 @@ fn wire_error_text(err: &anyhow::Error) -> String {
         // quota types above -- it names no internal detail, only the
         // caller's own missing capability.
         AudioTranscriptionUnavailable.to_string()
+    } else if err.downcast_ref::<AudioTranscriptionFailed>().is_some() {
+        // The speech-to-text fallback failed or refused the turn: fixed text, no upstream detail, status or entry.
+        AudioTranscriptionFailed.to_string()
     } else if err
         .downcast_ref::<DocumentExtractionUnavailable>()
         .is_some()
@@ -4867,6 +4929,19 @@ impl std::fmt::Display for AudioTranscriptionUnavailable {
 
 impl std::error::Error for AudioTranscriptionUnavailable {}
 
+/// The speech-to-text fallback (docs/specs/2026-12-03-v2-voice.md section 3) could not transcribe the turn's voice notes: the upstream
+/// failed, or more than `stt::MAX_STT_ITEMS` uncovered voice notes arrived. The text is fixed and carries no upstream detail.
+#[derive(Debug)]
+pub struct AudioTranscriptionFailed;
+
+impl std::fmt::Display for AudioTranscriptionFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "audio transcription failed")
+    }
+}
+
+impl std::error::Error for AudioTranscriptionFailed {}
+
 /// G5a (spec 6.2): a message carried a document attachment and no hook handled it. The text is static and names what to fix (the
 /// opt-in `mime` filter); it echoes no filename, MIME or capability. Raised in `run_turn_body` after the audio check and before
 /// the user row is persisted.
@@ -5336,6 +5411,14 @@ mod wire_error_tests {
             wire_error_text(&err),
             "audio attachments need a transcription capability; none is enabled"
         );
+    }
+
+    #[test]
+    fn audio_transcription_failed_is_the_fixed_text_and_distinct_from_unavailable() {
+        let err: anyhow::Error = AudioTranscriptionFailed.into();
+        assert_eq!(wire_error_text(&err), "audio transcription failed");
+        assert!(!is_refusal(&err));
+        assert_ne!(wire_error_text(&err), AudioTranscriptionUnavailable.to_string());
     }
 
     #[test]
@@ -6299,7 +6382,7 @@ mod end_path_tests {
 mod attachment_block_tests {
     use super::{
         attachment_block, attachment_descriptors, hooks, inbound_names, is_inline, native_document_indices,
-        retained_for_row, user_row_content, wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
+        merge_retained, retained_for_row, user_row_content, wire_error_text, AttachmentRef, AttachmentTooLargeUnhandled,
     };
     use std::collections::HashMap;
 
@@ -6585,6 +6668,44 @@ mod attachment_block_tests {
         assert_eq!(logs[1].chars, "two".len() + "beta two".len());
         let (none_rows, none_logs) = retained_for_row(&[]);
         assert!(none_rows.is_empty() && none_logs.is_empty());
+    }
+
+    fn stt_part(text: &str) -> (usize, kubeclaw_store::attachment::RetainedPart) {
+        (0, kubeclaw_store::attachment::RetainedPart { by: "kubeclaw/stt".into(), text: text.into() })
+    }
+
+    #[test]
+    fn merge_retained_appends_after_the_capability_parts_adds_rows_and_rebuilds_the_logs() {
+        let recs = vec![retaining("alpha", &[0], serde_json::json!([{"index": 0, "text": "cap text"}]))];
+        let (rows, logs) = retained_for_row(&recs);
+        let mut extra = vec![stt_part("heard")];
+        extra.push((3, kubeclaw_store::attachment::RetainedPart { by: "kubeclaw/stt".into(), text: "new".into() }));
+        let (rows, logs) = merge_retained(rows, logs, extra);
+        assert_eq!(rows.iter().map(|r| r.ord).collect::<Vec<_>>(), vec![0, 3], "ascending, a new ord is a new row");
+        assert_eq!(rows[0].parts.iter().map(|p| p.by.as_str()).collect::<Vec<_>>(), vec!["alpha", "kubeclaw/stt"]);
+        assert_eq!(logs[0].capabilities, vec!["alpha".to_string(), "kubeclaw/stt".to_string()]);
+        assert_eq!(logs[0].chars, "cap text".len() + "heard".len());
+        assert_eq!((logs[1].index, logs[1].truncated), (3, false));
+        let (r2, l2) = merge_retained(Vec::new(), Vec::new(), Vec::new());
+        assert!(r2.is_empty() && l2.is_empty(), "nothing to merge changes nothing");
+    }
+
+    #[test]
+    fn merge_retained_reapplies_the_cap_and_keeps_an_earlier_cut_marked() {
+        let recs = vec![retaining("alpha", &[0], serde_json::json!([{"index": 0, "text": "a".repeat(23_990)}]))];
+        let (rows, logs) = retained_for_row(&recs);
+        assert!(!logs[0].truncated);
+        let (rows, logs) = merge_retained(rows, logs, vec![stt_part(&"s".repeat(100))]);
+        assert!(logs[0].truncated);
+        assert!(rows[0].parts[1].text.ends_with("chars not retained …]"));
+        let big = retaining("beta", &[1], serde_json::json!([{"index": 1, "text": "b".repeat(30_000)}]));
+        let (rows, logs) = retained_for_row(&[big]);
+        assert!(logs[0].truncated);
+        let extra = (1, kubeclaw_store::attachment::RetainedPart { by: "kubeclaw/stt".into(), text: "x".into() });
+        let (rows, logs) = merge_retained(rows, logs, vec![extra]);
+        assert!(logs[0].truncated, "an item cut by a capability stays marked truncated");
+        assert_eq!(rows[0].parts.len(), 1, "an already-cut item takes no further part");
+        assert!(!rows[0].parts[0].text.contains('x'));
     }
 
     #[test]

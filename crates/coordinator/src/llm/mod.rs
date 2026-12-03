@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use std::pin::Pin;
 
 pub mod anthropic;
+pub mod audio;
 pub(crate) mod common;
 pub mod fake;
 pub mod openai_chat;

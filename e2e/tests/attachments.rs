@@ -6,9 +6,14 @@
 //   threading -> LLM image block).
 // - An audio attachment with capability-echo registered for
 //   kubeclaw/on_attachment; the reply reflects the echoed hook content
-//   spliced into context (A9), and the same audio with NO capability
-//   registered is refused with A10's fixed wire text -- the positive
-//   control that makes the negative mean something.
+//   spliced into context (A9) and the speech-to-text fallback makes no
+//   request for it; the same audio with NO capability registered goes to
+//   the fallback (docs/specs/2026-12-03-v2-voice.md; the e2e coordinator
+//   sets KUBECLAW_STT_UPSTREAM), and when that transcription fails the turn
+//   is refused with the fixed "audio transcription failed" text -- the
+//   positive control that makes the negative mean something. (A10's old
+//   "none is enabled" text, for an install with no STT, is pinned in
+//   crates/coordinator/tests/voice_turn.rs.)
 // - T1 can reach coordinator:9001 (positive control); a T3-labelled probe
 //   pod (the same kubeclaw.io/tier the coordinator stamps on every tool
 //   Job, crates/coordinator/src/jobs/k8s/) cannot.
@@ -239,6 +244,15 @@ fn a_pdf_with_no_document_hook_reaches_the_model_natively_and_fake_llm_confirms_
     Ok(())
 }
 
+/// How many transcription requests fake-llm has recorded so far (its `/debug/calls`); callers compare a before and an after.
+fn transcription_calls() -> Result<usize> {
+    let pf = PortForward::start("fake-llm", 8080)?;
+    Ok(fake_llm_call_list(pf.local_port)?
+        .iter()
+        .filter(|c| c["path"] == "/v1/audio/transcriptions")
+        .count())
+}
+
 // ---------- test 2: audio via on_attachment, positive ----------
 
 #[test]
@@ -261,6 +275,7 @@ fn an_audio_attachment_is_echoed_by_capability_echos_on_attachment_hook() -> Res
         ChannelHttpProcess::start(&binary, &coordinator_addr, "attach-audio", &credential_file)?;
 
     let data_b64 = base64::engine::general_purpose::STANDARD.encode(AUDIO_BYTES);
+    let stt_before = transcription_calls()?;
     let client = reqwest::blocking::Client::new();
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))
@@ -290,21 +305,28 @@ fn an_audio_attachment_is_echoed_by_capability_echos_on_attachment_hook() -> Res
         text.contains(&format!("echo attachment audio/wav {}", AUDIO_BYTES.len())),
         "expected capability-echo's on_attachment proof spliced into the reply, got: {text}"
     );
+    assert_eq!(
+        transcription_calls()? - stt_before,
+        0,
+        "a capability covered the audio: the speech-to-text fallback must make no request"
+    );
     Ok(())
 }
 
-// ---------- test 3: audio with no on_attachment capability, negative (A10) ----------
+// ---------- test 3: audio with no on_attachment capability and a failing transcription, negative ----------
 
 /// Positive control for the refusal below lives in test 2 above: the same
-/// audio mime, same byte shape, WITH a capability registered succeeds and
-/// carries real echoed content. Here, no capability offers
-/// `kubeclaw/on_attachment` at all, so `run_turn_body` (A10,
-/// crates/coordinator/src/turn/mod.rs) must fail closed with its fixed,
-/// wire-safe `AudioTranscriptionUnavailable` text -- asserted verbatim, not
-/// merely "not the echoed text", so a harness bug that returns some other
-/// unrelated error can't pass this silently.
+/// audio mime WITH a capability registered succeeds and carries real echoed
+/// content. Here, no capability offers `kubeclaw/on_attachment`, so the
+/// speech-to-text fallback takes the audio (the e2e coordinator sets
+/// KUBECLAW_STT_UPSTREAM) and fake-llm answers 500 for audio bytes that
+/// contain `FAIL_STT`: the turn must fail closed with the fixed, wire-safe
+/// `AudioTranscriptionFailed` text -- asserted verbatim, not merely "not the
+/// echoed text", so a harness bug that returns some other unrelated error
+/// can't pass this silently. The old "none is enabled" text (an install
+/// without STT) is pinned in crates/coordinator/tests/voice_turn.rs.
 #[test]
-fn an_audio_attachment_without_on_attachment_capability_is_refused() -> Result<()> {
+fn an_audio_attachment_whose_transcription_fails_is_refused() -> Result<()> {
     let _ring = broker_and_coordinator();
     let credential = seed_e2e_fixture("attach-audio-neg", "audio-neg-user", &[], &[])?;
     let credential_file = write_credential_file("audio-neg", &credential);
@@ -319,7 +341,7 @@ fn an_audio_attachment_without_on_attachment_capability_is_refused() -> Result<(
         &credential_file,
     )?;
 
-    let data_b64 = base64::engine::general_purpose::STANDARD.encode(AUDIO_BYTES);
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(b"FAIL_STT pretend wav");
     let client = reqwest::blocking::Client::new();
     let resp = client
         .post(format!("http://{}/message", adapter.http_addr))
@@ -347,14 +369,13 @@ fn an_audio_attachment_without_on_attachment_capability_is_refused() -> Result<(
     let text = done["text"].as_str().unwrap_or_default();
     // channel-http renders a turn error as its Debug form,
     // `Error { code: "turn_error", message: "<wire text>" }` (the same
-    // rendering quota_admin.rs matches against) -- so assert the exact A10
+    // rendering quota_admin.rs matches against) -- so assert the exact
     // wire text as the quoted message, and that it came as a turn_error.
     assert!(
-        text.contains(
-            r#"message: "audio attachments need a transcription capability; none is enabled""#
-        ) && text.contains(r#"code: "turn_error""#),
-        "A10's exact wire text must reach the channel as a turn_error when no \
-         on_attachment capability is registered, got: {text}"
+        text.contains(r#"message: "audio transcription failed""#)
+            && text.contains(r#"code: "turn_error""#),
+        "the fixed transcription-failure text must reach the channel as a turn_error when no \
+         on_attachment capability is registered and the fallback fails, got: {text}"
     );
     Ok(())
 }

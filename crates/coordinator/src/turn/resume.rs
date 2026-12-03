@@ -815,6 +815,20 @@ mod tests {
             denied.downcast_ref::<ResumeRefused>().unwrap().outcome,
             Outcome::Refused
         );
+        // The speech-to-text fallback failing is a plain failure; a missing capability stays not resumable.
+        let stt_failed = entry_error(true, super::super::AudioTranscriptionFailed.into());
+        assert_eq!(
+            stt_failed.downcast_ref::<ResumeRefused>().unwrap().outcome,
+            Outcome::Failed
+        );
+        let no_capability = entry_error(true, super::super::AudioTranscriptionUnavailable.into());
+        assert_eq!(
+            no_capability
+                .downcast_ref::<ResumeRefused>()
+                .unwrap()
+                .outcome,
+            Outcome::NotResumable
+        );
         // An already typed refusal is kept as it is.
         let typed = entry_error(true, refused(Outcome::NotResumable));
         assert_eq!(

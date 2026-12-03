@@ -444,6 +444,8 @@ pub struct TurnControl {
     agent_run_limits: AgentRunLimits,
     /// The tool output rules (docs/specs/2026-11-29-v2-tool-output-rules.md); empty until the binary installs the loaded handle.
     output_rules: Arc<crate::output_rules::OutputRules>,
+    /// The speech-to-text fallback handle (docs/specs/2026-12-03-v2-voice.md E3); `None` unless `KUBECLAW_STT_UPSTREAM` is set.
+    stt: Option<Arc<super::stt::Stt>>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -572,6 +574,7 @@ impl TurnControl {
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
             agent_run_limits: AgentRunLimits::default(),
             output_rules: crate::output_rules::OutputRules::empty(),
+            stt: None,
         }
     }
 
@@ -656,6 +659,16 @@ impl TurnControl {
 
     pub fn output_rules(&self) -> &Arc<crate::output_rules::OutputRules> {
         &self.output_rules
+    }
+
+    /// Installs the speech-to-text fallback (`None` keeps the audio-needs-a-capability turn error).
+    pub fn with_stt(mut self, stt: Option<Arc<super::stt::Stt>>) -> Self {
+        self.stt = stt;
+        self
+    }
+
+    pub fn stt(&self) -> Option<&Arc<super::stt::Stt>> {
+        self.stt.as_ref()
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).

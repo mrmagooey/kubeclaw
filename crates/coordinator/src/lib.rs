@@ -6,6 +6,7 @@
 pub mod activity;
 pub mod admin;
 pub(crate) mod agent_names;
+pub mod audio_config;
 pub mod auth;
 pub mod blob;
 pub mod capability;
