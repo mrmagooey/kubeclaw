@@ -10,7 +10,7 @@
 use super::tools::{user_bail, user_err, BuiltinTool, CallMeta, MediaCtx};
 use super::{rich, OutboundSink, TurnContext};
 use crate::audio_config::TtsSpec;
-use crate::llm::audio::AudioClient;
+use crate::llm::audio::{AudioClient, TTS_RESPONSE_CAP};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -52,10 +52,13 @@ impl SpeakBuiltin {
         if text.chars().count() > MAX_SPEAK_CHARS {
             user_bail!("text is too long: at most {MAX_SPEAK_CHARS} characters");
         }
-        if !self.outbound.accepts_attachments(&ctx.channel_instance) {
+        if !self
+            .outbound
+            .accepts_attachments(&ctx.turn_id.0, &ctx.channel_instance)
+        {
             user_bail!("this channel cannot deliver audio");
         }
-        if !rich.has_delivery_room() {
+        if !rich.has_delivery_room(TTS_RESPONSE_CAP) {
             user_bail!("no room for another attachment in this turn");
         }
         Ok(text.to_string())
@@ -153,7 +156,7 @@ mod tests {
     #[async_trait::async_trait]
     impl OutboundSink for Sink {
         fn bind_turn(&self, _t: &str, _i: &str) {}
-        fn accepts_attachments(&self, _i: &str) -> bool {
+        fn accepts_attachments(&self, _t: &str, _i: &str) -> bool {
             self.0
         }
         async fn send_start(&self, _t: &str, _c: &str) -> anyhow::Result<()> {

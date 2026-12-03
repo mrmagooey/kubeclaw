@@ -52,6 +52,8 @@ impl Stt {
 }
 
 fn finish_transcript(text: &str) -> String {
+    // Postgres jsonb rejects \u0000: filter it as the capability retain path does.
+    let text: String = text.chars().filter(|c| *c != '\0').collect();
     let text = text.trim();
     if text.is_empty() {
         return BLANK_TRANSCRIPT.to_string();
@@ -128,37 +130,80 @@ async fn stored_transcripts(
         .collect())
 }
 
-/// Transcribes `inline` in attachment order, one request at a time; an index in `stored` is reused. Any failure is logged without the
-/// upstream text and ends the turn with the fixed error.
+/// Wall-clock bound on one turn's whole transcription loop (fetches and requests); past it the turn fails with the fixed error.
+const TRANSCRIBE_ALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+
+/// Transcribes `inline` in attachment order, one request at a time; an index in `stored` is reused and identical audio (same sha) in
+/// one turn is transcribed once. Any failure is logged without the upstream text and ends the turn with the fixed error; the whole
+/// loop is bounded by [`TRANSCRIBE_ALL_TIMEOUT`].
 async fn transcribe_all(
     deps: &TurnDeps,
     ctx: &TurnContext,
     stt: &Stt,
     owned: &[BlobRow],
     inline: &[usize],
-    mut stored: HashMap<usize, String>,
+    stored: HashMap<usize, String>,
 ) -> anyhow::Result<Vec<(usize, String)>> {
-    let mut out = Vec::with_capacity(inline.len());
-    for &i in inline {
-        if let Some(text) = stored.remove(&i) {
+    transcribe_loop(
+        owned,
+        inline,
+        stored,
+        TRANSCRIBE_ALL_TIMEOUT,
+        |sha| async move {
+            kubeclaw_store::attachment::fetch_blob_bytes(&deps.pool, &ctx.channel_instance, &sha)
+                .await?
+                .ok_or_else(|| anyhow::Error::from(AttachmentGone))
+        },
+        |mime, bytes| async move { stt.transcribe(&mime, &bytes).await },
+    )
+    .await
+}
+
+/// `transcribe_all` with its two effects injected (blob fetch by sha, one transcription), so the timeout and the memo are testable.
+async fn transcribe_loop<F, FF, T, TF>(
+    owned: &[BlobRow],
+    inline: &[usize],
+    mut stored: HashMap<usize, String>,
+    limit: std::time::Duration,
+    mut fetch: F,
+    mut transcribe: T,
+) -> anyhow::Result<Vec<(usize, String)>>
+where
+    F: FnMut(String) -> FF,
+    FF: std::future::Future<Output = anyhow::Result<Vec<u8>>>,
+    T: FnMut(String, Vec<u8>) -> TF,
+    TF: std::future::Future<Output = anyhow::Result<String>>,
+{
+    let run = async {
+        let mut out = Vec::with_capacity(inline.len());
+        let mut by_sha: HashMap<&str, String> = HashMap::new();
+        for &i in inline {
+            if let Some(text) = stored.remove(&i) {
+                out.push((i, text));
+                continue;
+            }
+            let blob = &owned[i];
+            if let Some(text) = by_sha.get(blob.sha256.as_str()) {
+                out.push((i, text.clone()));
+                continue;
+            }
+            let bytes = fetch(blob.sha256.clone()).await?;
+            let text = transcribe(blob.mime.clone(), bytes).await.map_err(|e| {
+                tracing::warn!(index = i, error = %e, "speech-to-text fallback failed");
+                AudioTranscriptionFailed
+            })?;
+            by_sha.insert(blob.sha256.as_str(), text.clone());
             out.push((i, text));
-            continue;
         }
-        let blob = &owned[i];
-        let bytes = kubeclaw_store::attachment::fetch_blob_bytes(
-            &deps.pool,
-            &ctx.channel_instance,
-            &blob.sha256,
-        )
-        .await?
-        .ok_or(AttachmentGone)?;
-        let text = stt.transcribe(&blob.mime, &bytes).await.map_err(|e| {
-            tracing::warn!(index = i, error = %e, "speech-to-text fallback failed");
-            AudioTranscriptionFailed
-        })?;
-        out.push((i, text));
+        anyhow::Ok(out)
+    };
+    match tokio::time::timeout(limit, run).await {
+        Ok(r) => r,
+        Err(_) => {
+            tracing::warn!("speech-to-text fallback timed out");
+            Err(AudioTranscriptionFailed.into())
+        }
     }
-    Ok(out)
 }
 
 /// Builds the seed from the transcripts: the injected line per item (`k` counts all audio items, covered or not) and the retained part.
@@ -180,37 +225,56 @@ fn seed_from(owned: &[BlobRow], audio: &[usize], texts: Vec<(usize, String)>) ->
     seed
 }
 
-/// Phase 9's audio rule. No audio: nothing. STT unset: the old rule, an audio message no hook covered is refused with
-/// `AudioTranscriptionUnavailable`. STT set: the uncovered inline voice notes are transcribed (a covered item never is).
+/// What the pure audio checks decided: the uncovered inline items still to transcribe (none = nothing to do).
+pub(super) struct AudioPlan {
+    audio: Vec<usize>,
+    inline: Vec<usize>,
+}
+
+/// Phase 9's audio rule, the pure half (no spend, no I/O). No audio: nothing. STT unset: the old rule, an audio message no hook covered
+/// is refused with `AudioTranscriptionUnavailable`. STT set: too many or large uncovered items are refused ([`check_limits`]).
+pub(super) fn check_audio(
+    deps: &TurnDeps,
+    owned: &[BlobRow],
+    records: &[hooks::HookRecord],
+) -> anyhow::Result<AudioPlan> {
+    let audio = audio_indices(owned);
+    let none = |audio| AudioPlan {
+        audio,
+        inline: Vec::new(),
+    };
+    if audio.is_empty() {
+        return Ok(none(audio));
+    }
+    if deps.turn_control.stt().is_none() {
+        if !hooks::audio_covered(records) {
+            return Err(AudioTranscriptionUnavailable.into());
+        }
+        return Ok(none(audio));
+    }
+    let (inline, large) = uncovered_audio(owned, records);
+    check_limits(inline.len(), large)?;
+    Ok(AudioPlan { audio, inline })
+}
+
+/// The spending half: the uncovered inline voice notes are transcribed (a covered item never is). Run only after every pure refusal.
 pub(super) async fn cover_audio(
     deps: &TurnDeps,
     ctx: &TurnContext,
     owned: &[BlobRow],
-    records: &[hooks::HookRecord],
+    plan: AudioPlan,
     continuing: bool,
 ) -> anyhow::Result<SttSeed> {
-    let audio = audio_indices(owned);
-    if audio.is_empty() {
-        return Ok(SttSeed::default());
-    }
-    let Some(stt) = deps.turn_control.stt() else {
-        if !hooks::audio_covered(records) {
-            return Err(AudioTranscriptionUnavailable.into());
-        }
+    let (Some(stt), false) = (deps.turn_control.stt(), plan.inline.is_empty()) else {
         return Ok(SttSeed::default());
     };
-    let (inline, large) = uncovered_audio(owned, records);
-    check_limits(inline.len(), large)?;
-    if inline.is_empty() {
-        return Ok(SttSeed::default());
-    }
     let stored = if continuing {
-        stored_transcripts(deps, ctx, owned, &inline).await?
+        stored_transcripts(deps, ctx, owned, &plan.inline).await?
     } else {
         HashMap::new()
     };
-    let texts = transcribe_all(deps, ctx, stt, owned, &inline, stored).await?;
-    Ok(seed_from(owned, &audio, texts))
+    let texts = transcribe_all(deps, ctx, stt, owned, &plan.inline, stored).await?;
+    Ok(seed_from(owned, &plan.audio, texts))
 }
 
 #[cfg(test)]
@@ -327,11 +391,112 @@ mod tests {
         assert_eq!(finish_transcript(" \n "), BLANK_TRANSCRIPT);
         assert_eq!(finish_transcript(""), "[no speech recognised]");
         assert_eq!(finish_transcript("  hi  "), "hi");
+        assert_eq!(finish_transcript("a\u{0}b"), "ab");
+        assert_eq!(finish_transcript("\0 \0"), BLANK_TRANSCRIPT);
         let long = "é".repeat(hooks::RETAIN_MAX_CHARS + 10);
         assert_eq!(
             finish_transcript(&long).chars().count(),
             hooks::RETAIN_MAX_CHARS
         );
+    }
+
+    fn counting_loop(
+        owned: &[BlobRow],
+        inline: &[usize],
+        limit: std::time::Duration,
+        delay: std::time::Duration,
+    ) -> (anyhow::Result<Vec<(usize, String)>>, usize) {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(transcribe_loop(
+                owned,
+                inline,
+                HashMap::new(),
+                limit,
+                |_sha| async { Ok(vec![1u8]) },
+                |_m, _b| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async move {
+                        tokio::time::sleep(delay).await;
+                        Ok("heard".to_string())
+                    }
+                },
+            ));
+        (r, calls.into_inner())
+    }
+
+    #[test]
+    fn identical_audio_in_one_turn_is_transcribed_once() {
+        let mut owned = vec![
+            blob("audio/wav", 1),
+            blob("audio/wav", 2),
+            blob("audio/wav", 1),
+        ];
+        owned[2].sha256 = owned[0].sha256.clone();
+        let (r, calls) = counting_loop(
+            &owned,
+            &[0, 1, 2],
+            TRANSCRIBE_ALL_TIMEOUT,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(r.unwrap().len(), 3);
+        assert_eq!(calls, 2, "the repeated sha costs no second request");
+    }
+
+    #[test]
+    fn a_stored_row_without_a_stt_part_is_transcribed_again_on_resume() {
+        let owned = vec![blob("audio/wav", 1)];
+        let (r, calls) = counting_loop(
+            &owned,
+            &[0],
+            TRANSCRIBE_ALL_TIMEOUT,
+            std::time::Duration::ZERO,
+        );
+        assert_eq!(r.unwrap(), vec![(0, "heard".to_string())]);
+        assert_eq!(calls, 1, "an empty stored map means one STT call");
+    }
+
+    #[test]
+    fn a_stored_transcript_is_reused_without_a_request() {
+        let owned = vec![blob("audio/wav", 1)];
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let stored = HashMap::from([(0usize, "kept".to_string())]);
+        let r = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(transcribe_loop(
+                &owned,
+                &[0],
+                stored,
+                TRANSCRIBE_ALL_TIMEOUT,
+                |_s| async { Ok(vec![]) },
+                |_m, _b| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { Ok(String::new()) }
+                },
+            ))
+            .unwrap();
+        assert_eq!(r, vec![(0, "kept".to_string())]);
+        assert_eq!(calls.into_inner(), 0);
+    }
+
+    #[test]
+    fn the_whole_loop_is_bounded_and_a_timeout_is_audio_transcription_failed() {
+        let owned = vec![blob("audio/wav", 1), blob("audio/wav", 2)];
+        let each = std::time::Duration::from_secs(100);
+        let (r, _) = counting_loop(&owned, &[0, 1], TRANSCRIBE_ALL_TIMEOUT, each);
+        let e = r.unwrap_err();
+        assert!(
+            e.downcast_ref::<AudioTranscriptionFailed>().is_some(),
+            "two 100 s requests exceed the 180 s overall bound"
+        );
+        let (ok, _) = counting_loop(&owned, &[0], TRANSCRIBE_ALL_TIMEOUT, each);
+        assert!(ok.is_ok());
     }
 
     /// With STT unset `cover_audio` applies `audio_covered`: this table is that rule, which the unset path must reproduce.

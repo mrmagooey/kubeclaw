@@ -253,8 +253,10 @@ impl OutboundSink for RegistryOutboundSink {
         self.registry.has_session(instance_id)
     }
 
-    fn accepts_attachments(&self, instance_id: &str) -> bool {
-        self.registry.features(instance_id).is_some_and(|f| f.attachments)
+    fn accepts_attachments(&self, turn_id: &str, instance_id: &str) -> bool {
+        self.registry
+            .features_for(instance_id, self.target_of(turn_id))
+            .is_some_and(|f| f.attachments)
     }
 
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
@@ -979,9 +981,9 @@ mod tests {
         let (tx, _rx2) = mpsc::channel(8);
         registry.attach("without".to_string(), Features { attachments: false, ..features() }, tx, "h".to_string());
         let sink = RegistryOutboundSink::new(registry);
-        assert!(sink.accepts_attachments("with"));
-        assert!(!sink.accepts_attachments("without"));
-        assert!(!sink.accepts_attachments("unknown"));
+        assert!(sink.accepts_attachments("t", "with"));
+        assert!(!sink.accepts_attachments("t", "without"));
+        assert!(!sink.accepts_attachments("t", "unknown"));
     }
 
     /// The whole gating table: (attachments feature) x (links feature).

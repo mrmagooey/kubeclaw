@@ -201,8 +201,9 @@ pub trait OutboundSink: Send + Sync {
     }
     /// Whether `instance_id`'s adapter declared `attachments`; asked by `kubeclaw/speak` before it spends (docs/specs/2026-12-03-v2-voice.md
     /// E10). Default `true`: a sink that does not model sessions delivers whatever it is given.
-    fn accepts_attachments(&self, instance_id: &str) -> bool {
-        let _ = instance_id;
+    /// `turn_id` pins the session whose features delivery uses.
+    fn accepts_attachments(&self, turn_id: &str, instance_id: &str) -> bool {
+        let _ = (turn_id, instance_id);
         true
     }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
@@ -4079,7 +4080,7 @@ fn retained_for_row(records: &[hooks::HookRecord]) -> (Vec<kubeclaw_store::attac
 
 /// Folds extra parts (the speech-to-text fallback's, `(ord, part)`) into the rows `retained_for_row` returned: an existing `ord` gets the
 /// part appended after the capabilities' parts, a new `ord` becomes a new row, the parts go through `cap_retained` again, rows are
-/// ascending by `ord` and the logs are rebuilt (an item cut before stays marked truncated). With no extra parts the inputs come back as is.
+/// ascending by `ord` and the logs are rebuilt (an item already cut is left as it was: no part is added, nothing is re-capped). With no extra parts the inputs come back as is.
 fn merge_retained(
     rows: Vec<kubeclaw_store::attachment::RetainedText>,
     logs: Vec<RetainedLog>,
@@ -4092,11 +4093,22 @@ fn merge_retained(
     let mut by_ord: std::collections::BTreeMap<usize, Vec<kubeclaw_store::attachment::RetainedPart>> =
         rows.into_iter().map(|r| (r.ord, r.parts)).collect();
     for (ord, part) in extra {
+        // An item already cut keeps its marked log as is: nothing more is appended and nothing is re-capped.
+        if was_cut.contains(&ord) {
+            continue;
+        }
         by_ord.entry(ord).or_default().push(part);
     }
     let mut out = Vec::new();
     let mut out_logs = Vec::new();
     for (index, parts) in by_ord {
+        if was_cut.contains(&index) {
+            if let Some(log) = logs.iter().find(|l| l.index == index) {
+                out_logs.push(log.clone());
+                out.push(kubeclaw_store::attachment::RetainedText { ord: index, parts });
+            }
+            continue;
+        }
         let (parts, cut) = hooks::cap_retained(parts);
         if parts.is_empty() {
             continue;
@@ -6690,8 +6702,10 @@ mod attachment_block_tests {
         let (rows, logs) = retained_for_row(&[big]);
         assert!(logs[0].truncated);
         let extra = (1, kubeclaw_store::attachment::RetainedPart { by: "kubeclaw/stt".into(), text: "x".into() });
-        let (_, logs) = merge_retained(rows, logs, vec![extra]);
+        let (rows, logs) = merge_retained(rows, logs, vec![extra]);
         assert!(logs[0].truncated, "an item cut by a capability stays marked truncated");
+        assert_eq!(rows[0].parts.len(), 1, "an already-cut item takes no further part");
+        assert!(!rows[0].parts[0].text.contains('x'));
     }
 
     #[test]

@@ -809,8 +809,9 @@ async fn run_attachment_hooks(
             .map(|b| b.sha256.clone())
             .collect();
         // #124: audio needs a capability that RECEIVED audio and answered with real text (or, with STT configured, the fallback
-        // transcribes it). Checked first (6.3), so when audio is uncovered its error wins over any document error.
-        let stt = stt::cover_audio(deps, ctx, owned_blobs, &records, continuing).await?;
+        // transcribes it). Checked first (6.3), so when audio is uncovered its error wins over any document error. Only the pure
+        // checks run here; the transcription (which spends) runs after every later refusal.
+        let audio_plan = stt::check_audio(deps, owned_blobs, &records)?;
         // C7 layer 2: a large item no hook handled (text or consume) fails the turn before the user row exists. Checked after audio
         // so uncovered large audio reports the transcript error. The name and size never go to the log or the wire.
         if let Some(index) = owned_blobs
@@ -838,6 +839,8 @@ async fn run_attachment_hooks(
         if !context::native_documents_fit(deps.context_window_tokens, &sizes) {
             return Err(DocumentTooLargeForModel.into());
         }
+        // Every pure refusal has passed: now the fallback may spend.
+        let stt = stt::cover_audio(deps, ctx, owned_blobs, audio_plan, continuing).await?;
         native_documents.extend(native.iter().map(|&i| owned_blobs[i].sha256.clone()));
         inbound_documents = native
             .iter()

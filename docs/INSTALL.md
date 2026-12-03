@@ -4369,7 +4369,7 @@ KUBECLAW_TTS_VOICE=<one of its voices>
 ```
 
 - **Egress.** The broker is the only way out. Each entry needs a `to:` clause in `broker-egress` for its host and port, as for an LLM provider; without it the call fails as `502 upstream request failed` and the turn error is `audio transcription failed` (STT) or `speech synthesis failed` (`kubeclaw/speak`). Startup checks that each entry exists in the catalog and is not a `Tcp` entry, so a typo stops the coordinator.
-- **Audio spend is outside budgets.** Transcription and speech requests are not usage-ledger rows, so no budget limits them (risk 469). The per-turn caps (4 voice notes, 5 MiB each, 4096 characters per speak, the attachment and tool limits) bound a turn, not a day. Watch the metrics, and grant `kubeclaw/speak` narrowly.
+- **Audio spend is outside budgets.** Transcription and speech requests are not usage-ledger rows, so no budget limits them (risk 469). The per-turn caps (4 voice notes, 5 MiB each, 4096 characters per speak, the attachment and tool limits) bound a turn, not a day. Watch the metrics, and grant `kubeclaw/speak` narrowly. The STT and TTS catalog entries also join the "calls bypass usage accounting" registration-warning list.
 - **Metrics.** `kubeclaw_audio_requests_total{op,outcome}` and `kubeclaw_audio_request_seconds{op}` (see the metrics table); `op` is `stt` or `tts`.
 - **Limits.** No streaming voice (a whole file in, a whole file out); no voice-note flag in the channel protocol, so a spoken reply is an ordinary audio attachment (risk 474).
 

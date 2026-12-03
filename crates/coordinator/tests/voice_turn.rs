@@ -31,6 +31,8 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const CHAN: &str = "chan-1";
 const NONE_ENABLED: &str = "audio attachments need a transcription capability; none is enabled";
 const FAILED: &str = "audio transcription failed";
+const DOCUMENT_UNCOVERED: &str =
+    "document attachments need a capability whose on_attachment mime filter covers them; none is enabled";
 const TRANSCRIPT: &str = "please book the 9am train";
 
 /// 427 bytes: `ID3` v2.3 header (10 bytes, tag size 0) + one MPEG-1 Layer III frame (header FF FB 90 00, 417 bytes in all).
@@ -377,6 +379,45 @@ async fn five_uncovered_voice_notes_fail_before_any_request() {
     );
 }
 
+#[tokio::test]
+async fn a_voice_note_with_an_uncoverable_document_is_refused_before_any_stt_request() {
+    let w = world().await;
+    mount_stt(&w, 200).await;
+    let llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    let voice = store_voice(&w.pool, '1').await;
+    let bytes = vec![b'a'; kubeclaw_coordinator::blob::MAX_ATTACHMENT_BYTES];
+    let sha = sha_of('d');
+    kubeclaw_store::attachment::insert_blob(
+        &w.pool,
+        CHAN,
+        &sha,
+        "text/plain",
+        bytes.len() as i64,
+        &bytes,
+    )
+    .await
+    .unwrap();
+    let doc = AttachmentRef {
+        size: bytes.len() as u64,
+        ..aref(&sha, "text/plain")
+    };
+    say(
+        &w,
+        &deps(&w, llm.clone(), true, None),
+        "room",
+        "listen",
+        vec![voice, doc],
+    )
+    .await;
+    assert_eq!(w.sink.last_end().error.as_deref(), Some(DOCUMENT_UNCOVERED));
+    assert!(llm.requests().is_empty());
+    assert_eq!(user_rows(&w.pool).await, 0);
+    assert!(
+        w.upstream.received_requests().await.unwrap().is_empty(),
+        "the later pure refusals are decided before any spend"
+    );
+}
+
 // ---------- resume ----------
 
 mod resume {
@@ -524,7 +565,7 @@ impl OutboundSink for NoAttachments {
     fn bind_turn(&self, turn_id: &str, instance_id: &str) {
         self.0.bind_turn(turn_id, instance_id)
     }
-    fn accepts_attachments(&self, _instance_id: &str) -> bool {
+    fn accepts_attachments(&self, _turn_id: &str, _instance_id: &str) -> bool {
         false
     }
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {

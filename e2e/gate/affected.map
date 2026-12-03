@@ -181,7 +181,7 @@ reference/fake-llm/* thinking
 conformance/* thinking
 crates/coordinator/src/llm/* thinking
 crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
-crates/coordinator/src/server/* thinking
+crates/coordinator/src/server/* thinking voice
 crates/coordinator/src/admin/* thinking
 crates/coordinator/src/turn/agent/* thinking activity tool_output_rules
 crates/store/src/agent_profile.rs thinking

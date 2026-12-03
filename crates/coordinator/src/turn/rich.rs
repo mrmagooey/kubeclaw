@@ -184,9 +184,11 @@ impl TurnRichState {
         (self.deliveries, self.links, self.bound)
     }
 
-    /// Whether one more delivery could still be queued: the rule `add_delivery` applies for a new blob (slots and the byte budget).
-    pub fn has_delivery_room(&self) -> bool {
-        self.deliveries.len() + self.bound.len() < MAX_TURN_ATTACHMENTS && self.delivery_bytes < MAX_TURN_ATTACHMENT_BYTES
+    /// Whether one more delivery of up to `extra_bytes` could still be queued: the rule `add_delivery` applies for a new blob (slots and
+    /// the byte budget).
+    pub fn has_delivery_room(&self, extra_bytes: usize) -> bool {
+        self.deliveries.len() + self.bound.len() < MAX_TURN_ATTACHMENTS
+            && self.delivery_bytes + extra_bytes <= MAX_TURN_ATTACHMENT_BYTES
     }
 
     /// `false` = refused by a cap (state unchanged). A repeat of bytes already
@@ -871,15 +873,19 @@ mod tests {
     #[test]
     fn has_delivery_room_follows_the_slot_and_byte_rules_of_add_delivery() {
         let mut s = TurnRichState::default();
-        assert!(s.has_delivery_room());
+        assert!(s.has_delivery_room(1));
         for i in 0..MAX_TURN_ATTACHMENTS {
-            assert!(s.has_delivery_room(), "{i} queued");
+            assert!(s.has_delivery_room(1), "{i} queued");
             assert!(s.add_delivery("text/plain", format!("body {i}").as_bytes()));
         }
-        assert!(!s.has_delivery_room(), "ten slots are taken");
+        assert!(!s.has_delivery_room(1), "ten slots are taken");
         let mut bytes = TurnRichState::default();
         assert!(bytes.add_delivery("text/plain", &vec![b'x'; MAX_TURN_ATTACHMENT_BYTES]));
-        assert!(!bytes.has_delivery_room(), "the byte budget is spent");
+        assert!(!bytes.has_delivery_room(1), "the byte budget is spent");
+        let mut part = TurnRichState::default();
+        assert!(part.add_delivery("text/plain", &vec![b'x'; MAX_TURN_ATTACHMENT_BYTES - 10]));
+        assert!(part.has_delivery_room(10), "exactly the remaining bytes fit");
+        assert!(!part.has_delivery_room(11), "one byte over does not");
     }
 
     #[test]
