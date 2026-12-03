@@ -892,7 +892,7 @@ async fn the_startup_pass_finishes_a_confirmed_but_interrupted_self_erase() {
     let _serial = ();
     let erased = self_erase::total("erased");
     assert_eq!(
-        self_erase::resume_interrupted(&deps, h.writer.clone()).await,
+        self_erase::resume_interrupted(&deps, h.writer.clone(), &|| false).await,
         1
     );
     assert_eq!(h.status().await, ("disabled".to_string(), true), "erased");
@@ -915,7 +915,7 @@ async fn the_startup_pass_finishes_a_confirmed_but_interrupted_self_erase() {
     assert_eq!((b_status.as_str(), b_erased), ("disabled", false));
     // A second pass finds nothing.
     assert_eq!(
-        self_erase::resume_interrupted(&deps, h.writer.clone()).await,
+        self_erase::resume_interrupted(&deps, h.writer.clone(), &|| false).await,
         0
     );
 
@@ -945,12 +945,87 @@ async fn the_startup_pass_finishes_a_confirmed_but_interrupted_self_erase() {
     h.writer.fail_delete.store(true, Ordering::SeqCst);
     let failed = self_erase::total("failed");
     assert_eq!(
-        self_erase::resume_interrupted(&deps, h.writer.clone()).await,
+        self_erase::resume_interrupted(&deps, h.writer.clone(), &|| false).await,
         0
     );
     assert_eq!(self_erase::total("failed"), failed + 1);
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE principal = $1 AND via = 'self' AND reason = 'self-erase failed'").bind(dave).fetch_one(&h.pool).await.unwrap();
     assert_eq!(rows, 1);
+}
+
+/// A user re-enabled after the confirmation keeps their data: the single-user re-check and the guard in `erase_principal` both refuse, and
+/// a stop signal ends the pass before any erase.
+#[tokio::test]
+async fn a_user_re_enabled_before_the_resume_is_not_erased_and_the_pass_stops_on_shutdown() {
+    let h = H::start(Wiring::Enabled).await;
+    h.seed_service("acme").await;
+    kubeclaw_store::audit::insert_audit(
+        &h.pool,
+        h.alice,
+        "admin",
+        &format!("user:{}", h.alice),
+        "allow",
+        "self-erase confirmed",
+        Some("self"),
+    )
+    .await
+    .unwrap();
+    kubeclaw_store::rbac::set_user_status_as(&h.pool, "alice", false, Some(h.alice))
+        .await
+        .unwrap();
+    assert!(kubeclaw_store::self_erase::is_unfinished(&h.pool, h.alice)
+        .await
+        .unwrap());
+    let deps = TurnDeps {
+        turn_control: h.turns.clone(),
+        ..common::test_deps(h.pool.clone())
+    };
+    // Shutdown before the first user: nothing is erased.
+    assert_eq!(
+        self_erase::resume_interrupted(&deps, h.writer.clone(), &|| true).await,
+        0
+    );
+    assert_eq!(h.status().await, ("disabled".to_string(), false));
+    // An operator re-enables the account (the listing/erase window): the re-check says no.
+    kubeclaw_store::rbac::set_user_status_as(&h.pool, "alice", true, None)
+        .await
+        .unwrap();
+    assert!(!kubeclaw_store::self_erase::is_unfinished(&h.pool, h.alice)
+        .await
+        .unwrap());
+    assert_eq!(
+        self_erase::resume_interrupted(&deps, h.writer.clone(), &|| false).await,
+        0
+    );
+    // The erase itself refuses an enabled user before touching anything (the window between the re-check and the first step).
+    let edeps = EraseDeps {
+        pool: h.pool.clone(),
+        turns: h.turns.clone(),
+        jobs: None,
+        secret_writer: h.writer.clone(),
+        busy_wait: Duration::from_secs(1),
+        request_conversation: None,
+    };
+    let r = erase_principal(
+        &edeps,
+        PrincipalId(h.alice),
+        EraseActor::SelfErase(PrincipalId(h.alice)),
+    )
+    .await;
+    assert!(
+        matches!(
+            r,
+            Err(kubeclaw_coordinator::principal_erase::EraseError::NotDisabled)
+        ),
+        "{r:?}"
+    );
+    assert_eq!(h.status().await, ("active".to_string(), false));
+    assert_eq!(
+        h.count("SELECT count(*) FROM service WHERE owner_user_id = $1")
+            .await,
+        1,
+        "the data is untouched"
+    );
 }
 
 #[tokio::test]

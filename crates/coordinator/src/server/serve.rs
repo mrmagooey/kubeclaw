@@ -192,8 +192,9 @@ pub async fn serve(
     {
         let deps = deps.clone();
         let writer = secret_writer.clone();
+        let stop = shutdown.clone();
         tokio::spawn(async move {
-            crate::self_erase::resume_interrupted(&deps, writer).await;
+            crate::self_erase::resume_interrupted(&deps, writer, &|| stop.is_triggered()).await;
         });
     }
     // (5) The periodic loop, then the listeners below.

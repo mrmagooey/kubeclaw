@@ -409,7 +409,15 @@ pub const RESUME_PER_USER: std::time::Duration = std::time::Duration::from_secs(
 /// interrupted, for example by a restart between the reply and the end of the erase. The erase is idempotent. Bounded to
 /// [`RESUME_MAX_USERS`] users, [`RESUME_PER_USER`] each, run once after startup recovery; a failure is an ERROR log, an audit row
 /// `self-erase failed` and `kubeclaw_self_erase_total{outcome="failed"}`, and the next restart tries again. Returns the number erased.
-pub async fn resume_interrupted(deps: &TurnDeps, writer: Arc<dyn SecretWriter>) -> usize {
+/// Each user is re-validated right before the erase (`erase_principal` also refuses a user who is not `disabled` before any destructive
+/// step), and `stop` (the shutdown signal) ends the pass between users. The caller (`server::serve`) starts it only after `open_database`
+/// took the singleton lock, which the watchdog loop holds for the process's life and exits the process on losing, so no other coordinator
+/// runs this pass or serves concurrently.
+pub async fn resume_interrupted(
+    deps: &TurnDeps,
+    writer: Arc<dyn SecretWriter>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> usize {
     let users = match kubeclaw_store::self_erase::unfinished(&deps.pool, RESUME_MAX_USERS).await {
         Ok(u) => u,
         Err(e) => {
@@ -427,6 +435,22 @@ pub async fn resume_interrupted(deps: &TurnDeps, writer: Arc<dyn SecretWriter>) 
     };
     let mut done = 0;
     for user in users {
+        if stop() {
+            tracing::info!("self-erase resume: stopping on shutdown; the next start continues");
+            break;
+        }
+        // Asked again right before the erase: an operator may have re-enabled the user since the listing (a re-enabled user keeps their data).
+        match kubeclaw_store::self_erase::is_unfinished(&deps.pool, user).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(principal = %user, "self-erase resume: the user is no longer disabled, already erased or has no marker; skipped");
+                continue;
+            }
+            Err(e) => {
+                tracing::error!(principal = %user, error = %e, "self-erase resume: re-checking the user failed; skipped until the next start");
+                continue;
+            }
+        }
         tracing::warn!(principal = %user, "self-erase resume: finishing an erase interrupted before it completed");
         let run = tokio::time::timeout(
             RESUME_PER_USER,

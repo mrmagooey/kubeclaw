@@ -930,6 +930,46 @@ async fn a_same_user_waiter_holds_no_permit_and_the_principal_map_empties() {
     );
 }
 
+/// A start cancelled (its future dropped) while it waits on the per-principal mutex, or on the permit, leaves the gate idle: the permit
+/// count is back to full and no principal entry stays in the map.
+#[tokio::test]
+async fn a_start_cancelled_while_waiting_leaves_the_permits_and_the_principal_map_idle() {
+    let w = world().await;
+    let gate = agent_run::ApiStartGate::new(1);
+    let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    // (a) cancelled on alice's own mutex, and (b) cancelled on the permit (bob has his own mutex but the one permit is alice's).
+    let waiter = |principal: uuid::Uuid| {
+        let (pool, gate) = (w.pool.clone(), gate.clone());
+        tokio::spawn(async move {
+            agent_run::lock_api_start(&pool, &gate, principal, Duration::from_secs(30)).await
+        })
+    };
+    let (on_mutex, on_permit) = (waiter(w.alice), waiter(w.bob));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        gate.map_len(),
+        2,
+        "alice (holder and waiter share one entry) and bob (waiting for the permit)"
+    );
+    on_mutex.abort();
+    on_permit.abort();
+    let _ = on_mutex.await;
+    let _ = on_permit.await;
+    assert_eq!(gate.map_len(), 1, "only the holder's entry is left");
+    held.unlock().await;
+    assert_eq!(gate.map_len(), 0);
+    // The single permit is back: a fresh start gets it at once.
+    let again = agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(again.is_ok(), "no permit leaked by the cancelled waiters");
+    again.ok().unwrap().unlock().await;
+    assert_eq!(gate.map_len(), 0);
+}
+
 #[tokio::test]
 async fn set_result_preview_if_empty_never_overwrites() {
     let w = world().await;

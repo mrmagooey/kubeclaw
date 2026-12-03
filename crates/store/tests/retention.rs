@@ -405,8 +405,24 @@ async fn agent_run_retention_deletes_the_orphaned_conversation_of_an_api_started
             .await
             .unwrap();
     }
+    // The API run's exec tools can own a warm sandbox and a conversation-scoped volume (keyed by conversation_id, no foreign key).
+    sqlx::query("INSERT INTO warm_sandbox (id, sandbox, principal, conversation_id, pod_name, fingerprint, state, expires_at, generation) VALUES (gen_random_uuid(), 'sb', $1, $2, 'pod-1', 'fp', 'ready', now() + interval '1 hour', 1)")
+        .bind(w.user)
+        .bind(api_conv)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO volume_class (name, scope, size_mib, idle_days) VALUES ('scratch', 'conversation', 64, 1)").execute(&w.pool).await.unwrap();
+    sqlx::query("INSERT INTO managed_volume (id, class, scope, principal, conversation_id, pvc_name, size_mib, state) VALUES (gen_random_uuid(), 'scratch', 'conversation', $1, $2, 'pvc-1', 64, 'ready')")
+        .bind(w.user)
+        .bind(api_conv)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
-    assert_eq!((r.deleted, r.conversations_deleted), (3, 1));
+    assert_eq!((r.deleted, r.conversations_deleted, r.warm_stopped, r.volumes_erasing), (3, 1, 1, 1));
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM warm_sandbox WHERE state = 'stopping' AND stop_reason = 'erased'").await, 1);
+    assert_eq!(count(&w.pool, "SELECT count(*) FROM managed_volume WHERE state = 'erasing' AND stop_reason = 'erased'").await, 1);
     assert!(!exists(&w.pool, api_old).await && !exists(&w.pool, api_shared_old).await && !exists(&w.pool, model_old).await);
     assert!(exists(&w.pool, api_shared_live).await);
     let conv_rows = |conv: Uuid| {

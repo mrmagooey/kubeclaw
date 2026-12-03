@@ -296,6 +296,14 @@ async fn run_class(
                 }
                 let r = store::prune_agent_runs_batch(pool, days(s.agent_run_days), batch, cursor).await?;
                 p.record(class, r.deleted);
+                if r.conversations_deleted > 0 {
+                    // The API runs' own `run:<id>` conversations went with their runs; their warm sandbox and volume rows are marked for the sweeps.
+                    DELETED.add(&[CONVERSATION_CLASS], r.conversations_deleted);
+                    tracing::info!(
+                        conversations_deleted = r.conversations_deleted, warm_stopped = r.warm_stopped, volumes_erasing = r.volumes_erasing,
+                        "agent run retention deleted the conversations of pruned API runs"
+                    );
+                }
                 if runs_done(&r.next) {
                     break;
                 }

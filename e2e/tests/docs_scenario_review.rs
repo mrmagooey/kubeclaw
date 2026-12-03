@@ -325,6 +325,8 @@ fn governance_and_agent_run_api_fixes_are_documented() {
             "`503 start_busy` with `Retry-After: 2`",
             "with it `false` only a START (`POST /v1/agent-runs`) answers `404 agent_run_api_disabled`",
             "Agent-run retention also deletes the `run:<id>` conversation of each pruned run that was started through the API",
+            "**`/v1/approvals` is forwarded on purpose**",
+            "`X-Forwarded-For`",
         ],
     );
     assert_mentions(

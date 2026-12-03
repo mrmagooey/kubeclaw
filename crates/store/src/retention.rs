@@ -118,13 +118,16 @@ pub type RunCursor = (DateTime<Utc>, Uuid);
 type RunBatchRow = (i64, i64, Option<DateTime<Utc>>, Option<Uuid>, Option<Vec<Uuid>>);
 
 /// What one agent-run batch did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunBatch {
     /// Rows in the window (older than the cutoff by `created_at`, after the cursor).
     pub examined: u64,
     pub deleted: u64,
     /// `run:<id>` conversations of the deleted runs that were started through the API (`started_by = 'api'`) and went with them.
     pub conversations_deleted: u64,
+    /// Warm sandbox and managed volume rows of those conversations moved to `stopping` / `erasing` (the sweeps delete the pods and PVCs).
+    pub warm_stopped: u64,
+    pub volumes_erasing: u64,
     /// The cursor of the last row examined; `None` when fewer than `limit` rows were examined (the end of the scan).
     pub next: Option<RunCursor>,
 }
@@ -136,8 +139,10 @@ pub struct RunBatch {
 /// never stall the scan. The delete candidates are locked `FOR UPDATE OF r SKIP LOCKED` in a separate CTE (the window itself is
 /// not locked, so a skipped row does not shorten it and the cursor still advances) and the DELETE repeats the terminal-status and
 /// `ended_at` predicate. The cursor is meant to live for one pass only. The `run:<id>` conversation of a deleted run with
-/// `started_by = 'api'` would otherwise stay for good (nothing references it, and the owner's `DELETE` is then a 404), so after the
-/// commit it is removed through `conversation::delete_orphan` (which leaves a conversation another run or a running task still uses).
+/// `started_by = 'api'` would otherwise stay for good (nothing references it, and the owner's `DELETE` is then a 404), so it is removed in the same
+/// transaction (as `conversation::delete_orphan`, which leaves a conversation another run or a running task still uses) with its warm
+/// sandbox and managed volume rows marked for the sweeps. Lock order here is run then conversation, the reverse of the conversation erase: a
+/// deadlock with a concurrent erase of the same run aborts one side (the erase retries; the pass retries next hour).
 pub async fn prune_agent_runs_batch(
     pool: &PgPool,
     older_than: Duration,
@@ -172,15 +177,29 @@ pub async fn prune_agent_runs_batch(
     .bind(older_than)
     .fetch_one(&mut *tx)
     .await?;
-    tx.commit().await?;
-    let mut conversations_deleted = 0;
+    // The orphaned `run:<id>` conversations go in the SAME transaction as their runs, so a failure strands neither. As `delete_orphan`
+    // (a conversation another run or a running task still uses stays), plus what the real conversation erase does for a conversation's
+    // warm sandboxes and managed volumes (both are keyed by `conversation_id` without a foreign key, so an API run's exec tools can own
+    // them): the rows are moved to `stopping` / `erasing` and the existing sweeps delete the pods and PVCs.
+    let (mut conversations_deleted, mut warm_stopped, mut volumes_erasing) = (0, 0, 0);
     for conversation in api_conversations.unwrap_or_default() {
-        if crate::conversation::delete_orphan(pool, conversation).await? {
+        let gone = sqlx::query(
+            "DELETE FROM conversation c WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM agent_run r WHERE r.conversation_id = c.id) \
+             AND NOT EXISTS (SELECT 1 FROM task t WHERE t.conversation_id = c.id AND t.status = 'running')",
+        )
+        .bind(conversation)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if gone == 1 {
             conversations_deleted += 1;
+            warm_stopped += crate::warm_sandbox::erase_conversation(&mut tx, conversation).await?.len() as u64;
+            volumes_erasing += crate::volume::erase_conversation(&mut tx, conversation).await?.len() as u64;
         }
     }
+    tx.commit().await?;
     let next = if taken < limit { None } else { last_at.zip(last_id) };
-    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, conversations_deleted, next })
+    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, conversations_deleted, warm_stopped, volumes_erasing, next })
 }
 
 /// Deletes up to `limit` `turn` rows that ended more than `older_than` ago (docs/specs/2026-11-30-v2-durable-turns.md T12), oldest
