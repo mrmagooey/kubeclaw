@@ -113,6 +113,73 @@ async fn a_body_without_a_file_part_is_a_400() {
     );
 }
 
+fn upload(model: Option<&str>, filename: &str) -> Vec<u8> {
+    let mut b = Vec::new();
+    if let Some(m) = model {
+        b.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{m}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    b.extend_from_slice(format!("--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/x\r\n\r\nabc\r\n--{BOUNDARY}--\r\n").as_bytes());
+    b
+}
+
+async fn status_of(body: Vec<u8>) -> StatusCode {
+    let req = Request::post("/v1/audio/transcriptions")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={BOUNDARY}"),
+        )
+        .body(Body::from(body))
+        .unwrap();
+    app().oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn a_request_without_a_model_field_is_a_400() {
+    assert_eq!(
+        status_of(upload(None, "voice-note.wav")).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status_of(upload(Some(""), "voice-note.wav")).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        status_of(upload(Some("whisper-1"), "voice-note.wav")).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_filename_extension_outside_the_openai_list_is_a_400() {
+    for ok in [
+        "flac", "m4a", "mp3", "mp4", "mpeg", "mpga", "oga", "ogg", "wav", "webm", "WAV",
+    ] {
+        assert_eq!(
+            status_of(upload(Some("m"), &format!("voice-note.{ok}"))).await,
+            StatusCode::OK,
+            "{ok}"
+        );
+    }
+    for bad in [
+        "voice-note.aac",
+        "voice-note.audio",
+        "voice-note",
+        "voice-note.",
+        "voice-note.txt",
+    ] {
+        assert_eq!(
+            status_of(upload(Some("m"), bad)).await,
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn the_speech_route_returns_the_427_byte_mp3() {
     let (status, ct, body) = speak(

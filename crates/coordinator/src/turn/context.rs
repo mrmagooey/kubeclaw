@@ -705,6 +705,50 @@ pub fn resolve_attachment_blocks(
     resolved_images: &HashMap<String, String>,
     native_documents: &HashSet<String>,
 ) -> Vec<StoredMessage> {
+    resolve_attachment_blocks_with(messages, current_message_id, resolved_images, native_documents, &HashMap::new())
+}
+
+/// The `sha256` of every audio `kubeclaw_attachment` block in `messages` (the notes whose stored transcript history may show).
+pub fn audio_attachment_shas(messages: &[StoredMessage]) -> Vec<String> {
+    let mut shas: Vec<String> = messages
+        .iter()
+        .filter_map(|m| m.content.as_array())
+        .flatten()
+        .filter(|b| is_audio_attachment(b))
+        .filter_map(|b| b["sha256"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+        .collect();
+    shas.sort();
+    shas.dedup();
+    shas
+}
+
+fn is_audio_attachment(b: &serde_json::Value) -> bool {
+    b.get("type").and_then(|t| t.as_str()) == Some("kubeclaw_attachment")
+        && crate::blob::attachment_kind(b["mime"].as_str().unwrap_or("")) == Some(crate::blob::AttachmentKind::Audio)
+}
+
+/// `[Voice note k/N transcript]: <text>`: what an earlier row's voice note said, shown inline in history (the live turn already
+/// carries the injected `[Voice note k/N (<mime>)]` line, so the message being answered never gets this). The two fixed sentinels the
+/// fallback stores when nothing was transcribed read as `[Voice note k/N: <what happened>]` instead, never as something the user said.
+pub fn history_transcript_line(k: usize, n: usize, text: &str) -> String {
+    use crate::turn::stt::{BLANK_TRANSCRIPT, UNSUPPORTED_FORMAT};
+    for sentinel in [BLANK_TRANSCRIPT, UNSUPPORTED_FORMAT] {
+        if text == sentinel {
+            return format!("[Voice note {k}/{n}: {}]", sentinel.trim_matches(['[', ']']));
+        }
+    }
+    format!("[Voice note {k}/{n} transcript]: {text}")
+}
+
+/// `resolve_attachment_blocks` plus, for every row other than the current message, a text part with the stored `kubeclaw/stt`
+/// transcript (sha256 -> text in `transcripts`) after each audio note's label, so later turns and compaction see what the user said.
+pub fn resolve_attachment_blocks_with(
+    messages: &[StoredMessage],
+    current_message_id: i64,
+    resolved_images: &HashMap<String, String>,
+    native_documents: &HashSet<String>,
+    transcripts: &HashMap<String, String>,
+) -> Vec<StoredMessage> {
     messages
         .iter()
         .map(|m| {
@@ -718,11 +762,29 @@ pub fn resolve_attachment_blocks(
                 return m.clone();
             }
             let is_current = m.id == current_message_id;
+            let audio_total = blocks.iter().filter(|b| is_audio_attachment(b)).count();
+            let mut audio_seen = 0;
             let rewritten: Vec<serde_json::Value> = blocks
                 .iter()
                 .flat_map(|b| -> Vec<serde_json::Value> {
                     if b.get("type").and_then(|t| t.as_str()) != Some("kubeclaw_attachment") {
                         return vec![b.clone()];
+                    }
+                    if is_audio_attachment(b) {
+                        audio_seen += 1;
+                        let said = transcripts.get(b["sha256"].as_str().unwrap_or("")).filter(|_| !is_current);
+                        if let Some(text) = said {
+                            let label = attachment_label(
+                                b["sha256"].as_str().unwrap_or(""),
+                                b["name"].as_str(),
+                                b["mime"].as_str().unwrap_or("application/octet-stream"),
+                                b["size"].as_i64().unwrap_or(0),
+                            );
+                            return vec![
+                                serde_json::json!({"type": "text", "text": label}),
+                                serde_json::json!({"type": "text", "text": history_transcript_line(audio_seen, audio_total, text)}),
+                            ];
+                        }
                     }
                     let sha256 = b["sha256"].as_str().unwrap_or("");
                     let mime = b["mime"].as_str().unwrap_or("application/octet-stream");
@@ -2000,6 +2062,31 @@ mod attachment_tests {
             ]),
             prompt_tokens: None,
         }
+    }
+
+    #[test]
+    fn history_shows_a_stored_transcript_after_each_audio_label_but_never_on_the_current_message() {
+        let msg = |id| StoredMessage {
+            id,
+            role: StoreRole::User,
+            content: serde_json::json!([
+                {"type": "text", "text": "hi"},
+                {"type": "kubeclaw_attachment", "sha256": "ab", "mime": "audio/ogg", "size": 3},
+                {"type": "kubeclaw_attachment", "sha256": "cd", "mime": "image/png", "size": 3},
+                {"type": "kubeclaw_attachment", "sha256": "ef", "mime": "audio/ogg", "size": 3},
+            ]),
+            prompt_tokens: None,
+        };
+        let said = HashMap::from([("ef".to_string(), "second words".to_string()), ("ab".to_string(), "[unsupported audio format]".to_string())]);
+        let out = resolve_attachment_blocks_with(&[msg(1), msg(2)], 2, &HashMap::new(), &HashSet::new(), &said);
+        let texts = |m: &StoredMessage| m.content.as_array().unwrap().iter().map(|b| b["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let old = texts(&out[0]);
+        assert_eq!(old.len(), 6, "{old:?}");
+        assert_eq!(old[2], "[Voice note 1/2: unsupported audio format]");
+        assert!(old[4].starts_with("[attachment att_"), "{old:?}");
+        assert_eq!(old[5], "[Voice note 2/2 transcript]: second words");
+        assert_eq!(history_transcript_line(1, 1, "[no speech recognised]"), "[Voice note 1/1: no speech recognised]");
+        assert_eq!(texts(&out[1]).len(), 4, "the current message gets no history line");
     }
 
     #[test]

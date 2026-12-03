@@ -376,6 +376,47 @@ mod tests {
         assert!(rich.deliveries().is_empty());
     }
 
+    #[tokio::test]
+    async fn a_hung_synthesis_is_cut_at_the_total_timeout() {
+        assert_eq!(crate::llm::audio::TTS_TOTAL_TIMEOUT.as_secs(), 90);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/voice/v1/audio/speech"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(tiny_mp3())
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let ms = std::time::Duration::from_millis;
+        let client = Arc::new(AudioClient::with_all_timeouts(
+            server.uri(),
+            KeyRing::generate("k1"),
+            ms(200),
+            ms(200),
+            ms(200),
+        ));
+        let spec = TtsSpec {
+            entry: "voice".into(),
+            model: "tts-1".into(),
+            voice: "alloy".into(),
+        };
+        let t = SpeakBuiltin::new(client, &spec, Arc::new(Sink(true)));
+        let before = crate::turn::metrics::audio_requests_total("tts", "timeout");
+        let mut rich = rich::TurnRichState::default();
+        let started = std::time::Instant::now();
+        let err = call(&t, &mut rich, json!({"text": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(marked(err), "speech synthesis failed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+        assert!(
+            crate::turn::metrics::audio_requests_total("tts", "timeout") > before,
+            "the total timeout records `timeout`"
+        );
+    }
+
     #[test]
     fn the_schema_and_description_state_the_limits() {
         let t = tool_for_offer();

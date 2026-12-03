@@ -3804,13 +3804,16 @@ async fn build_prompt(
     thinking_budget: Option<u32>,
 ) -> anyhow::Result<(Vec<Message>, Option<u32>)> {
     let mut passes: u32 = 0;
+    // The stored voice-note transcripts of `ctxw`'s rows: loaded once, and again only after a compaction reloads `ctxw`.
+    let mut transcripts = stt::history_transcripts(&deps.pool, ctx.conversation, &ctxw.messages).await?;
     loop {
         let source_messages = match current_message_id {
-            Some(id) => context::resolve_attachment_blocks(
+            Some(id) => context::resolve_attachment_blocks_with(
                 &ctxw.messages,
                 id,
                 resolved_images,
                 native_documents,
+                &transcripts,
             ),
             None => ctxw.messages.clone(),
         };
@@ -3846,10 +3849,11 @@ async fn build_prompt(
             anyhow::bail!(context::IRREDUCIBLE_ERROR);
         }
         // A covered turn's unvetted text is stripped from what the summariser sees, and put back in memory after the reload.
-        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e).await?;
+        compact(deps, ctx, &held::summary_source(ctxw, held_rows), window, e, &transcripts).await?;
         passes += 1;
         *ctxw = load_context(&deps.pool, ctx.conversation).await?;
         held::restore_held(&mut ctxw.messages, held_rows);
+        transcripts = stt::history_transcripts(&deps.pool, ctx.conversation, &ctxw.messages).await?;
     }
 }
 
@@ -3867,12 +3871,12 @@ async fn compact(
     ctxw: &LoadedContext,
     window: u32,
     estimate: u64,
+    transcripts: &HashMap<String, String>,
 ) -> anyhow::Result<()> {
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
-    let placeholders =
-        context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
+    let placeholders = context::resolve_attachment_blocks_with(&ctxw.messages, 0, &HashMap::new(), &HashSet::new(), transcripts);
     let (rendered, elided) = context::render(&placeholders, window, false);
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
@@ -6718,6 +6722,16 @@ mod attachment_block_tests {
         assert_eq!((logs[1].index, logs[1].truncated), (3, false));
         let (r2, l2) = merge_retained(Vec::new(), Vec::new(), Vec::new());
         assert!(r2.is_empty() && l2.is_empty(), "nothing to merge changes nothing");
+    }
+
+    #[test]
+    fn a_cut_transcript_fits_the_cap_so_merge_retained_stores_exactly_what_was_injected() {
+        let long = "é".repeat(hooks::RETAIN_MAX_CHARS + 500);
+        let text = super::stt::finish_transcript(&long);
+        assert!(text.ends_with("[transcript truncated]") && text.chars().count() <= hooks::RETAIN_MAX_CHARS);
+        let (rows, logs) = merge_retained(Vec::new(), Vec::new(), vec![stt_part(&text)]);
+        assert_eq!(rows[0].parts[0].text, text, "stored == injected");
+        assert!(!logs[0].truncated, "never cut again");
     }
 
     #[test]

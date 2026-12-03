@@ -13,10 +13,10 @@ use futures::StreamExt;
 use kubeclaw_broker::{CredentialId, KeyRing};
 use std::time::Duration;
 
-/// Ceiling on one transcription round trip (a long voice note upload plus the upstream's work).
-const STT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Ceiling on one speech round trip.
 const TTS_TIMEOUT: Duration = Duration::from_secs(60);
+/// Ceiling on one synthesis including its retries; recorded as `timeout` when it fires.
+pub const TTS_TOTAL_TIMEOUT: Duration = Duration::from_secs(90);
 /// A transcription answer is a small JSON object.
 pub const STT_RESPONSE_CAP: usize = 1024 * 1024;
 /// A synthesized reply must fit one outbound attachment.
@@ -32,16 +32,36 @@ pub struct AudioClient {
     keyring: KeyRing,
     stt_http: reqwest::Client,
     tts_http: reqwest::Client,
+    tts_total: Duration,
 }
 
 impl AudioClient {
-    /// `bare` is the broker's bare base URL (`{bare}/{entry}{path}` is a request URL).
+    /// `bare` is the broker's bare base URL (`{bare}/{entry}{path}` is a request URL); a transcription attempt is bounded at the default
+    /// `KUBECLAW_STT_TIMEOUT_SECS`.
     pub fn new(bare: String, keyring: KeyRing) -> Self {
-        Self::with_timeouts(bare, keyring, STT_TIMEOUT, TTS_TIMEOUT)
+        let stt = Duration::from_secs(crate::audio_config::DEFAULT_STT_TIMEOUT_SECS);
+        Self::with_timeouts(bare, keyring, stt, TTS_TIMEOUT)
+    }
+
+    /// `new` with the configured per-attempt transcription bound.
+    pub fn with_stt_timeout(bare: String, keyring: KeyRing, stt: Duration) -> Self {
+        Self::with_timeouts(bare, keyring, stt, TTS_TIMEOUT)
     }
 
     fn with_timeouts(bare: String, keyring: KeyRing, stt: Duration, tts: Duration) -> Self {
+        Self::with_all_timeouts(bare, keyring, stt, tts, TTS_TOTAL_TIMEOUT)
+    }
+
+    /// Every bound given (tests shorten the synthesis total).
+    pub(crate) fn with_all_timeouts(
+        bare: String,
+        keyring: KeyRing,
+        stt: Duration,
+        tts: Duration,
+        tts_total: Duration,
+    ) -> Self {
         Self {
+            tts_total,
             bare,
             keyring,
             stt_http: http_client_with(stt),
@@ -66,8 +86,10 @@ impl AudioClient {
         mime: &str,
         bytes: &[u8],
     ) -> anyhow::Result<String> {
+        let ext = upload_extension(mime, bytes)
+            .ok_or_else(|| anyhow::anyhow!("audio format is not one the upstream accepts"))?;
         let boundary = unique_boundary(bytes, new_boundary);
-        let body = Bytes::from(multipart_body(&boundary, model, mime, bytes));
+        let body = Bytes::from(multipart_body(&boundary, model, mime, ext, bytes));
         let content_type = format!("multipart/form-data; boundary={boundary}");
         let url = format!("{}/{entry}{STT_PATH}", self.bare);
         let call = async {
@@ -103,7 +125,17 @@ impl AudioClient {
                 .await?;
             read_capped(resp, TTS_RESPONSE_CAP).await
         };
-        timed("tts", call).await
+        let bounded = async {
+            tokio::time::timeout(self.tts_total, call)
+                .await
+                .map_err(|_| {
+                    LlmRequestError::new(
+                        "speech synthesis exceeded its total time".to_string(),
+                        RequestFailure::Timeout,
+                    )
+                })?
+        };
+        timed("tts", bounded).await
     }
 
     /// One POST with a token minted per attempt; `shape` adds the body and its content type. Retried attempts are counted here.
@@ -200,8 +232,52 @@ fn unique_boundary(audio: &[u8], mut generate: impl FnMut() -> String) -> String
     }
 }
 
-/// The extension of the uploaded file name for a MIME type; the attachment's own name never leaves the coordinator.
-pub fn mime_extension(mime: &str) -> &'static str {
+/// The extensions OpenAI's transcription endpoint accepts (it gates on the file name). Only these are ever sent.
+pub const UPLOAD_EXTENSIONS: [&str; 10] = [
+    "flac", "m4a", "mp3", "mp4", "mpeg", "mpga", "oga", "ogg", "wav", "webm",
+];
+
+/// The extension of the uploaded file name, or `None` when the format is not one the upstream takes (the item is then not sent). The
+/// container magic decides first (Signal sends MP4 labelled `audio/aac`); the MIME map is the fallback. A raw ADTS AAC stream (frame
+/// sync with layer bits `00`) matches no magic and, labelled `audio/aac`, no MIME entry. The attachment's own name never leaves the
+/// coordinator.
+pub fn upload_extension(mime: &str, bytes: &[u8]) -> Option<&'static str> {
+    magic_extension(bytes).or_else(|| mime_extension(mime))
+}
+
+fn magic_extension(b: &[u8]) -> Option<&'static str> {
+    let at = |from: usize, want: &[u8]| b.get(from..from + want.len()) == Some(want);
+    if at(4, b"ftyp") {
+        Some("m4a")
+    } else if at(0, b"OggS") {
+        Some("ogg")
+    } else if at(0, b"RIFF") && at(8, b"WAVE") {
+        Some("wav")
+    } else if at(0, b"ID3") || mpeg_frame_sync(b) {
+        Some("mp3")
+    } else if at(0, b"fLaC") {
+        Some("flac")
+    } else if at(0, &[0x1A, 0x45, 0xDF, 0xA3]) {
+        Some("webm")
+    } else {
+        None
+    }
+}
+
+/// An MPEG audio frame header: 11 sync bits, version not the reserved `01`, layer II or III (layer `00` with the same sync is ADTS AAC;
+/// layer I, `11`, is not mp3 and would also match a UTF-16LE byte order mark `FF FE`), and, when the third byte is there, a bitrate
+/// index other than `1111` and a sample-rate index other than `11` (both invalid).
+fn mpeg_frame_sync(b: &[u8]) -> bool {
+    let [0xFF, second, ..] = b else { return false };
+    let (version, layer) = ((second >> 3) & 0b11, (second >> 1) & 0b11);
+    if second & 0xE0 != 0xE0 || version == 0b01 || !matches!(layer, 0b01 | 0b10) {
+        return false;
+    }
+    b.get(2)
+        .is_none_or(|third| third >> 4 != 0xF && (third >> 2) & 0b11 != 0b11)
+}
+
+fn mime_extension(mime: &str) -> Option<&'static str> {
     let base = mime
         .split(';')
         .next()
@@ -209,14 +285,13 @@ pub fn mime_extension(mime: &str) -> &'static str {
         .trim()
         .to_ascii_lowercase();
     match base.as_str() {
-        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
-        "audio/mpeg" | "audio/mp3" => "mp3",
-        "audio/ogg" | "audio/opus" => "ogg",
-        "audio/aac" => "aac",
-        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => "m4a",
-        "audio/flac" => "flac",
-        "audio/webm" => "webm",
-        _ => "audio",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav"),
+        "audio/mpeg" | "audio/mp3" => Some("mp3"),
+        "audio/ogg" | "audio/opus" => Some("ogg"),
+        "audio/mp4" | "audio/m4a" | "audio/x-m4a" => Some("m4a"),
+        "audio/flac" => Some("flac"),
+        "audio/webm" => Some("webm"),
+        _ => None,
     }
 }
 
@@ -234,8 +309,8 @@ fn safe_content_type(mime: &str) -> &str {
     }
 }
 
-/// The multipart body: `model`, `response_format` (`json`) and `file`, closed by the final boundary.
-pub fn multipart_body(boundary: &str, model: &str, mime: &str, bytes: &[u8]) -> Vec<u8> {
+/// The multipart body: `model`, `response_format` (`json`) and `file` (named `voice-note.<ext>`), closed by the final boundary.
+pub fn multipart_body(boundary: &str, model: &str, mime: &str, ext: &str, bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() + 512);
     for (name, value) in [("model", model), ("response_format", "json")] {
         out.extend_from_slice(
@@ -245,7 +320,7 @@ pub fn multipart_body(boundary: &str, model: &str, mime: &str, bytes: &[u8]) -> 
     out.extend_from_slice(
         format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"voice-note.{}\"\r\nContent-Type: {}\r\n\r\n",
-            mime_extension(mime),
+            ext,
             safe_content_type(mime)
         )
         .as_bytes(),
@@ -285,13 +360,13 @@ mod tests {
     }
 
     async fn stt(c: &AudioClient) -> anyhow::Result<String> {
-        c.transcribe("speech", "whisper-1", "audio/aac", b"abc")
+        c.transcribe("speech", "whisper-1", "audio/wav", b"abc")
             .await
     }
 
     #[test]
     fn multipart_body_golden_bytes() {
-        let got = multipart_body("BB", "whisper-1", "audio/aac", b"\x00\x01\xff");
+        let got = multipart_body("BB", "whisper-1", "audio/aac", "aac", b"\x00\x01\xff");
         let mut want = Vec::new();
         want.extend_from_slice(
             b"--BB\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n\
@@ -305,7 +380,7 @@ mod tests {
 
     #[test]
     fn a_hostile_mime_cannot_inject_a_header() {
-        let got = multipart_body("BB", "m", "audio/x\r\nX-Evil: 1", b"a");
+        let got = multipart_body("BB", "m", "audio/x\r\nX-Evil: 1", "wav", b"a");
         let text = String::from_utf8_lossy(&got).to_string();
         assert!(!text.contains("X-Evil"), "{text}");
         assert!(text.contains("Content-Type: application/octet-stream\r\n"));
@@ -329,29 +404,142 @@ mod tests {
             .all(|c| c.is_ascii_hexdigit()));
     }
 
+    fn with_magic(head: &[u8]) -> Vec<u8> {
+        let mut v = head.to_vec();
+        v.resize(32, 0);
+        v
+    }
+
+    #[test]
+    fn the_extension_comes_from_the_container_magic_first() {
+        let mut ftyp = vec![0, 0, 0, 0x18];
+        ftyp.extend_from_slice(b"ftypM4A ");
+        let mut wav = b"RIFF\x24\0\0\0WAVE".to_vec();
+        wav.extend_from_slice(b"fmt ");
+        for (head, mime, ext) in [
+            (ftyp.as_slice(), "audio/aac", "m4a"),
+            (b"OggS\0\x02".as_slice(), "audio/aac", "ogg"),
+            (wav.as_slice(), "audio/mpeg", "wav"),
+            (b"ID3\x03\0".as_slice(), "audio/x-unknown", "mp3"),
+            (&[0xFF, 0xFB, 0x90, 0x00], "audio/aac", "mp3"),
+            (&[0xFF, 0xF3, 0x90, 0x00], "", "mp3"),
+            (&[0xFF, 0xE5, 0x00], "", "mp3"),
+            (&[0xFF, 0xF5, 0x90, 0x00], "", "mp3"),
+            (b"fLaC\0\0".as_slice(), "audio/aac", "flac"),
+            (&[0x1A, 0x45, 0xDF, 0xA3, 1], "audio/aac", "webm"),
+        ] {
+            assert_eq!(
+                upload_extension(mime, &with_magic(head)),
+                Some(ext),
+                "{head:?}"
+            );
+            assert!(UPLOAD_EXTENSIONS.contains(&ext));
+        }
+    }
+
+    #[test]
+    fn raw_adts_aac_and_unknown_bytes_are_not_uploadable() {
+        // ADTS: sync 0xFFF with layer bits 00 (0xF1 = MPEG-4, 0xF9 = MPEG-2): not mp3, and `audio/aac` has no MIME entry.
+        for head in [[0xFF, 0xF1, 0x50, 0x80], [0xFF, 0xF9, 0x50, 0x80]] {
+            assert_eq!(upload_extension("audio/aac", &with_magic(&head)), None);
+        }
+        // Not mp3: a UTF-16LE byte order mark, the reserved version, bitrate index 1111, sample-rate index 11.
+        for head in [
+            &[0xFF, 0xFE, b'A', 0][..],
+            &[0xFF, 0xFE, 0x00, 0x00],
+            &[0xFF, 0xEB, 0x90, 0x00],
+            &[0xFF, 0xFB, 0xF0, 0x00],
+            &[0xFF, 0xFB, 0x9C, 0x00],
+        ] {
+            assert_eq!(
+                upload_extension("audio/aac", &with_magic(head)),
+                None,
+                "{head:?}"
+            );
+        }
+        assert_eq!(upload_extension("audio/aac", b"abc"), None);
+        assert_eq!(upload_extension("audio/unknown", b"abc"), None);
+        assert_eq!(upload_extension("", b""), None);
+        // A RIFF that is not WAVE, and a short `ftyp` probe.
+        assert_eq!(upload_extension("audio/aac", b"RIFF\0\0\0\0AVI "), None);
+        assert_eq!(upload_extension("audio/aac", b"\0\0\0\x18fty"), None);
+    }
+
     #[test]
     fn mime_extension_table() {
         for (mime, ext) in [
-            ("audio/wav", "wav"),
-            ("audio/x-wav", "wav"),
-            ("audio/wave", "wav"),
-            ("audio/mpeg", "mp3"),
-            ("audio/mp3", "mp3"),
-            ("audio/ogg", "ogg"),
-            ("audio/opus", "ogg"),
-            ("audio/aac", "aac"),
-            ("audio/mp4", "m4a"),
-            ("audio/m4a", "m4a"),
-            ("audio/x-m4a", "m4a"),
-            ("audio/flac", "flac"),
-            ("audio/webm", "webm"),
-            ("audio/ogg; codecs=opus", "ogg"),
-            ("AUDIO/AAC", "aac"),
-            ("audio/unknown", "audio"),
-            ("", "audio"),
+            ("audio/wav", Some("wav")),
+            ("audio/x-wav", Some("wav")),
+            ("audio/wave", Some("wav")),
+            ("audio/mpeg", Some("mp3")),
+            ("audio/mp3", Some("mp3")),
+            ("audio/ogg", Some("ogg")),
+            ("audio/opus", Some("ogg")),
+            ("audio/aac", None),
+            ("audio/mp4", Some("m4a")),
+            ("audio/m4a", Some("m4a")),
+            ("audio/x-m4a", Some("m4a")),
+            ("audio/flac", Some("flac")),
+            ("audio/webm", Some("webm")),
+            ("audio/ogg; codecs=opus", Some("ogg")),
+            ("AUDIO/MPEG", Some("mp3")),
+            ("audio/unknown", None),
+            ("", None),
         ] {
             assert_eq!(mime_extension(mime), ext, "{mime}");
         }
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_format_is_not_sent() {
+        let server = MockServer::start().await;
+        mock(&server, "/speech/v1/audio/transcriptions", text_json("x")).await;
+        let adts = with_magic(&[0xFF, 0xF1, 0x50, 0x80]);
+        let e = client(&server, &ring())
+            .transcribe("speech", "whisper-1", "audio/aac", &adts)
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("not one the upstream accepts"),
+            "{e:#}"
+        );
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn multipart_body_parses_with_a_real_parser() {
+        let audio = b"RIFF\x04\0\0\0WAVE\r\n--looks-like-a-delimiter\x00\xff";
+        let boundary = "kubeclaw-0123456789abcdef";
+        let body = multipart_body(boundary, "whisper-1", "audio/wav", "wav", audio);
+        let stream =
+            futures::stream::once(
+                async move { Ok::<_, std::convert::Infallible>(Bytes::from(body)) },
+            );
+        let mut mp = multer::Multipart::new(stream, boundary);
+        let seen = futures::executor::block_on(async {
+            let mut seen = Vec::new();
+            while let Some(field) = mp.next_field().await.unwrap() {
+                let name = field.name().map(str::to_string);
+                let file = field.file_name().map(str::to_string);
+                let ct = field.content_type().map(|m| m.to_string());
+                let data = field.bytes().await.unwrap();
+                seen.push((name, file, ct, data.to_vec()));
+            }
+            seen
+        });
+        assert_eq!(
+            seen,
+            vec![
+                (Some("model".into()), None, None, b"whisper-1".to_vec()),
+                (Some("response_format".into()), None, None, b"json".to_vec()),
+                (
+                    Some("file".into()),
+                    Some("voice-note.wav".into()),
+                    Some("audio/wav".into()),
+                    audio.to_vec()
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -374,7 +562,7 @@ mod tests {
         assert!(boundary.starts_with("kubeclaw-"));
         assert_eq!(
             r.body,
-            multipart_body(boundary, "whisper-1", "audio/aac", b"abc")
+            multipart_body(boundary, "whisper-1", "audio/wav", "wav", b"abc")
         );
         let token = r
             .headers

@@ -23,12 +23,18 @@ pub const RETAINED_BY: &str = "kubeclaw/stt";
 pub const MAX_STT_ITEMS: usize = 4;
 /// What an empty transcript becomes: the item counts as covered and the model is told nothing was heard.
 pub const BLANK_TRANSCRIPT: &str = "[no speech recognised]";
+/// What a note in a format the upstream does not take becomes: nothing is sent, and the model is told so.
+pub const UNSUPPORTED_FORMAT: &str = "[unsupported audio format]";
+/// Appended when a transcript is cut at the retained-text cap.
+pub const TRUNCATED_MARKER: &str = " [transcript truncated]";
 
 /// The process-wide transcription handle (held by `TurnControl`).
 pub struct Stt {
     client: Arc<AudioClient>,
     entry: String,
     model: String,
+    /// The bound on one turn's whole transcription loop (`KUBECLAW_STT_TIMEOUT_SECS`).
+    timeout: std::time::Duration,
 }
 
 impl Stt {
@@ -37,12 +43,16 @@ impl Stt {
             client,
             entry: spec.entry.clone(),
             model: spec.model.clone(),
+            timeout: std::time::Duration::from_secs(spec.timeout_secs),
         }
     }
 
     /// The transcript of one voice note: blank becomes [`BLANK_TRANSCRIPT`], and the text is cut to the retained-text cap (the same
     /// text is injected and stored).
     pub async fn transcribe(&self, mime: &str, bytes: &[u8]) -> anyhow::Result<String> {
+        if crate::llm::audio::upload_extension(mime, bytes).is_none() {
+            return Ok(UNSUPPORTED_FORMAT.to_string());
+        }
         let text = self
             .client
             .transcribe(&self.entry, &self.model, mime, bytes)
@@ -51,14 +61,21 @@ impl Stt {
     }
 }
 
-fn finish_transcript(text: &str) -> String {
+pub(super) fn finish_transcript(text: &str) -> String {
     // Postgres jsonb rejects \u0000: filter it as the capability retain path does.
     let text: String = text.chars().filter(|c| *c != '\0').collect();
     let text = text.trim();
     if text.is_empty() {
         return BLANK_TRANSCRIPT.to_string();
     }
-    text.chars().take(hooks::RETAIN_MAX_CHARS).collect()
+    if text.chars().count() <= hooks::RETAIN_MAX_CHARS {
+        return text.to_string();
+    }
+    // The marker counts against the cap, so the stored text is never cut again by `cap_retained`.
+    let keep = hooks::RETAIN_MAX_CHARS - TRUNCATED_MARKER.chars().count();
+    let mut cut: String = text.chars().take(keep).collect();
+    cut.push_str(TRUNCATED_MARKER);
+    cut
 }
 
 /// What the fallback adds to the turn: one injected user-role content value per transcribed item (attachment order) and the retained
@@ -130,12 +147,28 @@ async fn stored_transcripts(
         .collect())
 }
 
-/// Wall-clock bound on one turn's whole transcription loop (fetches and requests); past it the turn fails with the fixed error.
-const TRANSCRIBE_ALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
+/// The stored `kubeclaw/stt` transcript of every audio note in `messages`, by sha256, so history shows what the user said without the
+/// `read_attachment` grant (docs/specs/2026-12-03-v2-scenario-review-fixes.md S10-2). Only this module's own retained part counts.
+pub(super) async fn history_transcripts(
+    pool: &sqlx::PgPool,
+    conversation: crate::ids::ConversationId,
+    messages: &[kubeclaw_store::conversation::StoredMessage],
+) -> anyhow::Result<HashMap<String, String>> {
+    let shas = super::context::audio_attachment_shas(messages);
+    let stored =
+        kubeclaw_store::attachment_handle::retained_for_shas(pool, conversation, &shas).await?;
+    Ok(stored
+        .into_iter()
+        .filter_map(|(sha, parts)| {
+            let part = parts.into_iter().find(|p| p.by == RETAINED_BY)?;
+            Some((sha, part.text))
+        })
+        .collect())
+}
 
 /// Transcribes `inline` in attachment order, one request at a time; an index in `stored` is reused and identical audio (same sha) in
 /// one turn is transcribed once. Any failure is logged without the upstream text and ends the turn with the fixed error; the whole
-/// loop is bounded by [`TRANSCRIBE_ALL_TIMEOUT`].
+/// loop is bounded by the configured `KUBECLAW_STT_TIMEOUT_SECS` (`Stt::timeout`).
 async fn transcribe_all(
     deps: &TurnDeps,
     ctx: &TurnContext,
@@ -148,7 +181,7 @@ async fn transcribe_all(
         owned,
         inline,
         stored,
-        TRANSCRIBE_ALL_TIMEOUT,
+        stt.timeout,
         |sha| async move {
             kubeclaw_store::attachment::fetch_blob_bytes(&deps.pool, &ctx.channel_instance, &sha)
                 .await?
@@ -394,11 +427,19 @@ mod tests {
         assert_eq!(finish_transcript("a\u{0}b"), "ab");
         assert_eq!(finish_transcript("\0 \0"), BLANK_TRANSCRIPT);
         let long = "é".repeat(hooks::RETAIN_MAX_CHARS + 10);
+        let cut = finish_transcript(&long);
+        assert_eq!(cut.chars().count(), hooks::RETAIN_MAX_CHARS);
+        assert!(cut.ends_with("[transcript truncated]"));
+        let exact = "é".repeat(hooks::RETAIN_MAX_CHARS);
         assert_eq!(
-            finish_transcript(&long).chars().count(),
-            hooks::RETAIN_MAX_CHARS
+            finish_transcript(&exact),
+            exact,
+            "no marker at exactly the cap"
         );
     }
+
+    const DEFAULT_LIMIT: std::time::Duration =
+        std::time::Duration::from_secs(crate::audio_config::DEFAULT_STT_TIMEOUT_SECS);
 
     fn counting_loop(
         owned: &[BlobRow],
@@ -437,12 +478,8 @@ mod tests {
             blob("audio/wav", 1),
         ];
         owned[2].sha256 = owned[0].sha256.clone();
-        let (r, calls) = counting_loop(
-            &owned,
-            &[0, 1, 2],
-            TRANSCRIBE_ALL_TIMEOUT,
-            std::time::Duration::ZERO,
-        );
+        let (r, calls) =
+            counting_loop(&owned, &[0, 1, 2], DEFAULT_LIMIT, std::time::Duration::ZERO);
         assert_eq!(r.unwrap().len(), 3);
         assert_eq!(calls, 2, "the repeated sha costs no second request");
     }
@@ -450,12 +487,7 @@ mod tests {
     #[test]
     fn a_stored_row_without_a_stt_part_is_transcribed_again_on_resume() {
         let owned = vec![blob("audio/wav", 1)];
-        let (r, calls) = counting_loop(
-            &owned,
-            &[0],
-            TRANSCRIBE_ALL_TIMEOUT,
-            std::time::Duration::ZERO,
-        );
+        let (r, calls) = counting_loop(&owned, &[0], DEFAULT_LIMIT, std::time::Duration::ZERO);
         assert_eq!(r.unwrap(), vec![(0, "heard".to_string())]);
         assert_eq!(calls, 1, "an empty stored map means one STT call");
     }
@@ -473,7 +505,7 @@ mod tests {
                 &owned,
                 &[0],
                 stored,
-                TRANSCRIBE_ALL_TIMEOUT,
+                DEFAULT_LIMIT,
                 |_s| async { Ok(vec![]) },
                 |_m, _b| {
                     calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -489,13 +521,13 @@ mod tests {
     fn the_whole_loop_is_bounded_and_a_timeout_is_audio_transcription_failed() {
         let owned = vec![blob("audio/wav", 1), blob("audio/wav", 2)];
         let each = std::time::Duration::from_secs(100);
-        let (r, _) = counting_loop(&owned, &[0, 1], TRANSCRIBE_ALL_TIMEOUT, each);
+        let (r, _) = counting_loop(&owned, &[0, 1], DEFAULT_LIMIT, each);
         let e = r.unwrap_err();
         assert!(
             e.downcast_ref::<AudioTranscriptionFailed>().is_some(),
             "two 100 s requests exceed the 180 s overall bound"
         );
-        let (ok, _) = counting_loop(&owned, &[0], TRANSCRIBE_ALL_TIMEOUT, each);
+        let (ok, _) = counting_loop(&owned, &[0], DEFAULT_LIMIT, each);
         assert!(ok.is_ok());
     }
 

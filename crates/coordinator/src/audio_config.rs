@@ -1,5 +1,5 @@
 //! Configuration of the built-in speech features: speech-to-text for inbound voice notes no capability covered, and the
-//! `kubeclaw/speak` tool. Five environment variables, all optional; an install that sets none behaves exactly as before.
+//! `kubeclaw/speak` tool. Six environment variables, all optional; an install that sets none behaves exactly as before.
 //!
 //! Read by the wiring helper rather than `CoordinatorConfig` (whose `from_lookup` is at its fn-length baseline), the way
 //! `SecretsConfig` is.
@@ -12,8 +12,13 @@ pub const STT_MODEL_VAR: &str = "KUBECLAW_STT_MODEL";
 pub const TTS_UPSTREAM_VAR: &str = "KUBECLAW_TTS_UPSTREAM";
 pub const TTS_MODEL_VAR: &str = "KUBECLAW_TTS_MODEL";
 pub const TTS_VOICE_VAR: &str = "KUBECLAW_TTS_VOICE";
+pub const STT_TIMEOUT_VAR: &str = "KUBECLAW_STT_TIMEOUT_SECS";
 
 pub const DEFAULT_STT_MODEL: &str = "whisper-1";
+/// Overall wall-clock bound on one turn's transcriptions, and on each upstream attempt.
+pub const DEFAULT_STT_TIMEOUT_SECS: u64 = 180;
+/// The largest accepted `KUBECLAW_STT_TIMEOUT_SECS` (one hour).
+pub const MAX_STT_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_TTS_MODEL: &str = "tts-1";
 pub const DEFAULT_TTS_VOICE: &str = "alloy";
 /// The OpenAI-compatible transcription path (appended to `{broker}/{entry}`).
@@ -26,6 +31,7 @@ pub const TTS_PATH: &str = "/v1/audio/speech";
 pub struct SttSpec {
     pub entry: String,
     pub model: String,
+    pub timeout_secs: u64,
 }
 
 /// The text-to-speech upstream: a broker catalog entry, the `model` and the fixed `voice`.
@@ -98,7 +104,7 @@ fn orphan(upstream: &Option<String>, var: &str, value: &Option<String>) -> anyho
 }
 
 impl AudioConfig {
-    /// Reads the five variables through `lookup`.
+    /// Reads the six variables through `lookup`.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Self> {
         Ok(Self {
             stt: Self::stt_from(lookup)?,
@@ -114,10 +120,22 @@ impl AudioConfig {
     fn stt_from(lookup: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Option<SttSpec>> {
         let entry = read_checked(lookup, STT_UPSTREAM_VAR, valid_entry, ENTRY_RULE)?;
         let model = read_checked(lookup, STT_MODEL_VAR, valid_model, MODEL_RULE)?;
+        let timeout = read(lookup, STT_TIMEOUT_VAR)?;
         orphan(&entry, STT_MODEL_VAR, &model)?;
+        orphan(&entry, STT_TIMEOUT_VAR, &timeout)?;
+        let timeout_secs = match timeout {
+            None => DEFAULT_STT_TIMEOUT_SECS,
+            Some(t) => match t.parse::<u64>() {
+                Ok(n) if (1..=MAX_STT_TIMEOUT_SECS).contains(&n) => n,
+                _ => anyhow::bail!(
+                    "{STT_TIMEOUT_VAR} {t:?} is malformed (whole seconds, 1 to {MAX_STT_TIMEOUT_SECS})"
+                ),
+            },
+        };
         Ok(entry.map(|entry| SttSpec {
             entry,
             model: model.unwrap_or_else(|| DEFAULT_STT_MODEL.to_string()),
+            timeout_secs,
         }))
     }
 
@@ -201,7 +219,8 @@ mod tests {
             c.stt,
             Some(SttSpec {
                 entry: "speech".into(),
-                model: "whisper-1".into()
+                model: "whisper-1".into(),
+                timeout_secs: 180
             })
         );
         assert_eq!(c.tts, None);
@@ -243,6 +262,27 @@ mod tests {
         assert!(err(&[(TTS_VOICE_VAR, "v")]).contains(TTS_VOICE_VAR));
         // The other feature's upstream does not satisfy it.
         assert!(err(&[(TTS_UPSTREAM_VAR, "b"), (STT_MODEL_VAR, "m")]).contains(STT_MODEL_VAR));
+    }
+
+    #[test]
+    fn the_stt_timeout_is_read_validated_and_needs_its_upstream() {
+        let c = cfg(&[(STT_UPSTREAM_VAR, "a"), (STT_TIMEOUT_VAR, "600")]).unwrap();
+        assert_eq!(c.stt.unwrap().timeout_secs, 600);
+        for bad in ["0", "-1", "abc", "1.5", "3601", " 5"] {
+            assert!(
+                err(&[(STT_UPSTREAM_VAR, "a"), (STT_TIMEOUT_VAR, bad)]).contains(STT_TIMEOUT_VAR),
+                "{bad}"
+            );
+        }
+        assert!(err(&[(STT_TIMEOUT_VAR, "60")]).contains(STT_TIMEOUT_VAR));
+        assert_eq!(
+            cfg(&[(STT_UPSTREAM_VAR, "a"), (STT_TIMEOUT_VAR, "")])
+                .unwrap()
+                .stt
+                .unwrap()
+                .timeout_secs,
+            180
+        );
     }
 
     #[test]
