@@ -54,6 +54,9 @@ impl StartupParams {
         let config = CoordinatorConfig::load()?;
         // A model window with no room for the output limit would let a subagent run never make progress (D5): refuse at startup.
         crate::config::validate_model_windows(&config.model_windows, max_output_tokens)?;
+        for w in config.llm.fallback_window_warnings(&config.model_windows, context_window_tokens) {
+            tracing::warn!("{w}");
+        }
         // Optional TLS on 9000/9001/9002 (docs/INSTALL.md "Listener TLS"). Loaded eagerly so a bad
         // file is a startup error, never a silent plaintext fallback.
         let listener_tls = match &config.listener_tls {
