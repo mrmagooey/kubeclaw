@@ -270,3 +270,37 @@ fn turn_resume_epoch_retry_and_pre_input_window_are_documented() {
         &["R14 corrected: an old token is NOT dead"],
     );
 }
+
+/// SR6 (S10): voice fixes. Risks 479 and 480, the reworded 472, and the INSTALL sentences for the upload name, the unsupported format,
+/// the transcript in history, the timeout variable and the speak bound.
+#[test]
+fn voice_review_fixes_are_documented() {
+    assert_risk_exists(479);
+    assert_risk_exists(480);
+    assert!(highest_risk(&read_raw("docs/PROJECT-STATE.md")) >= 480);
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &read_norm("docs/PROJECT-STATE.md"),
+        &[
+            "479. **The fallback transcript bypasses `on_turn_pre` text screening and carries no speaker; STT has no grant gate.**",
+            "the `llm_turn` quota is the only rate limit on STT spend",
+            "480. **A `kubeclaw/speak` mp3 is lost when its turn resumes after a restart.**",
+            "A raw ADTS AAC stream",
+            "[unsupported audio format]",
+            "never `.aac` or `.audio`",
+        ],
+    );
+    assert_mentions(
+        "docs/INSTALL.md",
+        &read_norm("docs/INSTALL.md"),
+        &[
+            "| `KUBECLAW_STT_TIMEOUT_SECS` | `180` |",
+            "`[Voice note k/N transcript]: <text>`",
+            "`[transcript truncated]`",
+            "`[Voice note k/N (<mime>)]: [unsupported audio format]`",
+            "the `llm_turn` quota is the only rate limit on STT spend (risk 479)",
+            "One synthesis, retries included, is cut after 90 seconds",
+            "(risk 480)",
+        ],
+    );
+}

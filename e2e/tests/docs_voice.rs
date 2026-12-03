@@ -99,7 +99,10 @@ fn the_variable_and_metric_rows_exist() {
 
 #[test]
 fn the_scenario_rows_and_the_signal_line() {
-    assert_scenario_status("Voice and audio", "present");
+    assert_scenario_status(
+        "Voice and audio",
+        "present (verified against a fake upstream only; a real-provider format check is outstanding)",
+    );
     assert_scenario_status("OAuth credential kind in the broker", "absent");
     let gaps = read_norm("docs/scenario-gaps.md");
     assert_mentions(
