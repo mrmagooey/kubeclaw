@@ -736,7 +736,8 @@ async fn a_run_whose_profile_model_falls_back_records_its_run_rows_under_the_ser
 
 #[tokio::test]
 async fn compaction_is_recorded_under_the_served_model() {
-    // The reply-summary site (channel_output) needs a channel-output setup out of proportion here: its `Served` arm is not covered by this file.
+    // The reply-summary site (channel_output) needs a channel-output setup out of proportion here: its `Served` arm is covered by
+    // `channel_output_turn.rs::the_summary_call_is_recorded_under_the_model_that_served_it`.
     let mut w = world_with(
         routing_with(
             "openai=openai_chat:chat",
@@ -1091,5 +1092,57 @@ async fn a_cooled_primary_mid_loop_is_skipped_straight_to_the_target_and_counted
         sample(&series) - before,
         2.0,
         "the hop and the cooldown skip count alike"
+    );
+}
+
+#[tokio::test]
+async fn a_hop_to_a_noimages_target_sends_the_image_placeholder_and_the_turn_completes() {
+    let (a, b) = ("img-a", "img-b");
+    let w = world_with(
+        routing_with(
+            "openai=openai_chat:chat:noimages",
+            &format!("{b}=openai"),
+            &format!("{a}={b}"),
+        ),
+        a,
+        page_jobs(image_result()),
+    )
+    .await;
+    // call 1 (primary): a tool call whose result is an image; call 2 (primary): 503 on every attempt, so the hop carries the image
+    Mock::given(method("POST"))
+        .and(path(ANTHROPIC_PATH))
+        .respond_with(Seq(Mutex::new(
+            vec![anthropic_tool("toolu_1", "http_get", "{}")].into(),
+        )))
+        .up_to_n_times(1)
+        .mount(&w.server)
+        .await;
+    mount_status(&w.server, ANTHROPIC_PATH, 503).await;
+    mount(
+        &w.server,
+        CHAT_PATH,
+        vec![chat_text("answered without the image", 5, 1)],
+    )
+    .await;
+    say(&w).await;
+
+    assert_eq!(w.sink.last_end().text, "answered without the image");
+    assert_eq!(w.sink.last_end().error, None);
+    let primary = bodies(&w, ANTHROPIC_PATH).await;
+    assert!(
+        primary[1].to_string().contains("\"type\":\"image\""),
+        "the primary is sent the image: {}",
+        primary[1]
+    );
+    let chat = bodies(&w, CHAT_PATH).await;
+    assert_eq!(chat.len(), 1);
+    let wire = chat[0]["messages"].to_string();
+    assert!(
+        !wire.contains("image_url") && !wire.contains("iVBOR"),
+        "no image reaches the target: {wire}"
+    );
+    assert!(
+        wire.contains("[image: image/png"),
+        "only the placeholder text: {wire}"
     );
 }
