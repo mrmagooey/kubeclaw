@@ -278,6 +278,7 @@ async fn build_control_parts(
     pool: &PgPool,
     config: &CoordinatorConfig,
     cancel_task_tool: &CancelTaskBuiltin,
+    stt: Option<Arc<crate::turn::stt::Stt>>,
 ) -> anyhow::Result<ControlParts> {
     // Shared with the workload gateway (Task 9): one live-turn set.
     let live_turns = Arc::new(crate::turn::live::LiveTurns::default());
@@ -295,7 +296,7 @@ async fn build_control_parts(
         .await
         .context("loading tool output rules")?;
     let turn_control = Arc::new(
-        crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()),
+        crate::turn::control::TurnControl::from_config(config).with_output_rules(output_rules.clone()).with_stt(stt),
     );
     crate::turn::metrics::set_control(&turn_control);
     cancel_task_tool.set_activity(turn_control.activity().clone());
@@ -433,6 +434,74 @@ fn spawn_notice_workers(pool: &PgPool, sink: &Arc<RegistryOutboundSink>, config:
     });
 }
 
+/// The usage settings (prices, default model) with the unpriced-model warning logged once at startup.
+async fn build_usage(config: &CoordinatorConfig, model: &str, pool: &PgPool) -> Arc<crate::usage::UsageSettings> {
+    let usage = Arc::new(
+        crate::usage::UsageSettings::new(
+            config.model_prices.clone(),
+            model,
+            &config.gateway.clone().with_default_model(model),
+        )
+        .with_models(config.llm.models()),
+    );
+    usage.warn_unpriced_at_startup(pool).await;
+    usage
+}
+
+/// What the voice configuration contributes to the wiring: the speech-to-text handle and the upstream entry ids to add to the
+/// credential-bypass warning list (docs/specs/2026-12-03-v2-voice.md section 5).
+struct AudioParts {
+    stt: Option<Arc<crate::turn::stt::Stt>>,
+    credential_ids: Vec<String>,
+}
+
+impl AudioParts {
+    /// `base` followed by the audio entries it does not already hold.
+    fn extend(&self, mut base: Vec<String>) -> Vec<String> {
+        for id in &self.credential_ids {
+            if !base.contains(id) {
+                base.push(id.clone());
+            }
+        }
+        base
+    }
+}
+
+/// Reads `KUBECLAW_STT_*` / `KUBECLAW_TTS_*` and wires what is set; with none set it adds nothing.
+fn build_audio(
+    keyring: &KeyRing,
+    bare: &str,
+    catalog: &Catalog,
+    outbound: Arc<dyn crate::turn::OutboundSink>,
+    builtins: &mut Vec<Arc<dyn crate::turn::tools::BuiltinTool>>,
+) -> anyhow::Result<AudioParts> {
+    let config = crate::audio_config::AudioConfig::from_env()?;
+    assemble_audio(&config, keyring, bare, catalog, outbound, builtins)
+}
+
+fn assemble_audio(
+    config: &crate::audio_config::AudioConfig,
+    keyring: &KeyRing,
+    bare: &str,
+    catalog: &Catalog,
+    outbound: Arc<dyn crate::turn::OutboundSink>,
+    builtins: &mut Vec<Arc<dyn crate::turn::tools::BuiltinTool>>,
+) -> anyhow::Result<AudioParts> {
+    config
+        .check_catalog(catalog)
+        .context("checking the voice upstreams against the broker catalog")?;
+    let client = Arc::new(crate::llm::audio::AudioClient::new(bare.to_string(), keyring.clone()));
+    let stt = config.stt.as_ref().map(|spec| {
+        tracing::info!(entry = %spec.entry, model = %spec.model, "speech-to-text fallback enabled");
+        Arc::new(crate::turn::stt::Stt::new(client.clone(), spec))
+    });
+    if let Some(spec) = &config.tts {
+        tracing::info!(entry = %spec.entry, model = %spec.model, voice = %spec.voice, "kubeclaw/speak enabled");
+        builtins.push(Arc::new(crate::turn::speak::SpeakBuiltin::new(client, spec, outbound)));
+    }
+    Ok(AudioParts { stt, credential_ids: config.credential_ids() })
+}
+
 /// Stages 5-7: builds every component from the stage 1-4 results and spawns the workers that start before any
 /// listener binds. Binds nothing.
 pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wiring> {
@@ -511,19 +580,15 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
 
     let VerifierSet { oidc, matrix, signed_webhook, channel_verifiers, oidc_authenticator } =
         build_verifiers(&config, &keyring, &pool);
+    let audio = build_audio(&keyring, &broker_bare_base_url, &catalog, sink.clone(), &mut builtins)?;
     let ControlParts { live_turns, pending_attachments, large_reads, output_rules, turn_control, health } =
-        build_control_parts(&pool, &config, &cancel_task_tool).await?;
+        build_control_parts(&pool, &config, &cancel_task_tool, audio.stt.clone()).await?;
     let SecretsParts { secrets_cfg, secret_writer, service_ctx } =
         build_secrets(&pool, &policy, &catalog, &keyring, &broker_bare_base_url, &mut builtins)?;
     spawn_notice_workers(&pool, &sink, &config);
     let coordinator_model = std::env::var("KUBECLAW_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
     let jobs_for_admin = jobs.clone();
-    let usage = Arc::new(crate::usage::UsageSettings::new(
-        config.model_prices.clone(),
-        &coordinator_model,
-        &config.gateway.clone().with_default_model(&coordinator_model),
-    ).with_models(config.llm.models()));
-    usage.warn_unpriced_at_startup(&pool).await;
+    let usage = build_usage(&config, &coordinator_model, &pool).await;
     let deps = Arc::new(TurnDeps {
         services: service_ctx.clone(),
         usage: usage.clone(),
@@ -624,7 +689,7 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_jobs(jobs_for_admin.clone())
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())
-        .with_llm_credential_ids(config.llm_credential_ids())
+        .with_llm_credential_ids(audio.extend(config.llm_credential_ids()))
         .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
         .with_kubeclaw_namespace(if config.namespace.is_empty() {
             crate::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
@@ -674,4 +739,68 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         large_reads,
         agent_launcher,
     })
+}
+
+#[cfg(test)]
+mod audio_wiring_tests {
+    use super::*;
+    use crate::audio_config::AudioConfig;
+    use crate::turn::tools::BuiltinTool;
+
+    fn catalog() -> Catalog {
+        Catalog::from_json(&serde_json::json!({"entries": [
+            {"id": "speech", "host": "h.example", "port": 8080, "scheme": "http", "position": "header", "base_url_envs": {}},
+            {"id": "voice", "host": "h.example", "port": 8081, "scheme": "http", "position": "header", "base_url_envs": {}},
+        ]}))
+        .unwrap()
+    }
+
+    fn config(vars: &[(&str, &str)]) -> AudioConfig {
+        let vars: Vec<(String, String)> = vars.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        AudioConfig::from_lookup(&|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.into())).unwrap()
+    }
+
+    fn assemble(cfg: &AudioConfig, builtins: &mut Vec<Arc<dyn BuiltinTool>>) -> anyhow::Result<AudioParts> {
+        let sink: Arc<dyn crate::turn::OutboundSink> = Arc::new(RegistryOutboundSink::new(Arc::new(ConnectionRegistry::new())));
+        assemble_audio(cfg, &KeyRing::generate("k1"), "http://broker.invalid", &catalog(), sink, builtins)
+    }
+
+    #[test]
+    fn nothing_set_registers_nothing() {
+        let mut builtins = Vec::new();
+        let parts = assemble(&config(&[]), &mut builtins).unwrap();
+        assert!(parts.stt.is_none() && builtins.is_empty() && parts.credential_ids.is_empty());
+        assert_eq!(parts.extend(vec!["chat".into()]), vec!["chat".to_string()]);
+    }
+
+    #[test]
+    fn tts_only_registers_the_speak_tool_and_no_stt_handle() {
+        let mut builtins = Vec::new();
+        let parts = assemble(&config(&[("KUBECLAW_TTS_UPSTREAM", "voice")]), &mut builtins).unwrap();
+        assert!(parts.stt.is_none());
+        assert_eq!(builtins.iter().map(|b| b.name()).collect::<Vec<_>>(), vec!["kubeclaw/speak"]);
+        assert_eq!(parts.credential_ids, vec!["voice".to_string()]);
+    }
+
+    #[test]
+    fn both_set_return_the_stt_handle_and_two_deduplicated_credential_ids() {
+        let mut builtins = Vec::new();
+        let cfg = config(&[("KUBECLAW_STT_UPSTREAM", "speech"), ("KUBECLAW_TTS_UPSTREAM", "voice")]);
+        let parts = assemble(&cfg, &mut builtins).unwrap();
+        assert!(parts.stt.is_some() && builtins.len() == 1);
+        assert_eq!(parts.credential_ids, vec!["speech".to_string(), "voice".to_string()]);
+        assert_eq!(
+            parts.extend(vec!["voice".into(), "chat".into()]),
+            vec!["voice".to_string(), "chat".to_string(), "speech".to_string()]
+        );
+    }
+
+    #[test]
+    fn an_undefined_entry_is_an_error_naming_the_variable() {
+        let mut builtins = Vec::new();
+        let err = assemble(&config(&[("KUBECLAW_STT_UPSTREAM", "nope")]), &mut builtins).err().unwrap();
+        let text = format!("{err:#}");
+        assert!(text.contains("KUBECLAW_STT_UPSTREAM"), "{text}");
+        assert!(builtins.is_empty());
+    }
 }

@@ -184,6 +184,11 @@ impl TurnRichState {
         (self.deliveries, self.links, self.bound)
     }
 
+    /// Whether one more delivery could still be queued: the rule `add_delivery` applies for a new blob (slots and the byte budget).
+    pub fn has_delivery_room(&self) -> bool {
+        self.deliveries.len() + self.bound.len() < MAX_TURN_ATTACHMENTS && self.delivery_bytes < MAX_TURN_ATTACHMENT_BYTES
+    }
+
     /// `false` = refused by a cap (state unchanged). A repeat of bytes already
     /// queued this turn is `true` and queues nothing (R13).
     fn add_delivery(&mut self, mime: &str, bytes: &[u8]) -> bool {
@@ -862,6 +867,20 @@ pub fn wrap_non_mcp(v: Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn has_delivery_room_follows_the_slot_and_byte_rules_of_add_delivery() {
+        let mut s = TurnRichState::default();
+        assert!(s.has_delivery_room());
+        for i in 0..MAX_TURN_ATTACHMENTS {
+            assert!(s.has_delivery_room(), "{i} queued");
+            assert!(s.add_delivery("text/plain", format!("body {i}").as_bytes()));
+        }
+        assert!(!s.has_delivery_room(), "ten slots are taken");
+        let mut bytes = TurnRichState::default();
+        assert!(bytes.add_delivery("text/plain", &vec![b'x'; MAX_TURN_ATTACHMENT_BYTES]));
+        assert!(!bytes.has_delivery_room(), "the byte budget is spent");
+    }
 
     #[test]
     fn push_bound_orders_dedups_and_caps_at_ten() {

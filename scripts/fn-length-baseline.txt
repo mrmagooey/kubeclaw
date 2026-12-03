@@ -32,7 +32,7 @@ crates/coordinator/src/jobs/exec_template.rs::validate 243
 crates/coordinator/src/jobs/k8s/spec.rs::build_job_json 409
 crates/coordinator/src/llm/anthropic.rs::decode_sse_event 217
 crates/coordinator/src/schedule/mod.rs::prepare_fire 246
-crates/coordinator/src/server/wiring.rs::build_wiring 240
+crates/coordinator/src/server/wiring.rs::build_wiring 236
 crates/coordinator/src/task/agent.rs::execute 208
 crates/coordinator/src/turn/agent/api.rs::TurnAgentLauncher::start_locked 221
 crates/coordinator/src/turn/agent/mod.rs::admit_core 214

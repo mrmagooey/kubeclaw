@@ -30,6 +30,7 @@ pub mod read_message;
 pub mod reply_rich;
 pub mod rich;
 pub mod sandbox;
+pub mod speak;
 pub mod volume;
 pub mod volume_metrics;
 pub(crate) mod warm;
@@ -197,6 +198,12 @@ pub trait OutboundSink: Send + Sync {
     fn instance_acks(&self, instance_id: &str) -> bool {
         let _ = instance_id;
         false
+    }
+    /// Whether `instance_id`'s adapter declared `attachments`; asked by `kubeclaw/speak` before it spends (docs/specs/2026-12-03-v2-voice.md
+    /// E10). Default `true`: a sink that does not model sessions delivers whatever it is given.
+    fn accepts_attachments(&self, instance_id: &str) -> bool {
+        let _ = instance_id;
+        true
     }
     /// Would `send_presence` reach an adapter for this turn right now? Default `false`.
     fn presence_enabled(&self, turn_id: &str) -> bool {

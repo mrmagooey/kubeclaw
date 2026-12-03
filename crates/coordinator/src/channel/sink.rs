@@ -253,6 +253,10 @@ impl OutboundSink for RegistryOutboundSink {
         self.registry.has_session(instance_id)
     }
 
+    fn accepts_attachments(&self, instance_id: &str) -> bool {
+        self.registry.features(instance_id).is_some_and(|f| f.attachments)
+    }
+
     async fn send_start(&self, turn_id: &str, conversation_ref: &str) -> anyhow::Result<()> {
         if let Some((instance_id, start, target)) = self.shape_start(turn_id, conversation_ref) {
             self.registry.route_start_to(&instance_id, start, target);
@@ -966,6 +970,19 @@ mod tests {
     }
 
     const NOTE: &str = "[2 attachment(s) not shown: this channel does not support attachments]";
+
+    #[test]
+    fn accepts_attachments_follows_the_declared_feature_and_an_unknown_instance_declares_nothing() {
+        let registry = Arc::new(ConnectionRegistry::new());
+        let (tx, _rx) = mpsc::channel(8);
+        registry.attach("with".to_string(), Features { attachments: true, ..features() }, tx, "h".to_string());
+        let (tx, _rx2) = mpsc::channel(8);
+        registry.attach("without".to_string(), Features { attachments: false, ..features() }, tx, "h".to_string());
+        let sink = RegistryOutboundSink::new(registry);
+        assert!(sink.accepts_attachments("with"));
+        assert!(!sink.accepts_attachments("without"));
+        assert!(!sink.accepts_attachments("unknown"));
+    }
 
     /// The whole gating table: (attachments feature) x (links feature).
     #[tokio::test]
