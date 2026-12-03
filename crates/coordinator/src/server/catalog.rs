@@ -16,19 +16,32 @@ pub struct CatalogAndKeyring {
 /// The variable that lets an operator point the first-party gateway entry at another namespace on purpose.
 const ALLOW_FOREIGN_GATEWAY_HOST: &str = "KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST";
 
-/// The namespace named by a `<svc>.<ns>.svc[.cluster.local]` host (the host of a URL is taken first), if it has that shape.
-fn service_namespace(host_or_url: &str) -> Option<&str> {
+/// The namespace named by an in-cluster Service host or URL: `<svc>.<ns>.svc`, `<svc>.<ns>.svc.cluster` or
+/// `<svc>.<ns>.svc.cluster.local`. The authority of a URL is taken first (userinfo before `@`, then the port, are dropped), the
+/// host is lowercased and one trailing `.` is ignored. NOT recognised: a custom cluster domain (`.svc.example.internal`) and the
+/// bare short form `<svc>.<ns>`, which cannot be told from a public two-label name.
+fn service_namespace(host_or_url: &str) -> Option<String> {
     let rest = host_or_url
         .split_once("://")
         .map_or(host_or_url, |(_, r)| r);
-    let host = rest.split(['/', ':']).next()?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let hostport = authority.rsplit('@').next()?;
+    let host = hostport.split(':').next()?.to_ascii_lowercase();
+    let host = host.strip_suffix('.').unwrap_or(&host);
     let parts: Vec<&str> = host.split('.').collect();
-    let tail_ok = matches!(parts.get(3..), Some([]) | Some(["cluster", "local"]));
-    (parts.len() >= 3 && parts[2] == "svc" && tail_ok && !parts[1].is_empty()).then(|| parts[1])
+    let tail_ok = matches!(
+        parts.get(3..),
+        Some([]) | Some(["cluster"]) | Some(["cluster", "local"])
+    );
+    (parts.len() >= 3 && parts[2] == "svc" && tail_ok && !parts[1].is_empty())
+        .then(|| parts[1].to_string())
 }
 
-/// The first-party `kubeclaw-gateway` entry's host and `base_url_envs` values that name a namespace other than `namespace`.
-fn foreign_gateway_hosts(catalog: &Catalog, namespace: &str) -> Vec<String> {
+/// The first-party `kubeclaw-gateway` entry's `(field, value)` pairs that name a namespace other than `namespace` (compared
+/// ignoring case). Only a `Host` entry has a `host`; of the other `Destination` variants only `Tunnel` carries one
+/// (`tunnel_host`), checked too; `Range` has a CIDR and `Public`/`Tcp` carry host patterns, not a Service.
+fn foreign_gateway_hosts(catalog: &Catalog, namespace: &str) -> Vec<(String, String)> {
+    use kubeclaw_broker::Destination;
     let Some(entry) = catalog
         .entries
         .iter()
@@ -36,30 +49,46 @@ fn foreign_gateway_hosts(catalog: &Catalog, namespace: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let host = match &entry.destination {
-        kubeclaw_broker::Destination::Host { host, .. } => Some(host.as_str()),
+    let dest = match &entry.destination {
+        Destination::Host { host, .. } => Some(("host".to_string(), host.clone())),
+        Destination::Tunnel { tunnel_host, .. } => {
+            Some(("tunnel_host".to_string(), tunnel_host.clone()))
+        }
         _ => None,
     };
-    host.into_iter()
-        .chain(entry.base_url_envs.values().map(String::as_str))
-        .filter(|h| service_namespace(h).is_some_and(|ns| ns != namespace))
-        .map(str::to_string)
+    let envs = entry
+        .base_url_envs
+        .iter()
+        .map(|(k, v)| (format!("base_url_envs.{k}"), v.clone()));
+    dest.into_iter()
+        .chain(envs)
+        .filter(|(_, v)| service_namespace(v).is_some_and(|ns| !ns.eq_ignore_ascii_case(namespace)))
         .collect()
 }
 
 /// Refuses to start when the first-party gateway entry names another install's namespace (a catalog copied from the default
 /// `kubeclaw` install would send this install's workloads, and their tokens, to that install's broker). An empty `namespace`
-/// (no job runner) has nothing to compare against.
+/// (no job runner) has nothing to compare against. Reads `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST` and delegates.
 fn check_gateway_namespace(catalog: &Catalog, namespace: &str) -> anyhow::Result<()> {
     let allow = std::env::var(ALLOW_FOREIGN_GATEWAY_HOST).is_ok_and(|v| v == "true");
+    check_gateway_namespace_with(catalog, namespace, allow)
+}
+
+fn check_gateway_namespace_with(
+    catalog: &Catalog,
+    namespace: &str,
+    allow: bool,
+) -> anyhow::Result<()> {
     let foreign = foreign_gateway_hosts(catalog, namespace);
     if namespace.is_empty() || allow || foreign.is_empty() {
         return Ok(());
     }
+    let pairs: Vec<String> = foreign.iter().map(|(f, v)| format!("{f}={v:?}")).collect();
     anyhow::bail!(
-        "the {} catalog entry names {foreign:?}, a namespace other than KUBECLAW_NAMESPACE={namespace}; use this install's namespace in the \
+        "the {} catalog entry names a namespace other than KUBECLAW_NAMESPACE={namespace} in {}; use this install's namespace in the \
          catalog, or set {ALLOW_FOREIGN_GATEWAY_HOST}=true if pointing at another install is intended",
-        kubeclaw_proto::GATEWAY_CATALOG_ID
+        kubeclaw_proto::GATEWAY_CATALOG_ID,
+        pairs.join(", ")
     )
 }
 
@@ -148,32 +177,68 @@ mod tests {
 
     #[test]
     fn service_namespace_reads_only_the_service_shapes() {
+        let ns = |h| service_namespace(h).as_deref().map(str::to_owned);
+        assert_eq!(ns("coordinator.a.svc.cluster.local"), Some("a".into()));
+        assert_eq!(ns("http://broker.b.svc:8443/x"), Some("b".into()));
+        assert_eq!(ns("coordinator.a.svc.cluster"), Some("a".into()));
+        assert_eq!(ns("api.anthropic.com"), None);
+        assert_eq!(ns("x.a.svc.example.com"), None);
+        assert_eq!(ns("broker"), None);
+        assert_eq!(ns("example.com"), None, "the short form is not guessed");
+    }
+
+    #[test]
+    fn service_namespace_normalises_case_dot_userinfo_and_query() {
+        let ns = |h| service_namespace(h).as_deref().map(str::to_owned);
         assert_eq!(
-            service_namespace("coordinator.a.svc.cluster.local"),
-            Some("a")
+            ns("Coordinator.TENANT-B.SVC.Cluster.Local"),
+            Some("tenant-b".into())
         );
-        assert_eq!(service_namespace("http://broker.b.svc:8443/x"), Some("b"));
-        assert_eq!(service_namespace("api.anthropic.com"), None);
-        assert_eq!(service_namespace("x.a.svc.example.com"), None);
-        assert_eq!(service_namespace("broker"), None);
+        assert_eq!(ns("coordinator.b.svc.cluster.local."), Some("b".into()));
+        assert_eq!(ns("http://user:pw@broker.b.svc:8443/p"), Some("b".into()));
+        assert_eq!(ns("http://x@y@broker.b.svc/p"), Some("b".into()));
+        assert_eq!(ns("http://broker.b.svc?x=1"), Some("b".into()));
+        assert_eq!(ns("http://broker.b.svc#f"), Some("b".into()));
     }
 
     #[test]
     fn a_foreign_gateway_host_is_refused_unless_allowed() {
         let c = catalog("kubeclaw");
-        assert!(check_gateway_namespace(&c, "kubeclaw").is_ok());
+        assert!(check_gateway_namespace_with(&c, "kubeclaw", false).is_ok());
         assert!(
-            check_gateway_namespace(&c, "").is_ok(),
+            check_gateway_namespace_with(&c, "", false).is_ok(),
             "no namespace, no comparison"
         );
-        let err = check_gateway_namespace(&c, "tenant-a")
+        let err = check_gateway_namespace_with(&c, "tenant-a", false)
             .unwrap_err()
             .to_string();
         assert!(
             err.contains("tenant-a") && err.contains(ALLOW_FOREIGN_GATEWAY_HOST),
             "{err}"
         );
+        assert!(
+            err.contains("host=") && err.contains("base_url_envs.ANTHROPIC_BASE_URL="),
+            "{err}"
+        );
         assert_eq!(foreign_gateway_hosts(&c, "tenant-a").len(), 2);
+        assert!(check_gateway_namespace_with(&c, "tenant-a", true).is_ok());
+    }
+
+    #[test]
+    fn the_own_namespace_is_compared_ignoring_case() {
+        let c = catalog("Tenant-A");
+        assert!(check_gateway_namespace_with(&c, "tenant-a", false).is_ok());
+        assert!(check_gateway_namespace_with(&catalog("tenant-a"), "TENANT-A", false).is_ok());
+    }
+
+    #[test]
+    fn the_env_reading_wrapper_honours_the_variable() {
+        let _g = crate::config::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let c = catalog("kubeclaw");
+        std::env::remove_var(ALLOW_FOREIGN_GATEWAY_HOST);
+        assert!(check_gateway_namespace(&c, "tenant-a").is_err());
         std::env::set_var(ALLOW_FOREIGN_GATEWAY_HOST, "true");
         let allowed = check_gateway_namespace(&c, "tenant-a");
         std::env::remove_var(ALLOW_FOREIGN_GATEWAY_HOST);
@@ -186,6 +251,6 @@ mod tests {
             "id": "mine", "host": "svc.kubeclaw.svc.cluster.local", "port": 80, "scheme": "http", "position": "header", "base_url_envs": {"X_URL": "http://broker.kubeclaw.svc:8443/mine"}
         }]}))
         .unwrap();
-        assert!(check_gateway_namespace(&other, "tenant-a").is_ok());
+        assert!(check_gateway_namespace_with(&other, "tenant-a", false).is_ok());
     }
 }
