@@ -1,0 +1,33 @@
+# The proxy pods take traffic from your ingress controller only, and may reach the coordinator's admin port and DNS only. The coordinator's
+# own policy (`coordinator-gateway-ingress`) admits these pods to 9002 through the admin-client label. Replace INGRESS_CONTROLLER_NS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: agent-run-api-proxy
+spec:
+  podSelector:
+    matchLabels:
+      app: agent-run-api-proxy
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: INGRESS_CONTROLLER_NS
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - {protocol: TCP, port: 9002}
+    - to:
+        - namespaceSelector: {}
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}

@@ -304,3 +304,46 @@ fn voice_review_fixes_are_documented() {
         ],
     );
 }
+
+/// SR7 (S4, S6): live schedules, the durable self-erase resume, the erase list, the start gate, the reference proxy, retention of API
+/// conversations and the disabled-flag semantics are documented as the code behaves.
+#[test]
+fn governance_and_agent_run_api_fixes_are_documented() {
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &install,
+        &[
+            "a live schedule (not cancelled, not failed) that targets a conversation counts as open work",
+            "A coordinator restart between the reply and the end of the erase is resumed automatically",
+            "`self-erase confirmed` audit row",
+            "**Accounting effect:**",
+            "overwrites `conversation_ref` with the `erased:<uuid>` placeholder on the conversation's approval rows",
+            "`deploy/reference/agent-run-api-proxy/`",
+            "**Getting a credential for an outside client.**",
+            "**An OIDC token is not accepted on `/v1/*` directly**",
+            "`503 start_busy` with `Retry-After: 2`",
+            "with it `false` only a START (`POST /v1/agent-runs`) answers `404 agent_run_api_disabled`",
+            "Agent-run retention also deletes the `run:<id>` conversation of each pruned run that was started through the API",
+        ],
+    );
+    assert_mentions(
+        "docs/ADMIN-API.md",
+        &read_norm("docs/ADMIN-API.md"),
+        &[
+            "`start_busy`",
+            "get, list, cancel and delete keep working for the caller's own runs",
+            "(the message names no `Idempotency-Key`)",
+        ],
+    );
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &read_norm("docs/PROJECT-STATE.md"),
+        &[
+            "425. **A failed self-erase leaves the account disabled and partly erased.**",
+            "a live schedule (cancelled and failed ones do not count)",
+            "`503 start_busy`",
+            "`deploy/reference/agent-run-api-proxy/`",
+        ],
+    );
+}
