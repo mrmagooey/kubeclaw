@@ -2,7 +2,7 @@ kubeclaw {{ .Chart.AppVersion }} is installed in the namespace {{ .Release.Names
 
 Prerequisites (docs/INSTALL.md steps 5 and 6). Pods stay in CreateContainerConfigError until these Secrets exist in
 {{ .Release.Namespace }}: postgres-credentials (keys password and database-url; the URL names this namespace),
-broker-credentials and broker-signing-key. Cilium must be the cluster's CNI, and only one release fits a cluster.
+broker-credentials and broker-signing-key. Cilium must be the cluster's CNI. One release per namespace: several releases can share a cluster, each in its own namespace with its own network.restrictedDnsIP and network.brokerDnsIP.
 
 Images: kubeclaw-broker, kubeclaw-coordinator and kubeclaw-operator under {{ .Values.image.registry }}, tag {{ .Values.image.tag | default .Chart.AppVersion }}.
 They exist only after the maintainer publishes; otherwise build them locally and set image.registry and image.tag.
@@ -12,12 +12,18 @@ A working install needs a values file (kept by helm upgrade; other in-place edit
     # values.yaml: the smallest useful configuration. Replace the model; use your own OIDC values instead of `enabled: false` if you have an issuer.
     coordinator:
       model: "<your model name>"
+      # More coordinator variables (docs/INSTALL.md names them per feature); a chart install cannot `kubectl set env` them, upgrades revert that.
+      extraEnv: []
+      #  - { name: KUBECLAW_AGENT_RUN_API, value: "true" }
     broker:
-      # The whole catalog: the ConfigMap holds one string. The host names name the release namespace (here: kubeclaw).
+      # Lets the broker reach the model API: TCP 443 to public addresses only, as the additive NetworkPolicy `broker-egress-extra`.
+      # Without it every model call fails as 502. More rules (an in-cluster model server): broker.extraEgress.
+      publicHttpsEgress: true
+      # The whole catalog: the ConfigMap holds one string. The host names name this release's namespace ({{ .Release.Namespace }}), never another install's.
       catalogJson: |
         {
           "entries": [
-            { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+            { "id": "kubeclaw-gateway", "host": "coordinator.{{ .Release.Namespace }}.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.{{ .Release.Namespace }}.svc.cluster.local:8443/kubeclaw-gateway" } },
             { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
           ]
         }

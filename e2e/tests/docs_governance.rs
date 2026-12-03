@@ -15,7 +15,7 @@ fn project_state_has_risks_445_to_448_and_the_r2_status_row() {
     let raw = read_raw("docs/PROJECT-STATE.md");
     assert_eq!(
         highest_risk(&raw),
-        475,
+        476,
         "a new accepted risk changes the highest number: update this pin and docs_runtime_safety.rs"
     );
     assert_table_row(

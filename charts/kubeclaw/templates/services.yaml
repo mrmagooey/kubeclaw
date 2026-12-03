@@ -5,7 +5,7 @@ metadata:
   labels:
     app: broker
   name: broker
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   ports:
   - name: http
@@ -23,7 +23,7 @@ metadata:
   labels:
     app: broker-dns
   name: broker-dns
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   clusterIP: {{ .Values.network.brokerDnsIP }}
   ports:
@@ -44,7 +44,7 @@ metadata:
   labels:
     app: coordinator
   name: coordinator
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   ports:
   - name: grpc
@@ -68,7 +68,7 @@ metadata:
   labels:
     app: postgres
   name: postgres
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   ports:
   - port: 5432
@@ -82,7 +82,7 @@ metadata:
   labels:
     app: restricted-dns
   name: restricted-dns
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   clusterIP: {{ .Values.network.restrictedDnsIP }}
   ports:

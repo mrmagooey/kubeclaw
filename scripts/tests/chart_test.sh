@@ -79,7 +79,7 @@ cp -r charts/kubeclaw "$T/mut2"; echo 'kind: X' >"$T/mut2/templates/extra.yaml"
 cp -r charts/kubeclaw "$T/mut3"; echo '# hand' >>"$T/mut3/templates/bootstrap-job.yaml"
 "${GEN[@]}" --check --chart-dir "$T/mut3" >/dev/null 2>&1; check "bootstrap-job.yaml is hand-written and ignored by --check" $?
 "${GEN[@]}" --out "$T/regen" >/dev/null 2>&1
-diff -r -x bootstrap-job.yaml -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
+diff -r -x bootstrap-job.yaml -x broker-egress-extra.yaml -x NOTES.txt "$T/regen" charts/kubeclaw/templates >/dev/null; check "--out writes exactly the committed generated files" $?
 
 # ---- the committed templates ----
 grep -rn '10\.96\.\|10\.244\.\|REGISTRY/\|CHANGEME' charts/kubeclaw/templates >/dev/null; [ "$?" = 1 ]; check "no Service-CIDR, Pod-CIDR, REGISTRY or CHANGEME literal in the templates" $?
@@ -88,14 +88,16 @@ import glob, re, sys
 allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
+    r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
+    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart\" \.name\)"
     r"|\. \| quote"
-    r"|\.Release\.Namespace"
+    r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
     r") -?\}\}$"
 )
 bad = []
 for f in sorted(glob.glob("charts/kubeclaw/templates/*.yaml")):
-    if f.endswith("bootstrap-job.yaml"):
+    if f.endswith(("bootstrap-job.yaml", "broker-egress-extra.yaml")):
         continue
     for m in re.finditer(r"\{\{.*?\}\}", open(f).read()):
         if not allowed.match(m.group(0)):
@@ -104,7 +106,7 @@ print("\n".join(bad))
 PY
 ! grep -q . "$T/actions"; check "the generated templates hold only the table's actions" $?
 grep -q . "$T/actions" && sed 's/^/       /' "$T/actions"
-n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v bootstrap-job) | wc -l)"
+n="$(grep -h '^kind: ' $(ls charts/kubeclaw/templates/*.yaml | grep -v 'bootstrap-job\|broker-egress-extra') | wc -l)"
 [ "$n" = 40 ]; check "40 generated objects (the render's 41 minus the Namespace): $n" $?
 grep -q '^kind: Namespace' charts/kubeclaw/templates/*.yaml; [ "$?" = 1 ]; check "no Namespace object in the chart" $?
 head -1 charts/kubeclaw/templates/deployments.yaml | grep -q 'DO NOT EDIT'; check "generated files carry the DO NOT EDIT header" $?
@@ -165,6 +167,19 @@ else
   check "helm template (oidc values)" $?
   render storage --set postgres.storage.size=20Gi --set postgres.storage.storageClassName=fast; check "helm template (storage)" $?
   CHART_TEST_NS=other render other; check "helm template (-n other)" $?
+  CHART_TEST_NS=123 render numns --set coordinator.model=m; check "helm template (-n 123: a numeric namespace)" $?
+  render extras --set coordinator.extraEnv[0].name=KUBECLAW_AGENT_RUN_API --set-string coordinator.extraEnv[0].value=true \
+    --set broker.publicHttpsEgress=true --set coordinator.model=m; check "helm template (extraEnv, publicHttpsEgress)" $?
+  printf 'broker:\n  extraEgress:\n    - to:\n        - ipBlock: {cidr: 203.0.113.10/32}\n      ports:\n        - {protocol: TCP, port: 8443}\n' >"$T/egress.yaml"
+  render egress -f "$T/egress.yaml"; check "helm template (extraEgress only)" $?
+  # the guards: each of these must FAIL the render with its message
+  fails() { local name="$1" want="$2"; shift 2; if helm template kubeclaw "$C" -n kubeclaw "$@" >/dev/null 2>"$T/f-$name.err"; then bad "helm template must fail: $name"; else grep -q -- "$want" "$T/f-$name.err"; check "helm template fails: $name" $?; fi; }
+  fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
+  fails extraenv-model 'KUBECLAW_MODEL is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_MODEL --set coordinator.extraEnv[0].value=x
+  fails extraenv-generated 'KUBECLAW_GRPC_BIND is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_GRPC_BIND --set coordinator.extraEnv[0].value=x
+  fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
+  fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
+  fails servicecidr-empty 'network.serviceCIDR must be set' --set broker.publicHttpsEgress=true --set network.serviceCIDR=
   # a second release in one cluster: its own namespace and its own two DNS Service addresses (the chart's network.* values)
   render_tenant() { local ns="$1" a="$2" b="$3"; helm template kubeclaw "$C" -n "$ns" --set network.restrictedDnsIP="$a" --set network.brokerDnsIP="$b" \
     >"$R/$ns.yaml" 2>"$R/$ns.err"; }
@@ -369,6 +384,36 @@ check("tenant-a and tenant-b share no ClusterIP", not (set(cip(ta).values()) & s
 check("the default render's cluster-scoped names keep the kubeclaw prefix",
       cluster_names(d) == {k.replace("tenant-a-", "kubeclaw-") for k in want("tenant-a")}, str(sorted(cluster_names(d))))
 
+# a numeric namespace stays a string everywhere it is written (the generator emits `| quote`)
+nn = load("numns")
+nsl = [o["metadata"]["namespace"] for o in nn.values() if o["kind"] != "ClusterRole" and o["kind"] != "ClusterRoleBinding"]
+cenv = {e["name"]: e.get("value") for e in nn["Deployment/123/coordinator"]["spec"]["template"]["spec"]["containers"][0]["env"]}
+check("-n 123: every namespaced object and KUBECLAW_NAMESPACE carry the string 123",
+      all(n == "123" for n in nsl) and cenv["KUBECLAW_NAMESPACE"] == "123", f"{set(nsl)} {cenv.get('KUBECLAW_NAMESPACE')}")
+
+# coordinator.extraEnv and the additive broker egress policy
+ex = load("extras")
+cenv = [(e["name"], e.get("value")) for e in ex["Deployment/kubeclaw/coordinator"]["spec"]["template"]["spec"]["containers"][0]["env"]]
+check("coordinator.extraEnv lands in the coordinator env as a string value", ("KUBECLAW_AGENT_RUN_API", "true") in cenv, str(cenv))
+check("no extraEnv entry leaks into the broker", "KUBECLAW_AGENT_RUN_API" not in json.dumps(ex["Deployment/kubeclaw/broker"]))
+check("the default render has no broker-egress-extra", "NetworkPolicy/kubeclaw/broker-egress-extra" not in d)
+check("only broker-egress-extra and the model/extraEnv entries are added by those values",
+      set(ex) - set(d) == {"NetworkPolicy/kubeclaw/broker-egress-extra"} and all(ex[k] == d[k] for k in d if k != "Deployment/kubeclaw/coordinator"))
+def https_rule(r):
+    pol = r["NetworkPolicy/kubeclaw/broker-egress-extra"]["spec"]
+    return pol, [x for x in pol["egress"] if any("ipBlock" in t and t["ipBlock"]["cidr"] == "0.0.0.0/0" for t in x["to"])]
+pol, rules = https_rule(ex)
+check("broker-egress-extra selects the broker pods and is Egress-only",
+      pol["podSelector"] == {"matchLabels": {"app": "broker"}} and pol["policyTypes"] == ["Egress"], str(pol))
+want_except = ["169.254.0.0/16", "100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "10.244.0.0/16", "10.96.0.0/12"]
+check("publicHttpsEgress admits TCP 443 to 0.0.0.0/0 except the private ranges and network.* CIDRs",
+      len(rules) == 1 and rules[0]["ports"] == [{"protocol": "TCP", "port": 443}] and rules[0]["to"][0]["ipBlock"]["except"] == want_except, str(rules))
+eg = load("egress")
+check("extraEgress alone renders the policy with exactly the given rule and no 443 rule",
+      eg["NetworkPolicy/kubeclaw/broker-egress-extra"]["spec"]["egress"] == [{"to": [{"ipBlock": {"cidr": "203.0.113.10/32"}}], "ports": [{"protocol": "TCP", "port": 8443}]}],
+      str(eg.get("NetworkPolicy/kubeclaw/broker-egress-extra")))
+check("the generated broker-egress policy is untouched by those values", ex["NetworkPolicy/kubeclaw/broker-egress"] == d["NetworkPolicy/kubeclaw/broker-egress"])
+
 # the README's minimal values
 mi = load("minimal")
 cm = mi["ConfigMap/kubeclaw/broker-catalog"]["data"]["catalog.json"]
@@ -376,6 +421,9 @@ ent = [e["id"] for e in json.loads(cm)["entries"]]
 check("the minimal values file renders the catalog with the anthropic entry, the model, no OIDC and the hook",
       ent == ["kubeclaw-gateway", "anthropic"] and any(k.startswith("Job/") for k in mi)
       and "KUBECLAW_OIDC_ISSUER" not in json.dumps(mi) and "<your model name>" in json.dumps(mi["Deployment/kubeclaw/coordinator"]), str(ent))
+_, mrules = https_rule(mi)
+check("the minimal values file admits broker egress on TCP 443 with the private ranges excepted",
+      len(mrules) == 1 and mrules[0]["ports"] == [{"protocol": "TCP", "port": 443}] and mrules[0]["to"][0]["ipBlock"]["except"] == want_except, str(mrules))
 sys.exit(1 if fails else 0)
 PY
   check "helm render comparisons (see lines above)" $?

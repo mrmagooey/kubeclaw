@@ -297,7 +297,7 @@ fn project_state_has_risks_429_to_433_and_the_sdk_entry() {
             "| **SDK adoption (remediation R3b-1)** |",
             "| **Release tooling and Helm chart (remediation R3b-2)** |",
             "**`CHART_E2E_OK` on 2026-12-02**",
-            "451. **The chart is the base install of one release per cluster, and `helm upgrade` reverts in-place edits.**",
+            "451. **The chart is the base install of one release per namespace, and `helm upgrade` reverts in-place edits.**",
             "452. **The bootstrap hook has limits.**",
             "| Token minting/verification | `crates/broker/src/token.rs` (broker tokens, the `KeyRing` newtype), `crates/capability-sdk`",
         ],

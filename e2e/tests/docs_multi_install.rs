@@ -77,7 +77,7 @@ fn the_scenario_row_is_present_and_the_project_state_has_risks_462_to_468() {
             "**The namespace-prefix collision hazard.**",
             "**Tenancy exists between installs, never within one.**",
             "**A tenant overlay is a copy and the two DNS IPs are unchecked.**",
-            "**The chart is the base install of one release per cluster, and `helm upgrade` reverts in-place edits.**",
+            "**The chart is the base install of one release per namespace, and `helm upgrade` reverts in-place edits.**",
             "One release per namespace: several releases can share a cluster",
             "**Multi-tenancy: one install per tenant (scenario 8)**",
             "highest accepted risk 468 (next is 469",

@@ -32,12 +32,31 @@ coordinator:
   # The model name the coordinator sends on every turn (KUBECLAW_MODEL). Empty leaves the variable unset, and the coordinator then
   # uses a placeholder the real API rejects: a working install sets it.
   model: ""
+  # Extra environment variables of the coordinator container, a list of {name, value} (both strings). They are the chart's way to set the
+  # variables docs/INSTALL.md names for the optional features (KUBECLAW_LLM_PROVIDERS, KUBECLAW_STT_UPSTREAM, KUBECLAW_AGENT_RUN_API, ...).
+  # A variable that the chart already sets (KUBECLAW_NAMESPACE, KUBECLAW_MODEL, ...) must not be repeated here.
+  extraEnv: []
+  #  - name: KUBECLAW_AGENT_RUN_API
+  #    value: "true"
 
 broker:
   # The whole catalog.json of the broker-catalog ConfigMap as a string. Empty keeps the rendered fixture catalog (only the
   # kubeclaw-gateway entry). A working install needs the `anthropic` entry too (docs/INSTALL.md, "The anthropic catalog entry"), and
   # because the ConfigMap holds one string, this value restates the whole catalog. Host names in it must name the release namespace.
   catalogJson: ""
+  # true renders the additive NetworkPolicy `broker-egress-extra` with TCP 443 to any address outside the link-local, CGNAT and RFC 1918
+  # ranges and the network.* pod and Service CIDRs. Without it (or an extraEgress rule) the broker can reach only DNS and the coordinator,
+  # and every model call fails as `502 upstream request failed`. Never edit `broker-egress` in place: `helm upgrade` reverts that.
+  # It excludes private ranges and the network.* CIDRs only: a node or API-server address that is PUBLIC is admitted on 443, and
+  # extraEgress can only add rules, never subtract from this one (leave it false and list the rules yourself to be stricter).
+  publicHttpsEgress: false
+  # More egress rules for the broker (a list of NetworkPolicy egress rules: to and ports), rendered into the same additive policy, for
+  # example an in-cluster model server or another provider port. Applied in addition to the generated `broker-egress`.
+  extraEgress: []
+  #  - to:
+  #      - ipBlock: {cidr: 203.0.113.10/32}
+  #    ports:
+  #      - {protocol: TCP, port: 8443}
 
 # OIDC for the web channel. The defaults are the values of the e2e fixture; a real install either sets its own or turns OIDC off.
 oidc:

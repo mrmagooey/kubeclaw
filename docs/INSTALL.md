@@ -45,7 +45,7 @@ For a trial on one machine there is a one-command path: [Quick start on minikube
 step because it looks optional here.
 
 1. Have a cluster, `kubectl` with a kustomize that supports `replacements:`, and a registry ([0](#0-tooling)). Postgres: the bundled image (16), or your own 15 or newer.
-2. Build and push the two images, then set `images:` in your overlay ([1](#1-build-and-push-images-to-a-real-registry), [2](#2-set-the-image-refs)).
+2. Build and push the three images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`), then set `images:` in your overlay ([1](#1-build-and-push-images-to-a-real-registry), [2](#2-set-the-image-refs)).
 3. If the Service CIDR is not `10.96.0.0/12`, patch every pinned address in [3](#3-if-your-clusters-service-cidr-differs-from-10960012). Create the namespace ([4](#4-namespace)).
 4. Create the three Secrets: `postgres-credentials`, `broker-credentials` (with the model API key) and `broker-signing-key` ([5](#5-secrets-the-manifests-reference-but-do-not-create), [6](#6-the-brokers-signing-key)).
 5. In **your own overlay on top of `deploy/overlays/production`**, set the model (`KUBECLAW_MODEL`), your OIDC values if you use OIDC, and the catalog with the `anthropic` entry and its `broker-egress` clause ([the model](#choose-the-model-kubeclaw_model), [the `anthropic` entry](#the-anthropic-catalog-entry), [8](#8-populate-the-catalog)).
@@ -143,7 +143,12 @@ Helm release. It is generated from `deploy/overlays/production`, so it carries t
 remains the way to add the optional components. Full reference: `charts/kubeclaw/README.md`. Nothing is published yet: install from the checkout,
 and build the images yourself ([1](#1-build-and-push-images-to-a-real-registry)) until the maintainer releases them. The release script
 (`scripts/release.sh VERSION --publish`) is the maintainer's step; it needs `programme/arch-review` merged to `main` and pushed, and its remote is
-`RELEASE_REMOTE` (default `origin`).
+`RELEASE_REMOTE` (default `origin`). The images are built for one architecture, x86_64 (amd64). The chart installs no channel adapter and no
+release image set includes one: the Helm path ends at an admin account, and the first chat needs an adapter you build or deploy yourself
+([12](#12-register-manifests-and-mint-credentials), [Deploying an out-of-tree adapter](#deploying-an-out-of-tree-adapter)); only the
+minikube quick start builds one. A live turn through the chart is not tested: `scripts/chart/e2e-install.sh` stops at the admin login and
+`helm upgrade` (that needs an in-cluster model fake reachable through broker egress that excludes private ranges), so the model-egress
+setting below has a render assertion only.
 
 **Prerequisites.**
 
@@ -164,8 +169,14 @@ and build the images yourself ([1](#1-build-and-push-images-to-a-real-registry))
 # values.yaml: replace the model; use your own OIDC values instead of `enabled: false` if you have an issuer.
 coordinator:
   model: "<your model name>"
+  # More coordinator variables (the per-feature steps below name them); a `kubectl set env` is reverted by `helm upgrade`.
+  extraEnv: []
+  #  - { name: KUBECLAW_AGENT_RUN_API, value: "true" }
 broker:
-  # The whole catalog; the host names name the release namespace (here: kubeclaw).
+  # Lets the broker reach the model API: TCP 443 to public addresses only, as the additive NetworkPolicy `broker-egress-extra`.
+  # Without it every model call fails as `502 upstream request failed`. More rules (an in-cluster model server): broker.extraEgress.
+  publicHttpsEgress: true
+  # The whole catalog; the host names name the release namespace (here: kubeclaw; use YOURS: the coordinator refuses to start otherwise).
   catalogJson: |
     {
       "entries": [
@@ -182,7 +193,10 @@ bootstrap:
 ```bash
 kubectl create namespace kubeclaw
 # create postgres-credentials, broker-credentials and broker-signing-key in it (steps 5 and 6)
-kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-literal=password="$(openssl rand -base64 24)"
+# the password never appears in an argument list: write it to a 0600 file and create the Secret from the file
+(umask 077; openssl rand -base64 24 | tr -d '\n' >/tmp/kubeclaw-admin-password)
+kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-file=password=/tmp/kubeclaw-admin-password
+shred -u /tmp/kubeclaw-admin-password   # note the password first: it is your admin login
 helm install kubeclaw charts/kubeclaw -n kubeclaw --wait -f values.yaml
 ```
 
@@ -194,8 +208,16 @@ arguments). It is opt-in: with the value empty there is no hook and no default a
 rotates the password. The hook re-runs on every `helm upgrade` while `bootstrap.adminPasswordSecret` is set, so either keep the Secret for the life of the release, or delete it AND unset `bootstrap.adminPasswordSecret` in the same upgrade; otherwise the hook pod waits for the missing Secret until `activeDeadlineSeconds` and the upgrade fails. Registering a channel and minting its credential stay the
 operator's CLI steps ([12](#12-register-manifests-and-mint-credentials)).
 
+**Model egress, extra variables and what to put where.** The generated `broker-egress` policy admits only DNS and the coordinator. Never edit it
+(`helm upgrade` reverts that). `broker.publicHttpsEgress: true` renders a separate, additive policy `broker-egress-extra` (NetworkPolicies are
+unioned): TCP 443 to any address except the link-local, CGNAT and RFC 1918 ranges and the `network.*` Pod and Service CIDRs. `broker.extraEgress`
+takes more NetworkPolicy egress rules (`to` and `ports`) into the same policy, for example an in-cluster model server. `coordinator.extraEnv`
+(a list of `name` and string `value`) adds environment variables to the coordinator container, so the optional features of this guide that name a
+variable ([several providers](#multiple-providers-routing-and-fallback), [voice](#voice-and-audio), [the agent runs API](#the-agent-runs-api))
+can be set on a chart install. A name the chart already sets on the coordinator (`KUBECLAW_NAMESPACE`, `KUBECLAW_MODEL`, the OIDC ones and every other variable of the generated Deployment) makes the render fail. `publicHttpsEgress` excludes private ranges and the `network.*` CIDRs only: a node or API-server address that is public is admitted on 443, and `broker.extraEgress` can only add rules, never subtract from it (to be stricter, leave `publicHttpsEgress` false and list the destinations in `extraEgress`); `extraEgress` must be a list.
+
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
-(`coordinator.model`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
 are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
 leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
 ([Uninstall](#uninstall)).
@@ -568,7 +590,7 @@ For the Anthropic API add this entry to the `entries` array of the `broker-catal
   `credential_ref.name` must be `broker-credentials` with the default `file` backend.
 - **The network clause.** Add a `to:` clause to `broker-egress` for the addresses `api.anthropic.com` resolves to, port 443 (section 8 step 2: the
   catalog and the policy compose by intersection; without the clause the call fails as `502 upstream request failed`).
-  `broker-dns` resolves the name for the broker (section 9).
+  `broker-dns` resolves the name for the broker (section 9). **On a Helm install** do not edit `broker-egress` (`helm upgrade` reverts it): set `broker.publicHttpsEgress: true` (the additive `broker-egress-extra` policy: 443 to public addresses) in your values file.
 - **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap (above), then
   restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same. The entry is one provider among possibly several: [Multiple providers, routing and fallback](#multiple-providers-routing-and-fallback) adds others.
 
@@ -632,11 +654,14 @@ how. The bare string `"header"` stamps `Authorization: Bearer <secret>` (what Op
 
 ```json
 { "id": "vllm", "host": "vllm.models.svc.cluster.local", "port": 8000, "scheme": "http",
-  "position": "header", "base_url_envs": {} }
+  "position": "header", "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "vllm-api-key" } }
 ```
 
-The third is an in-cluster server with no key (omit `credential_ref`; add one if the server checks a Bearer token). Put the entries in the same
-`catalog.json` string as `anthropic` (the ConfigMap holds one string) and restart the broker.
+The third is an in-cluster server. Even when the server checks no key, give it a `credential_ref` and store any value (a dummy such as `unused`) under that key in `broker-credentials`: the entry is then token-gated, so only a call that
+carries a capability or workload token naming `vllm` is forwarded, and it is grant-checked, recorded in the usage ledger and subject to budgets; the server ignores the header the broker stamps. **An entry with no `credential_ref` is a true passthrough:** the broker
+forwards any path to it and needs no token, so every pod that can reach the broker can call that upstream with no grant check, no ledger row and no budget (the "bypasses accounting" registration warning never fires for it either). Do that only for an
+upstream you mean to leave open to the whole namespace. Put the entries in the same `catalog.json` string as `anthropic` (the ConfigMap holds one string) and restart the broker.
 
 - **A new upstream needs its own egress clause.** Like `anthropic`, each entry needs a `to:` clause in `broker-egress` for the addresses its host
   resolves to and its port (an in-cluster server: a `podSelector` or the namespace template in `deploy/reference/broker-egress-to-capability-namespace.yaml`).
@@ -647,12 +672,12 @@ The third is an in-cluster server with no key (omit `credential_ref`; add one if
 **2. `KUBECLAW_LLM_PROVIDERS`: the providers.** `;`-separated entries `name=kind:catalog_entry[:token...]`. `name` is `[a-z0-9][a-z0-9_-]{0,31}`;
 `kind` is `anthropic` or `openai_chat`; `catalog_entry` is the broker entry id (also the credential id the call's token names). After the entry come
 tokens in any order: at most one path (starts with `/`; defaults `/v1/messages` for `anthropic`, `/v1/chat/completions` for `openai_chat`; it may carry
-a query, and may not contain whitespace, `;` or `#`), and each option at most once: `noimages` (images are refused for this provider) and
+a query, and may not contain whitespace, `;`, `#`, `%` or `\`, nor an empty, `.` or `..` segment, so an Azure deployment name that needs percent-encoding is refused at startup), and each option at most once: `noimages` (images are refused for this provider) and
 `max_completion_tokens` (`openai_chat` only: the output limit is sent as `max_completion_tokens` instead of `max_tokens`, which newer OpenAI models
 require). Unset or empty means the built-in `anthropic=anthropic:anthropic` only; an explicit entry named `anthropic` replaces it. A repeated name, an
 unknown kind or option, an option on the wrong kind, a path not starting with `/` or an empty segment stops startup, naming the variable and the entry.
 
-**3. `KUBECLAW_MODEL_ROUTES`: the routes.** `;`-separated `model=provider`. Matching is by the exact model id; a model with no route goes to the provider
+**3. `KUBECLAW_MODEL_ROUTES`: the routes.** `;`-separated `model=provider`. A model id is one token without whitespace or control characters and without `=`, `;` or `,` (the same charset as a fallback name, so a routed model can also be a fallback). Matching is by the exact model id; a model with no route goes to the provider
 named `anthropic`. A route naming an undefined provider, a repeated model or an empty entry stops startup. Unset or empty means no routes.
 
 ```
@@ -663,6 +688,30 @@ KUBECLAW_MODEL_ROUTES="<an OpenAI model id>=openai;<the Azure deployment's model
 
 The request URL for `local` is `<broker>/vllm/v1/chat/completions`. `KUBECLAW_MODEL` itself can be a routed model; then the default turn model goes
 to that provider. Both variables are in the environment reference.
+
+**Where the variables go.** The three variables are coordinator environment (and, on a Helm install, a chart value), and each new upstream needs its broker egress:
+
+```yaml
+# kustomize: in your overlay's kustomization.yaml (env entries merge by name)
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [
+        {name: KUBECLAW_LLM_PROVIDERS, value: "openai=openai_chat:openai:max_completion_tokens"},
+        {name: KUBECLAW_MODEL_ROUTES, value: "<an OpenAI model id>=openai"}]}]}}}
+# Helm: the same variables as chart values; broker.publicHttpsEgress already admits a public provider on 443,
+# an in-cluster server needs a rule of its own in broker.extraEgress
+# coordinator:
+#   extraEnv:
+#     - { name: KUBECLAW_LLM_PROVIDERS, value: "openai=openai_chat:openai:max_completion_tokens" }
+#     - { name: KUBECLAW_MODEL_ROUTES, value: "<an OpenAI model id>=openai" }
+# broker:
+#   extraEgress:
+#     - to: [{ podSelector: { matchLabels: { app: vllm } } }]
+#       ports: [{ protocol: TCP, port: 8000 }]
+```
 
 **4. `KUBECLAW_MODEL_FALLBACKS`: the fallbacks.** `;`-separated `model=fallback1,fallback2`: when a call to `model` fails in an eligible way, the next
 model in the chain answers instead. A chain has 1 to 3 targets; a model may not name itself or repeat a target; a repeated primary or an empty element
@@ -680,6 +729,8 @@ KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
   transport failure. A 400, 401, 403, 404, 422 or any other 4xx is final, and so is an error that is not one of those: a token that could not be minted,
   a request the adapter could not map, a malformed chunk. The Anthropic provider retries only 429, 503 and 529, so a 500 or 502 from it hops after one
   attempt.
+- **Dead keys do not fail over.** A 401 or 403 (an expired or revoked provider key) and a 400 such as Anthropic's "credit balance is too low" are final: the call fails
+  and the fallback is not tried, so a fallback chain does not protect against a bad or exhausted key; watch `kubeclaw_llm_requests_total` for the error status.
 - **Never mid-stream.** A failure after the first stream event, an SSE `error` event, or a stream that ends with no event at all is not retried or
   failed over, because a second answer would duplicate text or tool calls: the turn ends or errors as it does without fallback (risk 460).
 - **Thinking is stripped on a hop.** A hop drops the thinking budget and every stored `thinking` and `redacted_thinking` block from the request
@@ -2205,7 +2256,9 @@ key, every Secret and secret backend, the catalog and egress, the admin account 
 creates. Each install has its own coordinator URL, its own OIDC client (or none) and its own `kubeclaw-admin` login. A token minted by one install is refused by every other.
 
 **What is shared:** the nodes, the CNI (Cilium), kube-dns, the API server, the image registry and the cluster admins; the capability namespaces if you reuse one (below); and the
-secret namespaces if you point two installs at the same ones (do not). Installs isolate data and credentials, not infrastructure: a node compromise, a CNI fault, an overloaded
+secret namespaces if you point two installs at the same ones (do not). **Each install's DNS ClusterRoles read every pod, Service, endpoint and namespace in the cluster** (`list` and `watch`, cluster-wide: the resolvers serve the whole `cluster.local` zone), and
+whoever can run a pod as the `restricted-dns` or `broker-dns` ServiceAccount of one install can read the pod specs, Service names and topology of every other install (writes are blocked, reads are not; risk 476). For mutually untrusted tenants use
+[single-namespace mode](#single-namespace-mode) per install, which removes all five cluster-scoped objects; the chart has no switch for it. Installs isolate data and credentials, not infrastructure: a node compromise, a CNI fault, an overloaded
 kube-dns or a cluster admin crosses every install (risk 463).
 
 **The names.** Five objects are cluster-scoped: the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns`, and the ClusterRoleBindings of the same two names and
@@ -2228,10 +2281,23 @@ install in `acme`, risk 466). The two DNS ClusterIPs are pinned per install and 
    local-config object, never rendered). Both must lie inside the cluster's Service CIDR (step 3), be free, and differ from every other install's. List the taken addresses first:
    `kubectl get svc -A -o jsonpath='{..clusterIP}'`. A Service's `clusterIP` cannot change on a live Service. Nothing checks the two addresses (risk 468): a taken address makes the Service fail to create.
 3. **Patch the catalog.** The broker catalog ConfigMap embeds the namespace in JSON strings (`.kubeclaw.svc.` in the `kubeclaw-gateway` entry and the other namespace-bearing hosts), which a replacement cannot reach: patch it
-   in the copy, as step 8 says, and `grep kubeclaw.svc` the render for leftovers.
-4. **Components** that read the Namespace name (`single-namespace`, `secret-backend-kubernetes`) are included from a thin layer above the copy, never inside it. The components `metrics`, `warm-sandboxes`, `managed-volumes`, `service-policy`, `dynamic-egress`,
-   `tunnel-egress` and `postgres-backup` need nothing else.
-5. **Secrets, signing key and apply:** steps 5 and 6 in the namespace `tenant-a`, then `kubectl apply -k deploy/overlays/tenant-a` and steps 10 to 13 with `-n tenant-a`. The overlay is a copy: it does not follow later changes to the production overlay, so diff it
+   in the copy, as step 8 says, and `grep kubeclaw.svc` the render for leftovers. A leftover is not silent: **the coordinator refuses to start** when the `kubeclaw-gateway` entry's `host` or a `base_url_envs` value names `<service>.<namespace>.svc` (or `.svc.cluster.local`)
+   with a namespace other than its own `KUBECLAW_NAMESPACE` (compared ignoring case; `<service>.<namespace>.svc.cluster` counts too; a custom cluster domain and the bare `<service>.<namespace>` form are not checked); set `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST=true` only when pointing one install at another's gateway is intended.
+4. **Components** that read the Namespace name (`single-namespace`, `secret-backend-kubernetes`) are included from a thin layer directory above the copy, never inside it, and **the layer sets `namespace: tenant-a` itself**:
+   a component's objects (the `broker` ServiceAccount and the two API-server egress policies of `secret-backend-kubernetes`) take the namespace of the kustomization that includes them, and without one they would be applied to whatever namespace
+   `kubectl` defaults to. The layer, here `deploy/overlays/tenant-a-layer/kustomization.yaml` (the render test builds exactly this shape):
+
+   ```yaml
+   namespace: tenant-a
+   resources:
+     - ../tenant-a
+   components:
+     - ../../components/secret-backend-kubernetes
+   ```
+
+   The components `metrics`, `warm-sandboxes`, `managed-volumes`, `service-policy`, `dynamic-egress`, `tunnel-egress` and `postgres-backup` need nothing else.
+5. **Secrets, signing key and apply:** steps 5 and 6 in the namespace `tenant-a`, then apply **the directory you built last**: `kubectl apply -k deploy/overlays/tenant-a` when you use no layer, or
+   `kubectl apply -k deploy/overlays/tenant-a-layer` when step 4 gave you one (applying the copy alone leaves out the layer's components). Then steps 10 to 13 with `-n tenant-a`. The overlay is a copy: it does not follow later changes to the production overlay, so diff it
    after an upgrade (risk 468).
 
 ### With Helm
@@ -2243,17 +2309,19 @@ helm install tenant-b charts/kubeclaw -n tenant-b --create-namespace \
   --set network.restrictedDnsIP=10.96.0.163 --set network.brokerDnsIP=10.96.0.164 ...
 ```
 
-One release per namespace; the release namespace names the three cluster-scoped objects. The other values (images, CIDRs, catalog, OIDC) are per release. The chart has no secret namespaces: use kustomize for the `kubernetes` backend.
+One release per namespace; the release namespace names the three cluster-scoped objects. The other values (images, CIDRs, catalog, OIDC) are per release, and each release's catalog must name its OWN namespace in the `kubeclaw-gateway` host and `ANTHROPIC_BASE_URL`
+(the chart README and the install notes print the example with your release namespace). The chart has no secret namespaces: use kustomize for the `kubernetes` backend. The manual two-install e2e (`scripts/chart/e2e-multi-install.sh`) covers this Helm path only.
 
 ### Network isolation
 
 Two policies keep an install's pods from reaching another install's. `broker-ingress` admits port 8443 only from pods of its own namespace and from pods that carry the label `kubeclaw.io/role: capability` in a namespace labelled
-`kubeclaw.io/capability-namespace=true` (and port 8444 only from the coordinator). `restricted-dns-ingress` admits port 53 only from the install's own namespace. Postgres was already limited to the coordinator and the broker.
+`kubeclaw.io/capability-namespace=true` (and port 8444 only from the coordinator). `restricted-dns-ingress` admits port 53 only from the install's own namespace. Postgres was already limited to the coordinator and the pods labelled `kubeclaw.io/postgres-client`.
 With two installs, a pod of `tenant-a` cannot reach `tenant-b`'s broker (8443), `postgres` (5432) or `restricted-dns` (53), and still reaches its own broker. **This needs a CNI that enforces NetworkPolicy**
 (Cilium in the e2e and in the shipped `CiliumNetworkPolicy` objects); on a CNI that does not, installs are separated by authentication only (risk 465).
 
 **The capability-namespace label is not per install.** A namespace labelled `kubeclaw.io/capability-namespace=true` is reachable by every install's coordinator egress and may call every install's broker ingress. Authentication still
-applies (capability identity tokens), but the network boundary is shared: use one labelled namespace per install (risk 462). A capability pod in another namespace needs the label on its namespace and `kubeclaw.io/role: capability`
+applies (capability identity tokens), but the network boundary is shared: use one labelled namespace per install (risk 462). The same holds for the metrics opt-in: a namespace and pod carrying `kubeclaw.io/metrics-scraper` can scrape every install's
+coordinator and broker metrics, and the workload-identity exchange reviews every token with the fixed audience `kubeclaw` (not configurable), so a capability's projected token is valid at any install that registered the same namespace and ServiceAccount (risk 462). A capability pod in another namespace needs the label on its namespace and `kubeclaw.io/role: capability`
 on the pod, or the broker no longer admits it. A pod in another namespace that used `restricted-dns` as its resolver (`dnsPolicy: None`) stops resolving: give it its own resolver or move it into the install's namespace.
 
 ### Single-namespace mode, secret namespaces and the deployer, per install
@@ -2264,7 +2332,7 @@ on the pod, or the broker no longer admits it. A pod in another namespace that u
   `KUBECLAW_SECRETS_NAMESPACE` and `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE` to match (included inside the kustomization that sets `namespace:`, it leaves the defaults `kubeclaw-secrets` and `kubeclaw-secrets-external`).
   `deploy/reference/admin-bootstrap.sh --secret-namespaces <dir>` applies the copied directory. The chart has none.
 - **The least-privilege deployer** is per install: copy `deploy/reference/deployer`, set `data.namespace` in `install-namespace.yaml`, edit the two `subjects:` and `kubectl apply -k` it. The ClusterRole and ClusterRoleBinding become
-  `<namespace>-deployer`, and the Role and RoleBinding land in the install's namespace. The deployer of one install cannot act in another.
+  `<namespace>-deployer`, and the Role and RoleBinding land in the install's namespace. The deployer of one install cannot write in another, but it can still read cluster-wide pod and Service metadata through that install's DNS ServiceAccounts unless the install runs in single-namespace mode (risk 476).
 - **OIDC and the CLI** are per install: each has its own issuer client and callback, and `kubeclaw-admin` talks to one coordinator URL at a time.
 
 ### Sizing
@@ -3302,6 +3370,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must be an `http`/`https` URL whose path ends in `/anthropic` (one trailing slash is trimmed; a query or fragment is refused). | all |
 | `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. See "Job runner modes". | all |
 | `KUBECLAW_NAMESPACE` | **required** with `kubernetes`; optional with `none` | The namespace the coordinator runs in and spawns tool Jobs into. | kubernetes |
+| `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST` | unset | `true` (exact) lets the `kubeclaw-gateway` catalog entry name a namespace other than `KUBECLAW_NAMESPACE` in its `host` or `base_url_envs` (`<service>.<namespace>.svc[.cluster.local]`). Without it the coordinator refuses to start, so a catalog copied from another install cannot point this install's workloads at that install's broker. | kubernetes |
 | `KUBECLAW_RESTRICTED_DNS_IP` | **required** with `kubernetes`; optional with `none` | ClusterIP of the restricted-DNS Service, pinned into every tool Job's `dnsConfig` (section 3). | kubernetes |
 | `KUBECLAW_WORKSPACE_INIT_IMAGE` | **required** with `kubernetes`; optional with `none` | The coordinator's own image reference, run as the init container that stages attachments for `needs_workspace` tools. | kubernetes |
 | `KUBECLAW_GRPC_BIND` | `0.0.0.0:9000` | Socket address of the channel gRPC service. | all |
@@ -4358,6 +4427,24 @@ Voice notes in, spoken replies out. Design: `docs/specs/2026-12-03-v2-voice.md`.
   "position": "header", "base_url_envs": {} }
 ```
 
+**Where the variables and the egress go.** The five variables are coordinator environment, and the broker needs egress to the audio host (an OpenAI upstream is public HTTPS on 443; a self-hosted server needs a rule for its address and port):
+
+```yaml
+# kustomize: your overlay's kustomization.yaml patches the coordinator env, and the egress is a policy of yours or a clause in broker-egress
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [
+        {name: KUBECLAW_STT_UPSTREAM, value: openai-audio}, {name: KUBECLAW_TTS_UPSTREAM, value: openai-audio}]}]}}}
+# Helm: coordinator.extraEnv carries the variables; broker.publicHttpsEgress: true admits api.openai.com, broker.extraEgress a self-hosted server
+# coordinator:
+#   extraEnv:
+#     - { name: KUBECLAW_STT_UPSTREAM, value: openai-audio }
+#     - { name: KUBECLAW_TTS_UPSTREAM, value: openai-audio }
+```
+
 ```
 # OpenAI for both directions, or two different entries
 KUBECLAW_STT_UPSTREAM=openai-audio
@@ -4904,7 +4991,8 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 Spec: `docs/specs/2026-12-02-v2-agent-run-api.md`; routes: `docs/ADMIN-API.md`, "Agent runs API". A user (not a capability, not the model) starts a background run of an agent profile and follows it to its result: `POST /v1/agent-runs` on the admin listener, with the user's session token or one of their API keys. Runs are asynchronous, the user sees only their own, and nothing is pushed: the caller polls (`GET /v1/agent-runs/<id>?wait=<seconds>` long-polls up to 25 seconds). The commands are the `kubeclaw-admin run` paths listed under "Agent runs API commands" above. A capability that needs a synchronous in-turn run uses the gateway route of the same path instead (capability author guide 5q); the two are different routes on different listeners.
 
-**Enable it.** Set `KUBECLAW_AGENT_RUN_API=true` on the coordinator (read once at startup, default `false`: the routes answer `404 agent_run_api_disabled`). At startup the coordinator creates the channel type `api` and the system channel instance `kubeclaw-api` if they are missing; an error there stops the start. Both names are reserved (`409 reserved_channel` for every attempt to write them by hand, except editing the existing instance with `"type": "api"`), and no credential or channel token can ever be issued for them: no adapter can attach to `kubeclaw-api`. The instance carries the anchor rows of every API run and is where the operator's levers sit.
+**Enable it.** Set `KUBECLAW_AGENT_RUN_API=true` on the coordinator: in a kustomize overlay a `patches:` entry that sets the env entry on the `coordinator` Deployment (the shape under "Where the variables go" in "Multiple providers, routing and fallback"), on a Helm install the chart value
+`coordinator.extraEnv: [{ name: KUBECLAW_AGENT_RUN_API, value: "true" }]` (a `kubectl set env` is reverted by the next `helm upgrade`, and the API then silently answers 404 again). It is read once at startup and defaults to `false` (the routes answer `404 agent_run_api_disabled`). At startup the coordinator creates the channel type `api` and the system channel instance `kubeclaw-api` if they are missing; an error there stops the start. Both names are reserved (`409 reserved_channel` for every attempt to write them by hand, except editing the existing instance with `"type": "api"`), and no credential or channel token can ever be issued for them: no adapter can attach to `kubeclaw-api`. The instance carries the anchor rows of every API run and is where the operator's levers sit.
 
 **Reaching it.** The routes live on the admin listener (9002), which admits only same-namespace pods labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS"): an in-cluster client carries that label. A client outside the cluster is served by a reverse proxy or Ingress that forwards only `/v1/agent-runs*` and `/v1/approvals*` and terminates listener TLS ("Network exposure and listener TLS"). **Never expose 9002 wholesale: it also serves `/authenticate` and `/admin/*`.** The API shares that listener by design (a separate listener is not built), so a filtering proxy is the operator's to build (risk 446 in `docs/PROJECT-STATE.md`).
 
