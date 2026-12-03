@@ -257,9 +257,11 @@ content-type: application/json
 - Everything else (`tools`, `tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`, `web_search_options`,
   `service_tier`, `store`, `user`, ...) passes through to the upstream untouched and is priced and judged there.
 - **Streaming.** `"stream": true` streams the upstream's SSE back unchanged (the in-flight permit is held until the stream
-  ends or you disconnect). The gateway does not rewrite your body: ask for usage yourself with
-  `"stream_options": {"include_usage": true}` (the final chunk then carries `usage` and an empty `choices`; the stream ends
-  with `data: [DONE]`). Usage is logged by the gateway only when the upstream sent it; nothing is metered from it.
+  ends or you disconnect). The gateway always asks the upstream for usage on a streamed call (it sets
+  `stream_options.include_usage = true`, keeping your other `stream_options`), and the usage it reads is what the usage ledger and budgets
+  count, so a streamed call is metered whether or not you ask. The final chunk (`usage` with an empty `choices`) reaches you only when you
+  ask for it yourself with `"stream_options": {"include_usage": true}`; otherwise the gateway removes it from your stream. The stream ends
+  with `data: [DONE]`. An upstream that sends no usage leaves the call unmeasured (no ledger row, no budget spend).
 
   ```python
   stream = client.chat.completions.create(

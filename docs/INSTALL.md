@@ -3951,12 +3951,14 @@ Limits to plan around:
 
 - **Overshoot.** There are no reservations: a budget can be exceeded by at most one model call per concurrent in-flight model call (turns, subagent runs and gateway requests running at the same moment).
 - **Fail open.** If the budget read itself fails, the call goes ahead (turns and gateway alike), with a log line and `kubeclaw_budget_check_failures_total`; a database outage cannot turn into refused calls here.
-- **Invisible spend.** Calls without a usage block are not recorded, and an unpriced model's cost is not counted by a cost budget. A tool or capability that
+- **Invisible spend.** Calls without a usage block are not recorded, and an unpriced model's cost is not counted by a cost budget. Transcription and speech spend is not in the ledger either: see the "Voice and audio" chapter (risk 469). A tool or capability that
   declares the coordinator's own model credential (the `anthropic` catalog entry, or the upstream entry of a configured gateway embeddings or chat
   operation) can call that provider through the broker with the operator's key: those calls are not in the ledger and no budget refuses them. Registering such a
-  tool or capability returns a `warnings` entry (`credential anthropic is the coordinator's model credential: calls made through it bypass usage accounting and
+  tool, capability or sandbox returns a `warnings` entry (`credential anthropic is the coordinator's model credential: calls made through it bypass usage accounting and
   budgets; use uses.llm and the workload gateway instead`) and logs an INFO line; it is never refused (risk 441). A capability's own provider entries and users' own
   credentials are outside the ledger too. A turn compaction that is cancelled or past its deadline mid-stream now records what was measured, or counts as unmeasured.
+- **No per-member default.** A group budget is one total shared by the group's current members (one heavy user can exhaust it for the rest); there is no "each member gets N" budget, so a per-user limit is set on each user.
+- **Streamed chat usage.** The gateway sets `stream_options.include_usage` itself on a streamed `/v1/chat/completions` call and hides the usage chunk from callers that did not ask for it; an upstream that rejects `stream_options` answers those calls 400, and a client that disconnects before the final usage event is under-recorded.
 - **No self-service.** A user cannot read their own spend yet; the refusal text names the subject and when it resets.
 
 ### Unpriced models
@@ -4001,7 +4003,7 @@ kubeclaw-admin usage budget remove --user alice --metric tokens --period day
 ```
 
 `--max` is the budget's ceiling (the global `--limit` is the row cap of list commands, so the budget's limit has its own name here): a positive integer for `tokens` and a USD decimal with at most 6 fraction digits for `cost-usd`.
-`list`, `show` and `report` print tables by default and the server's JSON with `--json`. A new, lowered or removed budget applies from the next model call; removing a budget keeps the recorded usage.
+`list`, `show` and `report` print tables by default and the server's JSON with `--json`. A new, lowered or removed budget applies from the next model call; removing a budget keeps the recorded usage. Budget changes are logged by the coordinator (an `admin usage budget set` or `removed` line naming the admin), not written to the audit log, the same as quota changes; keep the coordinator logs if you need to answer who changed a budget.
 
 ### Upgrading to data governance (migration 0094)
 

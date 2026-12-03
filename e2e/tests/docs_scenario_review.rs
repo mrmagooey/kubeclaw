@@ -165,3 +165,52 @@ fn install_documents_the_head_timeout_the_cooldown_and_the_hop_mapping() {
         ],
     );
 }
+
+/// SR4 (S2): gateway chat metering, the reworded risks 165/407/409/441, the budget docs and the audio pointer.
+#[test]
+fn gateway_chat_metering_and_the_usage_docs_say_what_the_code_does() {
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &state,
+        &[
+            "the gateway sets `stream_options.include_usage = true` in the forwarded body itself",
+            "the trailing usage-only chunk removed from the stream it receives",
+            "an upstream that rejects `stream_options` answers that call 400",
+            "A client that disconnects before the final usage event is still under-recorded",
+            "there is no per-member default budget",
+            "Registration of a tool, capability or sandbox",
+        ],
+    );
+    assert!(
+        !state.contains("Usage never meters anything"),
+        "risk 165 no longer says usage meters nothing"
+    );
+    let guide = read_norm("docs/capability-author-guide.md");
+    assert_mentions(
+        "docs/capability-author-guide.md",
+        &guide,
+        &[
+            "a streamed call is metered whether or not you ask",
+            "the gateway removes it from your stream",
+        ],
+    );
+    assert!(!guide.contains("nothing is metered from it"));
+    let install = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &install,
+        &[
+            "see the \"Voice and audio\" chapter (risk 469)",
+            "Budget changes are logged by the coordinator",
+            "not written to the audit log, the same as quota changes",
+            "**No per-member default.**",
+            "Registering such a tool, capability or sandbox returns",
+        ],
+    );
+    assert_mentions(
+        "docs/scenario-gaps.md",
+        &read_norm("docs/scenario-gaps.md"),
+        &["(risk 469, INSTALL \"Voice and audio\")"],
+    );
+}
