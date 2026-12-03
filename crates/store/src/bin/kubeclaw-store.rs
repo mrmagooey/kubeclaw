@@ -115,7 +115,13 @@ async fn run() -> anyhow::Result<()> {
                 Ok(principal) => println!("admin user seeded: {}", principal.0),
                 Err(e) if if_missing && e.is::<kubeclaw_store::AdminAlreadyExists>() => {
                     // a same-named user that is not an admin must not read as "the admin exists"
-                    kubeclaw_store::verify_existing_admin(&pool, &admin_username).await?;
+                    let admin =
+                        kubeclaw_store::verify_existing_admin(&pool, &admin_username).await?;
+                    if !admin.has_password {
+                        eprintln!(
+                            "warning: admin user '{admin_username}' has no local password; it can only sign in through another identity"
+                        );
+                    }
                     println!("admin user '{admin_username}' already exists; not changed");
                 }
                 Err(e) => return Err(e),

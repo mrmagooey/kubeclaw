@@ -691,6 +691,24 @@ async fn seed_if_missing_fails_when_the_existing_user_is_not_an_admin() {
     let again = seed("root");
     assert!(again.status.success(), "an existing admin is not an error");
     assert!(String::from_utf8_lossy(&again.stdout).contains("already exists"));
+
+    // a disabled admin is not a working admin
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'root'"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let disabled = seed("root");
+    assert!(!disabled.status.success(), "a disabled admin must fail");
+    assert!(String::from_utf8_lossy(&disabled.stderr).contains("is disabled"));
+
+    // an enabled admin without a local password still passes, with a warning
+    sqlx::query(r#"UPDATE "user" SET status = 'active', password_hash = NULL WHERE username = 'root'"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let nopw = seed("root");
+    assert!(nopw.status.success());
+    assert!(String::from_utf8_lossy(&nopw.stderr).contains("has no local password"));
 }
 
 #[test]

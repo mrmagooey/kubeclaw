@@ -16,43 +16,61 @@ impl std::fmt::Display for AdminAlreadyExists {
 
 impl std::error::Error for AdminAlreadyExists {}
 
-/// `seed --if-missing` found `username` already taken by a user that does NOT hold the admin
-/// grant, so "already exists" would report an admin account that does not exist.
+/// `seed --if-missing` found `username` already taken by a user that is not a working admin: it is disabled, or it does not hold
+/// the admin grant through a DIRECT role binding (a group binding is not looked at: `admin` on `admin:*` can never be granted to a
+/// group, so a group cannot make an admin). "Already exists" would otherwise report an admin account that cannot administer.
 #[derive(Debug)]
-pub struct ExistingUserNotAdmin(pub String);
+pub struct ExistingUserNotAdmin(pub String, pub &'static str);
 
 impl std::fmt::Display for ExistingUserNotAdmin {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "user '{}' already exists but does not hold the admin role (admin on admin:*); \
-             choose another admin username or grant the role to that user",
-            self.0
+            "user '{}' already exists but {}; choose another admin username, or enable the user / bind the admin role to it directly (a group binding does not count)",
+            self.0, self.1
         )
     }
 }
 
 impl std::error::Error for ExistingUserNotAdmin {}
 
-/// Checks that the existing user `username` holds the grant `seed_admin` gives (`admin` on
-/// `admin:*`, through a role bound to the user). Used by `seed --if-missing` before it treats
-/// [`AdminAlreadyExists`] as success.
-pub async fn verify_existing_admin(pool: &PgPool, username: &str) -> anyhow::Result<()> {
-    let grants: i64 = sqlx::query_scalar(
+/// What [`verify_existing_admin`] found about an acceptable existing admin.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExistingAdmin {
+    /// False when the user has no local password hash (it can only sign in through another identity).
+    pub has_password: bool,
+}
+
+/// Checks that the existing user `username` is `active` and holds the grant `seed_admin` gives (`admin` on `admin:*`, through a
+/// role bound DIRECTLY to the user). Used by `seed --if-missing` before it treats [`AdminAlreadyExists`] as success.
+pub async fn verify_existing_admin(pool: &PgPool, username: &str) -> anyhow::Result<ExistingAdmin> {
+    let row: Option<(String, bool, i64)> = sqlx::query_as(
         r#"
-        SELECT count(*) FROM "user" u
-        JOIN role_binding rb ON rb.subject_kind = 'user' AND rb.subject_id = u.id::text
-        JOIN role_permission rp ON rp.role_id = rb.role_id
-        WHERE u.username = $1 AND rp.verb = 'admin' AND rp.resource = 'admin:*'
+        SELECT u.status, u.password_hash IS NOT NULL,
+               (SELECT count(*) FROM role_binding rb
+                  JOIN role_permission rp ON rp.role_id = rb.role_id
+                 WHERE rb.subject_kind = 'user' AND rb.subject_id = u.id::text
+                   AND rp.verb = 'admin' AND rp.resource = 'admin:*')
+        FROM "user" u WHERE u.username = $1
         "#,
     )
     .bind(username)
-    .fetch_one(pool)
+    .fetch_optional(pool)
     .await?;
-    if grants == 0 {
-        return Err(ExistingUserNotAdmin(username.to_string()).into());
+    let Some((status, has_password, grants)) = row else {
+        return Err(ExistingUserNotAdmin(username.to_string(), "has vanished").into());
+    };
+    if status != "active" {
+        return Err(ExistingUserNotAdmin(username.to_string(), "is disabled").into());
     }
-    Ok(())
+    if grants == 0 {
+        return Err(ExistingUserNotAdmin(
+            username.to_string(),
+            "does not hold the admin role (admin on admin:*) through a direct binding",
+        )
+        .into());
+    }
+    Ok(ExistingAdmin { has_password })
 }
 
 /// Creates the local admin account: a `user` row with an argon2 password
