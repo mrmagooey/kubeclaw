@@ -1510,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("476. **")),
-        "unexpected risk 476: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs)"
+        !doc.lines().any(|l| l.starts_with("477. **")),
+        "unexpected risk 477: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs, 469-475 in docs_voice.rs, 476 in docs_scenario_review.rs)"
     );
 }
 
@@ -3019,20 +3019,47 @@ impl TenantDir {
         std::fs::write(&p, text.replace(from, to)).expect("write fixture file");
     }
 
-    /// Writes `<root>/kustomization.yaml` above the copy, including `components`, and renders it.
-    fn layer(&self, components: &[&str]) -> String {
-        let mut k = format!("resources:\n  - {}\ncomponents:\n", self.name);
+    /// Writes `<root>/kustomization.yaml` above the copy, including `components`, and renders it. The layer sets `namespace:` itself
+    /// (INSTALL "With kustomize", step 4): a component's objects take the namespace of the kustomization that includes them, so
+    /// without it they would land in whatever namespace kubectl defaults to. The render must put EVERY namespaced object in `namespace`.
+    fn layer(&self, namespace: &str, components: &[&str]) -> String {
+        let mut k = format!(
+            "namespace: {namespace}\nresources:\n  - {}\ncomponents:\n",
+            self.name
+        );
         for c in components {
             k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
         }
         let root = repo_root().join("e2e/target").join(&self.id);
         std::fs::write(root.join("kustomization.yaml"), k).expect("write layer");
-        kustomize(&self.root_rel())
+        let rendered = kustomize(&self.root_rel());
+        assert_layer_namespace(&yaml_docs(&rendered), namespace);
+        rendered
     }
 
     fn render(&self) -> String {
         kustomize(&self.copy_rel())
     }
+}
+
+/// Every namespaced object of a layered render carries `namespace` (the cluster-scoped kinds have none).
+fn assert_layer_namespace(docs: &[Value], namespace: &str) {
+    let cluster_scoped = ["Namespace", "ClusterRole", "ClusterRoleBinding"];
+    let mut checked = 0;
+    for d in docs {
+        let kind = str_at(d, &["kind"]);
+        if cluster_scoped.contains(&kind) {
+            continue;
+        }
+        let name = str_at(d, &["metadata", "name"]);
+        assert_eq!(
+            d["metadata"]["namespace"].as_str(),
+            Some(namespace),
+            "{kind}/{name} is not in the install namespace {namespace}"
+        );
+        checked += 1;
+    }
+    assert!(checked > 30, "only {checked} namespaced objects checked");
 }
 
 fn copy_files(src: &str, dst: &std::path::Path) {
@@ -3364,7 +3391,7 @@ fn no_base_ingress_rule_is_open_and_the_two_isolation_policies_are_exact() {
 #[test]
 fn single_namespace_above_a_tenant_copy_has_no_cluster_scoped_object_and_the_tenant_zone() {
     let dir = tenant_copy("single", "tenant-a", "10.96.1.53", "10.96.1.54");
-    let docs = yaml_docs(&dir.layer(&["single-namespace"]));
+    let docs = yaml_docs(&dir.layer("tenant-a", &["single-namespace"]));
     assert!(
         cluster_names(&docs).is_empty(),
         "{:?}",
@@ -3390,7 +3417,19 @@ fn broker_secret_namespaces(docs: &[Value]) -> (String, String) {
 #[test]
 fn the_secret_backend_component_names_the_tenant_secret_namespaces_only_from_a_layer_above() {
     let dir = tenant_copy("secrets", "tenant-a", "10.96.1.53", "10.96.1.54");
-    let docs = yaml_docs(&dir.layer(&["secret-backend-kubernetes"]));
+    let docs = yaml_docs(&dir.layer("tenant-a", &["secret-backend-kubernetes"]));
+    // the objects the component ADDS (no namespace of their own) land in the tenant namespace only because the layer sets one
+    for (kind, name) in [
+        ("ServiceAccount", "broker"),
+        ("NetworkPolicy", "broker-egress-kube-api"),
+        ("CiliumNetworkPolicy", "broker-egress-apiserver"),
+    ] {
+        assert_eq!(
+            str_at(find(&docs, kind, name), &["metadata", "namespace"]),
+            "tenant-a",
+            "{kind}/{name}"
+        );
+    }
     assert_eq!(
         broker_secret_namespaces(&docs),
         (
@@ -3574,7 +3613,7 @@ fn the_deployer_reference_renders_per_install_namespace() {
 #[test]
 fn quickstart_channel_follows_the_install_network_configmap() {
     let dir = tenant_copy("qs", "tenant-a", "10.96.1.53", "10.96.1.54");
-    let docs = yaml_docs(&dir.layer(&["quickstart-channel"]));
+    let docs = yaml_docs(&dir.layer("tenant-a", &["quickstart-channel"]));
     let channel = find(&docs, "Deployment", "channel-http");
     assert_eq!(
         str_at(

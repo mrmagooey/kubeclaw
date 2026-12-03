@@ -83,4 +83,5 @@ chart_install
 multi_install
 docs_multi_install
 docs_voice
+docs_scenario_review
 docs_multi_llm
