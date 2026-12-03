@@ -1,7 +1,8 @@
 //! `KubernetesSecretStore`: the Kubernetes-Secrets backend of the broker's `SecretStore`
 //! (docs/specs/2026-10-10-v2-secret-backends.md §4.1).
 //!
-//! * **Managed** secrets live in the fixed namespace [`MANAGED_NAMESPACE`], one `Secret` per
+//! * **Managed** secrets live in the managed namespace ([`SecretNamespaces::managed`], default
+//!   [`MANAGED_NAMESPACE`]), one `Secret` per
 //!   secret, named `kcs-<hex16(sha256(owner ‖ 0x00 ‖ key))>` ([`k8s_object_name`]). The object
 //!   carries `kubeclaw.io/secret-owner` (`shared` | the user uuid) and
 //!   `app.kubernetes.io/managed-by=kubeclaw-broker` labels and `kubeclaw.io/secret-key` /
@@ -9,10 +10,13 @@
 //!   `host` and `port` (the host binding). Every read and write re-checks those labels against
 //!   the owner and key the BROKER derived, so an object that was swapped or copied out of band
 //!   is `Denied`, not served (P4).
-//! * **External** secrets (`k8s:<name>#<key>`) are read from the fixed namespace
-//!   [`EXTERNAL_NAMESPACE`] only, read-only (`put`/`delete` are `Denied` without any apiserver
-//!   call). The namespace is a constant: no ref, token or environment variable can name
-//!   another one (P5).
+//! * **External** secrets (`k8s:<name>#<key>`) are read from the external namespace
+//!   ([`SecretNamespaces::external`], default [`EXTERNAL_NAMESPACE`]) only, read-only
+//!   (`put`/`delete` are `Denied` without any apiserver call).
+//! * The two namespaces are fixed for the life of the broker process and chosen by the operator's
+//!   deployment environment (`KUBECLAW_SECRETS_NAMESPACE`, `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE`,
+//!   read once at startup, so each install in a cluster can have its own). No secret reference,
+//!   token or request value can name one (P5).
 //! * `SecretLocator::File` and `ExternalRef::Vault` are `Denied`: Task 1's selector routes
 //!   legacy `file` locators to `FileSecretStore`, and a Vault ref is never meaningful here.
 //!
@@ -37,9 +41,10 @@ use super::{
     SecretStore, StoredSecret,
 };
 
-/// Namespace of every managed (broker-written) secret. Fixed.
+/// Default of `KUBECLAW_SECRETS_NAMESPACE`: the namespace of every managed (broker-written) secret.
 pub const MANAGED_NAMESPACE: &str = "kubeclaw-secrets";
-/// Namespace external (`k8s:` ref) secrets are read from. Fixed, read-only.
+/// Default of `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE`: the namespace external (`k8s:` ref) secrets
+/// are read from (read-only).
 pub const EXTERNAL_NAMESPACE: &str = "kubeclaw-secrets-external";
 
 const LABEL_OWNER: &str = "kubeclaw.io/secret-owner";
@@ -51,34 +56,98 @@ const DATA_VALUE: &str = "value";
 const DATA_HOST: &str = "host";
 const DATA_PORT: &str = "port";
 
+/// The two namespaces a broker process reads and writes secrets in. Operator-set, read once.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretNamespaces {
+    pub managed: String,
+    pub external: String,
+}
+
+impl Default for SecretNamespaces {
+    fn default() -> Self {
+        Self {
+            managed: MANAGED_NAMESPACE.to_string(),
+            external: EXTERNAL_NAMESPACE.to_string(),
+        }
+    }
+}
+
+impl SecretNamespaces {
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::from_lookup(&|k| std::env::var(k).ok())
+    }
+
+    /// An unset variable gives the default; a set one must be a DNS-1123 label (an empty value is
+    /// an error, never the default); the two must differ.
+    pub fn from_lookup(get: &dyn Fn(&str) -> Option<String>) -> anyhow::Result<Self> {
+        let d = Self::default();
+        let pick = |var: &str, default: String| match get(var) {
+            None => Ok(default),
+            Some(v) => dns_label(var, &v),
+        };
+        let managed = pick("KUBECLAW_SECRETS_NAMESPACE", d.managed)?;
+        let external = pick("KUBECLAW_SECRETS_EXTERNAL_NAMESPACE", d.external)?;
+        anyhow::ensure!(
+            managed != external,
+            "KUBECLAW_SECRETS_NAMESPACE and KUBECLAW_SECRETS_EXTERNAL_NAMESPACE must name different namespaces"
+        );
+        Ok(Self { managed, external })
+    }
+}
+
+fn dns_label(var: &str, v: &str) -> anyhow::Result<String> {
+    let t = v.trim();
+    let edge = |c: Option<char>| c.is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
+    let ok = (1..=63).contains(&t.len())
+        && t.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        && edge(t.chars().next())
+        && edge(t.chars().last());
+    anyhow::ensure!(
+        ok,
+        "{var}='{v}' is not a DNS-1123 label (1-63 characters of a-z, 0-9 and '-', starting and ending with a letter or digit)"
+    );
+    Ok(t.to_string())
+}
+
 pub struct KubernetesSecretStore {
     client: kube::Client,
+    namespaces: SecretNamespaces,
 }
 
 impl KubernetesSecretStore {
     pub fn new(client: kube::Client) -> Self {
-        Self { client }
+        Self::with_namespaces(client, SecretNamespaces::default())
+    }
+
+    pub fn with_namespaces(client: kube::Client, namespaces: SecretNamespaces) -> Self {
+        Self { client, namespaces }
+    }
+
+    pub fn namespaces(&self) -> &SecretNamespaces {
+        &self.namespaces
     }
 
     /// Builds the client from the standard inference chain (`KUBECONFIG`, then the in-cluster
     /// ServiceAccount). No apiserver call is made here: a down apiserver is reported per request
     /// as `Unavailable`, and the broker still boots (it serves its static catalog meanwhile).
     pub async fn connect() -> anyhow::Result<Self> {
+        let namespaces = SecretNamespaces::from_env()?;
         let client = kube::Client::try_default().await.map_err(|e| {
             anyhow::anyhow!(
                 "building the Kubernetes client for KUBECLAW_SECRET_BACKEND=kubernetes \
                  (is the broker's ServiceAccount token mounted?): {e}"
             )
         })?;
-        Ok(Self::new(client))
+        Ok(Self::with_namespaces(client, namespaces))
     }
 
     fn managed_api(&self) -> Api<Secret> {
-        Api::namespaced(self.client.clone(), MANAGED_NAMESPACE)
+        Api::namespaced(self.client.clone(), &self.namespaces.managed)
     }
 
     fn external_api(&self) -> Api<Secret> {
-        Api::namespaced(self.client.clone(), EXTERNAL_NAMESPACE)
+        Api::namespaced(self.client.clone(), &self.namespaces.external)
     }
 }
 
@@ -1196,5 +1265,143 @@ mod tests {
             calls_before,
             "no apiserver call for refused refs"
         );
+    }
+
+    // ---- configurable namespaces -----------------------------------------------------------
+
+    fn ns_lookup(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
+        let pairs = pairs.to_vec();
+        move |k| {
+            pairs
+                .iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        }
+    }
+
+    #[test]
+    fn namespaces_default_when_unset() {
+        let got = SecretNamespaces::from_lookup(&ns_lookup(&[])).unwrap();
+        assert_eq!(got, SecretNamespaces::default());
+        assert_eq!(got.managed, "kubeclaw-secrets");
+        assert_eq!(got.external, "kubeclaw-secrets-external");
+    }
+
+    #[test]
+    fn namespaces_override_both() {
+        let got = SecretNamespaces::from_lookup(&ns_lookup(&[
+            ("KUBECLAW_SECRETS_NAMESPACE", " tenant-a-secrets "),
+            (
+                "KUBECLAW_SECRETS_EXTERNAL_NAMESPACE",
+                "tenant-a-secrets-external",
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(got.managed, "tenant-a-secrets");
+        assert_eq!(got.external, "tenant-a-secrets-external");
+    }
+
+    #[test]
+    fn namespaces_override_one_keeps_the_other_default() {
+        let got =
+            SecretNamespaces::from_lookup(&ns_lookup(&[("KUBECLAW_SECRETS_NAMESPACE", "t-s")]))
+                .unwrap();
+        assert_eq!(got.managed, "t-s");
+        assert_eq!(got.external, EXTERNAL_NAMESPACE);
+        let got = SecretNamespaces::from_lookup(&ns_lookup(&[(
+            "KUBECLAW_SECRETS_EXTERNAL_NAMESPACE",
+            "t-x",
+        )]))
+        .unwrap();
+        assert_eq!(got.managed, MANAGED_NAMESPACE);
+        assert_eq!(got.external, "t-x");
+    }
+
+    #[test]
+    fn namespaces_reject_empty_whitespace_upper_case_dash_edges_and_64_chars() {
+        let too_long: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        for var in [
+            "KUBECLAW_SECRETS_NAMESPACE",
+            "KUBECLAW_SECRETS_EXTERNAL_NAMESPACE",
+        ] {
+            for bad in [
+                "", "  ", "Tenant", "-a", "a-", "a_b", "a.b", "a b", "a/b", too_long,
+            ] {
+                let err = SecretNamespaces::from_lookup(&ns_lookup(&[(var, bad)])).expect_err(bad);
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(var) && msg.contains("DNS-1123"),
+                    "{bad:?}: {msg}"
+                );
+            }
+        }
+        let max: &'static str = Box::leak("a".repeat(63).into_boxed_str());
+        assert!(
+            SecretNamespaces::from_lookup(&ns_lookup(&[("KUBECLAW_SECRETS_NAMESPACE", max)]))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn namespaces_reject_equal_values() {
+        let err = SecretNamespaces::from_lookup(&ns_lookup(&[
+            ("KUBECLAW_SECRETS_NAMESPACE", "same"),
+            ("KUBECLAW_SECRETS_EXTERNAL_NAMESPACE", "same"),
+        ]))
+        .expect_err("equal");
+        assert!(err.to_string().contains("different namespaces"), "{err}");
+        // An override that collides with the other variable's default is equal too.
+        let err = SecretNamespaces::from_lookup(&ns_lookup(&[(
+            "KUBECLAW_SECRETS_NAMESPACE",
+            "kubeclaw-secrets-external",
+        )]))
+        .expect_err("collides with the default external namespace");
+        assert!(err.to_string().contains("different namespaces"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_store_with_custom_namespaces_writes_and_reads_under_them() {
+        let state = Arc::new(FakeState::default());
+        let store = KubernetesSecretStore::with_namespaces(
+            fake_client(state.clone()),
+            SecretNamespaces {
+                managed: "tenant-a-secrets".to_string(),
+                external: "tenant-a-secrets-external".to_string(),
+            },
+        );
+        let loc = managed(SecretOwner::Shared, "acme");
+        store.put(&loc, &secret("sk-a")).await.unwrap();
+        let name = k8s_object_name(&SecretOwner::Shared, "acme");
+        assert!(state.stored("tenant-a-secrets", &name).is_some());
+        assert!(state.stored(MANAGED_NAMESPACE, &name).is_none());
+        state.put_raw(
+            "tenant-a-secrets-external",
+            "db-creds",
+            external_secret("db-creds", &[("password", "pw")]),
+        );
+        let got = store
+            .get(&SecretLocator::External(ExternalRef::K8s {
+                name: "db-creds".to_string(),
+                key: "password".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(got.value.as_str(), "pw");
+        let calls = state.calls();
+        assert!(!calls.is_empty());
+        for (_, path) in calls {
+            assert!(
+                path.contains("/namespaces/tenant-a-secrets/secrets")
+                    || path.contains("/namespaces/tenant-a-secrets-external/secrets"),
+                "{path}"
+            );
+            assert!(!path.contains("/namespaces/kubeclaw-secrets"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_default_store_still_uses_the_default_namespaces() {
+        let (store, _state) = store();
+        assert_eq!(store.namespaces(), &SecretNamespaces::default());
     }
 }

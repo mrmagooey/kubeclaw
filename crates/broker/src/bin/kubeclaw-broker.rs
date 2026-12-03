@@ -120,8 +120,8 @@ async fn build_secret_store(
                 kubeclaw_broker::secrets::kubernetes::KubernetesSecretStore::connect().await?;
             println!(
                 "kubeclaw-broker: secret backend kubernetes (managed namespace {}, external namespace {})",
-                kubeclaw_broker::secrets::kubernetes::MANAGED_NAMESPACE,
-                kubeclaw_broker::secrets::kubernetes::EXTERNAL_NAMESPACE
+                store.namespaces().managed,
+                store.namespaces().external
             );
             Ok(Arc::new(CachedSecretStore::new(
                 RoutedSecretStore::new(file_store(secrets_dir), store),
