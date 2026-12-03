@@ -1,4 +1,4 @@
-//! Docs gate for the scenario-review fixes of cycle SR1 (`docs/specs/2026-12-03-v2-scenario-review-fixes.md`): the chart values and their
+//! Docs gate for the scenario-review fixes of cycles SR1 and SR3 (`docs/specs/2026-12-03-v2-scenario-review-fixes.md`): the chart values and their
 //! texts, the tenant layer, the foreign gateway host guard, the catalog and routing notes, risk 476. No cluster: string presence in the
 //! shipped docs, whitespace-normalised.
 mod support_docs;
@@ -115,4 +115,53 @@ fn scenario_gaps_rows_say_what_was_and_was_not_run() {
     );
     assert_scenario_status("Multi-tenancy", "present");
     assert_scenario_status("Single-user self-host first run", "partial");
+}
+
+#[test]
+fn risk_477_and_the_llm_routing_limits_are_documented() {
+    assert_risk_exists(477);
+    assert!(highest_risk(&read_raw("docs/PROJECT-STATE.md")) >= 477);
+    let state = read_norm("docs/PROJECT-STATE.md");
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &state,
+        &[
+            "477. **A hop silently changes what the model can see.**",
+            "`[document omitted]`",
+            "`[image omitted]`",
+            "Startup logs a WARN per fallback target",
+            // 461: the 300 s, the head timeout and the cooldown
+            "the 300 s total request timeout",
+            "`KUBECLAW_LLM_HEAD_TIMEOUT_SECS` (default 60 s",
+            "`KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` (default 30 s, 0 = off)",
+            "never skips the last target of a chain nor a model without a chain",
+            // 460: in-stream errors and empty streams
+            "An error the provider reports INSIDE a 200 stream",
+            "A stream that ends with no event at all is a `transport` failure",
+            // 458 and 454
+            "serialised to its text",
+            "rewrites a history id outside `[a-zA-Z0-9_-]`",
+        ],
+    );
+}
+
+#[test]
+fn install_documents_the_head_timeout_the_cooldown_and_the_hop_mapping() {
+    let doc = read_norm("docs/INSTALL.md");
+    assert_mentions(
+        "docs/INSTALL.md",
+        &doc,
+        &[
+            "| `KUBECLAW_LLM_HEAD_TIMEOUT_SECS` | `60` |",
+            "| `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` | `30` |",
+            "total request timeout of 300 s",
+            "the last target of a chain keeps the 300 s",
+            "only one call in each cooldown period pays the primary's wait",
+            "never skips the last target of a chain nor a model without a chain",
+            "An error the provider sends INSIDE a 200 stream",
+            "Documents and images are mapped for the target's provider",
+            "(risk 477)",
+            "(accepted risks 453 to 461 and 477)",
+        ],
+    );
 }

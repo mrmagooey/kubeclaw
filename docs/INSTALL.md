@@ -731,10 +731,14 @@ KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
   attempt.
 - **Dead keys do not fail over.** A 401 or 403 (an expired or revoked provider key) and a 400 such as Anthropic's "credit balance is too low" are final: the call fails
   and the fallback is not tried, so a fallback chain does not protect against a bad or exhausted key; watch `kubeclaw_llm_requests_total` for the error status.
-- **Never mid-stream.** A failure after the first stream event, an SSE `error` event, or a stream that ends with no event at all is not retried or
-  failed over, because a second answer would duplicate text or tool calls: the turn ends or errors as it does without fallback (risk 460).
+- **Never mid-stream.** A failure after the first stream event is not retried or failed over, because a second answer would duplicate text or tool
+  calls: the turn ends or errors as it does without fallback. An error the provider sends INSIDE a 200 stream (a chunk with a top-level `error`, an
+  Anthropic `event: error`) and a stream that ends with no event at all are failures too: an overload, server or rate-limit error and an empty stream
+  hop when nothing was emitted yet, and after the first event they end the turn with an error instead of a silent empty reply (risk 460).
 - **Thinking is stripped on a hop.** A hop drops the thinking budget and every stored `thinking` and `redacted_thinking` block from the request
-  (signatures are bound to the model that produced them); the messages and the output limit are otherwise unchanged.
+  (signatures are bound to the model that produced them). The output limit is unchanged. Documents and images are mapped for the target's provider: an
+  `openai_chat` target gets `[document omitted]` for every document, and a provider declared `noimages` gets `[image omitted]`, so a target can answer
+  without seeing what the primary saw; startup logs a WARN for a target whose provider lacks images or documents that the primary's has (risk 477).
 - **The served model is accounted.** The first event of every routed stream names the model and provider that answer. The usage ledger,
   `kubeclaw_llm_calls_total{model}`, the price and the budget spend all use the served model. A cost budget check before the call uses the requested
   model's counters, and the spend lands at the served model's price. The activity stream's `model_call` keeps the requested model.
@@ -744,7 +748,12 @@ KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
 - **Profiles.** A fallback primary and every fallback target are accepted profile models (the error text says "or named in `KUBECLAW_MODEL_FALLBACKS`")
   and need prices in `KUBECLAW_MODEL_PRICES` for cost budgets, like routed ones.
 - **Worst case.** One call can spend up to 4 attempts per hop over up to 4 models, with the backoff of each, before the turn errors; a hop spends
-  against the served model's price (risk 461).
+  against the served model's price (risk 461). A primary that accepts the connection and stalls is bounded by the total request timeout of 300 s on a
+  call without a chain. On a call whose model has a chain, the wait for the response head (status and headers, the retries included) is bounded by
+  `KUBECLAW_LLM_HEAD_TIMEOUT_SECS` (default 60) and counts as a `timeout` hop; the last target of a chain keeps the 300 s. A model that failed
+  eligibly is then skipped for `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` (default 30, `0` turns it off) by later calls that have another target left (it is
+  counted in `kubeclaw_llm_fallbacks_total` like a hop, and the cooldown never skips the last target of a chain nor a model without a chain), so
+  during an outage only one call in each cooldown period pays the primary's wait. The cooldown is not per request: one eligible failure of a model (even one caused by a single oversized or malformed request) cools it for every caller for the whole period, so `0` turns it off where that matters. Both are per coordinator process; a bad value stops startup.
 - **Metrics.** `kubeclaw_llm_requests_total` and `kubeclaw_llm_request_seconds` carry the `provider` label, a hop is counted as its own request, and
   `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` counts the hops (see the metrics table).
 
@@ -757,7 +766,7 @@ KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
 - **Context windows.** A routed model has the window `KUBECLAW_CONTEXT_WINDOW_TOKENS` gives unless `KUBECLAW_MODEL_CONTEXT_WINDOWS` lists it; list each routed model whose window differs (a subagent run uses its profile model's window, the turn the global one).
 - **Capabilities.** A capability whose upstream credential is any provider entry gets the "bypasses accounting" registration warning, as for `anthropic`.
 
-**Mapping limits to know (accepted risks 453 to 461).**
+**Mapping limits to know (accepted risks 453 to 461 and 477).**
 
 - **Thinking is dropped.** The `openai_chat` provider never sends a thinking budget and drops stored `thinking` blocks from the history it sends; a conversation moving to a routed model loses that reasoning from the request (it stays stored).
 - **Tool names are encoded.** Characters outside `[a-zA-Z0-9_-]` in a tool name become `_` (`kubeclaw/list_schedules` is sent as `kubeclaw_list_schedules`), a clash gets a numeric suffix, and the reply is mapped back. Providers that restrict tool-call ids (Mistral's nine characters, OpenAI's 40) reject history carrying longer ids from another provider and are not supported.
@@ -3397,6 +3406,8 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_TTS_VOICE` | `alloy` | The one fixed `voice` of the speech request (`[A-Za-z0-9._-]{1,64}`); needs `KUBECLAW_TTS_UPSTREAM`. | all |
 | `KUBECLAW_MODEL_ROUTES` | empty | Which provider serves which model: `;`-separated `model=provider`, exact model ids; a model without a route goes to `anthropic`. A route to an undefined provider, a repeated model or an empty entry aborts startup. Routed models are also accepted as agent profile models and need prices for cost budgets. | all |
 | `KUBECLAW_MODEL_FALLBACKS` | empty | Fallback models: `;`-separated `model=fallback1,fallback2`, 1 to 3 targets per model, exact model ids; a target may be on any provider. A call to `model` that fails before any stream event with a 429, a 5xx, a timeout or a transport failure moves to the next target; never mid-stream, never on another 4xx; thinking is dropped on a hop. A model naming itself, a repeated target or primary, more than 3 targets or an empty element aborts startup. Chains are not transitive. See "Multiple providers, routing and fallback". | all |
+| `KUBECLAW_LLM_HEAD_TIMEOUT_SECS` | `60` | The longest a call of a model that has a fallback chain waits for the HTTP status and headers of its provider (retries included) before it counts as a `timeout` and hops to the next model, `1` to `300`. Not applied to a model without a chain or to the last target of a chain. See "Multiple providers, routing and fallback". | all |
+| `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` | `30` | After a model fails in a way that hops, later calls skip it for this many seconds and go straight to the next target (counted in `kubeclaw_llm_fallbacks_total`); `0` turns it off, at most `3600`. Never skips the last target of a chain nor a model without a chain. | all |
 | `KUBECLAW_MODEL_PRICES` | empty | USD per million tokens by model id, used to cost recorded model calls: `;`-separated entries `<model>=<input>,<output>,<cache_write>,<cache_read>`, each a decimal of at least 0 with up to 6 fractional digits (example: `claude-sonnet-4-5=3,15,3.75,0.30;embed-small=0.02,0,0,0`). A model without an entry is recorded with no cost. A bad entry, a repeated model, a wrong number count or an empty model aborts startup, naming the entry. | all |
 | `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` | `900` | How old a `queued` inbound turn row may be, after a coordinator restart, to be resumed (run through the same credential, re-link and group checks as a message leaving the queue, under its original turn id). Older rows end `expired` with the `coordinator_restarted` End and their dedupe key kept, so the sender sends the message again. `0` never resumes (every queued row expires). Whole seconds `0..=86400`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_TURN_MAX_RESUMES` | `3` | How many times a turn that was `running` when the coordinator stopped (inbound, scheduled, task follow-up) is continued from its stored transcript after a restart, under its own turn id, instead of ending `interrupted`. `0` turns resume off (every running turn ends `interrupted` with the `coordinator_restarted` End, as before); set it when your tools are not idempotent, because a resumed model may repeat a side effect. Every restart that stops a running turn consumes one resume ("High availability and restarts"). Whole number `0..=10`, digits only; anything else aborts startup. | all |

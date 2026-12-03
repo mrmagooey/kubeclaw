@@ -736,7 +736,8 @@ async fn a_run_whose_profile_model_falls_back_records_its_run_rows_under_the_ser
 
 #[tokio::test]
 async fn compaction_is_recorded_under_the_served_model() {
-    // The reply-summary site (channel_output) needs a channel-output setup out of proportion here: its `Served` arm is not covered by this file.
+    // The reply-summary site (channel_output) needs a channel-output setup out of proportion here: its `Served` arm is covered by
+    // `channel_output_turn.rs::the_summary_call_is_recorded_under_the_model_that_served_it`.
     let mut w = world_with(
         routing_with(
             "openai=openai_chat:chat",
@@ -960,4 +961,188 @@ async fn the_metrics_count_each_attempt_once_with_provider_and_fallback_labels()
     let delta = series.map(sample);
     let delta: Vec<f64> = delta.iter().zip(before).map(|(a, b)| a - b).collect();
     assert_eq!(delta, [4.0, 1.0, 1.0, 4.0, 1.0], "{series:?}");
+}
+
+// ------------------------------------------------------------------------------------------------ SR3: a hop in the middle of a tool loop
+
+/// A loop of three model calls on a thinking primary: call 1 thinks (signed) and calls a tool, call 2 meets a 503 on the primary and hops
+/// to `alt` (which answers with another tool call, stored without thinking), call 3 is the interesting one. `cooldown_secs` is the
+/// router's cooldown; the primary's answer to call 3 (when it is asked) is plain text.
+async fn mid_loop_world(a: &str, b: &str, cooldown_secs: u64) -> W {
+    let mut routing = routing_with(
+        "alt=anthropic:alt",
+        &format!("{b}=alt"),
+        &format!("{a}={b}"),
+    );
+    routing.fallback_cooldown_secs = cooldown_secs;
+    let mut w = world_with(routing, a, no_jobs()).await;
+    w.deps.thinking_budget = Some(2048);
+    Mock::given(method("POST"))
+        .and(path(ANTHROPIC_PATH))
+        .respond_with(Seq(Mutex::new(
+            vec![anthropic_thinking_tool(
+                "SIG1",
+                "toolu_1",
+                "kubeclaw/list_schedules",
+            )]
+            .into(),
+        )))
+        .up_to_n_times(1)
+        .mount(&w.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path(ANTHROPIC_PATH))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(4)
+        .mount(&w.server)
+        .await;
+    mount(
+        &w.server,
+        ANTHROPIC_PATH,
+        vec![anthropic_text("back on the primary")],
+    )
+    .await;
+    w
+}
+
+#[tokio::test]
+async fn a_mid_loop_hop_then_a_return_to_the_primary_replays_no_signed_thinking() {
+    let w = mid_loop_world("ml-a", "ml-b", 0).await;
+    mount(
+        &w.server,
+        "/alt/v1/messages",
+        vec![anthropic_tool("toolu_alt", "kubeclaw/list_schedules", "{}")],
+    )
+    .await;
+    say(&w).await;
+
+    assert_eq!(w.sink.last_end().text, "back on the primary");
+    assert_eq!(w.sink.last_end().error, None);
+    let primary = bodies(&w, ANTHROPIC_PATH).await;
+    assert_eq!(
+        primary.len(),
+        6,
+        "call 1, the four attempts of call 2, then call 3 back on the primary"
+    );
+    assert!(primary[0].get("thinking").is_some());
+    for b in &primary[1..=4] {
+        assert!(
+            b.get("thinking").is_some(),
+            "the primary keeps thinking while the loop is all-thinking: {b}"
+        );
+        assert_eq!(thinking_blocks(b), 1, "{b}");
+    }
+    let alt = bodies(&w, "/alt/v1/messages").await;
+    assert_eq!(alt.len(), 1);
+    assert!(
+        alt[0].get("thinking").is_none() && thinking_blocks(&alt[0]) == 0,
+        "the hop carries no thinking: {}",
+        alt[0]
+    );
+    // the loop now holds an assistant row without thinking (the hop's): the call back on the primary must not replay the old signature
+    let back = &primary[5];
+    assert!(
+        back.get("thinking").is_none(),
+        "no thinking budget once the loop is mixed: {back}"
+    );
+    assert_eq!(
+        thinking_blocks(back),
+        0,
+        "and no signed block replayed to the primary: {back}"
+    );
+    assert_eq!(back["model"], "ml-a");
+}
+
+#[tokio::test]
+async fn a_cooled_primary_mid_loop_is_skipped_straight_to_the_target_and_counted() {
+    let (a, b) = ("cd-a", "cd-b");
+    let w = mid_loop_world(a, b, 60).await;
+    mount(
+        &w.server,
+        "/alt/v1/messages",
+        vec![
+            anthropic_tool("toolu_alt", "kubeclaw/list_schedules", "{}"),
+            anthropic_text("alt again"),
+        ],
+    )
+    .await;
+    let series = format!(
+        "kubeclaw_llm_fallbacks_total{{from_model=\"{a}\",to_model=\"{b}\",reason=\"http_5xx\"}}"
+    );
+    let before = sample(&series);
+    say(&w).await;
+
+    assert_eq!(w.sink.last_end().text, "alt again");
+    assert_eq!(w.sink.last_end().error, None);
+    assert_eq!(
+        bodies(&w, ANTHROPIC_PATH).await.len(),
+        5,
+        "call 1 and the four attempts of call 2: call 3 never reaches the cooled primary"
+    );
+    let alt = bodies(&w, "/alt/v1/messages").await;
+    assert_eq!(alt.len(), 2);
+    for r in &alt {
+        assert_eq!(r["model"], b);
+        assert!(
+            r.get("thinking").is_none() && thinking_blocks(r) == 0,
+            "no thinking on either hop: {r}"
+        );
+    }
+    assert_eq!(
+        sample(&series) - before,
+        2.0,
+        "the hop and the cooldown skip count alike"
+    );
+}
+
+#[tokio::test]
+async fn a_hop_to_a_noimages_target_sends_the_image_placeholder_and_the_turn_completes() {
+    let (a, b) = ("img-a", "img-b");
+    let w = world_with(
+        routing_with(
+            "openai=openai_chat:chat:noimages",
+            &format!("{b}=openai"),
+            &format!("{a}={b}"),
+        ),
+        a,
+        page_jobs(image_result()),
+    )
+    .await;
+    // call 1 (primary): a tool call whose result is an image; call 2 (primary): 503 on every attempt, so the hop carries the image
+    Mock::given(method("POST"))
+        .and(path(ANTHROPIC_PATH))
+        .respond_with(Seq(Mutex::new(
+            vec![anthropic_tool("toolu_1", "http_get", "{}")].into(),
+        )))
+        .up_to_n_times(1)
+        .mount(&w.server)
+        .await;
+    mount_status(&w.server, ANTHROPIC_PATH, 503).await;
+    mount(
+        &w.server,
+        CHAT_PATH,
+        vec![chat_text("answered without the image", 5, 1)],
+    )
+    .await;
+    say(&w).await;
+
+    assert_eq!(w.sink.last_end().text, "answered without the image");
+    assert_eq!(w.sink.last_end().error, None);
+    let primary = bodies(&w, ANTHROPIC_PATH).await;
+    assert!(
+        primary[1].to_string().contains("\"type\":\"image\""),
+        "the primary is sent the image: {}",
+        primary[1]
+    );
+    let chat = bodies(&w, CHAT_PATH).await;
+    assert_eq!(chat.len(), 1);
+    let wire = chat[0]["messages"].to_string();
+    assert!(
+        !wire.contains("image_url") && !wire.contains("iVBOR"),
+        "no image reaches the target: {wire}"
+    );
+    assert!(
+        wire.contains("[image: image/png"),
+        "only the placeholder text: {wire}"
+    );
 }

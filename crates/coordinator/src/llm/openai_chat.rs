@@ -9,8 +9,8 @@
 //! back. Tool names are encoded per request (`NameMap`) because built-in tool names contain `/`, which Chat Completions rejects.
 
 use super::common::{
-    check_buffer_within_cap, http_client, send_with_retry, LlmRequestError, ToolArgsNotJson,
-    OMITTED_DOCUMENT_TEXT, STRAY_IMAGE_TEXT, TOKEN_TTL,
+    check_buffer_within_cap, http_client, in_stream_error, send_with_retry, LlmRequestError,
+    ToolArgsNotJson, OMITTED_DOCUMENT_TEXT, STRAY_IMAGE_TEXT, TOKEN_TTL,
 };
 use super::{
     CompletionRequest, CompletionStream, LlmProvider, Message, Role, StreamEvent, ToolDef,
@@ -488,6 +488,9 @@ struct ChatState {
     calls: BTreeMap<u64, PartialCall>,
     /// The key of the call the latest delta fed: where a delta without `index` and without a new `id` continues.
     last: Option<u64>,
+    /// Wire `index` -> the key of the call it currently feeds: a delta with a new non-empty `id` at an index that already holds a
+    /// different id starts a new key (a server that numbers every parallel call 0), and later deltas of that index follow it.
+    index_keys: std::collections::HashMap<u64, u64>,
     /// A `finish_reason` was already handled (a second one is ignored).
     finished: bool,
     /// `data: [DONE]` was read.
@@ -535,6 +538,16 @@ fn decode_block(
             data.chars().take(200).collect::<String>()
         )
     })?;
+    // `"error": null`, `{}` and `""` are placeholders some servers send on every chunk, not errors.
+    let real_error = |e: &Value| match e {
+        Value::Null => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+        _ => true,
+    };
+    if let Some(err) = chunk.get("error").filter(|e| real_error(e)) {
+        return Err(chunk_error(err));
+    }
     let mut out = Vec::new();
     let choice = &chunk["choices"][0];
     if choice.is_object() {
@@ -556,6 +569,35 @@ fn decode_block(
     Ok(out)
 }
 
+/// The error of a chunk with a top-level `error` (a 200 stream that reports an overload or server error in-band): see
+/// [`in_stream_error`] for the typing.
+fn chunk_error(err: &Value) -> anyhow::Error {
+    let text = |v: &Value| v.as_str().map(str::to_string);
+    let message = text(err)
+        .or_else(|| text(&err["message"]))
+        .unwrap_or_else(|| err.to_string());
+    let code = err["code"]
+        .as_u64()
+        .or_else(|| err["code"].as_str().and_then(|c| c.parse().ok()))
+        .or_else(|| err["status"].as_u64());
+    let kind = [text(&err["type"]), text(&err["code"])]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" ");
+    in_stream_error("chat completions", &kind, code, &message)
+}
+
+/// The text of `function.arguments`: a string as sent, a JSON object or array (some gateways and older Ollama builds) serialised,
+/// anything else empty.
+fn arguments_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Object(_) | Value::Array(_) => v.to_string(),
+        _ => String::new(),
+    }
+}
+
 fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
     let Some(deltas) = deltas.as_array() else {
         return;
@@ -563,7 +605,21 @@ fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
     for d in deltas {
         let id = d["id"].as_str().unwrap_or("");
         let key = match d["index"].as_u64() {
-            Some(index) => index,
+            Some(index) => {
+                let current = st.index_keys.get(&index).copied().unwrap_or(index);
+                let differs = !id.is_empty()
+                    && st
+                        .calls
+                        .get(&current)
+                        .is_some_and(|c| !c.id.is_empty() && c.id != id);
+                if differs {
+                    let fresh = st.calls.keys().next_back().map_or(0, |k| k + 1);
+                    st.index_keys.insert(index, fresh);
+                    fresh
+                } else {
+                    current
+                }
+            }
             // No `index`: a non-empty `id` matching any existing call continues it; a new non-empty `id` starts a new call, except that
             // a latest call still without an id adopts it when the fragment names no function (a named fragment is a new call);
             // anything else continues the latest call.
@@ -594,7 +650,7 @@ fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
             call.name = d["function"]["name"].as_str().unwrap_or("").to_string();
         }
         call.args
-            .push_str(d["function"]["arguments"].as_str().unwrap_or(""));
+            .push_str(&arguments_text(&d["function"]["arguments"]));
     }
 }
 
@@ -1510,11 +1566,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_and_error_members_are_ignored() {
+    async fn unknown_members_are_ignored() {
         let events = ok(run(vec![
             ": keep-alive\n\n".into(),
             "event: ping\n\n".into(),
-            data(json!({"error": {"message": "x"}})),
             data(json!({"id": "z", "object": "chat.completion.chunk", "weird": [1, 2]})),
             delta(json!({"role": "assistant", "reasoning": "r", "reasoning_content": "r", "refusal": null, "content": "ok"}), None),
             delta(json!({}), Some("stop")),
@@ -1523,6 +1578,151 @@ mod tests {
         assert_eq!(
             events,
             vec![StreamEvent::TextDelta("ok".into()), end("end_turn")]
+        );
+    }
+
+    fn failure_of(e: &anyhow::Error) -> Option<crate::llm::common::RequestFailure> {
+        e.downcast_ref::<LlmRequestError>().map(|r| r.failure)
+    }
+
+    #[tokio::test]
+    async fn an_error_chunk_is_a_typed_stream_error_by_class() {
+        use crate::llm::common::RequestFailure::Status;
+        let cases = [
+            (
+                json!({"message": "busy", "type": "server_error", "code": 503}),
+                Some(Status(503)),
+            ),
+            (
+                json!({"message": "busy", "code": "overloaded"}),
+                Some(Status(529)),
+            ),
+            (
+                json!({"message": "slow down", "type": "rate_limit_error"}),
+                Some(Status(429)),
+            ),
+            (
+                json!({"message": "bad", "type": "invalid_request_error", "code": 400}),
+                None,
+            ),
+        ];
+        for (error, want) in cases {
+            let events = run(vec![
+                data(json!({"error": error})),
+                delta(json!({"content": "never"}), None),
+            ])
+            .await;
+            assert_eq!(events.len(), 1, "the stream stops at the error: {error}");
+            let e = events[0].as_ref().unwrap_err();
+            assert_eq!(failure_of(e), want, "{error}");
+            assert!(e.to_string().contains("stream error"), "{e}");
+        }
+        // a string error
+        let events = run(vec![data(json!({"error": "boom"}))]).await;
+        let e = events[0].as_ref().unwrap_err();
+        assert_eq!(
+            (failure_of(e), e.to_string().contains("boom")),
+            (None, true)
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_error_placeholders_are_not_errors() {
+        for placeholder in [json!(null), json!({}), json!("")] {
+            let events = ok(run(vec![
+                data(json!({"error": placeholder, "choices": [{"index": 0, "delta": {"content": "hi"}}]})),
+                delta(json!({}), Some("stop")),
+            ])
+            .await);
+            assert_eq!(
+                events,
+                vec![StreamEvent::TextDelta("hi".into()), end("end_turn")]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_error_chunk_after_text_surfaces_after_that_text() {
+        let events = run(vec![
+            delta(json!({"content": "part"}), None),
+            data(json!({"error": {"type": "server_error", "message": "x"}})),
+        ])
+        .await;
+        assert_eq!(events.len(), 2);
+        assert!(matches!(&events[0], Ok(StreamEvent::TextDelta(t)) if t == "part"));
+        assert!(events[1].is_err());
+    }
+
+    #[tokio::test]
+    async fn arguments_sent_as_a_json_object_are_serialised() {
+        let events = ok(run(vec![
+            delta(
+                json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "a", "arguments": {"x": 1}}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "a".into(),
+                    arguments: json!({"x": 1})
+                },
+                end("tool_use"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_new_id_at_an_existing_index_starts_a_new_call() {
+        // every parallel call numbered 0, each with its own id; the argument fragments follow their call
+        let events = ok(run(vec![
+            delta(json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "a", "arguments": "{\"p\":"}}]}), None),
+            delta(json!({"tool_calls": [{"index": 0, "function": {"arguments": "1}"}}]}), None),
+            delta(json!({"tool_calls": [{"index": 0, "id": "c2", "function": {"name": "b", "arguments": "{\"q\":"}}]}), None),
+            delta(json!({"tool_calls": [{"index": 0, "function": {"arguments": "2}"}}]}), None),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "a".into(),
+                    arguments: json!({"p": 1})
+                },
+                StreamEvent::ToolCall {
+                    id: "c2".into(),
+                    name: "b".into(),
+                    arguments: json!({"q": 2})
+                },
+                end("tool_use"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_id_repeated_at_its_index_stays_one_call() {
+        let events = ok(run(vec![
+            delta(json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"name": "a", "arguments": "{\"p\":"}}]}), None),
+            delta(json!({"tool_calls": [{"index": 0, "id": "c1", "function": {"arguments": "1}"}}]}), None),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        assert_eq!(
+            events,
+            vec![
+                StreamEvent::ToolCall {
+                    id: "c1".into(),
+                    name: "a".into(),
+                    arguments: json!({"p": 1})
+                },
+                end("tool_use"),
+            ]
         );
     }
 

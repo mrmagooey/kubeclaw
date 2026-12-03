@@ -85,6 +85,55 @@ impl std::fmt::Display for LlmRequestError {
 
 impl std::error::Error for LlmRequestError {}
 
+/// Default for `KUBECLAW_LLM_HEAD_TIMEOUT_SECS`: how long a call of a model that has a fallback chain may wait for the HTTP status and
+/// headers (retries included) before it is a `Timeout` and the router hops. Never applied to a model without a chain.
+pub const DEFAULT_HEAD_TIMEOUT_SECS: u64 = 60;
+/// Default for `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS`: how long a model that failed eligibly is skipped by later calls whose chain has
+/// another target (0 turns the cooldown off).
+pub const DEFAULT_FALLBACK_COOLDOWN_SECS: u64 = 30;
+
+/// The failure class of an error the provider reports INSIDE a 200 stream (a Chat Completions chunk with a top-level `error`, an
+/// Anthropic `event: error`): `code` is a numeric status when the server sent one, `kind` its type or code text. Overload, server and
+/// rate-limit errors are the eligible classes (`Status(529)`, `Status(500)`, `Status(429)`); every other error has no class.
+fn stream_error_failure(kind: &str, code: Option<u64>) -> Option<RequestFailure> {
+    if let Some(c) = code.filter(|c| *c == 429 || (500..=599).contains(c)) {
+        return Some(RequestFailure::Status(c as u16));
+    }
+    let k = kind.to_ascii_lowercase();
+    if k.contains("timeout") || k.contains("timed_out") {
+        Some(RequestFailure::Timeout)
+    } else if k.contains("overloaded") {
+        Some(RequestFailure::Status(529))
+    } else if k.contains("rate_limit") {
+        Some(RequestFailure::Status(429))
+    } else if ["api_error", "server_error", "internal", "unavailable"]
+        .iter()
+        .any(|s| k.contains(s))
+    {
+        Some(RequestFailure::Status(500))
+    } else {
+        None
+    }
+}
+
+/// The error for a provider error carried in a stream: a typed [`LlmRequestError`] of the class [`stream_error_failure`] names (so the
+/// router may hop when it is the first item and the metrics count it), else a plain error that is final.
+pub(crate) fn in_stream_error(
+    dialect: &str,
+    kind: &str,
+    code: Option<u64>,
+    message: &str,
+) -> anyhow::Error {
+    let text = format!(
+        "{dialect} stream error ({kind}): {}",
+        message.chars().take(300).collect::<String>()
+    );
+    match stream_error_failure(kind, code) {
+        Some(failure) => LlmRequestError::new(text, failure),
+        None => anyhow::anyhow!(text),
+    }
+}
+
 /// Bounded retry for the request/response-status phase only (architecture
 /// spec §7.2's failure-mode table: "LLM 429 / overload -> bounded retry
 /// with backoff, then a turn error to the channel"). This never touches an
@@ -272,6 +321,26 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn in_stream_errors_are_typed_by_class() {
+        use RequestFailure::Status;
+        let class = |kind: &str, code: Option<u64>| {
+            in_stream_error("x", kind, code, "m")
+                .downcast_ref::<LlmRequestError>()
+                .map(|e| e.failure)
+        };
+        assert_eq!(class("overloaded_error", None), Some(Status(529)));
+        assert_eq!(class("api_error", None), Some(Status(500)));
+        assert_eq!(class("server_error", None), Some(Status(500)));
+        assert_eq!(class("", Some(503)), Some(Status(503)));
+        assert_eq!(class("", Some(429)), Some(Status(429)));
+        assert_eq!(class("rate_limit_exceeded", None), Some(Status(429)));
+        assert_eq!(class("timeout_error", None), Some(RequestFailure::Timeout));
+        assert_eq!(class("timeout", None), Some(RequestFailure::Timeout));
+        assert_eq!(class("invalid_request_error", None), None);
+        assert_eq!(class("", Some(400)), None);
+    }
 
     #[test]
     fn retry_delay_doubles_with_no_retry_after_header() {
