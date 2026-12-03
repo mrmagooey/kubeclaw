@@ -319,6 +319,8 @@ pub(crate) struct Usage {
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    /// `prompt_tokens_details.cached_tokens` (OpenAI prompt caching): the part of `prompt_tokens` served from the cache.
+    pub cached_tokens: Option<u64>,
 }
 impl Usage {
     /// True when at least one well-typed count was read.
@@ -392,12 +394,44 @@ impl<'de> Visitor<'de> for UsageV {
                 "prompt_tokens" => u.prompt_tokens = n(m.next_value()?),
                 "completion_tokens" => u.completion_tokens = n(m.next_value()?),
                 "total_tokens" => u.total_tokens = n(m.next_value()?),
+                "prompt_tokens_details" => u.cached_tokens = m.next_value::<CachedTokens>()?.0,
                 _ => {
                     m.next_value::<Skip>()?;
                 }
             }
         }
         Ok(u)
+    }
+}
+/// `prompt_tokens_details`, reduced to its `cached_tokens` (absent or ill-typed => `None`).
+struct CachedTokens(Option<u64>);
+struct CachedV;
+impl<'de> Visitor<'de> for CachedV {
+    type Value = CachedTokens;
+    fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str("any JSON value")
+    }
+    other_scalars!(CachedTokens, CachedTokens(None));
+    fn visit_seq<A: SeqAccess<'de>>(self, a: A) -> Result<CachedTokens, A::Error> {
+        drain_seq(a).map(|()| CachedTokens(None))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<CachedTokens, A::Error> {
+        let mut out = None;
+        while let Some(k) = m.next_key::<String>()? {
+            if k == "cached_tokens" {
+                if let Scalar::U64(n) = m.next_value()? {
+                    out = Some(n);
+                }
+            } else {
+                m.next_value::<Skip>()?;
+            }
+        }
+        Ok(CachedTokens(out))
+    }
+}
+impl<'de> Deserialize<'de> for CachedTokens {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        d.deserialize_any(CachedV)
     }
 }
 impl<'de> Deserialize<'de> for Usage {
@@ -659,7 +693,8 @@ mod tests {
             Usage {
                 prompt_tokens: Some(3),
                 completion_tokens: None,
-                total_tokens: Some(7)
+                total_tokens: Some(7),
+                ..Default::default()
             }
         );
         for none in ["5", "\"x\"", "[1]", "true"] {

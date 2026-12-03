@@ -530,7 +530,9 @@ pub async fn put_sandbox_route(
         "admin sandbox put"
     );
     let total = sandbox::count(&state.pool).await.map_err(|_| AdminError::internal())?;
-    let warnings = sandbox_warnings(&manifest, total, state.tool_scratch_max_mib, &state.egress_profiles);
+    let mut warnings = sandbox_warnings(&manifest, total, state.tool_scratch_max_mib, &state.egress_profiles);
+    // A sandbox's credentials reach the broker exactly like a tool's (`SandboxEntry::job_row`), so the model-credential warning applies.
+    warnings.extend(validation::llm_credential_warnings("sandbox", &manifest.name, &manifest.credentials, &state.llm_credential_ids));
     let stored = sandbox::get(&state.pool, &manifest.name)
         .await
         .map_err(|_| AdminError::internal())?

@@ -1,4 +1,4 @@
-//! R1 (docs/specs/2026-12-02-v2-runtime-safety.md section 5): tool PUT and capability PUT warn, never refuse, when a manifest names
+//! R1 (docs/specs/2026-12-02-v2-runtime-safety.md section 5; sandbox PUT: SR4 S2-4): tool, capability and sandbox PUT warn, never refuse, when a manifest names
 //! one of the coordinator's own model credentials (the `anthropic` catalog entry or a configured gateway upstream id), and log
 //! one INFO audit line per match. Through the real admin router and a real Postgres.
 
@@ -284,4 +284,43 @@ async fn with_no_configured_ids_nothing_is_warned() {
     .await;
     assert_eq!(s, 201, "{b}");
     assert!(b.get("warnings").is_none(), "{b}");
+}
+
+#[tokio::test]
+async fn a_sandbox_naming_a_model_credential_is_stored_and_warned() {
+    let (pool, _c) = kubeclaw_test_support::fresh_db().await;
+    let addr = spawn(pool.clone(), &["anthropic", "embed-up"]).await;
+    let client = reqwest::Client::new();
+    let token = admin_token(&pool, addr, &client).await;
+    let url = format!("http://{addr}/admin/sandboxes/box");
+    let sandbox = |credentials: &[&str]| {
+        serde_json::json!({
+            "name": "box",
+            "image": format!("ghcr.io/kubeclaw/box@sha256:{REAL_DIGEST}"),
+            "description": "a test sandbox",
+            "commands": {"mode": "allowlist", "allow": ["/bin/cat"]},
+            "network": "broker",
+            "approval": "always",
+            "credentials": credentials,
+        })
+    };
+    let (s, b) = put(
+        &client,
+        url.clone(),
+        &token,
+        &sandbox(&["github", "embed-up", "anthropic"]),
+    )
+    .await;
+    assert_eq!(s, 201, "stored, not refused: {b}");
+    assert_eq!(
+        b["warnings"],
+        serde_json::json!([warning("anthropic"), warning("embed-up")])
+    );
+    let (s, b) = put(&client, url, &token, &sandbox(&["github"])).await;
+    assert_eq!(s, 200, "{b}");
+    assert_eq!(
+        b["warnings"],
+        serde_json::json!([]),
+        "an unrelated credential is not warned"
+    );
 }

@@ -970,6 +970,11 @@ fn gw_cfg() -> GatewayConfig {
 }
 
 async fn gateway(prices: &str) -> Gw {
+    gateway_on(prices, None).await
+}
+
+/// `gateway` with the upstream base URL overridden (a custom upstream server instead of the wiremock one).
+async fn gateway_on(prices: &str, base: Option<String>) -> Gw {
     let counters = COUNTERS.lock().await;
     let upstream = MockServer::start().await;
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
@@ -981,7 +986,7 @@ async fn gateway(prices: &str) -> Gw {
         Some(ring.clone()),
         live.clone(),
         gw_cfg(),
-        &upstream.uri(),
+        &base.unwrap_or_else(|| upstream.uri()),
     )
     .unwrap()
     .with_usage(settings(prices));
@@ -1122,6 +1127,9 @@ const CHAT_JSON: &str = r#"{"id":"c","object":"chat.completion","choices":[{"ind
 const CHAT_SSE: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
 data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":2,\"total_tokens\":15}}\n\n\
 data: [DONE]\n\n";
+/// The content chunk and the usage-only chunk (no `[DONE]` yet): what a stream that is cut right after its usage looks like.
+const CHAT_SSE_HEAD: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
+data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":2,\"total_tokens\":15}}\n\n";
 const EMB_JSON: &str = r#"{"object":"list","data":[{"object":"embedding","embedding":[0.5],"index":0}],"model":"test-embed","usage":{"prompt_tokens":20,"total_tokens":20}}"#;
 
 fn msg_body(stream: bool) -> Value {
@@ -1227,6 +1235,71 @@ async fn gateway_streams_are_recorded_once_at_their_end() {
     assert_eq!((m.input, m.cache_read, m.output), (11, 6, 5));
     let c = rows.iter().find(|r| r.model == CHAT_MODEL).unwrap();
     assert_eq!((c.input, c.output), (13, 2));
+}
+
+/// S2-1: the default OpenAI-SDK streamed call (no `stream_options`) is metered because the gateway asks for usage itself, trips a
+/// budget at its limit, and the caller who did not ask never sees the usage-only chunk.
+#[tokio::test]
+async fn a_streamed_chat_call_without_stream_options_is_metered_and_trips_a_budget_and_hides_the_usage_chunk(
+) {
+    let gw = gateway(PRICES).await;
+    let (_user, tok) = turn_world(&gw).await;
+    mock(&gw, CHAT_PATH, 200, CHAT_SSE, "text/event-stream").await;
+    let mut asked = chat_body(true);
+    asked["stream_options"] = json!({"include_usage": true, "other": 1});
+    for (i, (body, wants)) in [(chat_body(true), false), (asked, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let (s, text, _) = post(&gw, "/v1/chat/completions", &tok, &body).await;
+        assert_eq!(s, 200);
+        assert_eq!(text.contains("\"completion_tokens\""), wants, "{i}: {text}");
+        assert!(
+            text.contains("\"delta\"") && text.ends_with("data: [DONE]\n\n"),
+            "{text}"
+        );
+        if !wants {
+            assert_eq!(
+                text.matches("data:").count(),
+                2,
+                "content chunk and [DONE] only: {text}"
+            );
+        } else {
+            assert_eq!(text, CHAT_SSE, "asked: passed through unchanged");
+        }
+    }
+    let up = gw.upstream.received_requests().await.unwrap();
+    let sent: Vec<Value> = up
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    assert_eq!(sent[0]["stream_options"], json!({"include_usage": true}));
+    assert_eq!(
+        sent[1]["stream_options"],
+        json!({"include_usage": true, "other": 1})
+    );
+    let rows = ledger(&gw.pool).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows.iter().all(|r| (r.input, r.output) == (13, 2)),
+        "{rows:?}"
+    );
+    // the budget now counts that spend: a limit at what was spent refuses the next call
+    budget(
+        &gw.pool,
+        user_subject("u"),
+        Metric::Tokens,
+        Period::Month,
+        30,
+    )
+    .await;
+    let (s, text, _) = post(&gw, "/v1/chat/completions", &tok, &chat_body(true)).await;
+    assert_eq!(s, 429, "{text}");
+    assert_eq!(
+        gw.upstream.received_requests().await.unwrap().len(),
+        2,
+        "nothing went upstream"
+    );
 }
 
 #[tokio::test]
@@ -1442,6 +1515,61 @@ async fn a_gateway_client_that_disconnects_mid_request_is_counted_unmeasured() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("a dropped gateway request was not counted unmeasured");
+}
+
+/// A caller that disconnects mid-stream while the stripper holds the gateway-requested usage chunk back: the call is recorded
+/// exactly once, from the usage already scanned.
+#[tokio::test]
+async fn a_cancelled_stripped_chat_stream_records_its_scanned_usage_exactly_once() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let slow = Router::new().route(
+        CHAT_PATH,
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(CHAT_SSE_HEAD.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ul.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&chat_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+        .await
+        .expect("the content chunk arrives while the upstream stays open")
+        .unwrap()
+        .unwrap();
+    let first = String::from_utf8_lossy(&first).to_string();
+    assert!(
+        first.contains("\"delta\"") && !first.contains("completion_tokens"),
+        "{first}"
+    );
+    drop(resp);
+    for _ in 0..100 {
+        if !ledger(&gw.pool).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let rows = ledger(&gw.pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!((rows[0].input, rows[0].output), (13, 2));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the cancelled stream was not recorded");
 }
 
 // ------------------------------------------------------------------------------------------------ retention
