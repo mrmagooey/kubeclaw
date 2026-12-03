@@ -201,11 +201,8 @@ fn parse_routes(
             anyhow::anyhow!("{ROUTES_VAR}: entry {entry:?} {why} (expected model=provider)")
         };
         let (model, provider) = entry.split_once('=').ok_or_else(|| bad("has no `=`"))?;
-        if model.is_empty()
-            || model
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '=')
-        {
+        // one charset for routes and fallbacks: a model routed with a `,` could never be named in a fallback chain
+        if !valid_model_id(model) {
             return Err(bad("has an empty or malformed model name"));
         }
         if !providers.contains_key(provider) {
@@ -644,6 +641,7 @@ mod tests {
             "a b=openai",
             "m=openai;;n=openai",
             "a=b=openai",
+            "a,b=openai",
         ] {
             let e = LlmRouting::parse(p, os(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_MODEL_ROUTES"), "{bad}: {e}");
