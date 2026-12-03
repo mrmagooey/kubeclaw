@@ -154,6 +154,10 @@ make_case tagged;  (cd "$C/work" && "$REAL_GIT" tag v0.1.0);                    
 make_case ahead;   (cd "$C/work" && echo x > f && "$REAL_GIT" add f && "$REAL_GIT" commit -qm ahead); run_release 0.1.0 --publish; expect_abort "HEAD not on remote branch" "not contained"
 make_case nonetrc; rm "$C/netrc";                                                  run_release 0.1.0 --publish; expect_abort "missing netrc entry" "netrc"
 make_case nologin; printf '{}' > "$C/docker/config.json";                          run_release 0.1.0 --publish; expect_abort "no registry login" "docker login"
+make_case unrel;   (cd "$C/work" && sed -i 's/^## \[0.1.0\] - 2026-10-14/## [0.1.0] - unreleased/' CHANGELOG.md && "$REAL_GIT" commit -qam unrel); run_release 0.1.0 --publish; expect_abort "CHANGELOG heading still 'unreleased'" "unreleased"
+make_case nottag;  (cd "$C/work" && sed -i 's/^### Added/Not tagged yet: no tag exists.\n\n### Added/' CHANGELOG.md && "$REAL_GIT" commit -qam nottag); run_release 0.1.0 --publish; expect_abort "CHANGELOG still says 'Not tagged yet'" "Not tagged yet"
+make_case unreldry; (cd "$C/work" && sed -i 's/^## \[0.1.0\] - 2026-10-14/## [0.1.0] - unreleased/' CHANGELOG.md && "$REAL_GIT" commit -qam unrel); run_release 0.1.0
+check "dry run still works with an unreleased heading" "$RC"
 make_case badver;  (cd "$C/work" && sed -i 's/^version = "0.1.0"/version = "0.2.0"/' Cargo.toml && "$REAL_GIT" commit -qam bump); run_release 0.1.0; expect_abort "version mismatch (workspace)" "workspace version"
 make_case baddep;  (cd "$C/work" && sed -i 's/version = "0.1.0", default/version = "0.0.9", default/' conformance/channel/Cargo.toml && "$REAL_GIT" commit -qam dep); run_release 0.1.0; expect_abort "version mismatch (path dependency)" "conformance/channel/Cargo.toml"
 make_case badsdk;  (cd "$C/work" && sed -i 's/version = "0.1.0", features/version = "0.0.9", features/' conformance/capability/Cargo.toml && "$REAL_GIT" commit -qam sdkdep); run_release 0.1.0; expect_abort "version mismatch (SDK path dependency)" "conformance/capability/Cargo.toml"

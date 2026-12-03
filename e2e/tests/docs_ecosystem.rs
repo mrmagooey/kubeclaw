@@ -8,6 +8,44 @@ use support_docs::{
     normalise, read_norm, read_raw,
 };
 
+/// The release state the docs claim, read from the `## [0.1.0]` CHANGELOG heading: `- unreleased` (nobody has tagged) or a date
+/// `- YYYY-MM-DD` (tagged). Every other tag-time statement must agree with it; `docs/RELEASING.md` lists the edits. Anything else
+/// (a malformed heading, a date with text still saying "not tagged") fails here or in the tests that call this.
+fn release_is_tagged() -> bool {
+    let log = read_raw("CHANGELOG.md");
+    let heading = log
+        .lines()
+        .find(|l| l.starts_with("## [0.1.0]"))
+        .expect("the [0.1.0] heading");
+    if heading == "## [0.1.0] - unreleased" {
+        return false;
+    }
+    let date = heading
+        .strip_prefix("## [0.1.0] - ")
+        .unwrap_or_else(|| panic!("unexpected [0.1.0] heading {heading:?}"));
+    let b = date.as_bytes();
+    assert!(
+        b.len() == 10
+            && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 {
+                *c == b'-'
+            } else {
+                c.is_ascii_digit()
+            }),
+        "the [0.1.0] heading must end in '- unreleased' or a date YYYY-MM-DD, got {heading:?}"
+    );
+    true
+}
+
+/// `doc` must not contain any of `needles` (the pre-tag wording once the release is tagged, and the reverse).
+fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
+    for n in needles {
+        assert!(
+            !doc.contains(n),
+            "{name} still says {n:?}, which contradicts the CHANGELOG [0.1.0] heading (docs/RELEASING.md lists the tag-time edits)"
+        );
+    }
+}
+
 /// The rows (cells, trimmed) of the first markdown table that follows `heading` in `doc`.
 fn table_after(doc: &str, heading: &str) -> Vec<Vec<String>> {
     let at = doc
@@ -93,10 +131,7 @@ fn the_versioning_policy_is_in_the_guide_and_the_readme() {
         "docs/channel-adapter-guide.md",
         &guide,
         &[
-            "**State today: no release has been tagged.**",
-            "The first release, `0.1.0`, is prepared:",
-            "Tagging and publishing it (`scripts/release.sh 0.1.0 --publish`) is the maintainer's act and has not happened.",
-            "**Pin a commit with `rev = \"<sha>\"` until it does**; from then on pin the tag.",
+            "**State today:",
             "One tag `vX.Y.Z` is the version of every published artifact: `kubeclaw-proto`",
             "the two SDK crates (`kubeclaw-capability-sdk`, `kubeclaw-channel-sdk`) and the two conformance harnesses.",
             "Nothing is published to crates.io: consume a tag with `git = ..., tag = \"vX.Y.Z\"`.",
@@ -109,13 +144,30 @@ fn the_versioning_policy_is_in_the_guide_and_the_readme() {
             "**The channel SDK.** The channel SDK (`kubeclaw-channel-sdk`) runs the coordinator link; `reference/channel-webhook` and `reference/channel-device` use it",
         ],
     );
+    let tagged = release_is_tagged();
+    let untagged_guide = [
+        "**State today: no release has been tagged.**",
+        "The first release, `0.1.0`, is prepared:",
+        "Tagging and publishing it (`scripts/release.sh 0.1.0 --publish`) is the maintainer's act and has not happened.",
+        "**Pin a commit with `rev = \"<sha>\"` until it does**; from then on pin the tag.",
+    ];
+    let untagged_readme = [
+        "No release has been tagged yet",
+        "`0.1.0` is prepared (`CHANGELOG.md` `[0.1.0]`, `scripts/release.sh 0.1.0` dry run); tagging it is the maintainer's act.",
+    ];
+    if tagged {
+        assert_absent("docs/channel-adapter-guide.md", &guide, &untagged_guide);
+        assert_absent("README.md", &read_norm("README.md"), &untagged_readme);
+    } else {
+        assert_mentions("docs/channel-adapter-guide.md", &guide, &untagged_guide);
+        assert_mentions("README.md", &read_norm("README.md"), &untagged_readme);
+    }
     let readme = read_norm("README.md");
     assert_mentions(
         "README.md",
         &readme,
         &[
             "**Versioning.** One tag versions every published artifact: `kubeclaw-proto`, `kubeclaw-capability-sdk`, `kubeclaw-channel-sdk` and the two conformance harnesses.",
-            "`0.1.0` is prepared (`CHANGELOG.md` `[0.1.0]`, `scripts/release.sh 0.1.0` dry run); tagging it is the maintainer's act.",
             "how to move from `rev =` to `tag =` are in `docs/channel-adapter-guide.md` section 17.",
         ],
     );
@@ -228,16 +280,39 @@ fn the_guide_quotes_the_compiled_example_verbatim() {
 }
 
 #[test]
-fn the_scenario_row_stays_partial_with_one_remaining_item() {
-    assert_scenario_status("Extension ecosystem (release tags, SDK)", "partial");
+fn the_scenario_row_agrees_with_the_release_state() {
+    let name = "Extension ecosystem (release tags, SDK)";
+    let doc = read_norm("docs/scenario-gaps.md");
+    if release_is_tagged() {
+        // After the tag the user may flip the row to present, or keep it partial for other remaining items; it must no longer
+        // claim the tag is still to do.
+        let raw = read_raw("docs/scenario-gaps.md");
+        let status = support_docs::scenario_status(&raw, name).expect("the scenario row");
+        assert!(
+            status == "partial" || status == "present",
+            "row {name:?} has status {status:?}, expected partial or present"
+        );
+        assert_absent(
+            "docs/scenario-gaps.md",
+            &doc,
+            &["tag and publish v0.1.0", "the maintainer's release act"],
+        );
+    } else {
+        assert_scenario_status(name, "partial");
+        assert_mentions(
+            "docs/scenario-gaps.md",
+            &doc,
+            &[
+                // The tag is the maintainer's act: nobody else may claim it done.
+                "tag and publish v0.1.0",
+                "the maintainer's release act",
+            ],
+        );
+    }
     assert_mentions(
         "docs/scenario-gaps.md",
-        &read_norm("docs/scenario-gaps.md"),
-        &[
-            // The tag is the maintainer's act: nobody else may claim it done.
-            "tag and publish v0.1.0",
-            "the maintainer's release act",
-        ],
+        &doc,
+        &["two of seven reference channel adapters use the channel SDK"],
     );
 }
 
@@ -256,11 +331,20 @@ fn the_changelog_leads_with_consumers_and_keeps_an_operator_section() {
         unreleased < release && release < consumers && consumers < operator,
         "CHANGELOG headings out of order"
     );
-    let heading = log.lines().find(|l| l.starts_with("## [0.1.0]")).unwrap();
-    assert_eq!(
-        heading, "## [0.1.0] - unreleased",
-        "the maintainer sets the date at tag time"
-    );
+    // `- unreleased` until the maintainer tags (the date is set then); a dated heading must come with the "Not tagged yet"
+    // paragraph removed (release.sh --publish refuses both leftovers).
+    let section = &log[release..operator];
+    if release_is_tagged() {
+        assert!(
+            !section.contains("Not tagged yet"),
+            "the [0.1.0] heading is dated but the section still says 'Not tagged yet'"
+        );
+    } else {
+        assert!(
+            section.contains("Not tagged yet"),
+            "the [0.1.0] heading says unreleased but the 'Not tagged yet' paragraph is gone (set the date at tag time)"
+        );
+    }
     let stub = &log[unreleased..release];
     assert!(
         stub.lines().count() < 10,

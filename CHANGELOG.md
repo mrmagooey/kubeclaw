@@ -13,7 +13,7 @@ coordinator. One version covers them all (`docs/channel-adapter-guide.md` sectio
 ## [0.1.0] - unreleased
 
 Not tagged yet: no `v0.1.0` tag exists (see `docs/channel-adapter-guide.md` section 17). This section is the prepared first release
-(`scripts/release.sh 0.1.0` dry-runs it; tagging and publishing it is the maintainer's act), and its date is set when the maintainer tags.
+(`scripts/release.sh 0.1.0` dry-runs it; tagging and publishing it is the maintainer's act; the tag-time edits are listed in `docs/RELEASING.md`), and its date is set when the maintainer tags.
 One repo-wide tag versions every published artifact built from the same commit. The consumer content comes first (this section is the release notes);
 the "Operator changes" subsection summarises what changed in the coordinator, broker, store and deploy manifests.
 
@@ -27,6 +27,7 @@ the "Operator changes" subsection summarises what changed in the coordinator, br
 - `kubeclaw-channel-sdk` (`crates/channel-sdk`): `ChannelLink`, the adapter's coordinator link (credential re-read on every attempt, `Register` first,
   an outbox that survives reconnects, deterministic reconnect backoff). No acknowledgement, redelivery or attach machinery, and no jitter.
 - `reference/capability-{echo,summarise,external,auth-proxy}` and `reference/channel-{webhook,device}` are built on the SDKs and are the examples.
+  Only two of the seven reference channel adapters (`channel-webhook`, `channel-device`) use the channel SDK; `channel-http`, `-irc`, `-matrix` and `-web` keep their own link code, and `channel-local` does not dial the coordinator (risk 431).
 - One versioning policy covers all five published crates (`channel-adapter-guide` section 17): one tag `vX.Y.Z`, consumed by `git = ..., tag = ...`; nothing is published to
   crates.io; a "Moving from `rev =` to `tag =`" procedure for satellites.
 - SDK adoption (remediation R3b-1; `docs/specs/2026-12-02-v2-sdk-adoption.md`), all additive: `KeyClient::load` (the startup fetch with backoff), `HookMeta::drop_rich`, `Content::resource_link` and the `uri` and `title` fields of `Content`, and a compiled, tested example capability (`crates/capability-sdk/examples/minimal_capability.rs`, quoted in capability guide 5b). The proto `hook-result` schema documents `drop_rich` and `resource_link` (`uri`, `title`); no message changes.
@@ -52,6 +53,8 @@ the "Operator changes" subsection summarises what changed in the coordinator, br
   PASS/FAIL/WARN and exits 0 / 1 / 2 (`--scheme` selects the verification scheme).
 - Release artifacts (built and pushed by `scripts/release.sh` at the release; none exist yet): a static x86_64 Linux binary and a container image
   (`ghcr.io/mrmagooey/kubeclaw-conformance-channel:0.1.0`). The same release also builds and pushes the three core images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`; see Operator changes).
+  **Architecture:** every image and binary of the release is linux/amd64 (x86_64) only: the images are built with a plain host `docker build`, not
+  multi-arch. On an arm64 or mixed cluster build the images yourself for your platforms (INSTALL, "Install with Helm").
 - `Presence.turn_id` (field 3), `Features.presence` (field 8) and the Presence semantics: typing true at turn start, refreshed every 5 s, false before the End; opt-in, live-only (#59).
 - Capability guide section 5k, "Fronting an unmodified MCP server": the auth-sidecar pattern for upstream MCP servers that need `Authorization` for their own credential, with the reference sidecar `reference/capability-auth-proxy` (#115). It uses one shared upstream account; for per-user upstream credentials see the capability guide "Per-user credentials" (#118).
 - `AttachmentRef.name` (field 5), a coordinator-sanitised advisory filename on inbound and tool-produced outbound refs and in `History` (#64), and `inbound_consumed_secret` (field 7) on `OutboundStart` and `OutboundEnd`, telling the adapter to delete its stored copy of a consumed `/secret` message (#67).

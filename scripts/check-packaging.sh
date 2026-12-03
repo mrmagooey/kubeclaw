@@ -5,8 +5,10 @@
 # overlay, so no registry holds any of them and nothing is uploaded), checks each crate's metadata, unpacks the
 # .crate files and builds throwaway OUT-OF-WORKSPACE consumers against the unpacked crates: proto (with
 # default-features = false), the capability SDK (core, `fetch`, `mint`), the channel SDK, and the capability
-# conformance binary (proving it needs neither the broker nor the coordinator); finally `cargo test --no-run` of both unpacked SDK
-# crates (their own tests must not reach outside the package).
+# conformance binary (proving it needs neither the broker nor the coordinator); `cargo test --no-run` of both unpacked SDK
+# crates (their own tests must not reach outside the package); finally the way the docs tell consumers to depend on the crates:
+# ONE consumer with git dependencies on kubeclaw-proto and both SDKs (`git = "file://<repo>"`, `rev` = HEAD, `cargo check`).
+# A git dependency sees only COMMITTED files: uncommitted changes are not exercised by that last step (a dirty tree is noted).
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
@@ -177,4 +179,32 @@ for c in kubeclaw-capability-sdk kubeclaw-channel-sdk; do
   echo "== $c: its tests compile from the unpacked crate (cargo test --no-run --all-features) =="
   cargo test --manifest-path "$D/Cargo.toml" --all-features --no-run
 done
+
+# ---- the documented consumption path: git dependencies on proto + both SDK crates (workspace inheritance and the SDKs' path
+# dependency on proto must resolve inside the checkout; one copy of proto and of tonic). The repo is cloned from file://, no network.
+HEAD_SHA="$(git rev-parse HEAD)"
+[ -z "$(git status --porcelain)" ] || echo "note: the working tree is dirty; the git-dependency consumer below checks the committed $HEAD_SHA, not your uncommitted changes"
+GIT="git = \"file://$ROOT\", rev = \"$HEAD_SHA\""
+new_consumer git-consumer "kubeclaw-proto = { $GIT, default-features = false }
+kubeclaw-capability-sdk = { $GIT }
+kubeclaw-channel-sdk = { $GIT }"
+cat > "$WORK/git-consumer/src/main.rs" <<'RS'
+use kubeclaw_capability_sdk::bearer_token;
+use kubeclaw_channel_sdk::{ChannelLink, LinkConfig};
+use kubeclaw_proto::channel::Register;
+
+fn main() {
+    assert_eq!(bearer_token("Bearer abc"), Some("abc"));
+    let (_link, _sender) = ChannelLink::new(LinkConfig::new("http://127.0.0.1:1", "/nonexistent", Register::default()));
+    println!("consumer ok");
+}
+RS
+echo "== git-dependency consumer of kubeclaw-proto, kubeclaw-capability-sdk and kubeclaw-channel-sdk (rev $HEAD_SHA): cargo check =="
+CARGO_NET_GIT_FETCH_WITH_CLI=true cargo check --manifest-path "$WORK/git-consumer/Cargo.toml"
+TREE="$(CARGO_NET_GIT_FETCH_WITH_CLI=true tree_of git-consumer)"
+for c in kubeclaw-proto kubeclaw-capability-sdk kubeclaw-channel-sdk; do
+  grep -q "^$c " <<<"$TREE" || die "the git consumer's dependency tree lacks $c"
+done
+V="$(grep '^kubeclaw-proto ' <<<"$TREE" | sed 's/ (\*)$//' | sort -u | wc -l)"; [ "$V" = 1 ] || die "the git consumer resolves $V distinct kubeclaw-proto sources, expected 1"
+V="$(grep '^tonic ' <<<"$TREE" | sed 's/ (\*)$//' | sort -u | wc -l)"; [ "$V" = 1 ] || die "the git consumer resolves $V tonic versions, expected 1"
 echo "packaging ok"

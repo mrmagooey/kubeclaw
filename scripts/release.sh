@@ -91,6 +91,21 @@ check_versions() {
   [ "$bad" = 0 ] || die "version check failed"
 }
 
+# --publish only: the CHANGELOG section becomes the forgejo release body, so it must already read as a tagged release.
+# docs/RELEASING.md lists every other file and test that changes at tag time.
+check_changelog_tagged() {
+  local heading
+  heading="$(grep -m1 "^## \[$VERSION\]" CHANGELOG.md || true)"
+  if grep -qiE -- ' - unreleased[[:space:]]*$' <<<"$heading"; then
+    die "CHANGELOG.md heading is '$heading': set its date (## [$VERSION] - YYYY-MM-DD) and follow docs/RELEASING.md before --publish"
+  fi
+  local section
+  section="$(awk -v h="## [$VERSION]" 'index($0,h)==1{f=1;next} /^## \[/{f=0} f' CHANGELOG.md)"
+  if grep -qi 'Not tagged yet' <<<"$section"; then
+    die "the CHANGELOG.md [$VERSION] section still says 'Not tagged yet': remove that paragraph (it would open the release notes) and follow docs/RELEASING.md"
+  fi
+}
+
 preflight() {
   local t local_tag="" remote_tag="" dc rt
   for t in git cargo docker curl sha256sum ldd; do command -v "$t" >/dev/null || die "'$t' not found on PATH"; done
@@ -98,6 +113,7 @@ preflight() {
   grep -q "^## \[$VERSION\]" CHANGELOG.md || die "CHANGELOG.md has no '## [$VERSION]' section"
   check_versions
   [ "$PUBLISH" = 1 ] || return 0
+  check_changelog_tagged
 
   git rev-parse -q --verify "refs/tags/$TAG" >/dev/null && local_tag=1
   [ -z "$(git ls-remote --tags "$REMOTE" "refs/tags/$TAG")" ] || remote_tag=1
@@ -221,7 +237,8 @@ kubeclaw-conformance-channel and kubeclaw-conformance-capability (all packaged a
 is used, consumers pin the tag with git = ..., tag = "$TAG"). The tag also names the three core images
 (kubeclaw-broker, kubeclaw-coordinator, kubeclaw-operator) and the Helm chart charts/kubeclaw, built and smoke-checked above.
 
-To publish (maintainer only; set the date on the CHANGELOG.md [$VERSION] heading first, commit, and merge to $BRANCH):
+To publish (maintainer only; first make every tag-time edit listed in docs/RELEASING.md (CHANGELOG date and paragraph, guide,
+scenario row, doc tests), commit, and merge to $BRANCH; --publish refuses an "unreleased" heading and a "Not tagged yet" paragraph):
 
   scripts/release.sh $VERSION --publish          # tag, push the tag, forgejo release with both kits, images; no registry
   scripts/release.sh $VERSION --publish --resume # continue after a failure
@@ -304,7 +321,7 @@ publish() {
   echo "published $TAG"
   cat <<TXT
 
-Next steps (before closing #41):
+Next steps (before closing #41; the tag-time edit list is docs/RELEASING.md):
   1. From a network OUTSIDE the forge's LAN: scripts/verify-consumer.sh --tag $TAG
      (a PASS from the LAN only proves the LAN path).
   2. docker run the published image $IMAGE_REPO:$VERSION against an adapter.

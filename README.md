@@ -57,7 +57,7 @@ them yet (they keep their own link and verification code and pin a commit).
 **Versioning.** One tag versions every published artifact: `kubeclaw-proto`, `kubeclaw-capability-sdk`, `kubeclaw-channel-sdk` and the two
 conformance harnesses. No release has been tagged yet: the tags that exist (`credential-istio-complete`, `credential-migration-complete`,
 `split-baseline`) are milestone markers. `0.1.0` is prepared (`CHANGELOG.md` `[0.1.0]`, `scripts/release.sh 0.1.0` dry run); tagging it is
-the maintainer's act. Until then, satellites pin a commit; the policy, what counts as a breaking change per artifact, the tag scheme
+the maintainer's act. The tag-time checklist is `docs/RELEASING.md`. Until then, satellites pin a commit; the policy, what counts as a breaking change per artifact, the tag scheme
 (`vX.Y.Z`) and how to move from `rev =` to `tag =` are in `docs/channel-adapter-guide.md` section 17.
 
 ## Documentation map
@@ -74,6 +74,7 @@ the maintainer's act. Until then, satellites pin a commit; the policy, what coun
 | `docs/scenario-gaps.md` | Gap analysis of those scenarios against the code |
 | `docs/PROJECT-STATE.md` | What is built, what is not, accepted risks, how the project works |
 | `docs/DOC-TESTS.md` | How the documentation is tested |
+| `docs/RELEASING.md` | The maintainer's tag-time checklist: every file and test that changes when a release is tagged |
 | `docs/specs/`, `docs/plans/` | Design specs and implementation plans (the specs are the binding design record) |
 | `CHANGELOG.md` | Changes to the published artifacts: contract, harnesses, SDKs |
 
