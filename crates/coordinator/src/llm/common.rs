@@ -241,9 +241,12 @@ pub(crate) async fn send_with_retry_with(
             return Ok(resp);
         }
         if attempt >= MAX_RETRIES || !retryable(status) {
-            let err = resp
-                .error_for_status()
-                .expect_err("a non-success status must produce an error here");
+            // `error_for_status` only errors for 4xx and 5xx; a status that is neither (a redirect, since none is followed) gets its own text
+            // rather than a panic.
+            let err = match resp.error_for_status() {
+                Err(e) => e.to_string(),
+                Ok(r) => format!("unexpected HTTP status {}", r.status()),
+            };
             return Err(LlmRequestError::new(
                 format!("broker rejected {what} request: {err}"),
                 RequestFailure::Status(status.as_u16()),

@@ -82,7 +82,7 @@ fn valid_name(s: &str) -> bool {
         && it.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
-fn valid_entry(s: &str) -> bool {
+pub(crate) fn valid_entry(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -368,12 +368,7 @@ impl LlmRouting {
             if *spec == builtin() {
                 continue;
             }
-            // The same lookup `Catalog::route` does (the method itself is private): a `Tcp` entry is CONNECT-only and answers like an unknown id.
-            let routable = catalog.entries.iter().any(|e| {
-                e.id == spec.entry
-                    && !matches!(e.destination, kubeclaw_broker::Destination::Tcp { .. })
-            });
-            if !routable {
+            if !routable_entry(catalog, &spec.entry) {
                 anyhow::bail!(
                     "{PROVIDERS_VAR}: provider {:?} names catalog entry {:?}, which the broker catalog does not define",
                     spec.name,
@@ -383,6 +378,14 @@ impl LlmRouting {
         }
         Ok(())
     }
+}
+
+/// The same lookup `Catalog::route` does (the method itself is private): a `Tcp` entry is CONNECT-only and answers like an unknown id.
+pub(crate) fn routable_entry(catalog: &kubeclaw_broker::Catalog, id: &str) -> bool {
+    catalog
+        .entries
+        .iter()
+        .any(|e| e.id == id && !matches!(e.destination, kubeclaw_broker::Destination::Tcp { .. }))
 }
 
 #[cfg(test)]
