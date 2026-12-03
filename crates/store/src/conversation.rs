@@ -1757,6 +1757,19 @@ pub enum EraseBy {
     Api(uuid::Uuid),
 }
 
+/// The conversation erase's overwrite of `approval_request.conversation_ref` with the `erased:<uuid>` placeholder the tasks and schedules get,
+/// for the rows no longer pending (a pending one is a live request its owner may still decide). The ref names the person on a direct channel
+/// and the rows live until the 30-day approval prune. Runs after the rationale scrub, which is keyed by the real ref.
+async fn scrub_approval_refs(tx: &mut sqlx::PgConnection, instance: &str, conversation_ref: &str, placeholder: &str) -> sqlx::Result<()> {
+    sqlx::query("UPDATE approval_request SET conversation_ref = $3 WHERE channel_instance = $1 AND conversation_ref = $2 AND state <> 'pending'")
+        .bind(instance)
+        .bind(conversation_ref)
+        .bind(placeholder)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
 /// One whole erase transaction, retried up to three times when Postgres breaks a lock cycle (40P01 / 40001): the erase is idempotent
 /// (a rolled-back attempt changed nothing; a re-run of a committed one finds no conversation), so running it again is safe.
 async fn erase_core(
@@ -2063,19 +2076,9 @@ async fn erase_attempt(
     .bind(conversation_ref)
     .bind(&run_ids)
     .execute(&mut *tx)
-    .await
-    .context("erase: scrub approval rationale")?
+    .await.context("erase: scrub approval rationale")?
     .rows_affected();
-    // The ref names the person on a direct channel and the rows live until the 30-day approval prune: overwrite it with the same placeholder
-    // the tasks and schedules get, for the rows no longer pending (a pending one is a live request its owner may still decide; it was
-    // cancelled above when parked). After the rationale scrub, which is keyed by the real ref.
-    sqlx::query("UPDATE approval_request SET conversation_ref = $3 WHERE channel_instance = $1 AND conversation_ref = $2 AND state <> 'pending'")
-        .bind(instance)
-        .bind(conversation_ref)
-        .bind(&placeholder)
-        .execute(&mut *tx)
-        .await
-        .context("erase: overwrite approval conversation_ref")?;
+    scrub_approval_refs(&mut tx, instance, conversation_ref, &placeholder).await.context("erase: overwrite approval conversation_ref")?;
     // Two UPDATEs, one per key, so each uses its partial index (migration 0097) instead of scanning authz_audit on an OR. The second only
     // sees rows still carrying a rationale, so a row reached by both keys is counted once.
     if !run_ids.is_empty() {
