@@ -2035,8 +2035,10 @@ live e2e 105 passed + rich_results 2/2 after the harness ANSI fix (5c170a89).
      in the forwarded body itself (merged into the caller's `stream_options`,
      other keys kept), so metering never depends on the caller; a caller that
      did not ask has the trailing usage-only chunk removed from the stream it
-     receives. An upstream that frames events with `\r\n\r\n`, or a stream whose
-     scan buffer exceeds `MAX_SSE_BUFFER_BYTES`, still yields no usage. Absent
+     receives. Events are framed at a blank line whatever the line ending
+     (`\n`, `\r\n` or a lone `\r`), so CRLF streams are metered; a stream whose
+     event exceeds `MAX_SSE_BUFFER_BYTES` unterminated still yields no usage
+     (and is then relayed unstripped). Absent
      usage is omitted, never invented or zeroed. The usage read is what the
      usage ledger and budgets count (risks 405-410); an unmeasured call is
      counted in `kubeclaw_llm_usage_unmeasured_total`, not in a budget.

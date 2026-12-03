@@ -42,9 +42,21 @@ fn with_include_usage(body: &[u8]) -> Option<(bytes::Bytes, bool)> {
     Some((bytes::Bytes::from(serde_json::to_vec(&v).ok()?), asked))
 }
 
+/// The `data` of one SSE event block: its `data:` lines joined with `\n` (SSE's rule), lines ending in `\r\n`, `\n` or `\r`.
+fn sse_data(block: &str) -> Option<String> {
+    let norm = block.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines = norm
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(|d| d.strip_prefix(' ').unwrap_or(d))
+        .peekable();
+    lines.peek()?;
+    Some(lines.collect::<Vec<_>>().join("\n"))
+}
+
 /// An SSE event block that is the trailing usage-only chunk: `choices` empty and a `usage` object.
 fn is_usage_only_chunk(block: &str) -> bool {
-    let Some(data) = block.lines().find_map(|l| l.strip_prefix("data:")) else {
+    let Some(data) = sse_data(block) else {
         return false;
     };
     if !data.contains("usage") {
@@ -224,7 +236,7 @@ pub(crate) fn usage_from_chat_json(body: &[u8]) -> Usage {
 
 /// Usage out of one OpenAI SSE event block (spec §3.4); LOG LINE only.
 pub(crate) fn scan_sse_block(block: &str, usage: &mut Usage) {
-    let Some(data) = block.lines().find_map(|l| l.strip_prefix("data:")) else {
+    let Some(data) = sse_data(block) else {
         return;
     };
     let data = data.trim();

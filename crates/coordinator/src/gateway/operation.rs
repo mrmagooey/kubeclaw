@@ -225,9 +225,8 @@ struct StreamGuard<Op: Operation> {
     usage: Op::Usage,
     buf: String,
     scanning: bool,
-    /// Bytes at the front of `buf` already searched for an event terminator (the incomplete
-    /// tail), so a slow stream of small reads never rescans it (no O(n^2)).
-    searched: usize,
+    /// Where the search for the end of the current event stopped, so a slow stream of small reads never rescans (no O(n^2)).
+    cursor: EventCursor,
     /// Records the call when the stream ends (`finish`) or, if the caller dropped it first, when this guard drops.
     ledger: Option<crate::usage::RecordOnDrop>,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -240,7 +239,7 @@ impl<Op: Operation> StreamGuard<Op> {
             usage: Op::Usage::default(),
             buf: String::new(),
             scanning: true,
-            searched: 0,
+            cursor: EventCursor::default(),
             ledger: None,
             _permit: permit,
         }
@@ -267,18 +266,13 @@ impl<Op: Operation> StreamGuard<Op> {
         self.buf.push_str(&String::from_utf8_lossy(chunk));
         // Drain every COMPLETE event first: one read may carry far more than the bound in
         // finished events, and only the unfinished tail is what the bound is about.
-        let (mut start, mut from) = (0, self.searched);
-        while let Some(rel) = self.buf.as_bytes()[from..]
-            .windows(2)
-            .position(|w| w == b"\n\n")
-        {
-            let end = from + rel + 2;
+        let mut start = 0;
+        while let Some(end) = self.cursor.next_end(self.buf.as_bytes()) {
             Op::scan_sse_block(&self.buf[start..end], &mut self.usage);
-            (start, from) = (end, end);
+            start = end;
         }
         self.buf.drain(..start);
-        // Resume next time one byte before the end: the terminator may straddle two reads.
-        self.searched = self.buf.len().saturating_sub(1);
+        self.cursor.rebase(start);
         // Bounded like the coordinator's own SSE reader: never abort the
         // caller's stream over a scan problem, just stop scanning.
         if self.buf.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES {
@@ -315,12 +309,56 @@ fn upstream_failure<Op: Operation>(e: UpstreamError) -> Reason {
     }
 }
 
+/// Finds the ends of SSE events (WHATWG framing): a line ends with `\r\n`, `\n` or a lone `\r`, and an event ends at a blank line,
+/// i.e. a line terminator immediately followed by another. Each byte is examined once: the cursor remembers where the search stopped.
+#[derive(Default)]
+struct EventCursor {
+    /// Next byte to examine.
+    pos: usize,
+    /// The previous thing examined was a line terminator.
+    after_terminator: bool,
+}
+
+impl EventCursor {
+    /// The end offset (after the blank line's terminator) of the next complete event in `buf`, which starts where the last one ended.
+    /// A `\r` at the very end of `buf` is undecided (it may be the first half of `\r\n`): the search resumes there on the next read.
+    fn next_end(&mut self, buf: &[u8]) -> Option<usize> {
+        while self.pos < buf.len() {
+            let len = match buf[self.pos] {
+                b'\n' => 1,
+                b'\r' => match buf.get(self.pos + 1) {
+                    Some(b'\n') => 2,
+                    Some(_) => 1,
+                    None => return None,
+                },
+                _ => {
+                    self.after_terminator = false;
+                    self.pos += 1;
+                    continue;
+                }
+            };
+            self.pos += len;
+            if std::mem::replace(&mut self.after_terminator, true) {
+                self.after_terminator = false;
+                return Some(self.pos);
+            }
+        }
+        None
+    }
+
+    /// `n` bytes were removed from the front of the buffer.
+    fn rebase(&mut self, n: usize) {
+        self.pos -= n;
+    }
+}
+
 /// Drops the usage-only events the gateway requested but the caller did not (see
 /// `Operation::strips_usage_events`). Only COMPLETE events are released, so a client sees whole
-/// events; both `\n\n` and `\r\n\r\n` terminate one. An event that never terminates within the
-/// SSE bound turns stripping off and is passed through.
+/// events (framing as in [`EventCursor`]). An event that never terminates within the SSE bound
+/// turns stripping off and the rest is passed through.
 struct EventStripper<Op: Operation> {
     buf: Vec<u8>,
+    cursor: EventCursor,
     off: bool,
     _op: std::marker::PhantomData<Op>,
 }
@@ -329,6 +367,7 @@ impl<Op: Operation> Default for EventStripper<Op> {
     fn default() -> Self {
         EventStripper {
             buf: Vec::new(),
+            cursor: EventCursor::default(),
             off: false,
             _op: std::marker::PhantomData,
         }
@@ -336,19 +375,6 @@ impl<Op: Operation> Default for EventStripper<Op> {
 }
 
 impl<Op: Operation> EventStripper<Op> {
-    /// End offset (after the terminator) of the first complete event in `buf`.
-    fn first_event_end(buf: &[u8]) -> Option<usize> {
-        let find = |pat: &[u8]| {
-            buf.windows(pat.len())
-                .position(|w| w == pat)
-                .map(|i| i + pat.len())
-        };
-        match (find(b"\n\n"), find(b"\r\n\r\n")) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-    }
-
     /// The bytes to send on for one upstream read.
     fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         if self.off {
@@ -356,12 +382,16 @@ impl<Op: Operation> EventStripper<Op> {
         }
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(end) = Self::first_event_end(&self.buf) {
-            let event: Vec<u8> = self.buf.drain(..end).collect();
-            if !Op::is_usage_only_event(&String::from_utf8_lossy(&event)) {
-                out.extend_from_slice(&event);
+        let mut start = 0;
+        while let Some(end) = self.cursor.next_end(&self.buf) {
+            let event = &self.buf[start..end];
+            if !Op::is_usage_only_event(&String::from_utf8_lossy(event)) {
+                out.extend_from_slice(event);
             }
+            start = end;
         }
+        self.buf.drain(..start);
+        self.cursor.rebase(start);
         if self.buf.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES {
             self.off = true;
             out.append(&mut self.buf);
@@ -369,9 +399,15 @@ impl<Op: Operation> EventStripper<Op> {
         out
     }
 
-    /// The unterminated tail left when the upstream ended.
+    /// The unterminated tail left when the upstream ended: released unless it is itself the usage-only chunk. (When the upstream
+    /// stream errors instead, the held partial event is dropped with the stripper: the caller's stream ends in an error anyway.)
     fn finish(&mut self) -> Vec<u8> {
-        std::mem::take(&mut self.buf)
+        let tail = std::mem::take(&mut self.buf);
+        if Op::is_usage_only_event(&String::from_utf8_lossy(&tail)) {
+            Vec::new()
+        } else {
+            tail
+        }
     }
 }
 
@@ -589,23 +625,40 @@ mod tests {
         assert_eq!(g.usage.total_tokens, Some(7));
     }
 
-    /// Risk 165: the guard frames events on `\n\n` only, so a CRLF-framed (`\r\n\r\n`) stream
-    /// yields NO usage (omitted, never invented); the LF-framed control proves the scan is live.
+    /// Risk 165 (reworded): every SSE line ending frames events (`\r\n`, `\n`, lone `\r`; a blank line ends one), so CRLF and
+    /// mixed-framed streams are metered like LF ones; a `\r\n` split between reads and a trailing `\r` wait for the next byte.
     #[test]
-    fn a_crlf_framed_sse_event_yields_no_usage() {
-        use super::super::chat::{Chat, Usage};
-        let guard = test_guard::<Chat>;
+    fn crlf_and_mixed_framed_sse_events_are_metered() {
+        use super::super::chat::Chat;
         let event = r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#;
-        let mut crlf = guard();
-        crlf.scan(format!("{event}\r\n\r\ndata: [DONE]\r\n\r\n").as_bytes());
-        assert_eq!(crlf.usage, Usage::default());
-        let mut lf = guard();
-        lf.scan(format!("{event}\n\ndata: [DONE]\n\n").as_bytes());
+        for sep in [
+            "\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n", "\r\r", "\r\n\r", "\r\r\n",
+        ] {
+            let all = format!("{event}{sep}data: [DONE]{sep}");
+            for cut in 0..=all.len() {
+                let mut g = test_guard::<Chat>();
+                g.scan(&all.as_bytes()[..cut]);
+                g.scan(&all.as_bytes()[cut..]);
+                assert_eq!(g.usage.total_tokens, Some(7), "{sep:?} cut {cut}");
+            }
+        }
+        // no blank line, no event: a lone line ending never frames one
+        let mut g = test_guard::<Chat>();
+        g.scan(format!("{event}\r\n").as_bytes());
+        assert_eq!(g.usage.total_tokens, None);
+    }
+
+    #[test]
+    fn the_cursor_scans_each_byte_once_and_resumes_after_a_split_crlf() {
+        let mut c = EventCursor::default();
+        assert_eq!(c.next_end(b"a\r\n\r"), None);
         assert_eq!(
-            lf.usage.total_tokens,
-            Some(7),
-            "control: LF framing is scanned"
+            c.pos, 3,
+            "the undecided trailing \\r is where the search resumes"
         );
+        assert_eq!(c.next_end(b"a\r\n\r\nb"), Some(5));
+        assert_eq!(c.next_end(b"a\r\n\r\nb"), None);
+        assert_eq!(c.pos, 6);
     }
 
     #[test]
@@ -633,5 +686,83 @@ mod tests {
         let mut out = s.push(format!("{crlf}data: [DONE]").as_bytes());
         out.extend(s.finish());
         assert_eq!(out, b"data: [DONE]");
+    }
+
+    const USAGE_CHUNK: &str =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n";
+
+    fn strip_all(reads: &[&[u8]]) -> Vec<u8> {
+        use super::super::chat::Chat;
+        let mut s = EventStripper::<Chat>::default();
+        let mut out = Vec::new();
+        for r in reads {
+            out.extend(s.push(r));
+        }
+        out.extend(s.finish());
+        out
+    }
+
+    /// `\n\r\n` and lone-`\r` framing end events too, and a CRLF split between `\r` and `\n` still frames.
+    #[test]
+    fn the_stripper_frames_on_every_line_ending() {
+        for sep in ["\n\r\n", "\r\n\n", "\r\r", "\r\n\r\n"] {
+            let usage = USAGE_CHUNK.replace("\n\n", sep);
+            let keep = format!("data: {{\"choices\":[{{}}]}}{sep}");
+            let all = format!("{keep}{usage}data: [DONE]{sep}");
+            for cut in 0..=all.len() {
+                let out = strip_all(&[&all.as_bytes()[..cut], &all.as_bytes()[cut..]]);
+                assert_eq!(
+                    String::from_utf8(out).unwrap(),
+                    format!("{keep}data: [DONE]{sep}"),
+                    "{sep:?} cut {cut}"
+                );
+            }
+        }
+    }
+
+    /// The usage chunk in the same read as `[DONE]`, comment and keep-alive lines around it, a multi-line `data:` event, and an
+    /// unterminated usage tail at the end of the stream.
+    #[test]
+    fn the_stripper_handles_one_read_comments_multiline_data_and_a_usage_tail() {
+        let one_read = format!("{USAGE_CHUNK}data: [DONE]\n\n");
+        assert_eq!(strip_all(&[one_read.as_bytes()]), b"data: [DONE]\n\n");
+        let noisy = format!(": ping\n\n: a\n: b\n{USAGE_CHUNK}: keep-alive\n\ndata: [DONE]\n\n");
+        assert_eq!(
+            String::from_utf8(strip_all(&[noisy.as_bytes()])).unwrap(),
+            ": ping\n\n: keep-alive\n\ndata: [DONE]\n\n",
+            "the usage event goes with its own comment lines; separate keep-alive events stay"
+        );
+        let multi = "data: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":1}}\n\n";
+        assert!(
+            strip_all(&[multi.as_bytes()]).is_empty(),
+            "multi-line data is joined"
+        );
+        let tail = USAGE_CHUNK.trim_end();
+        let all = format!("data: [DONE]\n\n{tail}");
+        assert_eq!(
+            strip_all(&[all.as_bytes()]),
+            b"data: [DONE]\n\n",
+            "an unterminated usage tail is dropped too"
+        );
+    }
+
+    /// An event that never terminates within the SSE bound flips stripping off for good: later reads pass through untouched, usage
+    /// chunk included.
+    #[test]
+    fn the_stripper_falls_back_to_passthrough_at_the_sse_bound() {
+        use super::super::chat::Chat;
+        let mut s = EventStripper::<Chat>::default();
+        let junk = format!(
+            "data: {}",
+            "x".repeat(crate::llm::common::MAX_SSE_BUFFER_BYTES + 1)
+        );
+        assert_eq!(
+            s.push(junk.as_bytes()),
+            junk.as_bytes(),
+            "the held bytes are released"
+        );
+        assert!(s.off);
+        assert_eq!(s.push(USAGE_CHUNK.as_bytes()), USAGE_CHUNK.as_bytes());
+        assert!(s.finish().is_empty());
     }
 }

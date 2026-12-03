@@ -214,3 +214,15 @@ fn gateway_chat_metering_and_the_usage_docs_say_what_the_code_does() {
         &["(risk 469, INSTALL \"Voice and audio\")"],
     );
 }
+
+#[test]
+fn risk_165_says_every_line_ending_frames_events() {
+    assert_mentions(
+        "docs/PROJECT-STATE.md",
+        &read_norm("docs/PROJECT-STATE.md"),
+        &[
+            "so CRLF streams are metered",
+            "(and is then relayed unstripped)",
+        ],
+    );
+}

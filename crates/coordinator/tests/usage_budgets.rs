@@ -970,6 +970,11 @@ fn gw_cfg() -> GatewayConfig {
 }
 
 async fn gateway(prices: &str) -> Gw {
+    gateway_on(prices, None).await
+}
+
+/// `gateway` with the upstream base URL overridden (a custom upstream server instead of the wiremock one).
+async fn gateway_on(prices: &str, base: Option<String>) -> Gw {
     let counters = COUNTERS.lock().await;
     let upstream = MockServer::start().await;
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
@@ -981,7 +986,7 @@ async fn gateway(prices: &str) -> Gw {
         Some(ring.clone()),
         live.clone(),
         gw_cfg(),
-        &upstream.uri(),
+        &base.unwrap_or_else(|| upstream.uri()),
     )
     .unwrap()
     .with_usage(settings(prices));
@@ -1122,6 +1127,9 @@ const CHAT_JSON: &str = r#"{"id":"c","object":"chat.completion","choices":[{"ind
 const CHAT_SSE: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
 data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":2,\"total_tokens\":15}}\n\n\
 data: [DONE]\n\n";
+/// The content chunk and the usage-only chunk (no `[DONE]` yet): what a stream that is cut right after its usage looks like.
+const CHAT_SSE_HEAD: &str = "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n\
+data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":2,\"total_tokens\":15}}\n\n";
 const EMB_JSON: &str = r#"{"object":"list","data":[{"object":"embedding","embedding":[0.5],"index":0}],"model":"test-embed","usage":{"prompt_tokens":20,"total_tokens":20}}"#;
 
 fn msg_body(stream: bool) -> Value {
@@ -1507,6 +1515,61 @@ async fn a_gateway_client_that_disconnects_mid_request_is_counted_unmeasured() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("a dropped gateway request was not counted unmeasured");
+}
+
+/// A caller that disconnects mid-stream while the stripper holds the gateway-requested usage chunk back: the call is recorded
+/// exactly once, from the usage already scanned.
+#[tokio::test]
+async fn a_cancelled_stripped_chat_stream_records_its_scanned_usage_exactly_once() {
+    use axum::{body::Body, routing::post as axum_post, Router};
+    let slow = Router::new().route(
+        CHAT_PATH,
+        axum_post(|| async {
+            let s = async_stream::stream! {
+                yield Ok::<_, std::io::Error>(bytes::Bytes::from_static(CHAT_SSE_HEAD.as_bytes()));
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+            };
+            axum::response::Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(s))
+                .unwrap()
+        }),
+    );
+    let ul = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", ul.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(ul, slow).await.unwrap() });
+    let gw = gateway_on(PRICES, Some(base)).await;
+    let (_user, tok) = turn_world(&gw).await;
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", gw.addr))
+        .header("x-api-key", &tok)
+        .json(&chat_body(true))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status().as_u16(), 200);
+    let first = tokio::time::timeout(Duration::from_secs(10), resp.chunk())
+        .await
+        .expect("the content chunk arrives while the upstream stays open")
+        .unwrap()
+        .unwrap();
+    let first = String::from_utf8_lossy(&first).to_string();
+    assert!(
+        first.contains("\"delta\"") && !first.contains("completion_tokens"),
+        "{first}"
+    );
+    drop(resp);
+    for _ in 0..100 {
+        if !ledger(&gw.pool).await.is_empty() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let rows = ledger(&gw.pool).await;
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            assert_eq!((rows[0].input, rows[0].output), (13, 2));
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the cancelled stream was not recorded");
 }
 
 // ------------------------------------------------------------------------------------------------ retention
