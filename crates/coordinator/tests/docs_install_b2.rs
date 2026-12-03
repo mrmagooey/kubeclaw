@@ -126,6 +126,7 @@ fn every_service_cidr_literal_in_deploy_is_a_correct_row_of_step_3() {
     let mut found = BTreeSet::new();
     cidr_literal_lines(&root.join("deploy/base"), &mut found);
     cidr_literal_lines(&root.join("deploy/components"), &mut found);
+    cidr_literal_lines(&root.join("deploy/overlays"), &mut found);
 
     // Table rows end `| `file` (... line N) |`.
     let re = regex::Regex::new(r"(?m)^\|.*`(deploy/[\w./-]+\.yaml)` \([^)]*line (\d+)\)").unwrap();
@@ -146,7 +147,7 @@ fn every_service_cidr_literal_in_deploy_is_a_correct_row_of_step_3() {
         "a row names a wrong file:line (or a literal has no row); the table is the left set"
     );
     assert!(
-        step3.contains("**thirteen places**"),
+        step3.contains("**fifteen places**"),
         "the prose count must match the table"
     );
 }

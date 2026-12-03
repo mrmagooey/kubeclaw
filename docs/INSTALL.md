@@ -284,11 +284,13 @@ replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
 
 ## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
 
-`deploy/base` pins addresses of minikube's default Service CIDR in **thirteen places** (verified against `deploy/base` and `deploy/components`).
+`deploy/base` pins addresses of minikube's default Service CIDR in **fifteen places** (verified against `deploy/base`, `deploy/components` and `deploy/overlays`).
 Every one must fall inside your cluster's real Service CIDR, or be the right address in it, and all must be patched **together**:
 
 | What | Default | Where |
 |---|---|---|
+| the `restricted-dns` address, from which the `restricted-dns` Service `clusterIP`, the coordinator's DNS server and `KUBECLAW_RESTRICTED_DNS_IP` below follow in the production overlay | `10.96.0.53` | `deploy/overlays/production/install-network.yaml` (`restricted_dns_ip`, line 11): set these two, the rest follow |
+| the `broker-dns` address, from which the `broker-dns` Service `clusterIP` and the broker's DNS server below follow in the production overlay | `10.96.0.54` | `deploy/overlays/production/install-network.yaml` (`broker_dns_ip`, line 12): set these two, the rest follow |
 | `restricted-dns` Service `clusterIP` | `10.96.0.53` | `deploy/base/restricted-dns.yaml` (`spec.clusterIP`, line 98) |
 | `broker-dns` Service `clusterIP` | `10.96.0.54` | `deploy/base/broker-dns.yaml` (`spec.clusterIP`, line 127) |
 | the broker pod's DNS server (must equal `broker-dns`'s) | `10.96.0.54` | `deploy/base/broker.yaml` (`dnsConfig.nameservers`, line 54) |
@@ -313,7 +315,10 @@ kubectl cluster-info dump | grep -i service-cluster-ip-range
 kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}'      # the address for the three 10.96.0.1/32 rules
 ```
 
-Pick two free addresses in your Service CIDR for `restricted-dns` and `broker-dns` (the defaults are the `.53` and `.54` of the first /24). Patch them in **your own
+Pick two free addresses in your Service CIDR for `restricted-dns` and `broker-dns` (the defaults are the `.53` and `.54` of the first /24). The recommended method is to
+copy `deploy/overlays/production` for your install and edit the two lines of `install-network.yaml` in the copy: the production overlay's replacements carry them to the two Services,
+the two pods' DNS servers and `KUBECLAW_RESTRICTED_DNS_IP` (the five rows for them below follow), so the remaining rows are the three `10.96.0.1/32` rules, `KUBECLAW_INTERNAL_RANGES` and the
+components' literals. The patch recipe that follows still works, and is the way to set those rows too: patch them in **your own
 overlay layered on top of `deploy/overlays/production`** (a `kustomization.yaml` whose `resources:` lists the production overlay). Example for a Service CIDR of `10.0.0.0/16` and a pod CIDR of `10.1.0.0/16`:
 
 ```yaml
