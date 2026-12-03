@@ -257,12 +257,8 @@ fn speak_without_the_grant_is_not_offered() -> Result<()> {
     let channels: &'static [&'static str] = &[CH_NOGRANT];
     Cleanup::sweep(channels);
     let _cleanup = Cleanup(channels);
-    let (adapter, _pf, _cred) = adapter(
-        CH_NOGRANT,
-        USER_NOGRANT,
-        &["kubeclaw/read_attachment"],
-        &[],
-    )?;
+    let (adapter, _pf, _cred) =
+        adapter(CH_NOGRANT, USER_NOGRANT, &["kubeclaw/read_attachment"], &[])?;
 
     let before = calls_on(TTS_PATH)?;
     let done = adapter.say_done(
