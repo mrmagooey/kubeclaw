@@ -30,7 +30,15 @@ B=tenant-b; B_RDNS=10.96.0.163; B_BDNS=10.96.0.164
 # shellcheck source=scripts/chart/e2e-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/e2e-lib.sh"
 
-if [ "${1:-}" = "--cleanup" ]; then delete_profile; exit 0; fi
+if [ "${1:-}" = "--cleanup" ]; then
+  delete_profile
+  # images of earlier runs: $REG/kubeclaw-<n>:multi-<pid>
+  for n in broker coordinator operator; do
+    imgs="$(docker images --format '{{.Repository}}:{{.Tag}}' --filter "reference=$REG/kubeclaw-$n:multi-*" 2>/dev/null || true)"
+    for i in $imgs; do docker rmi "$i" >/dev/null 2>&1 || true; done
+  done
+  exit 0
+fi
 
 if profile_exists; then
   echo "profile $PROFILE already exists; delete it (minikube delete -p $PROFILE) and rerun" >&2
@@ -43,6 +51,7 @@ CREATED=0
 cleanup() {
   rc=$?
   if [ "$rc" -ne 0 ] && [ "$CREATED" = 1 ]; then dump "$A"; dump "$B"; fi
+  cleanup_keyrings
   rm -rf "$TMP"
   if [ "$CREATED" = 1 ] && [ "${KUBECLAW_MULTI_KEEP:-0}" != 1 ]; then delete_profile; else
     for n in broker coordinator operator; do docker rmi "$REG/kubeclaw-$n:$TAG" >/dev/null 2>&1 || true; done
@@ -87,13 +96,12 @@ login "$B" "$TMP/token-b" || { echo "admin login failed in $B" >&2; exit 1; }
 echo "== admins ok"
 
 # ---- a one-shot pod: run_pod NS LABELS STDIN_FILE SCRIPT ARG... ; prints the pod's stdout (SCRIPT must end with an rc marker) ----
-SEQ=0
 run_pod() {
   local ns="$1" labels="$2" stdin="$3" script="$4"; shift 4
   local args="" a overrides name out i
   script="${script//\"/\\\"}"
   for a in "$@"; do args+=",\"$a\""; done
-  SEQ=$((SEQ + 1)); name="probe-$SEQ"
+  name="probe-$$-$(rand | cut -c1-8)"
   overrides="$(cat <<JSON
 {"apiVersion":"v1","spec":{
  "restartPolicy":"Never","automountServiceAccountToken":false,
@@ -119,12 +127,12 @@ JSON
 }
 
 # ---- cross-tenant token: tenant-a's token must be refused by tenant-b's admin API; tenant-b's own token is the control ----
-ADMIN_CMD='KUBECLAW_ADMIN_TOKEN=$(cat) kubeclaw-admin --url http://coordinator:9002 users list 2>&1; echo rc=$?'
+# One authenticated GET on the admin API; prints the exact HTTP status (busybox wget -S echoes the status line, also for non-2xx).
+ADMIN_CMD='t=$(cat); s=$(wget -S -q -O /dev/null --header "Authorization: Bearer $t" http://coordinator:9002/admin/users 2>&1 | grep -o "HTTP/[0-9.]* [0-9][0-9][0-9]" | tail -n 1 | grep -o "[0-9][0-9][0-9]$"); echo status=$s; echo rc=0'
 own="$(run_pod "$B" kubeclaw.io/admin-client=true "$TMP/token-b" "$ADMIN_CMD")" || { echo "own-token control pod failed" >&2; exit 1; }
-grep -q '^rc=0$' <<<"$own" || { echo "tenant-b's own token was refused (control):" >&2; echo "$own" >&2; exit 1; }
+grep -q '^status=200$' <<<"$own" || { echo "tenant-b's own token did not get HTTP 200 (control):" >&2; echo "$own" >&2; exit 1; }
 cross="$(run_pod "$B" kubeclaw.io/admin-client=true "$TMP/token-a" "$ADMIN_CMD")" || { echo "cross-token pod failed" >&2; exit 1; }
-if grep -q '^rc=0$' <<<"$cross"; then echo "tenant-a's token was ACCEPTED by tenant-b:" >&2; echo "$cross" >&2; exit 1; fi
-grep -Eqi '401|unauthori[sz]ed|invalid|expired|not authenticated' <<<"$cross" || { echo "refusal is not 401-class:" >&2; echo "$cross" >&2; exit 1; }
+grep -q '^status=401$' <<<"$cross" || { echo "tenant-a's token did not get exactly HTTP 401 from tenant-b:" >&2; echo "$cross" >&2; exit 1; }
 echo "$cross" | sed 's/^/[cross-tenant] /' >&2
 echo "== cross-tenant token refused"
 

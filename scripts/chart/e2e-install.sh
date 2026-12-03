@@ -39,6 +39,7 @@ CREATED=0
 cleanup() {
   rc=$?
   if [ "$rc" -ne 0 ] && [ "$CREATED" = 1 ]; then dump "$NS"; fi
+  cleanup_keyrings
   rm -rf "$TMP"
   if [ "$CREATED" = 1 ] && [ "${KUBECLAW_CHART_KEEP:-0}" != 1 ]; then delete_profile; else
     for n in broker coordinator operator; do docker rmi "$REG/kubeclaw-$n:$TAG" >/dev/null 2>&1 || true; done
@@ -75,7 +76,8 @@ echo "== login ok"
 # ---- upgrade: the hook re-runs with --if-missing and must not rotate the admin ----
 log "helm upgrade"
 hm upgrade kubeclaw charts/kubeclaw "${HELM_ARGS[@]}"
-if kc -n "$NS" get job -o name 2>/dev/null | grep -q bootstrap; then echo "bootstrap Job still exists after upgrade" >&2; exit 1; fi
+jobs="$(kc -n "$NS" get job -o name 2>/dev/null || true)"
+if grep -q bootstrap <<<"$jobs"; then echo "bootstrap Job still exists after upgrade" >&2; exit 1; fi
 login "$NS" || { echo "admin login failed after upgrade" >&2; exit 1; }
 echo "== upgrade ok"
 

@@ -47,6 +47,8 @@ fn install_states_the_procedure_the_isolation_and_the_caveats() {
             "helm install tenant-a charts/kubeclaw -n tenant-a --create-namespace",
             "first-segment rename",
             "`kubeclaw.io/role: capability`",
+            "`deploy/reference/admin-bootstrap.sh --secret-namespaces <dir>`",
+            "the five cluster-scoped objects are removed",
             "delete the old `kubeclaw-broker-dns`",
         ],
     );

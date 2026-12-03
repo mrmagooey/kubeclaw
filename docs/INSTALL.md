@@ -2258,11 +2258,11 @@ on the pod, or the broker no longer admits it. A pod in another namespace that u
 
 ### Single-namespace mode, secret namespaces and the deployer, per install
 
-- **Single-namespace mode** works per install: add `deploy/components/single-namespace` from the layer above the copy ("Single-namespace mode"). Each install then holds no cluster-scoped right except what its own five objects grant.
+- **Single-namespace mode** works per install: add `deploy/components/single-namespace` from the layer above the copy ("Single-namespace mode"). Each install then holds no cluster-scoped right at all: the five cluster-scoped objects are removed, and `POST /v1/service-token` answers 503 (`token_review_unavailable`), as documented there.
 - **Secret namespaces** (the `kubernetes` secret backend). Copy `deploy/secret-namespaces` per install and set `data.namespace` in its `install-namespace.yaml`: the namespaces become `<namespace>-secrets` and `<namespace>-secrets-external`
   and the Roles `<namespace>-broker-secrets[-external]`, bound to that install's `broker` ServiceAccount. Include `deploy/components/secret-backend-kubernetes` from a layer above the install's overlay: it sets the two broker variables
   `KUBECLAW_SECRETS_NAMESPACE` and `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE` to match (included inside the kustomization that sets `namespace:`, it leaves the defaults `kubeclaw-secrets` and `kubeclaw-secrets-external`).
-  `deploy/reference/admin-bootstrap.sh <overlay> --secret-namespaces <dir>` applies the copied directory. The chart has none.
+  `deploy/reference/admin-bootstrap.sh --secret-namespaces <dir>` applies the copied directory. The chart has none.
 - **The least-privilege deployer** is per install: copy `deploy/reference/deployer`, set `data.namespace` in `install-namespace.yaml`, edit the two `subjects:` and `kubectl apply -k` it. The ClusterRole and ClusterRoleBinding become
   `<namespace>-deployer`, and the Role and RoleBinding land in the install's namespace. The deployer of one install cannot act in another.
 - **OIDC and the CLI** are per install: each has its own issuer client and callback, and `kubeclaw-admin` talks to one coordinator URL at a time.

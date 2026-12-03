@@ -74,7 +74,26 @@ impl Default for SecretNamespaces {
 
 impl SecretNamespaces {
     pub fn from_env() -> anyhow::Result<Self> {
-        Self::from_lookup(&|k| std::env::var(k).ok())
+        Self::from_env_lookup(&|k| std::env::var(k))
+    }
+
+    /// `from_lookup` over an environment-shaped lookup: a non-UTF-8 value is an error, never "unset".
+    pub fn from_env_lookup(
+        get: &dyn Fn(&str) -> Result<String, std::env::VarError>,
+    ) -> anyhow::Result<Self> {
+        let bad = std::cell::RefCell::new(None::<String>);
+        let got = Self::from_lookup(&|k| match get(k) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bad.borrow_mut().get_or_insert_with(|| k.to_string());
+                None
+            }
+        });
+        match bad.into_inner() {
+            Some(k) => anyhow::bail!("{k} is not valid UTF-8"),
+            None => got,
+        }
     }
 
     /// An unset variable gives the default; a set one must be a DNS-1123 label (an empty value is
@@ -1277,6 +1296,28 @@ mod tests {
                 .find(|(n, _)| *n == k)
                 .map(|(_, v)| v.to_string())
         }
+    }
+
+    #[test]
+    fn a_non_utf8_namespace_variable_is_an_error_not_unset() {
+        use std::os::unix::ffi::OsStringExt;
+        let err = SecretNamespaces::from_env_lookup(&|k| {
+            if k == "KUBECLAW_SECRETS_NAMESPACE" {
+                Err(std::env::VarError::NotUnicode(
+                    std::ffi::OsString::from_vec(vec![0xff, 0xfe]),
+                ))
+            } else {
+                Err(std::env::VarError::NotPresent)
+            }
+        })
+        .expect_err("non-UTF-8");
+        assert!(
+            err.to_string().contains("KUBECLAW_SECRETS_NAMESPACE"),
+            "{err}"
+        );
+        let ok =
+            SecretNamespaces::from_env_lookup(&|_| Err(std::env::VarError::NotPresent)).unwrap();
+        assert_eq!(ok, SecretNamespaces::default());
     }
 
     #[test]

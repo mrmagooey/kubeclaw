@@ -7,10 +7,13 @@ mk() { command minikube -p "$PROFILE" "$@"; }
 hm() { command helm --kube-context "$CTX" "$@"; }
 log() { printf '[chart-e2e] %s\n' "$*" >&2; }
 
-profile_exists() { command minikube profile list -o json 2>/dev/null | grep -q "\"Name\": *\"$PROFILE\""; }
+profile_list() { command minikube profile list -o json 2>/dev/null || true; }
+profile_exists() { local l; l="$(profile_list)"; grep -q "\"Name\": *\"$PROFILE\"" <<<"$l"; }
+# Removes keyring containers this run created (a failure between docker create and docker rm would leak one).
+cleanup_keyrings() { local c; for c in $(docker ps -aq --filter "name=chart-keyring-$$-" 2>/dev/null || true); do docker rm -f "$c" >/dev/null 2>&1 || true; done; }
 
 delete_profile() {
-  if command minikube profile list -o json 2>/dev/null | grep -q "\"Name\": *\"$PROFILE\""; then
+  if profile_exists; then
     command minikube delete -p "$PROFILE" || true
   fi
   for n in broker coordinator operator; do docker rmi "$REG/kubeclaw-$n:$TAG" >/dev/null 2>&1 || true; done
@@ -81,11 +84,12 @@ make_secrets() {
 
 # wait_ready NS: five Deployments, all Available, and no leftover bootstrap hook Job.
 wait_ready() {
-  local ns="$1" deploys
+  local ns="$1" deploys jobs
   deploys="$(kc -n "$ns" get deployments -o name)"
   [ "$(wc -l <<<"$deploys")" -eq 5 ] || { echo "expected 5 Deployments in $ns, got: $deploys" >&2; return 1; }
   kc -n "$ns" wait --for=condition=Available deployment --all --timeout=300s
-  if kc -n "$ns" get job -o name 2>/dev/null | grep -q bootstrap; then echo "bootstrap Job still exists in $ns (hook-succeeded should delete it)" >&2; return 1; fi
+  jobs="$(kc -n "$ns" get job -o name 2>/dev/null || true)"
+  if grep -q bootstrap <<<"$jobs"; then echo "bootstrap Job still exists in $ns (hook-succeeded should delete it)" >&2; return 1; fi
 }
 
 # login NS [TOKEN_OUT]: admin login from a one-shot pod (labelled so the admin listener's policy admits it). With TOKEN_OUT the

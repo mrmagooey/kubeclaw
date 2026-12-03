@@ -3205,6 +3205,8 @@ fn assert_no_default_install_residue(rendered: &str, who: &str) {
         ".kubeclaw.svc.",
         "namespace: kubeclaw\n",
         "kubeclaw-install-network",
+        "10.96.0.53",
+        "10.96.0.54",
     ] {
         assert!(
             !rendered.contains(needle),
@@ -3272,6 +3274,17 @@ fn two_installs_share_no_cluster_scoped_name_no_clusterip_and_no_cross_namespace
         cluster_ips(&da),
         cluster_ips(&db)
     );
+    for (docs, ns) in [(&da, "tenant-a"), (&db, "tenant-b")] {
+        let binding = find(
+            docs,
+            "ClusterRoleBinding",
+            &format!("{ns}-coordinator-auth-delegator"),
+        );
+        assert_eq!(
+            str_at(binding, &["roleRef", "name"]),
+            "system:auth-delegator"
+        );
+    }
     assert_fan_out(&da, "tenant-a", "10.96.1.53", "10.96.1.54");
     assert_fan_out(&db, "tenant-b", "10.96.2.53", "10.96.2.54");
     let label =
