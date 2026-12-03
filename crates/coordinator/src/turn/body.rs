@@ -892,7 +892,7 @@ async fn consume_model_stream(
     // One record per call, however it ends: at the end of the stream below (a stream cut after its usage block still spent those
     // tokens) or, when the turn body is dropped mid-stream (cancel, deadline), by the guard's drop.
     let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &deps.model);
-    let reply = read_model_stream(deps, ctx, trail, tap, req, batch_no, visible, thinking_frames, call_thinking, covered, narrated, &mut rec.usage).await;
+    let reply = read_model_stream(deps, ctx, trail, tap, req, batch_no, visible, thinking_frames, call_thinking, covered, narrated, &mut rec).await;
     rec.finish().await;
     reply
 }
@@ -910,7 +910,7 @@ async fn read_model_stream(
     call_thinking: Option<u32>,
     covered: bool,
     narrated: bool,
-    ledger: &mut crate::usage::CallUsage,
+    rec: &mut crate::usage::RecordOnDrop,
 ) -> anyhow::Result<StreamedReply> {
     // `model.finished` is published when the scope drops: at the end of the stream below, or on an error or a dropped turn.
     let mut model_scope = tap.model_call(batch_no, &deps.model);
@@ -978,7 +978,7 @@ async fn read_model_stream(
                 cache_read_tokens,
                 output_tokens,
             } => {
-                ledger.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+                rec.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
                 // Saturating, not wrapping: `prompt_tokens` is `i32` in
                 // the store (spec T1), and a `u32` input_tokens count
                 // above `i32::MAX` must clamp rather than go negative.
@@ -986,6 +986,7 @@ async fn read_model_stream(
                 call_usage.set(input_tokens, output_tokens);
                 model_scope.usage(input_tokens, output_tokens);
             }
+            StreamEvent::Served { model, .. } => rec.set_model(&model),
         }
     }
     drop(call_usage);

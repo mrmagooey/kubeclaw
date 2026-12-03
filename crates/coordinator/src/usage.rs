@@ -474,6 +474,13 @@ impl RecordOnDrop {
         &self.model
     }
 
+    /// Replaces the model the call is recorded under with the one that SERVED it (a fallback hop answered, not the requested model).
+    /// `settle` builds the `Measured` from `self.model` at the end, so the price, the ledger row and `kubeclaw_llm_calls_total{model}`
+    /// all follow it.
+    pub fn set_model(&mut self, model: &str) {
+        self.model = model.to_string();
+    }
+
     fn current(&self) -> Option<Measured> {
         self.measured
             .clone()
@@ -601,6 +608,28 @@ mod tests {
 
     fn prices() -> ModelPrices {
         ModelPrices::parse("claude-sonnet-4-5=3,15,3.75,0.30;claude-haiku-4-5=1,5,1.25,0.10;embed-small=0.02,0,0,0").unwrap()
+    }
+
+    #[tokio::test]
+    async fn set_model_changes_the_model_the_call_is_priced_and_recorded_under() {
+        let pool = PgPool::connect_lazy("postgres://u:p@127.0.0.1:1/none").unwrap();
+        let ctx = UsageContext {
+            principal: Uuid::nil(),
+            channel_instance: None,
+            conversation_id: None,
+            turn_id: None,
+            agent_run_id: None,
+            source: Source::Turn,
+            via: None,
+        };
+        let mut rec = RecordOnDrop::new(&pool, &Arc::new(UsageSettings::default()), ctx, "model-a");
+        rec.usage.set(10, 0, 0, Some(5));
+        assert_eq!(rec.model(), "model-a");
+        assert_eq!(rec.usage.finish(rec.model()).unwrap().model, "model-a");
+        rec.set_model("model-b");
+        assert_eq!(rec.model(), "model-b");
+        assert_eq!(rec.usage.finish(rec.model()).unwrap().model, "model-b");
+        rec.done = true; // nothing to record: keep the drop away from the database
     }
 
     #[test]

@@ -3907,6 +3907,7 @@ async fn compact(
                 output_tokens,
                 ..
             }) => rec.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens),
+            Ok(StreamEvent::Served { model, .. }) => rec.set_model(&model),
             Ok(_) => {}
             Err(e) => {
                 streamed = Err(e);

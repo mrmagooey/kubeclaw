@@ -109,6 +109,10 @@ pub enum StreamEvent {
         cache_read_tokens: u32,
         output_tokens: Option<u32>,
     },
+    /// The model and provider that actually answer this stream. Emitted FIRST by `RoutingProvider` on every stream (a fallback hop
+    /// answers under another model than the one requested); a provider used on its own never emits it, and a consumer that never sees
+    /// it records the requested model.
+    Served { model: String, provider: String },
 }
 
 impl StreamEvent {
