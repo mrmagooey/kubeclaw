@@ -657,11 +657,14 @@ pub async fn http_login(addr: std::net::SocketAddr, username: &str, password: &s
         .unwrap();
     let status = resp.status();
     let body = resp.text().await.unwrap();
-    let v: serde_json::Value = serde_json::from_str(&body)
-        .unwrap_or_else(|e| panic!("login of {username:?} answered {status} with a non-JSON body {body:?}: {e}"));
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| {
+        panic!("login of {username:?} answered {status} with a non-JSON body {body:?}: {e}")
+    });
     v["token"]
         .as_str()
-        .unwrap_or_else(|| panic!("login of {username:?} answered {status} without a token: {body}"))
+        .unwrap_or_else(|| {
+            panic!("login of {username:?} answered {status} without a token: {body}")
+        })
         .to_string()
 }
 
