@@ -128,7 +128,7 @@ JSON
 
 # ---- cross-tenant token: tenant-a's token must be refused by tenant-b's admin API; tenant-b's own token is the control ----
 # One authenticated GET on the admin API; prints the exact HTTP status (busybox wget -S echoes the status line, also for non-2xx).
-ADMIN_CMD='t=$(cat); s=$(wget -S -q -O /dev/null --header "Authorization: Bearer $t" http://coordinator:9002/admin/users 2>&1 | grep -o "HTTP/[0-9.]* [0-9][0-9][0-9]" | tail -n 1 | grep -o "[0-9][0-9][0-9]$"); echo status=$s; echo rc=0'
+ADMIN_CMD='t=$(cat); s=$(wget -S -O /dev/null --header "Authorization: Bearer $t" http://coordinator:9002/admin/users 2>&1 | grep -o "HTTP/[0-9.]* [0-9][0-9][0-9]" | tail -n 1 | grep -o "[0-9][0-9][0-9]$"); echo status=$s; echo rc=0'
 own="$(run_pod "$B" kubeclaw.io/admin-client=true "$TMP/token-b" "$ADMIN_CMD")" || { echo "own-token control pod failed" >&2; exit 1; }
 grep -q '^status=200$' <<<"$own" || { echo "tenant-b's own token did not get HTTP 200 (control):" >&2; echo "$own" >&2; exit 1; }
 cross="$(run_pod "$B" kubeclaw.io/admin-client=true "$TMP/token-a" "$ADMIN_CMD")" || { echo "cross-token pod failed" >&2; exit 1; }
