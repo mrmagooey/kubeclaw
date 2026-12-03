@@ -547,7 +547,8 @@ fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
         let key = match d["index"].as_u64() {
             Some(index) => index,
             // No `index`: a non-empty `id` matching any existing call continues it; a new non-empty `id` starts a new call, except that
-            // a latest call still without an id adopts it; anything else continues the latest call.
+            // a latest call still without an id adopts it when the fragment names no function (a named fragment is a new call);
+            // anything else continues the latest call.
             None => {
                 let by_id = (!id.is_empty())
                     .then(|| st.calls.iter().find(|(_, c)| c.id == id).map(|(k, _)| *k))
@@ -556,7 +557,8 @@ fn accumulate_tool_calls(deltas: &Value, st: &mut ChatState) {
                     (Some(k), _) => k,
                     (None, Some(last))
                         if id.is_empty()
-                            || st.calls.get(&last).is_some_and(|c| c.id.is_empty()) =>
+                            || (st.calls.get(&last).is_some_and(|c| c.id.is_empty())
+                                && d["function"]["name"].as_str().unwrap_or("").is_empty()) =>
                     {
                         last
                     }
@@ -1387,6 +1389,26 @@ mod tests {
         ])
         .await);
         assert_eq!(call_ids(&events), vec!["late".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn without_an_index_a_named_fragment_with_an_id_is_a_new_call_not_a_late_id() {
+        let events = ok(run(vec![
+            delta(
+                json!({"tool_calls": [{"function": {"name": "a", "arguments": "{}"}}]}),
+                None,
+            ),
+            delta(
+                json!({"tool_calls": [{"id": "b1", "function": {"name": "b", "arguments": "{}"}}]}),
+                None,
+            ),
+            delta(json!({}), Some("tool_calls")),
+        ])
+        .await);
+        let ids = call_ids(&events);
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        assert_eq!(ids[1], "b1");
+        assert!(ids[0].starts_with("call_"), "{ids:?}");
     }
 
     #[tokio::test]
