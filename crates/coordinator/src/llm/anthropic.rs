@@ -20,7 +20,7 @@
 //! live RPC to "ask the broker for a token".
 
 use super::common::{
-    check_buffer_within_cap, http_client, send_with_retry, LlmRequestError, ToolArgsNotJson, OMITTED_DOCUMENT_TEXT, STRAY_IMAGE_TEXT,
+    check_buffer_within_cap, http_client, in_stream_error, send_with_retry, LlmRequestError, ToolArgsNotJson, OMITTED_DOCUMENT_TEXT, STRAY_IMAGE_TEXT,
     TOKEN_TTL,
 };
 use super::{CompletionRequest, CompletionStream, LlmProvider, Message, Role, StreamEvent};
@@ -134,7 +134,8 @@ fn wire_role(role: &Role) -> &'static str {
 /// `tool_result.content` accepts text, image and document blocks). A `kubeclaw_image` anywhere else becomes
 /// `STRAY_IMAGE_TEXT`, a `kubeclaw_document` anywhere else (an assistant or tool-role top-level message) becomes `OMITTED_DOCUMENT_TEXT`: never sent in a shape the API
 /// would reject. A string `content` (every history row) and every non-array message are returned unchanged.
-fn map_neutral_blocks(role: &Role, content: &serde_json::Value) -> serde_json::Value {
+/// With `images == false` (a provider declared `noimages`) every image becomes `STRAY_IMAGE_TEXT` too.
+fn map_neutral_blocks(role: &Role, content: &serde_json::Value, images: bool) -> serde_json::Value {
     let Some(blocks) = content.as_array() else {
         return content.clone();
     };
@@ -146,7 +147,7 @@ fn map_neutral_blocks(role: &Role, content: &serde_json::Value) -> serde_json::V
                     Some(serde_json::Value::Array(parts)) => {
                         let mut nb = b.clone();
                         nb["content"] = serde_json::Value::Array(
-                            parts.iter().map(neutral_part_to_wire).collect(),
+                            parts.iter().map(|p| neutral_part_to_wire(p, images)).collect(),
                         );
                         nb
                     }
@@ -164,8 +165,11 @@ fn map_neutral_blocks(role: &Role, content: &serde_json::Value) -> serde_json::V
     serde_json::Value::Array(mapped)
 }
 
-fn neutral_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
+fn neutral_part_to_wire(p: &serde_json::Value, images: bool) -> serde_json::Value {
     match p.get("type").and_then(serde_json::Value::as_str) {
+        Some("kubeclaw_image") if !images => {
+            serde_json::json!({"type": "text", "text": STRAY_IMAGE_TEXT})
+        }
         Some("kubeclaw_image") => serde_json::json!({"type": "image",
             "source": {"type": "base64", "media_type": p["mime"], "data": p["data"]}}),
         Some("kubeclaw_document") => document_part_to_wire(p),
@@ -212,12 +216,107 @@ fn document_part_to_wire(p: &serde_json::Value) -> serde_json::Value {
     block
 }
 
+/// The per-request reversible tool-call id encoding: Anthropic accepts only `[a-zA-Z0-9_-]+` in a `tool_use` id, but a history row
+/// written by another provider (a fallback or routed Chat Completions model) may carry any string. A valid id is unchanged, every other
+/// byte becomes `_`, and a clash with a different id gets a `_2`, `_3`, ... suffix; a decoded id maps back.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct IdMap {
+    to_wire: HashMap<String, String>,
+    from_wire: HashMap<String, String>,
+}
+
+fn valid_wire_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+impl IdMap {
+    /// Every `tool_use.id` and `tool_result.tool_use_id` of the history; valid ids claim their own spelling first.
+    pub(crate) fn build(messages: &[Message]) -> Self {
+        let mut ids: Vec<&str> = Vec::new();
+        for b in messages.iter().filter_map(|m| m.content.as_array()).flatten() {
+            let key = match b.get("type").and_then(serde_json::Value::as_str) {
+                Some("tool_use") => "id",
+                Some("tool_result") => "tool_use_id",
+                _ => continue,
+            };
+            if let Some(id) = b.get(key).and_then(serde_json::Value::as_str) {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        let (valid, invalid): (Vec<&str>, Vec<&str>) =
+            ids.into_iter().partition(|i| valid_wire_id(i));
+        let mut map = IdMap::default();
+        for id in valid.into_iter().chain(invalid) {
+            let base: String = if valid_wire_id(id) {
+                id.to_string()
+            } else if id.is_empty() {
+                "_".to_string()
+            } else {
+                id.bytes()
+                    .map(|b| if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' { b as char } else { '_' })
+                    .collect()
+            };
+            let wire = if map.from_wire.contains_key(&base) {
+                (2u32..)
+                    .map(|n| format!("{base}_{n}"))
+                    .find(|c| !map.from_wire.contains_key(c))
+                    .expect("an unbounded counter always finds a free suffix")
+            } else {
+                base
+            };
+            map.from_wire.insert(wire.clone(), id.to_string());
+            map.to_wire.insert(id.to_string(), wire);
+        }
+        map
+    }
+
+    fn encode(&self, id: &str) -> String {
+        self.to_wire.get(id).cloned().unwrap_or_else(|| id.to_string())
+    }
+
+    /// The original id of a wire id; an unknown id passes through.
+    pub(crate) fn decode(&self, wire: &str) -> String {
+        self.from_wire.get(wire).cloned().unwrap_or_else(|| wire.to_string())
+    }
+
+    fn rewrite(&self, content: &mut serde_json::Value) {
+        let Some(blocks) = content.as_array_mut() else {
+            return;
+        };
+        for b in blocks {
+            let key = match b.get("type").and_then(serde_json::Value::as_str) {
+                Some("tool_use") => "id",
+                Some("tool_result") => "tool_use_id",
+                _ => continue,
+            };
+            if let Some(id) = b.get(key).and_then(serde_json::Value::as_str).map(|i| self.encode(i)) {
+                b[key] = serde_json::Value::String(id);
+            }
+        }
+    }
+}
+
+/// [`build_request`] for a provider that sends images, dropping the id map.
+#[cfg(test)]
 fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
+    build_request(req, true).0
+}
+
+/// The Messages request body for `req` (`images == false`: every image becomes `STRAY_IMAGE_TEXT`) and the id map the decoder reverses.
+fn build_request(req: &CompletionRequest, images: bool) -> (serde_json::Value, IdMap) {
+    let ids = IdMap::build(&req.messages);
     let messages: Vec<serde_json::Value> = req
         .messages
         .iter()
         .map(|m: &Message| {
-            serde_json::json!({ "role": wire_role(&m.role), "content": map_neutral_blocks(&m.role, &m.content) })
+            let mut content = map_neutral_blocks(&m.role, &m.content, images);
+            ids.rewrite(&mut content);
+            serde_json::json!({ "role": wire_role(&m.role), "content": content })
         })
         .collect();
     let tools: Vec<serde_json::Value> = req
@@ -244,7 +343,7 @@ fn build_request_body(req: &CompletionRequest) -> serde_json::Value {
     if let Some(budget) = req.thinking_budget {
         body["thinking"] = serde_json::json!({"type": "enabled", "budget_tokens": budget});
     }
-    body
+    (body, ids)
 }
 
 /// A data line for an error message: at most 200 characters, and withheld entirely when it could carry model thinking or a signature.
@@ -553,6 +652,22 @@ fn message_kind_and_output(block: &str) -> (Option<String>, Option<u32>) {
     (kind, output)
 }
 
+/// The error of an `event: error` block (an error after a 200: `overloaded_error`, `api_error`, ...), typed so the router can hop when
+/// nothing was emitted yet.
+fn error_event(block: &str) -> anyhow::Error {
+    let value = block
+        .lines()
+        .find_map(|l| l.strip_prefix("data: ").or_else(|| l.strip_prefix("data:")))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .unwrap_or_default();
+    in_stream_error(
+        "anthropic",
+        value["error"]["type"].as_str().unwrap_or("error"),
+        None,
+        value["error"]["message"].as_str().unwrap_or(""),
+    )
+}
+
 /// `decode_sse_event` plus the usage that spans two events: before a `message_delta`'s `End`, an output-token `Usage` carrying the
 /// input total `message_start` reported. A malformed output count, or a message with no usable input total, adds nothing.
 fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<StreamEvent>> {
@@ -562,6 +677,9 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
         Some(p) if kind.as_deref() != Some("message_delta") => return Err(p),
         p => p,
     };
+    if kind.as_deref() == Some("error") {
+        return Err(error_event(block));
+    }
     let decoded = match decode_sse_event(block, &mut st.open_blocks) {
         Err(e) if e.downcast_ref::<ToolArgsNotJson>().is_some() => {
             st.pending_tool_error = Some(e);
@@ -617,6 +735,7 @@ fn decode_sse_events(block: &str, st: &mut DecodeState) -> anyhow::Result<Vec<St
 /// event, hand each block to `decode_sse_event`.
 fn sse_to_events(
     mut bytes: impl futures::Stream<Item = reqwest::Result<bytes::Bytes>> + Unpin + Send + 'static,
+    ids: IdMap,
 ) -> impl futures::Stream<Item = anyhow::Result<StreamEvent>> + Send {
     async_stream::try_stream! {
         use futures::StreamExt;
@@ -628,7 +747,10 @@ fn sse_to_events(
             check_buffer_within_cap(&buf)?;
             while let Some(pos) = buf.find("\n\n") {
                 let event_block: String = buf.drain(..pos + 2).collect();
-                for event in decode_sse_events(&event_block, &mut state)? {
+                for mut event in decode_sse_events(&event_block, &mut state)? {
+                    if let StreamEvent::ToolCall { id, .. } = &mut event {
+                        *id = ids.decode(id);
+                    }
                     yield event;
                 }
             }
@@ -656,7 +778,7 @@ impl LlmProvider for AnthropicProvider {
 
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         let url = format!("{}/{}{}", self.broker_base_url, self.entry, self.path);
-        let body = build_request_body(&req);
+        let (body, ids) = build_request(&req, self.images);
         // Retries only happen inside `send_with_retry`, in the request/response-status phase; `sse_to_events` below is the first
         // point a stream is handed back.
         let resp = send_with_retry(&self.http, &url, &body, is_retryable_status, &self.provider, || {
@@ -666,7 +788,7 @@ impl LlmProvider for AnthropicProvider {
             ])
         })
         .await?;
-        Ok(Box::pin(sse_to_events(resp.bytes_stream())))
+        Ok(Box::pin(sse_to_events(resp.bytes_stream(), ids)))
     }
 }
 
@@ -1321,7 +1443,7 @@ mod tests {
             .map(|(n, v)| format!("event: {n}\ndata: {v}\n\n"))
             .collect();
         let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
-        let mut s = Box::pin(sse_to_events(bytes));
+        let mut s = Box::pin(sse_to_events(bytes, IdMap::default()));
         let mut out = Vec::new();
         while let Some(e) = s.next().await {
             out.push(e.expect("a well-formed stream"));
@@ -1443,7 +1565,7 @@ mod tests {
         use futures::StreamExt;
         let body: String = blocks.iter().map(|(n, v)| format!("event: {n}\ndata: {v}\n\n")).collect();
         let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
-        let mut s = Box::pin(sse_to_events(bytes));
+        let mut s = Box::pin(sse_to_events(bytes, IdMap::default()));
         let mut out = Vec::new();
         while let Some(e) = s.next().await {
             out.push(e);
@@ -1757,11 +1879,125 @@ mod tests {
             format_args!("event: {}\ndata: {}\n\n", tool_stop(0).0, tool_stop(0).1),
         );
         let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
-        let got: Vec<_> = Box::pin(sse_to_events(bytes)).collect().await;
+        let got: Vec<_> = Box::pin(sse_to_events(bytes, IdMap::default())).collect().await;
         assert_eq!(got.len(), 1, "{got:?}");
         let e = got[0].as_ref().unwrap_err().to_string();
         assert!(e.contains("toolu_0") && e.contains("non-JSON arguments"), "{e}");
         assert!(!e.contains("malformed SSE data line"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn an_error_event_is_a_typed_stream_error_by_class() {
+        use crate::llm::common::RequestFailure::Status;
+        let err = |kind: &str| {
+            (
+                "error",
+                serde_json::json!({"type": "error", "error": {"type": kind, "message": "m"}}),
+            )
+        };
+        for (kind, want) in [
+            ("overloaded_error", Some(Status(529))),
+            ("api_error", Some(Status(500))),
+            ("invalid_request_error", None),
+        ] {
+            let got = results_of(&[err(kind), text_delta(0, "never")]).await;
+            assert_eq!(got.len(), 1, "{kind}: the stream stops at the error");
+            let e = got[0].as_ref().unwrap_err();
+            assert_eq!(
+                e.downcast_ref::<LlmRequestError>().map(|r| r.failure),
+                want,
+                "{kind}"
+            );
+        }
+        // after text the error follows it
+        let got = results_of(&[text_delta(0, "a"), err("overloaded_error")]).await;
+        assert!(matches!(got[0], Ok(StreamEvent::TextDelta(_))) && got[1].is_err());
+    }
+
+    #[test]
+    fn a_noimages_provider_turns_every_image_into_the_omitted_text() {
+        let content = serde_json::json!([
+            {"type": "tool_result", "tool_use_id": "t1", "content": [
+                {"type": "kubeclaw_image", "mime": "image/png", "data": "AAAA"}]},
+            {"type": "kubeclaw_image", "mime": "image/png", "data": "AAAA"}
+        ]);
+        let req = req_with(Role::User, content);
+        let with = build_request(&req, true).0.to_string();
+        assert!(with.contains("\"type\":\"image\""), "{with}");
+        let without = build_request(&req, false).0.to_string();
+        assert!(!without.contains("\"image\"") && !without.contains("AAAA"), "{without}");
+        assert_eq!(without.matches(STRAY_IMAGE_TEXT).count(), 2, "{without}");
+    }
+
+    #[test]
+    fn tool_ids_outside_the_anthropic_alphabet_are_sanitised_reversibly() {
+        let msg = |role, content: serde_json::Value| Message { role, content };
+        let req = CompletionRequest {
+            messages: vec![
+                msg(
+                    Role::Assistant,
+                    serde_json::json!([
+                        {"type": "tool_use", "id": "call.1:a", "name": "t", "input": {}},
+                        {"type": "tool_use", "id": "call_1_a", "name": "t", "input": {}},
+                        {"type": "tool_use", "id": "toolu_ok", "name": "t", "input": {}}
+                    ]),
+                ),
+                msg(
+                    Role::Tool,
+                    serde_json::json!([
+                        {"type": "tool_result", "tool_use_id": "call.1:a", "content": "r"},
+                        {"type": "tool_result", "tool_use_id": "call_1_a", "content": "r"},
+                        {"type": "tool_result", "tool_use_id": "toolu_ok", "content": "r"}
+                    ]),
+                ),
+            ],
+            ..req_with(Role::User, serde_json::json!("x"))
+        };
+        let (body, ids) = build_request(&req, true);
+        let uses: Vec<&str> = body["messages"][0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["id"].as_str().unwrap())
+            .collect();
+        let results: Vec<&str> = body["messages"][1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["tool_use_id"].as_str().unwrap())
+            .collect();
+        assert_eq!(uses, results, "a result still names its call");
+        assert_eq!(uses[1], "call_1_a", "a valid id keeps its spelling");
+        assert_eq!(uses[0], "call_1_a_2", "the sanitised id never clashes with a valid one");
+        assert_eq!(uses[2], "toolu_ok");
+        assert!(uses
+            .iter()
+            .all(|i| i.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')));
+        assert_eq!(ids.decode("call_1_a_2"), "call.1:a");
+        assert_eq!(ids.decode("toolu_new"), "toolu_new");
+    }
+
+    #[tokio::test]
+    async fn a_decoded_tool_call_id_maps_back_through_the_request_map() {
+        use futures::StreamExt;
+        let ids = IdMap::build(&[Message {
+            role: Role::Assistant,
+            content: serde_json::json!([{"type": "tool_use", "id": "toolu.0", "name": "t", "input": {}}]),
+        }]);
+        let body: String = [tool_start(0), tool_delta(0, "{}"), tool_stop(0)]
+            .iter()
+            .map(|(n, v)| format!("event: {n}\ndata: {v}\n\n"))
+            .collect();
+        let bytes = futures::stream::iter(vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(body))]);
+        let got: Vec<_> = Box::pin(sse_to_events(bytes, ids)).collect().await;
+        let ids: Vec<String> = got
+            .into_iter()
+            .filter_map(|e| match e.unwrap() {
+                StreamEvent::ToolCall { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["toolu.0"], "the wire id `toolu_0` is the request's sanitised `toolu.0`");
     }
 
     #[tokio::test]
@@ -1807,7 +2043,7 @@ mod stream_tests {
         let oversized = "event: content_block_delta\ndata: ".to_string()
             + &"x".repeat(MAX_SSE_BUFFER_BYTES + 1);
         let chunks = vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(oversized))];
-        let mut stream = Box::pin(sse_to_events(futures::stream::iter(chunks)));
+        let mut stream = Box::pin(sse_to_events(futures::stream::iter(chunks), IdMap::default()));
 
         let first = stream
             .next()
@@ -1833,7 +2069,7 @@ mod stream_tests {
             "data: not-json-at-all\n\n",
         );
         let chunks = vec![Ok::<_, reqwest::Error>(bytes::Bytes::from(payload))];
-        let mut stream = Box::pin(sse_to_events(futures::stream::iter(chunks)));
+        let mut stream = Box::pin(sse_to_events(futures::stream::iter(chunks), IdMap::default()));
 
         let first = stream
             .next()

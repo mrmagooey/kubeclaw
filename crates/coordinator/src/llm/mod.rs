@@ -246,11 +246,13 @@ async fn complete_metered_with(
 pub(crate) struct MeteredStream {
     inner: CompletionStream,
     timer: crate::turn::metrics::LlmTimer<'static>,
+    /// An item (event or error) was already yielded: a stream that ends without ever yielding one is a failed call, not `ok`.
+    seen: bool,
 }
 
 impl MeteredStream {
     pub(crate) fn new(inner: CompletionStream, timer: crate::turn::metrics::LlmTimer<'static>) -> Self {
-        Self { inner, timer }
+        Self { inner, timer, seen: false }
     }
 }
 
@@ -263,8 +265,13 @@ impl futures::Stream for MeteredStream {
         if let std::task::Poll::Ready(item) = &polled {
             match item {
                 Some(Err(e)) => self.timer.finish(LlmOutcome::from_error(e)),
-                Some(Ok(StreamEvent::End { .. })) | None => self.timer.finish(LlmOutcome::Ok),
+                Some(Ok(StreamEvent::End { .. })) => self.timer.finish(LlmOutcome::Ok),
+                None if self.seen => self.timer.finish(LlmOutcome::Ok),
+                None => self.timer.finish(LlmOutcome::Transport),
                 Some(Ok(_)) => {}
+            }
+            if item.is_some() {
+                self.seen = true;
             }
         }
         polled
@@ -322,7 +329,7 @@ mod tests {
         let (c, h) = families();
         let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
         let inner: CompletionStream = Box::pin(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })]));
-        let mut s = MeteredStream { inner, timer };
+        let mut s = MeteredStream { inner, timer, seen: false };
         assert!(matches!(s.next().await, Some(Ok(StreamEvent::End { .. }))));
         drop(s);
         assert_eq!((count(c, "ok"), count(c, "cancelled")), (1, 0));

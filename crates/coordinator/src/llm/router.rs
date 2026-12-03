@@ -6,6 +6,9 @@
 //! Fallback (`KUBECLAW_MODEL_FALLBACKS`): when the call for the REQUESTED model fails before its stream yields anything with an eligible
 //! error ([`fallback_eligible`]), the next model of that model's chain is tried with a stripped request ([`for_hop`]). The first item of
 //! the stream is peeked so a failure that only shows on the first read hops too; once an item is committed nothing is retried or hopped.
+//! A stream that ends with no event at all is a `Transport` failure (never an empty commit). A hop of a model that has a chain waits at
+//! most the head timeout for the HTTP status and headers (`Timeout`), and a model that failed eligibly is skipped for the cooldown by later
+//! calls with another target left (counted like a hop); the last target of a chain and a model without a chain are never skipped.
 //! Every stream starts with `StreamEvent::Served`, naming the model and provider that answer it. The router meters every hop's final
 //! outcome (`LlmProvider::meters_requests`); the retried attempts inside a provider were counted by the provider.
 
@@ -20,6 +23,8 @@ use futures::StreamExt;
 use kubeclaw_broker::KeyRing;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 pub struct RoutingProvider {
     default: String,
@@ -27,6 +32,12 @@ pub struct RoutingProvider {
     routes: HashMap<String, String>,
     /// Requested model -> the models tried after it, in order.
     fallbacks: HashMap<String, Vec<String>>,
+    /// The wait for the response head of a hop that has a next target (`None`: unbounded beyond the client's total timeout).
+    head_timeout: Option<Duration>,
+    /// How long a model that failed eligibly is skipped (zero: never).
+    cooldown: Duration,
+    /// Model -> when its cooldown ends and the outcome that started it (the reason of the counted skips).
+    cooled: Mutex<HashMap<String, (Instant, LlmOutcome)>>,
 }
 
 impl RoutingProvider {
@@ -49,7 +60,56 @@ impl RoutingProvider {
             providers,
             routes,
             fallbacks: HashMap::new(),
+            head_timeout: None,
+            cooldown: Duration::ZERO,
+            cooled: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Bounds the wait for the HTTP status and headers of every hop that has a next target.
+    pub fn with_head_timeout(mut self, t: Duration) -> Self {
+        self.head_timeout = Some(t);
+        self
+    }
+
+    /// Skips a model that failed eligibly for `d` (zero turns it off).
+    pub fn with_cooldown(mut self, d: Duration) -> Self {
+        self.cooldown = d;
+        self
+    }
+
+    /// The outcome that cooled `model` when its cooldown is still running.
+    fn cooled_reason(&self, model: &str) -> Option<LlmOutcome> {
+        if self.cooldown.is_zero() {
+            return None;
+        }
+        let mut cooled = self.cooled.lock().unwrap_or_else(|p| p.into_inner());
+        match cooled.get(model) {
+            Some((until, reason)) if *until > Instant::now() => Some(*reason),
+            Some(_) => {
+                cooled.remove(model);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn set_cooled(&self, model: &str, reason: LlmOutcome) {
+        if !self.cooldown.is_zero() {
+            self.cooled
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(model.to_string(), (Instant::now() + self.cooldown, reason));
+        }
+    }
+
+    fn clear_cooled(&self, model: &str) {
+        if !self.cooldown.is_zero() {
+            self.cooled
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(model);
+        }
     }
 
     /// Sets the fallback chains (requested model -> models tried after it).
@@ -76,9 +136,23 @@ impl RoutingProvider {
         name: &str,
         model: &str,
         req: CompletionRequest,
+        head_timeout: Option<Duration>,
     ) -> anyhow::Result<CompletionStream> {
         let mut timer = LlmTimer::start(name);
-        let mut stream = match self.providers[name].complete(req).await {
+        let call = self.providers[name].complete(req);
+        let called = match head_timeout {
+            None => call.await,
+            Some(t) => tokio::time::timeout(t, call).await.unwrap_or_else(|_| {
+                Err(LlmRequestError::new(
+                    format!(
+                        "no HTTP response head from provider {name:?} within {} s (KUBECLAW_LLM_HEAD_TIMEOUT_SECS)",
+                        t.as_secs()
+                    ),
+                    RequestFailure::Timeout,
+                ))
+            }),
+        };
+        let mut stream = match called {
             Ok(s) => s,
             Err(e) => {
                 timer.finish(LlmOutcome::from_error(&e));
@@ -90,14 +164,22 @@ impl RoutingProvider {
                 timer.finish(LlmOutcome::from_error(&e));
                 return Err(e);
             }
-            Some(Ok(ev)) => Some(Ok(ev)),
-            None => None,
+            Some(Ok(ev)) => Ok(ev),
+            // A stream with no event at all (a 200 that was not an SSE body, or cut at once) is a failed call, never an empty reply.
+            None => {
+                let e = LlmRequestError::new(
+                    format!("provider {name:?} ended the response without any event"),
+                    RequestFailure::Transport,
+                );
+                timer.finish(LlmOutcome::from_error(&e));
+                return Err(e);
+            }
         };
         let served = StreamEvent::Served {
             model: model.to_string(),
             provider: name.to_string(),
         };
-        let committed: CompletionStream = Box::pin(futures::stream::iter(first).chain(stream));
+        let committed: CompletionStream = Box::pin(futures::stream::iter([first]).chain(stream));
         Ok(Box::pin(
             futures::stream::once(std::future::ready(Ok(served)))
                 .chain(MeteredStream::new(committed, timer)),
@@ -122,20 +204,36 @@ impl LlmProvider for RoutingProvider {
         );
         let mut original = Some(req);
         for (i, model) in chain.iter().enumerate() {
-            let hop = match (i, i + 1 < chain.len()) {
+            let next = chain.get(i + 1);
+            // A cooled model is skipped straight to the next target, which counts like a hop; the last target is always tried.
+            if let (Some(next), Some(reason)) = (next, self.cooled_reason(model)) {
+                record_llm_fallback(model, next, reason);
+                tracing::warn!(
+                    from_model = %model, to_model = %next, reason = reason.as_str(),
+                    "LLM model is cooling down after a failure; skipping it for the fallback model"
+                );
+                continue;
+            }
+            let hop = match (i, next.is_some()) {
                 (0, true) => original.clone().expect("kept while a hop remains"),
                 (0, false) => original.take().expect("taken once"),
                 _ => for_hop(original.as_ref().expect("kept while a hop remains"), model),
             };
             let name = self.provider_name_for(model);
-            let e = match self.attempt(name, model, hop).await {
-                Ok(stream) => return Ok(stream),
+            // The head timeout bounds only a call that can hop: the last target keeps the client's total timeout.
+            let head = next.and(self.head_timeout);
+            let e = match self.attempt(name, model, hop, head).await {
+                Ok(stream) => {
+                    self.clear_cooled(model);
+                    return Ok(stream);
+                }
                 Err(e) => e,
             };
-            let Some(next) = chain.get(i + 1).filter(|_| fallback_eligible(&e)) else {
+            let Some(next) = next.filter(|_| fallback_eligible(&e)) else {
                 return Err(e);
             };
             let reason = LlmOutcome::from_error(&e);
+            self.set_cooled(model, reason);
             record_llm_fallback(model, next, reason);
             tracing::warn!(
                 from_model = %model, to_model = %next, provider = %name, reason = reason.as_str(), error = %format!("{e:#}"),
@@ -259,7 +357,10 @@ pub fn build_routing_provider(
         .map(|(m, c)| (m.clone(), c.clone()))
         .collect();
     Ok(Arc::new(
-        RoutingProvider::new(DEFAULT_PROVIDER, providers, routes)?.with_fallbacks(fallbacks),
+        RoutingProvider::new(DEFAULT_PROVIDER, providers, routes)?
+            .with_fallbacks(fallbacks)
+            .with_head_timeout(Duration::from_secs(routing.head_timeout_secs))
+            .with_cooldown(Duration::from_secs(routing.fallback_cooldown_secs)),
     ))
 }
 
@@ -268,6 +369,7 @@ mod tests {
     use super::*;
     use futures::StreamExt;
     use std::sync::Mutex;
+    use std::time::Duration;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -295,7 +397,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((self.name.to_string(), req.model));
-            Ok(Box::pin(futures::stream::empty()))
+            Ok(Box::pin(futures::stream::iter([Ok(StreamEvent::End {
+                stop_reason: "end_turn".into(),
+            })])))
         }
         fn supports_images(&self) -> bool {
             self.images
@@ -777,15 +881,191 @@ event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
     }
 
     #[tokio::test]
-    async fn an_empty_stream_commits_with_only_served() {
+    async fn an_empty_stream_is_a_transport_error_that_hops_and_is_not_recorded_ok() {
+        let ok_before = requests("ok", "anthropic");
+        let before = fallbacks_total("empty-a", "empty-b", "transport");
         let (r, calls) = scripted_router(
             vec![("anthropic", vec![Ok(vec![])])],
             &[],
-            &[("fb-a", &["fb-b"])],
+            &[("empty-a", &["empty-b"])],
         );
-        let got = drain(r.complete(request("fb-a")).await.unwrap()).await;
-        assert_eq!(got, vec![served("fb-a", "anthropic")]);
-        assert_eq!(models(&calls), ["fb-a"]);
+        let got = drain(r.complete(request("empty-a")).await.unwrap()).await;
+        assert_eq!(
+            got,
+            vec![served("empty-b", "anthropic"), format!("{:?}", end())]
+        );
+        assert_eq!(models(&calls), ["empty-a", "empty-b"]);
+        assert_eq!(
+            fallbacks_total("empty-a", "empty-b", "transport") - before,
+            1
+        );
+        assert_eq!(
+            requests("ok", "anthropic") - ok_before,
+            1.0,
+            "only the answered hop is ok"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_empty_stream_with_no_target_left_is_the_error() {
+        let (r, _) = scripted_router(vec![("anthropic", vec![Ok(vec![])])], &[], &[]);
+        let e = r.complete(request("empty-solo")).await.err().unwrap();
+        let t = e.downcast_ref::<LlmRequestError>().expect("typed");
+        assert_eq!(t.failure, RequestFailure::Transport);
+    }
+
+    fn cool(r: RoutingProvider, secs: u64) -> RoutingProvider {
+        r.with_cooldown(Duration::from_secs(secs))
+    }
+
+    #[tokio::test]
+    async fn a_cooled_primary_is_skipped_and_counted_like_a_hop() {
+        let before = fallbacks_total("cool-a", "cool-b", "http_5xx");
+        let (r, calls) = scripted_router(
+            vec![("anthropic", vec![Err(status(503))])],
+            &[],
+            &[("cool-a", &["cool-b"])],
+        );
+        let r = cool(r, 60);
+        drain(r.complete(request("cool-a")).await.unwrap()).await;
+        drain(r.complete(request("cool-a")).await.unwrap()).await;
+        drain(r.complete(request("cool-a")).await.unwrap()).await;
+        assert_eq!(
+            models(&calls),
+            ["cool-a", "cool-b", "cool-b", "cool-b"],
+            "the primary is tried once, then skipped"
+        );
+        assert_eq!(fallbacks_total("cool-a", "cool-b", "http_5xx") - before, 3);
+    }
+
+    #[tokio::test]
+    async fn the_cooldown_ends_and_a_success_clears_it() {
+        let (r, calls) = scripted_router(
+            vec![("anthropic", vec![Err(status(503))])],
+            &[],
+            &[("cool-c", &["cool-d"])],
+        );
+        let r = r.with_cooldown(Duration::from_millis(60));
+        drain(r.complete(request("cool-c")).await.unwrap()).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let got = drain(r.complete(request("cool-c")).await.unwrap()).await;
+        assert_eq!(got[0], served("cool-c", "anthropic"), "the primary is back");
+        assert_eq!(models(&calls), ["cool-c", "cool-d", "cool-c"]);
+    }
+
+    #[tokio::test]
+    async fn the_cooldown_never_skips_the_last_target_nor_a_model_without_a_chain() {
+        let (r, calls) = scripted_router(
+            vec![(
+                "anthropic",
+                vec![
+                    Err(status(503)),
+                    Err(status(503)),
+                    Err(status(503)),
+                    Err(status(503)),
+                ],
+            )],
+            &[],
+            &[("cool-e", &["cool-f"])],
+        );
+        let r = cool(r, 60);
+        assert!(r.complete(request("cool-e")).await.is_err());
+        // cool-e is cooled, the last target cool-f failed too but is never cooled or skipped
+        assert!(r.complete(request("cool-e")).await.is_err());
+        assert_eq!(models(&calls), ["cool-e", "cool-f", "cool-f"]);
+        // a model with no chain: every call goes to the provider
+        let (r, calls) = scripted_router(
+            vec![("anthropic", vec![Err(status(503)), Err(status(503))])],
+            &[],
+            &[],
+        );
+        let r = cool(r, 60);
+        assert!(r.complete(request("solo")).await.is_err());
+        assert!(r.complete(request("solo")).await.is_err());
+        assert_eq!(models(&calls), ["solo", "solo"]);
+    }
+
+    #[tokio::test]
+    async fn a_zero_cooldown_and_a_final_error_never_cool() {
+        let (r, calls) = scripted_router(
+            vec![(
+                "anthropic",
+                vec![
+                    Err(status(503)),
+                    Err(status(503)),
+                    Err(status(400)),
+                    Ok(vec![Ok(end())]),
+                ],
+            )],
+            &[],
+            &[("cool-g", &["cool-h"]), ("cool-i", &["cool-j"])],
+        );
+        // cooldown 0: the primary is asked again on the next call
+        let r = cool(r, 0);
+        assert!(
+            r.complete(request("cool-g")).await.is_err(),
+            "both hops 503"
+        );
+        assert_eq!(models(&calls), ["cool-g", "cool-h"]);
+        // a final 400 never cools, with the cooldown on
+        let r = r.with_cooldown(Duration::from_secs(60));
+        assert!(r.complete(request("cool-i")).await.is_err());
+        drain(r.complete(request("cool-i")).await.unwrap()).await;
+        assert_eq!(models(&calls), ["cool-g", "cool-h", "cool-i", "cool-i"]);
+    }
+
+    /// Answers `complete` only after `delay`.
+    struct Slow(Duration);
+    #[async_trait]
+    impl LlmProvider for Slow {
+        async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+            tokio::time::sleep(self.0).await;
+            Ok(Box::pin(futures::stream::iter([Ok(end())])))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_head_timeout_hops_a_model_with_a_chain_and_spares_one_without() {
+        let providers = BTreeMap::from([
+            (
+                "anthropic".to_string(),
+                Arc::new(Hang) as Arc<dyn LlmProvider>,
+            ),
+            (
+                "fast".to_string(),
+                Arc::new(Slow(Duration::ZERO)) as Arc<dyn LlmProvider>,
+            ),
+            (
+                "slow".to_string(),
+                Arc::new(Slow(Duration::from_millis(150))) as Arc<dyn LlmProvider>,
+            ),
+        ]);
+        let routes = HashMap::from([
+            ("hang-a".to_string(), "anthropic".to_string()),
+            ("hang-b".to_string(), "fast".to_string()),
+            ("slow-solo".to_string(), "slow".to_string()),
+            ("slow-last".to_string(), "slow".to_string()),
+        ]);
+        let before = fallbacks_total("hang-a", "hang-b", "timeout");
+        let r = RoutingProvider::new("anthropic", providers, routes)
+            .unwrap()
+            .with_fallbacks(HashMap::from([
+                ("hang-a".to_string(), vec!["hang-b".to_string()]),
+                ("slow-first".to_string(), vec!["slow-last".to_string()]),
+            ]))
+            .with_head_timeout(Duration::from_millis(50));
+        let got = drain(r.complete(request("hang-a")).await.unwrap()).await;
+        assert_eq!(got[0], served("hang-b", "fast"));
+        assert_eq!(fallbacks_total("hang-a", "hang-b", "timeout") - before, 1);
+        // no chain: the 150 ms answer is not cut by the 50 ms head timeout
+        assert!(r.complete(request("slow-solo")).await.is_ok());
+        // the last target of a chain is not cut either
+        let r2 = r.with_fallbacks(HashMap::from([(
+            "hang-a".to_string(),
+            vec!["slow-last".to_string()],
+        )]));
+        let got = drain(r2.complete(request("hang-a")).await.unwrap()).await;
+        assert_eq!(got[0], served("slow-last", "slow"));
     }
 
     #[tokio::test]

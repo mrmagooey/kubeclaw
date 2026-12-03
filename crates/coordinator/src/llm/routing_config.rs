@@ -9,6 +9,8 @@ use std::ffi::{OsStr, OsString};
 const PROVIDERS_VAR: &str = "KUBECLAW_LLM_PROVIDERS";
 const ROUTES_VAR: &str = "KUBECLAW_MODEL_ROUTES";
 const FALLBACKS_VAR: &str = "KUBECLAW_MODEL_FALLBACKS";
+const HEAD_TIMEOUT_VAR: &str = "KUBECLAW_LLM_HEAD_TIMEOUT_SECS";
+const COOLDOWN_VAR: &str = "KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS";
 /// The longest fallback chain of one model.
 pub const MAX_FALLBACKS: usize = 3;
 /// The name of the built-in provider, and of the default route target.
@@ -49,6 +51,10 @@ pub struct LlmRouting {
     pub routes: BTreeMap<String, String>,
     /// Primary model to its fallback models, in order. Chains are not followed transitively.
     pub fallbacks: BTreeMap<String, Vec<String>>,
+    /// `KUBECLAW_LLM_HEAD_TIMEOUT_SECS`: the wait for the HTTP status and headers of a call whose model has a fallback chain.
+    pub head_timeout_secs: u64,
+    /// `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS`: how long a model that failed eligibly is skipped (0 = off).
+    pub fallback_cooldown_secs: u64,
 }
 
 fn builtin() -> ProviderSpec {
@@ -69,6 +75,8 @@ impl Default for LlmRouting {
             providers: BTreeMap::from([(b.name.clone(), b)]),
             routes: BTreeMap::new(),
             fallbacks: BTreeMap::new(),
+            head_timeout_secs: super::common::DEFAULT_HEAD_TIMEOUT_SECS,
+            fallback_cooldown_secs: super::common::DEFAULT_FALLBACK_COOLDOWN_SECS,
         }
     }
 }
@@ -282,6 +290,7 @@ impl LlmRouting {
             providers,
             routes,
             fallbacks: BTreeMap::new(),
+            ..Self::default()
         })
     }
 
@@ -291,13 +300,28 @@ impl LlmRouting {
         Ok(self)
     }
 
-    /// Reads the three variables through `lookup` and parses them.
+    /// Reads the three variables and the two timing variables through `lookup` and parses them; a malformed value is a startup error.
     pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<OsString>) -> anyhow::Result<Self> {
-        Self::parse(
+        let mut routing = Self::parse(
             lookup(PROVIDERS_VAR).as_deref(),
             lookup(ROUTES_VAR).as_deref(),
         )?
-        .with_fallbacks(lookup(FALLBACKS_VAR).as_deref())
+        .with_fallbacks(lookup(FALLBACKS_VAR).as_deref())?;
+        routing.head_timeout_secs = crate::config::parse_bounded_seconds(
+            HEAD_TIMEOUT_VAR,
+            lookup(HEAD_TIMEOUT_VAR).as_deref(),
+            super::common::DEFAULT_HEAD_TIMEOUT_SECS,
+            1,
+            super::common::REQUEST_TIMEOUT.as_secs(),
+        )?;
+        routing.fallback_cooldown_secs = crate::config::parse_bounded_seconds(
+            COOLDOWN_VAR,
+            lookup(COOLDOWN_VAR).as_deref(),
+            super::common::DEFAULT_FALLBACK_COOLDOWN_SECS,
+            0,
+            3600,
+        )?;
+        Ok(routing)
     }
 
     /// Every model id the configuration names: routed models, fallback primaries and fallback targets, sorted and deduplicated.
@@ -334,6 +358,35 @@ impl LlmRouting {
                     out.push(format!(
                         "model \"{target}\" is a fallback of \"{primary}\" but its configured context window {w} is smaller than {p} (see \"Multiple providers, routing and fallback\" in docs/INSTALL.md): a request sized for the primary may be rejected"
                     ));
+                }
+            }
+        }
+        out
+    }
+
+    /// One warning per fallback target whose provider lacks a capability its primary's provider has (images, documents): after a hop the
+    /// target receives the same history with those blocks replaced by `[image omitted]` / `[document omitted]`.
+    pub fn fallback_capability_warnings(&self) -> Vec<String> {
+        let caps = |model: &str| {
+            self.providers
+                .get(self.provider_name_for(model))
+                .map(|p| (!p.noimages, p.kind == ProviderKind::Anthropic))
+        };
+        let mut out = Vec::new();
+        for (primary, chain) in &self.fallbacks {
+            let Some((p_img, p_doc)) = caps(primary) else {
+                continue;
+            };
+            for target in chain {
+                let Some((t_img, t_doc)) = caps(target) else {
+                    continue;
+                };
+                for (lost, what) in [(p_img && !t_img, "images"), (p_doc && !t_doc, "documents")] {
+                    if lost {
+                        out.push(format!(
+                            "model \"{target}\" is a fallback of \"{primary}\" but its provider cannot take {what} and the primary's can (see \"Multiple providers, routing and fallback\" in docs/INSTALL.md): after a hop the {what} of the request reach it only as an omitted-placeholder text"
+                        ));
+                    }
                 }
             }
         }
@@ -528,6 +581,72 @@ mod tests {
         assert!(r
             .fallback_window_warnings(&Default::default(), 100_000)
             .is_empty());
+    }
+
+    #[test]
+    fn capability_warnings_name_a_target_that_lacks_what_its_primary_has() {
+        // the primary is on the built-in Anthropic provider (images and documents); `vision-less` is routed to a noimages chat provider
+        let r = LlmRouting::parse(
+            os("plain=openai_chat:openai:noimages;full=openai_chat:vision"),
+            os("t-plain=plain;t-full=full"),
+        )
+        .unwrap()
+        .with_fallbacks(os("p=t-plain,t-full;t-full=t-plain;q=p"))
+        .unwrap();
+        let got = r.fallback_capability_warnings();
+        let has = |primary: &str, target: &str, what: &str| {
+            got.iter().any(|w| {
+                w.contains(&format!("\"{target}\" is a fallback of \"{primary}\""))
+                    && w.contains(&format!("cannot take {what}"))
+            })
+        };
+        assert!(
+            has("p", "t-plain", "images") && has("p", "t-plain", "documents"),
+            "{got:?}"
+        );
+        assert!(
+            has("p", "t-full", "documents") && !has("p", "t-full", "images"),
+            "{got:?}"
+        );
+        // a chat primary with images, a noimages chat target: images only (neither takes documents)
+        assert!(
+            has("t-full", "t-plain", "images") && !has("t-full", "t-plain", "documents"),
+            "{got:?}"
+        );
+        // an Anthropic target after an Anthropic primary loses nothing
+        assert!(
+            !got.iter().any(|w| w.contains("fallback of \"q\"")),
+            "{got:?}"
+        );
+        assert!(LlmRouting::default()
+            .fallback_capability_warnings()
+            .is_empty());
+    }
+
+    #[test]
+    fn the_timing_variables_default_parse_and_refuse_bad_values() {
+        let from = |head: Option<&str>, cool: Option<&str>| {
+            LlmRouting::from_lookup(&|k: &str| match k {
+                "KUBECLAW_LLM_HEAD_TIMEOUT_SECS" => head.map(OsString::from),
+                "KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS" => cool.map(OsString::from),
+                _ => None,
+            })
+        };
+        let d = from(None, None).unwrap();
+        assert_eq!((d.head_timeout_secs, d.fallback_cooldown_secs), (60, 30));
+        let r = from(Some("5"), Some("0")).unwrap();
+        assert_eq!((r.head_timeout_secs, r.fallback_cooldown_secs), (5, 0));
+        for bad in ["0", "301", "x", "", "-1"] {
+            let e = from(Some(bad), None).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_LLM_HEAD_TIMEOUT_SECS"), "{bad:?}: {e}");
+        }
+        for bad in ["3601", "x", "", "1.5"] {
+            let e = from(None, Some(bad)).unwrap_err().to_string();
+            assert!(
+                e.contains("KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS"),
+                "{bad:?}: {e}"
+            );
+        }
     }
 
     #[test]
