@@ -19,113 +19,21 @@
 //! share signing key material via `KeyRing::to_json`/`from_json`, never a
 //! live RPC to "ask the broker for a token".
 
+use super::common::{
+    check_buffer_within_cap, http_client, send_with_retry, LlmRequestError, ToolArgsNotJson, OMITTED_DOCUMENT_TEXT, STRAY_IMAGE_TEXT,
+    TOKEN_TTL,
+};
 use super::{CompletionRequest, CompletionStream, LlmProvider, Message, Role, StreamEvent};
 use async_trait::async_trait;
 use kubeclaw_broker::{CredentialId, KeyRing};
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::time::Duration;
 
 /// The catalog id this provider spends — must match a `CatalogEntry.id` the
 /// operator has configured to front `api.anthropic.com` (architecture spec
 /// §5.1). Not configurable in M2a: one provider, one catalog entry.
 pub(crate) const ANTHROPIC_CREDENTIAL: &str = "anthropic";
 pub(crate) const ANTHROPIC_API_VERSION: &str = "2023-06-01";
-/// The coordinator's own workload token is short-lived and re-minted on
-/// every call rather than cached: caching would mean tracking expiry and
-/// refreshing near the boundary, for a mint operation that's a local
-/// signature (microseconds), not a network round trip. There's nothing to
-/// amortize.
-pub(crate) const TOKEN_TTL: Duration = Duration::from_secs(300);
-
-/// Ceiling on a single `POST /v1/messages` round trip, streaming included.
-///
-/// `reqwest` applies NO request timeout by default, and nothing above this
-/// call imposes one either, so without this a provider that accepts the
-/// connection and then stalls hangs `run_turn` forever. That is not merely
-/// one slow turn: `fire_due_schedules` awaits each `fire_one` serially, so
-/// a single wedged originated turn stops EVERY schedule in the deployment
-/// from firing again for the life of the process, silently -- the poll loop
-/// logs nothing because it never comes back round. Observed directly during
-/// M2a Task 10, as four minutes of total scheduler silence on a starved
-/// cluster.
-///
-/// Generous on purpose: a long reply from a real model legitimately streams
-/// for minutes, so this is a deadlock breaker, not a latency budget. It must
-/// stay comfortably above the tool-Job ceiling in `jobs/k8s/` for the same
-/// reason -- expiring first would turn a slow-but-healthy tool result into a
-/// failed turn.
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// How a failed LLM request failed, as the request metrics classify it (`LlmOutcome::from_error`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RequestFailure {
-    /// The broker answered with this non-success HTTP status.
-    Status(u16),
-    /// The HTTP client's own timeout fired.
-    Timeout,
-    /// Any other failure to reach the broker or read its stream.
-    Transport,
-}
-
-/// A failed LLM request: `Display` is the complete message and nothing is chained below it (so `{}`, `{:#}` and `{:?}` print the
-/// text once), while the typed [`RequestFailure`] lets the request metrics classify it without parsing text.
-#[derive(Debug)]
-pub struct LlmRequestError {
-    text: String,
-    pub failure: RequestFailure,
-}
-
-impl LlmRequestError {
-    fn new(text: String, failure: RequestFailure) -> anyhow::Error {
-        anyhow::Error::new(LlmRequestError { text, failure })
-    }
-
-    /// A failed send or read: `text` is the full message; the failure is `Timeout` when `e` is a client timeout.
-    pub(crate) fn from_reqwest(e: &reqwest::Error, text: String) -> anyhow::Error {
-        let failure = if e.is_timeout() { RequestFailure::Timeout } else { RequestFailure::Transport };
-        Self::new(text, failure)
-    }
-}
-
-#[cfg(test)]
-impl LlmRequestError {
-    /// A value for tests in other modules (the constructors need a live `reqwest` error or response).
-    pub(crate) fn for_test(text: &str, failure: RequestFailure) -> Self {
-        LlmRequestError { text: text.to_string(), failure }
-    }
-}
-
-impl std::fmt::Display for LlmRequestError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.text)
-    }
-}
-
-impl std::error::Error for LlmRequestError {}
-
-/// Bounded retry for the request/response-status phase only (architecture
-/// spec §7.2's failure-mode table: "LLM 429 / overload -> bounded retry
-/// with backoff, then a turn error to the channel"). This never touches an
-/// already-returned stream -- retrying mid-stream would re-send the whole
-/// request and duplicate whatever text/tool-calls the turn loop already
-/// saw, which is worse than just failing the turn.
-///
-/// 3 retries (4 attempts total): small on purpose. `RETRY_BASE_DELAY`
-/// doubles each attempt (250ms, 500ms, 1s), so exhausting every retry
-/// against a provider that never recovers costs under 2s of real backoff
-/// before this bails out to `run_turn`'s existing "turn error to the
-/// channel" path -- there's no separate sleep-injection seam because the
-/// constants are already small enough for a unit test to eat directly.
-const MAX_RETRIES: u32 = 3;
-const RETRY_BASE_DELAY: Duration = Duration::from_millis(250);
-/// Caps both the exponential backoff above AND a provider-supplied
-/// `retry-after` header -- a broker or upstream asking for an hour-long
-/// wait is not a request this coordinator process can honour without
-/// wedging every other schedule behind it the same way `REQUEST_TIMEOUT`'s
-/// doc comment describes.
-const MAX_RETRY_DELAY: Duration = Duration::from_secs(10);
-
 /// True for the statuses architecture spec §7.2 names as transient
 /// ("LLM 429 / overload"): rate-limited, Anthropic's own 529 overloaded
 /// signal, and a 503 from the broker or upstream being briefly
@@ -136,45 +44,39 @@ fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 429 | 503 | 529)
 }
 
-/// Reads `retry-after` as a whole number of seconds (the only form
-/// Anthropic's own API sends); a missing or non-numeric header (including
-/// the rarely-used HTTP-date form) falls back to `None`, letting the
-/// caller use its own exponential backoff instead.
-fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
-    headers
-        .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-}
-
-/// The delay before the (attempt+1)-th request, given the previous
-/// response's `retry-after` if it sent one. `attempt` is 0 for the delay
-/// before the first retry (i.e. after the initial attempt failed).
-fn retry_delay(attempt: u32, retry_after: Option<Duration>) -> Duration {
-    let backoff = retry_after.unwrap_or_else(|| RETRY_BASE_DELAY * 2u32.pow(attempt));
-    backoff.min(MAX_RETRY_DELAY)
-}
-
 pub struct AnthropicProvider {
     broker_base_url: String,
+    /// The catalog entry this provider spends and the URL segment it posts under.
+    entry: String,
+    /// The path after the entry (`/v1/messages` for the built-in provider).
+    path: String,
+    images: bool,
     http: reqwest::Client,
     keyring: OnceLock<KeyRing>,
 }
 
 impl AnthropicProvider {
+    /// The built-in provider: entry `anthropic`, path `/v1/messages`.
     pub fn new(broker_base_url: String) -> Self {
+        Self::for_entry(broker_base_url, ANTHROPIC_CREDENTIAL, "/v1/messages")
+    }
+
+    /// An Anthropic Messages provider reached through catalog entry `entry`: `POST <bare>/<entry><path>`, a token naming `entry`.
+    pub fn for_entry(bare: String, entry: &str, path: &str) -> Self {
         AnthropicProvider {
-            broker_base_url,
-            http: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                // The broker is the only upstream; a redirect is never followed
-                // (the gateway passes responses through as-is).
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("reqwest client with only a timeout set cannot fail to build"),
+            broker_base_url: bare,
+            entry: entry.to_string(),
+            path: path.to_string(),
+            images: true,
+            http: http_client(),
             keyring: OnceLock::new(),
         }
+    }
+
+    /// Marks this provider as unable to take images (the provider option `noimages`).
+    pub fn without_images(mut self) -> Self {
+        self.images = false;
+        self
     }
 
     /// Supplies the `KeyRing` used to mint this process's own capability
@@ -197,7 +99,7 @@ impl AnthropicProvider {
         keyring.mint(
             "coordinator",
             "coordinator",
-            &[CredentialId(ANTHROPIC_CREDENTIAL.to_string())],
+            &[CredentialId(self.entry.clone())],
             TOKEN_TTL,
         )
     }
@@ -216,9 +118,6 @@ fn wire_role(role: &Role) -> &'static str {
         Role::Tool => "user",
     }
 }
-
-const STRAY_IMAGE_TEXT: &str = "[image omitted]";
-const OMITTED_DOCUMENT_TEXT: &str = "[document omitted]";
 
 /// Maps the provider-neutral parts to Anthropic's wire blocks. `kubeclaw_image` becomes an image block inside every
 /// `tool_result` whose `content` is an array; `kubeclaw_document` becomes a `document` block at the top level of a USER
@@ -346,20 +245,6 @@ fn loggable_data_line(line: &str) -> String {
     }
     format!("{:?}", line.chars().take(200).collect::<String>())
 }
-
-/// A tool block whose accumulated `input_json_delta` fragments are not JSON at `content_block_stop`. A distinct type so
-/// `decode_sse_events` can hold it PENDING (the block may have been cut by `max_tokens`, docs/specs/2026-10-29-v2-small-interface-items.md
-/// 5.3) without losing the text: `Display` is exactly the message this error has always had.
-#[derive(Debug)]
-struct ToolArgsNotJson(String);
-
-impl std::fmt::Display for ToolArgsNotJson {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ToolArgsNotJson {}
 
 /// State accumulated for one `tool_use` content block between its
 /// `content_block_start` and `content_block_stop` events.
@@ -619,28 +504,6 @@ fn decode_sse_event(
     }
 }
 
-/// Caps how large the unterminated tail of the SSE buffer is allowed to
-/// grow. Anthropic's docs don't state a hard per-event size limit, but a
-/// real event (a text delta, a `content_block_start`/`_stop`, even an
-/// unusually large `input_json_delta` fragment for a big tool argument)
-/// stays in the tens-to-low-hundreds-of-bytes range — at most a few KB.
-/// 1 MiB is generous enough that no legitimate single event should ever
-/// approach it, while still bounding this long-running process's memory
-/// against a truncated or adversarial response that never sends the
-/// blank-line terminator at all: without a cap, `buf` grows without bound
-/// for as long as the connection stays open.
-pub(crate) const MAX_SSE_BUFFER_BYTES: usize = 1024 * 1024;
-
-fn check_buffer_within_cap(buf: &str) -> anyhow::Result<()> {
-    if buf.len() > MAX_SSE_BUFFER_BYTES {
-        anyhow::bail!(
-            "SSE buffer exceeded {MAX_SSE_BUFFER_BYTES} bytes without a terminating blank \
-             line; aborting to bound memory"
-        );
-    }
-    Ok(())
-}
-
 /// The input figures `message_start` reported: the summed total plus its billing split.
 #[derive(Clone, Copy)]
 struct InputSplit {
@@ -771,7 +634,7 @@ fn sse_to_events(
 #[async_trait]
 impl LlmProvider for AnthropicProvider {
     fn supports_images(&self) -> bool {
-        true
+        self.images
     }
 
     fn supports_document(&self, mime: &str) -> bool {
@@ -779,61 +642,18 @@ impl LlmProvider for AnthropicProvider {
     }
 
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
-        let url = format!("{}/anthropic/v1/messages", self.broker_base_url);
+        let url = format!("{}/{}{}", self.broker_base_url, self.entry, self.path);
         let body = build_request_body(&req);
-
-        // Retries only happen here, in the request/response-status phase --
-        // `sse_to_events(resp.bytes_stream())` below is the first point a
-        // stream is ever handed back, and this loop always returns before
-        // that happens on a failed attempt.
-        let mut attempt = 0u32;
-        loop {
-            // Minted fresh every attempt (never cached across the loop): the
-            // simplest correct answer to "could this token expire before a
-            // retry lands" is to not ask the question -- `mint_token` is a
-            // local signature, not a network round trip (see its own TTL
-            // comment above), so there is nothing to amortize by reusing one.
-            let token = self.mint_token()?;
-            let attempt_started = std::time::Instant::now();
-            let resp = self
-                .http
-                .post(&url)
-                .header(kubeclaw_proto::TOKEN_HEADER, token)
-                .header("anthropic-version", ANTHROPIC_API_VERSION)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| LlmRequestError::from_reqwest(&e, format!("calling broker at {url}: {e}")))?;
-
-            let status = resp.status();
-            if status.is_success() {
-                return Ok(Box::pin(sse_to_events(resp.bytes_stream())));
-            }
-            if attempt >= MAX_RETRIES || !is_retryable_status(status) {
-                let err = resp
-                    .error_for_status()
-                    .expect_err("a non-success status must produce an error here");
-                return Err(LlmRequestError::new(
-                    format!("broker rejected LLM request: {err}"),
-                    RequestFailure::Status(status.as_u16()),
-                ));
-            }
-            // A retried attempt is its own request for the metrics; the final attempt is counted by the caller of `complete`.
-            crate::turn::metrics::record_llm_request(
-                crate::turn::metrics::LlmOutcome::from_status(status.as_u16()),
-                attempt_started.elapsed().as_secs_f64(),
-            );
-            let delay = retry_delay(attempt, parse_retry_after(resp.headers()));
-            tracing::warn!(
-                %status,
-                attempt = attempt + 1,
-                max_retries = MAX_RETRIES,
-                delay_ms = delay.as_millis() as u64,
-                "LLM request failed with a retryable status; retrying"
-            );
-            tokio::time::sleep(delay).await;
-            attempt += 1;
-        }
+        // Retries only happen inside `send_with_retry`, in the request/response-status phase; `sse_to_events` below is the first
+        // point a stream is handed back.
+        let resp = send_with_retry(&self.http, &url, &body, is_retryable_status, || {
+            Ok(vec![
+                (kubeclaw_proto::TOKEN_HEADER, self.mint_token()?),
+                ("anthropic-version", ANTHROPIC_API_VERSION.to_string()),
+            ])
+        })
+        .await?;
+        Ok(Box::pin(sse_to_events(resp.bytes_stream())))
     }
 }
 
@@ -1178,51 +998,6 @@ mod tests {
                 "{code} must not be retryable"
             );
         }
-    }
-
-    #[test]
-    fn retry_delay_doubles_with_no_retry_after_header() {
-        assert_eq!(retry_delay(0, None), RETRY_BASE_DELAY);
-        assert_eq!(retry_delay(1, None), RETRY_BASE_DELAY * 2);
-        assert_eq!(retry_delay(2, None), RETRY_BASE_DELAY * 4);
-    }
-
-    #[test]
-    fn retry_delay_honours_a_provided_retry_after_over_the_exponential_default() {
-        let honoured = Duration::from_secs(1);
-        assert_eq!(retry_delay(0, Some(honoured)), honoured);
-        // Positive control: the same attempt with no header falls back to
-        // the exponential default, proving the difference above really came
-        // from the header, not from some other branch.
-        assert_eq!(retry_delay(0, None), RETRY_BASE_DELAY);
-    }
-
-    #[test]
-    fn retry_delay_caps_an_oversized_retry_after_header() {
-        assert_eq!(
-            retry_delay(0, Some(Duration::from_secs(3600))),
-            MAX_RETRY_DELAY
-        );
-    }
-
-    #[test]
-    fn parse_retry_after_reads_whole_seconds_and_ignores_anything_else() {
-        let mut headers = reqwest::header::HeaderMap::new();
-        headers.insert(reqwest::header::RETRY_AFTER, "5".parse().unwrap());
-        assert_eq!(parse_retry_after(&headers), Some(Duration::from_secs(5)));
-
-        // Missing header entirely.
-        assert_eq!(parse_retry_after(&reqwest::header::HeaderMap::new()), None);
-
-        // The HTTP-date form real servers may send is deliberately not
-        // supported (see this function's doc comment) -- must fall back to
-        // `None`, not panic or misparse.
-        let mut date_headers = reqwest::header::HeaderMap::new();
-        date_headers.insert(
-            reqwest::header::RETRY_AFTER,
-            "Wed, 21 Oct 2026 07:28:00 GMT".parse().unwrap(),
-        );
-        assert_eq!(parse_retry_after(&date_headers), None);
     }
 
     #[test]
@@ -2007,6 +1782,7 @@ mod tests {
 #[cfg(test)]
 mod stream_tests {
     use super::*;
+    use crate::llm::common::MAX_SSE_BUFFER_BYTES;
     use crate::llm::StreamEvent;
     use futures::StreamExt;
 
@@ -2071,6 +1847,7 @@ mod stream_tests {
 #[cfg(test)]
 mod broker_tests {
     use super::*;
+    use crate::llm::common::{MAX_RETRIES, RETRY_BASE_DELAY};
     use crate::llm::{CompletionRequest, Message, Role};
     use futures::StreamExt;
     use kubeclaw_broker::KeyRing;
@@ -2335,5 +2112,54 @@ mod broker_tests {
             "a retry-after: 0 header must be honoured instead of the (larger) exponential \
              default of {RETRY_BASE_DELAY:?}, took {elapsed:?}"
         );
+    }
+
+    const OK_BODY: &str = concat!(
+        "event: message_delta\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+    );
+
+    #[tokio::test]
+    async fn for_entry_posts_to_the_entry_and_path_with_a_token_naming_the_entry() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/other/v1/custom"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(OK_BODY, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let ring = KeyRing::generate("k1");
+        let provider = AnthropicProvider::for_entry(server.uri(), "other", "/v1/custom").with_keyring(ring.clone());
+        let mut stream = provider.complete(request()).await.expect("complete should succeed");
+        while stream.next().await.is_some() {}
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let token = requests[0].headers.get(kubeclaw_proto::TOKEN_HEADER).unwrap().to_str().unwrap().to_string();
+        assert_eq!(ring.verify(&token).unwrap().creds, vec!["other".to_string()]);
+        assert!(requests[0].headers.get("anthropic-version").is_some());
+    }
+
+    #[tokio::test]
+    async fn new_posts_to_the_anthropic_entry_exactly_as_before() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/anthropic/v1/messages"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(OK_BODY, "text/event-stream"))
+            .mount(&server)
+            .await;
+        let ring = KeyRing::generate("k1");
+        let provider = AnthropicProvider::new(server.uri()).with_keyring(ring.clone());
+        let mut stream = provider.complete(request()).await.expect("complete should succeed");
+        while stream.next().await.is_some() {}
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let token = requests[0].headers.get(kubeclaw_proto::TOKEN_HEADER).unwrap().to_str().unwrap();
+        assert_eq!(ring.verify(token).unwrap().creds, vec![ANTHROPIC_CREDENTIAL.to_string()]);
+    }
+
+    #[test]
+    fn without_images_flips_supports_images() {
+        let p = AnthropicProvider::new("http://unused.invalid".to_string());
+        assert!(p.supports_images());
+        assert!(!p.without_images().supports_images());
     }
 }

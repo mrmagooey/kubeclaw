@@ -96,6 +96,18 @@ patches:
         value:
           name: KUBECLAW_AGENT_RUN_API
           value: "true"
+      # docs/specs/2026-12-02-v2-multi-llm.md: a second provider (Chat Completions on the catalog entry `chat`, fake-llm's /v1/chat/completions) and one
+      # routed model; no test but e2e/tests/llm_routing.rs uses model `fake-openai`, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_LLM_PROVIDERS
+          value: "openai=openai_chat:chat"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_MODEL_ROUTES
+          value: "fake-openai=openai"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:

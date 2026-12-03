@@ -1516,6 +1516,43 @@ async fn the_usage_retention_classes_delete_old_ledger_and_rollup_rows_and_skip_
     assert_eq!(left, 1);
 }
 
+#[tokio::test]
+async fn routed_models_are_callable_and_an_unpriced_one_is_listed() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let st = UsageSettings {
+        prices: ModelPrices::parse(PRICES).unwrap(),
+        deployment_models: vec![MODEL.to_string()],
+    }
+    .with_models([
+        "routed-priced".to_string(),
+        MODEL.to_string(),
+        "routed-unpriced".to_string(),
+        "routed-priced".to_string(),
+    ]);
+    assert_eq!(
+        st.deployment_models,
+        [MODEL, "routed-priced", "routed-unpriced"],
+        "appended in order, deduplicated"
+    );
+    assert_eq!(
+        st.callable_models(&pool).await.unwrap(),
+        [MODEL, "routed-priced", "routed-unpriced"]
+    );
+    assert_eq!(
+        st.unpriced_models(&pool).await.unwrap(),
+        ["routed-priced", "routed-unpriced"],
+        "only test-model has a price here"
+    );
+    let st = UsageSettings {
+        prices: ModelPrices::parse("routed-priced=1,2,0,0;test-model=1,1,0,0").unwrap(),
+        ..st
+    };
+    assert_eq!(
+        st.unpriced_models(&pool).await.unwrap(),
+        ["routed-unpriced"]
+    );
+}
+
 /// `Row` plus a timestamp, for the retention test.
 trait At {
     fn at(

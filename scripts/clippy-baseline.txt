@@ -19,12 +19,11 @@ clippy::large_enum_variant 4
 clippy::manual_contains 1
 clippy::manual_div_ceil 2
 clippy::manual_is_multiple_of 2
-clippy::map_or_identity 9
+clippy::map_or_identity 8
 clippy::needless_borrow 11
 clippy::needless_borrows_for_generic_args 2
 clippy::needless_character_iteration 1
 clippy::needless_lifetimes 1
-clippy::new_ret_no_self 1
 clippy::redundant_closure 2
 clippy::result_large_err 179
 clippy::single_element_loop 1

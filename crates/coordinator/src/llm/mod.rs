@@ -1,6 +1,8 @@
 //! `LlmProvider`: the seam between the turn loop and whichever model API
-//! answers a turn. One implementation ships in M2a — Anthropic Messages,
-//! reached through the credential broker, never directly (`anthropic.rs`) —
+//! answers a turn. Two implementations ship — Anthropic Messages
+//! (`anthropic.rs`) and OpenAI-compatible Chat Completions
+//! (`openai_chat.rs`), both reached through the credential broker, never
+//! directly, and sharing the error and retry vocabulary of `common.rs` —
 //! plus a scripted fake for tests that must not depend on a live provider
 //! or a live broker (`fake.rs`).
 //!
@@ -13,11 +15,17 @@ use async_trait::async_trait;
 use std::pin::Pin;
 
 pub mod anthropic;
+pub(crate) mod common;
 pub mod fake;
+pub mod openai_chat;
+pub mod router;
+pub mod routing_config;
 pub mod upstream;
 
 pub use anthropic::AnthropicProvider;
+pub use common::{LlmRequestError, RequestFailure};
 pub use fake::FakeLlm;
+pub use openai_chat::{OpenAiChatProvider, TokensField};
 
 /// One tool the model may call this turn, in Anthropic's `tools` shape.
 /// `input_schema` is the tool's `args_json_schema` from its `tool_manifest`
@@ -178,6 +186,17 @@ pub trait LlmProvider: Send + Sync {
     fn supports_document(&self, _mime: &str) -> bool {
         false
     }
+
+    /// [`supports_images`](Self::supports_images) for the provider that answers `model`. The default ignores the model; `RoutingProvider`
+    /// overrides it. Capability is per PROVIDER, not per model (risk 453): a `noimages` provider hides images for every model it serves.
+    fn supports_images_for(&self, _model: &str) -> bool {
+        self.supports_images()
+    }
+
+    /// [`supports_document`](Self::supports_document) for the provider that answers `model` (see `supports_images_for`).
+    fn supports_document_for(&self, _model: &str, mime: &str) -> bool {
+        self.supports_document(mime)
+    }
 }
 
 /// `provider.complete(req)` with the request counted in `kubeclaw_llm_requests_total` / `kubeclaw_llm_request_seconds`: the one
@@ -320,6 +339,26 @@ mod tests {
             }
         }
         assert!(!Bare.supports_images(), "the default must be opt-in");
+    }
+
+    #[test]
+    fn the_per_model_capability_methods_default_to_the_plain_ones() {
+        struct Capable;
+        #[async_trait]
+        impl LlmProvider for Capable {
+            async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+                anyhow::bail!("unused")
+            }
+            fn supports_images(&self) -> bool {
+                true
+            }
+            fn supports_document(&self, mime: &str) -> bool {
+                mime == "application/pdf"
+            }
+        }
+        assert!(Capable.supports_images_for("any-model"));
+        assert!(Capable.supports_document_for("any-model", "application/pdf"));
+        assert!(!Capable.supports_document_for("any-model", "text/plain"));
     }
 
     #[test]

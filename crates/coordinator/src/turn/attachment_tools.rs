@@ -190,7 +190,7 @@ impl BuiltinTool for ReadAttachmentBuiltin {
         let name = s.name.as_deref().and_then(rich::sanitise_attachment_name);
         let is_image = s.mime.starts_with("image/");
         // Whether the model could read the file natively: the summary's MIME is enough, no bytes needed.
-        let readable = if is_image { media.llm.supports_images() } else { media.llm.supports_document(&s.mime) };
+        let readable = if is_image { media.llm.supports_images_for(media.model) } else { media.llm.supports_document_for(media.model, &s.mime) };
         let too_large = s.size > crate::blob::MAX_ATTACHMENT_BYTES as i64;
         let wants_text = text_requested(&arguments);
         if wants_text || too_large || !readable {

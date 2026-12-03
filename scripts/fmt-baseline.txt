@@ -226,8 +226,6 @@ crates/coordinator/tests/channel_delivery_ack.rs
 crates/coordinator/tests/channel_output_history.rs
 crates/coordinator/tests/channel_output_turn.rs
 crates/coordinator/tests/channel_service.rs
-crates/coordinator/tests/common/activity_world.rs
-crates/coordinator/tests/common/mod.rs
 crates/coordinator/tests/context_window.rs
 crates/coordinator/tests/conversation_context_gateway.rs
 crates/coordinator/tests/conversation_ownership.rs
@@ -484,7 +482,6 @@ e2e/tests/hook_notices.rs
 e2e/tests/https_proxy.rs
 e2e/tests/identity.rs
 e2e/tests/install_e2e.rs
-e2e/tests/install_render.rs
 e2e/tests/irc.rs
 e2e/tests/keyring_adoption.rs
 e2e/tests/kube_context_pin.rs

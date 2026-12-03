@@ -35,7 +35,7 @@ Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 ## Contents
 
 - [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command) · [Install with Helm](#install-with-helm)
-- Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
+- Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model), [several providers and routing](#multiple-providers-routing-and-fallback)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
 - Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
 - Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
 
@@ -563,7 +563,7 @@ For the Anthropic API add this entry to the `entries` array of the `broker-catal
   catalog and the policy compose by intersection; without the clause the call fails as `502 upstream request failed`).
   `broker-dns` resolves the name for the broker (section 9).
 - **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap (above), then
-  restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same.
+  restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same. The entry is one provider among possibly several: [Multiple providers, routing and fallback](#multiple-providers-routing-and-fallback) adds others.
 
 ### Choose the model (`KUBECLAW_MODEL`)
 
@@ -596,6 +596,84 @@ What else follows from it:
 - **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others. An agent profile's `model` must be this model or one on that list.
 - **Context windows.** `KUBECLAW_CONTEXT_WINDOW_TOKENS` (default 200000) is the window assumed for turns. `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens,...`, empty by default) gives a profile's subagent runs a per-model window; an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`, or malformed, stops startup (`crates/coordinator/src/config.rs`). Both are in the variable reference.
 - **Changing it** takes a coordinator restart. Do not change it while a tool loop is in progress ("Operating thinking" explains the provider-side rejection).
+
+### Multiple providers, routing and fallback
+
+By default every model call goes to the `anthropic` provider (the entry above). Two variables add further providers and send chosen models to them.
+Nothing changes for an install that sets neither: the router holds the built-in provider only and `AnthropicProvider` behaves as before. The
+second provider kind, `openai_chat`, speaks the Chat Completions streaming protocol, which reaches OpenAI, Azure OpenAI, OpenRouter, vLLM, Ollama,
+LiteLLM, Groq and most self-hosted servers. Fallback between providers and served-model accounting arrive in the next cycle; this section covers
+provider and routing only (`docs/specs/2026-12-02-v2-multi-llm.md`).
+
+**1. A catalog entry per provider.** Each provider is a broker catalog entry, like `anthropic`. The coordinator posts to
+`<broker>/<entry><path>` with a per-call token naming the entry's credential and **no key**; the broker stamps the key. The `position` decides
+how. The bare string `"header"` stamps `Authorization: Bearer <secret>` (what OpenAI-style servers expect); the object
+`{"type": "header", "name": N}` stamps the raw secret, without a `Bearer ` prefix, into header N (what Azure's `api-key` and the Anthropic
+`x-api-key` expect). Three shapes (each block is parsed by `Catalog::from_json` in `crates/coordinator/tests/docs_install_b2.rs`):
+
+```json
+{ "id": "openai", "host": "api.openai.com", "port": 443, "scheme": "https",
+  "position": "header", "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-api-key" } }
+```
+
+```json
+{ "id": "azure-chat", "host": "my-resource.openai.azure.com", "port": 443, "scheme": "https",
+  "position": { "type": "header", "name": "api-key" }, "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "azure-api-key" } }
+```
+
+```json
+{ "id": "vllm", "host": "vllm.models.svc.cluster.local", "port": 8000, "scheme": "http",
+  "position": "header", "base_url_envs": {} }
+```
+
+The third is an in-cluster server with no key (omit `credential_ref`; add one if the server checks a Bearer token). Put the entries in the same
+`catalog.json` string as `anthropic` (the ConfigMap holds one string) and restart the broker.
+
+- **A new upstream needs its own egress clause.** Like `anthropic`, each entry needs a `to:` clause in `broker-egress` for the addresses its host
+  resolves to and its port (an in-cluster server: a `podSelector` or the namespace template in `deploy/reference/broker-egress-to-capability-namespace.yaml`).
+  Catalog and policy compose by intersection; without the clause the call fails as `502 upstream request failed`.
+- **The key** goes in `broker-credentials` under the `credential_ref` key, as for `anthropic` (section 5).
+- **Startup checks** that each provider's catalog entry exists (except the built-in `anthropic` provider when it is not redefined; a `Tcp` entry does not count), so a typo stops the coordinator instead of failing every call at the broker.
+
+**2. `KUBECLAW_LLM_PROVIDERS`: the providers.** `;`-separated entries `name=kind:catalog_entry[:token...]`. `name` is `[a-z0-9][a-z0-9_-]{0,31}`;
+`kind` is `anthropic` or `openai_chat`; `catalog_entry` is the broker entry id (also the credential id the call's token names). After the entry come
+tokens in any order: at most one path (starts with `/`; defaults `/v1/messages` for `anthropic`, `/v1/chat/completions` for `openai_chat`; it may carry
+a query, and may not contain whitespace, `;` or `#`), and each option at most once: `noimages` (images are refused for this provider) and
+`max_completion_tokens` (`openai_chat` only: the output limit is sent as `max_completion_tokens` instead of `max_tokens`, which newer OpenAI models
+require). Unset or empty means the built-in `anthropic=anthropic:anthropic` only; an explicit entry named `anthropic` replaces it. A repeated name, an
+unknown kind or option, an option on the wrong kind, a path not starting with `/` or an empty segment stops startup, naming the variable and the entry.
+
+**3. `KUBECLAW_MODEL_ROUTES`: the routes.** `;`-separated `model=provider`. Matching is by the exact model id; a model with no route goes to the provider
+named `anthropic`. A route naming an undefined provider, a repeated model or an empty entry stops startup. Unset or empty means no routes.
+
+```
+# OpenAI (Bearer; newer models need max_completion_tokens), an Azure deployment and an in-cluster vLLM next to the default provider
+KUBECLAW_LLM_PROVIDERS="openai=openai_chat:openai:max_completion_tokens;azure=openai_chat:azure-chat:/openai/deployments/<d>/chat/completions?api-version=<v>;local=openai_chat:vllm:noimages"
+KUBECLAW_MODEL_ROUTES="<an OpenAI model id>=openai;<the Azure deployment's model id>=azure;<the served vLLM model id>=local"
+```
+
+The request URL for `local` is `<broker>/vllm/v1/chat/completions`. `KUBECLAW_MODEL` itself can be a routed model; then the default turn model goes
+to that provider. Both variables are in the environment reference.
+
+**What routing affects.**
+
+- **Profiles.** An agent profile's `model` may name a routed model without it being on `KUBECLAW_GATEWAY_ALLOWED_MODELS`: a profile PUT, a run
+  admission and the subagent tool offer accept the coordinator model, the gateway list and every routed model (the error text says "or routed in
+  `KUBECLAW_MODEL_ROUTES`"). The workload gateway (`/v1/messages`, `/v1/chat/completions`) still has one upstream per operation; routing applies to the coordinator's own calls only (risk 457).
+- **Prices.** Give every routed model a price in `KUBECLAW_MODEL_PRICES`: a model without one is recorded unpriced, and cost budgets (`PUT /admin/usage/budgets`) are refused with `unpriced_models` until every model the deployment can call, routed ones included, has a price (the startup warning lists them too). `kubeclaw_llm_calls_total{model}` carries the routed model names.
+- **Context windows.** A routed model has the window `KUBECLAW_CONTEXT_WINDOW_TOKENS` gives unless `KUBECLAW_MODEL_CONTEXT_WINDOWS` lists it; list each routed model whose window differs (a subagent run uses its profile model's window, the turn the global one).
+- **Capabilities.** A capability whose upstream credential is any provider entry gets the "bypasses accounting" registration warning, as for `anthropic`.
+
+**Mapping limits to know (accepted risks 453 to 458).**
+
+- **Thinking is dropped.** The `openai_chat` provider never sends a thinking budget and drops stored `thinking` blocks from the history it sends; a conversation moving to a routed model loses that reasoning from the request (it stays stored).
+- **Tool names are encoded.** Characters outside `[a-zA-Z0-9_-]` in a tool name become `_` (`kubeclaw/list_schedules` is sent as `kubeclaw_list_schedules`), a clash gets a numeric suffix, and the reply is mapped back. Providers that restrict tool-call ids (Mistral's nine characters, OpenAI's 40) reject history carrying longer ids from another provider and are not supported.
+- **Documents are degraded.** Documents are never sent to an `openai_chat` provider: a turn degrades through its existing opt-in path, and a document already in history becomes the text `[document omitted]`.
+- **Vision is per provider, not per model.** `openai_chat` accepts images unless the provider is declared `noimages`. A text-only model behind a vision-capable provider answers 400 to an image; declare a separate provider with `noimages` for it, as `local` above.
+- **Routing is exact and has no fallback yet.** There is no per-channel, per-principal, pattern or load routing. A mistyped route model never matches, and its calls go to `anthropic`; a model neither routed nor served by `anthropic` fails at the upstream with a final 4xx.
+- **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for. A server that omits tool-call ids gets synthesised ids `call_<nonce>_<n>` (`nonce` is a short random value per reply, `n` is the call's index in the reply), so ids never repeat across replies.
 
 ### Several hosts for one `local` channel (#149)
 
@@ -3100,6 +3178,8 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_RETENTION_TURN_DAYS` | `30` | Days to keep ended `turn` rows (the durable per-turn record; a turn's inbound text is never kept there past its user message row). Unfinished rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_USAGE_DAYS` | `90` | Days to keep rows of the usage ledger `llm_usage` (one row per recorded model call). `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` | `400` | Days to keep rows of the daily usage rollup `llm_usage_daily`, which usage budgets read. `0` keeps them forever; otherwise `32..=3650` (at least the longest month, so a month's budget is never cut), digits only; `1..=31`, or anything else, aborts startup. | all |
+| `KUBECLAW_LLM_PROVIDERS` | empty | Extra model providers: `;`-separated `name=kind:catalog_entry[:path][:option]`; kind `anthropic` or `openai_chat`; options `noimages` and `max_completion_tokens` (`openai_chat` only); a path starts with `/`. Empty or unset means only the built-in `anthropic=anthropic:anthropic`; an explicit `anthropic` entry replaces it. A repeated name, unknown kind or option, bad path, empty segment or a catalog entry the broker does not define aborts startup, naming the variable and the entry. See "Multiple providers, routing and fallback". | all |
+| `KUBECLAW_MODEL_ROUTES` | empty | Which provider serves which model: `;`-separated `model=provider`, exact model ids; a model without a route goes to `anthropic`. A route to an undefined provider, a repeated model or an empty entry aborts startup. Routed models are also accepted as agent profile models and need prices for cost budgets. | all |
 | `KUBECLAW_MODEL_PRICES` | empty | USD per million tokens by model id, used to cost recorded model calls: `;`-separated entries `<model>=<input>,<output>,<cache_write>,<cache_read>`, each a decimal of at least 0 with up to 6 fractional digits (example: `claude-sonnet-4-5=3,15,3.75,0.30;embed-small=0.02,0,0,0`). A model without an entry is recorded with no cost. A bad entry, a repeated model, a wrong number count or an empty model aborts startup, naming the entry. | all |
 | `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` | `900` | How old a `queued` inbound turn row may be, after a coordinator restart, to be resumed (run through the same credential, re-link and group checks as a message leaving the queue, under its original turn id). Older rows end `expired` with the `coordinator_restarted` End and their dedupe key kept, so the sender sends the message again. `0` never resumes (every queued row expires). Whole seconds `0..=86400`, digits only; anything else aborts startup. | all |
 | `KUBECLAW_TURN_MAX_RESUMES` | `3` | How many times a turn that was `running` when the coordinator stopped (inbound, scheduled, task follow-up) is continued from its stored transcript after a restart, under its own turn id, instead of ending `interrupted`. `0` turns resume off (every running turn ends `interrupted` with the `coordinator_restarted` End, as before); set it when your tools are not idempotent, because a resumed model may repeat a side effect. Every restart that stops a running turn consumes one resume ("High availability and restarts"). Whole number `0..=10`, digits only; anything else aborts startup. | all |

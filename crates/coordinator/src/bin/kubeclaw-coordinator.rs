@@ -10,7 +10,7 @@ use kubeclaw_coordinator::server::{
     Externals, StartupParams,
 };
 use kubeclaw_coordinator::{
-    AnthropicProvider, CoordinatorConfig, JobRunner, K8sJobRunner, LlmProvider,
+    CoordinatorConfig, JobRunner, K8sJobRunner, LlmProvider,
 };
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -467,9 +467,11 @@ async fn build_externals(
     };
 
     let broker_bare_base_url = bare_broker_base_url(config);
-    let llm: Arc<dyn LlmProvider> = Arc::new(
-        AnthropicProvider::new(broker_bare_base_url.clone()).with_keyring(keyring.clone()),
-    );
+    let llm: Arc<dyn LlmProvider> = kubeclaw_coordinator::llm::router::build_routing_provider(
+        &config.llm,
+        &broker_bare_base_url,
+        keyring,
+    )?;
 
     Ok(Externals {
         jobs,

@@ -494,7 +494,8 @@ pub const MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL: u32 = 20;
 
 /// What bounds subagent runs: `max_per_turn` counts `run_agent` and `start_agent` starts of one turn, `max_deadline_seconds` clamps a
 /// background run's `deadline_seconds`, `max_background` is the global cap of pending plus running background runs, and
-/// `allowed_models` is `KUBECLAW_GATEWAY_ALLOWED_MODELS` (a profile's `model` must be the coordinator model or listed here).
+/// `allowed_models` is `KUBECLAW_GATEWAY_ALLOWED_MODELS` plus every model routed in `KUBECLAW_MODEL_ROUTES` (a profile's `model` must be
+/// the coordinator model or listed here).
 /// `max_chain_depth` is `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (a `start_agent` from a turn deeper than it is refused) and `model_windows` is
 /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (docs/specs/2026-11-23-v2-subagent-hardening.md D1, D5).
 /// Not the admin's `AgentLimits`, which validates profile PUTs.
@@ -617,7 +618,7 @@ impl TurnControl {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
                 max_background: config.agent_max_background,
-                allowed_models: config.gateway.allowed_models.clone(),
+                allowed_models: config.profile_allowed_models(),
                 max_chain_depth: config.agent_max_chain_depth,
                 max_run_depth: config.agent_max_run_depth,
                 api_max_per_principal: config.agent_run_api_max_per_principal,
@@ -1365,6 +1366,30 @@ mod tests {
     fn tool_rationale_defaults_on_and_with_tool_rationale_switches_it() {
         assert!(TurnControl::default().tool_rationale());
         assert!(!TurnControl::default().with_tool_rationale(false).tool_rationale());
+    }
+
+    #[test]
+    fn from_config_feeds_run_admission_the_gateway_list_plus_routed_models() {
+        let mut config = crate::config::CoordinatorConfig::from_lookup(&|k| {
+            let v = match k {
+                "KUBECLAW_DATABASE_URL" => "postgres://u:p@postgres:5432/k",
+                "KUBECLAW_NAMESPACE" => "ns",
+                "KUBECLAW_CATALOG_PATH" => "/c.json",
+                "KUBECLAW_KEYRING_PATH" => "/k.json",
+                "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => "http://b/anthropic",
+                "KUBECLAW_RESTRICTED_DNS_IP" => "10.0.0.1",
+                "KUBECLAW_WORKSPACE_INIT_IMAGE" => "img",
+                "KUBECLAW_GATEWAY_ALLOWED_MODELS" => "g1",
+                "KUBECLAW_LLM_PROVIDERS" => "openai=openai_chat:chat",
+                "KUBECLAW_MODEL_ROUTES" => "routed-model=openai;g1=openai",
+                _ => return None,
+            };
+            Some(v.into())
+        })
+        .unwrap();
+        assert_eq!(TurnControl::from_config(&config).agent_run_limits().allowed_models, ["g1", "routed-model"]);
+        config.llm = Default::default();
+        assert_eq!(TurnControl::from_config(&config).agent_run_limits().allowed_models, ["g1"]);
     }
 
     #[test]
