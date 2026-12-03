@@ -85,6 +85,8 @@ impl LiveTurns {
     pub fn register(self: &Arc<Self>, turn_id: &str, principal: PrincipalId, depth: u32, inner_permits: usize) -> Result<LiveTurnGuard, DuplicateTurn> {
         match self.lock().entry(turn_id.to_string()) {
             std::collections::hash_map::Entry::Occupied(_) => {
+                // The announced epoch belongs to the refused run: it must not linger for a later one.
+                self.clear_expected(turn_id);
                 tracing::error!(
                     turn_id,
                     "live-turn registration refused: the id is already live"
@@ -120,6 +122,12 @@ impl LiveTurns {
     /// announced registers at epoch 0 (a first execution).
     pub fn expect_epoch(&self, turn_id: &str, epoch: i32) {
         self.expected.lock().unwrap_or_else(|e| e.into_inner()).insert(turn_id.to_string(), epoch);
+    }
+
+    /// Forgets an announced epoch no registration took (a run that bailed before `register`, panicked, or was refused). Harmless when
+    /// the registration already consumed it.
+    pub fn clear_expected(&self, turn_id: &str) {
+        self.expected.lock().unwrap_or_else(|e| e.into_inner()).remove(turn_id);
     }
 
     /// The execution epoch of the live turn (`None` when it is not live).
@@ -335,6 +343,22 @@ mod tests {
         assert!(!turns.is_live_at("t", Some(1)));
         assert!(turns.is_live_at("t", Some(2)), "positive control: the current execution's token");
         assert!(!turns.is_live_at("other", Some(2)), "an unregistered id is never live");
+    }
+
+    #[test]
+    fn a_start_that_never_registers_leaves_no_announced_epoch() {
+        let nil = || kubeclaw_store::PrincipalId(uuid::Uuid::nil());
+        let turns = Arc::new(LiveTurns::default());
+        let _live = turns.register("t", nil(), 0, 1).unwrap();
+        // A duplicate run refused at register drops its announcement.
+        turns.expect_epoch("t", 5);
+        assert!(turns.register("t", nil(), 0, 1).is_err());
+        assert_eq!(turns.epoch("t"), Some(0), "the live turn keeps its epoch");
+        assert!(turns.expected.lock().unwrap().is_empty());
+        // A run that bailed before register is cleared explicitly.
+        turns.expect_epoch("u", 2);
+        turns.clear_expected("u");
+        assert!(turns.expected.lock().unwrap().is_empty());
     }
 
     #[test]

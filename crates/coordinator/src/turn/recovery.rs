@@ -876,6 +876,8 @@ fn spawn_run(rec: &Recovery, row: TurnRow, waiting: Waiting) {
                 sink.forget_turn(&id.to_string());
             }
         }
+        // A run that bailed or panicked before it registered must not leave its announced epoch behind.
+        deps.live_turns.clear_expected(&id.to_string());
     });
 }
 
@@ -902,6 +904,8 @@ fn spawn_resume_run(rec: &Recovery, run: ResumedTurn) {
             );
             end_after_resume_panic(&deps, &sink, &row).await;
         }
+        // A run refused or cut before it registered must not leave its announced epoch behind.
+        deps.live_turns.clear_expected(&row.id.to_string());
     });
 }
 
