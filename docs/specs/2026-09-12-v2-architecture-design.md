@@ -692,7 +692,7 @@ never a window in which an install exists with an unset admin password.
 
 ## 10. Non-goals for v2
 
-Federation across clusters; multi-namespace tenancy; a web UI; warm tool pools;
+Federation across clusters; multi-namespace tenancy (a single install spanning namespaces or tenants; **erratum (scenario 8):** several installs, one per tenant and one namespace each, in one cluster are supported, `docs/specs/2026-12-03-v2-multi-install.md`); a web UI; warm tool pools;
 transparent TLS interception; cross-conversation memory in the coordinator.
 
 ## 11. Milestone 1 — contracts, registry, conformance

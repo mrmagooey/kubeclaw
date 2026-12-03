@@ -36,7 +36,7 @@ Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 
 - [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command) · [Install with Helm](#install-with-helm)
 - Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model), [several providers and routing](#multiple-providers-routing-and-fallback)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
-- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
+- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Several installs in one cluster](#several-installs-in-one-cluster-one-install-per-tenant) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Uninstall](#uninstall)
 - Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
 
 ## Quick start
@@ -382,6 +382,8 @@ which applies the overlay's Namespace and RBAC objects and sets Pod Security `ba
 `kubectl apply -k deploy/reference/deployer` (its `deployer-rbac.yaml`) for the deploying identity, and re-runs the script before any upgrade that changes
 RBAC. That file's header lists exactly what the deployer can and cannot do. Use client-side `kubectl apply` (not
 `--server-side`). Run the step 13 DNS and NetworkPolicy probes as an admin. To keep KubeClaw itself out of every other namespace, see "Single-namespace mode".
+
+For a second install in the same cluster see "Several installs in one cluster (one install per tenant)": a copy of the production overlay with its own namespace and its own two DNS addresses.
 
 ## 5. Secrets the manifests reference but do not create
 
@@ -2130,7 +2132,7 @@ coordinator is not restarted by a database outage (liveness stays on `/healthz`,
 By default some KubeClaw ServiceAccounts hold rights outside their namespace. `restricted-dns` and `broker-dns` can
 list and watch Services, EndpointSlices, Pods and Namespaces cluster-wide, which includes every pod spec. The
 coordinator holds `system:auth-delegator` (TokenReview and SubjectAccessReview). To confine KubeClaw to one namespace,
-add the component `deploy/components/single-namespace`. `deploy/overlays/single-namespace` is the production overlay
+add the component `deploy/components/single-namespace`. It works per install: each install in a cluster can add it for its own namespace. `deploy/overlays/single-namespace` is the production overlay
 with the component already added. The render then has no ClusterRole and no ClusterRoleBinding.
 
 ```bash
@@ -2165,7 +2167,7 @@ What changes:
   - A capability chart's own pods use whatever DNS its chart sets (often the cluster DNS). That is the capability's
     reach, not a KubeClaw right.
 - **Secret backend.** Use `file` or `vault`. `deploy/components/secret-backend-kubernetes` and
-  `deploy/secret-namespaces` are not compatible: their two namespaces are fixed.
+  `deploy/secret-namespaces` are not compatible: the two secret namespaces lie outside yours (their names follow the install's namespace, "Several installs in one cluster").
 - **Egress profiles** with `dns: cluster` give a tool Job the cluster DNS, so it can resolve names in every namespace. Do
   not define them if that matters to you.
 - **Renaming the namespace.** The component copies the Namespace object's name into the two Corefiles. Rename the
@@ -2190,6 +2192,104 @@ for sa in coordinator broker restricted-dns broker-dns; do
     | grep -vE '^selfsubject|^clustertrustbundles\.certificates\.k8s\.io|^ *\[' | sed "s/^/$sa: /"
 done
 ```
+
+## Several installs in one cluster (one install per tenant)
+
+"Tenant" here means **one install**. A cluster can run several complete installs side by side, one per tenant (a customer, a team, a business
+unit), each in its own namespace. Nothing inside one install is tenant-aware: users, roles and grants isolate principals of that install, there is no
+tenant column, no tenant-scoped admin and no per-tenant budget pool inside an install. The spec is `docs/specs/2026-12-03-v2-multi-install.md`; the
+accepted risks are PROJECT-STATE 462 to 468.
+
+**What is separate per install:** the Postgres database (or the external database you give it: one database per install), the broker, its keyring and signing
+key, every Secret and secret backend, the catalog and egress, the admin account and sessions, the models and budgets, the NetworkPolicies, and the Jobs and PVCs the coordinator
+creates. Each install has its own coordinator URL, its own OIDC client (or none) and its own `kubeclaw-admin` login. A token minted by one install is refused by every other.
+
+**What is shared:** the nodes, the CNI (Cilium), kube-dns, the API server, the image registry and the cluster admins; the capability namespaces if you reuse one (below); and the
+secret namespaces if you point two installs at the same ones (do not). Installs isolate data and credentials, not infrastructure: a node compromise, a CNI fault, an overloaded
+kube-dns or a cluster admin crosses every install (risk 463).
+
+**The names.** Five objects are cluster-scoped: the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns`, and the ClusterRoleBindings of the same two names and
+`kubeclaw-coordinator-auth-delegator`. In the default namespace `kubeclaw` they keep these names, so an existing install renders exactly as before. In any other namespace the first
+segment is replaced by the namespace: install `tenant-a` gets `tenant-a-restricted-dns`, `tenant-a-broker-dns` and `tenant-a-coordinator-auth-delegator`. This is a first-segment rename
+of those five objects and not `nameSuffix`, which would also rename every namespaced object and the Services that the catalog and the DNS names depend on. **The prefix rule:** never name
+an install `<other>-secrets` or `<other>-secrets-external`, and keep install names free of each other's prefixes (an install in `acme-secrets` collides with the secret namespace of the
+install in `acme`, risk 466). The two DNS ClusterIPs are pinned per install and must differ between installs.
+
+### With kustomize
+
+1. **Copy the production overlay** and set the namespace. The replacements that rename the cluster-scoped objects and carry the two addresses must stay in the same kustomization as `namespace:`.
+
+   ```bash
+   cp -r deploy/overlays/production deploy/overlays/tenant-a
+   # deploy/overlays/tenant-a/kustomization.yaml: namespace: tenant-a, and your image refs
+   ```
+
+2. **Choose two ClusterIPs** and write them to `deploy/overlays/tenant-a/install-network.yaml` (`restricted_dns_ip`, `broker_dns_ip`; the ConfigMap `kubeclaw-install-network` is a
+   local-config object, never rendered). Both must lie inside the cluster's Service CIDR (step 3), be free, and differ from every other install's. List the taken addresses first:
+   `kubectl get svc -A -o jsonpath='{..clusterIP}'`. A Service's `clusterIP` cannot change on a live Service. Nothing checks the two addresses (risk 468): a taken address makes the Service fail to create.
+3. **Patch the catalog.** The broker catalog ConfigMap embeds the namespace in JSON strings (`.kubeclaw.svc.` in the `kubeclaw-gateway` entry and the other namespace-bearing hosts), which a replacement cannot reach: patch it
+   in the copy, as step 8 says, and `grep kubeclaw.svc` the render for leftovers.
+4. **Components** that read the Namespace name (`single-namespace`, `secret-backend-kubernetes`) are included from a thin layer above the copy, never inside it. The components `metrics`, `warm-sandboxes`, `managed-volumes`, `service-policy`, `dynamic-egress`,
+   `tunnel-egress` and `postgres-backup` need nothing else.
+5. **Secrets, signing key and apply:** steps 5 and 6 in the namespace `tenant-a`, then `kubectl apply -k deploy/overlays/tenant-a` and steps 10 to 13 with `-n tenant-a`. The overlay is a copy: it does not follow later changes to the production overlay, so diff it
+   after an upgrade (risk 468).
+
+### With Helm
+
+```bash
+helm install tenant-a charts/kubeclaw -n tenant-a --create-namespace \
+  --set network.restrictedDnsIP=10.96.0.153 --set network.brokerDnsIP=10.96.0.154 ...
+helm install tenant-b charts/kubeclaw -n tenant-b --create-namespace \
+  --set network.restrictedDnsIP=10.96.0.163 --set network.brokerDnsIP=10.96.0.164 ...
+```
+
+One release per namespace; the release namespace names the three cluster-scoped objects. The other values (images, CIDRs, catalog, OIDC) are per release. The chart has no secret namespaces: use kustomize for the `kubernetes` backend.
+
+### Network isolation
+
+Two policies keep an install's pods from reaching another install's. `broker-ingress` admits port 8443 only from pods of its own namespace and from pods that carry the label `kubeclaw.io/role: capability` in a namespace labelled
+`kubeclaw.io/capability-namespace=true` (and port 8444 only from the coordinator). `restricted-dns-ingress` admits port 53 only from the install's own namespace. Postgres was already limited to the coordinator and the broker.
+With two installs, a pod of `tenant-a` cannot reach `tenant-b`'s broker (8443), `postgres` (5432) or `restricted-dns` (53), and still reaches its own broker. **This needs a CNI that enforces NetworkPolicy**
+(Cilium in the e2e and in the shipped `CiliumNetworkPolicy` objects); on a CNI that does not, installs are separated by authentication only (risk 465).
+
+**The capability-namespace label is not per install.** A namespace labelled `kubeclaw.io/capability-namespace=true` is reachable by every install's coordinator egress and may call every install's broker ingress. Authentication still
+applies (capability identity tokens), but the network boundary is shared: use one labelled namespace per install (risk 462). A capability pod in another namespace needs the label on its namespace and `kubeclaw.io/role: capability`
+on the pod, or the broker no longer admits it. A pod in another namespace that used `restricted-dns` as its resolver (`dnsPolicy: None`) stops resolving: give it its own resolver or move it into the install's namespace.
+
+### Single-namespace mode, secret namespaces and the deployer, per install
+
+- **Single-namespace mode** works per install: add `deploy/components/single-namespace` from the layer above the copy ("Single-namespace mode"). Each install then holds no cluster-scoped right except what its own five objects grant.
+- **Secret namespaces** (the `kubernetes` secret backend). Copy `deploy/secret-namespaces` per install and set `data.namespace` in its `install-namespace.yaml`: the namespaces become `<namespace>-secrets` and `<namespace>-secrets-external`
+  and the Roles `<namespace>-broker-secrets[-external]`, bound to that install's `broker` ServiceAccount. Include `deploy/components/secret-backend-kubernetes` from a layer above the install's overlay: it sets the two broker variables
+  `KUBECLAW_SECRETS_NAMESPACE` and `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE` to match (included inside the kustomization that sets `namespace:`, it leaves the defaults `kubeclaw-secrets` and `kubeclaw-secrets-external`).
+  `deploy/reference/admin-bootstrap.sh <overlay> --secret-namespaces <dir>` applies the copied directory. The chart has none.
+- **The least-privilege deployer** is per install: copy `deploy/reference/deployer`, set `data.namespace` in `install-namespace.yaml`, edit the two `subjects:` and `kubectl apply -k` it. The ClusterRole and ClusterRoleBinding become
+  `<namespace>-deployer`, and the Role and RoleBinding land in the install's namespace. The deployer of one install cannot act in another.
+- **OIDC and the CLI** are per install: each has its own issuer client and callback, and `kubeclaw-admin` talks to one coordinator URL at a time.
+
+### Sizing
+
+An install is five Deployments (Postgres, broker, `broker-dns`, `restricted-dns`, coordinator), its own database and keyring and its own `postgres-data` claim: budget one install's sizing ("Sizing") times the number of tenants,
+plus the node headroom for their Jobs (risk 464). Set requests per install, since the manifests declare none.
+
+### What this does not do
+
+The quick start (minikube) is a single install. There is no tenancy inside an install and no tenant-scoped admin (risk 467); the isolation is the namespace, the policies above and the separate database and credentials, and holds only as far
+as the cluster does (risk 463).
+
+### The e2e that checked it
+
+`scripts/chart/e2e-multi-install.sh`, run by hand through `cd e2e && KUBECLAW_E2E_MULTI_INSTALL=1 cargo test --test multi_install -- --ignored --nocapture`, builds the three core images, creates its own minikube profile `kubeclaw-tenants` (Cilium),
+installs the chart as `tenant-a` and `tenant-b` with distinct DNS addresses, seeds both admins, checks that tenant-a's token is refused by tenant-b, and probes the isolation above from a pod of tenant-a (own broker reachable; tenant-b's
+broker:8443, postgres:5432 and restricted-dns:53 not). The recorded run (2026-12-03) printed `MULTI_E2E_OK` in 662 s, of which 420 s were the image build. The gate never runs it.
+
+### Upgrading to several installs
+
+- An install in `kubeclaw`: `kubectl apply -k` changes the policy `broker-ingress`, adds `restricted-dns-ingress` and renames nothing. Before you apply, find broker callers outside the namespace: each needs the namespace label
+  `kubeclaw.io/capability-namespace=true` and the pod label `kubeclaw.io/role: capability`, or it is refused (the broker and restricted-dns need no restart).
+- An install in any other namespace: the five cluster-scoped objects get new names (`<namespace>-...`). `kubectl apply -k` (or `helm upgrade`, which deletes the old ones itself) creates the new ones. With kustomize, delete the old
+  `kubeclaw-broker-dns`, `kubeclaw-restricted-dns` (ClusterRole and ClusterRoleBinding) and `kubeclaw-coordinator-auth-delegator` afterwards, but only if no install in the default namespace still uses them.
+- `deploy/reference/deployer-rbac.yaml` moved to `deploy/reference/deployer/deployer-rbac.yaml` (apply with `kubectl apply -k deploy/reference/deployer`).
 
 ## Upgrade notes: verifier ordering, admin OIDC and the startup probe
 
@@ -2714,6 +2814,7 @@ The general order for every upgrade; features that have their own upgrade notes 
    ```
 
 4. **Re-run `deploy/reference/admin-bootstrap.sh <your overlay>` as a cluster admin** if you installed without cluster-admin (step 4) and the new version changes a Namespace or RBAC object; the deployer's apply is refused until you do.
+4a. **Several installs.** If your overlay is not in `kubeclaw`, the five cluster-scoped objects are renamed and the old `kubeclaw-*` ones are left behind: see "Upgrading to several installs" under "Several installs in one cluster".
 5. **Apply through your overlay**, with the new image refs: `kubectl apply -k <your overlay>` (the production overlay or one built on it; never `deploy/base` on its own, which carries the e2e cluster's values).
 6. **The coordinator restarts and migrates.** Its Deployment uses `Recreate`: the old pod stops before the new one starts, so expect a gap. The new pod applies the pending migrations at startup, before any listener binds; the `startupProbe` allows 5 minutes (60 probes, 5 s apart) for that. Watch `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m` and `kubectl -n kubeclaw logs deploy/coordinator`. If the Postgres pod template changed in the same release, the database restarts too, and the coordinator is unready until it answers.
 7. **Verify:** `/readyz` is `200 ok`; an admin call works; then the feature-specific steps in the sections the release notes name (for example "Upgrading to capability composition (migration 0025)", "Upgrade notes: verifier ordering, admin OIDC and the startup probe", the "Existing-install checklist (secret backends)", the migration notes in "Retention" and in "Usage accounting and budgets").
@@ -3177,7 +3278,7 @@ Back up first if you may want the data ("Backup and restore"): everything below 
 6. **Delete the cluster-scoped objects, which a namespace delete does not touch:** the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns` and the ClusterRoleBindings
    `kubeclaw-restricted-dns`, `kubeclaw-broker-dns` and `kubeclaw-coordinator-auth-delegator` (`deploy/base`; `kubectl delete -k` removes them as it renders them, but deleting only the namespace does not). With
    the single-namespace overlay there are none ("Single-namespace mode"). KubeClaw installs no CustomResourceDefinitions and no webhooks (the `CiliumNetworkPolicy` objects are namespaced and need Cilium's own CRD). If you used the least-privilege flow, the cluster admin also created the ClusterRole and ClusterRoleBinding `kubeclaw-deployer` (`deploy/reference/deployer/deployer-rbac.yaml`) and the Namespace's Pod Security labels (`deploy/reference/admin-bootstrap.sh`). Check with `kubectl get clusterrole,clusterrolebinding | grep kubeclaw`.
-7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (`deploy/secret-namespaces`, the `kubernetes` secret backend; they are a separate standalone kustomization, **not** part of any overlay's resources, so step 2 never touches them: `kubectl delete -k deploy/secret-namespaces`; deleting them deletes the managed secrets),
+7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (for an install in another namespace, its `<namespace>-secrets` and `<namespace>-secrets-external`; `deploy/secret-namespaces`, the `kubernetes` secret backend; they are a separate standalone kustomization, **not** part of any overlay's resources, so step 2 never touches them: `kubectl delete -k deploy/secret-namespaces`; deleting them deletes the managed secrets),
    and any capability namespaces you labelled `kubeclaw.io/capability-namespace` with what you deployed in them.
 8. **Leftovers outside the cluster:** images in your registry, any external PostgreSQL database, Vault secrets under your prefix, the IdP clients, and your copies of the keyring and dumps.
 
@@ -5175,16 +5276,16 @@ kubectl -n kubeclaw set env deployment/broker KUBECLAW_SECRET_BACKEND=kubernetes
 kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=kubernetes
 ```
 
-`deploy/secret-namespaces` binds the Roles to the ServiceAccount `broker` in namespace `kubeclaw`; edit the RoleBinding subject if
-your namespace differs. The component's NetworkPolicy and CiliumNetworkPolicy allow the broker to reach the API server on
+`deploy/secret-namespaces` binds the Roles to the ServiceAccount `broker` in namespace `kubeclaw`; for another namespace set `data.namespace` in a copy's
+`install-namespace.yaml` ("Several installs in one cluster"). The component's NetworkPolicy and CiliumNetworkPolicy allow the broker to reach the API server on
 443/6443/8443 only (post-DNAT ports; add your distribution's port if it differs) and assume the default `kubernetes.default`
 address `10.96.0.1`.
 
-* Managed secrets are one Secret each in `kubeclaw-secrets`, named `kcs-<16 hex of sha256(owner 0x00 key)>` (owner is `shared`
+* Managed secrets are one Secret each in `kubeclaw-secrets` (`KUBECLAW_SECRETS_NAMESPACE`), named `kcs-<16 hex of sha256(owner 0x00 key)>` (owner is `shared`
   or the user's uuid), labelled `kubeclaw.io/secret-owner`, with data keys `value` and, for user keys, `host` and `port` (the
   binding). The names are hashed on purpose: use the label to find a user's objects. A user's key is stored under the service's
   uuid.
-* External secrets live in `kubeclaw-secrets-external`, a namespace name that is fixed in the broker (never operator-supplied).
+* External secrets live in `kubeclaw-secrets-external` (the default of `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE`; the install's `<namespace>-secrets-external` when you follow "Several installs in one cluster"), a namespace the broker reads once at startup from its environment.
   The broker's Role there is `get` only. Create one yourself and register a pointer:
 
 ```bash
