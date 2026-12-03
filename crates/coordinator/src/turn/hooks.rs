@@ -1992,6 +1992,7 @@ async fn run_phase(
         super::delegation::turn_delegation(
             env.keyring,
             ctx,
+            deps.live_turns.epoch_or_zero(&ctx.turn_id.0),
             format!("capability:{}", row.name),
             &row.uses,
             crate::capability::delegation_ttl(),

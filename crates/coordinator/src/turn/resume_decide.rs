@@ -547,6 +547,7 @@ mod tests {
             ended_at: None,
             resume: rec.map(ResumeRecord::to_value),
             resume_count: 0,
+            execution: 0,
         }
     }
 

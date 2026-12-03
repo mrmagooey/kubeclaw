@@ -58,6 +58,11 @@ pub const STARTUP_CLAIM_LIMIT: i64 = 1000;
 /// The most rows one claim transaction locks (`FOR UPDATE`): a pass claims, decides and commits in batches of this size, so the row
 /// locks are not held across the decisions of up to [`STARTUP_CLAIM_LIMIT`] rows.
 pub const CLAIM_BATCH: i64 = 50;
+/// How many times the startup pass retries a failed claim (a claim transaction error, or a row left by a failed fact read) before it
+/// gives the rest to the periodic pass, which never resumes (S3-2). The waits double from [`STARTUP_RETRY_BASE`]: 1 s, 2 s, 4 s.
+pub const STARTUP_CLAIM_RETRIES: u32 = 3;
+/// The first wait before a startup claim retry.
+pub const STARTUP_RETRY_BASE: Duration = Duration::from_secs(1);
 /// How often the `turn_recovery` loop runs a pass (the startup pass runs from `serve`).
 pub const PASS_EVERY: Duration = Duration::from_secs(30);
 
@@ -91,6 +96,15 @@ pub struct Recovery {
     /// Test hook of the orphan sweep: runs between its listing and the write of each confirmed row.
     #[doc(hidden)]
     pub sweep_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test hook of a resumed run: called inside the run's panic guard before the turn body, so a hook that panics exercises the panic arm.
+    #[doc(hidden)]
+    pub resume_fault: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Test hook of the claim: called before every claim transaction; `true` makes that claim fail as a database error would.
+    #[doc(hidden)]
+    pub claim_fault: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    /// The first wait before a startup claim retry (doubles each retry); tests shorten it.
+    #[doc(hidden)]
+    pub retry_base: Duration,
 }
 
 /// Sets the flag on every exit of [`recover_startup`] (return, error or panic).
@@ -126,6 +140,9 @@ impl Recovery {
             orphan_seen: Arc::default(),
             startup_done: Arc::new(AtomicBool::new(true)),
             sweep_hook: None,
+            resume_fault: None,
+            claim_fault: None,
+            retry_base: STARTUP_RETRY_BASE,
         }
     }
 
@@ -222,9 +239,17 @@ async fn settle_row(
                     if store::take_over_for_resume(&mut *conn, row.id, me, LEASE, max).await? {
                         let mut row = row;
                         row.resume_count += 1;
+                        row.execution += 1;
                         return Ok(RowOutcome::Resumed(Box::new((row, record))));
                     }
                     label = Some(Outcome::Exhausted);
+                }
+                // A fact read that failed says nothing about the row: it stays as it is (the savepoint rolls back) and the startup
+                // pass retries it; it is never ended on the strength of an error (S3-2).
+                Err(Outcome::Failed) => {
+                    return Err(sqlx::Error::Protocol(
+                        "reading the facts of a resumable turn failed".into(),
+                    ))
                 }
                 Err(outcome) => label = Some(outcome),
             }
@@ -237,7 +262,9 @@ async fn settle_row(
                 .and_then(|v| serde_json::from_value::<InboundTurnPayload>(v).ok());
             match payload {
                 Some(p) if store::take_over(&mut *conn, row.id, me, LEASE).await? => {
-                    return Ok(RowOutcome::Resume(Box::new((row, p))))
+                    let mut row = row;
+                    row.execution += 1;
+                    return Ok(RowOutcome::Resume(Box::new((row, p))));
                 }
                 // No readable payload (cannot happen: it is nulled only with the user row or at the end): nothing to run.
                 _ => EndReason::Expired,
@@ -246,6 +273,20 @@ async fn settle_row(
         (_, TurnState::Queued) => EndReason::Expired,
         (_, _) => EndReason::Interrupted,
     };
+    if reason == EndReason::Interrupted
+        && row.state == TurnState::Running
+        && end_already_routed(&mut *conn, &row).await?
+    {
+        // The turn's own End already went out (or is stored for an `acks` instance) and the process died before the row write: the turn
+        // completed, and a coded `coordinator_restarted` End would contradict the reply the user has (S3-4).
+        store::end(&mut *conn, row.id, EndReason::Completed).await?;
+        return Ok(RowOutcome::Settled(Box::new(Settled {
+            row,
+            reason: EndReason::Completed,
+            label,
+            send: false,
+        })));
+    }
     store::end(&mut *conn, row.id, reason).await?;
     if reason == EndReason::Interrupted {
         // The turn's pending, non-parked approvals can never be decided now (no live registry holds them): at startup
@@ -259,6 +300,24 @@ async fn settle_row(
         label,
         send: true,
     })))
+}
+
+/// Whether the End of a `running` row was already handed to the End path: `end_routed_at` is set, or an `acks` instance holds a stored
+/// `channel_outbound` row for the turn (the state-2 test of a resume, `resume::end_already_routed`, in one transaction).
+async fn end_already_routed(
+    conn: &mut sqlx::PgConnection,
+    row: &TurnRow,
+) -> Result<bool, sqlx::Error> {
+    if row.end_routed_at.is_some() {
+        return Ok(true);
+    }
+    kubeclaw_store::channel_outbound::exists_for_turn(
+        &mut *conn,
+        &row.channel_instance_id,
+        &row.id.to_string(),
+    )
+    .await
+    .map_err(|e| sqlx::Error::Protocol(e.to_string()))
 }
 
 /// What one claim transaction produced, in claim order.
@@ -303,6 +362,9 @@ async fn claim_batch(
         fetched: 0,
         failed: Vec::new(),
     };
+    if rec.claim_fault.as_ref().is_some_and(|f| f()) {
+        anyhow::bail!("injected claim failure");
+    }
     let mut tx = pool.begin().await?;
     let rows = if startup && rec.claim_all {
         store::claim_all_foreign_unfinished_excluding(&mut tx, me, limit, exclude).await?
@@ -362,17 +424,48 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
     } else {
         CLAIM_LIMIT
     };
-    let mut failed: Vec<Uuid> = Vec::new();
-    while remaining > 0 {
-        let take = remaining.min(CLAIM_BATCH);
-        let batch = match claim_batch(rec, startup, take, &failed).await {
+    // The periodic pass has the next tick as its retry; the startup pass retries a few times with doubling waits, because a restart
+    // often meets a database that is still warming up and the periodic pass ends (never resumes) what the startup pass leaves (S3-2).
+    let retries = if startup { STARTUP_CLAIM_RETRIES } else { 0 };
+    for attempt in 0..=retries {
+        if attempt > 0 {
+            let wait = rec.retry_base.saturating_mul(1u32 << (attempt - 1));
+            tracing::warn!(
+                attempt,
+                wait_ms = wait.as_millis() as u64,
+                "startup turn recovery: retrying the claim"
+            );
+            tokio::time::sleep(wait).await;
+            out.err = None;
+        }
+        let mut failed: Vec<Uuid> = Vec::new();
+        claim_batches(rec, startup, counts, &mut out, &mut remaining, &mut failed).await;
+        if out.err.is_none() && failed.is_empty() {
+            break;
+        }
+    }
+    out
+}
+
+/// The batch loop of [`claim_and_admit`]; `failed` collects the rows whose savepoint rolled back.
+async fn claim_batches(
+    rec: &Recovery,
+    startup: bool,
+    counts: &mut RecoveryCounts,
+    out: &mut Phase1,
+    remaining: &mut i64,
+    failed: &mut Vec<Uuid>,
+) {
+    while *remaining > 0 {
+        let take = (*remaining).min(CLAIM_BATCH);
+        let batch = match claim_batch(rec, startup, take, failed).await {
             Ok(b) => b,
             Err(e) => {
                 out.err = Some(e);
                 break;
             }
         };
-        remaining -= batch.fetched;
+        *remaining -= batch.fetched - i64::try_from(batch.failed.len()).unwrap_or(0);
         failed.extend(batch.failed);
         out.settled.extend(batch.settled);
         let (spawns, over_cap) = admit_runs(rec, batch.runs, counts).await;
@@ -382,7 +475,6 @@ async fn claim_and_admit(rec: &Recovery, startup: bool, counts: &mut RecoveryCou
             break;
         }
     }
-    out
 }
 
 /// One recovery pass (see the module doc). `Err` only when a claim transaction itself failed; a per-row problem rolls back that row's
@@ -714,6 +806,8 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
                 counts.interrupted += 1;
                 note_recovered("interrupted", 1);
             }
+            // A row whose End had already gone out: settled, nothing sent, not an interruption.
+            EndReason::Completed => {}
             _ => {
                 counts.expired += 1;
                 note_recovered("expired", 1);
@@ -731,6 +825,11 @@ async fn send_settled(rec: &Recovery, settled: Vec<Settled>, counts: &mut Recove
 /// Starts the detached run of every admitted row.
 fn start_runs(rec: &Recovery, spawns: Vec<Spawn>) {
     for Spawn { row, run } in spawns {
+        // Every started run is a re-execution under its turn id: its registration takes the row's new execution epoch, which the
+        // turn-mode tokens it mints carry (S3-1, T1).
+        rec.deps
+            .live_turns
+            .expect_epoch(&row.id.to_string(), row.execution);
         match run {
             SpawnKind::Queued(waiting) => spawn_run(rec, row, waiting),
             SpawnKind::Resumed(r) => {
@@ -781,28 +880,53 @@ fn spawn_run(rec: &Recovery, row: TurnRow, waiting: Waiting) {
 }
 
 /// Runs one resumed `running` row on a detached task through the body entry of turn resume T3 ([`super::resume::run_resumed`]). A
-/// panic ends the row `failed`, unless the process is shutting down (the shutdown flag, spec 11: the row stays `running` for the next
-/// process).
+/// panic ends the row `failed` and sends the generic error End (as a live inbound turn's panic does), unless the process is shutting down
+/// (the shutdown flag, spec 11: the row stays `running` for the next process, which resumes it again).
 fn spawn_resume_run(rec: &Recovery, run: ResumedTurn) {
     let deps = rec.deps.clone();
     let sink = rec.sink.clone();
-    let id = run.row.id;
+    let fault = rec.resume_fault.clone();
+    let row = run.row.clone();
     tokio::spawn(async move {
-        if let Err(panic) = AssertUnwindSafe(super::resume::run_resumed(&deps, &sink, run))
-            .catch_unwind()
-            .await
-        {
+        let guarded = async {
+            if let Some(f) = &fault {
+                f();
+            }
+            super::resume::run_resumed(&deps, &sink, run).await
+        };
+        if let Err(panic) = AssertUnwindSafe(guarded).catch_unwind().await {
             tracing::error!(
-                turn_id = %id,
+                turn_id = %row.id,
                 panic = %crate::panic_message(&*panic),
                 "PANIC while running a resumed turn -- recovered; investigate the root cause."
             );
-            if !deps.turn_control.is_shut_down() {
-                super::durable::end_row(&deps.pool, &id.to_string(), EndReason::Failed).await;
-            }
-            sink.forget_turn(&id.to_string());
+            end_after_resume_panic(&deps, &sink, &row).await;
         }
     });
+}
+
+/// The panic arm of [`spawn_resume_run`] (S3-3): ends the row `failed`, sends the generic error End the adapter's open Start is waiting for
+/// (same text as `channel::handle_inbound`'s panic path; the detail stays in the log) and settles a scheduled row's pending delivery.
+/// While the process drains nothing is written or sent: the row stays `running` and the next process resumes it.
+async fn end_after_resume_panic(deps: &TurnDeps, sink: &RegistryOutboundSink, row: &TurnRow) {
+    use super::OutboundSink as _;
+    let turn_id = row.id.to_string();
+    if !deps.turn_control.is_shut_down() {
+        super::durable::end_row(&deps.pool, &turn_id, EndReason::Failed).await;
+        // A turn that already sent its End is unbound, so a second End is unroutable (a no-op).
+        let outcome = sink
+            .send_end(
+                &turn_id,
+                "",
+                Some("internal error".to_string()),
+                crate::turn::OutboundRich::default(),
+            )
+            .await;
+        if let (Ok(outcome), TurnKind::Scheduled) = (outcome, row.kind) {
+            settle_scheduled_pending(deps, sink, &turn_id, &row.channel_instance_id, outcome).await;
+        }
+    }
+    sink.forget_turn(&turn_id);
 }
 
 /// Clears a scheduled turn's `pending_delivery` after its End went out (spec 12): when the End was delivered, or the instance is not an

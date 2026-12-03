@@ -16,6 +16,8 @@ use kubeclaw_store::PrincipalId;
 #[derive(Default)]
 pub struct LiveTurns {
     inner: Mutex<HashMap<String, TurnCounters>>,
+    /// Execution epochs recovery announced for a run it is about to start (`expect_epoch`); `register` takes the turn's entry.
+    expected: Mutex<HashMap<String, i32>>,
 }
 
 /// The per-turn state that lives and dies with the registration: the nested-call budget (`consume_budget`), the subagent starts
@@ -24,6 +26,9 @@ pub struct LiveTurns {
 struct TurnCounters {
     /// The turn's principal: the capability origin refuses a request whose claims name another one (defence in depth).
     principal: PrincipalId,
+    /// The turn row's execution epoch (migration 0098) this registration runs under: 0 for a first execution, higher for every re-execution
+    /// under the same turn id. A turn-mode delegation token carries it and the gateway refuses a token whose epoch differs (S3-1, T1).
+    epoch: i32,
     nested: u32,
     agents: u32,
     depth: u32,
@@ -87,8 +92,10 @@ impl LiveTurns {
                 Err(DuplicateTurn)
             }
             std::collections::hash_map::Entry::Vacant(v) => {
+                let epoch = self.expected.lock().unwrap_or_else(|e| e.into_inner()).remove(turn_id).unwrap_or(0);
                 v.insert(TurnCounters {
                     principal,
+                    epoch,
                     nested: 0,
                     agents: 0,
                     depth,
@@ -106,6 +113,29 @@ impl LiveTurns {
 
     pub fn is_live(&self, turn_id: &str) -> bool {
         self.lock().contains_key(turn_id)
+    }
+
+    /// Records the execution epoch the next registration of `turn_id` runs under. Recovery calls it for every row it re-executes (a
+    /// resume, a scheduled `pre_input` re-run, a young queued re-run) before the run starts; `register` consumes it. A turn nobody
+    /// announced registers at epoch 0 (a first execution).
+    pub fn expect_epoch(&self, turn_id: &str, epoch: i32) {
+        self.expected.lock().unwrap_or_else(|e| e.into_inner()).insert(turn_id.to_string(), epoch);
+    }
+
+    /// The execution epoch of the live turn (`None` when it is not live).
+    pub fn epoch(&self, turn_id: &str) -> Option<i32> {
+        self.lock().get(turn_id).map(|c| c.epoch)
+    }
+
+    /// [`Self::epoch`], 0 for a turn that is not live (a token minted for it is refused at the gateway anyway).
+    pub fn epoch_or_zero(&self, turn_id: &str) -> i32 {
+        self.epoch(turn_id).unwrap_or(0)
+    }
+
+    /// Live AND registered under this epoch: a token minted by an earlier execution of the same turn id is not live (S3-1, T1). A claim with
+    /// no epoch is epoch 0.
+    pub fn is_live_at(&self, turn_id: &str, claim_epoch: Option<i32>) -> bool {
+        self.epoch(turn_id).is_some_and(|e| e == claim_epoch.unwrap_or(0))
     }
 
     /// The chain depth the turn was registered with; 0 for a turn that is not live.
@@ -287,6 +317,25 @@ impl Drop for PendingGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_of_an_earlier_execution_is_not_live() {
+        let nil = || kubeclaw_store::PrincipalId(uuid::Uuid::nil());
+        let turns = Arc::new(LiveTurns::default());
+        let first = turns.register("t", nil(), 0, 4).unwrap();
+        assert!(turns.is_live_at("t", None), "a first execution is epoch 0 and a claim without an epoch is 0");
+        assert!(turns.is_live_at("t", Some(0)));
+        assert!(!turns.is_live_at("t", Some(1)), "a token of a later epoch is not live either");
+        drop(first);
+        // The re-execution under the same id (recovery announces epoch 2).
+        turns.expect_epoch("t", 2);
+        let _second = turns.register("t", nil(), 0, 4).unwrap();
+        assert_eq!(turns.epoch("t"), Some(2));
+        assert!(!turns.is_live_at("t", None), "the cut attempt's epoch-0 token is refused");
+        assert!(!turns.is_live_at("t", Some(1)));
+        assert!(turns.is_live_at("t", Some(2)), "positive control: the current execution's token");
+        assert!(!turns.is_live_at("other", Some(2)), "an unregistered id is never live");
+    }
 
     #[test]
     fn a_registered_turn_is_live_until_its_guard_drops() {

@@ -832,7 +832,9 @@ pub(crate) async fn admit_session(
     match claims.mode {
         DelegationMode::Turn => {
             let turn_id = claims.turn_id.as_deref().unwrap_or_default();
-            if !state.live_turns.is_live(turn_id) {
+            // The claim's epoch is the execution the token was minted under (S3-1): a token of a cut earlier attempt of a resumed turn
+            // is refused like an ended turn's.
+            if !state.live_turns.is_live_at(turn_id, claims.epoch) {
                 return Err(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );

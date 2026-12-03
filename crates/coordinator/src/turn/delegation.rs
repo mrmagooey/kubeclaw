@@ -7,9 +7,13 @@ use kubeclaw_store::registry::Uses;
 use kubeclaw_store::task::TaskId;
 use std::time::Duration;
 
+/// `epoch` is the turn's execution epoch (`LiveTurns::epoch`, 0 for a first execution and for a turn that is not live): the token carries it
+/// (absent when 0) and the gateway refuses a token whose epoch is not the live turn's, so a token of an attempt cut by a restart dies
+/// with it (S3-1).
 pub(crate) fn turn_delegation(
     keyring: &KeyRing,
     ctx: &TurnContext,
+    epoch: i32,
     via: String,
     uses: &Uses,
     ttl: Duration,
@@ -28,7 +32,7 @@ pub(crate) fn turn_delegation(
                 channel_instance: Some(ctx.channel_instance.clone()),
                 conversation_ref: Some(ctx.conversation_ref.clone()),
                 depth: 1,
-                epoch: None,
+                epoch: (epoch > 0).then_some(epoch),
                 task_id: None,
             },
             ttl,
@@ -141,6 +145,7 @@ mod tests {
         let none = turn_delegation(
             &ring,
             &ctx,
+            0,
             "capability:x".into(),
             &Uses::default(),
             Duration::from_secs(35),
@@ -174,6 +179,7 @@ mod tests {
             let tok = turn_delegation(
                 &ring,
                 &ctx,
+                0,
                 "capability:x".into(),
                 &uses,
                 Duration::from_secs(35),
@@ -192,11 +198,23 @@ mod tests {
     }
 
     #[test]
+    fn the_execution_epoch_rides_in_the_claim_and_zero_is_omitted() {
+        let ring = KeyRing::generate("k1");
+        let uses = Uses { llm: true, ..Default::default() };
+        let epoch_of = |e: i32| {
+            let tok = turn_delegation(&ring, &ctx(), e, "capability:x".into(), &uses, Duration::from_secs(35)).unwrap().unwrap();
+            ring.verify_delegation(&tok).unwrap().epoch
+        };
+        assert_eq!(epoch_of(0), None, "a first execution mints no epoch claim");
+        assert_eq!(epoch_of(3), Some(3), "a re-execution's token names its epoch");
+    }
+
+    #[test]
     fn a_run_context_mints_the_run_claim_and_a_parent_turn_does_not() {
         let ring = KeyRing::generate("k1");
         let uses = Uses { llm: true, ..Default::default() };
         let mint = |ctx: &TurnContext| {
-            let tok = turn_delegation(&ring, ctx, "capability:x".into(), &uses, Duration::from_secs(35)).unwrap().unwrap();
+            let tok = turn_delegation(&ring, ctx, 0, "capability:x".into(), &uses, Duration::from_secs(35)).unwrap().unwrap();
             ring.verify_delegation(&tok).unwrap().agent_run
         };
         let run = uuid::Uuid::new_v4();
