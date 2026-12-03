@@ -64,7 +64,7 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`SelfSubjectAccessReview`",
             "`create persistentvolumeclaims`",
             "`deploy/components/single-namespace`",
-            "`deploy/reference/deployer-rbac.yaml`",
+            "`deploy/reference/deployer/deployer-rbac.yaml`",
             "`reclaimPolicy: Delete`",
             "`ReadWriteOnce`",
             "`ReadOnlyMany` or `ReadWriteMany`",
@@ -133,6 +133,6 @@ fn the_component_overlay_and_deployer_block_are_wired() {
     );
     let overlay = read_norm("e2e/manifests/kustomization.yaml");
     assert_mentions("e2e/manifests/kustomization.yaml", &overlay, &["- ../../deploy/components/managed-volumes", "KUBECLAW_VOLUMES"]);
-    let deployer = read_norm("deploy/reference/deployer-rbac.yaml");
-    assert_mentions("deploy/reference/deployer-rbac.yaml", &deployer, &["deploy/components/managed-volumes", "\"kubeclaw-coordinator-managed-volumes\""]);
+    let deployer = read_norm("deploy/reference/deployer/deployer-rbac.yaml");
+    assert_mentions("deploy/reference/deployer/deployer-rbac.yaml", &deployer, &["deploy/components/managed-volumes", "\"kubeclaw-coordinator-managed-volumes\""]);
 }
