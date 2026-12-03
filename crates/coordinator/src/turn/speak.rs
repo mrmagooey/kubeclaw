@@ -7,7 +7,7 @@
 //! `[user-facing attachment: audio/mpeg, <n> bytes]`, never base64. The raw result (base64 included) is what an `on_tool_result` guard
 //! that opted into `content` receives, as for any tool that returns audio.
 
-use super::tools::{user_bail, user_err, BuiltinTool, CallMeta, MediaCtx};
+use super::tools::{user_bail, BuiltinTool, CallMeta, MediaCtx};
 use super::{rich, OutboundSink, TurnContext};
 use crate::audio_config::TtsSpec;
 use crate::llm::audio::{AudioClient, TTS_RESPONSE_CAP};
@@ -18,6 +18,8 @@ use std::sync::Arc;
 pub const SPEAK_TOOL: &str = "kubeclaw/speak";
 /// OpenAI's input limit for speech synthesis.
 pub const MAX_SPEAK_CHARS: usize = 4096;
+/// Ceiling on one synthesis including the client's retries (one attempt alone is bounded at 60 s).
+const SPEAK_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 pub struct SpeakBuiltin {
     client: Arc<AudioClient>,
@@ -25,6 +27,7 @@ pub struct SpeakBuiltin {
     model: String,
     voice: String,
     outbound: Arc<dyn OutboundSink>,
+    total_timeout: std::time::Duration,
 }
 
 impl SpeakBuiltin {
@@ -35,6 +38,7 @@ impl SpeakBuiltin {
             model: spec.model.clone(),
             voice: spec.voice.clone(),
             outbound,
+            total_timeout: SPEAK_TOTAL_TIMEOUT,
         }
     }
 
@@ -66,14 +70,20 @@ impl SpeakBuiltin {
 
     /// Steps 5-7: the upstream call and the MCP-shaped result. The upstream's error is logged, never shown.
     async fn synthesize(&self, text: &str) -> anyhow::Result<Value> {
-        let bytes = self
+        let call = self
             .client
-            .speak(&self.entry, &self.model, &self.voice, text)
-            .await
-            .map_err(|e| {
+            .speak(&self.entry, &self.model, &self.voice, text);
+        let bytes = match tokio::time::timeout(self.total_timeout, call).await {
+            Ok(Ok(bytes)) => bytes,
+            Ok(Err(e)) => {
                 tracing::warn!(error = %e, "speech synthesis failed");
-                user_err!("speech synthesis failed")
-            })?;
+                user_bail!("speech synthesis failed")
+            }
+            Err(_) => {
+                tracing::warn!("speech synthesis timed out");
+                user_bail!("speech synthesis failed")
+            }
+        };
         if !rich::magic_ok("audio/mpeg", &bytes) {
             tracing::warn!(
                 bytes = bytes.len(),
@@ -374,6 +384,30 @@ mod tests {
             .unwrap_err();
         assert_eq!(marked(err), "speech synthesis returned an unusable file");
         assert!(rich.deliveries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_hung_synthesis_is_cut_at_the_total_timeout() {
+        assert_eq!(SPEAK_TOTAL_TIMEOUT.as_secs(), 90);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/voice/v1/audio/speech"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_bytes(tiny_mp3())
+                    .set_delay(std::time::Duration::from_secs(5)),
+            )
+            .mount(&server)
+            .await;
+        let mut t = tool(&server, true);
+        t.total_timeout = std::time::Duration::from_millis(200);
+        let mut rich = rich::TurnRichState::default();
+        let started = std::time::Instant::now();
+        let err = call(&t, &mut rich, json!({"text": "hi"}))
+            .await
+            .unwrap_err();
+        assert_eq!(marked(err), "speech synthesis failed");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[test]

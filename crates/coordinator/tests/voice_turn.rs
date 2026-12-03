@@ -142,6 +142,7 @@ fn stt(w: &W) -> Arc<Stt> {
     let spec = SttSpec {
         entry: "stt".into(),
         model: "whisper-1".into(),
+        timeout_secs: 180,
     };
     Arc::new(Stt::new(w.client.clone(), &spec))
 }
@@ -273,6 +274,87 @@ async fn a_later_turn_reads_the_stored_transcript() {
         seen(&w, "/stt/v1/audio/transcriptions").await,
         1,
         "reading it back makes no new request"
+    );
+}
+
+/// S10-2: with no `read_attachment` built-in offered, the second turn's request already carries what the first note said, inline next to the
+/// note, while the first turn's own request carried only the injected line.
+#[tokio::test]
+async fn a_later_turn_sees_the_transcript_in_history_without_the_read_attachment_grant() {
+    let w = world().await;
+    mount_stt(&w, 200).await;
+    let first = Arc::new(FakeLlm::scripted(vec![done()]));
+    let a = store_voice(&w.pool, 'e').await;
+    say(
+        &w,
+        &deps(&w, first.clone(), true, None),
+        "room",
+        "listen",
+        vec![a],
+    )
+    .await;
+    let one = wire(&first.requests()[0]);
+    assert!(
+        one.contains(&format!("[Voice note 1/1 (audio/wav)]: {TRANSCRIPT}")),
+        "{one}"
+    );
+    assert!(
+        !one.contains("transcript]:"),
+        "the live turn is not duplicated: {one}"
+    );
+    let second = Arc::new(FakeLlm::scripted(vec![done()]));
+    let mut d = deps(&w, second.clone(), true, None);
+    d.builtins.clear(); // no `read_attachment` at all: the model can only see what the history shows
+    say(&w, &d, "room", "what did I say", vec![]).await;
+    let two = wire(&second.requests()[0]);
+    assert!(
+        two.contains(&format!("[Voice note 1/1 transcript]: {TRANSCRIPT}")),
+        "{two}"
+    );
+    assert_eq!(
+        seen(&w, "/stt/v1/audio/transcriptions").await,
+        1,
+        "history reuse makes no request"
+    );
+}
+
+/// T5: bare ADTS AAC is never sent; the rest of the turn proceeds.
+#[tokio::test]
+async fn an_unsupported_audio_format_is_not_sent_and_the_turn_proceeds() {
+    let w = world().await;
+    mount_stt(&w, 200).await;
+    let sha = sha_of('f');
+    let mut adts = vec![0xFF, 0xF1, 0x50, 0x80];
+    adts.resize(24, 0);
+    kubeclaw_store::attachment::insert_blob(
+        &w.pool,
+        CHAN,
+        &sha,
+        "audio/aac",
+        adts.len() as i64,
+        &adts,
+    )
+    .await
+    .unwrap();
+    let llm = Arc::new(FakeLlm::scripted(vec![done()]));
+    say(
+        &w,
+        &deps(&w, llm.clone(), true, None),
+        "room",
+        "listen",
+        vec![aref(&sha, "audio/aac")],
+    )
+    .await;
+    assert!(w.sink.last_end().error.is_none(), "{:?}", w.sink.last_end());
+    assert_eq!(
+        seen(&w, "/stt/v1/audio/transcriptions").await,
+        0,
+        "no spend"
+    );
+    let sent = wire(&llm.requests()[0]);
+    assert!(
+        sent.contains("[Voice note 1/1 (audio/aac)]: [unsupported audio format]"),
+        "{sent}"
     );
 }
 

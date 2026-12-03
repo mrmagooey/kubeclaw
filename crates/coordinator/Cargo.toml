@@ -127,6 +127,8 @@ tokio = { workspace = true, features = ["test-util"] }
 libc = "0.2"
 kubeclaw-test-support = { path = "../test-support" }
 wiremock = "0.6"
+# S10-4: a real multipart parser reads `multipart_body` in a unit test (a dev-dependency only; no production use).
+multer = { version = "3", default-features = false }
 # Test-only: `tests/signed_webhook.rs`'s wiremock stand-in for the broker's
 # own `/verify/{entry_id}` route computes a REAL HMAC-SHA256 (not a canned
 # response) so a tampered-body test genuinely exercises a different code

@@ -128,7 +128,8 @@
 //! tool message must answer an earlier call, else a loud `400` naming the offender: the e2e proof of the coordinator's name encoding.
 //! `max_tokens` and `max_completion_tokens` are accepted and recorded in `/debug/calls` (with `model` and the `tools` count).
 //! `POST /v1/audio/transcriptions` (docs/specs/2026-12-03-v2-voice.md, the OpenAI speech-to-text shape) takes the coordinator's hand-built
-//! multipart body, finds the `file` part and answers `{"text": "fake transcript of <n> bytes"}` with `<n>` the length of the file part. A file
+//! multipart body, requires a `model` field and a `file` part named with an extension on OpenAI's list (flac, m4a, mp3, mp4, mpeg, mpga,
+//! oga, ogg, wav, webm; else `400`, like the real endpoint), and answers `{"text": "fake transcript of <n> bytes"}` with `<n>` the length of the file part. A file
 //! part that contains `FAIL_STT` answers `500` with a plain body (the e2e proof that a failing transcription fails the turn). The call is
 //! recorded in `/debug/calls` as `{"path": "/v1/audio/transcriptions", "headers": .., "bytes": <n>}`.
 //! `POST /v1/audio/speech` takes `{"model", "input", "voice", "response_format"}` and answers `audio/mpeg` with a fixed 427-byte MP3 (an `ID3`
@@ -1899,19 +1900,19 @@ fn find_sub(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
 }
 
-/// The bytes of the `file` part of a `multipart/form-data` body: the boundary comes from `content_type`, parts are split on
-/// `--<boundary>`, and the part's bytes run from the blank line after its headers to the CRLF before the next delimiter.
-pub fn multipart_file_part<'a>(content_type: &str, body: &'a [u8]) -> Option<&'a [u8]> {
+/// The headers and bytes of the part named `name` in a `multipart/form-data` body: the boundary comes from `content_type`, parts are
+/// split on `--<boundary>`, and the part's bytes run from the blank line after its headers to the CRLF before the next delimiter.
+fn multipart_part<'a>(content_type: &str, body: &'a [u8], name: &str) -> Option<(String, &'a [u8])> {
     let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary="))?.trim_matches('"');
     let delim = format!("--{boundary}").into_bytes();
     let mut at = find_sub(body, &delim, 0)?;
     while let Some(next) = find_sub(body, &delim, at + delim.len()) {
         let part = &body[at + delim.len()..next];
         if let Some(split) = find_sub(part, b"\r\n\r\n", 0) {
-            let headers = String::from_utf8_lossy(&part[..split]);
-            if headers.contains("name=\"file\"") {
+            let headers = String::from_utf8_lossy(&part[..split]).to_string();
+            if headers.contains(&format!("name=\"{name}\"")) {
                 let data = &part[split + 4..];
-                return Some(data.strip_suffix(b"\r\n").unwrap_or(data));
+                return Some((headers, data.strip_suffix(b"\r\n").unwrap_or(data)));
             }
         }
         at = next;
@@ -1919,11 +1920,38 @@ pub fn multipart_file_part<'a>(content_type: &str, body: &'a [u8]) -> Option<&'a
     None
 }
 
+/// The bytes of the `file` part of a `multipart/form-data` body.
+pub fn multipart_file_part<'a>(content_type: &str, body: &'a [u8]) -> Option<&'a [u8]> {
+    multipart_part(content_type, body, "file").map(|(_, data)| data)
+}
+
+/// The upload extensions OpenAI's transcription endpoint accepts.
+const TRANSCRIPTION_EXTENSIONS: [&str; 10] = ["flac", "m4a", "mp3", "mp4", "mpeg", "mpga", "oga", "ogg", "wav", "webm"];
+
+/// The file bytes of a valid transcription upload: a non-empty `model` field and a `file` part whose filename ends in an accepted
+/// extension (the real endpoint answers `400 Invalid file format` otherwise). `Err` is the `400` text.
+pub fn check_transcription_upload<'a>(content_type: &str, body: &'a [u8]) -> Result<&'a [u8], String> {
+    let Some((headers, file)) = multipart_part(content_type, body, "file") else {
+        return Err("no file part in the multipart body".into());
+    };
+    match multipart_part(content_type, body, "model") {
+        Some((_, v)) if !v.is_empty() => {}
+        _ => return Err("missing required field: model".into()),
+    }
+    let filename = headers.split("filename=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or("");
+    let ext = filename.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+    if !TRANSCRIPTION_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!("Invalid file format {filename:?}. Supported formats: {TRANSCRIPTION_EXTENSIONS:?}"));
+    }
+    Ok(file)
+}
+
 /// `POST /v1/audio/transcriptions`: see the module doc.
 async fn transcriptions(State(state): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let content_type = headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    let Some(file) = multipart_file_part(&content_type, &body) else {
-        return (StatusCode::BAD_REQUEST, "no file part in the multipart body").into_response();
+    let file = match check_transcription_upload(&content_type, &body) {
+        Ok(file) => file,
+        Err(why) => return (StatusCode::BAD_REQUEST, why).into_response(),
     };
     state.calls.lock().unwrap().push(json!({
         "path": "/v1/audio/transcriptions",

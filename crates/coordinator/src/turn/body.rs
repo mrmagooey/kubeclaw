@@ -425,7 +425,8 @@ async fn visible_tools_and_hook_seed(
     // this turn builds, by `splice_prompt` via `hook_mark` below.
     // The one exception is text an opted-in `on_attachment` hook returns in `_meta["kubeclaw/retain"]`: it is stored with the
     // attachment binding in the user-row transaction (docs/specs/2026-11-08-v2-retained-attachment-text.md) and only ever read
-    // back through `kubeclaw/read_attachment`; it is never spliced into a prompt.
+    // back through `kubeclaw/read_attachment`; it is never spliced into a prompt, except the built-in fallback's `kubeclaw/stt` transcript, which later
+    // turns and compaction show inline next to the note (`stt::history_transcripts`).
     let HookSeed { native_documents, inbound_documents, mut injected_context, mut hook_links, consumed_shas, retained, retained_log } =
         run_attachment_hooks(deps, ctx, owned_blobs, resolved, names, continuing.is_some()).await.map_err(|e| resume::entry_error(continuing.is_some(), e))?;
     // Spec 10.4: a continued turn re-runs the hooks against the stored input, and any text they ask to retain is discarded (never written).

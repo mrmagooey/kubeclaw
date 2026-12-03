@@ -490,7 +490,14 @@ fn assemble_audio(
     config
         .check_catalog(catalog)
         .context("checking the voice upstreams against the broker catalog")?;
-    let client = Arc::new(crate::llm::audio::AudioClient::new(bare.to_string(), keyring.clone()));
+    let stt_timeout = std::time::Duration::from_secs(
+        config.stt.as_ref().map_or(crate::audio_config::DEFAULT_STT_TIMEOUT_SECS, |s| s.timeout_secs),
+    );
+    let client = Arc::new(crate::llm::audio::AudioClient::with_stt_timeout(
+        bare.to_string(),
+        keyring.clone(),
+        stt_timeout,
+    ));
     let stt = config.stt.as_ref().map(|spec| {
         tracing::info!(entry = %spec.entry, model = %spec.model, "speech-to-text fallback enabled");
         Arc::new(crate::turn::stt::Stt::new(client.clone(), spec))

@@ -3806,11 +3806,12 @@ async fn build_prompt(
     let mut passes: u32 = 0;
     loop {
         let source_messages = match current_message_id {
-            Some(id) => context::resolve_attachment_blocks(
+            Some(id) => context::resolve_attachment_blocks_with(
                 &ctxw.messages,
                 id,
                 resolved_images,
                 native_documents,
+                &stt::history_transcripts(&deps.pool, ctx.conversation, &ctxw.messages).await?,
             ),
             None => ctxw.messages.clone(),
         };
@@ -3871,8 +3872,8 @@ async fn compact(
     // A8: a summarization pass never re-sends real image bytes -- message
     // id `0` never matches a real row, so every reference block becomes
     // the historical placeholder.
-    let placeholders =
-        context::resolve_attachment_blocks(&ctxw.messages, 0, &HashMap::new(), &HashSet::new());
+    let transcripts = stt::history_transcripts(&deps.pool, ctx.conversation, &ctxw.messages).await?;
+    let placeholders = context::resolve_attachment_blocks_with(&ctxw.messages, 0, &HashMap::new(), &HashSet::new(), &transcripts);
     let (rendered, elided) = context::render(&placeholders, window, false);
     // The previous summary is part of the summariser's input: count it (framed, as it is sent) against the front-chunk budget.
     let prev_summary_tokens = ctxw
