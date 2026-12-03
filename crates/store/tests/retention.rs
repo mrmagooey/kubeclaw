@@ -381,6 +381,43 @@ async fn agent_runs_every_terminal_status_is_deleted_when_old() {
     }
 }
 
+/// S6-3: pruning an API-started run also removes its orphaned `run:<id>` conversation; a model-started run's conversation, and one a
+/// live run still uses, stay.
+#[tokio::test]
+async fn agent_run_retention_deletes_the_orphaned_conversation_of_an_api_started_run_only() {
+    let w = world().await;
+    let conv_of = |name: &'static str| {
+        let pool = w.pool.clone();
+        async move { kubeclaw_store::conversation::load_or_create_conversation(&pool, "c1", name).await.unwrap().0 }
+    };
+    let api_conv = conv_of("run:api-old").await;
+    let shared_conv = conv_of("run:api-shared").await;
+    let api_old = run(&w, "completed", 100, 90, None).await;
+    let api_shared_old = run(&w, "completed", 100, 90, None).await;
+    let api_shared_live = run(&w, "running", 100, 0, None).await;
+    let model_old = run(&w, "completed", 100, 90, None).await;
+    for (id, conv, by) in [(api_old, api_conv, "api"), (api_shared_old, shared_conv, "api"), (api_shared_live, shared_conv, "api")] {
+        sqlx::query("UPDATE agent_run SET conversation_id = $2, started_by = $3 WHERE id = $1")
+            .bind(id)
+            .bind(conv)
+            .bind(by)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let r = prune_agent_runs_batch(&w.pool, 30 * DAY, 100, None).await.unwrap();
+    assert_eq!((r.deleted, r.conversations_deleted), (3, 1));
+    assert!(!exists(&w.pool, api_old).await && !exists(&w.pool, api_shared_old).await && !exists(&w.pool, model_old).await);
+    assert!(exists(&w.pool, api_shared_live).await);
+    let conv_rows = |conv: Uuid| {
+        let pool = w.pool.clone();
+        async move { count(&pool, &format!("SELECT count(*) FROM conversation WHERE id = '{conv}'")).await }
+    };
+    assert_eq!(conv_rows(api_conv).await, 0, "the API run's own conversation went with it");
+    assert_eq!(conv_rows(shared_conv).await, 1, "a conversation a live run still references stays");
+    assert_eq!(conv_rows(w.conv).await, 1, "a model-started run's conversation is the parent turn's and stays");
+}
+
 #[tokio::test]
 async fn agent_runs_live_and_recent_rows_are_kept_and_do_not_stall_the_scan() {
     let w = world().await;

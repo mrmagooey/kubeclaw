@@ -318,10 +318,14 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
 }
 
 /// Queues the capability's notice for the task's own conversation. A task whose conversation was erased (the `erased:` placeholder
-/// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it. A store failure is logged with ids
+/// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it; neither does a task of the system API channel (no adapter). A store failure is logged with ids
 /// only (never the text) and changes nothing else: the event is delivered and recorded as usual.
 async fn queue_notice(deps: &TaskEventDeps, row: &OutboxRow, task: &TaskRow, text: String) {
     if task.conversation_ref.starts_with("erased:") {
+        return;
+    }
+    // The system API channel has no adapter to show a notice (docs/specs/2026-12-02-v2-agent-run-api.md 10.3): as `turn::notice` does.
+    if task.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
         return;
     }
     let notice = NewNotice {

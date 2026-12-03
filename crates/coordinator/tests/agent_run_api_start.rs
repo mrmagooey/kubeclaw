@@ -140,8 +140,8 @@ fn tool_call(id: &str, name: &str) -> Option<Vec<StreamEvent>> {
 
 impl W {
     /// A gate of its own: the test takes the lock by hand, outside the launcher's.
-    fn launcher_gate(&self) -> Arc<tokio::sync::Semaphore> {
-        Arc::new(tokio::sync::Semaphore::new(1))
+    fn launcher_gate(&self) -> agent_run::ApiStartGate {
+        agent_run::ApiStartGate::new(1)
     }
 }
 
@@ -1240,6 +1240,8 @@ async fn a_start_that_cannot_get_the_lock_in_time_is_request_in_progress_and_wri
     let began = std::time::Instant::now();
     let r = refusal_of(w.launcher.start(req(w.ann, Some("k"), "t", false)).await);
     assert_eq!((r.status(), r.code()), (409, "request_in_progress"));
+    // Another start of the same user is the cause, so the text names no Idempotency-Key (none may have been sent).
+    assert!(!r.text().to_lowercase().contains("key"), "{}", r.text());
     assert!(
         began.elapsed() >= Duration::from_secs(9),
         "the wait is about 10 s, not zero: {:?}",
@@ -1939,7 +1941,9 @@ async fn more_distinct_user_starts_than_gate_permits_all_finish_without_a_500() 
             matches!(
                 o,
                 ApiStartOutcome::Started(_)
-                    | ApiStartOutcome::Refused(ApiRefusal::RequestInProgress)
+                    | ApiStartOutcome::Refused(
+                        ApiRefusal::RequestInProgress | ApiRefusal::StartBusy
+                    )
             ),
             "{o:?}"
         );
@@ -1948,4 +1952,63 @@ async fn more_distinct_user_starts_than_gate_permits_all_finish_without_a_500() 
         run_rows(&w.pool).await,
         count(&w.pool, "SELECT count(*) FROM task").await
     );
+}
+
+/// S6-1: a user whose starts queue behind their own start lock holds no gate permit while waiting, so with 2 permits another user's
+/// start is not delayed by them.
+#[tokio::test]
+async fn a_user_with_queued_starts_does_not_delay_another_user_when_there_are_two_permits() {
+    let _s = SERIAL.lock().await;
+    let mut w = world(vec![]).await;
+    w.launcher = Arc::new(TurnAgentLauncher::new(w.deps.clone()).with_start_permits(2));
+    let bob = insert_user(&w.pool, "bob").await;
+    grant_api(
+        &w.pool,
+        bob,
+        &ALL,
+        Setup {
+            ceiling: false,
+            ..FULL
+        },
+    )
+    .await;
+    // Ann's advisory lock is held from outside (a slow start elsewhere): her launcher starts all wait for it.
+    let held =
+        agent_run::lock_api_start(&w.pool, &w.launcher_gate(), w.ann.0, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .expect("the lock is free");
+    let ann_starts: Vec<_> = (0..4)
+        .map(|i| {
+            let launcher = w.launcher.clone();
+            let ann = w.ann;
+            tokio::spawn(async move {
+                launcher
+                    .start(req(ann, Some(&format!("a{i}")), "t", false))
+                    .await
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let began = std::time::Instant::now();
+    let b = tokio::time::timeout(
+        Duration::from_secs(5),
+        w.launcher.start(req(bob, Some("b"), "t", false)),
+    )
+    .await
+    .expect("bob's start must not wait behind ann's queue");
+    assert!(matches!(b, ApiStartOutcome::Started(_)), "{b:?}");
+    assert!(
+        began.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        began.elapsed()
+    );
+    held.unlock().await;
+    for t in ann_starts {
+        let o = tokio::time::timeout(WAIT, t)
+            .await
+            .expect("ann's start finishes")
+            .unwrap();
+        assert!(matches!(o, ApiStartOutcome::Started(_)), "{o:?}");
+    }
 }

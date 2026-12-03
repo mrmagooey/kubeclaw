@@ -50,6 +50,12 @@ pub const KEY_USED_TEXT: &str =
     "this Idempotency-Key was used for a run that no longer exists; use a new key";
 /// The text of the 409 for a concurrent start with the same key whose run is not visible yet.
 pub const IN_PROGRESS_TEXT: &str = "a request with this Idempotency-Key is still starting; retry";
+/// The text of the 409 for a start that waited out another start of the same user (no key is mentioned: none may have been sent).
+pub const START_IN_PROGRESS_TEXT: &str = "another start by this user is still running; retry";
+/// The text of the 503 for a start that found every start slot of the process taken by other users' starts.
+pub const START_BUSY_TEXT: &str = "too many agent runs are starting at once; retry shortly";
+/// The `Retry-After` of that 503, in seconds.
+pub const START_BUSY_RETRY_AFTER_SECS: u64 = 2;
 /// The text of the 429 for the API's own per-user cap.
 pub const TOO_MANY_RUNS_TEXT: &str = "too many agent runs are in progress; wait for one to finish";
 /// The text of the 503 for a missing `kubeclaw-api` instance.
@@ -89,6 +95,10 @@ pub enum ApiRefusal {
     Capacity(String),
     /// 409 `request_in_progress`: a concurrent start with the same key has not made its run visible yet.
     RequestInProgress,
+    /// 409 `request_in_progress`: this user's earlier start still held the start lock when the 10 s budget ran out (the text names no key).
+    StartInProgress,
+    /// 503 `start_busy` with `Retry-After`: the process-wide start gate stayed full of other users' starts for the whole budget.
+    StartBusy,
     /// 503 `agent_run_api_unavailable`: the `kubeclaw-api` instance does not exist.
     Unavailable,
 }
@@ -97,9 +107,11 @@ impl ApiRefusal {
     pub fn status(&self) -> u16 {
         match self {
             ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable => 403,
-            ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress => 409,
+            ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => {
+                409
+            }
             ApiRefusal::TooManyRuns | ApiRefusal::Quota(_) | ApiRefusal::Capacity(_) => 429,
-            ApiRefusal::Unavailable => 503,
+            ApiRefusal::Unavailable | ApiRefusal::StartBusy => 503,
         }
     }
 
@@ -111,7 +123,8 @@ impl ApiRefusal {
             ApiRefusal::TooManyRuns => "too_many_runs",
             ApiRefusal::Quota(_) => "quota_exceeded",
             ApiRefusal::Capacity(_) => "capacity_reached",
-            ApiRefusal::RequestInProgress => "request_in_progress",
+            ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => "request_in_progress",
+            ApiRefusal::StartBusy => "start_busy",
             ApiRefusal::Unavailable => "agent_run_api_unavailable",
         }
     }
@@ -124,6 +137,8 @@ impl ApiRefusal {
             ApiRefusal::TooManyRuns => TOO_MANY_RUNS_TEXT.to_string(),
             ApiRefusal::Quota(text) | ApiRefusal::Capacity(text) => text.clone(),
             ApiRefusal::RequestInProgress => IN_PROGRESS_TEXT.to_string(),
+            ApiRefusal::StartInProgress => START_IN_PROGRESS_TEXT.to_string(),
+            ApiRefusal::StartBusy => START_BUSY_TEXT.to_string(),
             ApiRefusal::Unavailable => UNAVAILABLE_TEXT.to_string(),
         }
     }
@@ -132,10 +147,12 @@ impl ApiRefusal {
     pub fn metric_outcome(&self) -> &'static str {
         match self {
             ApiRefusal::NotPermitted | ApiRefusal::AgentNotAvailable => "denied",
-            ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress => "conflict",
+            ApiRefusal::KeyUsed | ApiRefusal::RequestInProgress | ApiRefusal::StartInProgress => {
+                "conflict"
+            }
             ApiRefusal::TooManyRuns | ApiRefusal::Capacity(_) => "capped",
             ApiRefusal::Quota(_) => "quota",
-            ApiRefusal::Unavailable => "unavailable",
+            ApiRefusal::Unavailable | ApiRefusal::StartBusy => "unavailable",
         }
     }
 }
@@ -247,12 +264,22 @@ impl TurnAgentLauncher {
 
         // From here to the `agent_run` insert the principal's starts are serialized by a session advisory lock on a dedicated connection: the
         // API cap count, the headroom read, the same-key race and the conversation cleanup are exact against another API start of the
-        // same user. The wait is bounded; a start that cannot get the lock in time is the 409 a lost same-key race already answers.
-        let Some(lock) =
-            agent_run::lock_api_start(&deps.pool, &self.start_gate, principal.0, START_LOCK_WAIT)
-                .await?
-        else {
-            return Ok(Refused(ApiRefusal::RequestInProgress));
+        // same user. The wait is bounded (the same-user wait happens in process, before the gate permit, so it holds nothing scarce): a
+        // start that waits out a same-user start is the 409 `request_in_progress`; one that finds the gate's permits all taken by other
+        // users' starts is the 503 `start_busy`.
+        let lock = match agent_run::lock_api_start(
+            &deps.pool,
+            &self.start_gate,
+            principal.0,
+            START_LOCK_WAIT,
+        )
+        .await?
+        {
+            Ok(lock) => lock,
+            Err(agent_run::StartLockTimeout::SamePrincipal) => {
+                return Ok(Refused(ApiRefusal::StartInProgress))
+            }
+            Err(agent_run::StartLockTimeout::Busy) => return Ok(Refused(ApiRefusal::StartBusy)),
         };
         let outcome = self
             .start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx)
@@ -623,6 +650,8 @@ mod tests {
             ApiRefusal::Quota("q".into()),
             ApiRefusal::Capacity("c".into()),
             ApiRefusal::RequestInProgress,
+            ApiRefusal::StartInProgress,
+            ApiRefusal::StartBusy,
             ApiRefusal::Unavailable,
         ];
         for r in all {

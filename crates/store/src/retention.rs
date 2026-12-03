@@ -114,12 +114,17 @@ pub async fn prune_task_results_batch(pool: &PgPool, older_than: Duration, limit
 /// A keyset position in `agent_run`: `(created_at, id)` of the last row examined.
 pub type RunCursor = (DateTime<Utc>, Uuid);
 
+/// `(examined, deleted, last created_at, last id, conversations of deleted API runs)` of one batch statement.
+type RunBatchRow = (i64, i64, Option<DateTime<Utc>>, Option<Uuid>, Option<Vec<Uuid>>);
+
 /// What one agent-run batch did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunBatch {
     /// Rows in the window (older than the cutoff by `created_at`, after the cursor).
     pub examined: u64,
     pub deleted: u64,
+    /// `run:<id>` conversations of the deleted runs that were started through the API (`started_by = 'api'`) and went with them.
+    pub conversations_deleted: u64,
     /// The cursor of the last row examined; `None` when fewer than `limit` rows were examined (the end of the scan).
     pub next: Option<RunCursor>,
 }
@@ -130,7 +135,9 @@ pub struct RunBatch {
 /// cutoff instead of re-reading every retained row each pass. Live rows older than the cutoff are examined and skipped, so they
 /// never stall the scan. The delete candidates are locked `FOR UPDATE OF r SKIP LOCKED` in a separate CTE (the window itself is
 /// not locked, so a skipped row does not shorten it and the cursor still advances) and the DELETE repeats the terminal-status and
-/// `ended_at` predicate. The cursor is meant to live for one pass only.
+/// `ended_at` predicate. The cursor is meant to live for one pass only. The `run:<id>` conversation of a deleted run with
+/// `started_by = 'api'` would otherwise stay for good (nothing references it, and the owner's `DELETE` is then a 404), so after the
+/// commit it is removed through `conversation::delete_orphan` (which leaves a conversation another run or a running task still uses).
 pub async fn prune_agent_runs_batch(
     pool: &PgPool,
     older_than: Duration,
@@ -143,7 +150,7 @@ pub async fn prune_agent_runs_batch(
     };
     let terminal: Vec<String> = crate::agent_run::TERMINAL_STATUSES.iter().map(|s| s.to_string()).collect();
     let mut tx = begin_batch(pool).await?;
-    let (taken, deleted, last_at, last_id): (i64, i64, Option<DateTime<Utc>>, Option<Uuid>) = sqlx::query_as(
+    let (taken, deleted, last_at, last_id, api_conversations): RunBatchRow = sqlx::query_as(
         "WITH win AS (SELECT id, created_at FROM agent_run \
                       WHERE created_at < now() - $5 \
                         AND ($1::timestamptz IS NULL OR (created_at, id) > ($1::timestamptz, $2::uuid)) \
@@ -152,10 +159,11 @@ pub async fn prune_agent_runs_batch(
                        WHERE r.status = ANY($4) AND r.ended_at < now() - $5 \
                        ORDER BY r.created_at, r.id FOR UPDATE OF r SKIP LOCKED), \
               del AS (DELETE FROM agent_run r USING cand c \
-                      WHERE r.id = c.id AND r.status = ANY($4) AND r.ended_at < now() - $5 RETURNING r.id), \
+                      WHERE r.id = c.id AND r.status = ANY($4) AND r.ended_at < now() - $5 RETURNING r.id, r.conversation_id, r.started_by), \
               last AS (SELECT created_at, id FROM win ORDER BY created_at DESC, id DESC LIMIT 1) \
          SELECT (SELECT count(*) FROM win), (SELECT count(*) FROM del), \
-                (SELECT created_at FROM last), (SELECT id FROM last)",
+                (SELECT created_at FROM last), (SELECT id FROM last), \
+                (SELECT array_agg(conversation_id) FROM del WHERE started_by = 'api')",
     )
     .bind(after_at)
     .bind(after_id)
@@ -165,8 +173,14 @@ pub async fn prune_agent_runs_batch(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
+    let mut conversations_deleted = 0;
+    for conversation in api_conversations.unwrap_or_default() {
+        if crate::conversation::delete_orphan(pool, conversation).await? {
+            conversations_deleted += 1;
+        }
+    }
     let next = if taken < limit { None } else { last_at.zip(last_id) };
-    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, next })
+    Ok(RunBatch { examined: taken as u64, deleted: deleted as u64, conversations_deleted, next })
 }
 
 /// Deletes up to `limit` `turn` rows that ended more than `older_than` ago (docs/specs/2026-11-30-v2-durable-turns.md T12), oldest
