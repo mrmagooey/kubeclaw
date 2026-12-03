@@ -2,7 +2,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: coordinator
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
   # namespace: kubeclaw in a comment is not an anchored line
 spec:
   template:
@@ -13,10 +13,16 @@ spec:
         - name: POSTGRES_USER
           value: kubeclaw
         - name: KUBECLAW_NAMESPACE
-          value: {{ .Release.Namespace }}
+          value: {{ .Release.Namespace | quote }}
 {{- with .Values.coordinator.model }}
         - name: KUBECLAW_MODEL
           value: {{ . | quote }}
+{{- end }}
+{{- with .Values.coordinator.extraEnv }}
+{{- range . }}
+        - name: {{ .name | quote }}
+          value: {{ .value | quote }}
+{{- end }}
 {{- end }}
         - name: KUBECLAW_URL
           value: http://broker.{{ .Release.Namespace }}.svc.cluster.local:8443

@@ -35,7 +35,9 @@ kubectl create namespace kubeclaw
 helm install kubeclaw charts/kubeclaw -n kubeclaw --create-namespace --wait -f values.yaml
 ```
 
-A second release in the same cluster uses its own namespace, its own DNS addresses, and its own catalog and OIDC values:
+A second release in the same cluster uses its own namespace, its own DNS addresses, and its own catalog and OIDC values. Its catalog's
+`kubeclaw-gateway` host and `ANTHROPIC_BASE_URL` must name ITS namespace (`coordinator.tenant-a.svc.cluster.local`, not the example's
+`kubeclaw`): the coordinator refuses to start when they name another namespace (`KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST`, docs/INSTALL.md):
 
 ```sh
 helm install tenant-a charts/kubeclaw -n tenant-a --create-namespace --wait -f tenant-a-values.yaml \
@@ -53,8 +55,14 @@ helm install tenant-a charts/kubeclaw -n tenant-a --create-namespace --wait -f t
 # values.yaml: the smallest useful configuration. Replace the model; use your own OIDC values instead of `enabled: false` if you have an issuer.
 coordinator:
   model: "<your model name>"
+  # More coordinator variables (docs/INSTALL.md names them per feature); a chart install cannot `kubectl set env` them, upgrades revert that.
+  extraEnv: []
+  #  - { name: KUBECLAW_AGENT_RUN_API, value: "true" }
 broker:
-  # The whole catalog: the ConfigMap holds one string. The host names name the release namespace (here: kubeclaw).
+  # Lets the broker reach the model API: TCP 443 to public addresses only, as the additive NetworkPolicy `broker-egress-extra`.
+  # Without it every model call fails as 502. More rules (an in-cluster model server): broker.extraEgress.
+  publicHttpsEgress: true
+  # The whole catalog: the ConfigMap holds one string. The host names name the release namespace (here: kubeclaw); use YOUR release namespace.
   catalogJson: |
     {
       "entries": [
@@ -80,7 +88,10 @@ succeeds, and a failed hook leaves a failed release with the resources installed
 step (`docs/INSTALL.md` step 12).
 
 ```sh
-kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-literal=password="$(openssl rand -base64 24)"
+# the password never appears in an argument list: write it to a 0600 file and read the Secret from the file
+(umask 077; openssl rand -base64 24 | tr -d '\n' >/tmp/kubeclaw-admin-password)
+kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-file=password=/tmp/kubeclaw-admin-password
+shred -u /tmp/kubeclaw-admin-password   # keep a copy somewhere safe first: it is your admin login
 ```
 
 ## Values
@@ -96,14 +107,21 @@ kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-literal
 | `network.kubeAPIServerIP` | `10.96.0.1` | the `kubernetes` Service IP (`/32` in the egress rules) |
 | `network.restrictedDnsIP`, `network.brokerDnsIP` | `10.96.0.53`, `10.96.0.54` | fixed IPs inside `serviceCIDR`; distinct per release in one cluster; `docs/INSTALL.md` step 3 explains when to change them |
 | `coordinator.model` | empty | `KUBECLAW_MODEL`; unset when empty |
+| `coordinator.extraEnv` | `[]` | extra coordinator variables, a list of `{name, value}` (strings); the way a chart install sets the optional-feature variables of `docs/INSTALL.md` |
 | `broker.catalogJson` | empty | the whole `catalog.json`; empty keeps the fixture catalog |
+| `broker.publicHttpsEgress` | `false` (the minimal example sets `true`) | renders the additive NetworkPolicy `broker-egress-extra`: TCP 443 to any address except link-local, CGNAT, RFC 1918 and the `network.*` CIDRs |
+| `broker.extraEgress` | `[]` | NetworkPolicy egress rules (`to`, `ports`) added to `broker-egress-extra`; never edit `broker-egress` itself, `helm upgrade` reverts that |
 | `oidc.enabled` | `true` | false drops the four OIDC variables |
 | `oidc.issuer`, `oidc.brokerJwksUrl` | empty | empty means the in-namespace `dex` and `broker` URLs |
 | `oidc.audience`, `oidc.adminAudience` | `kubeclaw-web`, `kubeclaw-admin` | token audiences |
 | `bootstrap.adminPasswordSecret` | empty | the hook's Secret name; empty renders no hook |
 | `bootstrap.adminPasswordKey`, `bootstrap.adminUsername` | `password`, `admin` | key in that Secret and the account name |
 
-The optional components (egress profiles, backups, and so on) are not values: use the kustomize path or a post-renderer.
+The optional components (egress profiles, backups, and so on) are not values: use the kustomize path or a post-renderer. What the chart does
+not ship: no channel adapter (the images are `kubeclaw-broker`, `kubeclaw-coordinator` and `kubeclaw-operator`; the Helm path ends at an admin
+account, and the first chat needs an adapter you build or deploy yourself, `docs/INSTALL.md` step 12), and the images are built for one
+architecture, x86_64 (amd64). A live turn through the chart is not tested: `scripts/chart/e2e-install.sh` stops at the admin login and
+`helm upgrade`, and the minimal values only have a render assertion that the broker may dial 443.
 
 ## Releasing
 

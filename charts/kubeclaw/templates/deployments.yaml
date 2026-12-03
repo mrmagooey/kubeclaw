@@ -5,7 +5,7 @@ metadata:
   labels:
     app: broker
   name: broker
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   replicas: 1
   selector:
@@ -96,7 +96,7 @@ metadata:
   labels:
     app: broker-dns
   name: broker-dns
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   replicas: 1
   selector:
@@ -135,7 +135,7 @@ metadata:
   labels:
     app: coordinator
   name: coordinator
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   replicas: 1
   selector:
@@ -160,10 +160,16 @@ spec:
         - name: KUBECLAW_GATEWAY_BIND
           value: 0.0.0.0:9003
         - name: KUBECLAW_NAMESPACE
-          value: {{ .Release.Namespace }}
+          value: {{ .Release.Namespace | quote }}
 {{- with .Values.coordinator.model }}
         - name: KUBECLAW_MODEL
           value: {{ . | quote }}
+{{- end }}
+{{- with .Values.coordinator.extraEnv }}
+{{- range . }}
+        - name: {{ .name | quote }}
+          value: {{ .value | quote }}
+{{- end }}
 {{- end }}
         - name: KUBECLAW_CATALOG_PATH
           value: /etc/kubeclaw/catalog.json
@@ -287,7 +293,7 @@ metadata:
   labels:
     app: postgres
   name: postgres
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   replicas: 1
   selector:
@@ -369,7 +375,7 @@ metadata:
   labels:
     app: restricted-dns
   name: restricted-dns
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 spec:
   replicas: 1
   selector:

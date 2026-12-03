@@ -13,4 +13,4 @@ data:
 kind: ConfigMap
 metadata:
   name: broker-catalog
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}

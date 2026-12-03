@@ -9,10 +9,16 @@ spec:
       - name: c
         env:
         - name: KUBECLAW_NAMESPACE
-          value: {{ .Release.Namespace }}
+          value: {{ .Release.Namespace | quote }}
 {{- with .Values.coordinator.model }}
         - name: KUBECLAW_MODEL
           value: {{ . | quote }}
+{{- end }}
+{{- with .Values.coordinator.extraEnv }}
+{{- range . }}
+        - name: {{ .name | quote }}
+          value: {{ .value | quote }}
+{{- end }}
 {{- end }}
         - name: KUBECLAW_CATALOG_PATH
           value: /etc/kubeclaw/catalog.json

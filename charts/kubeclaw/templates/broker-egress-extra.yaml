@@ -1,0 +1,40 @@
+{{- /*
+  Hand-written (no counterpart in deploy/; the generator neither writes nor compares it). An ADDITIVE NetworkPolicy for the broker pods:
+  NetworkPolicies are unioned, so this admits more egress than the generated `broker-egress` without editing it, and `helm upgrade`
+  keeps it (an in-place edit of `broker-egress` is reverted). It renders only when broker.publicHttpsEgress or broker.extraEgress is set.
+  publicHttpsEgress is the quick start's `quickstart-broker-egress-https` policy: TCP 443 to any address outside the link-local, CGNAT and
+  RFC 1918 ranges and outside the release's pod and Service CIDRs (network.*), so it reaches public providers only.
+*/ -}}
+{{- if or .Values.broker.publicHttpsEgress .Values.broker.extraEgress }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: broker-egress-extra
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+  {{- if .Values.broker.publicHttpsEgress }}
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - {{ .Values.network.podCIDR }}
+              - {{ .Values.network.serviceCIDR }}
+      ports:
+        - protocol: TCP
+          port: 443
+  {{- end }}
+  {{- with .Values.broker.extraEgress }}
+  {{- toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
