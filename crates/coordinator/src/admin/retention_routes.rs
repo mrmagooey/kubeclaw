@@ -1,6 +1,6 @@
 //! `GET /admin/retention/conversations/preview` (docs/specs/2026-12-01-v2-data-governance.md 6.5). Grant `admin:conversations` (read).
 //! The count is an UPPER BOUND of what the next retention pass erases: the pass also skips busy conversations, open approvals,
-//! running tasks and non-terminal agent runs.
+//! running tasks, non-terminal agent runs and live schedules.
 
 // `AdminError` is large; same allow as the rest of the admin surface's new routes.
 #![allow(clippy::result_large_err)]

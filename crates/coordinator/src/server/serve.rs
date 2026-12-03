@@ -187,6 +187,15 @@ pub async fn serve(
     if !crate::turn::durable::wait_gate_or_fire(&phase1_gate, STARTUP_PHASE1_CAP).await {
         tracing::warn!("startup turn recovery phase 1 still running after 30 s; starting the scheduler and serving");
     }
+    // Durable self-erase (risk 425): a confirmed self-erase a restart interrupted is finished once, after phase 1, off the serving path.
+    // Runs whatever `KUBECLAW_SELF_ERASE` says now: the user was already told it was happening.
+    {
+        let deps = deps.clone();
+        let writer = secret_writer.clone();
+        tokio::spawn(async move {
+            crate::self_erase::resume_interrupted(&deps, writer).await;
+        });
+    }
     // (5) The periodic loop, then the listeners below.
     let _turn_recovery_loop = crate::turn::recovery::spawn_recovery_loop(recovery, shutdown.clone());
     // The admin REST API (architecture §8) -- a second listener alongside the gRPC ChannelService below. Its `AdminState` (built in

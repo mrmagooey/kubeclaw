@@ -697,6 +697,47 @@ async fn has_open_work_sees_each_cause_and_ignores_finished_work() {
     }
 }
 
+#[tokio::test]
+async fn a_live_schedule_is_open_work_and_a_cancelled_or_failed_one_is_not() {
+    let (pool, _g) = db().await;
+    insert_channel(&pool, "dev", "none").await;
+    let user = insert_user(&pool, "u", None, "active").await;
+    let c = conv(&pool, "dev", "room").await;
+    let other = conv(&pool, "dev", "elsewhere").await;
+    let sched: Uuid = sqlx::query_scalar(
+        "INSERT INTO schedule (principal, channel_instance_id, conversation_ref, payload, trigger_kind, run_at, next_fire_at) \
+         VALUES ($1, 'dev', 'room', 'remind me', 'one_shot', now() + interval '180 days', now() + interval '180 days') RETURNING id",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        has_open_work(&pool, c).await.unwrap(),
+        "a one-shot reminder months away keeps the conversation"
+    );
+    assert!(
+        !has_open_work(&pool, other).await.unwrap(),
+        "another conversation is unaffected"
+    );
+    sqlx::query(
+        "UPDATE schedule SET cancelled_at = now(), cancelled_by = 'admin:test' WHERE id = $1",
+    )
+    .bind(sched)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(!has_open_work(&pool, c).await.unwrap(), "cancelled");
+    sqlx::query("UPDATE schedule SET cancelled_at = NULL, cancelled_by = NULL, failed_reason = 'grant revoked' WHERE id = $1").bind(sched).execute(&pool).await.unwrap();
+    assert!(!has_open_work(&pool, c).await.unwrap(), "failed");
+    sqlx::query("UPDATE schedule SET failed_reason = NULL WHERE id = $1")
+        .bind(sched)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(has_open_work(&pool, c).await.unwrap(), "live again");
+}
+
 // ---------------------------------------------------------------- self_erase pending table
 
 #[tokio::test]

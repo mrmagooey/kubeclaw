@@ -76,3 +76,21 @@ pub async fn prune(pool: &PgPool) -> anyhow::Result<u64> {
             .rows_affected(),
     )
 }
+
+/// Users whose self-erase was confirmed (an `authz_audit` row `self-erase confirmed`, via `self`, written before the disable) but
+/// never finished: still `disabled` and `erased_at IS NULL`. The coordinator re-runs the (idempotent) erase for them at startup.
+/// A user an operator re-enabled and disabled again later is not matched: the disable of the confirmed erase happens within seconds
+/// of the marker, so `status_changed_at` must be within ten minutes of it. Humans only, oldest first, at most `limit`.
+pub async fn unfinished(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT u.id FROM "user" u
+           JOIN LATERAL (SELECT max(a.created_at) AS at FROM authz_audit a
+                          WHERE a.principal = u.id AND a.via = 'self' AND a.reason = 'self-erase confirmed') m ON m.at IS NOT NULL
+           WHERE u.status = 'disabled' AND u.erased_at IS NULL AND u.kind = 'human'
+             AND u.status_changed_at >= m.at AND u.status_changed_at <= m.at + interval '10 minutes'
+           ORDER BY m.at, u.id LIMIT $1"#,
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}

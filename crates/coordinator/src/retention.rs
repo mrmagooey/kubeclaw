@@ -367,7 +367,7 @@ pub struct ConversationReport {
     pub erased: u64,
     /// Skipped: a turn is running or queued on the conversation (the step never cancels).
     pub busy: u64,
-    /// Skipped: a pending approval, a running task or a non-terminal agent run.
+    /// Skipped: a pending approval, a running task, a non-terminal agent run or a live schedule.
     pub open_work: u64,
     /// Skipped: the erase found it held or active again once locked.
     pub changed: u64,
