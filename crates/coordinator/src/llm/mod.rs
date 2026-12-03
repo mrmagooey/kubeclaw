@@ -197,15 +197,29 @@ pub trait LlmProvider: Send + Sync {
     fn supports_document_for(&self, _model: &str, mime: &str) -> bool {
         self.supports_document(mime)
     }
+
+    /// The `provider` metric label of a provider used on its own (not behind the router). Default `"unknown"`.
+    fn provider_label(&self) -> &str {
+        "unknown"
+    }
+
+    /// Whether `complete` counts its own requests (`RoutingProvider`), so [`complete_metered`] must not count them again.
+    fn meters_requests(&self) -> bool {
+        false
+    }
 }
 
 /// `provider.complete(req)` with the request counted in `kubeclaw_llm_requests_total` / `kubeclaw_llm_request_seconds`: the one
 /// boundary every turn-loop call (main loop, summaries, compaction, subagent runs) goes through, for the real and the fake provider.
 /// A failed `complete` records at once; a stream records when it yields its `End` event, ends, or yields an error. A request dropped
 /// before any of those (the pending `complete` future or the stream, abandoned by a cancelled turn or the turn deadline) records
-/// `cancelled`.
+/// `cancelled`. Each request is counted under the provider's [`provider_label`](LlmProvider::provider_label). A provider that
+/// meters itself ([`meters_requests`](LlmProvider::meters_requests), the router) is passed through without a second count.
 pub async fn complete_metered(provider: &dyn LlmProvider, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
-    complete_metered_with(provider, req, crate::turn::metrics::LlmTimer::start()).await
+    if provider.meters_requests() {
+        return provider.complete(req).await;
+    }
+    complete_metered_with(provider, req, crate::turn::metrics::LlmTimer::start(provider.provider_label())).await
 }
 
 /// [`complete_metered`] recording through `timer` (a local one in tests).
@@ -220,13 +234,19 @@ async fn complete_metered_with(
             timer.finish(LlmOutcome::from_error(&e));
             Err(e)
         }
-        Ok(inner) => Ok(Box::pin(MeteredStream { inner, timer })),
+        Ok(inner) => Ok(Box::pin(MeteredStream::new(inner, timer))),
     }
 }
 
-struct MeteredStream {
+pub(crate) struct MeteredStream {
     inner: CompletionStream,
     timer: crate::turn::metrics::LlmTimer<'static>,
+}
+
+impl MeteredStream {
+    pub(crate) fn new(inner: CompletionStream, timer: crate::turn::metrics::LlmTimer<'static>) -> Self {
+        Self { inner, timer }
+    }
 }
 
 impl futures::Stream for MeteredStream {
@@ -250,7 +270,7 @@ impl futures::Stream for MeteredStream {
 mod tests {
     use super::*;
     use futures::StreamExt;
-    use kubeclaw_metrics::{CounterVec, Histogram};
+    use kubeclaw_metrics::{CounterVec, HistogramVec};
 
     /// A provider whose `complete` returns `events` as a stream that then stays pending forever (a hung model), or never returns
     /// at all when `events` is `None`.
@@ -268,14 +288,14 @@ mod tests {
         }
     }
 
-    fn families() -> (&'static CounterVec, &'static Histogram) {
+    fn families() -> (&'static CounterVec, &'static HistogramVec) {
         (
-            Box::leak(Box::new(CounterVec::new("l_total", "h", &["outcome"]))),
-            Box::leak(Box::new(Histogram::new("l_seconds", "h", &[1.0]))),
+            Box::leak(Box::new(CounterVec::new("l_total", "h", &["outcome", "provider"]))),
+            Box::leak(Box::new(HistogramVec::new("l_seconds", "h", &["provider"], &[1.0]))),
         )
     }
     fn count(c: &CounterVec, outcome: &str) -> u64 {
-        c.with(&[outcome]).get()
+        c.with(&[outcome, "p"]).get()
     }
     fn req() -> CompletionRequest {
         CompletionRequest { model: "m".into(), system: None, messages: vec![], tools: vec![], max_tokens: 1, thinking_budget: None }
@@ -284,7 +304,7 @@ mod tests {
     #[tokio::test]
     async fn dropping_an_unfinished_metered_stream_records_cancelled_once() {
         let (c, h) = families();
-        let timer = crate::turn::metrics::LlmTimer::start_into(c, h);
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
         let mut s = complete_metered_with(&Scripted(Some(vec![])), req(), timer).await.unwrap();
         assert!(matches!(s.next().await, Some(Ok(StreamEvent::TextDelta(_)))));
         assert_eq!(count(c, "cancelled"), 0, "still streaming");
@@ -295,7 +315,7 @@ mod tests {
     #[tokio::test]
     async fn a_finished_metered_stream_does_not_also_record_cancelled() {
         let (c, h) = families();
-        let timer = crate::turn::metrics::LlmTimer::start_into(c, h);
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
         let inner: CompletionStream = Box::pin(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })]));
         let mut s = MeteredStream { inner, timer };
         assert!(matches!(s.next().await, Some(Ok(StreamEvent::End { .. }))));
@@ -306,11 +326,43 @@ mod tests {
     #[tokio::test]
     async fn a_dropped_pending_complete_future_records_cancelled() {
         let (c, h) = families();
-        let timer = crate::turn::metrics::LlmTimer::start_into(c, h);
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
         let p = Scripted(None);
         let r = tokio::time::timeout(std::time::Duration::from_millis(20), complete_metered_with(&p, req(), timer)).await;
         assert!(r.is_err(), "the provider never answers");
         assert_eq!(count(c, "cancelled"), 1);
+    }
+
+    /// A provider yielding one `End`, with a chosen label and metering flag.
+    struct Labelled(&'static str, bool);
+    #[async_trait]
+    impl LlmProvider for Labelled {
+        async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })])))
+        }
+        fn provider_label(&self) -> &str {
+            self.0
+        }
+        fn meters_requests(&self) -> bool {
+            self.1
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_meters_itself_is_not_counted_again() {
+        use crate::turn::metrics::LlmOutcome;
+        let ok = |label: &str| {
+            let mut out = String::new();
+            crate::turn::metrics::render(&mut out);
+            let key = format!("kubeclaw_llm_requests_total{{outcome=\"{}\",provider=\"{label}\"}} ", LlmOutcome::Ok.as_str());
+            out.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0, |v| v.parse::<u64>().unwrap())
+        };
+        let mut s = complete_metered(&Labelled("meters-itself-test", true), req()).await.unwrap();
+        while s.next().await.is_some() {}
+        assert_eq!(ok("meters-itself-test"), 0);
+        let mut s = complete_metered(&Labelled("counted-by-wrapper-test", false), req()).await.unwrap();
+        while s.next().await.is_some() {}
+        assert_eq!(ok("counted-by-wrapper-test"), 1);
     }
 
     #[test]

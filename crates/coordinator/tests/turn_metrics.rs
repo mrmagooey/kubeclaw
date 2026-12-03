@@ -37,8 +37,8 @@ async fn a_turn_counts_once_and_its_llm_request_is_counted() {
 
     let completed = "kubeclaw_turns_total{kind=\"inbound\",outcome=\"completed\"}";
     let failed = "kubeclaw_turns_total{kind=\"inbound\",outcome=\"failed\"}";
-    let llm_ok = "kubeclaw_llm_requests_total{outcome=\"ok\"}";
-    let llm_transport = "kubeclaw_llm_requests_total{outcome=\"transport\"}";
+    let llm_ok = "kubeclaw_llm_requests_total{outcome=\"ok\",provider=\"fake\"}";
+    let llm_transport = "kubeclaw_llm_requests_total{outcome=\"transport\",provider=\"fake\"}";
     let (c0, f0, ok0, tr0, n0) = (
         sample(completed),
         sample(failed),
@@ -59,7 +59,7 @@ async fn a_turn_counts_once_and_its_llm_request_is_counted() {
     assert_eq!(sample(failed) - f0, 0.0);
     assert_eq!(sample(llm_ok) - ok0, 1.0);
     assert_eq!(sample("kubeclaw_turn_seconds_count") - n0, 1.0);
-    assert!(sample("kubeclaw_llm_request_seconds_count") >= 1.0);
+    assert!(sample("kubeclaw_llm_request_seconds_count{provider=\"fake\"}") >= 1.0);
 
     let ctx = turn_ctx(&pool, alice, CHAN, "c2").await;
     tokio::time::timeout(

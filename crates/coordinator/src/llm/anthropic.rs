@@ -48,6 +48,8 @@ pub struct AnthropicProvider {
     broker_base_url: String,
     /// The catalog entry this provider spends and the URL segment it posts under.
     entry: String,
+    /// The `provider` metric label: the entry id until `with_provider_name` sets the configured provider name.
+    provider: String,
     /// The path after the entry (`/v1/messages` for the built-in provider).
     path: String,
     images: bool,
@@ -66,11 +68,18 @@ impl AnthropicProvider {
         AnthropicProvider {
             broker_base_url: bare,
             entry: entry.to_string(),
+            provider: entry.to_string(),
             path: path.to_string(),
             images: true,
             http: http_client(),
             keyring: OnceLock::new(),
         }
+    }
+
+    /// Sets the `provider` metric label (the configured provider name; the default is the entry id).
+    pub fn with_provider_name(mut self, name: &str) -> Self {
+        self.provider = name.to_string();
+        self
     }
 
     /// Marks this provider as unable to take images (the provider option `noimages`).
@@ -641,12 +650,16 @@ impl LlmProvider for AnthropicProvider {
         super::READABLE_DOCUMENT_MIME.contains(&mime)
     }
 
+    fn provider_label(&self) -> &str {
+        &self.provider
+    }
+
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         let url = format!("{}/{}{}", self.broker_base_url, self.entry, self.path);
         let body = build_request_body(&req);
         // Retries only happen inside `send_with_retry`, in the request/response-status phase; `sse_to_events` below is the first
         // point a stream is handed back.
-        let resp = send_with_retry(&self.http, &url, &body, is_retryable_status, || {
+        let resp = send_with_retry(&self.http, &url, &body, is_retryable_status, &self.provider, || {
             Ok(vec![
                 (kubeclaw_proto::TOKEN_HEADER, self.mint_token()?),
                 ("anthropic-version", ANTHROPIC_API_VERSION.to_string()),
@@ -2148,6 +2161,9 @@ mod broker_tests {
             .await;
         let ring = KeyRing::generate("k1");
         let provider = AnthropicProvider::new(server.uri()).with_keyring(ring.clone());
+        assert_eq!(provider.provider_label(), ANTHROPIC_CREDENTIAL, "the label defaults to the entry id");
+        let provider = provider.with_provider_name("named");
+        assert_eq!(provider.provider_label(), "named");
         let mut stream = provider.complete(request()).await.expect("complete should succeed");
         while stream.next().await.is_some() {}
         let requests = server.received_requests().await.unwrap();

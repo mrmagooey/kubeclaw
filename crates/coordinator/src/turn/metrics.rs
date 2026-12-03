@@ -237,7 +237,7 @@ impl Drop for CallUsage<'_> {
 // ---------------------------------------------------------------------------------------------------------------------------
 
 use super::TurnKind;
-use kubeclaw_metrics::{CounterVec, Gauge, Histogram};
+use kubeclaw_metrics::{CounterVec, Gauge, Histogram, HistogramVec};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
@@ -352,12 +352,18 @@ static TURN_SECONDS: Histogram = Histogram::new(
 );
 static LLM_REQUESTS: CounterVec = CounterVec::new(
     "kubeclaw_llm_requests_total",
-    "LLM requests by outcome (ok, http_4xx, http_429, http_5xx, timeout, transport, cancelled); each provider attempt that is retried counts as its own request.",
-    &["outcome"],
+    "LLM requests by outcome (ok, http_4xx, http_429, http_5xx, timeout, transport, cancelled); each provider attempt that is retried counts as its own request; and by provider (the configured provider name).",
+    &["outcome", "provider"],
 );
-static LLM_SECONDS: Histogram = Histogram::new(
+static LLM_FALLBACKS: CounterVec = CounterVec::new(
+    "kubeclaw_llm_fallbacks_total",
+    "LLM calls that moved to a fallback model because the attempt failed before any stream event, by the model that failed, the model tried next and the failure class (http_429, http_5xx, timeout, transport).",
+    &["from_model", "to_model", "reason"],
+);
+static LLM_SECONDS: HistogramVec = HistogramVec::new(
     "kubeclaw_llm_request_seconds",
     "Duration of an LLM request in seconds, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff.",
+    &["provider"],
     LLM_BUCKETS,
 );
 
@@ -455,14 +461,24 @@ impl LlmOutcome {
     }
 }
 
-/// Counts one LLM request and observes its duration.
-pub fn record_llm_request(outcome: LlmOutcome, seconds: f64) {
-    record_llm_into(&LLM_REQUESTS, &LLM_SECONDS, outcome, seconds);
+/// Counts one LLM request for `provider` and observes its duration.
+pub fn record_llm_request(outcome: LlmOutcome, provider: &str, seconds: f64) {
+    record_llm_into(&LLM_REQUESTS, &LLM_SECONDS, outcome, provider, seconds);
 }
 
-fn record_llm_into(requests: &CounterVec, hist: &Histogram, outcome: LlmOutcome, seconds: f64) {
-    requests.inc(&[outcome.as_str()]);
-    hist.observe(seconds);
+/// Counts one hop to a fallback model: `from` failed with `reason` before any stream event and `to` is tried next.
+pub fn record_llm_fallback(from: &str, to: &str, reason: LlmOutcome) {
+    LLM_FALLBACKS.inc(&[from, to, reason.as_str()]);
+}
+
+/// The fallback counter's current value (tests assert deltas: the static is process-global).
+pub fn llm_fallbacks_total(from: &str, to: &str, reason: &str) -> u64 {
+    LLM_FALLBACKS.with(&[from, to, reason]).get()
+}
+
+fn record_llm_into(requests: &CounterVec, hist: &HistogramVec, outcome: LlmOutcome, provider: &str, seconds: f64) {
+    requests.inc(&[outcome.as_str(), provider]);
+    hist.observe(&[provider], seconds);
 }
 
 /// Times one LLM request; records exactly once, through [`LlmTimer::finish`] or, when dropped unfinished (the caller abandoned the
@@ -472,26 +488,27 @@ pub struct LlmTimer<'a> {
     started: Instant,
     done: bool,
     requests: &'a CounterVec,
-    seconds: &'a Histogram,
+    seconds: &'a HistogramVec,
+    provider: String,
 }
 
 impl LlmTimer<'static> {
-    /// Records into the process-wide LLM families.
-    pub fn start() -> Self {
-        Self::start_into(&LLM_REQUESTS, &LLM_SECONDS)
+    /// Records into the process-wide LLM families under `provider`.
+    pub fn start(provider: &str) -> Self {
+        Self::start_into(&LLM_REQUESTS, &LLM_SECONDS, provider)
     }
 }
 
 impl<'a> LlmTimer<'a> {
     /// Records into the given families (local ones in tests).
-    pub fn start_into(requests: &'a CounterVec, seconds: &'a Histogram) -> Self {
-        LlmTimer { started: Instant::now(), done: false, requests, seconds }
+    pub fn start_into(requests: &'a CounterVec, seconds: &'a HistogramVec, provider: &str) -> Self {
+        LlmTimer { started: Instant::now(), done: false, requests, seconds, provider: provider.to_string() }
     }
 
     pub fn finish(&mut self, outcome: LlmOutcome) {
         if !self.done {
             self.done = true;
-            record_llm_into(self.requests, self.seconds, outcome, self.started.elapsed().as_secs_f64());
+            record_llm_into(self.requests, self.seconds, outcome, &self.provider, self.started.elapsed().as_secs_f64());
         }
     }
 }
@@ -527,6 +544,7 @@ pub fn render(out: &mut String) {
     TURN_SECONDS.render(out);
     LLM_REQUESTS.render(out);
     LLM_SECONDS.render(out);
+    LLM_FALLBACKS.render(out);
     if let Some(control) = CONTROL.get().and_then(Weak::upgrade) {
         render_counts(control.counts(), out);
     }
@@ -719,32 +737,45 @@ mod runtime_tests {
 
     #[test]
     fn an_llm_timer_records_once_and_an_abandoned_one_records_cancelled() {
-        let req = CounterVec::new("l_total", "h", &["outcome"]);
-        let secs = Histogram::new("l_seconds", "h", LLM_BUCKETS);
-        let mut t = LlmTimer::start_into(&req, &secs);
+        let req = CounterVec::new("l_total", "h", &["outcome", "provider"]);
+        let secs = HistogramVec::new("l_seconds", "h", &["provider"], LLM_BUCKETS);
+        let mut t = LlmTimer::start_into(&req, &secs, "p");
         t.finish(LlmOutcome::Http4xx);
         t.finish(LlmOutcome::Ok);
         drop(t); // finished: the drop adds nothing
-        let _ = LlmTimer::start_into(&req, &secs); // abandoned
-        let c = |o: &str| local(|out| req.render(out), &format!("l_total{{outcome=\"{o}\"}}"));
+        let _ = LlmTimer::start_into(&req, &secs, "p"); // abandoned
+        let c = |o: &str| local(|out| req.render(out), &format!("l_total{{outcome=\"{o}\",provider=\"p\"}}"));
         assert_eq!((c("http_4xx"), c("ok"), c("cancelled")), (1.0, 0.0, 1.0));
-        assert_eq!(local(|o| secs.render(o), "l_seconds_count"), 2.0);
+        assert_eq!(local(|o| secs.render(o), "l_seconds_count{provider=\"p\"}"), 2.0);
     }
 
     #[test]
     fn the_global_llm_families_render_with_their_help() {
-        let t = LlmTimer::start();
+        let t = LlmTimer::start("t1");
         let mut t = t;
         t.finish(LlmOutcome::Ok);
         let after = rendered();
-        assert!(value(&after, "kubeclaw_llm_requests_total{outcome=\"ok\"}") >= 1.0, "{after}");
-        assert!(value(&after, "kubeclaw_llm_request_seconds_count") >= 1.0);
+        assert!(value(&after, "kubeclaw_llm_requests_total{outcome=\"ok\",provider=\"t1\"}") >= 1.0, "{after}");
+        assert!(value(&after, "kubeclaw_llm_request_seconds_count{provider=\"t1\"}") >= 1.0);
         assert!(after.contains("# TYPE kubeclaw_llm_request_seconds histogram\n"));
         assert!(
             after.contains("a retried request's final observation includes earlier attempts and backoff"),
             "the HELP text states what the duration covers"
         );
         assert!(after.contains("http_5xx, timeout, transport, cancelled)"), "the HELP lists the seven outcome words: {after}");
+    }
+
+    #[test]
+    fn a_fallback_is_counted_with_its_three_labels() {
+        let before = llm_fallbacks_total("model-a", "model-b", "http_5xx");
+        record_llm_fallback("model-a", "model-b", LlmOutcome::Http5xx);
+        assert_eq!(llm_fallbacks_total("model-a", "model-b", "http_5xx"), before + 1);
+        assert_eq!(llm_fallbacks_total("model-a", "model-b", "timeout"), 0);
+        let after = rendered();
+        assert!(
+            after.contains("kubeclaw_llm_fallbacks_total{from_model=\"model-a\",to_model=\"model-b\",reason=\"http_5xx\"} "),
+            "{after}"
+        );
     }
 
     #[test]
