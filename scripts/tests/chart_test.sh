@@ -111,6 +111,12 @@ head -1 charts/kubeclaw/templates/deployments.yaml | grep -q 'DO NOT EDIT'; chec
 grep -q 'anthropic' charts/kubeclaw/README.md && grep -q 'minimal-values:start' charts/kubeclaw/README.md; check "the README shows the minimal values file" $?
 grep -q '^version: "0.1.0"$' charts/kubeclaw/Chart.yaml && grep -q '^appVersion: "0.1.0"$' charts/kubeclaw/Chart.yaml; check "Chart.yaml version and appVersion are the workspace version" $?
 
+# ---- e2e scripts (static) ----
+for f in e2e-lib e2e-install e2e-multi-install; do bash -n "scripts/chart/$f.sh"; check "scripts/chart/$f.sh parses" $?; done
+grep -q 'PROFILE=kubeclaw-tenants' scripts/chart/e2e-multi-install.sh; check "e2e-multi-install.sh names the profile kubeclaw-tenants" $?
+{ [ "$(grep -hoE '10\.96\.0\.[1-9][0-9]*' scripts/chart/e2e-multi-install.sh | sort -u | wc -l)" = 4 ]; }; check "e2e-multi-install.sh uses four distinct DNS IPs (two pairs)" $?
+! grep -nE '^[^#]*\b(kubectl|helm) ' scripts/chart/e2e-multi-install.sh | grep -v 'command -v helm' | grep -q .; check "e2e-multi-install.sh calls kubectl and helm only through kc/hm" $?
+
 # ---- scripts/install-helm.sh ----
 bash -n scripts/install-helm.sh; check "install-helm.sh parses" $?
 mkdir -p "$T/dl/linux-amd64" "$T/inst"

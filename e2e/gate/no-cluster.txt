@@ -79,4 +79,6 @@ docs_support_selftest
 quickstart
 # chart_install: #[ignore] and env-gated (KUBECLAW_E2E_CHART=1); the gate never runs it (0 tests). Run by hand: cd e2e && KUBECLAW_E2E_CHART=1 cargo test --test chart_install -- --ignored --nocapture
 chart_install
+# multi_install: #[ignore] and env-gated (KUBECLAW_E2E_MULTI_INSTALL=1); the gate never runs it (0 tests). Run by hand: cd e2e && KUBECLAW_E2E_MULTI_INSTALL=1 cargo test --test multi_install -- --ignored --nocapture
+multi_install
 docs_multi_llm
