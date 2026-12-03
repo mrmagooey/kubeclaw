@@ -56,7 +56,7 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`SelfSubjectAccessReview`",
             "cached until the coordinator restarts",
             "`deploy/components/single-namespace`",
-            "`deploy/reference/deployer-rbac.yaml`",
+            "`deploy/reference/deployer/deployer-rbac.yaml`",
             "`kubeclaw_sandbox_warm_starts_total{sandbox}`",
             "`kubeclaw_sandbox_warm_stops_total{sandbox,reason}`",
             "`kubeclaw_sandbox_warm_active`",
@@ -118,7 +118,7 @@ fn the_component_overlay_and_deployer_block_are_wired() {
     );
     let overlay = read_norm("e2e/manifests/kustomization.yaml");
     assert_mentions("e2e/manifests/kustomization.yaml", &overlay, &["- ../../deploy/components/warm-sandboxes", "KUBECLAW_SANDBOX_WARM"]);
-    assert_mentions("deploy/reference/deployer-rbac.yaml", &read_norm("deploy/reference/deployer-rbac.yaml"), &["deploy/components/warm-sandboxes", "\"kubeclaw-coordinator-warm-sandboxes\""]);
-    let deployer = read_norm("deploy/reference/deployer-rbac.yaml");
+    assert_mentions("deploy/reference/deployer/deployer-rbac.yaml", &read_norm("deploy/reference/deployer/deployer-rbac.yaml"), &["deploy/components/warm-sandboxes", "\"kubeclaw-coordinator-warm-sandboxes\""]);
+    let deployer = read_norm("deploy/reference/deployer/deployer-rbac.yaml");
     assert!(!deployer.contains("resources: [\"pods/exec\"]"), "the deployer must not get pods/exec");
 }

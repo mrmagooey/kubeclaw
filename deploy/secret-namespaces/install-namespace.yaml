@@ -1,0 +1,10 @@
+# The ONE edit a tenant makes here: the namespace of the install these secret namespaces belong to (default `kubeclaw`). A
+# local-config object: read by the replacements in kustomization.yaml, never rendered.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeclaw-install-namespace
+  annotations:
+    config.kubernetes.io/local-config: "true"
+data:
+  namespace: kubeclaw

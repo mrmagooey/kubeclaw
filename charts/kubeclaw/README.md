@@ -16,7 +16,9 @@ Service-CIDR literals and the rest of the network policy are inherited from `dep
 ## Prerequisites
 
 - Kubernetes 1.27 or newer with **Cilium** as the CNI (the chart includes `CiliumNetworkPolicy` objects, as the kustomize path does).
-- **One release per cluster.** ClusterRole and ClusterRoleBinding names are cluster-scoped and not templated.
+- **One release per namespace.** Several releases can share a cluster: each needs its own namespace and its own `network.restrictedDnsIP` and
+  `network.brokerDnsIP` (the Service ClusterIPs are cluster-unique); the cluster-scoped ClusterRole and ClusterRoleBinding names carry the release
+  namespace. See docs/INSTALL.md "Several installs in one cluster".
 - Three Secrets in the release namespace, created BEFORE the install (`docs/INSTALL.md` steps 5 and 6). Without them the pods sit in
   `CreateContainerConfigError`:
   - `postgres-credentials`, keys `password` and `database-url` (the URL names the release namespace's `postgres` Service);
@@ -31,6 +33,13 @@ Service-CIDR literals and the rest of the network policy are inherited from `dep
 kubectl create namespace kubeclaw
 # create postgres-credentials, broker-credentials and broker-signing-key in it (docs/INSTALL.md steps 5 and 6)
 helm install kubeclaw charts/kubeclaw -n kubeclaw --create-namespace --wait -f values.yaml
+```
+
+A second release in the same cluster uses its own namespace, its own DNS addresses, and its own catalog and OIDC values:
+
+```sh
+helm install tenant-a charts/kubeclaw -n tenant-a --create-namespace --wait -f tenant-a-values.yaml \
+  --set network.restrictedDnsIP=10.96.1.53 --set network.brokerDnsIP=10.96.1.54
 ```
 
 `--wait` makes Helm wait for readiness before it runs the bootstrap hook. A working install needs a values file: the catalog needs the
@@ -85,7 +94,7 @@ kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-literal
 | `network.serviceCIDR` | `10.96.0.0/12` | your cluster's Service CIDR |
 | `network.podCIDR` | `10.244.0.0/16` | your cluster's Pod CIDR |
 | `network.kubeAPIServerIP` | `10.96.0.1` | the `kubernetes` Service IP (`/32` in the egress rules) |
-| `network.restrictedDnsIP`, `network.brokerDnsIP` | `10.96.0.53`, `10.96.0.54` | fixed IPs inside `serviceCIDR`; `docs/INSTALL.md` step 3 explains when to change them |
+| `network.restrictedDnsIP`, `network.brokerDnsIP` | `10.96.0.53`, `10.96.0.54` | fixed IPs inside `serviceCIDR`; distinct per release in one cluster; `docs/INSTALL.md` step 3 explains when to change them |
 | `coordinator.model` | empty | `KUBECLAW_MODEL`; unset when empty |
 | `broker.catalogJson` | empty | the whole `catalog.json`; empty keeps the fixture catalog |
 | `oidc.enabled` | `true` | false drops the four OIDC variables |

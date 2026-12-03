@@ -4,6 +4,10 @@
 # Gives the broker its own ServiceAccount, a mounted token, and egress to the API server. It does
 # NOT select the backend (set the backend env var to "kubernetes" on the broker yourself) and it
 # does NOT create the secret namespaces or Roles (deploy/secret-namespaces, applied separately).
+#
+# It also sets the broker's KUBECLAW_SECRETS_NAMESPACE and KUBECLAW_SECRETS_EXTERNAL_NAMESPACE. Include it from a layer ABOVE the
+# kustomization that sets `namespace:` (as single-namespace requires) to get <namespace>-secrets and <namespace>-secrets-external;
+# included inside that kustomization, or in e2e/manifests, the defaults (kubeclaw-secrets, kubeclaw-secrets-external) apply.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:
@@ -20,3 +24,22 @@ patches:
       - op: replace
         path: /spec/template/spec/automountServiceAccountToken
         value: true
+  - path: env-patch.yaml
+    target:
+      kind: Deployment
+      name: broker
+# The namespace name comes from the Namespace object as it is BEFORE the including kustomization's own `namespace:` runs.
+replacements:
+  - source:
+      kind: Namespace
+      fieldPath: metadata.name
+    targets:
+      - select:
+          kind: Deployment
+          name: broker
+        fieldPaths:
+          - spec.template.spec.containers.[name=broker].env.[name=KUBECLAW_SECRETS_NAMESPACE].value
+          - spec.template.spec.containers.[name=broker].env.[name=KUBECLAW_SECRETS_EXTERNAL_NAMESPACE].value
+        options:
+          delimiter: "-"
+          index: 0

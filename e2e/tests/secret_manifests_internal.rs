@@ -76,7 +76,7 @@ fn the_broker_exposes_8444_next_to_8443() {
 }
 
 #[test]
-fn broker_ingress_leaves_8443_open_and_restricts_8444_to_the_coordinator() {
+fn broker_ingress_admits_same_namespace_and_labelled_capability_pods_on_8443_and_only_the_coordinator_on_8444() {
     for overlay in OVERLAYS {
         let r = kustomize(overlay);
         let policy = doc(&r, "NetworkPolicy", "broker-ingress");
@@ -84,8 +84,18 @@ fn broker_ingress_leaves_8443_open_and_restricts_8444_to_the_coordinator() {
         assert!(policy.contains("app: broker"), "{policy}");
         let rules = ingress_rules(&policy);
         assert_eq!(rules.len(), 2, "{overlay}: exactly two rules:\n{policy}");
-        // Rule 1: 8443, any source (no `from`), nothing else.
-        assert!(rules[0].contains("port: 8443") && !rules[0].contains("from:") && !rules[0].contains("8444"), "{}", rules[0]);
+        // Rule 1: 8443 from same-namespace pods OR labelled capability pods of a labelled namespace (one peer, both selectors), nothing else.
+        assert!(
+            rules[0].contains("from:")
+                && rules[0].contains("podSelector: {}")
+                && rules[0].contains("kubeclaw.io/capability-namespace: \"true\"")
+                && rules[0].contains("kubeclaw.io/role: capability")
+                && rules[0].contains("port: 8443")
+                && !rules[0].contains("8444")
+                && !rules[0].contains("ipBlock"),
+            "{}",
+            rules[0]
+        );
         // Rule 2: 8444, from the coordinator pods only, nothing else.
         assert!(
             rules[1].contains("from:")

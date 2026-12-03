@@ -63,7 +63,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubeclaw-broker-dns
+  name: {{ .Release.Namespace }}-broker-dns
 rules:
 - apiGroups:
   - ""
@@ -86,7 +86,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: kubeclaw-restricted-dns
+  name: {{ .Release.Namespace }}-restricted-dns
 rules:
 - apiGroups:
   - ""
@@ -123,11 +123,11 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubeclaw-broker-dns
+  name: {{ .Release.Namespace }}-broker-dns
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kubeclaw-broker-dns
+  name: {{ .Release.Namespace }}-broker-dns
 subjects:
 - kind: ServiceAccount
   name: broker-dns
@@ -136,7 +136,7 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubeclaw-coordinator-auth-delegator
+  name: {{ .Release.Namespace }}-coordinator-auth-delegator
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
@@ -149,11 +149,11 @@ subjects:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: kubeclaw-restricted-dns
+  name: {{ .Release.Namespace }}-restricted-dns
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: kubeclaw-restricted-dns
+  name: {{ .Release.Namespace }}-restricted-dns
 subjects:
 - kind: ServiceAccount
   name: restricted-dns

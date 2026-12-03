@@ -1510,8 +1510,8 @@ fn docs_project_state_records_conversation_deletion_and_accepted_risks_264_to_27
         );
     }
     assert!(
-        !doc.lines().any(|l| l.starts_with("462. **")),
-        "unexpected risk 462: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs)"
+        !doc.lines().any(|l| l.starts_with("469. **")),
+        "unexpected risk 469: update this test when a risk is added deliberately (272-280 are pinned in docs_issues_51_90.rs, 281-287 in docs_deferred_adapter_issues.rs, 288-290 in crates/coordinator/tests/docs_device_identity.rs, 291-337 in docs_subagents.rs, 338-343 in docs_parked_approval_notices.rs, 344-351 in docs_exec_templates.rs, 352-361 in docs_sandbox_exec.rs, 362-368 in docs_warm_sandboxes.rs, 369-374 in docs_managed_volumes.rs, 375-380 in docs_channel_output.rs, 381-385 in docs_thinking.rs, 386-389 in docs_subagent_thinking.rs, 390-394 in docs_activity.rs, 395-397 in docs_activity_roster.rs, 398-404 in docs_tool_output_rules.rs, 405-410 in docs_usage_budgets.rs, 411-420 in docs_turn_resume.rs, 421-428 in docs_data_governance.rs, 429-433 in docs_ecosystem.rs, 434-440 in docs_agent_run_api.rs, 441-444 in docs_runtime_safety.rs, 445-448 in docs_governance.rs, 449 in docs_governance.rs, 450, 451-452 in docs_ecosystem.rs, 453-461 in docs_multi_llm.rs, 462-468 in docs_multi_install.rs)"
     );
 }
 
@@ -2964,5 +2964,632 @@ fn quickstart_fake_llm_exists_only_in_demo_mode_and_the_demo_model_is_the_fakes(
     assert!(
         !coord.contains("claude-3-5-sonnet-fake"),
         "real mode has no default model id:\n{coord}"
+    );
+}
+
+// ---- one install per tenant, several per cluster (docs/specs/2026-12-03-v2-multi-install.md) ----
+//
+// Each fixture copies a directory of the tree under e2e/target (git-ignored): kustomize wants the replacements and the namespace
+// in the SAME kustomization, so a tenant overlay is a COPY of deploy/overlays/production, as INSTALL documents.
+
+use serde_yaml::Value;
+use std::collections::BTreeSet;
+
+/// A throwaway `e2e/target/render-<name>-<pid>/<name>/` copy (removed on drop); the parent holds the thin layer above it.
+struct TenantDir {
+    _guard: RemoveDir,
+    id: String,
+    name: String,
+}
+
+impl TenantDir {
+    fn new(name: &str) -> TenantDir {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let id = format!("render-{name}-{}-{seq}", std::process::id());
+        let root = repo_root().join("e2e/target").join(&id);
+        let guard = RemoveDir(root.clone());
+        std::fs::create_dir_all(root.join(name)).expect("fixture dir");
+        TenantDir {
+            _guard: guard,
+            id,
+            name: name.to_string(),
+        }
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        repo_root()
+            .join("e2e/target")
+            .join(&self.id)
+            .join(&self.name)
+    }
+
+    fn copy_rel(&self) -> String {
+        format!("e2e/target/{}/{}", self.id, self.name)
+    }
+
+    fn root_rel(&self) -> String {
+        format!("e2e/target/{}", self.id)
+    }
+
+    fn edit(&self, file: &str, from: &str, to: &str) {
+        let p = self.path().join(file);
+        let text = std::fs::read_to_string(&p).expect("fixture file");
+        assert!(text.contains(from), "{file} lacks {from:?}");
+        std::fs::write(&p, text.replace(from, to)).expect("write fixture file");
+    }
+
+    /// Writes `<root>/kustomization.yaml` above the copy, including `components`, and renders it.
+    fn layer(&self, components: &[&str]) -> String {
+        let mut k = format!("resources:\n  - {}\ncomponents:\n", self.name);
+        for c in components {
+            k.push_str(&format!("  - ../../../deploy/components/{c}\n"));
+        }
+        let root = repo_root().join("e2e/target").join(&self.id);
+        std::fs::write(root.join("kustomization.yaml"), k).expect("write layer");
+        kustomize(&self.root_rel())
+    }
+
+    fn render(&self) -> String {
+        kustomize(&self.copy_rel())
+    }
+}
+
+fn copy_files(src: &str, dst: &std::path::Path) {
+    for e in std::fs::read_dir(repo_root().join(src)).expect("source dir") {
+        let e = e.expect("entry");
+        if e.file_type().expect("type").is_file() {
+            std::fs::copy(e.path(), dst.join(e.file_name())).expect("copy");
+        }
+    }
+}
+
+/// A copy of `deploy/overlays/production` for the install `namespace` with its own two DNS addresses.
+fn tenant_copy(name: &str, namespace: &str, restricted: &str, broker: &str) -> TenantDir {
+    let dir = TenantDir::new(name);
+    copy_files("deploy/overlays/production", &dir.path());
+    dir.edit(
+        "kustomization.yaml",
+        "\nnamespace: kubeclaw\n",
+        &format!("\nnamespace: {namespace}\n"),
+    );
+    dir.edit(
+        "kustomization.yaml",
+        "../../base",
+        "../../../../deploy/base",
+    );
+    dir.edit(
+        "install-network.yaml",
+        "restricted_dns_ip: 10.96.0.53",
+        &format!("restricted_dns_ip: {restricted}"),
+    );
+    dir.edit(
+        "install-network.yaml",
+        "broker_dns_ip: 10.96.0.54",
+        &format!("broker_dns_ip: {broker}"),
+    );
+    dir
+}
+
+/// The documented catalog patch (INSTALL step 8): the base catalog with `.kubeclaw.svc.` naming `namespace`.
+fn catalog_patch(namespace: &str) -> String {
+    let json = extract_catalog_json(&kustomize("deploy/overlays/production"));
+    let text = serde_json::to_string_pretty(&json)
+        .expect("catalog json")
+        .replace(".kubeclaw.svc.", &format!(".{namespace}.svc."));
+    let body: String = text.lines().map(|l| format!("    {l}\n")).collect();
+    format!("apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: broker-catalog\ndata:\n  catalog.json: |\n{body}")
+}
+
+fn patched_tenant(namespace: &str, restricted: &str, broker: &str) -> TenantDir {
+    let dir = tenant_copy(namespace, namespace, restricted, broker);
+    std::fs::write(
+        dir.path().join("catalog-patch.yaml"),
+        catalog_patch(namespace),
+    )
+    .expect("patch");
+    dir.edit(
+        "kustomization.yaml",
+        "patches:\n",
+        "patches:\n  - path: catalog-patch.yaml\n",
+    );
+    dir
+}
+
+fn yaml_docs(rendered: &str) -> Vec<Value> {
+    rendered
+        .split("\n---\n")
+        .map(|d| serde_yaml::from_str::<Value>(d).expect("a rendered document parses"))
+        .filter(|v| !v.is_null())
+        .collect()
+}
+
+fn str_at<'a>(v: &'a Value, path: &[&str]) -> &'a str {
+    let mut cur = v;
+    for p in path {
+        cur = match p.parse::<usize>() {
+            Ok(i) => &cur[i],
+            Err(_) => &cur[*p],
+        };
+    }
+    cur.as_str()
+        .unwrap_or_else(|| panic!("no string at {path:?} in {v:?}"))
+}
+
+fn find<'a>(docs: &'a [Value], kind: &str, name: &str) -> &'a Value {
+    docs.iter()
+        .find(|d| d["kind"] == kind && d["metadata"]["name"] == name)
+        .unwrap_or_else(|| panic!("no {kind}/{name} in the render"))
+}
+
+fn names_of(docs: &[Value], kinds: &[&str]) -> BTreeSet<String> {
+    docs.iter()
+        .filter(|d| kinds.iter().any(|k| d["kind"] == *k))
+        .map(|d| {
+            format!(
+                "{}/{}",
+                str_at(d, &["kind"]),
+                str_at(d, &["metadata", "name"])
+            )
+        })
+        .collect()
+}
+
+fn cluster_names(docs: &[Value]) -> BTreeSet<String> {
+    names_of(docs, &["ClusterRole", "ClusterRoleBinding"])
+}
+
+fn cluster_ips(docs: &[Value]) -> BTreeSet<String> {
+    docs.iter()
+        .filter_map(|d| d["spec"]["clusterIP"].as_str().map(str::to_string))
+        .filter(|ip| ip != "None")
+        .collect()
+}
+
+fn container_env(deploy: &Value, name: &str) -> String {
+    let envs = deploy["spec"]["template"]["spec"]["containers"][0]["env"]
+        .as_sequence()
+        .expect("env");
+    let e = envs
+        .iter()
+        .find(|e| e["name"] == name)
+        .unwrap_or_else(|| panic!("no env {name}"));
+    str_at(e, &["value"]).to_string()
+}
+
+/// Every place the two install-network addresses reach: both Services, both nameservers, and the coordinator's env.
+fn assert_fan_out(docs: &[Value], namespace: &str, restricted: &str, broker: &str) {
+    let coord = find(docs, "Deployment", "coordinator");
+    let brk = find(docs, "Deployment", "broker");
+    assert_eq!(
+        str_at(
+            find(docs, "Service", "restricted-dns"),
+            &["spec", "clusterIP"]
+        ),
+        restricted
+    );
+    assert_eq!(
+        str_at(find(docs, "Service", "broker-dns"), &["spec", "clusterIP"]),
+        broker
+    );
+    let ns0 = ["spec", "template", "spec", "dnsConfig", "nameservers", "0"];
+    assert_eq!(
+        str_at(coord, &ns0),
+        restricted,
+        "{namespace}: coordinator nameserver"
+    );
+    assert_eq!(str_at(brk, &ns0), broker, "{namespace}: broker nameserver");
+    assert_eq!(
+        container_env(coord, "KUBECLAW_RESTRICTED_DNS_IP"),
+        restricted
+    );
+}
+
+fn namespace_selectors(v: &Value, out: &mut Vec<Value>) {
+    match v {
+        Value::Mapping(m) => {
+            for (k, val) in m {
+                if k.as_str() == Some("namespaceSelector") {
+                    out.push(val.clone());
+                }
+                namespace_selectors(val, out);
+            }
+        }
+        Value::Sequence(s) => s.iter().for_each(|x| namespace_selectors(x, out)),
+        _ => {}
+    }
+}
+
+fn assert_no_default_install_residue(rendered: &str, who: &str) {
+    for needle in [
+        ".kubeclaw.svc.",
+        "namespace: kubeclaw\n",
+        "kubeclaw-install-network",
+        "10.96.0.53",
+        "10.96.0.54",
+    ] {
+        assert!(
+            !rendered.contains(needle),
+            "{who}: the render still holds {needle:?}"
+        );
+    }
+}
+
+#[test]
+fn the_default_tenant_copy_renders_byte_identically_to_production() {
+    let copy = tenant_copy("default-copy", "kubeclaw", "10.96.0.53", "10.96.0.54");
+    assert_eq!(copy.render(), kustomize("deploy/overlays/production"));
+}
+
+#[test]
+fn production_cluster_scoped_names_keep_the_kubeclaw_prefix() {
+    let docs = yaml_docs(&kustomize("deploy/overlays/production"));
+    let want: BTreeSet<String> = [
+        "ClusterRole/kubeclaw-broker-dns",
+        "ClusterRole/kubeclaw-restricted-dns",
+        "ClusterRoleBinding/kubeclaw-broker-dns",
+        "ClusterRoleBinding/kubeclaw-restricted-dns",
+        "ClusterRoleBinding/kubeclaw-coordinator-auth-delegator",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(cluster_names(&docs), want);
+    let binding = find(
+        &docs,
+        "ClusterRoleBinding",
+        "kubeclaw-coordinator-auth-delegator",
+    );
+    assert_eq!(
+        str_at(binding, &["roleRef", "name"]),
+        "system:auth-delegator"
+    );
+}
+
+#[test]
+fn two_installs_share_no_cluster_scoped_name_no_clusterip_and_no_cross_namespace_peer() {
+    let a = patched_tenant("tenant-a", "10.96.1.53", "10.96.1.54");
+    let b = patched_tenant("tenant-b", "10.96.2.53", "10.96.2.54");
+    let (ra, rb) = (a.render(), b.render());
+    for (r, ns) in [(&ra, "tenant-a"), (&rb, "tenant-b")] {
+        assert_no_default_install_residue(r, ns);
+    }
+    let (da, db) = (yaml_docs(&ra), yaml_docs(&rb));
+    let derived = |ns: &str| -> BTreeSet<String> {
+        ["ClusterRole/", "ClusterRoleBinding/"]
+            .iter()
+            .flat_map(|k| {
+                ["broker-dns", "restricted-dns", "coordinator-auth-delegator"]
+                    .map(|s| format!("{k}{ns}-{s}"))
+            })
+            .filter(|n| !n.starts_with("ClusterRole/") || !n.ends_with("auth-delegator"))
+            .collect()
+    };
+    assert_eq!(cluster_names(&da), derived("tenant-a"));
+    assert_eq!(cluster_names(&db), derived("tenant-b"));
+    assert!(cluster_names(&da).is_disjoint(&cluster_names(&db)));
+    assert!(
+        cluster_ips(&da).is_disjoint(&cluster_ips(&db)),
+        "{:?} {:?}",
+        cluster_ips(&da),
+        cluster_ips(&db)
+    );
+    for (docs, ns) in [(&da, "tenant-a"), (&db, "tenant-b")] {
+        let binding = find(
+            docs,
+            "ClusterRoleBinding",
+            &format!("{ns}-coordinator-auth-delegator"),
+        );
+        assert_eq!(
+            str_at(binding, &["roleRef", "name"]),
+            "system:auth-delegator"
+        );
+    }
+    assert_fan_out(&da, "tenant-a", "10.96.1.53", "10.96.1.54");
+    assert_fan_out(&db, "tenant-b", "10.96.2.53", "10.96.2.54");
+    let label =
+        serde_yaml::from_str::<Value>("matchLabels:\n  kubeclaw.io/capability-namespace: \"true\"")
+            .unwrap();
+    for docs in [&da, &db] {
+        let mut sels = Vec::new();
+        docs.iter().for_each(|d| namespace_selectors(d, &mut sels));
+        assert!(
+            !sels.is_empty() && sels.iter().all(|s| *s == label),
+            "{sels:?}"
+        );
+    }
+}
+
+#[test]
+fn the_catalog_keeps_the_default_namespace_until_the_documented_patch_is_applied() {
+    // Positive control for the two-install test: a copy WITHOUT the INSTALL step 8 patch still names `.kubeclaw.svc.` twice (a
+    // replacement cannot reach inside a JSON string), and the patched one names none.
+    let bare = tenant_copy("bare", "tenant-a", "10.96.1.53", "10.96.1.54").render();
+    assert_eq!(
+        bare.matches(".kubeclaw.svc.").count(),
+        2,
+        "only the catalog's two hosts"
+    );
+    let patched = patched_tenant("tenant-a", "10.96.1.53", "10.96.1.54").render();
+    assert_eq!(
+        patched.matches(".tenant-a.svc.").count(),
+        bare.matches(".tenant-a.svc.").count() + 2
+    );
+    assert!(!patched.contains(".kubeclaw.svc."));
+}
+
+fn policy_docs(rendered: &str) -> Vec<Value> {
+    yaml_docs(rendered)
+        .into_iter()
+        .filter(|d| d["kind"] == "NetworkPolicy")
+        .collect()
+}
+
+#[test]
+fn no_base_ingress_rule_is_open_and_the_two_isolation_policies_are_exact() {
+    let policies = policy_docs(&kustomize("deploy/overlays/production"));
+    // 12 before `restricted-dns-ingress` (T3) joined them.
+    assert_eq!(policies.len(), 13);
+    for p in &policies {
+        let name = str_at(p, &["metadata", "name"]);
+        for rule in p["spec"]["ingress"].as_sequence().into_iter().flatten() {
+            let from = rule["from"].as_sequence();
+            assert!(
+                from.is_some_and(|f| !f.is_empty()),
+                "{name}: an ingress rule without `from` admits every source"
+            );
+        }
+        let mut sels = Vec::new();
+        namespace_selectors(p, &mut sels);
+        let empty = Value::Mapping(Default::default());
+        assert!(
+            sels.iter().all(|s| *s != empty),
+            "{name}: namespaceSelector: {{}} admits every namespace"
+        );
+    }
+    let broker = find(&policies, "NetworkPolicy", "broker-ingress");
+    let want_rule: Value = serde_yaml::from_str(
+        "from:\n  - podSelector: {}\n  - namespaceSelector:\n      matchLabels:\n        kubeclaw.io/capability-namespace: \"true\"\n    podSelector:\n      matchLabels:\n        kubeclaw.io/role: capability\nports:\n  - protocol: TCP\n    port: 8443\n",
+    )
+    .unwrap();
+    assert_eq!(broker["spec"]["ingress"][0], want_rule);
+    let dns = find(&policies, "NetworkPolicy", "restricted-dns-ingress");
+    let want: Value = serde_yaml::from_str(
+        "podSelector:\n  matchLabels:\n    app: restricted-dns\npolicyTypes: [Ingress]\ningress:\n  - from:\n      - podSelector: {}\n    ports:\n      - protocol: UDP\n        port: 53\n      - protocol: TCP\n        port: 53\n",
+    )
+    .unwrap();
+    assert_eq!(dns["spec"], want);
+}
+
+#[test]
+fn single_namespace_above_a_tenant_copy_has_no_cluster_scoped_object_and_the_tenant_zone() {
+    let dir = tenant_copy("single", "tenant-a", "10.96.1.53", "10.96.1.54");
+    let docs = yaml_docs(&dir.layer(&["single-namespace"]));
+    assert!(
+        cluster_names(&docs).is_empty(),
+        "{:?}",
+        cluster_names(&docs)
+    );
+    for cm in ["restricted-dns-corefile", "broker-dns-corefile"] {
+        let corefile = str_at(find(&docs, "ConfigMap", cm), &["data", "Corefile"]);
+        assert!(
+            corefile.starts_with("tenant-a.svc.cluster.local:53"),
+            "{cm}: {corefile}"
+        );
+    }
+}
+
+fn broker_secret_namespaces(docs: &[Value]) -> (String, String) {
+    let broker = find(docs, "Deployment", "broker");
+    (
+        container_env(broker, "KUBECLAW_SECRETS_NAMESPACE"),
+        container_env(broker, "KUBECLAW_SECRETS_EXTERNAL_NAMESPACE"),
+    )
+}
+
+#[test]
+fn the_secret_backend_component_names_the_tenant_secret_namespaces_only_from_a_layer_above() {
+    let dir = tenant_copy("secrets", "tenant-a", "10.96.1.53", "10.96.1.54");
+    let docs = yaml_docs(&dir.layer(&["secret-backend-kubernetes"]));
+    assert_eq!(
+        broker_secret_namespaces(&docs),
+        (
+            "tenant-a-secrets".into(),
+            "tenant-a-secrets-external".into()
+        )
+    );
+    let default = TenantDir::new("secrets-default");
+    std::fs::write(
+        default.path().with_file_name("kustomization.yaml"),
+        "resources:\n  - ../../../deploy/overlays/production\ncomponents:\n  - ../../../deploy/components/secret-backend-kubernetes\n",
+    )
+    .expect("layer");
+    let docs = yaml_docs(&kustomize(&default.root_rel()));
+    assert_eq!(
+        broker_secret_namespaces(&docs),
+        (
+            "kubeclaw-secrets".into(),
+            "kubeclaw-secrets-external".into()
+        )
+    );
+    let docs = yaml_docs(&kustomize("e2e/manifests"));
+    assert_eq!(
+        broker_secret_namespaces(&docs),
+        (
+            "kubeclaw-secrets".into(),
+            "kubeclaw-secrets-external".into()
+        )
+    );
+}
+
+fn secret_namespaces_for(name: &str, namespace: &str) -> Vec<Value> {
+    let dir = TenantDir::new(name);
+    copy_files("deploy/secret-namespaces", &dir.path());
+    dir.edit(
+        "install-namespace.yaml",
+        "namespace: kubeclaw\n",
+        &format!("namespace: {namespace}\n"),
+    );
+    yaml_docs(&dir.render())
+}
+
+#[test]
+fn secret_namespaces_render_per_install_namespace() {
+    let default = yaml_docs(&kustomize("deploy/secret-namespaces"));
+    assert_eq!(
+        names_of(&default, &["Namespace"]),
+        [
+            "Namespace/kubeclaw-secrets",
+            "Namespace/kubeclaw-secrets-external"
+        ]
+        .map(String::from)
+        .into()
+    );
+    assert_eq!(
+        names_of(
+            &secret_namespaces_for("sn-default", "kubeclaw"),
+            &["Namespace", "Role", "RoleBinding"]
+        ),
+        names_of(&default, &["Namespace", "Role", "RoleBinding"])
+    );
+    let (a, b) = (
+        secret_namespaces_for("sn-a", "tenant-a"),
+        secret_namespaces_for("sn-b", "tenant-b"),
+    );
+    assert_eq!(
+        names_of(&a, &["Namespace"]),
+        [
+            "Namespace/tenant-a-secrets",
+            "Namespace/tenant-a-secrets-external"
+        ]
+        .map(String::from)
+        .into()
+    );
+    let kinds = ["Namespace", "Role", "RoleBinding"];
+    assert!(names_of(&a, &kinds).is_disjoint(&names_of(&b, &kinds)));
+    for d in a
+        .iter()
+        .filter(|d| d["kind"] == "Role" || d["kind"] == "RoleBinding")
+    {
+        let ns = str_at(d, &["metadata", "namespace"]);
+        assert!(
+            ns == "tenant-a-secrets" || ns == "tenant-a-secrets-external",
+            "{ns}"
+        );
+    }
+    let binding = a
+        .iter()
+        .find(|d| d["kind"] == "RoleBinding")
+        .expect("a RoleBinding");
+    assert_eq!(str_at(binding, &["subjects", "0", "namespace"]), "tenant-a");
+    assert!(str_at(binding, &["roleRef", "name"]).starts_with("tenant-a-"));
+    // Neither tenant's derived namespace is the other tenant's install namespace.
+    let derived: BTreeSet<String> = names_of(&a, &["Namespace"])
+        .union(&names_of(&b, &["Namespace"]))
+        .cloned()
+        .collect();
+    assert!(!derived.contains("Namespace/tenant-a") && !derived.contains("Namespace/tenant-b"));
+}
+
+fn deployer_for(name: &str, namespace: &str) -> Vec<Value> {
+    let dir = TenantDir::new(name);
+    copy_files("deploy/reference/deployer", &dir.path());
+    dir.edit(
+        "install-namespace.yaml",
+        "namespace: kubeclaw\n",
+        &format!("namespace: {namespace}\n"),
+    );
+    yaml_docs(&dir.render())
+}
+
+fn resource_names(docs: &[Value], resource: &str) -> Vec<String> {
+    let role = docs
+        .iter()
+        .find(|d| d["kind"] == "ClusterRole")
+        .expect("the deployer ClusterRole");
+    role["rules"]
+        .as_sequence()
+        .unwrap()
+        .iter()
+        .filter(|r| r["resources"][0] == resource)
+        .flat_map(|r| {
+            r["resourceNames"]
+                .as_sequence()
+                .unwrap()
+                .iter()
+                .map(|n| n.as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+#[test]
+fn the_deployer_reference_renders_per_install_namespace() {
+    let default = yaml_docs(&kustomize("deploy/reference/deployer"));
+    assert_eq!(resource_names(&default, "namespaces"), ["kubeclaw"]);
+    assert_eq!(
+        resource_names(&default, "clusterroles"),
+        ["kubeclaw-restricted-dns", "kubeclaw-broker-dns"]
+    );
+    let a = deployer_for("deployer-a", "tenant-a");
+    assert_eq!(
+        cluster_names(&a),
+        [
+            "ClusterRole/tenant-a-deployer",
+            "ClusterRoleBinding/tenant-a-deployer"
+        ]
+        .map(String::from)
+        .into()
+    );
+    assert_eq!(resource_names(&a, "namespaces"), ["tenant-a"]);
+    assert_eq!(
+        resource_names(&a, "clusterroles"),
+        ["tenant-a-restricted-dns", "tenant-a-broker-dns"]
+    );
+    assert_eq!(
+        resource_names(&a, "clusterrolebindings"),
+        [
+            "tenant-a-restricted-dns",
+            "tenant-a-broker-dns",
+            "tenant-a-coordinator-auth-delegator"
+        ]
+    );
+    assert_eq!(
+        str_at(
+            find(&a, "ClusterRoleBinding", "tenant-a-deployer"),
+            &["roleRef", "name"]
+        ),
+        "tenant-a-deployer"
+    );
+    for kind in ["Role", "RoleBinding"] {
+        assert_eq!(
+            str_at(
+                find(&a, kind, "kubeclaw-deployer"),
+                &["metadata", "namespace"]
+            ),
+            "tenant-a"
+        );
+    }
+}
+
+#[test]
+fn quickstart_channel_follows_the_install_network_configmap() {
+    let dir = tenant_copy("qs", "tenant-a", "10.96.1.53", "10.96.1.54");
+    let docs = yaml_docs(&dir.layer(&["quickstart-channel"]));
+    let channel = find(&docs, "Deployment", "channel-http");
+    assert_eq!(
+        str_at(
+            channel,
+            &["spec", "template", "spec", "dnsConfig", "nameservers", "0"]
+        ),
+        "10.96.1.53"
+    );
+    let docs = yaml_docs(&kustomize("deploy/overlays/quickstart"));
+    let channel = find(&docs, "Deployment", "channel-http");
+    assert_eq!(
+        str_at(
+            channel,
+            &["spec", "template", "spec", "dnsConfig", "nameservers", "0"]
+        ),
+        "10.96.0.53"
     );
 }

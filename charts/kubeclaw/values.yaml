@@ -17,7 +17,8 @@ postgres:
     storageClassName: ""
 
 # The network pins (docs/INSTALL.md step 3). The defaults suit a cluster whose Service CIDR is 10.96.0.0/12 and Pod CIDR is
-# 10.244.0.0/16 (minikube). The three Service addresses must lie inside serviceCIDR and be unused.
+# 10.244.0.0/16 (minikube). The three Service addresses must lie inside serviceCIDR and be unused. A second release in the same cluster
+# sets its own restrictedDnsIP and brokerDnsIP (ClusterIPs are cluster-unique).
 network:
   serviceCIDR: 10.96.0.0/12
   podCIDR: 10.244.0.0/16
