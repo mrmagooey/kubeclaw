@@ -252,10 +252,21 @@ impl<Op: Operation> StreamGuard<Op> {
 
     /// The stream ended (or failed): records the call once, from whatever usage was scanned.
     async fn finish(&mut self) {
+        self.scan_tail();
         if let Some(mut l) = self.ledger.take() {
             let m = Op::measured(&self.usage, l.model());
             l.set_measured(m);
             l.finish().await;
+        }
+    }
+
+    /// The stream ended with an unterminated event (or an undecided trailing `\r`): it is still an event, so its usage is read.
+    /// Does nothing once scanning stopped at the buffer bound.
+    fn scan_tail(&mut self) {
+        if self.scanning && !self.buf.is_empty() {
+            Op::scan_sse_block(&self.buf, &mut self.usage);
+            self.buf.clear();
+            self.cursor = EventCursor::default();
         }
     }
 
@@ -764,5 +775,37 @@ mod tests {
         assert!(s.off);
         assert_eq!(s.push(USAGE_CHUNK.as_bytes()), USAGE_CHUNK.as_bytes());
         assert!(s.finish().is_empty());
+    }
+
+    /// A usage event unterminated at the end of the stream, or ending in an undecided `\r`, is still metered; once scanning stopped at
+    /// the buffer bound nothing is read (the usage stays absent, never invented).
+    #[test]
+    fn an_unterminated_usage_event_at_the_end_of_the_stream_is_measured() {
+        use super::super::chat::Chat;
+        let event = r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#;
+        for tail in ["", "\n", "\r", "\n\r", "\r\r", "\r\n"] {
+            let mut g = test_guard::<Chat>();
+            g.scan(format!("data: [DONE-ish]\n\n{event}{tail}").as_bytes());
+            assert_eq!(
+                g.usage.total_tokens, None,
+                "{tail:?}: not read before the end"
+            );
+            g.scan_tail();
+            assert_eq!(g.usage.total_tokens, Some(7), "{tail:?}");
+        }
+        let mut g = test_guard::<Chat>();
+        g.scan(
+            format!(
+                "data: {}",
+                "x".repeat(crate::llm::common::MAX_SSE_BUFFER_BYTES + 1)
+            )
+            .as_bytes(),
+        );
+        assert!(!g.scanning);
+        g.scan_tail();
+        assert_eq!(
+            g.usage.total_tokens, None,
+            "the bound stopped scanning for good"
+        );
     }
 }
