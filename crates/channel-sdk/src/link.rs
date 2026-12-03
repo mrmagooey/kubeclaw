@@ -88,7 +88,7 @@ pub const LINK_TUNING: LinkTuning = LinkTuning {
 
 /// The one place the SDK builds a coordinator endpoint (keep-alive and connect tuning, [`LINK_TUNING`]). `ChannelLink` uses it, and an adapter
 /// that does not use `ChannelLink` can call it too; of the seven reference adapters only `channel-webhook` and `channel-device` use the SDK, so
-/// `channel-http`, `channel-irc`, `channel-matrix` and `channel-web` still build their own endpoint (risk 431).
+/// `channel-http`, `channel-irc`, `channel-matrix` and `channel-web` still build their own endpoint (risk 431), and `channel-local` does not dial the coordinator.
 pub fn coordinator_endpoint(addr: &str) -> Result<Endpoint, TransportError> {
     Ok(Endpoint::from_shared(addr.to_string())?
         .http2_keep_alive_interval(LINK_TUNING.keep_alive_interval)

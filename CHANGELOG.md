@@ -27,7 +27,7 @@ the "Operator changes" subsection summarises what changed in the coordinator, br
 - `kubeclaw-channel-sdk` (`crates/channel-sdk`): `ChannelLink`, the adapter's coordinator link (credential re-read on every attempt, `Register` first,
   an outbox that survives reconnects, deterministic reconnect backoff). No acknowledgement, redelivery or attach machinery, and no jitter.
 - `reference/capability-{echo,summarise,external,auth-proxy}` and `reference/channel-{webhook,device}` are built on the SDKs and are the examples.
-  Only two of the seven reference channel adapters (`channel-webhook`, `channel-device`) use the channel SDK; `channel-http`, `-irc`, `-matrix`, `-web` and `-local` keep their own link code (risk 431).
+  Only two of the seven reference channel adapters (`channel-webhook`, `channel-device`) use the channel SDK; `channel-http`, `-irc`, `-matrix` and `-web` keep their own link code, and `channel-local` does not dial the coordinator (risk 431).
 - One versioning policy covers all five published crates (`channel-adapter-guide` section 17): one tag `vX.Y.Z`, consumed by `git = ..., tag = ...`; nothing is published to
   crates.io; a "Moving from `rev =` to `tag =`" procedure for satellites.
 - SDK adoption (remediation R3b-1; `docs/specs/2026-12-02-v2-sdk-adoption.md`), all additive: `KeyClient::load` (the startup fetch with backoff), `HookMeta::drop_rich`, `Content::resource_link` and the `uri` and `title` fields of `Content`, and a compiled, tested example capability (`crates/capability-sdk/examples/minimal_capability.rs`, quoted in capability guide 5b). The proto `hook-result` schema documents `drop_rich` and `resource_link` (`uri`, `title`); no message changes.
