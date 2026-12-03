@@ -169,11 +169,13 @@ spec:
         - protocol: TCP
           port: 9003
 ---
-# Secret-backends spec §4.6 / P7. The broker had NO ingress policy, so selecting it for Ingress
-# default-denies whatever is not listed: rule 1 deliberately RESTATES today's behaviour (any
-# source) for 8443, unchanged and not widened; only the new internal write port is
-# source-restricted, to the coordinator. Workload egress (kubeclaw-workload-egress) allows only
-# 8443 to the broker, so a tool pod is blocked on this side AND on its own egress side.
+# Secret-backends spec §4.6 / P7, narrowed by docs/specs/2026-12-03-v2-multi-install.md §3. Selecting the broker for Ingress
+# default-denies whatever is not listed. Rule 1 (8443) admits two peers: any pod of the broker's OWN namespace (coordinator, tool
+# Jobs, channels, probes) and capability pods (`kubeclaw.io/role: capability`) of a namespace the operator labelled
+# `kubeclaw.io/capability-namespace: "true"` (one peer carrying both selectors, the shape of coordinator-egress rule 3), so a pod of
+# ANOTHER install in the cluster can no longer reach this broker. Only the internal write port (8444) is restricted to the
+# coordinator. Workload egress (kubeclaw-workload-egress) allows only 8443 to the broker, so a tool pod is blocked on this side AND on
+# its own egress side. Kubelet probes and `kubectl port-forward` are not subject to the policy.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -185,7 +187,15 @@ spec:
   policyTypes:
     - Ingress
   ingress:
-    - ports:
+    - from:
+        - podSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubeclaw.io/capability-namespace: "true"
+          podSelector:
+            matchLabels:
+              kubeclaw.io/role: capability
+      ports:
         - protocol: TCP
           port: 8443
     - from:

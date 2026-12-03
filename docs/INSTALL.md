@@ -4904,8 +4904,10 @@ and cluster DNS; `restricted-dns` already resolves every namespace's `*.svc.clus
 - **The reference policy is advisory unless applied.** Outside the kubeclaw namespace KubeClaw's workload egress policy
   does not apply; the reference policy (`deploy/reference/capability-namespace-networkpolicy.yaml`) is what keeps the
   capability from reaching model providers directly. Apply it (risk 215).
-- **The broker has no ingress policy**, so the exchange route is reachable by anything that can reach the broker
-  (risk 214).
+- **The broker ingress admits only same-namespace pods and capability pods of labelled namespaces on 8443** (and only the
+  coordinator on 8444), so the exchange route is no longer reachable by anything that can reach the broker; a pod of
+  another install is refused. A capability pod in another namespace needs the namespace label and
+  `kubeclaw.io/role: capability` (risk 214, narrowed).
 
 ### TLS
 
