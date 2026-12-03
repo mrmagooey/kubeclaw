@@ -16,6 +16,9 @@ spec:
 {{- end }}
 {{- with .Values.coordinator.extraEnv }}
 {{- range . }}
+{{- if has .name (list "KUBECLAW_CATALOG_PATH" "KUBECLAW_MODEL" "KUBECLAW_NAMESPACE") }}
+{{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}
+{{- end }}
         - name: {{ .name | quote }}
           value: {{ .value | quote }}
 {{- end }}

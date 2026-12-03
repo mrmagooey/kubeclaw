@@ -94,6 +94,8 @@ def _model(m):
         + f"{ind}- name: KUBECLAW_MODEL\n{ind}  value: {{{{ . | quote }}}}\n"
         + "{{- end }}\n"
         + "{{- with .Values.coordinator.extraEnv }}\n{{- range . }}\n"
+        + '{{- if has .name (list @@RESERVED_ENV@@) }}\n'
+        + '{{- fail (printf "coordinator.extraEnv: %s is already set by the chart" .name) }}\n{{- end }}\n'
         + f"{ind}- name: {{{{ .name | quote }}}}\n{ind}  value: {{{{ .value | quote }}}}\n"
         + "{{- end }}\n{{- end }}\n"
     )
@@ -179,6 +181,14 @@ def kind_of(doc):
     return m.group(1) if m else None
 
 
+def reserve_env_names(doc):
+    """Fills the extraEnv guard's marker with every env name the generated coordinator Deployment sets (derived, never listed by hand)."""
+    if "@@RESERVED_ENV@@" not in doc:
+        return doc
+    names = sorted(set(re.findall(r"^[ ]+- name: ([A-Z][A-Z0-9_]*)$", doc, re.M)))
+    return doc.replace("@@RESERVED_ENV@@", " ".join(f'"{n}"' for n in names))
+
+
 def transform(text, lenient):
     """Return (list of (kind, doc), counts, errors)."""
     counts = {r["name"]: 0 for r in TABLE}
@@ -193,7 +203,7 @@ def transform(text, lenient):
                 continue
             doc, n = r["re"].subn(r["repl"], doc)
             counts[r["name"]] += n
-        out.append((kind, doc))
+        out.append((kind, reserve_env_names(doc)))
     errors = []
     if not lenient:
         expected = {r["name"]: r["count"] for r in TABLE}

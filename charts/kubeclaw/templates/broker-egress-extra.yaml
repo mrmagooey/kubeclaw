@@ -3,8 +3,14 @@
   NetworkPolicies are unioned, so this admits more egress than the generated `broker-egress` without editing it, and `helm upgrade`
   keeps it (an in-place edit of `broker-egress` is reverted). It renders only when broker.publicHttpsEgress or broker.extraEgress is set.
   publicHttpsEgress is the quick start's `quickstart-broker-egress-https` policy: TCP 443 to any address outside the link-local, CGNAT and
-  RFC 1918 ranges and outside the release's pod and Service CIDRs (network.*), so it reaches public providers only.
+  RFC 1918 ranges and outside the release's pod and Service CIDRs (network.*), so it reaches public providers only. It does NOT exclude public node or API-server addresses (a cluster whose nodes or control plane
+  have public IPs lets the broker dial those on 443), and extraEgress can only add rules, never subtract from it.
 */ -}}
+{{- with .Values.broker.extraEgress }}
+{{- if not (kindIs "slice" .) }}
+{{- fail "broker.extraEgress must be a list of NetworkPolicy egress rules (to, ports)" }}
+{{- end }}
+{{- end }}
 {{- if or .Values.broker.publicHttpsEgress .Values.broker.extraEgress }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -28,8 +34,8 @@ spec:
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
-              - {{ .Values.network.podCIDR }}
-              - {{ .Values.network.serviceCIDR }}
+              - {{ required "network.podCIDR must be set when broker.publicHttpsEgress is true" .Values.network.podCIDR }}
+              - {{ required "network.serviceCIDR must be set when broker.publicHttpsEgress is true" .Values.network.serviceCIDR }}
       ports:
         - protocol: TCP
           port: 443

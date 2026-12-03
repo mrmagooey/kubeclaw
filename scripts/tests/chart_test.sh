@@ -89,6 +89,7 @@ allowed = re.compile(
     r"^\{\{-? (?:end|else"
     r"|(?:if|with) \.Values\.(?:oidc\.enabled|broker\.catalogJson|coordinator\.model|postgres\.storage\.storageClassName)"
     r"|with \.Values\.coordinator\.extraEnv|range \.|\.(?:name|value) \| quote"
+    r"|if has \.name \(list (?:\"[A-Z0-9_]+\" ?)+\)|fail \(printf \"coordinator\.extraEnv: %s is already set by the chart\" \.name\)"
     r"|\. \| quote"
     r"|\.Release\.Namespace(?: \| quote)?"
     r"|\.Values\.(?:image|network|postgres\.storage|oidc|broker\.catalogJson)\b.*"
@@ -171,6 +172,14 @@ else
     --set broker.publicHttpsEgress=true --set coordinator.model=m; check "helm template (extraEnv, publicHttpsEgress)" $?
   printf 'broker:\n  extraEgress:\n    - to:\n        - ipBlock: {cidr: 203.0.113.10/32}\n      ports:\n        - {protocol: TCP, port: 8443}\n' >"$T/egress.yaml"
   render egress -f "$T/egress.yaml"; check "helm template (extraEgress only)" $?
+  # the guards: each of these must FAIL the render with its message
+  fails() { local name="$1" want="$2"; shift 2; if helm template kubeclaw "$C" -n kubeclaw "$@" >/dev/null 2>"$T/f-$name.err"; then bad "helm template must fail: $name"; else grep -q -- "$want" "$T/f-$name.err"; check "helm template fails: $name" $?; fi; }
+  fails extraenv-reserved 'KUBECLAW_NAMESPACE is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_NAMESPACE --set coordinator.extraEnv[0].value=x
+  fails extraenv-model 'KUBECLAW_MODEL is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_MODEL --set coordinator.extraEnv[0].value=x
+  fails extraenv-generated 'KUBECLAW_GRPC_BIND is already set by the chart' --set coordinator.extraEnv[0].name=KUBECLAW_GRPC_BIND --set coordinator.extraEnv[0].value=x
+  fails extraegress-not-a-list 'broker.extraEgress must be a list' --set-string broker.extraEgress=oops
+  fails podcidr-empty 'network.podCIDR must be set' --set broker.publicHttpsEgress=true --set network.podCIDR=
+  fails servicecidr-empty 'network.serviceCIDR must be set' --set broker.publicHttpsEgress=true --set network.serviceCIDR=
   # a second release in one cluster: its own namespace and its own two DNS Service addresses (the chart's network.* values)
   render_tenant() { local ns="$1" a="$2" b="$3"; helm template kubeclaw "$C" -n "$ns" --set network.restrictedDnsIP="$a" --set network.brokerDnsIP="$b" \
     >"$R/$ns.yaml" 2>"$R/$ns.err"; }

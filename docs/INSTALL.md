@@ -214,7 +214,7 @@ unioned): TCP 443 to any address except the link-local, CGNAT and RFC 1918 range
 takes more NetworkPolicy egress rules (`to` and `ports`) into the same policy, for example an in-cluster model server. `coordinator.extraEnv`
 (a list of `name` and string `value`) adds environment variables to the coordinator container, so the optional features of this guide that name a
 variable ([several providers](#multiple-providers-routing-and-fallback), [voice](#voice-and-audio), [the agent runs API](#the-agent-runs-api))
-can be set on a chart install. Do not repeat a variable the chart already sets (`KUBECLAW_NAMESPACE`, `KUBECLAW_MODEL`, the OIDC ones).
+can be set on a chart install. A name the chart already sets on the coordinator (`KUBECLAW_NAMESPACE`, `KUBECLAW_MODEL`, the OIDC ones and every other variable of the generated Deployment) makes the render fail. `publicHttpsEgress` excludes private ranges and the `network.*` CIDRs only: a node or API-server address that is public is admitted on 443, and `broker.extraEgress` can only add rules, never subtract from it (to be stricter, leave `publicHttpsEgress` false and list the destinations in `extraEgress`); `extraEgress` must be a list.
 
 **Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
 (`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
@@ -2282,7 +2282,7 @@ install in `acme`, risk 466). The two DNS ClusterIPs are pinned per install and 
    `kubectl get svc -A -o jsonpath='{..clusterIP}'`. A Service's `clusterIP` cannot change on a live Service. Nothing checks the two addresses (risk 468): a taken address makes the Service fail to create.
 3. **Patch the catalog.** The broker catalog ConfigMap embeds the namespace in JSON strings (`.kubeclaw.svc.` in the `kubeclaw-gateway` entry and the other namespace-bearing hosts), which a replacement cannot reach: patch it
    in the copy, as step 8 says, and `grep kubeclaw.svc` the render for leftovers. A leftover is not silent: **the coordinator refuses to start** when the `kubeclaw-gateway` entry's `host` or a `base_url_envs` value names `<service>.<namespace>.svc` (or `.svc.cluster.local`)
-   with a namespace other than its own `KUBECLAW_NAMESPACE`; set `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST=true` only when pointing one install at another's gateway is intended.
+   with a namespace other than its own `KUBECLAW_NAMESPACE` (compared ignoring case; `<service>.<namespace>.svc.cluster` counts too; a custom cluster domain and the bare `<service>.<namespace>` form are not checked); set `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST=true` only when pointing one install at another's gateway is intended.
 4. **Components** that read the Namespace name (`single-namespace`, `secret-backend-kubernetes`) are included from a thin layer directory above the copy, never inside it, and **the layer sets `namespace: tenant-a` itself**:
    a component's objects (the `broker` ServiceAccount and the two API-server egress policies of `secret-backend-kubernetes`) take the namespace of the kustomization that includes them, and without one they would be applied to whatever namespace
    `kubectl` defaults to. The layer, here `deploy/overlays/tenant-a-layer/kustomization.yaml` (the render test builds exactly this shape):

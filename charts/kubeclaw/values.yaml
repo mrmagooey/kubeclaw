@@ -47,6 +47,8 @@ broker:
   # true renders the additive NetworkPolicy `broker-egress-extra` with TCP 443 to any address outside the link-local, CGNAT and RFC 1918
   # ranges and the network.* pod and Service CIDRs. Without it (or an extraEgress rule) the broker can reach only DNS and the coordinator,
   # and every model call fails as `502 upstream request failed`. Never edit `broker-egress` in place: `helm upgrade` reverts that.
+  # It excludes private ranges and the network.* CIDRs only: a node or API-server address that is PUBLIC is admitted on 443, and
+  # extraEgress can only add rules, never subtract from this one (leave it false and list the rules yourself to be stricter).
   publicHttpsEgress: false
   # More egress rules for the broker (a list of NetworkPolicy egress rules: to and ports), rendered into the same additive policy, for
   # example an in-cluster model server or another provider port. Applied in addition to the generated `broker-egress`.
