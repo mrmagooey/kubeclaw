@@ -25,8 +25,9 @@ enum Command {
     ///
     /// Applies pending migrations first (idempotent), so it works on a
     /// fresh database. Exit codes: 0 seeded (or, with `--if-missing`, the
-    /// admin already exists and was left unchanged); 3 the admin already
-    /// exists (nothing changed); 1 any other error.
+    /// user already exists, holds the admin role and was left unchanged); 3 the
+    /// user already exists (nothing changed); 1 any other error, including
+    /// `--if-missing` finding a same-named user that is not an admin.
     ///
     /// `--admin-username` and exactly one of the two password flags below
     /// are required, with no default and no `env(..)` fallback, on
@@ -113,6 +114,8 @@ async fn run() -> anyhow::Result<()> {
             match kubeclaw_store::seed_admin(&pool, &admin_username, &admin_password).await {
                 Ok(principal) => println!("admin user seeded: {}", principal.0),
                 Err(e) if if_missing && e.is::<kubeclaw_store::AdminAlreadyExists>() => {
+                    // a same-named user that is not an admin must not read as "the admin exists"
+                    kubeclaw_store::verify_existing_admin(&pool, &admin_username).await?;
                     println!("admin user '{admin_username}' already exists; not changed");
                 }
                 Err(e) => return Err(e),

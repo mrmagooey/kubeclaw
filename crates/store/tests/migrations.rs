@@ -642,6 +642,57 @@ async fn seed_admin_creates_a_working_local_admin_and_is_not_silently_repeatable
     );
 }
 
+#[tokio::test]
+async fn seed_if_missing_fails_when_the_existing_user_is_not_an_admin() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let (url, _container) = test_database_url().await;
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&url)
+        .await
+        .expect("connect to postgres");
+    run_migrations(&pool).await.expect("run migrations");
+    // a user that signed in before the hook ran: same name, no admin role
+    sqlx::query(r#"INSERT INTO "user" (username, status) VALUES ('admin', 'active')"#)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let seed = |username: &str| {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))
+            .args(["--database-url", &url, "seed", "--admin-username", username])
+            .args(["--admin-password-stdin", "--if-missing"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn kubeclaw-store");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"correct horse battery staple\n")
+            .unwrap();
+        child.wait_with_output().expect("wait for kubeclaw-store")
+    };
+
+    let refused = seed("admin");
+    assert!(!refused.status.success(), "a non-admin 'admin' must fail");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("does not hold the admin role"),
+        "the message must say why, got: {stderr}"
+    );
+
+    // a real admin seeded earlier: --if-missing stays a no-op success
+    assert!(seed("root").status.success());
+    let again = seed("root");
+    assert!(again.status.success(), "an existing admin is not an error");
+    assert!(String::from_utf8_lossy(&again.stdout).contains("already exists"));
+}
+
 #[test]
 fn seed_rejects_both_password_flags_at_once() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_kubeclaw-store"))

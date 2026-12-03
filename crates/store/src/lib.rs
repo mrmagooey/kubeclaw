@@ -65,7 +65,9 @@ pub mod warm_sandbox;
 pub use outbox_backlog::Backlog;
 pub use ids::{ChannelInstanceId, PrincipalId};
 pub use output::{channel_instance_output, OutputSettings, ReplyLevel, ThinkingLevel, ToolLevel};
-pub use seed::{seed_admin, AdminAlreadyExists};
+pub use seed::{
+    seed_admin, verify_existing_admin, AdminAlreadyExists, ExistingUserNotAdmin,
+};
 pub use service::StoreError;
 
 use sqlx::PgPool;
