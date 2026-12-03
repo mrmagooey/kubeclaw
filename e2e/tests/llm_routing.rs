@@ -9,6 +9,9 @@
 // `/v1/messages`, the run's two model calls (the tool call, then the report) are on `/v1/chat/completions`, the broker stamped its
 // credential on them and never forwarded the coordinator's own token, fake-llm accepted the encoded tool names (it answers 400 to a name
 // outside `^[a-zA-Z0-9_-]{1,64}$`), and the usage ledger names the routed model with source `agent`.
+// (c) Fallback (cycle 7b): `KUBECLAW_MODEL_FALLBACKS=fake-down=fake-openai`. fake-llm answers the model `fake-down` 503 on every route, so a run
+// on a profile of that model retries it, hops to `fake-openai` and finishes there; the ledger names the served model. A 400 is final (no hop),
+// and `FAIL_STATUS:503` (stateless: the fallback sees it too) exhausts the chain and fails the run.
 // (b) A profile on a model that is neither the coordinator's, in the allow-list nor routed is refused at put time.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` built from this branch and `--test-threads=1`.
@@ -30,6 +33,8 @@ const ADMIN: &str = "llmroute-admin";
 const ADMIN_PW: &str = "llmroute-admin-pw-1";
 const PROFILE: &str = "route_openai";
 const ROUTED_MODEL: &str = "fake-openai";
+const DOWN_MODEL: &str = "fake-down";
+const DOWN_PROFILE: &str = "route_down";
 /// Value of `broker-credentials/anthropic-fake-key`, stamped by the broker on every `chat` request (see e2e/tests/turn.rs).
 const FAKE_KEY: &str = "fake-anthropic-key-e2e";
 const BUDGET: Duration = Duration::from_secs(120);
@@ -41,7 +46,7 @@ impl Cleanup {
     fn sweep() {
         for sql in [
             format!("DELETE FROM conversation WHERE channel_instance_id = '{CHANNEL}'"),
-            format!("DELETE FROM agent_profile WHERE name = '{PROFILE}'"),
+            format!("DELETE FROM agent_profile WHERE name IN ('{PROFILE}', '{DOWN_PROFILE}')"),
         ] {
             if let Err(e) = psql_scalar(&sql) {
                 eprintln!("llm_routing cleanup failed ({sql}): {e:#}");
@@ -73,6 +78,7 @@ fn env() -> Result<Env> {
         "tool:kubeclaw/run_agent",
         "tool:http_get",
         "agent:route_openai",
+        "agent:route_down",
     ];
     let extra = [
         "--register-tool",
@@ -225,5 +231,146 @@ fn a_profile_with_an_unrouted_unlisted_model_is_refused_at_put_time() -> Result<
         put_profile(&env.admin, PROFILE, ROUTED_MODEL).is_ok(),
         "twin: the routed model is accepted"
     );
+    Ok(())
+}
+
+/// The fake-llm `/debug/calls` delta of one parent turn that runs `task` on the profile `DOWN_PROFILE`: the reply and the new calls.
+fn run_down_profile(env: &Env, task: &str) -> Result<(String, Vec<Value>)> {
+    let fake_pf = PortForward::start("fake-llm", 8080)?;
+    let before = fake_llm_call_list(fake_pf.local_port)?.len();
+    let text = format!(
+        "CALL_TOOL:kubeclaw/run_agent:{}",
+        json!({"profile": DOWN_PROFILE, "task": task})
+    );
+    let reply = env
+        .adapter
+        .say(NATIVE_USER, &unique("lr-conv"), &text, &unique("lr-key"))?;
+    let delta = fake_llm_call_list(fake_pf.local_port)?
+        .into_iter()
+        .skip(before)
+        .collect();
+    Ok((reply, delta))
+}
+
+/// Calls on `path` whose model is `model`.
+fn calls_of(calls: &[Value], path: &str, model: &str) -> usize {
+    calls_to(calls, path)
+        .iter()
+        .filter(|c| c["model"] == model)
+        .count()
+}
+
+fn usage_rows(model: &str) -> Result<u32> {
+    let sql =
+        format!("SELECT count(*) FROM llm_usage WHERE model = '{model}' AND source = 'agent'");
+    Ok(psql_scalar(&sql)?.parse()?)
+}
+
+/// The status of the most recent run of the profile `DOWN_PROFILE`, once it has left `running`.
+fn down_run_status() -> Result<String> {
+    let sql = format!(
+        "SELECT status FROM agent_run WHERE profile = '{DOWN_PROFILE}' ORDER BY created_at DESC LIMIT 1"
+    );
+    wait_until(
+        "the run on the failing primary to end",
+        BUDGET,
+        Duration::from_millis(500),
+        || {
+            Ok(Some(psql_scalar(&sql)?)
+                .filter(|s| !s.is_empty() && !matches!(s.as_str(), "running" | "pending")))
+        },
+        || format!("{:?}", psql_scalar(&sql)),
+    )
+}
+
+#[test]
+fn a_run_on_a_failing_primary_is_answered_by_the_fallback_and_the_ledger_names_the_served_model(
+) -> Result<()> {
+    let env = env()?;
+    put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
+    let task = r#"CALL_TOOL:http_get:{"path":"/get?m=llm-fallback-7b"}"#;
+    let (reply, delta) = run_down_profile(&env, task)?;
+    ensure!(
+        reply.contains("llm-fallback-7b"),
+        "the run's fetched marker reaches the turn's reply: {reply}"
+    );
+    let chat = calls_of(&delta, "/v1/chat/completions", ROUTED_MODEL);
+    let down = calls_of(&delta, "/v1/messages", DOWN_MODEL);
+    ensure!(
+        chat >= 2,
+        "the run's calls were answered by the fallback: {delta:#?}"
+    );
+    ensure!(
+        down == 4 * chat,
+        "every model call tried the primary for its 4 attempts, then hopped once ({down} primary, {chat} fallback): {delta:#?}"
+    );
+    ensure!(
+        calls_of(&delta, "/v1/chat/completions", DOWN_MODEL) == 0,
+        "no chat call names the primary: {delta:#?}"
+    );
+    for c in calls_to(&delta, "/v1/chat/completions") {
+        ensure!(
+            any_header_value_contains(c, FAKE_KEY),
+            "the broker stamped its credential: {c}"
+        );
+        ensure!(
+            !has_header(c, "x-kubeclaw-delegation") && !any_header_value_contains(c, "eyJ"),
+            "the coordinator's own token never reaches the upstream: {c}"
+        );
+    }
+    let served = wait_until(
+        "the served model's agent rows in the usage ledger",
+        BUDGET,
+        Duration::from_millis(500),
+        || Ok(Some(usage_rows(ROUTED_MODEL)?).filter(|n| *n >= 2)),
+        || format!("{:?}", usage_rows(ROUTED_MODEL)),
+    )?;
+    ensure!(served >= 2, "{served}");
+    ensure!(
+        usage_rows(DOWN_MODEL)? == 0,
+        "the ledger never names the model that did not serve"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_400_from_the_primary_is_final_and_no_fallback_is_tried() -> Result<()> {
+    let env = env()?;
+    put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
+    let served_before = usage_rows(ROUTED_MODEL)?;
+    let (_reply, delta) = run_down_profile(&env, "FAIL_STATUS:400 please")?;
+    ensure!(
+        calls_to(&delta, "/v1/chat/completions").is_empty(),
+        "no hop after a 400: {delta:#?}"
+    );
+    ensure!(
+        calls_of(&delta, "/v1/messages", DOWN_MODEL) == 1,
+        "a 400 is never retried: {delta:#?}"
+    );
+    let status = down_run_status()?;
+    ensure!(status == "failed", "the run failed: {status}");
+    ensure!(
+        usage_rows(ROUTED_MODEL)? == served_before,
+        "the fallback model served nothing"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_exhausted_chain_fails_the_run_after_both_hops() -> Result<()> {
+    let env = env()?;
+    put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
+    // stateless: the fallback target receives the same history, so it fails too
+    let (_reply, delta) = run_down_profile(&env, "FAIL_STATUS:503 please")?;
+    ensure!(
+        calls_of(&delta, "/v1/messages", DOWN_MODEL) == 4,
+        "the primary's four attempts: {delta:#?}"
+    );
+    ensure!(
+        calls_of(&delta, "/v1/chat/completions", ROUTED_MODEL) == 4,
+        "the fallback's four attempts: {delta:#?}"
+    );
+    let status = down_run_status()?;
+    ensure!(status == "failed", "the run failed: {status}");
     Ok(())
 }

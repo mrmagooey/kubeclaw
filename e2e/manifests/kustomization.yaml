@@ -108,6 +108,13 @@ patches:
         value:
           name: KUBECLAW_MODEL_ROUTES
           value: "fake-openai=openai"
+      # docs/specs/2026-12-02-v2-multi-llm.md [7b]: a profile-only primary `fake-down` (fake-llm answers it 503 on every route; it needs no route, it goes
+      # to the default provider) whose fallback is the routed `fake-openai`; no test but e2e/tests/llm_routing.rs names either model as a primary.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_MODEL_FALLBACKS
+          value: "fake-down=fake-openai"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
