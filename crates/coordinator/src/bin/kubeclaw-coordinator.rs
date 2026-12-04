@@ -872,6 +872,16 @@ fn parse_register_capability(spec: &str) -> anyhow::Result<ParsedCapability> {
     })
 }
 
+/// `tool:<name>` for every `--grant-tool`. A malformed name (e.g. an already-prefixed `tool:x`) would be written verbatim into the
+/// shared `unverified-ceiling` row and break every later role put on this database, so it is refused like the admin API does.
+fn tool_grant_resources(names: &[String]) -> anyhow::Result<Vec<String>> {
+    let grants: Vec<String> = names.iter().map(|n| format!("tool:{n}")).collect();
+    if let Some(bad) = grants.iter().find(|g| !kubeclaw_store::rbac::valid_resource_string(g)) {
+        anyhow::bail!("--grant-tool names a tool, not a resource: {bad:?} is not a valid resource string");
+    }
+    Ok(grants)
+}
+
 async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
     let explicit = args
         .verification
@@ -1003,11 +1013,7 @@ async fn run_seed_e2e_fixture(args: SeedFixtureArgs) -> anyhow::Result<()> {
         })
         .collect();
 
-    let mut tool_grants: Vec<String> = args
-        .grant_tool
-        .iter()
-        .map(|tool_name| format!("tool:{tool_name}"))
-        .collect();
+    let mut tool_grants = tool_grant_resources(&args.grant_tool)?;
     // One hop: `invoke` on `credential:<id>` for every credential a
     // GRANTED tool's matching --register-tool declares (M2a spec §5.4's
     // stated equivalence between "who can use the tool" and "who can
