@@ -19,7 +19,6 @@ crates/broker/src/dynamic.rs::handle 217
 crates/broker/src/proxy.rs::proxy_inner 370
 crates/broker/src/websocket.rs::handle_inner 382
 crates/coordinator/src/admin/channel_instance_routes.rs::put_channel_instance_route 202
-crates/coordinator/src/bin/kubeclaw-coordinator.rs::run_seed_e2e_fixture 201
 crates/coordinator/src/channel/inbound_prep.rs::prepare 261
 crates/coordinator/src/channel/mod.rs::handle_connection_body 332
 crates/coordinator/src/channel/mod.rs::handle_inbound_body 469
