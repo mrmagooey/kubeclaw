@@ -662,6 +662,26 @@ async fn a_notice_from_an_ok_result_is_queued_for_the_tasks_conversation_and_the
     );
 }
 
+/// S6-4: the system API channel has no adapter, so a notice for one of its tasks is not queued (as `turn::notice` and the parked-notice
+/// path already skip it); the delivery itself is judged as usual, and an ordinary channel's twin task queues its notice.
+#[tokio::test]
+async fn a_notice_for_a_task_of_the_api_channel_is_not_queued_but_an_ordinary_channels_is() {
+    let w = world().await;
+    kubeclaw_store::registry::ensure_api_channel(&w.pool).await.unwrap();
+    let server = mcp_server_with(reply_with_notice(false, json!("all done"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    let api = kubeclaw_store::registry::API_CHANNEL_INSTANCE;
+    common::grant_both(&w.pool, &w.alice, api, "capability:notifier").await;
+    widen_unverified_ceiling(&w.pool, "capability:notifier").await; // the API channel is unverified
+    grant(&w, "chan").await;
+    finished(&w, api, "ext-api", "done", false).await;
+    finished(&w, "chan", "ext-chan", "done", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(2, 0, 0), "both deliveries succeed");
+    let rows = queued(&w.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, "chan");
+}
+
 #[tokio::test]
 async fn a_failed_task_notifies_too() {
     let w = world().await;

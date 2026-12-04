@@ -238,3 +238,9 @@ crates/store/src/conversation.rs agent_run_api
 crates/coordinator/src/admin/registry_routes.rs agent_run_api
 crates/coordinator/src/admin/channel_instance_routes.rs agent_run_api
 crates/coordinator/src/admin/channel_token_routes.rs agent_run_api
+# SR7 (scenario review S6-5): the run engine, the policy ceiling and the access/key paths the external API rests on.
+crates/coordinator/src/turn/* agent_run_api
+crates/coordinator/src/task/* agent_run_api
+crates/policy/* agent_run_api
+crates/coordinator/src/admin/access.rs agent_run_api
+crates/coordinator/src/admin/api_key_routes.rs agent_run_api

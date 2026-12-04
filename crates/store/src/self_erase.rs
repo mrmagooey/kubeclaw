@@ -76,3 +76,36 @@ pub async fn prune(pool: &PgPool) -> anyhow::Result<u64> {
             .rows_affected(),
     )
 }
+
+/// Users whose self-erase was confirmed (an `authz_audit` row `self-erase confirmed`, via `self`, written before the disable) but
+/// never finished: still `disabled` and `erased_at IS NULL`. The coordinator re-runs the (idempotent) erase for them at startup.
+/// A user an operator re-enabled and disabled again later is not matched: the disable of the confirmed erase happens within seconds
+/// of the marker, so `status_changed_at` must be within ten minutes of it. Humans only, oldest first, at most `limit`.
+pub async fn unfinished(pool: &PgPool, limit: i64) -> anyhow::Result<Vec<Uuid>> {
+    unfinished_where(pool, None, limit).await
+}
+
+/// [`unfinished`] for one user: whether the resume must still erase them (marker, still disabled, not erased), asked again right before
+/// the erase so a user re-enabled since the listing is skipped.
+pub async fn is_unfinished(pool: &PgPool, user: Uuid) -> anyhow::Result<bool> {
+    Ok(!unfinished_where(pool, Some(user), 1).await?.is_empty())
+}
+
+async fn unfinished_where(
+    pool: &PgPool,
+    only: Option<Uuid>,
+    limit: i64,
+) -> anyhow::Result<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        r#"SELECT u.id FROM "user" u
+           JOIN LATERAL (SELECT max(a.created_at) AS at FROM authz_audit a
+                          WHERE a.principal = u.id AND a.via = 'self' AND a.reason = 'self-erase confirmed') m ON m.at IS NOT NULL
+           WHERE u.status = 'disabled' AND u.erased_at IS NULL AND u.kind = 'human' AND ($2::uuid IS NULL OR u.id = $2)
+             AND u.status_changed_at >= m.at AND u.status_changed_at <= m.at + interval '10 minutes'
+           ORDER BY m.at, u.id LIMIT $1"#,
+    )
+    .bind(limit)
+    .bind(only)
+    .fetch_all(pool)
+    .await?)
+}

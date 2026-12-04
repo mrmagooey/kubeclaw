@@ -947,6 +947,15 @@ async fn conversation_erase_scrubs_approval_and_run_and_turn_keyed_rationale_and
     approval("turn-doomed", "doomed", Some("asked about user")).await;
     approval("turn-doomed-2", "doomed", None).await;
     approval("turn-other", "other", Some("other conv")).await;
+    // A pending, non-parked request of the conversation is a live request: it keeps its real ref.
+    sqlx::query(
+        "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, state, expires_at) \
+         VALUES (gen_random_uuid(), $1, 'turn-pending', 'c1', 'doomed', 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'pending', now() + interval '1 hour')",
+    )
+    .bind(user)
+    .execute(&pool)
+    .await
+    .unwrap();
     let kept = |sql: &'static str| {
         let pool = pool.clone();
         async move { count(&pool, sql).await }
@@ -954,6 +963,13 @@ async fn conversation_erase_scrubs_approval_and_run_and_turn_keyed_rationale_and
 
     let c = erase(&pool, "c1", "doomed").await.unwrap().expect("erased");
     assert_eq!(c.rationale_scrubbed, 3, "one approval row, the run-keyed and the approval-turn-keyed audit rows");
+    assert_eq!(
+        kept("SELECT count(*) FROM approval_request WHERE conversation_ref LIKE 'erased:%' AND state <> 'pending' AND channel_instance = 'c1'").await,
+        2,
+        "the decided rows of the erased conversation carry the placeholder, not the person's ref"
+    );
+    assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND state <> 'pending'").await, 0);
+    assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND state = 'pending'").await, 1);
     assert_eq!(kept("SELECT count(*) FROM approval_request WHERE conversation_ref = 'doomed' AND rationale IS NOT NULL").await, 0);
     assert_eq!(kept("SELECT count(*) FROM authz_audit WHERE resource IN ('run:doomed', 'approval:doomed') AND rationale IS NOT NULL").await, 0);
     assert_eq!(

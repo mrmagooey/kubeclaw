@@ -401,6 +401,85 @@ impl EraseJob {
     }
 }
 
+/// How many unfinished self-erases one startup pass resumes, and how long each may run.
+pub const RESUME_MAX_USERS: i64 = 50;
+pub const RESUME_PER_USER: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// The startup pass (PROJECT-STATE risk 425): finishes every self-erase that was confirmed (`self-erase confirmed` audit row) but
+/// interrupted, for example by a restart between the reply and the end of the erase. The erase is idempotent. Bounded to
+/// [`RESUME_MAX_USERS`] users, [`RESUME_PER_USER`] each, run once after startup recovery; a failure is an ERROR log, an audit row
+/// `self-erase failed` and `kubeclaw_self_erase_total{outcome="failed"}`, and the next restart tries again. Returns the number erased.
+/// Each user is re-validated right before the erase (`erase_principal` also refuses a user who is not `disabled` before any destructive
+/// step), and `stop` (the shutdown signal) ends the pass between users. The caller (`server::serve`) starts it only after `open_database`
+/// took the singleton lock, which the watchdog loop holds for the process's life and exits the process on losing, so no other coordinator
+/// runs this pass or serves concurrently.
+pub async fn resume_interrupted(
+    deps: &TurnDeps,
+    writer: Arc<dyn SecretWriter>,
+    stop: &(dyn Fn() -> bool + Sync),
+) -> usize {
+    let users = match kubeclaw_store::self_erase::unfinished(&deps.pool, RESUME_MAX_USERS).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!(error = %e, "self-erase resume: listing unfinished erases failed; retried at the next start");
+            return 0;
+        }
+    };
+    let edeps = EraseDeps {
+        pool: deps.pool.clone(),
+        turns: deps.turn_control.clone(),
+        jobs: Some(deps.jobs.clone()),
+        secret_writer: writer,
+        busy_wait: crate::channel::delete::DEFAULT_BUSY_WAIT,
+        request_conversation: None,
+    };
+    let mut done = 0;
+    for user in users {
+        if stop() {
+            tracing::info!("self-erase resume: stopping on shutdown; the next start continues");
+            break;
+        }
+        // Asked again right before the erase: an operator may have re-enabled the user since the listing (a re-enabled user keeps their data).
+        match kubeclaw_store::self_erase::is_unfinished(&deps.pool, user).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(principal = %user, "self-erase resume: the user is no longer disabled, already erased or has no marker; skipped");
+                continue;
+            }
+            Err(e) => {
+                tracing::error!(principal = %user, error = %e, "self-erase resume: re-checking the user failed; skipped until the next start");
+                continue;
+            }
+        }
+        tracing::warn!(principal = %user, "self-erase resume: finishing an erase interrupted before it completed");
+        let run = tokio::time::timeout(
+            RESUME_PER_USER,
+            AssertUnwindSafe(erase_principal(
+                &edeps,
+                PrincipalId(user),
+                EraseActor::SelfErase(PrincipalId(user)),
+            ))
+            .catch_unwind(),
+        )
+        .await;
+        let failure = match run {
+            Ok(Ok(Ok(r))) => {
+                count("erased");
+                done += 1;
+                tracing::info!(principal = %user, conversations_erased = r.conversations_erased, "self-erase resumed and completed");
+                continue;
+            }
+            Ok(Ok(Err(e))) => e.to_string(),
+            Ok(Err(panic)) => format!("panic: {}", crate::panic_message(&*panic)),
+            Err(_) => "timed out".to_string(),
+        };
+        count("failed");
+        audit(&deps.pool, user, "deny", FAILED_REASON).await;
+        tracing::error!(principal = %user, error = %failure, "self-erase resume failed; the account stays disabled and part-erased until an operator runs `user erase` or the next start retries");
+    }
+    done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

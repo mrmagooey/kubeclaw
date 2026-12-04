@@ -1,0 +1,16 @@
+# Reference path-filtering proxy that lets a client OUTSIDE the cluster reach the external agent-run API (docs/INSTALL.md, "The agent runs
+# API", "Reaching it"). A TEMPLATE, not part of any base or overlay: `kubectl apply -k deploy/reference/agent-run-api-proxy -n kubeclaw`.
+#
+# The proxy forwards ONLY `/v1/agent-runs*` and `/v1/approvals*` to the coordinator's admin listener (coordinator:9002) and answers 404 to
+# everything else, notably `/admin/*` and `/authenticate`. It carries `kubeclaw.io/admin-client: "true"`, the label the coordinator's
+# ingress policy admits to 9002. Put your own TLS-terminating ingress or load balancer in front of the Service; before applying, edit
+# INGRESS_CONTROLLER_NS in networkpolicy.yaml. If the coordinator's listeners serve TLS (`KUBECLAW_LISTENER_TLS_*`), change the two
+# `proxy_pass` lines of nginx.conf to https and add `proxy_ssl_trusted_certificate`.
+resources:
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml
+configMapGenerator:
+  - name: agent-run-api-proxy-nginx
+    files:
+      - nginx.conf

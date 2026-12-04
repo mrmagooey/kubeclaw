@@ -1879,42 +1879,131 @@ async fn auth_matrix_session_keys_no_credential_and_a_disabled_api() {
 }
 
 #[tokio::test]
-async fn a_disabled_api_is_a_404_after_authentication_on_every_route() {
+async fn a_disabled_api_refuses_only_the_start_and_owners_can_still_manage_stranded_runs() {
     let _s = SERIAL.lock().await;
     let w = world_full(vec![], FULL, false, true, |s| s).await;
     let id = Uuid::new_v4();
-    let routes = [
+    // Authentication first: no credential is a 401 on every route, whatever the gate says.
+    for (method, path) in [
         (Method::POST, "/v1/agent-runs".to_string()),
-        (Method::GET, "/v1/agent-runs?bogus=1".to_string()),
-        (Method::GET, format!("/v1/agent-runs/{id}?wait=99")),
-        (Method::GET, "/v1/agent-runs/not-a-uuid".to_string()),
+        (Method::GET, "/v1/agent-runs".to_string()),
+        (Method::GET, format!("/v1/agent-runs/{id}")),
         (Method::POST, format!("/v1/agent-runs/{id}/cancel")),
         (Method::DELETE, format!("/v1/agent-runs/{id}")),
-    ];
-    for (method, path) in routes {
-        // Authentication first: no credential is a 401, whatever the gate says.
-        let anon = send(&w, None, method.clone(), &path, None, &[]).await;
-        assert_eq!(anon.status, 401, "{method} {path}");
-        // Then the gate, before any validation (a bad id, query, key or body does not beat it).
-        let r = send(
+    ] {
+        assert_eq!(
+            send(&w, None, method.clone(), &path, None, &[])
+                .await
+                .status,
+            401,
+            "{method} {path}"
+        );
+    }
+    // The start is the 404, before any validation (a bad key or body does not beat it).
+    let r = send(
+        &w,
+        Some(&w.ann_token),
+        Method::POST,
+        "/v1/agent-runs",
+        Some(json!("not an object")),
+        &[("Idempotency-Key", "bad key")],
+    )
+    .await;
+    assert_eq!(
+        (r.status, r.code()),
+        (404, Some("agent_run_api_disabled")),
+        "{}",
+        r.body
+    );
+    assert_eq!(r.body["message"], "the agent runs API is disabled");
+    assert_eq!(r.headers["cache-control"], "no-store");
+    // Every other route answers as if the API were on: a list, and the ordinary 404 / 400 of an unknown or malformed id.
+    assert_eq!(
+        send(
             &w,
             Some(&w.ann_token),
-            method.clone(),
-            &path,
-            Some(json!("not an object")),
-            &[("Idempotency-Key", "bad key")],
+            Method::GET,
+            "/v1/agent-runs",
+            None,
+            &[]
         )
-        .await;
-        assert_eq!(
-            (r.status, r.code()),
-            (404, Some("agent_run_api_disabled")),
-            "{method} {path}: {}",
-            r.body
-        );
-        assert_eq!(r.body["message"], "the agent runs API is disabled");
-        assert_eq!(r.headers["cache-control"], "no-store");
+        .await
+        .status,
+        200
+    );
+    for (method, path, status) in [
+        (Method::GET, format!("/v1/agent-runs/{id}"), 404),
+        (Method::POST, format!("/v1/agent-runs/{id}/cancel"), 404),
+        (Method::DELETE, format!("/v1/agent-runs/{id}"), 404),
+        (Method::GET, "/v1/agent-runs/not-a-uuid".to_string(), 400),
+    ] {
+        let r = send(&w, Some(&w.ann_token), method.clone(), &path, None, &[]).await;
+        assert_eq!(r.status, status, "{method} {path}: {}", r.body);
+        assert_ne!(r.code(), Some("agent_run_api_disabled"), "{method} {path}");
     }
     assert_eq!(count(&w.pool, "SELECT count(*) FROM task").await, 0);
+}
+
+/// A run started while the API was on is still readable, cancellable and deletable by its owner after the operator turns the flag off.
+#[tokio::test]
+async fn a_run_started_while_enabled_can_be_cancelled_and_deleted_after_the_flag_is_turned_off() {
+    let _s = SERIAL.lock().await;
+    let mut w = world(vec![]).await;
+    let started = post_start(&w, &w.ann_token, start_body("stranded"), None).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    let run_id = started.body["id"].as_str().expect("run id").to_string();
+    // The operator restarts with the flag off: a second admin listener over the same database, the flag false.
+    let off = spawn_admin_server_tuned(w.pool.clone(), w.deps.turn_control.clone(), |s| {
+        s.with_agent_run_api_enabled(false)
+    })
+    .await;
+    w.addr = off;
+    w.ann_token = http_login(off, "ann", PASSWORD).await;
+    let refused = post_start(&w, &w.ann_token, start_body("again"), None).await;
+    assert_eq!(
+        (refused.status, refused.code()),
+        (404, Some("agent_run_api_disabled"))
+    );
+    let got = send(
+        &w,
+        Some(&w.ann_token),
+        Method::GET,
+        &format!("/v1/agent-runs/{run_id}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(got.status, 200, "{}", got.body);
+    let cancelled = send(
+        &w,
+        Some(&w.ann_token),
+        Method::POST,
+        &format!("/v1/agent-runs/{run_id}/cancel"),
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        matches!(cancelled.status, 200 | 202),
+        "{}: {}",
+        cancelled.status,
+        cancelled.body
+    );
+    let deleted = send(
+        &w,
+        Some(&w.ann_token),
+        Method::DELETE,
+        &format!("/v1/agent-runs/{run_id}"),
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        matches!(deleted.status, 204 | 409),
+        "{}: {}",
+        deleted.status,
+        deleted.body
+    );
 }
 
 // ------------------------------------------------------------------------------------------------ errors in order

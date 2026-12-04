@@ -131,6 +131,18 @@ pub async fn erase_principal(
     let target_uuid = target.0;
     let actor_id = actor.principal();
 
+    // Before any destructive pre-step (cancelling turns, erasing conversations): the account must still be disabled. The store re-checks under
+    // the row lock for the final transaction, but by then the conversations would be gone; a user re-enabled since the caller decided to
+    // erase (the startup resume of a self-erase, an operator racing an admin erase) must keep their data.
+    if let Some(status) = kubeclaw_store::rbac::user_status_by_id(pool, target_uuid)
+        .await
+        .map_err(internal)?
+    {
+        if status != "disabled" {
+            return Err(EraseError::NotDisabled);
+        }
+    }
+
     // Stop in-flight work: running and queued turns on every slot; running tasks through the task-cancel path
     // (the row flip; the background-Job reaper then deletes the Kubernetes Job of every cancelled job row).
     let by = actor.canceller();

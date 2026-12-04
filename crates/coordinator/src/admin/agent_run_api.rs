@@ -3,8 +3,9 @@
 //!
 //! - `POST /v1/agent-runs`, `GET /v1/agent-runs`, `GET /v1/agent-runs/:id[?wait=0..25]`, `POST /v1/agent-runs/:id/cancel`,
 //!   `DELETE /v1/agent-runs/:id`.
-//! - Access is `Authenticated` with the rules enforced here: the anonymous principal is refused (401), a disabled API answers
-//!   `404 agent_run_api_disabled` AFTER authentication, and every read, cancel and delete is filtered to `kubeclaw-api` runs of the caller
+//! - Access is `Authenticated` with the rules enforced here: the anonymous principal is refused (401), a disabled API (`KUBECLAW_AGENT_RUN_API=false`)
+//!   answers a START with `404 agent_run_api_disabled` AFTER authentication while get, list, cancel and delete keep working (owners must be
+//!   able to stop runs the switch stranded), and every read, cancel and delete is filtered to `kubeclaw-api` runs of the caller
 //!   (a foreign id, a chat-started run and a run of another channel are one 404). Only a start needs a grant (`invoke api:agent_runs`), and
 //!   that check lives in the starter (`turn::agent::api`).
 //! - Every response carries `Cache-Control: no-store`.
@@ -161,9 +162,15 @@ fn not_found(id: Uuid) -> AdminError {
     AdminError::not_found(format!("no agent run {id}"))
 }
 
-/// The caller: authenticated (the middleware did that), not the anonymous principal (401), and the API enabled (404 after authentication).
-fn caller(state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
-    let principal = refuse_anonymous(authed.principal)?;
+/// The caller: authenticated (the middleware did that) and not the anonymous principal (401). The enabled flag is NOT checked here: with
+/// `KUBECLAW_AGENT_RUN_API=false` only a start is refused, so owners can still read, cancel and delete the runs the switch stranded.
+fn caller(_state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
+    refuse_anonymous(authed.principal)
+}
+
+/// The caller of a start: [`caller`] plus the enabled flag (404 `agent_run_api_disabled` after authentication).
+fn start_caller(state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
+    let principal = caller(state, authed)?;
     if !state.agent_run_api_enabled {
         return Err(AdminError::new(
             StatusCode::NOT_FOUND,
@@ -386,7 +393,7 @@ async fn start(
     headers: &HeaderMap,
     body: &[u8],
 ) -> Result<Response, AdminError> {
-    let principal = caller(state, authed)?;
+    let principal = start_caller(state, authed)?;
     // Past the gate every refusal is counted; a 400 here is `invalid`.
     let invalid = |e: AdminError| {
         run_metrics::record_api("invalid");
@@ -424,6 +431,15 @@ async fn start(
         ApiStartOutcome::Replayed(run) => {
             Ok(json_response(StatusCode::OK, run_view(state, &run).await?))
         }
+        // A busy gate is a 503 the client retries after a short wait.
+        ApiStartOutcome::Refused(ApiRefusal::StartBusy) => {
+            let mut response = refusal_error(&ApiRefusal::StartBusy).into_response();
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(crate::turn::agent::api::START_BUSY_RETRY_AFTER_SECS),
+            );
+            Ok(response)
+        }
         ApiStartOutcome::Refused(refusal) => Err(refusal_error(&refusal)),
         ApiStartOutcome::Internal => Err(AdminError::internal()),
     }
@@ -436,6 +452,10 @@ fn refusal_error(refusal: &ApiRefusal) -> AdminError {
         ApiRefusal::RequestInProgress => {
             AdminError::conflict("request_in_progress", IN_PROGRESS_TEXT)
         }
+        ApiRefusal::StartInProgress => AdminError::conflict(
+            "request_in_progress",
+            crate::turn::agent::api::START_IN_PROGRESS_TEXT,
+        ),
         other => AdminError::new(
             StatusCode::from_u16(other.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             other.code(),

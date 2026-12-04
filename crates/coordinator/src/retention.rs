@@ -296,6 +296,14 @@ async fn run_class(
                 }
                 let r = store::prune_agent_runs_batch(pool, days(s.agent_run_days), batch, cursor).await?;
                 p.record(class, r.deleted);
+                if r.conversations_deleted > 0 {
+                    // The API runs' own `run:<id>` conversations went with their runs; their warm sandbox and volume rows are marked for the sweeps.
+                    DELETED.add(&[CONVERSATION_CLASS], r.conversations_deleted);
+                    tracing::info!(
+                        conversations_deleted = r.conversations_deleted, warm_stopped = r.warm_stopped, volumes_erasing = r.volumes_erasing,
+                        "agent run retention deleted the conversations of pruned API runs"
+                    );
+                }
                 if runs_done(&r.next) {
                     break;
                 }
@@ -367,7 +375,7 @@ pub struct ConversationReport {
     pub erased: u64,
     /// Skipped: a turn is running or queued on the conversation (the step never cancels).
     pub busy: u64,
-    /// Skipped: a pending approval, a running task or a non-terminal agent run.
+    /// Skipped: a pending approval, a running task, a non-terminal agent run or a live schedule.
     pub open_work: u64,
     /// Skipped: the erase found it held or active again once locked.
     pub changed: u64,

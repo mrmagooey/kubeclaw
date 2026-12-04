@@ -1016,11 +1016,13 @@ fn api_start_lock_key(principal: Uuid) -> String {
 /// A session advisory lock on one principal's API starts, held on a dedicated pooled connection (a transaction lock cannot span the
 /// separate statements of a start). Release it with [`ApiStartLock::unlock`]; dropped without that, the connection is detached from
 /// the pool and closed, which makes the server release the lock (a lock must never go back into the pool with its connection). It also
-/// holds one permit of the process-wide gate that caps how many starts pin a connection at once.
+/// holds the principal's in-process turn (so a same-user start waits before it takes anything scarce) and one permit of the
+/// process-wide gate that caps how many starts pin a connection at once.
 pub struct ApiStartLock {
     conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
     key: String,
     _permit: tokio::sync::OwnedSemaphorePermit,
+    _turn: PrincipalTurn,
 }
 
 /// The number of concurrent start-lock holders for a pool of `max_connections`: a quarter of it (at least 1), so the holders, which each
@@ -1029,32 +1031,104 @@ pub fn api_start_gate_permits(max_connections: u32) -> usize {
     usize::try_from((max_connections / 4).max(1)).unwrap_or(1)
 }
 
-/// Takes the principal's API start lock within `wait` in total: first a permit of `gate` (bounding the connections holders pin), then
-/// `pg_try_advisory_lock` polled until the deadline. Every step (permit, connection, query) is bounded by what is left of `wait`.
-/// `None` when the time ran out at any of them. A waiter returns its connection to the pool between polls.
+type PrincipalMutexes = std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
+/// The process-wide start gate: a semaphore of [`api_start_gate_permits`] permits plus one in-process async mutex per principal. The
+/// mutex is taken BEFORE the permit, so a waiter of a user who already has a start in flight holds nothing scarce and cannot starve other
+/// users of permits. The map holds weak references and an entry is removed when the last holder or waiter of its principal is gone.
+#[derive(Clone)]
+pub struct ApiStartGate {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    principals: std::sync::Arc<PrincipalMutexes>,
+}
+
+impl ApiStartGate {
+    pub fn new(permits: usize) -> Self {
+        ApiStartGate { permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)), principals: Default::default() }
+    }
+
+    /// The number of map entries, dead ones included (tests assert it returns to zero once no start holds or waits).
+    pub fn map_len(&self) -> usize {
+        self.principals.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn mutex_of(&self, principal: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = map.get(&principal).and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        let fresh = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(principal, std::sync::Arc::downgrade(&fresh));
+        fresh
+    }
+}
+
+/// One principal's turn at the in-process mutex (held or being waited for). Dropping it releases the mutex and removes the principal's
+/// map entry when no other holder or waiter is left.
+struct PrincipalTurn {
+    gate: ApiStartGate,
+    principal: Uuid,
+    mutex: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for PrincipalTurn {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        drop(self.mutex.take());
+        let mut map = self.gate.principals.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.principal).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.principal);
+        }
+    }
+}
+
+/// Why [`lock_api_start`] gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartLockTimeout {
+    /// Another start of the SAME principal still held its turn or its advisory lock when the budget ran out (409 `request_in_progress`).
+    SamePrincipal,
+    /// The principal had its turn but no gate permit (or no pool connection) came free in time: other users' starts hold them (503 `start_busy`).
+    Busy,
+}
+
+/// Takes the principal's API start lock within `wait` in total, in this order: (1) the principal's in-process mutex, so a same-user
+/// waiter never holds a gate permit; (2) a permit of the gate (bounding the connections holders pin); (3) a pool connection and
+/// `pg_try_advisory_lock`, polled until the deadline (the lock is also what excludes another process). The permit, the mutex and the
+/// connection acquisition are bounded by what is left of `wait`; the try-lock query itself is a non-blocking statement and is not.
+/// The `Err` side says which kind of wait ran out. A waiter returns its connection to the pool between polls.
 pub async fn lock_api_start(
     pool: &PgPool,
-    gate: &std::sync::Arc<tokio::sync::Semaphore>,
+    gate: &ApiStartGate,
     principal: Uuid,
     wait: Duration,
-) -> anyhow::Result<Option<ApiStartLock>> {
+) -> anyhow::Result<Result<ApiStartLock, StartLockTimeout>> {
     let key = api_start_lock_key(principal);
     let deadline = tokio::time::Instant::now() + wait;
-    let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, gate.clone().acquire_owned()).await else {
-        return Ok(None);
+    let mut turn = PrincipalTurn { gate: gate.clone(), principal, mutex: Some(gate.mutex_of(principal)), guard: None };
+    let waiting_on = turn.mutex.clone().unwrap_or_default();
+    let Ok(guard) = tokio::time::timeout_at(deadline, waiting_on.lock_owned()).await else {
+        return Ok(Err(StartLockTimeout::SamePrincipal));
     };
+    turn.guard = Some(guard);
+    let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, gate.permits.clone().acquire_owned()).await else {
+        return Ok(Err(StartLockTimeout::Busy));
+    };
+    // Once the try-lock has answered "held", running out of time is the same principal's doing (another start holds the lock).
+    let mut contended = false;
     loop {
         let Ok(conn) = tokio::time::timeout_at(deadline, pool.acquire()).await else {
-            return Ok(None);
+            return Ok(Err(if contended { StartLockTimeout::SamePrincipal } else { StartLockTimeout::Busy }));
         };
         let mut conn = conn?;
         let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))").bind(&key).fetch_one(&mut *conn).await?;
         if got {
-            return Ok(Some(ApiStartLock { conn: Some(conn), key, _permit: permit }));
+            return Ok(Ok(ApiStartLock { conn: Some(conn), key, _permit: permit, _turn: turn }));
         }
         drop(conn);
+        contended = true;
         if tokio::time::Instant::now() >= deadline {
-            return Ok(None);
+            return Ok(Err(StartLockTimeout::SamePrincipal));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }

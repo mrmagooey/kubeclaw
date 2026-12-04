@@ -644,7 +644,7 @@ async fn ensure_api_channel_leaves_operator_rows_alone() {
 async fn the_api_start_lock_is_per_principal_bounded_and_released_by_unlock_or_drop() {
     let w = world().await;
     let wait = Duration::from_millis(150);
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
+    let gate = agent_run::ApiStartGate::new(4);
     let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, wait)
         .await
         .unwrap()
@@ -654,7 +654,7 @@ async fn the_api_start_lock_is_per_principal_bounded_and_released_by_unlock_or_d
     assert!(agent_run::lock_api_start(&w.pool, &gate, w.alice, wait)
         .await
         .unwrap()
-        .is_none());
+        .is_err());
     assert!(began.elapsed() >= wait);
     let bobs = agent_run::lock_api_start(&w.pool, &gate, w.bob, wait)
         .await
@@ -686,7 +686,7 @@ async fn the_api_start_lock_is_per_principal_bounded_and_released_by_unlock_or_d
         agent_run::lock_api_start(&pool, &gate2, alice, Duration::from_secs(10))
             .await
             .unwrap()
-            .is_some()
+            .is_ok()
     });
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!waiter.is_finished());
@@ -841,7 +841,7 @@ async fn the_start_gate_bounds_holders_and_the_wait_covers_the_permit() {
         ),
         (1, 2, 10)
     );
-    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+    let gate = agent_run::ApiStartGate::new(1);
     let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(1))
         .await
         .unwrap()
@@ -852,7 +852,7 @@ async fn the_start_gate_bounds_holders_and_the_wait_covers_the_permit() {
         agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(200))
             .await
             .unwrap()
-            .is_none()
+            .is_err()
     );
     assert!(began.elapsed() < Duration::from_secs(2));
     held.unlock().await;
@@ -860,9 +860,114 @@ async fn the_start_gate_bounds_holders_and_the_wait_covers_the_permit() {
         agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(200))
             .await
             .unwrap()
-            .is_some(),
+            .is_ok(),
         "the permit came back"
     );
+}
+
+/// S6-1: a same-user waiter holds no permit, the timeout kind says whose fault it was, and the per-principal map empties again.
+#[tokio::test]
+async fn a_same_user_waiter_holds_no_permit_and_the_principal_map_empties() {
+    use agent_run::StartLockTimeout::{Busy, SamePrincipal};
+    let w = world().await;
+    let gate = agent_run::ApiStartGate::new(2);
+    let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    // Three more starts of alice queue on her turn; none holds a permit.
+    let waiters: Vec<_> = (0..3)
+        .map(|_| {
+            let (pool, gate, alice) = (w.pool.clone(), gate.clone(), w.alice);
+            tokio::spawn(async move {
+                agent_run::lock_api_start(&pool, &gate, alice, Duration::from_millis(600))
+                    .await
+                    .unwrap()
+                    .err()
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let bobs = agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(300))
+        .await
+        .unwrap();
+    assert!(
+        bobs.is_ok(),
+        "bob finds the second permit free although alice has three waiters"
+    );
+    bobs.ok().unwrap().unlock().await;
+    for t in waiters {
+        assert_eq!(
+            t.await.unwrap(),
+            Some(SamePrincipal),
+            "a same-user wait that runs out is the same-principal timeout"
+        );
+    }
+    held.unlock().await;
+    // Both permits taken by other principals: a third principal's timeout is Busy, not same-principal.
+    let a = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let b = agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    let carol = uuid::Uuid::new_v4();
+    assert_eq!(
+        agent_run::lock_api_start(&w.pool, &gate, carol, Duration::from_millis(200))
+            .await
+            .unwrap()
+            .err(),
+        Some(Busy)
+    );
+    a.unlock().await;
+    b.unlock().await;
+    assert_eq!(
+        gate.map_len(),
+        0,
+        "no principal entry outlives its last holder or waiter"
+    );
+}
+
+/// A start cancelled (its future dropped) while it waits on the per-principal mutex, or on the permit, leaves the gate idle: the permit
+/// count is back to full and no principal entry stays in the map.
+#[tokio::test]
+async fn a_start_cancelled_while_waiting_leaves_the_permits_and_the_principal_map_idle() {
+    let w = world().await;
+    let gate = agent_run::ApiStartGate::new(1);
+    let held = agent_run::lock_api_start(&w.pool, &gate, w.alice, Duration::from_secs(1))
+        .await
+        .unwrap()
+        .unwrap();
+    // (a) cancelled on alice's own mutex, and (b) cancelled on the permit (bob has his own mutex but the one permit is alice's).
+    let waiter = |principal: uuid::Uuid| {
+        let (pool, gate) = (w.pool.clone(), gate.clone());
+        tokio::spawn(async move {
+            agent_run::lock_api_start(&pool, &gate, principal, Duration::from_secs(30)).await
+        })
+    };
+    let (on_mutex, on_permit) = (waiter(w.alice), waiter(w.bob));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        gate.map_len(),
+        2,
+        "alice (holder and waiter share one entry) and bob (waiting for the permit)"
+    );
+    on_mutex.abort();
+    on_permit.abort();
+    let _ = on_mutex.await;
+    let _ = on_permit.await;
+    assert_eq!(gate.map_len(), 1, "only the holder's entry is left");
+    held.unlock().await;
+    assert_eq!(gate.map_len(), 0);
+    // The single permit is back: a fresh start gets it at once.
+    let again = agent_run::lock_api_start(&w.pool, &gate, w.bob, Duration::from_millis(500))
+        .await
+        .unwrap();
+    assert!(again.is_ok(), "no permit leaked by the cancelled waiters");
+    again.ok().unwrap().unlock().await;
+    assert_eq!(gate.map_len(), 0);
 }
 
 #[tokio::test]

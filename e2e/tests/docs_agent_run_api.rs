@@ -29,7 +29,7 @@ fn install_has_the_agent_runs_api_section_with_the_two_operator_steps() {
         &[
             // Enabling.
             "**Enable it.** Set `KUBECLAW_AGENT_RUN_API=true` on the coordinator",
-            "the routes answer `404 agent_run_api_disabled`",
+            "only a START (`POST /v1/agent-runs`) answers `404 agent_run_api_disabled`",
             "the system channel instance `kubeclaw-api`",
             "no adapter can attach to `kubeclaw-api`",
             // The two operator steps and their commands.

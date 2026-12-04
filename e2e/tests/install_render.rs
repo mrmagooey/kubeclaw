@@ -3632,3 +3632,93 @@ fn quickstart_channel_follows_the_install_network_configmap() {
         "10.96.0.53"
     );
 }
+
+/// S6-2: the reference proxy for an outside client forwards only the two API prefixes to the coordinator's admin port and answers 404 to
+/// everything else (notably `/admin/*` and `/authenticate`), carries the admin-client label, and pins its image tag.
+#[test]
+fn the_agent_run_api_reference_proxy_forwards_only_its_two_prefixes_and_is_an_admin_client() {
+    let docs = yaml_docs(&kustomize("deploy/reference/agent-run-api-proxy"));
+    let deployment = find(&docs, "Deployment", "agent-run-api-proxy");
+    let tmpl = &deployment["spec"]["template"];
+    assert_eq!(
+        str_at(tmpl, &["metadata", "labels", "kubeclaw.io/admin-client"]),
+        "true",
+        "the label the coordinator's 9002 ingress rule admits"
+    );
+    assert!(
+        tmpl["metadata"]["labels"]
+            .get("kubeclaw.io/workload")
+            .is_none(),
+        "not a tier workload pod"
+    );
+    let image = str_at(tmpl, &["spec", "containers", "0", "image"]);
+    assert!(
+        image.starts_with("nginx:1.27") && !image.ends_with(":latest"),
+        "{image}"
+    );
+    assert_eq!(
+        find(&docs, "Service", "agent-run-api-proxy")["spec"]["ports"][0]["targetPort"],
+        8080
+    );
+    let np = find(&docs, "NetworkPolicy", "agent-run-api-proxy");
+    assert_eq!(np["spec"]["ingress"][0]["ports"][0]["port"], 8080);
+    assert_eq!(
+        np["spec"]["egress"][0]["ports"][0]["port"], 9002,
+        "egress to the coordinator's admin port only"
+    );
+
+    // The nginx config: every `proxy_pass` sits in a location of exactly the two prefixes; the default location is a 404.
+    let cm = docs
+        .iter()
+        .find(|d| {
+            d["kind"] == "ConfigMap"
+                && str_at(d, &["metadata", "name"]).starts_with("agent-run-api-proxy-nginx")
+        })
+        .expect("the nginx ConfigMap");
+    let conf = str_at(cm, &["data", "nginx.conf"]);
+    let mut forwarded: Vec<String> = vec![];
+    let mut current = String::new();
+    let mut default_denies = false;
+    let mut in_default = false;
+    for line in conf.lines().map(str::trim) {
+        if let Some(rest) = line.strip_prefix("location ") {
+            current = rest.trim_end_matches('{').trim().to_string();
+            in_default = current == "/";
+        }
+        if line.starts_with("proxy_pass") {
+            assert!(
+                line.starts_with("proxy_pass http://coordinator:9002;"),
+                "{line}"
+            );
+            forwarded.push(current.clone());
+        }
+        if in_default && line == "return 404;" {
+            default_denies = true;
+        }
+    }
+    assert_eq!(
+        forwarded,
+        [
+            "= /v1/agent-runs",
+            "^~ /v1/agent-runs/",
+            "= /v1/approvals",
+            "^~ /v1/approvals/"
+        ],
+        "exact and slash-prefix locations only, so /v1/agent-runsX is a 404: {conf}"
+    );
+    assert!(
+        default_denies,
+        "the `location /` block must be a default deny:\n{conf}"
+    );
+    for denied in ["/admin", "/authenticate"] {
+        assert!(
+            !conf.contains(&format!("location ^~ {denied}"))
+                && !conf.contains(&format!("location {denied}")),
+            "{denied} must not be routed"
+        );
+    }
+    assert!(
+        conf.contains("%2e") && conf.contains("return 404;"),
+        "encoded and dot-segment paths are refused"
+    );
+}
