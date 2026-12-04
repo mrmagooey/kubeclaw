@@ -24,6 +24,10 @@
 //                                    each between two messages of one conversation.
 //   4. faults_do_not_poison_...      a 429, a failing model call, a failing tool, a cancelled turn and a coordinator restart, with the
 //                                    conversation checked after each.
+//   5. a_voice_conversation_...      a voice note is transcribed (speech-to-text through the broker), a tool runs, the answer is
+//                                    spoken (text-to-speech) and delivered as an attachment, all in one thread.
+//   6. a_capability_works_in_the_... a capability reports a background task from a tool call, then acts for the user on its own
+//                                    (delegated LLM call, progress note, completion) while the user keeps chatting.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` (or cluster-refresh.sh) with the images built from this branch, and must run
 // with `--test-threads=1`. Nothing here needs a host fixture, so the file runs on any shard.
@@ -103,6 +107,10 @@ struct Cast {
     schedules: bool,
     /// The adapter declares `tool_events`, so a `done` event carries `tool_failures`.
     tool_events: bool,
+    /// Grant `kubeclaw/read_attachment` and `kubeclaw/speak`.
+    voice: bool,
+    /// `capability-echo` may report background tasks and call the LLM for them; grant `kubeclaw/list_tasks` and `llm:chat`.
+    tasks: bool,
 }
 
 /// The adapter half of a stage: it is rebuilt after a coordinator restart (its port-forwards die with the old Pod).
@@ -137,6 +145,8 @@ struct Stage {
     user: &'static str,
     line: Line,
     admin: AdminSession,
+    /// The channel instance's credential (the adapter's, also what the blob listener accepts).
+    credential: String,
     credential_file: std::path::PathBuf,
     cast: Cast,
     _cleanup: Cleanup,
@@ -193,6 +203,18 @@ impl Stage {
                 "kubeclaw/list_schedules",
             ]);
         }
+        if cast.voice {
+            extra.extend([
+                "--grant-tool",
+                "kubeclaw/read_attachment",
+                "--grant-tool",
+                "kubeclaw/speak",
+            ]);
+        }
+        if cast.tasks {
+            grants.extend(["tool:kubeclaw/list_tasks", "llm:chat"]);
+            extra.extend(["--capability-uses", r#"echo:{"tasks":true,"chat":true}"#]);
+        }
         let credential =
             seed_e2e_fixture_with_capability_and(instance, user, &grants, &caps, &extra)?;
         if cast.gated {
@@ -217,6 +239,7 @@ impl Stage {
             user,
             line,
             admin,
+            credential: credential.trim().to_string(),
             credential_file,
             cast,
             _cleanup: cleanup,
@@ -240,6 +263,33 @@ impl Stage {
         self.adapter()
             .say_done(NATIVE_USER, conv, text, &unique("jr-key"))
             .with_context(|| format!("turn for {text:?}"))
+    }
+
+    /// The user sends `text` with one attached file and waits for the turn's terminal event.
+    fn done_with(&self, conv: &str, text: &str, mime: &str, bytes: &[u8]) -> Result<Value> {
+        use base64::Engine;
+        let resp = reqwest::blocking::Client::new()
+            .post(format!("http://{}/message", self.adapter().http_addr))
+            .json(&json!({
+                "user": NATIVE_USER,
+                "conversation": conv,
+                "text": text,
+                "idempotency_key": unique("jr-key"),
+                "attachments": [{"mime": mime, "data_base64": base64::engine::general_purpose::STANDARD.encode(bytes)}],
+            }))
+            .timeout(Duration::from_secs(60))
+            .send()
+            .context("POST /message with an attachment")?;
+        let status = resp.status();
+        let body = resp.text()?;
+        ensure!(
+            status.is_success(),
+            "channel-http returned {status}: {body}"
+        );
+        parse_sse_events(&body)
+            .into_iter()
+            .find(|e| e["done"] == true)
+            .ok_or_else(|| anyhow!("no done event: {body}"))
     }
 
     /// The user sends `text`; the turn must end without an error, and its text is returned.
@@ -1207,6 +1257,306 @@ fn faults_do_not_poison_a_conversation() -> Result<()> {
             .say(&conv, &fetch("http_get", "jr-works-2"))?
             .contains("jr-works-2"),
         "tools work on the new Pod"
+    );
+    Ok(())
+}
+
+// ---------- journey 5 ----------
+//
+// Audio in and audio out around an ordinary tool call: the adapter uploads a voice note to the blob store, the coordinator has it
+// transcribed (catalog entry `stt`, fake-llm's /v1/audio/transcriptions, through the broker), the model answers from the transcript,
+// calls a registry tool, then speaks (`kubeclaw/speak`, catalog entry `tts`) and the MP3 comes back as an attachment the adapter can
+// download. Counts are before/after deltas of fake-llm's /debug/calls.
+#[test]
+fn a_voice_conversation_hears_a_note_uses_a_tool_and_answers_aloud() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    const WAV: &[u8] = b"RIFF\0\0\0\0WAVEfmt journey";
+    let stage = Stage::open(
+        "journey-voice",
+        "journey-speaker",
+        Cast {
+            voice: true,
+            ..Cast::default()
+        },
+    )?;
+    let conv = unique("jr-voice");
+    let fake_llm = PortForward::start("fake-llm", 8080)?;
+    let calls_on = |path: &str| -> Result<usize> {
+        Ok(fake_llm_call_list(fake_llm.local_port)?
+            .iter()
+            .filter(|c| c["path"] == path)
+            .count())
+    };
+    let (stt0, tts0) = (
+        calls_on("/v1/audio/transcriptions")?,
+        calls_on("/v1/audio/speech")?,
+    );
+
+    let opening = format!("I will send you a voice note {}", unique("jr"));
+    ensure!(stage.say(&conv, &opening)? == format!("echo: {opening}"));
+
+    // 1. The voice note: the model is given its transcript, not the bytes.
+    let transcript = format!("fake transcript of {} bytes", WAV.len());
+    let heard = stage.done_with(&conv, "please listen", "audio/wav", WAV)?;
+    ensure!(
+        heard["text"]
+            .as_str()
+            .is_some_and(|t| t.contains(&transcript)),
+        "the model saw the transcript: {heard}"
+    );
+
+    // 2. An ordinary tool call in the same thread.
+    ensure!(
+        stage
+            .say(&conv, &fetch("http_get", "jr-spoken-1"))?
+            .contains("jr-spoken-1"),
+        "the tool runs between the two audio steps"
+    );
+
+    // 3. The model answers aloud: the reply carries an MP3 the adapter can fetch from the blob listener.
+    let spoken = stage.done(
+        &conv,
+        &format!(
+            "CALL_TOOL:kubeclaw/speak:{}",
+            json!({"text": "here is what I found"})
+        ),
+    )?;
+    let atts = spoken["attachments"]
+        .as_array()
+        .with_context(|| format!("no attachments in {spoken}"))?;
+    ensure!(
+        atts.len() == 1 && atts[0]["mime"] == "audio/mpeg",
+        "one MP3 attachment: {spoken}"
+    );
+    let sha = atts[0]["sha256"].as_str().context("attachment sha256")?;
+    let blob = PortForward::start("coordinator", 9001)?;
+    let fetched = reqwest::blocking::Client::new()
+        .get(format!(
+            "http://127.0.0.1:{}/v1/blobs/{sha}",
+            blob.local_port
+        ))
+        .header("x-kubeclaw-instance", stage.instance)
+        .header("authorization", format!("Bearer {}", stage.credential))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .context("GET /v1/blobs")?;
+    ensure!(
+        fetched.status() == 200,
+        "blob fetch: HTTP {}",
+        fetched.status()
+    );
+    let mp3 = fetched.bytes()?;
+    ensure!(
+        mp3.starts_with(b"ID3") && format!("{:x}", Sha256::digest(&mp3)) == sha,
+        "the delivered bytes are the synthesized MP3 ({} bytes)",
+        mp3.len()
+    );
+
+    // 4. Later in the thread the model can read the note's transcript back by handle, without a new transcription.
+    let handle = format!("att_{}", &format!("{:x}", Sha256::digest(WAV))[..12]);
+    let read = stage.say(
+        &conv,
+        &format!(
+            "CALL_TOOL:kubeclaw/read_attachment:{}",
+            json!({"handle": handle, "text": true})
+        ),
+    )?;
+    ensure!(
+        read.contains(&transcript),
+        "the stored transcript is read back: {read}"
+    );
+    ensure!(
+        calls_on("/v1/audio/transcriptions")? - stt0 == 1,
+        "exactly one transcription request for the whole conversation"
+    );
+    ensure!(
+        calls_on("/v1/audio/speech")? - tts0 == 1,
+        "exactly one speech request"
+    );
+    ensure!(
+        stage.say(&conv, "RECALL")? == opening,
+        "RECALL returns the opening message"
+    );
+
+    // The user's history keeps the voice note as an attachment. (The spoken reply is delivered with its turn only: `History` returns
+    // attachments of stored `kubeclaw_attachment` blocks, and a tool's user-facing file is not stored as one, so nothing is asserted
+    // about the assistant side here.)
+    let (status, messages) = stage.history(&conv)?;
+    ensure!(status == 200, "GET /history: HTTP {status}");
+    let sent: Vec<String> = messages
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .flat_map(|m| m["attachments"].as_array().cloned().unwrap_or_default())
+        .filter_map(|a| a["mime"].as_str().map(str::to_string))
+        .collect();
+    ensure!(
+        sent == ["audio/wav"],
+        "history attachments of the user: {sent:?}"
+    );
+    Ok(())
+}
+
+// ---------- journey 6 ----------
+//
+// A capability as an actor of its own. The model calls `echo__slow_task`; capability-echo reports a background task and the turn
+// ends. The test then plays the capability's worker with its service token, through the broker's `kubeclaw-gateway` route (the only
+// way a workload reaches the coordinator): it asks for a task delegation, makes an LLM call with it (charged to the user, audited as
+// the capability acting for the task), posts a progress note the model can list, and completes the task, whose result arrives in the
+// conversation as an unsolicited turn. The user chats throughout.
+#[test]
+fn a_capability_works_in_the_background_for_a_user_who_keeps_chatting() -> Result<()> {
+    let stage = Stage::open(
+        "journey-capability",
+        "journey-delegator",
+        Cast {
+            echo: true,
+            tasks: true,
+            ..Cast::default()
+        },
+    )?;
+    let conv = unique("jr-capability");
+    let ext = unique("jr-ext");
+    let service_token = mint_service_token(&stage.admin, "echo")?;
+    let broker = PortForward::start("broker", 8443)?;
+    let fake_llm = PortForward::start("fake-llm", 8080)?;
+    let gateway = |path: &str, token: &str, body: Value| {
+        gateway_post_via_broker(broker.local_port, path, token, &body)
+    };
+    let chat_calls = || -> Result<usize> {
+        Ok(fake_llm_call_list(fake_llm.local_port)?
+            .iter()
+            .filter(|c| c["path"] == "/v1/chat/completions")
+            .count())
+    };
+    let task = |column: &str| {
+        psql_scalar(&format!(
+            "SELECT {column} FROM task WHERE capability = 'echo' AND external_id = '{ext}'"
+        ))
+    };
+    let user_id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{}'",
+        stage.user
+    ))?;
+
+    let opening = format!("please audit my project {}", unique("jr"));
+    ensure!(stage.say(&conv, &opening)? == format!("echo: {opening}"));
+
+    // 1. The model hands the work to the capability; the turn ends with a handle, not a result.
+    let started = stage.say(
+        &conv,
+        &format!(
+            "CALL_TOOL:echo__slow_task:{}",
+            json!({"external_id": ext, "deadline_seconds": 600, "description": "project audit"})
+        ),
+    )?;
+    let id = task("id")?;
+    ensure!(
+        !id.is_empty() && started.contains(&format!("task {id} started: project audit")),
+        "the model saw the task handle: {started}"
+    );
+    let seen = stage.adapter().unsolicited()?.len();
+
+    // 2. The capability works on its own: an LLM call under the task's delegation, then a progress note.
+    let (status, body) = gateway(
+        &format!("/v1/tasks/{ext}/delegation"),
+        &service_token,
+        json!({}),
+    )?;
+    ensure!(status == 200, "delegation: HTTP {status} {body}");
+    let delegation = serde_json::from_str::<Value>(&body)?["delegation"]
+        .as_str()
+        .context("no delegation token")?
+        .to_string();
+    let before = chat_calls()?;
+    let (status, body) = gateway(
+        "/v1/chat/completions",
+        &delegation,
+        json!({"model": "fake-chat-1", "max_completion_tokens": 64,
+               "messages": [{"role": "user", "content": "summarise the audit so far"}]}),
+    )?;
+    ensure!(
+        status == 200,
+        "the delegated LLM call: HTTP {status} {body}"
+    );
+    ensure!(
+        chat_calls()? == before + 1,
+        "the model provider saw the capability's call"
+    );
+    ensure!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM authz_audit WHERE resource = 'task:{id}' AND principal = '{user_id}' AND via = 'capability:echo' \
+             AND reason LIKE 'task-mode call to llm:chat%'"
+        ))? == "1",
+        "the call is audited as the capability acting for the user's task"
+    );
+    let (status, body) = gateway(
+        &format!("/v1/tasks/{ext}/progress"),
+        &service_token,
+        json!({"note": "audited 3 of 12 modules"}),
+    )?;
+    ensure!(status == 200, "progress: HTTP {status} {body}");
+
+    // 3. Meanwhile the user chats, and the model can report on the task.
+    ensure!(stage.say(&conv, "how is it going?")? == "echo: how is it going?");
+    let listed = stage.say(&conv, "CALL_TOOL:kubeclaw/list_tasks:{}")?;
+    ensure!(
+        listed.contains(&id) && listed.contains("audited 3 of 12 modules"),
+        "list_tasks shows the task and its note: {listed}"
+    );
+    ensure!(
+        task("status")? == "running",
+        "still running: {:?}",
+        task("status")
+    );
+
+    // 4. The capability finishes; the result reaches the user unasked, framed as tool output.
+    let (status, body) = gateway(
+        &format!("/v1/tasks/{ext}/complete"),
+        &service_token,
+        json!({"content": [{"type": "text", "text": "audit found 2 issues"}], "isError": false}),
+    )?;
+    ensure!(status == 202, "complete: HTTP {status} {body}");
+    let report = stage.wait_unsolicited("the task's follow-up turn", seen, |t| {
+        t.contains("audit found 2 issues")
+    })?;
+    ensure!(
+        report.contains(&format!(
+            "[background task {id} from capability echo finished: completed;"
+        )),
+        "{report}"
+    );
+    ensure!(
+        task("status || '/' || delivery_status")? == "completed/delivered",
+        "{:?}",
+        task("status || '/' || delivery_status")
+    );
+    // A token of the finished task is dead, and a second completion changes nothing.
+    let (status, _) = gateway(
+        "/v1/chat/completions",
+        &delegation,
+        json!({"model": "fake-chat-1", "max_completion_tokens": 64,
+               "messages": [{"role": "user", "content": "late"}]}),
+    )?;
+    ensure!(
+        status == 401,
+        "a finished task's delegation is refused: HTTP {status}"
+    );
+    ensure!(
+        stage.adapter().unsolicited()?.len() == seen + 1,
+        "exactly one follow-up"
+    );
+
+    // 5. The thread is intact and the operator sees the task under the user.
+    ensure!(
+        stage.say(&conv, "RECALL")? == opening,
+        "RECALL returns the opening message"
+    );
+    let tasks = stage.op(&["task", "list", "--user", stage.user])?;
+    ensure!(
+        items(&tasks)?
+            .iter()
+            .any(|t| t["id"] == id.as_str() && t["status"] == "completed"),
+        "task list: {tasks}"
     );
     Ok(())
 }

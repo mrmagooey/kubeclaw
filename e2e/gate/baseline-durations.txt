@@ -4,11 +4,11 @@
 166.00 identity 6
 138.00 workload_identity 8
 130.00 device_identity 10
+112.00 journeys 6
 110.00 task_complete_hook 9
 104.00 task_progress_output 6
 97.00 capability_user_credentials 6
 92.00 hook_notices 6
-92.00 journeys 4
 85.00 capability_composition 27
 77.00 turn 7
 74.00 signed_webhook 1
