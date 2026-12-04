@@ -1,0 +1,147 @@
+# kubeclaw-core CI (docs/specs/2026-11-29-v2-ci-and-doc-tests.md C1-C6). Every job is ONE line of scripts/ci.sh, so every job can be
+# reproduced locally with `scripts/ci.sh <job>` (`scripts/ci.sh --list` names them). scripts/ci.sh alone trims the build (no debug info,
+# no incremental compilation, 4 build jobs by default); nothing else in the repository is changed by it.
+#
+# Jobs:
+#   lint                  rustfmt and clippy ratchets against scripts/fmt-baseline.txt and scripts/clippy-baseline.txt: fails only on a
+#                         NEW unformatted file or a clippy lint above its baseline count. `scripts/ci.sh lint --update` rewrites both.
+#   test-core             cargo test for every workspace member except kubeclaw-coordinator (needs Docker: throwaway Postgres containers).
+#   test-coordinator-lib  the coordinator's unit tests.
+#   test-coordinator-it   the coordinator's integration test files except docs_*.rs (the docs job runs those), 4 shards (sorted
+#                         file names, round robin; needs Docker).
+#   docs                  the doc tests: coordinator docs_*, the e2e cluster-free set (kubectl kustomize, no cluster), release_test.sh, ci_test.sh, quickstart_test.sh, chart_test.sh (helm, PyYAML).
+#   backup-scripts        scripts/tests/postgres_backup_test.sh against a throwaway Postgres (needs Docker).
+#   packaging             scripts/check-packaging.sh: `cargo package` of every publishable crate and out-of-workspace consumers of the
+#                         unpacked crates (NEEDS NETWORK: cargo resolves the crates.io registry; needs jq, present on ubuntu-latest).
+#
+# Sizes, measured on a 20-core host with CARGO_BUILD_JOBS=6 and a cold target directory (the hosted-runner numbers will differ;
+# a standard runner has 4 cores, so expect wall times several times longer than these):
+#   lint 2 min, 1.0 GB target, 2.7 GB largest process | test-core 6 min, 6.7 GB, 2.8 GB | test-coordinator-lib 1.6 min, 1.6 GB, 3.9 GB
+#   test-coordinator-it 3-5 min per shard, 4.2-4.5 GB, 2.8 GB | docs 1.5 min, 2.2 GB, 2.8 GB | backup-scripts 1.2 min, no target
+#   | packaging 1.3 min (76 s, CARGO_BUILD_JOBS=6, target already holding the workspace dependencies), 1.3 GB consumer target.
+# The full table is in docs/specs/2026-11-29-v2-ci-and-doc-tests.md 4.3; without the trimmed profile one shard's target was 23 GB.
+# Memory: test-coordinator-lib and the test-coordinator-it shards set CARGO_BUILD_JOBS=2 (their largest single process, a test
+# binary's link, measured 2.8-3.9 GB; two concurrent links stay under a 7 GB runner); every other job keeps scripts/ci.sh's default 4.
+# All of them fit a standard runner (about 14 GB free disk, 7 GB memory) on those numbers, so none needs a large runner. A job that
+# did not fit would be written with `if: vars.CI_LARGE_RUNNER != ''` and `runs-on: ${{ vars.CI_LARGE_RUNNER }}`: it is then skipped
+# (not red) until the repository variable CI_LARGE_RUNNER names a larger runner.
+#
+# Cache: Swatinem/rust-cache is used on lint, docs and packaging only, the jobs with the smallest targets (1.0 and 2.2 GB) and the most frequent
+# reruns. Four shards at about 4.3 GB each plus the other jobs would exceed a typical 10 GB repository cache cap, so the caches would
+# evict each other; test-core, test-coordinator-lib and the shards build cold. The cache is saved only from main
+# (`save-if: github.ref == 'refs/heads/main'`); pull requests restore it but do not write their own entries.
+#
+# THIS WORKFLOW HAS NOT YET RUN ON A HOSTED RUNNER. It has only been checked by e2e/tests/ci_workflows.rs (valid YAML, every job one
+# listed scripts/ci.sh line, shard counts agree, pinned action versions) and by running each scripts/ci.sh job locally. It is not
+# known whether the Forgejo server has runners at all; the syntax is the one the sibling repositories use and Forgejo Actions reads.
+name: ci
+permissions:
+  contents: read
+on:
+  push:
+    branches: [main]
+  pull_request:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      # `toolchain` must equal rust-toolchain.toml's channel (e2e/tests/ci_workflows.rs checks it).
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            e2e
+      - run: scripts/ci.sh lint
+
+  test-core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - run: scripts/ci.sh test-core
+
+  test-coordinator-lib:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_BUILD_JOBS: 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - run: scripts/ci.sh test-coordinator-lib
+
+  test-coordinator-it:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_BUILD_JOBS: 2
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - run: scripts/ci.sh test-coordinator-it ${{ matrix.shard }}/4
+
+  docs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      # The hosted image ships kubectl; this step makes the dependency explicit (the render tests run `kubectl kustomize`) and pins
+      # its version (v1.31.4, a stable release from December 2024; chosen offline, not checked against the release list today).
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
+      - name: Install helm (pinned version, sha256 verified)
+        run: scripts/install-helm.sh "$RUNNER_TEMP/bin" && echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Install PyYAML for the chart render test
+        run: sudo apt-get update && sudo apt-get install -y python3-yaml
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: |
+            .
+            e2e
+      - run: scripts/ci.sh docs
+
+  backup-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: scripts/ci.sh backup-scripts
+
+  packaging:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.98.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: scripts/ci.sh packaging

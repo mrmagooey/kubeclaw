@@ -125,10 +125,17 @@ enum Command {
     /// admin:quota. No escalation guard -- a bucket bounds consumption, it
     /// grants no permission.
     Quota(QuotaArgs),
+    /// Model token and cost usage reports and usage budgets (`admin:usage`: `read` for `report`, `calls`, `budget list|show`;
+    /// `admin` for `budget set|remove`). A budget caps a user's, a group's or a channel instance's tokens or cost per UTC day or month.
+    Usage(UsageArgs),
     /// Put, get, list or delete a subagent profile (`admin:agent_profiles`).
     AgentProfile(AgentProfileArgs),
     /// List or show subagent runs (`admin:agent_runs`).
     AgentRun(AgentRunArgs),
+    /// Start, list, follow, cancel and delete your OWN agent runs through the external agent-run API (`/v1/agent-runs`; the API must be
+    /// enabled with KUBECLAW_AGENT_RUN_API). Needs no admin grant: an ordinary user runs it with their own `--token` or `--api-key`.
+    /// Each command prints the JSON view of the run.
+    Run(RunArgs),
     /// Create, list, delete a local group, or manage its membership (S3-T2).
     /// Requires admin:groups. Both `add-member` and `remove-member` are
     /// escalation-guarded (A9's group analogue): the actor must dominate
@@ -175,6 +182,31 @@ enum Command {
     Approval(ApprovalArgs),
     /// List, erase or bind conversations (#51/#52). Requires admin:conversations.
     Conversation(ConversationArgs),
+    /// Preview what conversation retention would erase. Requires `read admin:conversations`.
+    Retention(RetentionArgs),
+}
+
+#[derive(Args)]
+struct RetentionArgs {
+    #[command(subcommand)]
+    action: RetentionAction,
+}
+
+#[derive(Subcommand)]
+enum RetentionAction {
+    /// Count the conversations idle past their retention age (an upper bound of what the next pass erases) and print the JSON:
+    /// `total`, `held`, `would_delete`, `oldest_last_activity`, `newest_last_activity`. Without `--days` the effective policy
+    /// applies (per-instance override, else `KUBECLAW_RETENTION_CONVERSATION_DAYS`); with it, a uniform hypothetical age.
+    Conversations {
+        /// Hypothetical idle age in days for every conversation in scope (`1..=3650`), ignoring per-instance overrides.
+        #[arg(long)]
+        days: Option<u32>,
+        /// Only this channel instance.
+        #[arg(long)]
+        channel_instance: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -270,6 +302,35 @@ enum VolumeAction {
     Delete(VolumeNameArgs),
     /// List a class's instances (per-principal or per-conversation volumes), or mark one or all of them for deletion.
     Instances(VolumeInstancesArgs),
+    /// The post-restore hold on orphan PVC deletion (docs/specs/2026-12-01-v2-data-governance.md 9): list the orphan candidates and the hold,
+    /// or release the hold.
+    Orphans(VolumeOrphansArgs),
+}
+
+#[derive(Args)]
+struct VolumeOrphansArgs {
+    #[command(subcommand)]
+    action: VolumeOrphansAction,
+}
+
+#[derive(Subcommand)]
+enum VolumeOrphansAction {
+    /// Print the hold state and the orphan PVC candidates (name, volume id, class, size, age) the sweep would delete once released.
+    List(VolumeListArgs),
+    /// Release the hold after reviewing the list. `--expected-orphans` must equal the number the list shows now, or nothing is released.
+    Release(VolumeOrphansReleaseArgs),
+}
+
+#[derive(Args)]
+struct VolumeOrphansReleaseArgs {
+    /// The orphan count you reviewed (`volume orphans list`).
+    #[arg(long, alias = "expected")]
+    expected_orphans: u64,
+    /// Optional: the `names_sha256` the list printed. When given, nothing is released unless the current orphan names hash to it.
+    #[arg(long)]
+    expected_names_sha256: Option<String>,
+    #[command(flatten)]
+    token: TokenArg,
 }
 
 #[derive(Args)]
@@ -813,6 +874,87 @@ enum AgentRunAction {
 }
 
 #[derive(Args)]
+struct RunArgs {
+    #[command(subcommand)]
+    action: RunAction,
+}
+
+#[derive(Subcommand)]
+enum RunAction {
+    /// Start a background run (`POST /v1/agent-runs`) and print its view (status `pending`). With `--wait N` the start view (with the
+    /// run id) goes to stderr first and the view after waiting up to N seconds for the run to end is printed instead. Needs `invoke api:agent_runs` and `invoke agent:<profile>`.
+    Start {
+        /// The agent profile to run.
+        #[arg(long)]
+        profile: String,
+        /// The task text (1 to 16000 characters).
+        #[arg(long, required_unless_present = "task_file", conflicts_with = "task_file")]
+        task: Option<String>,
+        /// Read the task text from this file, or from stdin for `-`.
+        #[arg(long)]
+        task_file: Option<String>,
+        /// The run's deadline in seconds (30 to 86400; the profile's default when absent).
+        #[arg(long)]
+        deadline_seconds: Option<u64>,
+        /// Let a tool that needs approval park the run for a decision on `/v1/approvals` (otherwise such tools are not offered).
+        #[arg(long)]
+        approvals: bool,
+        /// Make the start idempotent: the same key and profile returns the same run (1 to 128 visible ASCII characters).
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// After the start, wait up to this many seconds (0 to 25) for the run to end.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List your runs, newest first, as one page `{items, next_cursor}` (`--limit`, `--cursor` page through it).
+    List {
+        /// pending | running | waiting | completed | max_iterations | context_exhausted | timed_out | cancelled | failed
+        #[arg(long)]
+        status: Option<String>,
+        /// Filter to one profile name.
+        #[arg(long)]
+        profile: Option<String>,
+        /// The `next_cursor` of the previous page.
+        #[arg(long)]
+        cursor: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one run, with its result once it has ended. `--wait N` long-polls up to N seconds (0 to 25) for it to end.
+    Get {
+        id: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Wait for a run to end (long-polls in steps of 25 seconds) and print its final view. Exits 0 for `completed`, 1 for any other
+    /// end or when `--timeout` passes first (the last view is printed). A 429 or 5xx answer is retried with a short backoff.
+    Wait {
+        id: uuid::Uuid,
+        /// Give up after this many seconds (default: wait until the run ends).
+        #[arg(long)]
+        timeout: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a run (`POST /v1/agent-runs/:id/cancel`); idempotent. Prints the view (the status settles within seconds).
+    Cancel {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Delete a finished run and its stored data (`DELETE /v1/agent-runs/:id`); a run that has not ended is refused (cancel it first).
+    Delete {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
 struct QuotaArgs {
     #[command(subcommand)]
     action: QuotaAction,
@@ -827,11 +969,11 @@ struct QuotaArgs {
 #[group(required = true, multiple = false)]
 struct QuotaSubjectArg {
     /// A username, including the built-in anonymous principal's own
-    /// username, "anonymous". Setting a bucket for "anonymous" is the ONLY
-    /// way to enable anonymous access on this kind at all -- with no
-    /// bucket, every anonymous call is denied (unlike a named user, whose
-    /// missing bucket means unrestricted). Deleting it again returns
-    /// anonymous access on this kind to denied, not to unrestricted.
+    /// username, "anonymous". Anonymous calls on a kind are denied unless
+    /// a bucket exists for "anonymous" or for the channel instance (unlike a
+    /// named user, whose missing bucket means unrestricted). Deleting the
+    /// "anonymous" bucket returns anonymous access on this kind to denied
+    /// unless a channel-instance bucket for it exists.
     #[arg(long)]
     user: Option<String>,
     /// A channel instance id. A channel-keyed bucket bounds every principal
@@ -878,6 +1020,197 @@ enum QuotaAction {
         subject: QuotaSubjectArg,
         #[arg(long)]
         kind: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Args)]
+struct UsageArgs {
+    #[command(subcommand)]
+    action: UsageAction,
+}
+
+#[derive(Subcommand)]
+enum UsageAction {
+    /// Report usage from the daily rollup (`GET /admin/usage`): tokens, cost and calls per `--group-by` key. `--group-by group`
+    /// counts a user's usage in every group the user is in, so its rows overlap. Defaults: the current UTC month to today, by user.
+    Report {
+        /// First UTC day, YYYY-MM-DD (inclusive).
+        #[arg(long)]
+        from: Option<String>,
+        /// Last UTC day, YYYY-MM-DD (inclusive); the span is at most 400 days.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, value_enum, default_value = "user")]
+        group_by: UsageGroupBy,
+        /// Only this user (username or id).
+        #[arg(long)]
+        user: Option<String>,
+        /// Only users currently in this group.
+        #[arg(long)]
+        group: Option<String>,
+        /// Only this channel instance.
+        #[arg(long)]
+        channel_instance: Option<String>,
+        /// Only this model id.
+        #[arg(long)]
+        model: Option<String>,
+        /// Only this call site: turn, agent, compaction or gateway.
+        #[arg(long)]
+        source: Option<String>,
+        /// Print the server's JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List individual model calls from the ledger (`GET /admin/usage/calls`), newest first. Only the ledger window
+    /// (`KUBECLAW_RETENTION_USAGE_DAYS`) exists. The global `--limit` caps the rows (default 100 here).
+    Calls {
+        /// RFC 3339 timestamp; calls at or after it.
+        #[arg(long)]
+        from: Option<String>,
+        /// RFC 3339 timestamp; calls before it.
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        #[arg(long)]
+        channel_instance: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+        /// turn, agent, compaction or gateway.
+        #[arg(long)]
+        source: Option<String>,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Set, list, show or remove usage budgets.
+    Budget(UsageBudgetArgs),
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsageGroupBy {
+    User,
+    Group,
+    ChannelInstance,
+    Model,
+    Day,
+    Source,
+}
+
+impl UsageGroupBy {
+    fn wire(self) -> &'static str {
+        match self {
+            UsageGroupBy::User => "user",
+            UsageGroupBy::Group => "group",
+            UsageGroupBy::ChannelInstance => "channel_instance",
+            UsageGroupBy::Model => "model",
+            UsageGroupBy::Day => "day",
+            UsageGroupBy::Source => "source",
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsageMetric {
+    Tokens,
+    CostUsd,
+}
+
+impl UsageMetric {
+    fn wire(self) -> &'static str {
+        match self {
+            UsageMetric::Tokens => "tokens",
+            UsageMetric::CostUsd => "cost_usd",
+        }
+    }
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum UsagePeriod {
+    Day,
+    Month,
+}
+
+impl UsagePeriod {
+    fn wire(self) -> &'static str {
+        match self {
+            UsagePeriod::Day => "day",
+            UsagePeriod::Month => "month",
+        }
+    }
+}
+
+#[derive(Args)]
+struct UsageBudgetArgs {
+    #[command(subcommand)]
+    action: UsageBudgetAction,
+}
+
+/// Exactly one budget subject.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct UsageSubjectArg {
+    /// A username (the anonymous principal is the user `anonymous`; service principals are `svc:<capability>`).
+    #[arg(long)]
+    user: Option<String>,
+    /// A group name: the budget covers the summed usage of the group's current members.
+    #[arg(long)]
+    group: Option<String>,
+    /// A channel instance id: the budget covers every call made through it.
+    #[arg(long)]
+    channel_instance: Option<String>,
+}
+
+#[derive(Subcommand)]
+enum UsageBudgetAction {
+    /// Create or update a budget. `--max` is a positive integer for `tokens` and a USD decimal with at most 6 fraction digits for
+    /// `cost-usd` (a `cost-usd` budget is refused while a model the deployment can call has no price in `KUBECLAW_MODEL_PRICES`).
+    Set {
+        #[command(flatten)]
+        subject: UsageSubjectArg,
+        #[arg(long, value_enum)]
+        metric: UsageMetric,
+        #[arg(long, value_enum)]
+        period: UsagePeriod,
+        /// The budget's ceiling for the period (named `--max` because `--limit` is the global row cap).
+        #[arg(long)]
+        max: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List every budget with its spend in the current period.
+    List {
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one budget with its spend.
+    Show {
+        #[command(flatten)]
+        subject: UsageSubjectArg,
+        #[arg(long, value_enum)]
+        metric: UsageMetric,
+        #[arg(long, value_enum)]
+        period: UsagePeriod,
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a budget; it stops applying from the next model call.
+    Remove {
+        #[command(flatten)]
+        subject: UsageSubjectArg,
+        #[arg(long, value_enum)]
+        metric: UsageMetric,
+        #[arg(long, value_enum)]
+        period: UsagePeriod,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1352,6 +1685,18 @@ enum ConversationAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Exempt a conversation from retention erasure (idempotent). Requires `admin admin:conversations`.
+    Hold {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Remove a conversation's retention hold (idempotent). Requires `admin admin:conversations`.
+    Unhold {
+        id: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 /// The `conversation ls` query string (no leading `?`); `--unowned` is `owner=none`.
@@ -1382,7 +1727,8 @@ fn conversation_ls_query(
     parts.join("&")
 }
 
-/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`.
+/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`, plus a final `held` column when the conversation
+/// is exempt from retention.
 fn render_conversation_rows(items: &serde_json::Value) -> String {
     // Adapter-supplied text: drop control characters (same scheme as `server_error`) so it cannot
     // break the columns or inject terminal escapes.
@@ -1400,12 +1746,13 @@ fn render_conversation_rows(items: &serde_json::Value) -> String {
         .iter()
         .map(|c| {
             format!(
-                "{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}{}",
                 field(c, "id"),
                 field(c, "instance"),
                 field(c, "ref"),
                 field(c, "owner"),
-                field(c, "created_at")
+                field(c, "created_at"),
+                if c["retention_hold"].as_bool() == Some(true) { "\theld" } else { "" }
             )
         })
         .collect::<Vec<_>>()
@@ -1436,6 +1783,34 @@ enum AuditAction {
         /// RFC3339 timestamp; only rows at or after this instant.
         #[arg(long)]
         since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Stream the authorization audit log as NDJSON on stdout, oldest first (docs/specs/2026-12-01-v2-data-governance.md 7). Rows younger
+    /// than five seconds are left for the next pull: resume with `--after-id <last id>`. Prints `exported <n> rows, last id <id>` on
+    /// stderr when the stream ended cleanly; a broken stream exits non-zero without that line.
+    Export {
+        /// Filter to one principal by username. Unknown username -> 404.
+        #[arg(long)]
+        user: Option<String>,
+        /// "allow" or "deny".
+        #[arg(long)]
+        verdict: Option<String>,
+        /// Exact resource string match.
+        #[arg(long)]
+        resource: Option<String>,
+        /// RFC3339 timestamp; only rows at or after this instant.
+        #[arg(long)]
+        since: Option<String>,
+        /// RFC3339 timestamp; only rows before this instant.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only rows with a greater id (the last id of the previous pull).
+        #[arg(long)]
+        after_id: Option<u64>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -1633,6 +2008,169 @@ fn admin_url(base: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
         }
     }
     Ok(url)
+}
+
+/// Builds `{base}/v1/{segments...}` (the user-facing routes of the admin listener), each segment one percent-encoded path segment, as
+/// `admin_url` does for `/admin/...`.
+fn v1_url(base: &str, segments: &[&str]) -> anyhow::Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base).with_context(|| format!("parsing --url {base:?}"))?;
+    {
+        let mut path_segments = url
+            .path_segments_mut()
+            .map_err(|_| anyhow::anyhow!("--url {base:?} cannot be a base for a path"))?;
+        path_segments.push("v1");
+        for segment in segments {
+            path_segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+/// The `POST /v1/agent-runs` body: `deadline_seconds` and `approvals` only when given.
+fn run_start_body(
+    profile: &str,
+    task: &str,
+    deadline_seconds: Option<u64>,
+    approvals: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({"profile": profile, "task": task});
+    if let Some(d) = deadline_seconds {
+        body["deadline_seconds"] = serde_json::json!(d);
+    }
+    if approvals {
+        body["approvals"] = serde_json::json!(true);
+    }
+    body
+}
+
+/// `{base}/v1/agent-runs/{id}[?wait=N]` (`wait` 0 is left out: the same as absent).
+fn run_get_url(base: &str, id: &uuid::Uuid, wait: u64) -> anyhow::Result<reqwest::Url> {
+    let mut url = v1_url(base, &["agent-runs", &id.to_string()])?;
+    if wait > 0 {
+        url.query_pairs_mut().append_pair("wait", &wait.to_string());
+    }
+    Ok(url)
+}
+
+/// Whether a run status is final (everything but `pending`, `running` and `waiting`).
+fn run_status_is_terminal(status: &str) -> bool {
+    !matches!(status, "pending" | "running" | "waiting")
+}
+
+/// The next long-poll step of `run wait`: 25 seconds at most, and no more than `remaining` when a timeout applies. `None`: out of time.
+fn run_wait_step(remaining: Option<u64>) -> Option<u64> {
+    match remaining {
+        None => Some(25),
+        Some(0) => None,
+        Some(r) => Some(r.min(25)),
+    }
+}
+
+/// The task text of `run start`: `--task`, or the file `--task-file` (stdin for `-`). One trailing newline of a file is dropped.
+fn run_task_text(task: Option<String>, task_file: Option<String>) -> anyhow::Result<String> {
+    match (task, task_file) {
+        (Some(t), None) => Ok(t),
+        (None, Some(path)) => {
+            let text = if path == "-" {
+                let mut buf = String::new();
+                std::io::stdin().read_to_string(&mut buf).context("reading the task from stdin")?;
+                buf
+            } else {
+                std::fs::read_to_string(&path).with_context(|| format!("reading --task-file {path}"))?
+            };
+            Ok(trim_trailing_newline(&text).to_string())
+        }
+        _ => anyhow::bail!("give exactly one of --task and --task-file"),
+    }
+}
+
+/// A non-success answer of the run commands: the status is kept so a caller can tell a retryable one (429, 5xx) from a refusal.
+#[derive(Debug)]
+struct RunHttpError {
+    status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for RunHttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RunHttpError {}
+
+/// Whether a failed run request is worth repeating: a 429 or a 5xx answer, or a transport failure (no answer at all). A 4xx refusal is not.
+fn run_error_is_retryable(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<RunHttpError>() {
+        Some(e) => e.status == reqwest::StatusCode::TOO_MANY_REQUESTS || e.status.is_server_error(),
+        None => error.downcast_ref::<reqwest::Error>().is_some_and(run_transport_error_is_retryable),
+    }
+}
+
+/// Which transport failures are worth repeating: no connection, a timeout, or a request that went wrong in flight; not a malformed
+/// request (a builder error) or a body that does not decode.
+fn run_transport_error_is_retryable(error: &reqwest::Error) -> bool {
+    !error.is_builder() && (error.is_connect() || error.is_timeout() || error.is_request())
+}
+
+/// How many times `run wait` repeats one failed poll, and the pause before repeat `attempt` (0-based): 500 ms doubling to 5 s.
+const RUN_RETRIES: u32 = 8;
+fn run_retry_pause(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((500u64 << attempt.min(4)).min(5_000))
+}
+
+/// Whether waiting out the pause before retry `attempt` would pass `deadline`.
+fn run_retry_past(deadline: Option<std::time::Instant>, attempt: u32) -> bool {
+    deadline.is_some_and(|d| std::time::Instant::now() + run_retry_pause(attempt) >= d)
+}
+
+/// A GET of a run that repeats a retryable failure (429, 5xx, transport) up to [`RUN_RETRIES`] times with a short backoff; any other
+/// error, or the last one, is returned. A retry never starts or sleeps past `deadline` (the overall `--timeout` of `run wait`).
+async fn run_get_retrying(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+    deadline: Option<std::time::Instant>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut attempt = 0;
+    loop {
+        match run_request(client, reqwest::Method::GET, url.clone(), token, None, None).await {
+            Ok((_, view)) => return Ok(view),
+            Err(error) if attempt < RUN_RETRIES && run_error_is_retryable(&error) && !run_retry_past(deadline, attempt) => {
+                eprintln!("run: {error:#}; retrying");
+                tokio::time::sleep(run_retry_pause(attempt)).await;
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// One request of the run commands: the status and the JSON body (`Null` for an empty one); a non-success status is an error with the
+/// server's message.
+async fn run_request(
+    client: &reqwest::Client,
+    method: reqwest::Method,
+    url: reqwest::Url,
+    token: &str,
+    body: Option<&serde_json::Value>,
+    idempotency_key: Option<&str>,
+) -> anyhow::Result<(reqwest::StatusCode, serde_json::Value)> {
+    let mut req = client.request(method, url).bearer_auth(token);
+    if let Some(key) = idempotency_key {
+        req = req.header("Idempotency-Key", key);
+    }
+    if let Some(body) = body {
+        req = req.json(body);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(RunHttpError { status, message: rbac_error_message(status, &text) }.into());
+    }
+    let value = if text.is_empty() { serde_json::Value::Null } else { serde_json::from_str(&text)? };
+    Ok((status, value))
 }
 
 /// Trims exactly one trailing newline, matching `kubeclaw-store`'s
@@ -1837,6 +2375,240 @@ fn quota_subject_request(
         body["refill_per_second"] = serde_json::json!(refill_per_second);
     }
     body
+}
+
+/// The `(subject_kind, subject)` path segments of a usage budget URL (`admin_url` percent-encodes each, so `svc:docs` is `svc%3Adocs`).
+fn usage_subject(subject: &UsageSubjectArg) -> (&'static str, String) {
+    match (&subject.user, &subject.group, &subject.channel_instance) {
+        (Some(u), _, _) => ("user", u.clone()),
+        (None, Some(g), _) => ("group", g.clone()),
+        (None, None, Some(c)) => ("channel_instance", c.clone()),
+        // clap's group guarantees exactly one is given.
+        (None, None, None) => ("", String::new()),
+    }
+}
+
+/// The `PUT /admin/usage/budgets` body. The limit is a JSON integer for `tokens` and the decimal string for `cost_usd`.
+fn usage_budget_body(
+    subject: &UsageSubjectArg,
+    metric: UsageMetric,
+    period: UsagePeriod,
+    max: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let (kind, name) = usage_subject(subject);
+    let limit = match metric {
+        UsageMetric::Tokens => serde_json::json!(max.parse::<u64>().map_err(
+            |_| anyhow::anyhow!("a tokens budget needs a positive integer --max, got {max:?}")
+        )?),
+        UsageMetric::CostUsd => serde_json::json!(max),
+    };
+    Ok(serde_json::json!({
+        "subject": { kind: name },
+        "metric": metric.wire(),
+        "period": period.wire(),
+        "limit": limit,
+    }))
+}
+
+/// Strips control characters from server-supplied text (names, models) before it reaches a terminal.
+fn clean(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Left-aligned columns separated by two spaces; the last column is not padded.
+fn render_columns(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    for r in rows {
+        for (i, c) in r.iter().enumerate() {
+            widths[i] = widths[i].max(c.chars().count());
+        }
+    }
+    let line = |cells: Vec<String>| {
+        let last = cells.len() - 1;
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i == last {
+                    c.clone()
+                } else {
+                    format!("{c:<w$}", w = widths[i])
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    std::iter::once(line(headers.iter().map(|h| h.to_string()).collect()))
+        .chain(rows.iter().map(|r| line(r.clone())))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A budget's subject as the server shows it: `user alice`, `group eng` or `channel c1`.
+fn usage_subject_text(b: &serde_json::Value) -> String {
+    let s = &b["subject"];
+    for (k, label) in [
+        ("user", "user"),
+        ("group", "group"),
+        ("channel_instance", "channel"),
+    ] {
+        if let Some(v) = s[k].as_str() {
+            return format!("{label} {}", clean(v));
+        }
+    }
+    "-".to_string()
+}
+
+/// A budget amount: tokens as an integer, cost as `$<decimal>`.
+fn usage_amount(b: &serde_json::Value, v: &serde_json::Value) -> String {
+    match (b["metric"].as_str(), v.as_str()) {
+        (Some("cost_usd"), Some(d)) => format!("${}", clean(d)),
+        _ => v.to_string(),
+    }
+}
+
+fn usage_budget_row(b: &serde_json::Value) -> Vec<String> {
+    vec![
+        usage_subject_text(b),
+        clean(b["metric"].as_str().unwrap_or("-")),
+        clean(b["period"].as_str().unwrap_or("-")),
+        usage_amount(b, &b["spent"]),
+        usage_amount(b, &b["limit"]),
+        b["unpriced_calls"].to_string(),
+        clean(b["resets_at"].as_str().unwrap_or("-")),
+    ]
+}
+
+const USAGE_BUDGET_HEADERS: [&str; 7] = [
+    "SUBJECT",
+    "METRIC",
+    "PERIOD",
+    "SPENT",
+    "LIMIT",
+    "UNPRICED",
+    "RESETS_AT",
+];
+
+/// A table of budgets (`usage budget list`, `show`, `set`).
+fn render_usage_budgets(items: &[serde_json::Value]) -> String {
+    let rows: Vec<Vec<String>> = items.iter().map(usage_budget_row).collect();
+    render_columns(&USAGE_BUDGET_HEADERS, &rows)
+}
+
+/// The `usage report` table: one row per key, then the range line.
+fn render_usage_report(body: &serde_json::Value) -> String {
+    let rows: Vec<Vec<String>> = body["rows"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|r| {
+            vec![
+                match r["key"].as_str() {
+                    Some("") | None => "-".to_string(),
+                    Some(k) => clean(k),
+                },
+                r["tokens"].to_string(),
+                r["input_tokens"].to_string(),
+                r["cache_creation_tokens"].to_string(),
+                r["cache_read_tokens"].to_string(),
+                r["output_tokens"].to_string(),
+                format!("${}", clean(r["cost_usd"].as_str().unwrap_or("0"))),
+                r["calls"].to_string(),
+                r["unpriced_calls"].to_string(),
+            ]
+        })
+        .collect();
+    let key = clean(body["group_by"].as_str().unwrap_or("key")).to_uppercase();
+    let table = render_columns(
+        &[
+            &key,
+            "TOKENS",
+            "INPUT",
+            "CACHE_WRITE",
+            "CACHE_READ",
+            "OUTPUT",
+            "COST",
+            "CALLS",
+            "UNPRICED",
+        ],
+        &rows,
+    );
+    format!(
+        "{} to {}\n{table}",
+        clean(body["from"].as_str().unwrap_or("?")),
+        clean(body["to"].as_str().unwrap_or("?"))
+    )
+}
+
+/// The `usage calls` table, one row per ledger row.
+fn render_usage_calls(items: &serde_json::Value) -> String {
+    let rows: Vec<Vec<String>> = items
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|c| {
+            let s = |k: &str| clean(c[k].as_str().unwrap_or("-"));
+            vec![
+                s("created_at"),
+                s("user"),
+                s("channel_instance"),
+                s("source"),
+                s("model"),
+                c["input_tokens"].to_string(),
+                c["cache_creation_tokens"].to_string(),
+                c["cache_read_tokens"].to_string(),
+                c["output_tokens"].to_string(),
+                c["cost_usd"]
+                    .as_str()
+                    .map_or("-".to_string(), |d| format!("${}", clean(d))),
+            ]
+        })
+        .collect();
+    render_columns(
+        &[
+            "CREATED_AT",
+            "USER",
+            "CHANNEL",
+            "SOURCE",
+            "MODEL",
+            "INPUT",
+            "CACHE_WRITE",
+            "CACHE_READ",
+            "OUTPUT",
+            "COST",
+        ],
+        &rows,
+    )
+}
+
+/// `GET`s `url` and returns the JSON body.
+async fn get_json(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    token: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let resp = client.get(url).bearer_auth(token).send().await?;
+    let status = resp.status();
+    let body = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(rbac_error_message(status, &body));
+    }
+    serde_json::from_str(&body).context("parsing the response")
+}
+
+/// Appends each `Some` filter as a query pair.
+fn with_query(mut url: reqwest::Url, pairs: &[(&str, &Option<String>)]) -> reqwest::Url {
+    {
+        let mut q = url.query_pairs_mut();
+        for (k, v) in pairs {
+            if let Some(v) = v {
+                q.append_pair(k, v);
+            }
+        }
+    }
+    url
 }
 
 /// The largest value `PUT /admin/secrets/:name` accepts (mirrors `admin::secret_routes::MAX_SECRET_VALUE_BYTES`); checked here only
@@ -2281,7 +3053,7 @@ fn output_credential(credential: &str, out: &CredentialOutArg) -> anyhow::Result
 /// can carry a body too: the shared escalation guard (A9/A10, `admin::
 /// escalation::not_dominated`) reports the exact missing grant as text
 /// (e.g. "actor does not hold invoke tool:y"), distinct from a bare missing-
-/// admin-grant 403 (`require_admin_grant`), which carries no body at all.
+/// admin-grant 403 (the access middleware's), which carries no body at all.
 /// Showing the body when present, and falling back to a generic message
 /// when it is empty, surfaces the escalation reason to the operator without
 /// inventing text the server never sent.
@@ -2316,6 +3088,43 @@ fn rbac_error_message(status: reqwest::StatusCode, body: &str) -> String {
         "not found".to_string()
     } else {
         authenticated_error_message(status, body)
+    }
+}
+
+/// Counts the rows of an NDJSON audit export as it streams past, and remembers the last id (the `--after-id` of the next pull).
+#[derive(Default)]
+struct ExportTally {
+    rows: u64,
+    last_id: Option<i64>,
+    /// The bytes of the line still being received.
+    partial: Vec<u8>,
+}
+
+impl ExportTally {
+    fn feed(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            self.partial.extend_from_slice(part);
+            if part.last() != Some(&b'\n') {
+                continue;
+            }
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&self.partial) {
+                self.rows += 1;
+                self.last_id = v["id"].as_i64().or(self.last_id);
+            }
+            self.partial.clear();
+        }
+    }
+
+    /// No row was left half-received.
+    fn is_complete(&self) -> bool {
+        self.partial.is_empty()
+    }
+
+    fn summary(&self) -> String {
+        match self.last_id {
+            Some(id) => format!("exported {} rows, last id {id}", self.rows),
+            None => format!("exported {} rows, last id -", self.rows),
+        }
     }
 }
 
@@ -2616,6 +3425,36 @@ async fn run() -> anyhow::Result<()> {
             }
         },
         Command::Volume(VolumeArgs { action }) => match action {
+            VolumeAction::Orphans(VolumeOrphansArgs { action }) => match action {
+                VolumeOrphansAction::List(VolumeListArgs { token: TokenArg { token } }) => {
+                    let resp = client.get(admin_url(&cli.url, &["volumes", "orphans"])?).bearer_auth(&token).send().await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, None));
+                    }
+                    let parsed: serde_json::Value = serde_json::from_str(&response_body).context("parsing the orphan list response")?;
+                    println!("{}", render_manifest_json(&parsed));
+                }
+                VolumeOrphansAction::Release(VolumeOrphansReleaseArgs { expected_orphans, expected_names_sha256, token: TokenArg { token } }) => {
+                    let mut release_body = serde_json::json!({ "expected_orphans": expected_orphans });
+                    if let Some(h) = expected_names_sha256 {
+                        release_body["expected_names_sha256"] = serde_json::Value::String(h);
+                    }
+                    let resp = client
+                        .post(admin_url(&cli.url, &["volumes", "orphans", "release"])?)
+                        .bearer_auth(&token)
+                        .json(&release_body)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let response_body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(volume_error_message(status, &response_body, None));
+                    }
+                    println!("{}", response_body.trim());
+                }
+            },
             VolumeAction::Put(VolumePutArgs { file, token: TokenArg { token } }) => {
                 let raw = std::fs::read_to_string(&file)
                     .with_context(|| format!("reading volume class file {}", file.display()))?;
@@ -3416,6 +4255,96 @@ async fn run() -> anyhow::Result<()> {
                 .await?;
             }
         },
+        Command::Run(RunArgs { action }) => match action {
+            RunAction::Start {
+                profile,
+                task,
+                task_file,
+                deadline_seconds,
+                approvals,
+                idempotency_key,
+                wait,
+                token: TokenArg { token },
+            } => {
+                let task = run_task_text(task, task_file)?;
+                let body = run_start_body(&profile, &task, deadline_seconds, approvals);
+                let (_, mut view) = run_request(
+                    &client,
+                    reqwest::Method::POST,
+                    v1_url(&cli.url, &["agent-runs"])?,
+                    &token,
+                    Some(&body),
+                    idempotency_key.as_deref(),
+                )
+                .await?;
+                if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
+                    // The run exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting, so a failed wait does not
+                    // lose it.
+                    eprintln!("{}", render_manifest_json(&view));
+                    view = run_get_retrying(&client, run_get_url(&cli.url, &id, wait)?, &token, None)
+                        .await
+                        .with_context(|| format!("waiting for run {id} (it was started; use `run get {id}`)"))?;
+                }
+                println!("{}", render_manifest_json(&view));
+            }
+            RunAction::List {
+                status,
+                profile,
+                cursor,
+                token: TokenArg { token },
+            } => {
+                let mut url = v1_url(&cli.url, &["agent-runs"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("status", &status), ("profile", &profile), ("cursor", &cursor)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                    if let Some(limit) = cli.limit {
+                        q.append_pair("limit", &limit.to_string());
+                    }
+                }
+                let (_, page) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&page));
+            }
+            RunAction::Get { id, wait, token: TokenArg { token } } => {
+                let url = run_get_url(&cli.url, &id, wait.unwrap_or(0))?;
+                let (_, view) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&view));
+            }
+            RunAction::Wait { id, timeout, token: TokenArg { token } } => {
+                let started = std::time::Instant::now();
+                let deadline = timeout.map(|t| started + std::time::Duration::from_secs(t));
+                let view = loop {
+                    let remaining = timeout.map(|t| t.saturating_sub(started.elapsed().as_secs()));
+                    let Some(step) = run_wait_step(remaining) else {
+                        // Out of time: the run as it is now.
+                        let url = run_get_url(&cli.url, &id, 0)?;
+                        break run_get_retrying(&client, url, &token, deadline).await?;
+                    };
+                    let url = run_get_url(&cli.url, &id, step)?;
+                    let view = run_get_retrying(&client, url, &token, deadline).await?;
+                    if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
+                        break view;
+                    }
+                };
+                println!("{}", render_manifest_json(&view));
+                if view["status"].as_str() != Some("completed") {
+                    std::process::exit(1);
+                }
+            }
+            RunAction::Cancel { id, token: TokenArg { token } } => {
+                let url = v1_url(&cli.url, &["agent-runs", &id.to_string(), "cancel"])?;
+                let (_, view) = run_request(&client, reqwest::Method::POST, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&view));
+            }
+            RunAction::Delete { id, token: TokenArg { token } } => {
+                let url = v1_url(&cli.url, &["agent-runs", &id.to_string()])?;
+                run_request(&client, reqwest::Method::DELETE, url, &token, None, None).await?;
+                println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
+            }
+        },
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,
@@ -3483,6 +4412,185 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
             }
+        },
+        Command::Usage(UsageArgs { action }) => match action {
+            UsageAction::Report {
+                from,
+                to,
+                group_by,
+                user,
+                group,
+                channel_instance,
+                model,
+                source,
+                json,
+                token: TokenArg { token },
+            } => {
+                let group_by = Some(group_by.wire().to_string());
+                let url = with_query(
+                    admin_url(&cli.url, &["usage"])?,
+                    &[
+                        ("from", &from),
+                        ("to", &to),
+                        ("group_by", &group_by),
+                        ("user", &user),
+                        ("group", &group),
+                        ("channel_instance", &channel_instance),
+                        ("model", &model),
+                        ("source", &source),
+                    ],
+                );
+                let body = get_json(&client, url, &token).await?;
+                if json {
+                    println!("{}", render_manifest_json(&body));
+                } else {
+                    println!("{}", render_usage_report(&body));
+                }
+            }
+            UsageAction::Calls {
+                from,
+                to,
+                user,
+                channel_instance,
+                model,
+                source,
+                json,
+                token: TokenArg { token },
+            } => {
+                let url = with_query(
+                    admin_url(&cli.url, &["usage", "calls"])?,
+                    &[
+                        ("from", &from),
+                        ("to", &to),
+                        ("user", &user),
+                        ("channel_instance", &channel_instance),
+                        ("model", &model),
+                        ("source", &source),
+                    ],
+                );
+                // The ledger is large: without `--limit` show the newest 100 rather than every page.
+                let all = list_all(
+                    &client,
+                    url,
+                    &token,
+                    Some(cli.limit.unwrap_or(100)),
+                    rbac_error_message,
+                )
+                .await?;
+                if json {
+                    println!("{}", render_manifest_json(&all));
+                } else {
+                    println!("{}", render_usage_calls(&all));
+                }
+            }
+            UsageAction::Budget(UsageBudgetArgs { action }) => match action {
+                UsageBudgetAction::Set {
+                    subject,
+                    metric,
+                    period,
+                    max,
+                    token: TokenArg { token },
+                } => {
+                    let resp = client
+                        .put(admin_url(&cli.url, &["usage", "budgets"])?)
+                        .bearer_auth(&token)
+                        .json(&usage_budget_body(&subject, metric, period, &max)?)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if !status.is_success() {
+                        anyhow::bail!(rbac_error_message(status, &body));
+                    }
+                    let b: serde_json::Value = serde_json::from_str(&body)?;
+                    println!(
+                        "{}\n{}",
+                        if status == reqwest::StatusCode::CREATED {
+                            "created"
+                        } else {
+                            "updated"
+                        },
+                        render_usage_budgets(&[b])
+                    );
+                }
+                UsageBudgetAction::List {
+                    json,
+                    token: TokenArg { token },
+                } => {
+                    let all = list_all(
+                        &client,
+                        admin_url(&cli.url, &["usage", "budgets"])?,
+                        &token,
+                        cli.limit,
+                        rbac_error_message,
+                    )
+                    .await?;
+                    if json {
+                        println!("{}", render_manifest_json(&all));
+                    } else {
+                        println!(
+                            "{}",
+                            render_usage_budgets(
+                                all.as_array().map(Vec::as_slice).unwrap_or_default()
+                            )
+                        );
+                    }
+                }
+                UsageBudgetAction::Show {
+                    subject,
+                    metric,
+                    period,
+                    json,
+                    token: TokenArg { token },
+                } => {
+                    let (kind, name) = usage_subject(&subject);
+                    let url = admin_url(
+                        &cli.url,
+                        &[
+                            "usage",
+                            "budgets",
+                            kind,
+                            &name,
+                            metric.wire(),
+                            period.wire(),
+                        ],
+                    )?;
+                    let b = get_json(&client, url, &token).await?;
+                    if json {
+                        println!("{}", render_manifest_json(&b));
+                    } else {
+                        println!("{}", render_usage_budgets(&[b]));
+                    }
+                }
+                UsageBudgetAction::Remove {
+                    subject,
+                    metric,
+                    period,
+                    token: TokenArg { token },
+                } => {
+                    let (kind, name) = usage_subject(&subject);
+                    let resp = client
+                        .delete(admin_url(
+                            &cli.url,
+                            &[
+                                "usage",
+                                "budgets",
+                                kind,
+                                &name,
+                                metric.wire(),
+                                period.wire(),
+                            ],
+                        )?)
+                        .bearer_auth(&token)
+                        .send()
+                        .await?;
+                    let status = resp.status();
+                    if !status.is_success() {
+                        let body = resp.text().await.unwrap_or_default();
+                        anyhow::bail!(rbac_error_message(status, &body));
+                    }
+                }
+            },
         },
         Command::Secret(SecretArgs { action }) => match action {
             SecretAction::Set {
@@ -3777,6 +4885,7 @@ async fn run() -> anyhow::Result<()> {
                 verdict,
                 resource,
                 since,
+                until,
                 token: TokenArg { token },
             } => {
                 let mut url = admin_url(&cli.url, &["audit", "authz"])?;
@@ -3794,9 +4903,52 @@ async fn run() -> anyhow::Result<()> {
                     if let Some(s) = &since {
                         q.append_pair("since", s);
                     }
+                    if let Some(u) = &until {
+                        q.append_pair("until", u);
+                    }
                 }
                 let all = list_all(&client, url, &token, cli.limit, rbac_error_message).await?;
                 println!("{}", render_manifest_json(&all));
+            }
+            AuditAction::Export { user, verdict, resource, since, until, after_id, token: TokenArg { token } } => {
+                let mut url = admin_url(&cli.url, &["audit", "authz", "export"])?;
+                {
+                    let mut q = url.query_pairs_mut();
+                    for (k, v) in [("user", &user), ("verdict", &verdict), ("resource", &resource), ("since", &since), ("until", &until)] {
+                        if let Some(v) = v {
+                            q.append_pair(k, v);
+                        }
+                    }
+                    if let Some(n) = after_id {
+                        q.append_pair("after_id", &n.to_string());
+                    }
+                }
+                // An export has no overall deadline (it runs as long as the log is long); only connecting is bounded.
+                let mut builder = reqwest::Client::builder().connect_timeout(REQUEST_TIMEOUT);
+                if let Some(path) = &cli.ca_file {
+                    let pem = std::fs::read(path).with_context(|| format!("reading KUBECLAW_ADMIN_CA_FILE {}", path.display()))?;
+                    builder = builder.add_root_certificate(
+                        reqwest::Certificate::from_pem(&pem).with_context(|| format!("{} is not a PEM certificate", path.display()))?,
+                    );
+                }
+                let stream_client = builder.build().context("building the HTTP client")?;
+                let resp = stream_client.get(url).bearer_auth(&token).send().await?;
+                let status = resp.status();
+                if !status.is_success() {
+                    let body = resp.text().await.unwrap_or_default();
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                let mut tally = ExportTally::default();
+                let mut out = std::io::stdout().lock();
+                let mut body = resp.bytes_stream();
+                while let Some(chunk) = futures::StreamExt::next(&mut body).await {
+                    let chunk = chunk.context("the audit export stream broke; resume with --after-id")?;
+                    tally.feed(&chunk);
+                    std::io::Write::write_all(&mut out, &chunk)?;
+                }
+                std::io::Write::flush(&mut out)?;
+                anyhow::ensure!(tally.is_complete(), "the audit export ended in the middle of a row; resume with --after-id");
+                eprintln!("{}", tally.summary());
             }
         },
         Command::ApiKey(ApiKeyArgs { action }) => match action {
@@ -4175,9 +5327,39 @@ async fn run() -> anyhow::Result<()> {
                 }
                 println!("conversation {id} is now owned by {username}");
             }
+            ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, true, &token).await?,
+            ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, false, &token).await?,
+        },
+        Command::Retention(RetentionArgs { action }) => match action {
+            RetentionAction::Conversations { days, channel_instance, token: TokenArg { token } } => {
+                let days = days.map(|d| d.to_string());
+                let url = with_query(
+                    admin_url(&cli.url, &["retention", "conversations", "preview"])?,
+                    &[("days", &days), ("channel_instance", &channel_instance)],
+                );
+                let body = get_json(&client, url, &token).await?;
+                println!("{}", render_manifest_json(&body));
+            }
         },
     }
 
+    Ok(())
+}
+
+/// `conversation hold|unhold`: `PUT /admin/conversations/:id/hold`.
+async fn set_hold(client: &reqwest::Client, base: &str, id: &str, hold: bool, token: &str) -> anyhow::Result<()> {
+    let resp = client
+        .put(admin_url(base, &["conversations", id, "hold"])?)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "hold": hold }))
+        .send()
+        .await?;
+    let st = resp.status();
+    if !st.is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        anyhow::bail!(rbac_error_message(st, &body));
+    }
+    println!("conversation {id} retention hold: {}", if hold { "on" } else { "off" });
     Ok(())
 }
 
@@ -5636,6 +6818,31 @@ mod tests {
     }
 
     #[test]
+    fn conversation_rows_mark_a_held_conversation() {
+        let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":true},
+                                       {"id":"j","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":false}]);
+        assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt\theld\nj\tweb\tr\t-\tt");
+    }
+
+    #[test]
+    fn conversation_hold_unhold_and_retention_conversations_parse() {
+        let id = "0b9f6f0e-6f58-4b47-9a53-5d7a2f4b7c11";
+        let ok = |a: &[&str]| {
+            let mut v = vec!["kubeclaw-admin", "--url", "http://x"];
+            v.extend(a);
+            v.extend(["--token", "t"]);
+            Cli::try_parse_from(v).is_ok()
+        };
+        assert!(ok(&["conversation", "hold", id]) && ok(&["conversation", "unhold", id]));
+        assert!(!ok(&["conversation", "hold"]));
+        assert!(ok(&["retention", "conversations"]));
+        assert!(ok(&["retention", "conversations", "--days", "30", "--channel-instance", "web"]));
+        assert!(!ok(&["retention", "conversations", "--days", "abc"]));
+        assert!(!ok(&["retention", "conversations", "--days", "-1"]));
+        assert!(!ok(&["retention"]));
+    }
+
+    #[test]
     fn conversation_rows_strip_control_characters_from_adapter_text() {
         let items = serde_json::json!([{"id":"i","instance":"web","ref":"a\tb\nc\u{1b}[31mx","owner":"o\r","created_at":"t"}]);
         let out = render_conversation_rows(&items);
@@ -6083,5 +7290,358 @@ mod tests {
             _ => panic!("expected registry tools"),
         }
         assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "registry", "tools", "--token", "T"]).is_err(), "the name is required");
+    }
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        let mut v = vec!["kubeclaw-admin", "--url", "http://x"];
+        v.extend_from_slice(args);
+        v.extend_from_slice(&["--token", "t"]);
+        Cli::try_parse_from(v)
+    }
+
+    #[test]
+    fn usage_subcommands_parse() {
+        for args in [
+            &["usage", "report"][..],
+            &[
+                "usage",
+                "report",
+                "--group-by",
+                "channel-instance",
+                "--from",
+                "2026-12-01",
+                "--to",
+                "2026-12-02",
+                "--json",
+            ],
+            &[
+                "usage",
+                "report",
+                "--user",
+                "u",
+                "--group",
+                "g",
+                "--channel-instance",
+                "c",
+                "--model",
+                "m",
+                "--source",
+                "turn",
+            ],
+            &["usage", "calls", "--limit", "5", "--source", "gateway"],
+            &[
+                "usage", "budget", "set", "--group", "eng", "--metric", "cost-usd", "--period",
+                "month", "--max", "25.50",
+            ],
+            &[
+                "usage", "budget", "set", "--user", "alice", "--metric", "tokens", "--period",
+                "day", "--max", "100000",
+            ],
+            &["usage", "budget", "list", "--json"],
+            &[
+                "usage",
+                "budget",
+                "show",
+                "--channel-instance",
+                "c1",
+                "--metric",
+                "tokens",
+                "--period",
+                "day",
+            ],
+            &[
+                "usage", "budget", "remove", "--user", "svc:docs", "--metric", "tokens",
+                "--period", "month",
+            ],
+        ] {
+            assert!(parse(args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn usage_subcommands_reject_bad_shapes() {
+        for args in [
+            &[
+                "usage", "budget", "set", "--metric", "tokens", "--period", "day", "--max", "1",
+            ][..],
+            &[
+                "usage", "budget", "set", "--user", "a", "--group", "g", "--metric", "tokens",
+                "--period", "day", "--max", "1",
+            ],
+            &[
+                "usage", "budget", "set", "--user", "a", "--metric", "bytes", "--period", "day",
+                "--max", "1",
+            ],
+            &[
+                "usage", "budget", "set", "--user", "a", "--metric", "tokens", "--period", "week",
+                "--max", "1",
+            ],
+            &["usage", "report", "--group-by", "channel_instance"],
+            &[
+                "usage", "budget", "remove", "--user", "a", "--metric", "tokens",
+            ],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn usage_budget_body_carries_an_integer_or_a_decimal_string() {
+        let subject = UsageSubjectArg {
+            user: None,
+            group: Some("eng".into()),
+            channel_instance: None,
+        };
+        let b =
+            usage_budget_body(&subject, UsageMetric::CostUsd, UsagePeriod::Month, "25.50").unwrap();
+        assert_eq!(
+            b,
+            serde_json::json!({"subject": {"group": "eng"}, "metric": "cost_usd", "period": "month", "limit": "25.50"})
+        );
+        let b = usage_budget_body(&subject, UsageMetric::Tokens, UsagePeriod::Day, "1000").unwrap();
+        assert_eq!(b["limit"], serde_json::json!(1000));
+        assert!(usage_budget_body(&subject, UsageMetric::Tokens, UsagePeriod::Day, "1.5").is_err());
+    }
+
+    #[test]
+    fn usage_budget_url_segments_are_percent_encoded() {
+        let subject = UsageSubjectArg {
+            user: Some("svc:docs".into()),
+            group: None,
+            channel_instance: None,
+        };
+        let (kind, name) = usage_subject(&subject);
+        let url = admin_url(
+            "http://h:1",
+            &["usage", "budgets", kind, &name, "tokens", "day"],
+        )
+        .unwrap();
+        assert_eq!(
+            url.as_str(),
+            "http://h:1/admin/usage/budgets/user/svc:docs/tokens/day"
+        );
+        let (_, evil) = usage_subject(&UsageSubjectArg {
+            user: Some("a/b".into()),
+            group: None,
+            channel_instance: None,
+        });
+        let url = admin_url(
+            "http://h:1",
+            &["usage", "budgets", "user", &evil, "tokens", "day"],
+        )
+        .unwrap();
+        assert!(url.as_str().ends_with("/user/a%2Fb/tokens/day"), "{url}");
+    }
+
+    #[test]
+    fn usage_tables_show_names_and_clean_control_characters() {
+        let budget = serde_json::json!({
+            "subject": {"group": "en\u{1b}g"}, "metric": "cost_usd", "period": "month",
+            "limit": "25.50", "spent": "1.20", "unpriced_calls": 3, "resets_at": "2027-01-01T00:00:00Z"
+        });
+        let out = render_usage_budgets(&[budget]);
+        assert!(out.starts_with("SUBJECT"), "{out}");
+        assert!(out.contains("group eng"), "{out}");
+        assert!(
+            out.contains("$1.20") && out.contains("$25.50") && out.contains("2027-01-01T00:00:00Z"),
+            "{out}"
+        );
+        assert!(!out.contains('\u{1b}'));
+        let report = serde_json::json!({"from": "2026-12-01", "to": "2026-12-02", "group_by": "user", "rows": [
+            {"key": "alice", "tokens": 10, "input_tokens": 4, "cache_creation_tokens": 1, "cache_read_tokens": 7,
+             "output_tokens": 5, "cost_usd": "0.01", "calls": 2, "unpriced_calls": 0}]});
+        let out = render_usage_report(&report);
+        assert!(out.starts_with("2026-12-01 to 2026-12-02\nUSER"), "{out}");
+        assert!(out.contains("alice") && out.contains("$0.01"), "{out}");
+    }
+    #[test]
+    fn audit_export_and_volume_orphans_parse() {
+        let base = ["kubeclaw-admin", "--url", "http://x"];
+        let parse = |tail: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend(tail);
+            Cli::try_parse_from(a).is_ok()
+        };
+        assert!(parse(&["audit", "export", "--token", "t"]));
+        assert!(parse(&[
+            "audit", "export", "--user", "u", "--verdict", "deny", "--resource", "tool:x", "--since", "2026-01-01T00:00:00Z",
+            "--until", "2026-02-01T00:00:00Z", "--after-id", "42", "--token", "t"
+        ]));
+        assert!(!parse(&["audit", "export", "--after-id", "x", "--token", "t"]));
+        assert!(parse(&["audit", "authz", "--until", "2026-02-01T00:00:00Z", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "list", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "release", "--expected-orphans", "3", "--token", "t"]));
+        assert!(parse(&["volume", "orphans", "release", "--expected", "0", "--token", "t"]));
+        assert!(!parse(&["volume", "orphans", "release", "--token", "t"]));
+        assert!(!parse(&["volume", "orphans", "release", "--expected-orphans", "-1", "--token", "t"]));
+    }
+
+    #[test]
+    fn export_tally_counts_rows_across_chunk_boundaries_and_detects_a_cut_row() {
+        let mut t = ExportTally::default();
+        t.feed(b"{\"id\":1}\n{\"id\"");
+        assert!(!t.is_complete());
+        t.feed(b":2}\n{\"id\":7}\n");
+        assert!(t.is_complete());
+        assert_eq!(t.summary(), "exported 3 rows, last id 7");
+        assert_eq!(ExportTally::default().summary(), "exported 0 rows, last id -");
+        let mut cut = ExportTally::default();
+        cut.feed(b"{\"id\":1}\n{\"id\":2");
+        assert!(!cut.is_complete());
+    }
+
+    // ---- `run` (the external agent-run API) ----
+
+    fn parse_run(args: &[&str]) -> RunAction {
+        let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "run"];
+        argv.extend_from_slice(args);
+        argv.extend_from_slice(&["--token", "t"]);
+        match Cli::try_parse_from(argv).expect("parses").command {
+            Command::Run(RunArgs { action }) => action,
+            _ => panic!("not the run command"),
+        }
+    }
+
+    const ID: &str = "6f1c1a52-3b0e-4a41-9d0a-0c5f4d2a9b11";
+
+    #[test]
+    fn run_start_parses_every_flag() {
+        let RunAction::Start { profile, task, task_file, deadline_seconds, approvals, idempotency_key, wait, token } = parse_run(&[
+            "start", "--profile", "general", "--task", "find it", "--deadline-seconds", "600", "--approvals",
+            "--idempotency-key", "k-1", "--wait", "25",
+        ]) else {
+            panic!("not start");
+        };
+        assert_eq!((profile.as_str(), task.as_deref(), task_file), ("general", Some("find it"), None));
+        assert_eq!((deadline_seconds, approvals, idempotency_key.as_deref(), wait), (Some(600), true, Some("k-1"), Some(25)));
+        assert_eq!(token.token, "t");
+        let RunAction::Start { task, task_file, approvals, wait, .. } = parse_run(&["start", "--profile", "p", "--task-file", "-"]) else {
+            panic!("not start");
+        };
+        assert_eq!((task, task_file.as_deref(), approvals, wait), (None, Some("-"), false, None));
+    }
+
+    #[test]
+    fn run_start_needs_exactly_one_task_source_and_a_wait_of_at_most_25() {
+        let try_start = |extra: &[&str]| {
+            let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "run", "start", "--profile", "p", "--token", "t"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        assert!(try_start(&[]).is_err(), "no task");
+        assert!(try_start(&["--task", "a", "--task-file", "f"]).is_err(), "both");
+        assert!(try_start(&["--task", "a", "--wait", "26"]).is_err(), "wait over 25");
+        assert!(try_start(&["--task", "a", "--wait", "0"]).is_ok());
+    }
+
+    #[test]
+    fn run_list_get_wait_cancel_delete_parse() {
+        let RunAction::List { status, profile, cursor, .. } = parse_run(&["list", "--status", "running", "--profile", "g", "--cursor", "abc"]) else {
+            panic!("not list");
+        };
+        assert_eq!((status.as_deref(), profile.as_deref(), cursor.as_deref()), (Some("running"), Some("g"), Some("abc")));
+        let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "list", "--limit", "5", "--token", "t"]).unwrap();
+        assert_eq!(cli.limit, Some(5), "the global --limit pages the list");
+        let id: uuid::Uuid = ID.parse().unwrap();
+        let RunAction::Get { id: got, wait, .. } = parse_run(&["get", ID, "--wait", "7"]) else { panic!("not get") };
+        assert_eq!((got, wait), (id, Some(7)));
+        let RunAction::Wait { id: got, timeout, .. } = parse_run(&["wait", ID, "--timeout", "90"]) else { panic!("not wait") };
+        assert_eq!((got, timeout), (id, Some(90)));
+        assert!(matches!(parse_run(&["cancel", ID]), RunAction::Cancel { .. }));
+        assert!(matches!(parse_run(&["delete", ID]), RunAction::Delete { .. }));
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", "not-a-uuid", "--token", "t"]).is_err());
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "events", ID, "--token", "t"]).is_err(), "no events command");
+    }
+
+    #[test]
+    fn run_api_key_authenticates_in_place_of_token() {
+        let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", ID, "--api-key", "kcak_abc"]).unwrap();
+        let Command::Run(RunArgs { action: RunAction::Get { token, .. } }) = cli.command else { panic!("not run get") };
+        assert_eq!(token.token, "kcak_abc");
+    }
+
+    #[test]
+    fn run_start_body_omits_absent_options() {
+        assert_eq!(run_start_body("general", "do it", None, false), serde_json::json!({"profile": "general", "task": "do it"}));
+        assert_eq!(
+            run_start_body("general", "do it", Some(300), true),
+            serde_json::json!({"profile": "general", "task": "do it", "deadline_seconds": 300, "approvals": true})
+        );
+    }
+
+    #[test]
+    fn v1_urls_are_encoded_segments_under_v1() {
+        assert_eq!(v1_url("http://x:9002", &["agent-runs"]).unwrap().as_str(), "http://x:9002/v1/agent-runs");
+        assert_eq!(
+            v1_url("http://x:9002/", &["agent-runs", ID, "cancel"]).unwrap().as_str(),
+            format!("http://x:9002/v1/agent-runs/{ID}/cancel")
+        );
+        assert_eq!(v1_url("http://x", &["agent-runs", "../x"]).unwrap().path(), "/v1/agent-runs/..%2Fx");
+        let id: uuid::Uuid = ID.parse().unwrap();
+        assert_eq!(run_get_url("http://x", &id, 0).unwrap().as_str(), format!("http://x/v1/agent-runs/{ID}"));
+        assert_eq!(run_get_url("http://x", &id, 25).unwrap().as_str(), format!("http://x/v1/agent-runs/{ID}?wait=25"));
+    }
+
+    #[test]
+    fn run_wait_steps_and_terminal_statuses() {
+        assert_eq!(run_wait_step(None), Some(25));
+        assert_eq!(run_wait_step(Some(90)), Some(25));
+        assert_eq!(run_wait_step(Some(7)), Some(7));
+        assert_eq!(run_wait_step(Some(0)), None);
+        for s in ["pending", "running", "waiting"] {
+            assert!(!run_status_is_terminal(s), "{s}");
+        }
+        for s in ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"] {
+            assert!(run_status_is_terminal(s), "{s}");
+        }
+    }
+
+    #[test]
+    fn run_retries_429_and_5xx_and_transport_errors_only() {
+        let http = |code: u16| anyhow::Error::new(RunHttpError { status: reqwest::StatusCode::from_u16(code).unwrap(), message: "m".into() });
+        for code in [429, 500, 502, 503, 504] {
+            assert!(run_error_is_retryable(&http(code)), "{code}");
+        }
+        for code in [400, 401, 403, 404, 409] {
+            assert!(!run_error_is_retryable(&http(code)), "{code}");
+        }
+        assert!(!run_error_is_retryable(&anyhow::anyhow!("a parse error")));
+        assert_eq!(http(429).to_string(), "m", "the message is the server's");
+    }
+
+    #[test]
+    fn run_retry_stops_at_the_overall_deadline() {
+        let now = std::time::Instant::now();
+        assert!(!run_retry_past(None, 7));
+        assert!(!run_retry_past(Some(now + std::time::Duration::from_secs(60)), 0));
+        assert!(run_retry_past(Some(now + std::time::Duration::from_millis(100)), 0), "the 500 ms pause would pass it");
+        assert!(run_retry_past(Some(now), 0));
+    }
+
+    #[tokio::test]
+    async fn run_transport_errors_retry_connect_but_not_builder_errors() {
+        // A refused connection is retryable; an invalid method/URL builder error is not.
+        let client = reqwest::Client::new();
+        let refused = client.get("http://127.0.0.1:1/").send().await.unwrap_err();
+        assert!(run_transport_error_is_retryable(&refused), "{refused}");
+        let builder = client.get("http://127.0.0.1:1/").header("bad\nname", "v").send().await.unwrap_err();
+        assert!(builder.is_builder() && !run_transport_error_is_retryable(&builder), "{builder}");
+    }
+
+    #[test]
+    fn run_retry_pause_doubles_to_a_ceiling() {
+        let ms: Vec<u128> = (0..8).map(|a| run_retry_pause(a).as_millis()).collect();
+        assert_eq!(ms, vec![500, 1000, 2000, 4000, 5000, 5000, 5000, 5000]);
+    }
+
+    #[test]
+    fn run_task_text_takes_one_source_and_drops_one_trailing_newline() {
+        assert_eq!(run_task_text(Some("a\n".into()), None).unwrap(), "a\n", "--task is verbatim");
+        let path = std::env::temp_dir().join(format!("kc-run-task-{}.txt", std::process::id()));
+        std::fs::write(&path, "from a file\n").unwrap();
+        assert_eq!(run_task_text(None, Some(path.to_string_lossy().into_owned())).unwrap(), "from a file");
+        std::fs::remove_file(&path).unwrap();
+        assert!(run_task_text(None, Some("/nonexistent/kc-task".into())).is_err());
+        assert!(run_task_text(None, None).is_err());
     }
 }

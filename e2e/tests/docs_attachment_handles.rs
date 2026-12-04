@@ -1,19 +1,8 @@
 //! Docs gate for attachment handles (docs/specs/2026-10-28-v2-attachment-handles.md section 5). No cluster: string presence in the
 //! shipped docs, whitespace-normalised, plus the stale phrases that must be gone.
-use std::path::PathBuf;
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
-fn read_norm(rel: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf();
-    std::fs::read_to_string(root.join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
 fn assert_gone(name: &str, doc: &str, stale: &[&str]) {
     for s in stale {
         assert!(!doc.contains(s), "{name} still says: {s}");

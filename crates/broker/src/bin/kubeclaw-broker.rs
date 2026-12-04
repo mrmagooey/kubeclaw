@@ -120,8 +120,8 @@ async fn build_secret_store(
                 kubeclaw_broker::secrets::kubernetes::KubernetesSecretStore::connect().await?;
             println!(
                 "kubeclaw-broker: secret backend kubernetes (managed namespace {}, external namespace {})",
-                kubeclaw_broker::secrets::kubernetes::MANAGED_NAMESPACE,
-                kubeclaw_broker::secrets::kubernetes::EXTERNAL_NAMESPACE
+                store.namespaces().managed,
+                store.namespaces().external
             );
             Ok(Arc::new(CachedSecretStore::new(
                 RoutedSecretStore::new(file_store(secrets_dir), store),
@@ -329,6 +329,18 @@ async fn main() -> anyhow::Result<()> {
         .map_err(|e| anyhow::anyhow!("binding the internal listener on {internal_bind}: {e}"))?;
     println!("kubeclaw-broker internal listener on {internal_bind}");
     // --- end Task 4 ---
+    // Opt-in Prometheus listener (KUBECLAW_BROKER_METRICS_BIND; unset or empty = none). Bound inline like the others, so
+    // a bad address or a port clash is a startup error. Only this serving mode starts it: `keyring-init` never reaches here.
+    let metrics_listener = match kubeclaw_broker::metrics::parse_bind(env_opt("KUBECLAW_BROKER_METRICS_BIND")?.as_deref())? {
+        Some(addr) => {
+            let l = tokio::net::TcpListener::bind(addr)
+                .await
+                .map_err(|e| anyhow::anyhow!("binding the metrics listener on {addr}: {e}"))?;
+            println!("kubeclaw-broker metrics listener on {addr}");
+            Some(l)
+        }
+        None => None,
+    };
     // Same test-only override rationale as KUBECLAW_KEYRING_PATH above; also
     // test-only: KUBECLAW_DRAIN_DEADLINE_SECS (see `shutdown::drain_deadline`).
     let bind = std::env::var("KUBECLAW_BROKER_BIND").unwrap_or_else(|_| "0.0.0.0:8443".to_string());
@@ -360,6 +372,16 @@ async fn main() -> anyhow::Result<()> {
     // --- Task 4: serve the internal listener beside 8443, drained by the same shutdown ---
     let serve_internal = axum::serve(internal_listener, internal_router.into_make_service())
         .with_graceful_shutdown(shutdown.clone().wait());
+    // The metrics listener is deliberately unsupervised, like the coordinator's: if it later exits with an error that is only
+    // logged, so scraping stops but the credential path keeps serving. It drains with the others on shutdown.
+    if let Some(l) = metrics_listener {
+        let wait = shutdown.clone().wait();
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(l, kubeclaw_broker::metrics::router()).with_graceful_shutdown(wait).await {
+                eprintln!("kubeclaw-broker: metrics listener stopped: {e}");
+            }
+        });
+    }
     let serve_both = async move {
         // try_join!: if either listener stops with an error the other is dropped and the process exits non-zero,
         // never limping on with half its surface. On shutdown both drain gracefully and finish Ok.

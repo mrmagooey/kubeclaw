@@ -82,6 +82,52 @@ patches:
         value:
           name: KUBECLAW_VOLUMES
           value: "true"
+      # docs/specs/2026-12-01-v2-data-governance.md C: `/forget-me` + `ERASE ME` in a direct conversation. Opt-in and triggered only by that exact
+      # message; no test but e2e/tests/self_erase.rs sends it, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_SELF_ERASE
+          value: "true"
+      # docs/specs/2026-12-02-v2-agent-run-api.md: `/v1/agent-runs` on the admin listener and the system channel `kubeclaw-api`. Fail closed until an
+      # operator binds a role to the channel and sets its ceiling_role; no test but e2e/tests/agent_run_api.rs does, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_AGENT_RUN_API
+          value: "true"
+      # docs/specs/2026-12-02-v2-multi-llm.md: a second provider (Chat Completions on the catalog entry `chat`, fake-llm's /v1/chat/completions) and one
+      # routed model; no test but e2e/tests/llm_routing.rs uses model `fake-openai`, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_LLM_PROVIDERS
+          value: "openai=openai_chat:chat"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_MODEL_ROUTES
+          value: "fake-openai=openai"
+      # docs/specs/2026-12-02-v2-multi-llm.md [7b]: a profile-only primary `fake-down` (fake-llm answers it 503 on every route; it needs no route, it goes
+      # to the default provider) whose fallback is the routed `fake-openai`; no test but e2e/tests/llm_routing.rs names either model as a primary.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_MODEL_FALLBACKS
+          value: "fake-down=fake-openai"
+      # docs/specs/2026-12-03-v2-voice.md: speech-to-text for uncovered voice notes and the `kubeclaw/speak` tool, both on fake-llm
+      # (catalog entries `stt` and `tts`; model and voice keep their defaults); no test but e2e/tests/voice.rs (and the audio cases of
+      # e2e/tests/attachments.rs) sends audio or grants the tool, so every other suite sees no change.
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_STT_UPSTREAM
+          value: "stt"
+      - op: add
+        path: /spec/template/spec/containers/0/env/-
+        value:
+          name: KUBECLAW_TTS_UPSTREAM
+          value: "tts"
       - op: add
         path: /spec/template/spec/containers/0/env/-
         value:
@@ -305,6 +351,28 @@ patches:
                 env:
                   - name: KUBECLAW_METRICS_BIND
                     value: "0.0.0.0:9004"
+  # Broker metrics listener (docs/specs/2026-11-29-v2-runtime-visibility.md): env and containerPort added ONCE here, mirroring the coordinator's.
+  # The NetworkPolicy `broker-metrics-ingress` is NOT in the overlay: tests/runtime_visibility.rs applies it.
+  - target:
+      kind: Deployment
+      name: broker
+    patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: broker
+      spec:
+        template:
+          spec:
+            containers:
+              - name: broker
+                ports:
+                  - name: metrics
+                    containerPort: 9005
+                    protocol: TCP
+                env:
+                  - name: KUBECLAW_BROKER_METRICS_BIND
+                    value: "0.0.0.0:9005"
 replacements:
   - source:
       kind: Namespace

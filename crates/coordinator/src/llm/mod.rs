@@ -1,6 +1,8 @@
 //! `LlmProvider`: the seam between the turn loop and whichever model API
-//! answers a turn. One implementation ships in M2a — Anthropic Messages,
-//! reached through the credential broker, never directly (`anthropic.rs`) —
+//! answers a turn. Two implementations ship — Anthropic Messages
+//! (`anthropic.rs`) and OpenAI-compatible Chat Completions
+//! (`openai_chat.rs`), both reached through the credential broker, never
+//! directly, and sharing the error and retry vocabulary of `common.rs` —
 //! plus a scripted fake for tests that must not depend on a live provider
 //! or a live broker (`fake.rs`).
 //!
@@ -13,11 +15,18 @@ use async_trait::async_trait;
 use std::pin::Pin;
 
 pub mod anthropic;
+pub mod audio;
+pub(crate) mod common;
 pub mod fake;
+pub mod openai_chat;
+pub mod router;
+pub mod routing_config;
 pub mod upstream;
 
 pub use anthropic::AnthropicProvider;
+pub use common::{LlmRequestError, RequestFailure};
 pub use fake::FakeLlm;
+pub use openai_chat::{OpenAiChatProvider, TokensField};
 
 /// One tool the model may call this turn, in Anthropic's `tools` shape.
 /// `input_schema` is the tool's `args_json_schema` from its `tool_manifest`
@@ -91,10 +100,33 @@ pub enum StreamEvent {
     /// the context-window budget measures. `output_tokens` is the completion size when the provider reported it (`message_delta`);
     /// `None` when it did not (a provider that never reports it sends `None`; a count of 0 is a real measurement and is `Some(0)`).
     /// A call may send two `Usage` events: the later one's figures replace the earlier one's for that call.
+    ///
+    /// `uncached_input_tokens`, `cache_creation_tokens` and `cache_read_tokens` are that same prompt size split by billing class
+    /// (usage accounting, docs/specs/2026-12-01-v2-usage-budgets.md 5.1); `input_tokens` is always their sum.
     Usage {
         input_tokens: u32,
+        uncached_input_tokens: u32,
+        cache_creation_tokens: u32,
+        cache_read_tokens: u32,
         output_tokens: Option<u32>,
     },
+    /// The model and provider that actually answer this stream. Emitted FIRST by `RoutingProvider` on every stream (a fallback hop
+    /// answers under another model than the one requested); a provider used on its own never emits it, and a consumer that never sees
+    /// it records the requested model.
+    Served { model: String, provider: String },
+}
+
+impl StreamEvent {
+    /// A `Usage` whose whole prompt is uncached input (a provider with no cache fields, and the test fakes).
+    pub fn usage(input_tokens: u32, output_tokens: Option<u32>) -> StreamEvent {
+        StreamEvent::Usage {
+            input_tokens,
+            uncached_input_tokens: input_tokens,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens,
+        }
+    }
 }
 
 pub type CompletionStream =
@@ -159,11 +191,184 @@ pub trait LlmProvider: Send + Sync {
     fn supports_document(&self, _mime: &str) -> bool {
         false
     }
+
+    /// [`supports_images`](Self::supports_images) for the provider that answers `model`. The default ignores the model; `RoutingProvider`
+    /// overrides it. Capability is per PROVIDER, not per model (risk 453): a `noimages` provider hides images for every model it serves.
+    fn supports_images_for(&self, _model: &str) -> bool {
+        self.supports_images()
+    }
+
+    /// [`supports_document`](Self::supports_document) for the provider that answers `model` (see `supports_images_for`).
+    fn supports_document_for(&self, _model: &str, mime: &str) -> bool {
+        self.supports_document(mime)
+    }
+
+    /// The `provider` metric label of a provider used on its own (not behind the router). Default `"unknown"`.
+    fn provider_label(&self) -> &str {
+        "unknown"
+    }
+
+    /// Whether `complete` counts its own requests (`RoutingProvider`), so [`complete_metered`] must not count them again.
+    fn meters_requests(&self) -> bool {
+        false
+    }
+}
+
+/// `provider.complete(req)` with the request counted in `kubeclaw_llm_requests_total` / `kubeclaw_llm_request_seconds`: the one
+/// boundary every turn-loop call (main loop, summaries, compaction, subagent runs) goes through, for the real and the fake provider.
+/// A failed `complete` records at once; a stream records when it yields its `End` event, ends, or yields an error. A request dropped
+/// before any of those (the pending `complete` future or the stream, abandoned by a cancelled turn or the turn deadline) records
+/// `cancelled`. Each request is counted under the provider's [`provider_label`](LlmProvider::provider_label). A provider that
+/// meters itself ([`meters_requests`](LlmProvider::meters_requests), the router) is passed through without a second count.
+pub async fn complete_metered(provider: &dyn LlmProvider, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
+    if provider.meters_requests() {
+        return provider.complete(req).await;
+    }
+    complete_metered_with(provider, req, crate::turn::metrics::LlmTimer::start(provider.provider_label())).await
+}
+
+/// [`complete_metered`] recording through `timer` (a local one in tests).
+async fn complete_metered_with(
+    provider: &dyn LlmProvider,
+    req: CompletionRequest,
+    mut timer: crate::turn::metrics::LlmTimer<'static>,
+) -> anyhow::Result<CompletionStream> {
+    use crate::turn::metrics::LlmOutcome;
+    match provider.complete(req).await {
+        Err(e) => {
+            timer.finish(LlmOutcome::from_error(&e));
+            Err(e)
+        }
+        Ok(inner) => Ok(Box::pin(MeteredStream::new(inner, timer))),
+    }
+}
+
+pub(crate) struct MeteredStream {
+    inner: CompletionStream,
+    timer: crate::turn::metrics::LlmTimer<'static>,
+}
+
+impl MeteredStream {
+    pub(crate) fn new(inner: CompletionStream, timer: crate::turn::metrics::LlmTimer<'static>) -> Self {
+        Self { inner, timer }
+    }
+}
+
+impl futures::Stream for MeteredStream {
+    type Item = anyhow::Result<StreamEvent>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Self::Item>> {
+        use crate::turn::metrics::LlmOutcome;
+        let polled = self.inner.as_mut().poll_next(cx);
+        if let std::task::Poll::Ready(item) = &polled {
+            match item {
+                Some(Err(e)) => self.timer.finish(LlmOutcome::from_error(e)),
+                Some(Ok(StreamEvent::End { .. })) | None => self.timer.finish(LlmOutcome::Ok),
+                Some(Ok(_)) => {}
+            }
+        }
+        polled
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::StreamExt;
+    use kubeclaw_metrics::{CounterVec, HistogramVec};
+
+    /// A provider whose `complete` returns `events` as a stream that then stays pending forever (a hung model), or never returns
+    /// at all when `events` is `None`.
+    struct Scripted(Option<Vec<anyhow::Result<StreamEvent>>>);
+    #[async_trait]
+    impl LlmProvider for Scripted {
+        async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+            match &self.0 {
+                None => std::future::pending().await,
+                Some(_) => {
+                    let events = vec![Ok(StreamEvent::TextDelta("hi".into()))];
+                    Ok(Box::pin(futures::stream::iter(events).chain(futures::stream::pending())))
+                }
+            }
+        }
+    }
+
+    fn families() -> (&'static CounterVec, &'static HistogramVec) {
+        (
+            Box::leak(Box::new(CounterVec::new("l_total", "h", &["outcome", "provider"]))),
+            Box::leak(Box::new(HistogramVec::new("l_seconds", "h", &["provider"], &[1.0]))),
+        )
+    }
+    fn count(c: &CounterVec, outcome: &str) -> u64 {
+        c.with(&[outcome, "p"]).get()
+    }
+    fn req() -> CompletionRequest {
+        CompletionRequest { model: "m".into(), system: None, messages: vec![], tools: vec![], max_tokens: 1, thinking_budget: None }
+    }
+
+    #[tokio::test]
+    async fn dropping_an_unfinished_metered_stream_records_cancelled_once() {
+        let (c, h) = families();
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
+        let mut s = complete_metered_with(&Scripted(Some(vec![])), req(), timer).await.unwrap();
+        assert!(matches!(s.next().await, Some(Ok(StreamEvent::TextDelta(_)))));
+        assert_eq!(count(c, "cancelled"), 0, "still streaming");
+        drop(s);
+        assert_eq!((count(c, "cancelled"), count(c, "ok")), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_finished_metered_stream_does_not_also_record_cancelled() {
+        let (c, h) = families();
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
+        let inner: CompletionStream = Box::pin(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })]));
+        let mut s = MeteredStream { inner, timer };
+        assert!(matches!(s.next().await, Some(Ok(StreamEvent::End { .. }))));
+        drop(s);
+        assert_eq!((count(c, "ok"), count(c, "cancelled")), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn a_dropped_pending_complete_future_records_cancelled() {
+        let (c, h) = families();
+        let timer = crate::turn::metrics::LlmTimer::start_into(c, h, "p");
+        let p = Scripted(None);
+        let r = tokio::time::timeout(std::time::Duration::from_millis(20), complete_metered_with(&p, req(), timer)).await;
+        assert!(r.is_err(), "the provider never answers");
+        assert_eq!(count(c, "cancelled"), 1);
+    }
+
+    /// A provider yielding one `End`, with a chosen label and metering flag.
+    struct Labelled(&'static str, bool);
+    #[async_trait]
+    impl LlmProvider for Labelled {
+        async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::End { stop_reason: "end_turn".into() })])))
+        }
+        fn provider_label(&self) -> &str {
+            self.0
+        }
+        fn meters_requests(&self) -> bool {
+            self.1
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_meters_itself_is_not_counted_again() {
+        use crate::turn::metrics::LlmOutcome;
+        let ok = |label: &str| {
+            let mut out = String::new();
+            crate::turn::metrics::render(&mut out);
+            let key = format!("kubeclaw_llm_requests_total{{outcome=\"{}\",provider=\"{label}\"}} ", LlmOutcome::Ok.as_str());
+            out.lines().find_map(|l| l.strip_prefix(key.as_str())).map_or(0, |v| v.parse::<u64>().unwrap())
+        };
+        let mut s = complete_metered(&Labelled("meters-itself-test", true), req()).await.unwrap();
+        while s.next().await.is_some() {}
+        assert_eq!(ok("meters-itself-test"), 0);
+        let mut s = complete_metered(&Labelled("counted-by-wrapper-test", false), req()).await.unwrap();
+        while s.next().await.is_some() {}
+        assert_eq!(ok("counted-by-wrapper-test"), 1);
+    }
 
     #[test]
     fn content_parts_serialise_to_the_documented_blocks() {
@@ -191,6 +396,26 @@ mod tests {
             }
         }
         assert!(!Bare.supports_images(), "the default must be opt-in");
+    }
+
+    #[test]
+    fn the_per_model_capability_methods_default_to_the_plain_ones() {
+        struct Capable;
+        #[async_trait]
+        impl LlmProvider for Capable {
+            async fn complete(&self, _: CompletionRequest) -> anyhow::Result<CompletionStream> {
+                anyhow::bail!("unused")
+            }
+            fn supports_images(&self) -> bool {
+                true
+            }
+            fn supports_document(&self, mime: &str) -> bool {
+                mime == "application/pdf"
+            }
+        }
+        assert!(Capable.supports_images_for("any-model"));
+        assert!(Capable.supports_document_for("any-model", "application/pdf"));
+        assert!(!Capable.supports_document_for("any-model", "text/plain"));
     }
 
     #[test]

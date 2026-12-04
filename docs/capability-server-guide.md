@@ -4,7 +4,7 @@ Audience: you are writing the MCP server that the coordinator dials. This page p
 sections that hold the detail. The outbound side (calling the LLM and other capabilities from your server) is
 `docs/capability-author-guide.md`; the client behaviour you must build against is its
 [section 5i](capability-author-guide.md#5i-what-the-coordinator-sends-you). A working example is
-`reference/capability-echo`. Authority: `docs/specs/2026-09-12-v2-architecture-design.md` section 6.3 and
+`reference/capability-echo` (built on the capability SDK, as are `reference/capability-summarise`, `capability-external` and `capability-auth-proxy`). Authority: `docs/specs/2026-09-12-v2-architecture-design.md` section 6.3 and
 `docs/specs/2026-09-14-v2-m2b-capabilities.md`.
 
 This is a separate file because the author guide is organised around outbound calls and is already long. This page is an
@@ -15,6 +15,8 @@ ordered walkthrough that mostly links; the facts live where they are linked.
 A capability is an MCP server reachable over streamable HTTP at one URL (the `endpoint` in its manifest, usually ending in
 `/mcp`). The coordinator is its only client. It lists your tools, and the model can call them as `<capability>__<tool>`. It may
 also call your hooks (section 6). A server that exposes no hooks is a plain tool provider.
+
+Every manifest field, with type, required/default and meaning, is in [capability author guide section 5r](capability-author-guide.md#5r-capability-manifest-reference).
 
 You are semi-trusted. You hold no LLM credential; you reach the model only through the gateway (author guide, section 1 to 3).
 
@@ -44,6 +46,11 @@ Every request carries `Authorization: Bearer <identity token>`. Verify it before
 [section 5b](capability-author-guide.md#5b-verifying-the-identity-token). `sub` is the user. Who the user is beyond the id (name,
 email, groups) is [section 5c](capability-author-guide.md#5c-principal-claims-who-is-the-user), and only if your manifest asks.
 
+**Use the SDK.** A Rust author depends on `kubeclaw-capability-sdk` with `features = ["fetch"]`: `bearer_token`, `KeyClient::verify_with_refresh` (strict: tool calls only; `verify_purpose_with_refresh` for the hook purposes)
+and the typed hook arguments and results replace the verification code above (versioning and how to pin it: channel adapter guide,
+section 17). A TypeScript author verifies against `GET {broker_url}/keys.jwks` with the stock `jose` block of
+[section 5b](capability-author-guide.md#verifying-with-a-stock-jose-library-typescript).
+
 Authorization to reach you is decided by the coordinator, per capability or, when the operator grants `capability:<name>/<tool>`, per tool
 ([section 5j](capability-author-guide.md#5j-what-kubeclaw-does-not-do-for-you)). Anything finer is yours to decide from the token.
 
@@ -71,7 +78,7 @@ What your tool returns, and what the model and the user each see, is
 ## 6. Hooks
 
 A hook is a tool with a reserved name. You declare the ones you serve in the manifest's `hooks` array; no other `kubeclaw/` or `kubeclaw.` name is
-accepted there. Each hook has two spellings: the dotted form is preferred and the `kubeclaw/` form remains accepted (`kubeclaw/on_attachment`, `kubeclaw/on_turn_pre`, `kubeclaw/on_turn_post`, `kubeclaw/on_tool_result`, `kubeclaw/on_principal_disabled`, `kubeclaw/on_principal_enabled`, `kubeclaw/on_principal_erased`, `kubeclaw/on_task_complete`). Declaring both spellings of one hook is a 400, and the coordinator calls you with the
+accepted there. Each hook has two spellings: the dotted form is preferred and the `kubeclaw/` form remains accepted (`kubeclaw/on_attachment`, `kubeclaw/on_turn_pre`, `kubeclaw/on_turn_reply`, `kubeclaw/on_turn_post`, `kubeclaw/on_tool_result`, `kubeclaw/on_tool_call`, `kubeclaw/on_principal_disabled`, `kubeclaw/on_principal_enabled`, `kubeclaw/on_principal_erased`, `kubeclaw/on_task_complete`: ten hooks in all). Declaring both spellings of one hook is a 400, and the coordinator calls you with the
 spelling your manifest declared. The turn hooks are hidden from the model but not outside authorization: the coordinator calls them only for a principal
 who may reach `capability:<your name>`. The three principal-lifecycle hooks are the exception (they are about a user, not called for one; see the capability author guide section 5m). Unlike the lifecycle hooks, which are not checked against any grant, `kubeclaw.on_task_complete` is checked against the task principal's `capability:<name>` grant under the task channel's ceiling (author guide section 5o). Authority: architecture spec section 6.3; M2b spec section 6; code in
 `crates/coordinator/src/turn/hooks.rs`. The attachment hook has its own walkthrough: [Writing an attachment hook](capability-author-guide.md#5n-writing-an-attachment-hook).

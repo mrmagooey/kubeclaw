@@ -322,6 +322,7 @@ async fn spawn_server_service_configured(
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let mut deps = TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -946,6 +947,105 @@ async fn an_inbound_message_from_an_unlinked_identity_falls_back_to_anonymous_no
     // to completion for the anonymous principal, not merely that no error
     // was set.
     let _ = registry; // keep the registry alive for the duration of the test
+    drop(tx);
+}
+
+/// Docs/specs/2026-12-02-v2-governance-docs-tests.md 1: an erased user's identity rows are KEPT (the tombstone needs them), so a later
+/// message from the channel identity resolves to the disabled account. On a `none` channel no conversation claim is made, so the turn is
+/// refused at admission with the anonymous text (`turn_error`, "not permitted: this identity has no access on this channel"): not the
+/// anonymous principal's turn, not a provisioned user, and not `identity_invalid` (that is the `oidc_jwt` answer). Pins a NEW and an
+/// EXISTING conversation.
+#[tokio::test]
+async fn an_erased_users_channel_identity_is_refused_not_anonymous_not_provisioned() {
+    let (pool, _container) = test_pool().await;
+    insert_channel(&pool, "chan-erased", "cred").await;
+    let user = link_identity_with_grants(&pool, "chan-erased", "gone-native", &[]).await;
+    // Channel-level bucket: an anonymous fallback (the thing this test says does NOT happen) would otherwise fail on quota instead.
+    insert_channel_llm_turn_bucket(&pool, "chan-erased").await;
+
+    let llm = FakeLlm::scripted(vec![
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("hello before erase".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End { stop_reason: "end_turn".to_string() },
+        ],
+        // Would be consumed (and shown) if the erased identity ever reached the model.
+        vec![
+            kubeclaw_coordinator::llm::StreamEvent::TextDelta("MODEL REACHED".to_string()),
+            kubeclaw_coordinator::llm::StreamEvent::End { stop_reason: "end_turn".to_string() },
+        ],
+    ]);
+    let (registry, addr) = spawn_server(pool.clone(), llm, HashMap::new(), None).await;
+    let mut client = ChannelServiceClient::connect(format!("http://{addr}")).await.unwrap();
+    let (tx, rx) = mpsc::channel(8);
+    tx.send(register_msg("chan-erased")).await.unwrap();
+    let mut req = Request::new(ReceiverStream::new(rx));
+    req.metadata_mut().insert(CRED_HEADER, MetadataValue::try_from("cred").unwrap());
+    let mut inbound_stream = client.session(req).await.unwrap().into_inner();
+
+    async fn send_and_end(
+        tx: &mpsc::Sender<ChannelMsg>,
+        stream: &mut tonic::Streaming<CoordinatorMsg>,
+        conversation_ref: &str,
+        key: &str,
+    ) -> OutboundEnd {
+        tx.send(ChannelMsg {
+            payload: Some(channel_msg::Payload::Inbound(Inbound {
+                conversation_ref: conversation_ref.to_string(),
+                native_identity: "gone-native".to_string(),
+                text: "hi again".to_string(),
+                attachments: vec![],
+                reply_to: String::new(),
+                idempotency_key: key.to_string(),
+                ts: 0,
+                signed_payload: vec![],
+                signed_request: None,
+                control: 0,
+                conversation_kind: 0,
+                attested_fingerprint: String::new(),
+                native_message_id: String::new(),
+                approval_id: String::new(),
+                arguments_sha256: String::new(),
+            })),
+        })
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let msg = stream.message().await.expect("stream must not error").expect("stream must not end before OutboundEnd");
+                if let Some(coordinator_msg::Payload::OutboundEnd(e)) = msg.payload {
+                    return e;
+                }
+            }
+        })
+        .await
+        .expect("an erased identity must get a terminal refusal, not silence")
+    }
+
+    // An existing conversation, created while the user was active.
+    let before = send_and_end(&tx, &mut inbound_stream, "conv-existing", "k0").await;
+    assert!(before.error.is_none(), "the active user's turn runs: {:?}", before.error);
+    assert_eq!(before.text, "hello before erase");
+
+    // Disable and erase (the tombstone: row kept, identity rows kept).
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(user).execute(&pool).await.unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&pool, user, kubeclaw_store::PrincipalId(user), "admin")
+        .await
+        .expect("erase the user");
+    let users_before: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user""#).fetch_one(&pool).await.unwrap();
+
+    for (conversation_ref, key) in [("conv-new", "k1"), ("conv-existing", "k2")] {
+        let end = send_and_end(&tx, &mut inbound_stream, conversation_ref, key).await;
+        let err = end.error.as_ref().unwrap_or_else(|| panic!("{conversation_ref}: an erased identity must be refused, got text {:?}", end.text));
+        assert_eq!(err.code, "turn_error", "{conversation_ref}");
+        assert_eq!(err.message, "not permitted: this identity has no access on this channel", "{conversation_ref}");
+        assert!(!end.text.contains("MODEL REACHED"), "{conversation_ref}: the model must not run");
+    }
+
+    let identities: i64 = sqlx::query_scalar("SELECT count(*) FROM identity WHERE user_id = $1").bind(user).fetch_one(&pool).await.unwrap();
+    assert_eq!(identities, 1, "the identity row is kept: it is what keeps the block");
+    let users_after: i64 = sqlx::query_scalar(r#"SELECT count(*) FROM "user""#).fetch_one(&pool).await.unwrap();
+    assert_eq!(users_after, users_before, "no user row was provisioned for the erased identity");
+    let _ = registry;
     drop(tx);
 }
 
@@ -3396,13 +3496,27 @@ async fn a_hanging_verifier_is_cut_off_so_it_cannot_hold_the_session_gate_foreve
 
 // ---------- #171: queued key order; graceful stop waits for in-flight inbounds ----------
 
-#[tokio::test]
-async fn a_queued_message_ended_by_shutdown_releases_its_recorded_key() {
-    let (pool, _g) = test_pool().await;
+/// k1 running (held), k2 queued behind it with its key recorded; the process is shut down under `recovery_max_age_secs`.
+async fn shutdown_with_queued_k2(
+    recovery_max_age_secs: u64,
+) -> (
+    PgPool,
+    kubeclaw_test_support::Guard,
+    tonic::Streaming<CoordinatorMsg>,
+    mpsc::Sender<ChannelMsg>,
+    OutboundStart,
+) {
+    let (pool, g) = test_pool().await;
     insert_channel(&pool, "chan-qs", "cred").await;
     link_identity_with_grants(&pool, "chan-qs", "alice-native", &[]).await;
     let (llm, mut started, _release) = gated();
     let (deps, _registry, addr) = spawn_server_with(pool.clone(), llm, HashMap::new(), None).await;
+    deps.turn_control
+        .set_restart_policy(kubeclaw_coordinator::turn::control::RestartPolicy {
+            recovery_max_age: Duration::from_secs(recovery_max_age_secs),
+            max_resumes: 3,
+            resume_max_age: Duration::from_secs(3600),
+        });
     let (tx, mut stream) = connect_and_register(addr, "chan-qs", "cred").await;
     send_in(&tx, inbound_from("alice-native", "conv", "k1")).await;
     recv_start(&mut stream).await;
@@ -3415,6 +3529,32 @@ async fn a_queued_message_ended_by_shutdown_releases_its_recorded_key() {
         "the key is recorded by the time the queued Start is out"
     );
     deps.turn_control.shutdown();
+    (pool, g, stream, tx, s2)
+}
+
+#[tokio::test]
+async fn a_queued_message_ended_by_shutdown_keeps_its_recorded_key_and_gets_no_end() {
+    let (pool, _g, mut stream, _tx, s2) = shutdown_with_queued_k2(900).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), stream.message())
+            .await
+            .is_err(),
+        "no End is sent for the left message"
+    );
+    assert!(
+        inbound_seen_row_exists(&pool, "chan-qs", "conv", "alice-native", "k2").await,
+        "the left message keeps its key, so a replay is deduped and the next process runs it"
+    );
+    let row = kubeclaw_store::turn::get(&pool, uuid::Uuid::parse_str(&s2.turn_id).unwrap())
+        .await
+        .unwrap()
+        .expect("row");
+    assert_eq!(row.state, kubeclaw_store::turn::TurnState::Queued, "{row:?}");
+}
+
+#[tokio::test]
+async fn a_queued_message_ended_by_shutdown_with_recovery_off_releases_its_recorded_key() {
+    let (pool, _g, mut stream, _tx, s2) = shutdown_with_queued_k2(0).await;
     let end = recv_end(&mut stream).await;
     assert_eq!(end.turn_id, s2.turn_id);
     assert_eq!(

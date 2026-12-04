@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Cluster-admin half of a least-privilege install (deploy/reference/deployer-rbac.yaml). Applies, from the RENDERED
+# Cluster-admin half of a least-privilege install (deploy/reference/deployer/). Applies, from the RENDERED
 # overlay, every object the deployer is not allowed to write: Namespaces and all RBAC (Role, RoleBinding, ClusterRole,
 # ClusterRoleBinding). Then labels each Namespace for Pod Security. Run it as a cluster admin
 #   * before the deployer's first `kubectl apply -k`, and
 #   * again before every upgrade that changes a Namespace or RBAC object (the deployer's apply is refused until you do).
 #
 #   deploy/reference/admin-bootstrap.sh [OVERLAY_DIR] [PSA_LEVEL]     # defaults: deploy/overlays/production baseline
-#   deploy/reference/admin-bootstrap.sh --secret-namespaces           # apply deploy/secret-namespaces (whole)
+#   deploy/reference/admin-bootstrap.sh --secret-namespaces [DIR]     # apply deploy/secret-namespaces (or your copy DIR)
+#
+# A second install in the cluster runs this with its own overlay copy as OVERLAY_DIR and its own copy of
+# deploy/secret-namespaces; the deployer's RBAC is deploy/reference/deployer (edit its install-namespace.yaml per tenant).
 #
 # It must be `kubectl apply` of the same render the deployer applies: the deployer's own apply then finds the
 # last-applied annotation unchanged and sends nothing for these objects. An object made with `kubectl create`, or from a
@@ -23,7 +26,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [ "${1:-}" = --secret-namespaces ]; then
   # Namespaces + the broker's Roles only; the deployer needs nothing in these namespaces.
-  exec kubectl apply -k "$root/deploy/secret-namespaces"
+  exec kubectl apply -k "$(cd "${2:-$root/deploy/secret-namespaces}" && pwd)"   # DIR relative to the caller's directory
 fi
 overlay="$(cd "${1:-$root/deploy/overlays/production}" && pwd)"   # relative to the caller's directory
 psa=${2:-baseline}

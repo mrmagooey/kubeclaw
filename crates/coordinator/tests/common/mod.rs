@@ -20,8 +20,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use uuid::Uuid;
 
-pub mod admin_http;
 pub mod activity_world;
+pub mod admin_http;
 pub mod approvals_world;
 pub mod upstream_stub;
 
@@ -186,6 +186,7 @@ pub async fn grant_role(
 pub fn test_deps(pool: PgPool) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -648,17 +649,22 @@ pub fn run_cli(args: &[&str], stdin_input: Option<&str>) -> CliOutput {
 
 /// HTTP login against the admin server (the CLI path is `run_cli`'s `login`).
 pub async fn http_login(addr: std::net::SocketAddr, username: &str, password: &str) -> String {
-    reqwest::Client::new()
+    let resp = reqwest::Client::new()
         .post(format!("http://{addr}/authenticate"))
         .json(&serde_json::json!({ "type": "local", "username": username, "password": password }))
         .send()
         .await
-        .unwrap()
-        .json::<serde_json::Value>()
-        .await
-        .unwrap()["token"]
+        .unwrap();
+    let status = resp.status();
+    let body = resp.text().await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_else(|e| {
+        panic!("login of {username:?} answered {status} with a non-JSON body {body:?}: {e}")
+    });
+    v["token"]
         .as_str()
-        .expect("login must return a token")
+        .unwrap_or_else(|| {
+            panic!("login of {username:?} answered {status} without a token: {body}")
+        })
         .to_string()
 }
 
@@ -873,6 +879,7 @@ pub fn rich_deps(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         llm,
         capabilities,
         outbound,
@@ -1083,9 +1090,17 @@ pub async fn completed_task(
     is_error: bool,
 ) -> kubeclaw_store::task::TaskRow {
     running_task(pool, principal, conv_ref, ext).await;
-    match kubeclaw_store::task::complete_task(pool, "capability", "echo", ext, &content, is_error, kubeclaw_store::task::ResultFiltered::None)
-        .await
-        .unwrap()
+    match kubeclaw_store::task::complete_task(
+        pool,
+        "capability",
+        "echo",
+        ext,
+        &content,
+        is_error,
+        kubeclaw_store::task::ResultFiltered::None,
+    )
+    .await
+    .unwrap()
     {
         kubeclaw_store::task::CompleteOutcome::Completed(r) => r,
         other => panic!("{other:?}"),

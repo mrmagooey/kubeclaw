@@ -1,0 +1,29 @@
+# The self-host quick start (docs/specs/2026-12-01-v2-selfhost-first-run.md Q8): the production overlay, the chat adapter, a marker
+# ConfigMap and no e2e OIDC values. It is NOT installable on its own: pick exactly ONE model component on top of it.
+#
+#   components/quickstart-demo   no API key: an in-cluster fake-llm answers (model id claude-3-5-sonnet-fake)
+#   components/quickstart-real   api.anthropic.com through the broker (the operator supplies KUBECLAW_MODEL and the key)
+#
+# scripts/quickstart/up.sh writes a small generated kustomization that references this overlay and one of those components, sets
+# the image tags and (real mode) KUBECLAW_MODEL; see "Setting the images" below. Fixed to the namespace `kubeclaw`: the catalog
+# components restate hosts for it, like docs/INSTALL.md section 8.
+#
+# Images. Every image here is the `REGISTRY/<name>:CHANGEME` placeholder (broker and coordinator from the production overlay;
+# fake-llm and channel-http from their components). The generated kustomization must set ALL FOUR with `images:` (name
+# `REGISTRY/<name>`), and ALSO repeat the production overlay's replacement that copies the coordinator image into
+# KUBECLAW_WORKSPACE_INIT_IMAGE: `images:` never rewrites an env value, and the production replacement already ran one level
+# down, on the placeholder. e2e/tests/install_render.rs (quickstart_*) renders exactly that generated shape.
+#
+# Removed from the coordinator: the e2e OIDC wiring the base carries (issuer, channel audience, JWKS URL, admin audience). The
+# quick start has no identity provider; the admin logs in with the local password and `me` is a channel-only user.
+namespace: kubeclaw
+resources:
+  - ../production
+  - marker.yaml
+components:
+  - ../../components/quickstart-channel
+patches:
+  - path: coordinator-no-oidc-patch.yaml
+    target:
+      kind: Deployment
+      name: coordinator

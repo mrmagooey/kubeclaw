@@ -256,6 +256,9 @@ pub struct TaskRow {
     /// The task group this row belongs to (`kubeclaw/join_tasks`); `None` for an ungrouped row and after a detach. Kept on a
     /// delivered member so `list_tasks` still shows it.
     pub group_id: Option<uuid::Uuid>,
+    /// When the retention pass cleared `result_content` of an undeliverable / refused task; NULL otherwise (the erase paths
+    /// null the result without setting it).
+    pub result_pruned_at: Option<DateTime<Utc>>,
     /// Filled by the admin list only (a join); `None` everywhere else.
     pub username: Option<String>,
 }
@@ -295,6 +298,7 @@ pub(crate) struct TaskRowRaw {
     progress_at: Option<DateTime<Utc>>,
     origin_tool: Option<String>,
     group_id: Option<uuid::Uuid>,
+    result_pruned_at: Option<DateTime<Utc>>,
     #[sqlx(default)]
     username: Option<String>,
 }
@@ -340,6 +344,7 @@ impl TryFrom<TaskRowRaw> for TaskRow {
             progress_at: r.progress_at,
             origin_tool: r.origin_tool,
             group_id: r.group_id,
+            result_pruned_at: r.result_pruned_at,
             username: r.username,
         })
     }
@@ -350,7 +355,7 @@ const COLS: &str = "id, source, capability, external_id, principal, channel_inst
     delivery_attempts, delivery_reason, next_attempt_at, created_at, deadline_at, ended_at, \
     delivered_at, cancelled_by, cancel_reason, result_is_error, result_preview, result_content, \
     result_filtered, nested_calls, cap_notified_at, cap_notify_attempts, notice_sent_at, \
-    progress_note, progress_at, origin_tool, group_id";
+    progress_note, progress_at, origin_tool, group_id, result_pruned_at";
 
 pub(crate) fn rows(raw: Vec<TaskRowRaw>) -> anyhow::Result<Vec<TaskRow>> {
     raw.into_iter().map(TaskRow::try_from).collect()
@@ -855,6 +860,17 @@ pub async fn admin_cancel_task(
     id: TaskId,
     actor: PrincipalId,
 ) -> anyhow::Result<CancelTaskOutcome> {
+    cancel_task_as(pool, id, actor, "admin").await
+}
+
+/// Unscoped cancel by an actor (`via` `'admin'` or `'self'`): `task.cancelled_by` = `<via>:<actor uuid>`.
+/// `admin_cancel_task` is the `'admin'` wrapper.
+pub async fn cancel_task_as(
+    pool: &PgPool,
+    id: TaskId,
+    actor: PrincipalId,
+    via: &str,
+) -> anyhow::Result<CancelTaskOutcome> {
     let mut tx = pool.begin().await?;
     let status: Option<String> =
         sqlx::query_scalar("SELECT status FROM task WHERE id = $1 FOR UPDATE")
@@ -866,7 +882,7 @@ pub async fn admin_cancel_task(
     };
     let status = TaskStatus::parse(&status)
         .ok_or_else(|| anyhow::anyhow!("unknown task.status {status:?}"))?;
-    finish_cancel(tx, id, status, &format!("admin:{}", actor.0)).await
+    finish_cancel(tx, id, status, &format!("{via}:{}", actor.0)).await
 }
 
 /// What gateway admission needs about a LIVE task.
@@ -1160,6 +1176,55 @@ pub async fn principal_is_active(pool: &PgPool, principal: PrincipalId) -> anyho
     Ok(active == Some(true))
 }
 
+/// Characters of a task's text kept by [`api_result_text`]: the 16000-character report plus its framing header line (about 100 characters)
+/// with slack. The SQL is built from this constant, so the two cannot drift.
+pub const API_RESULT_TEXT_CHARS: i32 = 16400;
+
+/// The text blocks of the task's `result_content` joined by newline and cut to [`API_RESULT_TEXT_CHARS`] characters IN SQL: the stored
+/// blob may hold megabytes of forwarded files and is never loaded, and each block is cut inside the lateral before the aggregate, so a
+/// huge block is not aggregated whole. `None` when the task has no result or no text block.
+pub async fn api_result_text(pool: &PgPool, id: uuid::Uuid) -> anyhow::Result<Option<String>> {
+    let n = API_RESULT_TEXT_CHARS;
+    Ok(sqlx::query_scalar(&format!(
+        "SELECT left(string_agg(b.t, E'\\n' ORDER BY b.ord), {n}) \
+           FROM task k, LATERAL (SELECT left(e->>'text', {n}) AS t, o AS ord \
+                                   FROM jsonb_array_elements(CASE WHEN jsonb_typeof(k.result_content) = 'array' THEN k.result_content ELSE '[]'::jsonb END) \
+                                        WITH ORDINALITY AS x(e, o) \
+                                  WHERE e->>'type' = 'text' AND e->>'text' IS NOT NULL) b \
+          WHERE k.id = $1 \
+          GROUP BY k.id"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Which cap, if any, a new agent task would hit ([`agent_headroom`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Headroom {
+    Ok,
+    /// The principal has [`MAX_RUNNING_TASKS_PER_PRINCIPAL`] running tasks (all sources).
+    PrincipalCap,
+    /// `global_cap` running agent tasks exist.
+    GlobalCap,
+}
+
+/// Read-only: the counts [`create_task`] checks for an agent task, per-principal first. Not a reservation: a concurrent create can
+/// still take the last slot, and `create_task` decides finally.
+pub async fn agent_headroom(pool: &PgPool, principal: uuid::Uuid, global_cap: i64) -> anyhow::Result<Headroom> {
+    let running: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE principal = $1 AND status = 'running'")
+        .bind(principal)
+        .fetch_one(pool)
+        .await?;
+    if running >= MAX_RUNNING_TASKS_PER_PRINCIPAL {
+        return Ok(Headroom::PrincipalCap);
+    }
+    let global: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE source = 'agent' AND status = 'running'")
+        .fetch_one(pool)
+        .await?;
+    Ok(if global >= global_cap { Headroom::GlobalCap } else { Headroom::Ok })
+}
+
 /// `COLS` without the (up to 16 MiB) result: the same columns, `result_content` selected as NULL. A batch of due
 /// rows must never hold more than one result in memory (`load_result_content` fetches it per row, at injection).
 pub(crate) fn cols_without_content() -> String {
@@ -1313,6 +1378,7 @@ pub async fn inject_result(
     assistant_content: &serde_json::Value,
     tool_content: &serde_json::Value,
     output: Option<OutputFlip<'_>>,
+    turn: Option<crate::turn::TurnLink>,
 ) -> anyhow::Result<InjectOutcome> {
     let mut tx = pool.begin().await?;
     // Lock order matches `erase_core` (conversation, then tasks), so a concurrent erase cannot deadlock the message INSERT below.
@@ -1367,11 +1433,39 @@ pub async fn inject_result(
     if let Some(o) = output.filter(|o| o.bind) {
         crate::attachment::bind_attachments(&mut tx, ids[0], &channel_instance_id, &[o.sha256.to_string()]).await?;
     }
+    // docs/specs/2026-12-01-v2-turn-resume.md section 6 item 3: the turn's resume record, in the same transaction (nothing on `AlreadyHandled`).
+    if let Some(turn) = turn {
+        crate::turn::merge_resume(
+            &mut *tx,
+            turn.id,
+            &crate::turn::ResumePatch {
+                phase: Some(crate::turn::ResumePhase::Input),
+                input_last_id: Some(ids[1]),
+                task_ids: Some(vec![id.0]),
+                started_via: turn.started_via,
+                ..Default::default()
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
     Ok(InjectOutcome::Injected {
         assistant_id: ids[0],
         tool_id: ids[1],
     })
+}
+
+/// Whether every task of `ids` exists with `delivery_status = 'delivered'` (not `refused`, `undeliverable`, `pending`). `false` for an
+/// empty list or a missing id. Safety net of a resumed follow-up (docs/specs/2026-12-01-v2-turn-resume.md 8.3).
+pub async fn all_delivered(pool: &PgPool, ids: &[uuid::Uuid]) -> anyhow::Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task WHERE id = ANY($1) AND delivery_status = 'delivered'")
+        .bind(ids)
+        .fetch_one(pool)
+        .await?;
+    Ok(n == i64::try_from(ids.len())?)
 }
 
 /// Claims the one-shot undeliverable notice (spec §9.6): only the caller whose `UPDATE` matched sends it.
@@ -1517,4 +1611,37 @@ pub async fn record_progress(
     Ok(ProgressOutcome::RateLimited {
         retry_after_secs: wait.unwrap_or(1).max(1) as u64,
     })
+}
+
+/// The `running` tasks of a principal (`SELECT id FROM task WHERE principal = $1 AND status = 'running'`): the user-erase
+/// route cancels each.
+pub async fn running_task_ids_of_principal(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: uuid::Uuid,
+) -> Result<Vec<uuid::Uuid>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM task WHERE principal = $1 AND status = 'running'")
+        .bind(principal)
+        .fetch_all(db)
+        .await
+}
+
+/// Step 0 of a background subagent run's completion attempt (the coordinator owns the transaction): `SET LOCAL
+/// lock_timeout = '2s'` then `SET LOCAL statement_timeout = '5s'`, on the caller's transaction, so a stuck lock fails the
+/// attempt well inside its budget.
+pub async fn set_local_attempt_timeouts(conn: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
+    sqlx::query("SET LOCAL lock_timeout = '2s'").execute(&mut *conn).await?;
+    sqlx::query("SET LOCAL statement_timeout = '5s'").execute(&mut *conn).await?;
+    Ok(())
+}
+
+/// Step 1 of that attempt: locks the task row (`FOR UPDATE`) on the caller's transaction and returns `(status, deadline_at >
+/// now())`; `None` when the task row is gone (erased).
+pub async fn lock_status_within_deadline(
+    conn: &mut sqlx::PgConnection,
+    id: TaskId,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as("SELECT status, deadline_at > now() FROM task WHERE id = $1 FOR UPDATE")
+        .bind(id.0)
+        .fetch_optional(conn)
+        .await
 }

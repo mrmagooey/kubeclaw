@@ -1,0 +1,16 @@
+apiVersion: v1
+data:
+{{- if .Values.broker.catalogJson }}
+  catalog.json: |{{ .Values.broker.catalogJson | trimSuffix "\n" | nindent 4 }}
+{{- else }}
+  catalog.json: |
+    {
+      "entries": [
+        { "id": "gw", "host": "coordinator.{{ .Release.Namespace }}.svc.cluster.local", "port": 9003 }
+      ]
+    }
+{{- end }}
+kind: ConfigMap
+metadata:
+  name: broker-catalog
+  namespace: {{ .Release.Namespace | quote }}

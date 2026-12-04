@@ -226,22 +226,33 @@ impl RunHandle {
 /// L5: the heartbeat task. Every `lease / 3` it renews this process's rows and fences the runs it lost. It runs until
 /// `BackgroundJobs::shutdown_agents` (graceful shutdown) stops it, NOT at the shutdown signal: the process keeps its rows alive while
 /// it still drains, and hands them over only after the runs are stopped. A failed beat is logged and retried at the next tick.
-pub async fn run_heartbeat(background: Arc<BackgroundJobs>, pool: PgPool) {
-    let mut interval = tokio::time::interval(background.agent_lease() / 3);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = interval.tick() => {
-                if let Err(error) = background.heartbeat_once(&pool).await {
-                    tracing::warn!(?error, "the agent run lease heartbeat failed; retrying at the next tick");
+///
+/// Reports to the `background_heartbeat` loop (registered when this is called). Its normal end after `shutdown_agents` is expected.
+pub fn run_heartbeat(background: Arc<BackgroundJobs>, pool: PgPool) -> impl std::future::Future<Output = ()> + Send + 'static {
+    crate::supervise::guarded("background_heartbeat", move |handle| async move {
+        let mut interval = tokio::time::interval(background.agent_lease() / 3);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    if let Err(error) = background.heartbeat_once(&pool).await {
+                        handle.pass(crate::supervise::PassResult::Failed);
+                        tracing::warn!(?error, "the agent run lease heartbeat failed; retrying at the next tick");
+                    } else {
+                        handle.pass(crate::supervise::PassResult::Ok);
+                    }
+                }
+                () = background.stopped.notified() => {
+                    handle.finish(); // `shutdown_agents` stopped it: a normal end
+                    return;
                 }
             }
-            () = background.stopped.notified() => return,
+            if background.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                handle.finish();
+                return;
+            }
         }
-        if background.stopping.load(std::sync::atomic::Ordering::SeqCst) {
-            return;
-        }
-    }
+    })
 }
 
 /// Removes the id on EVERY exit of the supervisor, including a panic (unwinding drops locals) and the early return of
@@ -303,6 +314,12 @@ impl BackgroundJobs {
 
     pub(crate) fn output_rules(&self) -> &Arc<crate::output_rules::OutputRules> {
         &self.rules
+    }
+
+    /// Test accessor: the rules handle a finished Job's result is filtered by (the startup wiring tests compare it to the process's one handle).
+    #[cfg(any(test, feature = "test-fakes"))]
+    pub fn output_rules_handle(&self) -> Arc<crate::output_rules::OutputRules> {
+        self.rules.clone()
     }
 
     /// `None` when a run of this task is already in flight in this process.

@@ -42,8 +42,7 @@ pub async fn find_catalog_drift(
 
     // An id that names an OPERATOR service is not drift (spec 5.1): services are resolved at dispatch, not from the catalog.
     let service_names: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT name FROM service WHERE owner_user_id IS NULL")
-            .fetch_all(pool)
+        kubeclaw_store::service::operator_service_names(pool)
             .await?
             .into_iter()
             .collect();

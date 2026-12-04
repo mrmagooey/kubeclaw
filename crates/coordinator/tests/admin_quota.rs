@@ -466,9 +466,9 @@ async fn a_capacity_decrease_clamps_tokens_down_but_an_increase_leaves_them_unto
 /// The authorization gate: an admin holding an unrelated admin grant
 /// (`admin:users`, not `admin:quota`) is refused with 403 on all three
 /// verbs; the same admin, once granted `admin:quota`, succeeds (positive
-/// control). This is also the property the report's mutation check targets
-/// -- see the report for the observed failure when `require_admin_grant` is
-/// temporarily removed from each handler.
+/// control). This is also the property a mutation of the access table
+/// targets: changing a quota route's `Access::Grant` entry (router registration)
+/// makes this test fail.
 #[tokio::test]
 async fn each_quota_route_requires_admin_quota_not_a_different_kind() {
     let (pool, _c) = test_pool().await;

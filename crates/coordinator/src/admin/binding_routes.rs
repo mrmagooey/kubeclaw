@@ -30,7 +30,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_policy::{channel_trust, first_uncovered, Grant, PermissionSet, ResourceRef};
 use kubeclaw_store::rbac::{
@@ -43,10 +43,9 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation::{self, NotDominated};
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:roles";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -112,13 +111,8 @@ pub(crate) async fn ceiling_cap_warnings(
     if subject_kind != "channel_instance" {
         return Ok((Vec::new(), None));
     }
-    let row: Option<(String, Option<String>)> = sqlx::query_as(
-        "SELECT cm.verification, ci.ceiling_role FROM channel_instance ci \
-         JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
-    )
-    .bind(subject)
-    .fetch_optional(pool)
-    .await?;
+    let row: Option<(String, Option<String>)> =
+        kubeclaw_store::registry::channel_verification_and_ceiling_role(pool, subject).await?;
     let (verification, override_role) = match row {
         Some((v, o)) => (Some(v), o),
         None => (None, None),
@@ -160,9 +154,7 @@ async fn user_id_of(pool: &sqlx::PgPool, subject_kind: &str, subject: &str) -> O
     if subject_kind != "user" {
         return None;
     }
-    sqlx::query_scalar::<_, uuid::Uuid>(r#"SELECT id FROM "user" WHERE username = $1"#)
-        .bind(subject)
-        .fetch_optional(pool)
+    kubeclaw_store::rbac::user_id_by_username(pool, subject)
         .await
         .ok()
         .flatten()
@@ -182,12 +174,9 @@ pub(crate) struct BindingRequest {
 /// the dominance check actually runs.
 pub async fn create_binding_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<BindingRequest>,
 ) -> Result<(StatusCode, Json<CreateBindingResponse>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let actor_grants = state
         .policy
         .effective_grants(principal)
@@ -298,7 +287,7 @@ pub async fn create_binding_route(
 /// dominance, applied inside `rbac::delete_binding` itself.
 pub async fn delete_binding_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path((role, subject_kind, subject)): Path<(String, String, String)>,
 ) -> Result<StatusCode, AdminError> {
     let body = BindingRequest {
@@ -306,8 +295,6 @@ pub async fn delete_binding_route(
         subject_kind,
         subject,
     };
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
 
     let actor_grants = state
         .policy
@@ -388,11 +375,7 @@ async fn render_bindings(
         .filter_map(|b| b.subject_id.parse().ok())
         .collect();
     let names: std::collections::HashMap<uuid::Uuid, String> =
-        sqlx::query_as::<_, (uuid::Uuid, String)>(
-            r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#,
-        )
-        .bind(&ids)
-        .fetch_all(pool)
+        kubeclaw_store::rbac::usernames_by_ids(pool, &ids)
         .await
         .map_err(|_| AdminError::internal())?
         .into_iter()
@@ -426,12 +409,10 @@ async fn render_bindings(
 /// read carries no escalation risk, same reasoning as `list_roles_route`.
 pub async fn list_bindings_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListBindingsQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<BindingResponse>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     // The `subject` filter is in the write routes' vocabulary (a username for `user` bindings), so it applies after rendering.
     let bindings = rbac::list_bindings(&state.pool, q.role.as_deref(), None)
@@ -450,11 +431,9 @@ pub async fn list_bindings_route(
 /// `GET /admin/bindings/:role/:subject_kind/:subject`: one binding. 404 when the triple is not bound.
 pub async fn get_binding_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path((role, subject_kind, subject)): Path<(String, String, String)>,
 ) -> Result<Json<BindingResponse>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let bindings = rbac::list_bindings(&state.pool, Some(&role), None)
         .await
         .map_err(|_| AdminError::internal())?;

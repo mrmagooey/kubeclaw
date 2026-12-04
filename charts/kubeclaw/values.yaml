@@ -1,0 +1,79 @@
+# Values of the kubeclaw chart. The templates are generated from deploy/overlays/production (scripts/chart/generate.py); only the
+# values below are configurable. Anything else (the optional components, other in-place edits) belongs to the kustomize path.
+
+image:
+  # Registry and repository prefix of the three core images: <registry>/kubeclaw-broker, kubeclaw-coordinator and kubeclaw-operator.
+  # They exist only after the maintainer publishes a release; until then build them locally and set registry and tag.
+  registry: ghcr.io/mrmagooey
+  # Image tag. Empty means the chart's appVersion (.Chart.AppVersion). Quote the tag in values files ("1.20", not 1.20: YAML reads it as a
+  # float) and use --set-string image.tag=... on the command line.
+  tag: ""
+
+postgres:
+  storage:
+    # Size of the bundled Postgres volume claim.
+    size: 10Gi
+    # Storage class of that claim. Empty omits the field (the cluster's default class).
+    storageClassName: ""
+
+# The network pins (docs/INSTALL.md step 3). The defaults suit a cluster whose Service CIDR is 10.96.0.0/12 and Pod CIDR is
+# 10.244.0.0/16 (minikube). The three Service addresses must lie inside serviceCIDR and be unused. A second release in the same cluster
+# sets its own restrictedDnsIP and brokerDnsIP (ClusterIPs are cluster-unique).
+network:
+  serviceCIDR: 10.96.0.0/12
+  podCIDR: 10.244.0.0/16
+  # The cluster IP of the kubernetes Service (rendered as <ip>/32 in the API-server egress rules).
+  kubeAPIServerIP: 10.96.0.1
+  # Fixed cluster IPs of the restricted-dns and broker-dns Services.
+  restrictedDnsIP: 10.96.0.53
+  brokerDnsIP: 10.96.0.54
+
+coordinator:
+  # The model name the coordinator sends on every turn (KUBECLAW_MODEL). Empty leaves the variable unset, and the coordinator then
+  # uses a placeholder the real API rejects: a working install sets it.
+  model: ""
+  # Extra environment variables of the coordinator container, a list of {name, value} (both strings). They are the chart's way to set the
+  # variables docs/INSTALL.md names for the optional features (KUBECLAW_LLM_PROVIDERS, KUBECLAW_STT_UPSTREAM, KUBECLAW_AGENT_RUN_API, ...).
+  # A variable that the chart already sets (KUBECLAW_NAMESPACE, KUBECLAW_MODEL, ...) must not be repeated here.
+  extraEnv: []
+  #  - name: KUBECLAW_AGENT_RUN_API
+  #    value: "true"
+
+broker:
+  # The whole catalog.json of the broker-catalog ConfigMap as a string. Empty keeps the rendered fixture catalog (only the
+  # kubeclaw-gateway entry). A working install needs the `anthropic` entry too (docs/INSTALL.md, "The anthropic catalog entry"), and
+  # because the ConfigMap holds one string, this value restates the whole catalog. Host names in it must name the release namespace.
+  catalogJson: ""
+  # true renders the additive NetworkPolicy `broker-egress-extra` with TCP 443 to any address outside the link-local, CGNAT and RFC 1918
+  # ranges and the network.* pod and Service CIDRs. Without it (or an extraEgress rule) the broker can reach only DNS and the coordinator,
+  # and every model call fails as `502 upstream request failed`. Never edit `broker-egress` in place: `helm upgrade` reverts that.
+  # It excludes private ranges and the network.* CIDRs only: a node or API-server address that is PUBLIC is admitted on 443, and
+  # extraEgress can only add rules, never subtract from this one (leave it false and list the rules yourself to be stricter).
+  publicHttpsEgress: false
+  # More egress rules for the broker (a list of NetworkPolicy egress rules: to and ports), rendered into the same additive policy, for
+  # example an in-cluster model server or another provider port. Applied in addition to the generated `broker-egress`.
+  extraEgress: []
+  #  - to:
+  #      - ipBlock: {cidr: 203.0.113.10/32}
+  #    ports:
+  #      - {protocol: TCP, port: 8443}
+
+# OIDC for the web channel. The defaults are the values of the e2e fixture; a real install either sets its own or turns OIDC off.
+oidc:
+  # false removes the four KUBECLAW_*OIDC* variables, which disables OIDC.
+  enabled: true
+  # Empty means http://dex.<release namespace>.svc.cluster.local:5556
+  issuer: ""
+  audience: kubeclaw-web
+  adminAudience: kubeclaw-admin
+  # Empty means http://broker.<release namespace>.svc.cluster.local:8443/oidc-jwks/keys
+  brokerJwksUrl: ""
+
+# The opt-in bootstrap hook: a post-install, post-upgrade Job that seeds the admin account with `kubeclaw-store seed --if-missing`.
+# There is no default credential: the hook renders only when adminPasswordSecret names a Secret you created.
+bootstrap:
+  # Name of an existing Secret in the release namespace that holds the admin password. Empty renders no hook.
+  adminPasswordSecret: ""
+  # The key of that Secret that holds the password.
+  adminPasswordKey: password
+  adminUsername: admin

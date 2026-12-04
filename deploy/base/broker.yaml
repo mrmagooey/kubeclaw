@@ -56,7 +56,7 @@ spec:
       # way to change that owning UID, only the *group*, via fsGroup. This
       # is what lets the image's own `USER nonroot` (uid/gid 65532) read the
       # signing-key file at all: fsGroup makes the mounted file's group
-      # 65532, and `KeyRing::load` (crates/broker/src/token.rs) accepts
+      # 65532, and `KeyRing::load` (crates/capability-sdk/src/keyring.rs) accepts
       # group-readable (0440) as of the 2026-09-12 fix - it originally
       # rejected group-*or*-world-readable, which forced this container to
       # run as root (the only UID that could ever satisfy 0400 on a

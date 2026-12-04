@@ -652,6 +652,7 @@ async fn spawn(llm: FakeLlm) -> Server_ {
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),
@@ -780,6 +781,8 @@ async fn register_stores_the_declared_acks_flag_updates_the_cache_and_echoes_it(
 
 #[tokio::test]
 async fn flipping_acks_true_to_false_expires_the_pending_rows_and_they_are_never_sent() {
+    // Process-global counter, parallel tests: assert it rose by at least this row.
+    let gave_up_before = kubeclaw_coordinator::outbox_metrics::gave_up_total("channel_outbound");
     let s = spawn(FakeLlm::scripted(vec![])).await;
     load_or_create_conversation(&s.pool, "chan-a", REF)
         .await
@@ -807,6 +810,7 @@ async fn flipping_acks_true_to_false_expires_the_pending_rows_and_they_are_never
     .await
     .unwrap();
     assert_eq!(expired, 1);
+    assert!(kubeclaw_coordinator::outbox_metrics::gave_up_total("channel_outbound") > gave_up_before);
     assert!(
         tokio::time::timeout(Duration::from_millis(300), stream.message())
             .await

@@ -1,19 +1,28 @@
 # KubeClaw v2 — production install runbook
 
-Ordered operator steps for `kubectl apply -k deploy/overlays/production`.
+Ordered operator steps for `kubectl apply -k <your overlay>`, where your overlay is `deploy/overlays/production` (image refs edited in place) or, better, your
+own kustomization that lists it under `resources:` and layers your patches on top (Service CIDR, model, catalog, OIDC, components). The two are the only
+flows: **never apply `deploy/base` itself**.
 Every command below is a real CLI invocation this repository ships today —
 nothing here is automated. That is deliberate: spec §8 forbids a default
 admin credential, and `docs/specs/2026-09-27-v2-install.md` (I9) scopes
 bootstrap (`init-keyring`/`kubeclaw-store seed`/`channel-token mint`) as an
-operator CLI step, not a Job or a hook.
+operator CLI step. On the kustomize path it stays a CLI step, not a Job or a hook; the Helm chart
+([Install with Helm](#install-with-helm)) offers an opt-in post-install hook that seeds the admin from a Secret you create (still no default
+credential).
 
 **`deploy/base` is not installable on its own.** It carries the e2e cluster's values: `KUBECLAW_NAMESPACE=kubeclaw-e2e` and
 `*.kubeclaw-e2e.svc.cluster.local` service URLs in `deploy/base/coordinator.yaml`, while `deploy/base/namespace.yaml`
 declares `kubeclaw`. Always apply it through `deploy/overlays/production`, whose `replacements:` rewrite those values to the
 overlay's namespace (`KUBECLAW_NAMESPACE`, `KUBECLAW_BROKER_ANTHROPIC_BASE_URL`, `KUBECLAW_BROKER_MATRIX_VERIFY_URL`,
 `KUBECLAW_BROKER_VERIFY_BASE_URL`, `KUBECLAW_BROKER_INTERNAL_URL`, `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_BROKER_OIDC_JWKS_URL`).
-The rewrite only swaps the namespace segment: the OIDC variables still name an in-cluster Dex service (`dex.<namespace>.svc.cluster.local`) that a production install does not have until you set your own IdP
-(see "OIDC sign-in through the broker"). The broker catalog's JSON is not rewritten; see section 8.
+The rewrite only swaps the namespace segment: the OIDC variables still hold the **e2e fixture's values** (the issuer names an in-cluster Dex service,
+`http://dex.<namespace>.svc.cluster.local:5556`, which a production install does not have; the audiences are `KUBECLAW_OIDC_AUDIENCE=kubeclaw-web` and
+`KUBECLAW_ADMIN_OIDC_AUDIENCE=kubeclaw-admin`), and the production overlay does not replace them: they come from `deploy/base/coordinator.yaml`. If you use OIDC, replace
+all of them in your own overlay (see "OIDC sign-in through the broker", step 3); if you do not, leave channels and admin login on the other verification types and note that
+the admin audience still enables admin OIDC login against that issuer (which no IdP serves), so unset or replace it. The broker catalog's JSON is not rewritten; see section 8.
+
+**Upgrading any install? Take a backup first and follow [Upgrading](#upgrading); the bundled Postgres has no replication, and migrations only go forward (see [Backup and restore](#backup-and-restore)).**
 
 **Upgrading an existing install to capability composition? Read [Upgrading to capability composition](#upgrading-to-capability-composition-migration-0025) first: it contains one behaviour-breaking change (D0, credential check).**
 
@@ -22,6 +31,196 @@ The rewrite only swaps the namespace segment: the OIDC variables still name an i
 Binding authority: `docs/specs/2026-09-12-v2-architecture-design.md`.
 Background and accepted risks: `docs/specs/2026-09-27-v2-install.md` §5
 (R1-R5), mirrored in `docs/PROJECT-STATE.md` §4.
+
+## Contents
+
+- [Quick start](#quick-start) · [Quick start on minikube (one command)](#quick-start-on-minikube-one-command) · [Install with Helm](#install-with-helm)
+- Install, in order: [0. Tooling](#0-tooling) · [1. Build and push images](#1-build-and-push-images-to-a-real-registry) · [2. Set the image refs](#2-set-the-image-refs) · [3. Service CIDR](#3-if-your-clusters-service-cidr-differs-from-10960012) · [4. Namespace](#4-namespace) · [5. Secrets](#5-secrets-the-manifests-reference-but-do-not-create) · [6. Signing key](#6-the-brokers-signing-key) · [7. Apply](#7-apply) · [8. Populate the catalog](#8-populate-the-catalog) (including [the `anthropic` entry](#the-anthropic-catalog-entry) and [the model](#choose-the-model-kubeclaw_model), [several providers and routing](#multiple-providers-routing-and-fallback)) · [9. Internal addresses](#9-catalog-host-entries-and-internal-addresses-i10) · [10. Seed the admin](#10-seed-the-admin-account-mandatory-no-default--spec-8) · [11. Unverified ceiling](#11-widen-unverified-ceiling-for-the-unverified-channels-you-register-d4) · [12. Manifests and credentials](#12-register-manifests-and-mint-credentials) · [13. Verify](#13-verify)
+- Running it: [Network exposure and listener TLS](#network-exposure-and-listener-tls) · [Single-namespace mode](#single-namespace-mode) · [Several installs in one cluster](#several-installs-in-one-cluster-one-install-per-tenant) · [Sizing](#sizing) · [High availability and restarts](#high-availability-and-restarts) · [Retention](#retention) · [Usage accounting and budgets](#usage-accounting-and-budgets) · [Backup and restore](#backup-and-restore) · [Upgrading](#upgrading) · [Keyring rotation](#keyring-rotation) · [Metrics](#metrics) · [Voice and audio](#voice-and-audio) · [Uninstall](#uninstall)
+- Reference: [Environment variable reference](#environment-variable-reference) · [Operator tools](#operator-tools) · [Running outside Kubernetes](#running-outside-kubernetes)
+
+## Quick start
+
+For a trial on one machine there is a one-command path: [Quick start on minikube (one command)](#quick-start-on-minikube-one-command). On a cluster you manage, with Helm: [Install with Helm](#install-with-helm). The shortest path to a working install on your own cluster, each line pointing at the section that has the commands and the reasons. Do not skip a
+step because it looks optional here.
+
+1. Have a cluster, `kubectl` with a kustomize that supports `replacements:`, and a registry ([0](#0-tooling)). Postgres: the bundled image (16), or your own 15 or newer.
+2. Build and push the three images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`), then set `images:` in your overlay ([1](#1-build-and-push-images-to-a-real-registry), [2](#2-set-the-image-refs)).
+3. If the Service CIDR is not `10.96.0.0/12`, patch every pinned address in [3](#3-if-your-clusters-service-cidr-differs-from-10960012). Create the namespace ([4](#4-namespace)).
+4. Create the three Secrets: `postgres-credentials`, `broker-credentials` (with the model API key) and `broker-signing-key` ([5](#5-secrets-the-manifests-reference-but-do-not-create), [6](#6-the-brokers-signing-key)).
+5. In **your own overlay on top of `deploy/overlays/production`**, set the model (`KUBECLAW_MODEL`), your OIDC values if you use OIDC, and the catalog with the `anthropic` entry and its `broker-egress` clause ([the model](#choose-the-model-kubeclaw_model), [the `anthropic` entry](#the-anthropic-catalog-entry), [8](#8-populate-the-catalog)).
+6. `kubectl apply -k <your overlay>`, then wait for the five Deployments ([7](#7-apply)).
+7. Seed the admin account ([10](#10-seed-the-admin-account-mandatory-no-default--spec-8)), register your channel and mint its credential ([12](#12-register-manifests-and-mint-credentials)), and run the checks ([13](#13-verify)).
+8. Before you rely on it: [Sizing](#sizing), [High availability and restarts](#high-availability-and-restarts), a [backup](#backup-and-restore), and [network exposure](#network-exposure-and-listener-tls).
+
+## Quick start on minikube (one command)
+
+For a trial on one machine: `scripts/quickstart/up.sh` builds the images from your checkout, creates a private minikube profile, installs
+KubeClaw on it, seeds the admin account, registers a chat channel and a user, and tells you how to chat. It is an additional path:
+the production path below (sections 0 to 13) is unchanged. Design: `docs/specs/2026-12-01-v2-selfhost-first-run.md`.
+
+**Prerequisites.** docker with buildx, minikube, kubectl 1.27 or newer (kustomize with `replacements:`), git, curl, python3 (`chat.sh`, and
+`up.sh` where `realpath --relative-to` is missing), and a host that can give the
+profile 4 CPU and 8 GB (the defaults; `--cpus` and `--memory` change them for a new profile). No sudo.
+
+```bash
+scripts/quickstart/up.sh                 # build, install, bootstrap (demo mode)
+scripts/quickstart/chat.sh "hello"       # one message, prints the reply; with no argument it reads lines interactively
+scripts/quickstart/status.sh             # Deployments, mode, coordinator /readyz (--show-admin-password prints the admin password)
+scripts/quickstart/down.sh               # delete the minikube profile; keeps ~/.kubeclaw-quickstart
+scripts/quickstart/down.sh --purge       # also delete the state directory
+```
+
+`down.sh --purge` deletes the WHOLE state directory (`rm -rf`), so `KUBECLAW_QUICKSTART_HOME` must point to a dedicated directory,
+never an existing project directory. If the state directory is a symlink, purge removes the directory it points to and leaves the
+link behind (dangling).
+
+If you delete the Secret `broker-credentials` by hand while the broker runs, the next `up.sh` recreates it but does not restart the broker; restart it with `kubectl --context kubeclaw-quickstart -n kubeclaw rollout restart deployment/broker`.
+
+**Demo and real mode.** Without `ANTHROPIC_API_KEY`, an in-cluster fake model answers (model id `claude-3-5-sonnet-fake`; it echoes
+your message, for example `echo: hello`). It is not an assistant, and `up.sh` and `status.sh` say so. For a real model:
+`ANTHROPIC_API_KEY=... scripts/quickstart/up.sh --model <model id>`. `--model` is required with a key (there is no default id) and is
+refused without one. Real mode adds the `anthropic` catalog entry for `api.anthropic.com` and a plain NetworkPolicy that lets the
+broker reach any address on port 443 except link-local (`169.254.0.0/16`), `100.64.0.0/10`, the three private ranges (`10.0.0.0/8`,
+`172.16.0.0/12`, `192.168.0.0/16`) and the cluster's pod and Service CIDRs; the broker's catalog allow-list remains the gate on
+which hosts are proxied. The key is written only into the `broker-credentials` Secret. `KUBECLAW_QUICKSTART_CARGO_PROFILE=e2e`
+builds with the e2e cargo profile (it compiles faster and shares that build cache; the default is `release`).
+
+**What it creates.**
+
+- The minikube profile `kubeclaw-quickstart` (docker driver, Cilium) and, inside it, the namespace `kubeclaw` with the production overlay
+  plus the quick start components (`deploy/overlays/quickstart`). Any other existing profile or cluster is never touched; a profile of
+  that name that the quick start did not create is refused.
+- Five images, built from source and loaded into the profile: `kubeclaw-qs/{broker,coordinator,operator,fake-llm,channel-http}:qs-<hash>`.
+  The tag hashes your commit, your uncommitted tracked changes and untracked files, so a code change rolls the pods.
+- The state directory `~/.kubeclaw-quickstart` (mode 0700): `admin-password` (random, 0600), `channel-credential` (0600), `mode`,
+  `profile.marker`, the sentinel `.kubeclaw-quickstart-state` (`down.sh --purge` removes only a directory that holds it) and the generated
+  `kustomize/` directory. The Postgres password and the broker keyring live only in cluster Secrets.
+- A user `me`, linked to the channel instance `quickstart` of the unverified `http` channel type, and the role `qs-chat`.
+
+**Timings** (measured on the development host, 4 CPU / 8 GB profile). The first cold run, release profile, empty docker build cache,
+took about 19 minutes before it reached the rollout wait; the image builds dominate. A re-run with cached images, after
+`down.sh --purge`, took 174 s from a deleted profile. Plan for 30 minutes on a smaller host.
+
+**Exposure.** In-cluster only the coordinator may reach the adapter (the stock T1 ingress), and the operator reaches it through
+`kubectl port-forward` bound to 127.0.0.1 while `chat.sh` runs; any process of any user on that host can post as `me` through the
+forwarded port during that time, so the quick start is for a single-user host. The channel type is `verification: none`; the
+forward is the only way in.
+
+**`me` holds no grants.** The role `qs-chat` is bound to `me` and is empty: `me` can hold a conversation and no tool is available.
+To give `me` tools, log in to the admin API (`status.sh --show-admin-password` prints the password; the admin listener is the
+coordinator's port 9002, reach it with `kubectl --context kubeclaw-quickstart -n kubeclaw port-forward deploy/coordinator 9002`)
+and follow "Give a channel's users tool access" with `kubeclaw-admin role put qs-chat --file ...`.
+
+**What it does not do.** No published images until the maintainer releases (you build from the checkout; a Helm chart exists for your own cluster, see [Install with Helm](#install-with-helm)); no other cluster (no `--context`), no
+registry, no non-default Service CIDR; no browser UI (kc-http-channel's local mode is the next step; it runs against this
+coordinator like any adapter); not a production install: read sections 0 to 13 and "Network exposure and listener TLS" before one.
+
+**Troubleshooting.**
+
+- `up.sh` is idempotent; if a step failed, fix the cause and run it again. The bootstrap pod re-runs harmlessly and a second run prints
+  no new channel credential.
+- Cilium needs the conntrack kernel module on the minikube node. `up.sh` runs `e2e/cilium-kernel-compat.sh` through `minikube ssh`
+  (the Cilium kernel shim) when the node needs it; it needs no host sudo. If pods stay `Pending` or the network policies do not take
+  effect, read the shim's output in the `up.sh` log.
+- A foreign profile is refused: a minikube profile named `kubeclaw-quickstart` exists that has neither the state-dir marker nor the
+  cluster ConfigMap `kubeclaw-quickstart`. The scripts leave it alone; rename or delete it yourself if it is yours to delete.
+- `chat.sh` exits non-zero when the turn fails; `status.sh` shows which Deployment is down. The admin password in
+  `~/.kubeclaw-quickstart/admin-password` must match the database: after losing only one of them, `down.sh --purge` and `up.sh` again.
+- **If the state directory is lost while the cluster survives**, the quick start cannot recover the admin password or the channel credential:
+  the password is stored only in the state directory (the database holds a hash) and the admin API mints a credential once, at creation.
+  The way out is `down.sh --purge` (it deletes the profile, which the cluster's marker ConfigMap lets it adopt even without the state
+  directory) and then `up.sh`, which starts a fresh cluster. A command that resets just those two secrets is a possible follow-up and is not built.
+- Switching mode (`ANTHROPIC_API_KEY` set or unset) on a running quick start deletes the other mode's objects (fake-llm and its policies, or
+  the HTTPS egress policy) and, when the broker's credential changed, restarts the broker.
+- Some hosts' pod DNS has no search domains: the quick start's `database-url` uses the fully qualified
+  `postgres.kubeclaw.svc.cluster.local`, as step 5 does.
+
+## Install with Helm
+
+The chart `charts/kubeclaw` is the base install (coordinator, broker, Postgres, the two DNS resolvers, RBAC, Services, network policies) as one
+Helm release. It is generated from `deploy/overlays/production`, so it carries the same objects as the kustomize path below; the kustomize path
+remains the way to add the optional components. Full reference: `charts/kubeclaw/README.md`. Nothing is published yet: install from the checkout,
+and build the images yourself ([1](#1-build-and-push-images-to-a-real-registry)) until the maintainer releases them. The release script
+(`scripts/release.sh VERSION --publish`) is the maintainer's step; it needs `programme/arch-review` merged to `main` and pushed, and its remote is
+`RELEASE_REMOTE` (default `origin`). The images are built for one architecture, x86_64 (amd64). The chart installs no channel adapter and no
+release image set includes one: the Helm path ends at an admin account, and the first chat needs an adapter you build or deploy yourself
+([12](#12-register-manifests-and-mint-credentials), [Deploying an out-of-tree adapter](#deploying-an-out-of-tree-adapter)); only the
+minikube quick start builds one. A live turn through the chart is not tested: `scripts/chart/e2e-install.sh` stops at the admin login and
+`helm upgrade` (that needs an in-cluster model fake reachable through broker egress that excludes private ranges), so the model-egress
+setting below has a render assertion only.
+
+**Prerequisites.**
+
+- Kubernetes 1.27 or newer with **Cilium** as the CNI (the chart contains `CiliumNetworkPolicy` objects), and helm 3.8 or newer.
+- **One release per namespace.** Several releases can share a cluster: each needs its own namespace and its own `network.restrictedDnsIP` and
+  `network.brokerDnsIP`; the cluster-scoped ClusterRole and ClusterRoleBinding names carry the release namespace.
+- The three Secrets in the release namespace, created before the install ([5](#5-secrets-the-manifests-reference-but-do-not-create),
+  [6](#6-the-brokers-signing-key)): `postgres-credentials` (keys `password` and `database-url`; the URL names the `postgres` Service of the
+  release namespace), `broker-credentials` and `broker-signing-key`. Without them the pods stay in `CreateContainerConfigError`.
+- The images, pushed where `image.registry` and `image.tag` point.
+- If your Service CIDR or Pod CIDR differs from the defaults, set `network.serviceCIDR`, `network.podCIDR`, `network.kubeAPIServerIP`,
+  `network.restrictedDnsIP` and `network.brokerDnsIP` instead of patching ([3](#3-if-your-clusters-service-cidr-differs-from-10960012) says when they apply).
+
+**Install.** A working install needs a values file for the model, the catalog and OIDC (the OIDC defaults are the e2e fixture's; set `oidc.*` or
+`oidc.enabled=false`). The smallest useful one:
+
+```yaml
+# values.yaml: replace the model; use your own OIDC values instead of `enabled: false` if you have an issuer.
+coordinator:
+  model: "<your model name>"
+  # More coordinator variables (the per-feature steps below name them); a `kubectl set env` is reverted by `helm upgrade`.
+  extraEnv: []
+  #  - { name: KUBECLAW_AGENT_RUN_API, value: "true" }
+broker:
+  # Lets the broker reach the model API: TCP 443 to public addresses only, as the additive NetworkPolicy `broker-egress-extra`.
+  # Without it every model call fails as `502 upstream request failed`. More rules (an in-cluster model server): broker.extraEgress.
+  publicHttpsEgress: true
+  # The whole catalog; the host names name the release namespace (here: kubeclaw; use YOURS: the coordinator refuses to start otherwise).
+  catalogJson: |
+    {
+      "entries": [
+        { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+        { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+      ]
+    }
+oidc:
+  enabled: false
+bootstrap:
+  adminPasswordSecret: kubeclaw-admin-password
+```
+
+```bash
+kubectl create namespace kubeclaw
+# create postgres-credentials, broker-credentials and broker-signing-key in it (steps 5 and 6)
+# the password never appears in an argument list: write it to a 0600 file and create the Secret from the file
+(umask 077; openssl rand -base64 24 | tr -d '\n' >/tmp/kubeclaw-admin-password)
+kubectl -n kubeclaw create secret generic kubeclaw-admin-password --from-file=password=/tmp/kubeclaw-admin-password
+shred -u /tmp/kubeclaw-admin-password   # note the password first: it is your admin login
+helm install kubeclaw charts/kubeclaw -n kubeclaw --wait -f values.yaml
+```
+
+Use `--wait`: Helm then waits for readiness before it runs the bootstrap hook. (`--create-namespace` also works; the chart does not render a Namespace.)
+
+**The bootstrap hook.** With `bootstrap.adminPasswordSecret` set, Helm runs a post-install and post-upgrade Job from the `kubeclaw-operator` image
+that executes `kubeclaw-store seed --if-missing` with the password read from a file mounted from your Secret (never from the environment or the
+arguments). It is opt-in: with the value empty there is no hook and no default admin credential (spec section 8 stands). An upgrade never
+rotates the password. The hook re-runs on every `helm upgrade` while `bootstrap.adminPasswordSecret` is set, so either keep the Secret for the life of the release, or delete it AND unset `bootstrap.adminPasswordSecret` in the same upgrade; otherwise the hook pod waits for the missing Secret until `activeDeadlineSeconds` and the upgrade fails. Registering a channel and minting its credential stay the
+operator's CLI steps ([12](#12-register-manifests-and-mint-credentials)).
+
+**Model egress, extra variables and what to put where.** The generated `broker-egress` policy admits only DNS and the coordinator. Never edit it
+(`helm upgrade` reverts that). `broker.publicHttpsEgress: true` renders a separate, additive policy `broker-egress-extra` (NetworkPolicies are
+unioned): TCP 443 to any address except the link-local, CGNAT and RFC 1918 ranges and the `network.*` Pod and Service CIDRs. `broker.extraEgress`
+takes more NetworkPolicy egress rules (`to` and `ports`) into the same policy, for example an in-cluster model server. `coordinator.extraEnv`
+(a list of `name` and string `value`) adds environment variables to the coordinator container, so the optional features of this guide that name a
+variable ([several providers](#multiple-providers-routing-and-fallback), [voice](#voice-and-audio), [the agent runs API](#the-agent-runs-api))
+can be set on a chart install. A name the chart already sets on the coordinator (`KUBECLAW_NAMESPACE`, `KUBECLAW_MODEL`, the OIDC ones and every other variable of the generated Deployment) makes the render fail. `publicHttpsEgress` excludes private ranges and the `network.*` CIDRs only: a node or API-server address that is public is admitted on 443, and `broker.extraEgress` can only add rules, never subtract from it (to be stricter, leave `publicHttpsEgress` false and list the destinations in `extraEgress`); `extraEgress` must be a list.
+
+**Upgrades and what is not templated.** `helm upgrade` reverts any in-place edit of a rendered object that was not made through values; the model
+(`coordinator.model`), extra variables (`coordinator.extraEnv`), broker egress (`broker.publicHttpsEgress`, `broker.extraEgress`), the catalog (`broker.catalogJson`) and OIDC (`oidc.*`) are values and survive. The optional components and any other change
+are not values: use your own kustomize overlay on `deploy/overlays/production` or a Helm post-renderer. **Uninstall:** `helm uninstall kubeclaw -n kubeclaw`
+leaves the Postgres PersistentVolumeClaim and your Secrets in place and does not delete the namespace; remove them yourself when you mean to
+([Uninstall](#uninstall)).
 
 ## 0. Tooling
 
@@ -36,9 +235,22 @@ and upgrade if your bundled kustomize predates v4.5.5, or install a
 standalone `kustomize` binary at v5.8.1+ and use `kustomize build | kubectl
 apply -f -` instead of `kubectl apply -k`.)
 
+**PostgreSQL.** The bundled Postgres image is PostgreSQL 16. An external database must be PostgreSQL **15 or newer**
+(see "Backup and restore", "External PostgreSQL" for the other requirements).
+
 ## 1. Build and push images to a real registry
 
-`crates/broker/Dockerfile` and `crates/coordinator/Dockerfile` are plain
+Either use the released images (`$PREFIX/kubeclaw-broker:VERSION`, `$PREFIX/kubeclaw-coordinator:VERSION` and `$PREFIX/kubeclaw-operator:VERSION`; pull and
+retag them if you mirror) once the maintainer has published them, or build from a checkout with the release profile:
+
+```bash
+docker build --target broker -t REGISTRY/kubeclaw-broker:VERSION -f e2e/images.Dockerfile .
+docker build --target coordinator -t REGISTRY/kubeclaw-coordinator:VERSION -f e2e/images.Dockerfile .
+docker build --target operator -t REGISTRY/kubeclaw-operator:VERSION -f e2e/images.Dockerfile .
+# docker push each of them
+```
+
+Alternative: the per-crate Dockerfiles. `crates/broker/Dockerfile` and `crates/coordinator/Dockerfile` are plain
 two-stage builds (rust:alpine builder, `gcr.io/distroless/static-debian12:
 nonroot` runtime — no shell, no package manager). Both path-depend on
 workspace-sibling crates, so the build context must be the **repo root**,
@@ -51,7 +263,7 @@ docker build -t REGISTRY/kubeclaw-coordinator:VERSION -f crates/coordinator/Dock
 docker push REGISTRY/kubeclaw-coordinator:VERSION
 ```
 
-Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s.rs`
+Tool images (anything `K8sJobRunner` — `crates/coordinator/src/jobs/k8s/`
 — spawns as a Job) must be **digest-pinned registry references**. The
 store's schema enforces this: `tool_manifest.image` and `capability_
 manifest.image` carry a `CHECK` constraint
@@ -88,37 +300,91 @@ images:
     newTag: CHANGEME
 ```
 
-Edit this file in place (or layer your own overlay on top — see step 3) and
+Edit this file in place (or, as every later step assumes, layer your own overlay
+on top of it: a kustomization whose `resources:` lists `../production`, with its own `images:` block) and
 replace both `REGISTRY/...` and `CHANGEME` with the values from step 1.
 
 ## 3. If your cluster's Service CIDR differs from `10.96.0.0/12`
 
-Three pinned values must fall inside your cluster's real Service CIDR:
+`deploy/base` pins addresses of minikube's default Service CIDR in **fifteen places** (verified against `deploy/base`, `deploy/components` and `deploy/overlays`).
+Every one must fall inside your cluster's real Service CIDR, or be the right address in it, and all must be patched **together**:
 
-- `restricted-dns`'s Service `clusterIP` (`10.96.0.53`,
-  `deploy/base/restricted-dns.yaml`) — every T1/T2/T3 workload pod's
-  `dnsConfig.nameservers` points at it by literal IP, and the coordinator
-  also passes it to every tool Job as `KUBECLAW_RESTRICTED_DNS_IP`.
-- `broker-dns`'s Service `clusterIP` (`10.96.0.54`,
-  `deploy/base/broker-dns.yaml`) — `deploy/base/broker.yaml`'s
-  `dnsConfig.nameservers` points at it the same way.
-- `KUBECLAW_INTERNAL_RANGES` (`deploy/base/broker.yaml`'s env var on the
-  `broker` container, currently `10.244.0.0/16,10.96.0.0/12` — minikube's
-  default pod and Service CIDRs). The broker refuses to start if this is
-  missing or malformed and any catalog entry is a `Range`
-  (`Catalog::validate_ranges`).
+| What | Default | Where |
+|---|---|---|
+| the `restricted-dns` address, from which the `restricted-dns` Service `clusterIP`, the coordinator's DNS server and `KUBECLAW_RESTRICTED_DNS_IP` below follow in the production overlay | `10.96.0.53` | `deploy/overlays/production/install-network.yaml` (`restricted_dns_ip`, line 11): set these two, the rest follow |
+| the `broker-dns` address, from which the `broker-dns` Service `clusterIP` and the broker's DNS server below follow in the production overlay | `10.96.0.54` | `deploy/overlays/production/install-network.yaml` (`broker_dns_ip`, line 12): set these two, the rest follow |
+| `restricted-dns` Service `clusterIP` | `10.96.0.53` | `deploy/base/restricted-dns.yaml` (`spec.clusterIP`, line 98) |
+| `broker-dns` Service `clusterIP` | `10.96.0.54` | `deploy/base/broker-dns.yaml` (`spec.clusterIP`, line 127) |
+| the broker pod's DNS server (must equal `broker-dns`'s) | `10.96.0.54` | `deploy/base/broker.yaml` (`dnsConfig.nameservers`, line 54) |
+| the coordinator pod's DNS server (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (`dnsConfig.nameservers`, line 71) |
+| `KUBECLAW_RESTRICTED_DNS_IP`, which the coordinator passes to every tool Job (must equal `restricted-dns`'s) | `10.96.0.53` | `deploy/base/coordinator.yaml` (env, line 133) |
+| `KUBECLAW_INTERNAL_RANGES`, the broker's refusal list: your pod CIDR and Service CIDR | `10.244.0.0/16,10.96.0.0/12` | `deploy/base/broker.yaml` (env, line 105) |
+| the API server egress rule of `coordinator-egress` (the `kubernetes.default` ClusterIP, the first address of the Service CIDR) | `10.96.0.1/32` | `deploy/base/coordinator.yaml` (line 323) |
+| the same rule in `broker-dns-egress` | `10.96.0.1/32` | `deploy/base/broker-dns.yaml` (line 194) |
+| the same rule in `restricted-dns-egress` | `10.96.0.1/32` | `deploy/base/restricted-dns.yaml` (line 135) |
+| the same rule in `broker-egress-kube-api`, **only if** you use the `kubernetes` secret backend component | `10.96.0.1/32` | `deploy/components/secret-backend-kubernetes/networkpolicy.yaml` (line 19) |
+| the quick start's channel pod DNS server (must equal `restricted-dns`'s), **only if** you use the `quickstart-channel` component | `10.96.0.53` | `deploy/components/quickstart-channel/channel-http.yaml` (`dnsConfig.nameservers`, line 28) |
+| the quick start's `quickstart-broker-egress-https` exception for your Service CIDR, **only if** you use the `quickstart-real` component | `10.96.0.0/12` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 28) |
+| the same exception for your pod CIDR | `10.244.0.0/16` | `deploy/components/quickstart-real/broker-egress-https.yaml` (`except`, line 27) |
 
-All three must be patched **together**, in your own overlay layered on top
-of `deploy/overlays/production` (a `kustomization.yaml` with `resources: [
-../../deploy/overlays/production]` plus JSON6902 patches for the two
-Service `clusterIP` fields and the `KUBECLAW_INTERNAL_RANGES` env var). A
-mismatch fails closed — the broker refuses to start, or a request is
-refused — but is easy to misdiagnose, so check your cluster's real range
-first:
+(`deploy/reference/netpol-probe.yaml` also names `10.96.0.53`, in the probe pod's `dnsConfig`; set it to your `restricted-dns` address before you run the
+probes of step 13.) The line numbers drift: search for the literals, `grep -rn '10\.96\.\|10\.244\.' deploy`, and treat any hit not in this table as one more value to patch.
+A mismatch fails closed (the broker refuses to start, a lookup fails, or the API server is unreachable) but is easy to misdiagnose.
+Find your cluster's values first:
 
 ```bash
 kubectl cluster-info dump | grep -i service-cluster-ip-range
+kubectl get svc kubernetes -n default -o jsonpath='{.spec.clusterIP}'      # the address for the three 10.96.0.1/32 rules
 ```
+
+Pick two free addresses in your Service CIDR for `restricted-dns` and `broker-dns` (the defaults are the `.53` and `.54` of the first /24). The recommended method is to
+copy `deploy/overlays/production` for your install and edit the two lines of `install-network.yaml` in the copy: the production overlay's replacements carry them to the two Services,
+the two pods' DNS servers and `KUBECLAW_RESTRICTED_DNS_IP` (the five rows for them below follow), so the remaining rows are the three `10.96.0.1/32` rules, `KUBECLAW_INTERNAL_RANGES` and the
+components' literals. The patch recipe that follows still works, and is the way to set those rows too: patch them in **your own
+overlay layered on top of `deploy/overlays/production`** (a `kustomization.yaml` whose `resources:` lists the production overlay). Example for a Service CIDR of `10.0.0.0/16` and a pod CIDR of `10.1.0.0/16`:
+
+```yaml
+patches:
+  - target: {kind: Service, name: restricted-dns}
+    patch: |-
+      - {op: replace, path: /spec/clusterIP, value: 10.0.0.53}
+  - target: {kind: Service, name: broker-dns}
+    patch: |-
+      - {op: replace, path: /spec/clusterIP, value: 10.0.0.54}
+  - target: {kind: Deployment, name: broker}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/dnsConfig/nameservers/0, value: 10.0.0.54}
+  - target: {kind: Deployment, name: coordinator}
+    patch: |-
+      - {op: replace, path: /spec/template/spec/dnsConfig/nameservers/0, value: 10.0.0.53}
+  - target: {kind: NetworkPolicy, name: coordinator-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/1/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  - target: {kind: NetworkPolicy, name: broker-dns-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/1/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  - target: {kind: NetworkPolicy, name: restricted-dns-egress}
+    patch: |-
+      - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  # only with the `kubernetes` secret backend component (its policy does not exist otherwise, and a patch with no target match is silently ignored)
+  - target: {kind: NetworkPolicy, name: broker-egress-kube-api}
+    patch: |-
+      - {op: replace, path: /spec/egress/0/to/0/ipBlock/cidr, value: 10.0.0.1/32}
+  # the two env values, by name (a strategic-merge patch; env entries merge on `name`)
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: broker}
+      spec: {template: {spec: {containers: [{name: broker, env: [{name: KUBECLAW_INTERNAL_RANGES, value: "10.1.0.0/16,10.0.0.0/16"}]}]}}}
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [{name: KUBECLAW_RESTRICTED_DNS_IP, value: 10.0.0.53}]}]}}}
+```
+
+The `egress/N` indexes are those of the rendered base at the time of writing; check them with `kubectl kustomize <your overlay>` (the rule is the one whose `ipBlock` is
+`10.96.0.1/32`) before you apply. A Service's `clusterIP` cannot be changed on a live Service: on an existing install delete `restricted-dns` and `broker-dns` first.
 
 ## 4. Namespace
 
@@ -135,17 +401,23 @@ you create the two Secrets below before `apply -k` in one pass, without
 **Installing without cluster-admin.** If the identity that runs steps 5-13 should not be a cluster admin, skip the
 `kubectl create namespace` above. Instead a cluster admin runs `deploy/reference/admin-bootstrap.sh <your overlay>`,
 which applies the overlay's Namespace and RBAC objects and sets Pod Security `baseline`. The admin then applies
-`deploy/reference/deployer-rbac.yaml` for the deploying identity, and re-runs the script before any upgrade that changes
+`kubectl apply -k deploy/reference/deployer` (its `deployer-rbac.yaml`) for the deploying identity, and re-runs the script before any upgrade that changes
 RBAC. That file's header lists exactly what the deployer can and cannot do. Use client-side `kubectl apply` (not
 `--server-side`). Run the step 13 DNS and NetworkPolicy probes as an admin. To keep KubeClaw itself out of every other namespace, see "Single-namespace mode".
+
+For a second install in the same cluster see "Several installs in one cluster (one install per tenant)": a copy of the production overlay with its own namespace and its own two DNS addresses.
 
 ## 5. Secrets the manifests reference but do not create
 
 ```bash
 kubectl create secret generic postgres-credentials -n kubeclaw \
   --from-literal=password="$(openssl rand -base64 32)" \
-  --from-literal=database-url="postgres://kubeclaw:<same-password>@postgres:5432/kubeclaw"
+  --from-literal=database-url="postgres://kubeclaw:<same-password>@postgres.kubeclaw.svc.cluster.local:5432/kubeclaw"
 ```
+
+Use the fully qualified Service name (with your namespace if you renamed it): the coordinator's pod DNS is pinned to the
+restricted resolver (`dnsConfig` with no search domains), so a bare `postgres` host never resolves and the coordinator exits
+with "failed to lookup address information".
 
 `broker-credentials` is a **single** Secret object — the broker's
 `FileSecretStore` reads `<KUBECLAW_SECRETS_DIR>/<credential_ref.name>/
@@ -178,13 +450,13 @@ No `kubeclaw-broker` binary on your workstation? Run it from the broker image: s
 `init-keyring` writes the file at mode 0400 itself; the Secret is
 re-mounted at mode 0440 (`deploy/base/broker.yaml`'s `defaultMode: 0440`),
 readable by the image's non-root user via the pod's `fsGroup: 65532` —
-`KeyRing::load` rejects a world-readable file but accepts group-readable.
+`KeyRing::load` rejects a file with any "other" (world) permission bit and accepts owner- and group-readable modes such as 0400, 0440 and 0600.
 Both the broker and the coordinator mount the same Secret.
 
 ## 7. Apply
 
 ```bash
-kubectl apply -k deploy/overlays/production
+kubectl apply -k <your overlay>      # deploy/overlays/production itself if you changed nothing but the image refs
 ```
 
 This renders (in order) `deploy/base/`'s eight manifests — `namespace.yaml`,
@@ -223,14 +495,13 @@ apply itself and should converge quickly. If `broker` or `coordinator`
 does not converge within its timeout, check, in order: (1) steps 5-6's
 three Secrets exist with the exact key names each manifest expects
 (`kubectl get secret -n kubeclaw`, `kubectl describe pod -n kubeclaw
-deploy/broker` for the specific mount error); (2) the pinned ClusterIPs
-(step 3) actually fall inside your cluster's real Service CIDR — a
+deploy/broker` for the specific mount error); (2) the pinned addresses
+(step 3's table) actually fall inside your cluster's real Service CIDR — a
 mismatch here is the classic fails-closed-but-hard-to-diagnose failure:
 the broker either refuses to start (bad `KUBECLAW_INTERNAL_RANGES`) or
 starts but can never resolve anything (a `dnsConfig.nameservers` IP that
 isn't actually `restricted-dns`/`broker-dns`'s real address on this
-cluster); (3) step 3's three values (`restricted-dns`'s IP, `broker-dns`'s
-IP, `KUBECLAW_INTERNAL_RANGES`) are self-consistent with each other and
+cluster); (3) step 3's values (the two DNS Service IPs and every place that repeats them, `KUBECLAW_INTERNAL_RANGES`, the API server rules) are self-consistent with each other and
 with the real cluster — `kubectl logs -n kubeclaw deploy/broker` names the
 first startup failure directly if there is one.
 
@@ -274,6 +545,238 @@ For each real upstream:
    ConfigMap refresh is not fast enough to rely on).
 
 **Remote MCP hosts (capability `upstream`).** A third-party MCP server outside the cluster is reached through the broker: add a `Host` entry for it to the catalog (with a `credential_ref` for its API key), and a `broker-egress` clause for the remote MCP host's addresses (the catalog and the NetworkPolicy compose by intersection, as for any other entry). The coordinator then needs no egress to the remote MCP host at all. Register the capability with `upstream: {"credential": "<entry id>"}` ([capability author guide](capability-author-guide.md#5k-1-registering-a-third-party-mcp-server-upstream)). The broker is the only component that holds the key.
+
+### The `anthropic` catalog entry
+
+The coordinator's own model calls go through the broker like every other upstream. `AnthropicProvider` posts to
+`<broker>/anthropic/v1/messages` (`crates/coordinator/src/llm/anthropic.rs`), carrying a per-call token that names the credential
+`anthropic` (`ANTHROPIC_CREDENTIAL`, same file) and an `anthropic-version` header, and **no API key**: the broker stamps the key.
+So a working install needs a catalog entry whose `id` is exactly `anthropic`, and `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` (set by
+`deploy/base`, with the namespace rewritten by the production overlay) must be the broker URL ending in `/anthropic`. Without the
+entry every turn fails at the broker (the e2e cluster points the same entry at its fake LLM, `e2e/manifests/broker-catalog-patch.yaml`).
+
+For the Anthropic API add this entry to the `entries` array of the `broker-catalog` ConfigMap's `catalog.json` (this block is parsed by
+`Catalog::from_json` in the doc test `crates/coordinator/tests/docs_install_b2.rs`):
+
+```json
+{ "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https",
+  "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+```
+
+- **The ConfigMap holds one string, so a patch restates the whole catalog.** `catalog.json` is a single string value (`data["catalog.json"]`); a kustomize patch replaces the string, it does not merge into `entries`.
+  Your overlay's patch must therefore carry the base's `kubeclaw-gateway` entry (with its `host` and `ANTHROPIC_BASE_URL` edited to your namespace) **and** `anthropic`; omit the first and the workload gateway disappears. Shape, for the namespace `kubeclaw`:
+
+  ```yaml
+  patches:
+    - patch: |-
+        apiVersion: v1
+        kind: ConfigMap
+        metadata: {name: broker-catalog}
+        data:
+          catalog.json: |
+            {
+              "entries": [
+                { "id": "kubeclaw-gateway", "host": "coordinator.kubeclaw.svc.cluster.local", "port": 9003, "scheme": "http", "position": "header", "base_url_envs": { "ANTHROPIC_BASE_URL": "http://broker.kubeclaw.svc.cluster.local:8443/kubeclaw-gateway" } },
+                { "id": "anthropic", "host": "api.anthropic.com", "port": 443, "scheme": "https", "position": { "type": "header", "name": "x-api-key" }, "base_url_envs": {}, "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "anthropic-api-key" } }
+              ]
+            }
+  ```
+
+  Every further entry (section 8 step 1) goes in the same string. With `kubectl edit` you edit that one string directly instead.
+- **`position` is `x-api-key`, not the default.** The bare string `"header"` stamps `Authorization: Bearer <secret>`; the Anthropic
+  API authenticates a key with the `x-api-key` header, so use the named-header object above (it stamps the raw secret).
+- **The key** is the `anthropic-api-key` key of `broker-credentials` (section 5): `kubectl patch secret broker-credentials -n kubeclaw --type merge -p '{"stringData": {"anthropic-api-key": "<your key>"}}'`.
+  `credential_ref.name` must be `broker-credentials` with the default `file` backend.
+- **The network clause.** Add a `to:` clause to `broker-egress` for the addresses `api.anthropic.com` resolves to, port 443 (section 8 step 2: the
+  catalog and the policy compose by intersection; without the clause the call fails as `502 upstream request failed`).
+  `broker-dns` resolves the name for the broker (section 9). **On a Helm install** do not edit `broker-egress` (`helm upgrade` reverts it): set `broker.publicHttpsEgress: true` (the additive `broker-egress-extra` policy: 443 to public addresses) in your values file.
+- **`base_url_envs` is `{}`** because no tool needs the model's URL. Put the entry in your overlay's patch of the ConfigMap (above), then
+  restart the broker (step 4 above). If you point `anthropic` at another Anthropic-compatible server, the entry shape is the same. The entry is one provider among possibly several: [Multiple providers, routing and fallback](#multiple-providers-routing-and-fallback) adds others.
+
+### Choose the model (`KUBECLAW_MODEL`)
+
+`KUBECLAW_MODEL` is the model name the coordinator sends on every turn. It is read once at startup
+(`crates/coordinator/src/server/wiring.rs`); if it is unset the coordinator uses the placeholder `claude-3-5-sonnet-fake`
+(`DEFAULT_MODEL`, same file), which the real Anthropic API rejects, and `deploy/base/coordinator.yaml` does not set it. **A production
+install must set it.** The coordinator does not check the name: a wrong one starts fine and fails per turn at the upstream.
+
+Set it in your own overlay (on top of `deploy/overlays/production`) with a strategic-merge patch:
+
+```yaml
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: coordinator
+      spec:
+        template:
+          spec:
+            containers:
+              - name: coordinator
+                env:
+                  - name: KUBECLAW_MODEL
+                    value: "<a model id your Anthropic account can call>"
+```
+
+What else follows from it:
+
+- **The gateway allow-list** `KUBECLAW_GATEWAY_ALLOWED_MODELS` defaults to this model alone (`crates/coordinator/src/gateway/mod.rs`); list more models there if a capability calls others. An agent profile's `model` must be this model or one on that list.
+- **Context windows.** `KUBECLAW_CONTEXT_WINDOW_TOKENS` (default 200000) is the window assumed for turns. `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens,...`, empty by default) gives a profile's subagent runs a per-model window; an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`, or malformed, stops startup (`crates/coordinator/src/config.rs`). Both are in the variable reference.
+- **Changing it** takes a coordinator restart. Do not change it while a tool loop is in progress ("Operating thinking" explains the provider-side rejection).
+
+### Multiple providers, routing and fallback
+
+By default every model call goes to the `anthropic` provider (the entry above). Three variables add further providers, send chosen models to them and name fallbacks.
+Nothing changes for an install that sets neither: the router holds the built-in provider only and `AnthropicProvider` behaves as before. The
+second provider kind, `openai_chat`, speaks the Chat Completions streaming protocol, which reaches OpenAI, Azure OpenAI, OpenRouter, vLLM, Ollama,
+LiteLLM, Groq and most self-hosted servers. A third variable names fallback models, and the usage ledger follows the model that answered; this
+section covers providers, routing and fallback (`docs/specs/2026-12-02-v2-multi-llm.md`).
+
+**1. A catalog entry per provider.** Each provider is a broker catalog entry, like `anthropic`. The coordinator posts to
+`<broker>/<entry><path>` with a per-call token naming the entry's credential and **no key**; the broker stamps the key. The `position` decides
+how. The bare string `"header"` stamps `Authorization: Bearer <secret>` (what OpenAI-style servers expect); the object
+`{"type": "header", "name": N}` stamps the raw secret, without a `Bearer ` prefix, into header N (what Azure's `api-key` and the Anthropic
+`x-api-key` expect). Three shapes (each block is parsed by `Catalog::from_json` in `crates/coordinator/tests/docs_install_b2.rs`):
+
+```json
+{ "id": "openai", "host": "api.openai.com", "port": 443, "scheme": "https",
+  "position": "header", "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-api-key" } }
+```
+
+```json
+{ "id": "azure-chat", "host": "my-resource.openai.azure.com", "port": 443, "scheme": "https",
+  "position": { "type": "header", "name": "api-key" }, "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "azure-api-key" } }
+```
+
+```json
+{ "id": "vllm", "host": "vllm.models.svc.cluster.local", "port": 8000, "scheme": "http",
+  "position": "header", "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "vllm-api-key" } }
+```
+
+The third is an in-cluster server. Even when the server checks no key, give it a `credential_ref` and store any value (a dummy such as `unused`) under that key in `broker-credentials`: the entry is then token-gated, so only a call that
+carries a capability or workload token naming `vllm` is forwarded, and it is grant-checked, recorded in the usage ledger and subject to budgets; the server ignores the header the broker stamps. **An entry with no `credential_ref` is a true passthrough:** the broker
+forwards any path to it and needs no token, so every pod that can reach the broker can call that upstream with no grant check, no ledger row and no budget (the "bypasses accounting" registration warning never fires for it either). Do that only for an
+upstream you mean to leave open to the whole namespace. Put the entries in the same `catalog.json` string as `anthropic` (the ConfigMap holds one string) and restart the broker.
+
+- **A new upstream needs its own egress clause.** Like `anthropic`, each entry needs a `to:` clause in `broker-egress` for the addresses its host
+  resolves to and its port (an in-cluster server: a `podSelector` or the namespace template in `deploy/reference/broker-egress-to-capability-namespace.yaml`).
+  Catalog and policy compose by intersection; without the clause the call fails as `502 upstream request failed`.
+- **The key** goes in `broker-credentials` under the `credential_ref` key, as for `anthropic` (section 5).
+- **Startup checks** that each provider's catalog entry exists (except the built-in `anthropic` provider when it is not redefined; a `Tcp` entry does not count), so a typo stops the coordinator instead of failing every call at the broker.
+
+**2. `KUBECLAW_LLM_PROVIDERS`: the providers.** `;`-separated entries `name=kind:catalog_entry[:token...]`. `name` is `[a-z0-9][a-z0-9_-]{0,31}`;
+`kind` is `anthropic` or `openai_chat`; `catalog_entry` is the broker entry id (also the credential id the call's token names). After the entry come
+tokens in any order: at most one path (starts with `/`; defaults `/v1/messages` for `anthropic`, `/v1/chat/completions` for `openai_chat`; it may carry
+a query, and may not contain whitespace, `;`, `#`, `%` or `\`, nor an empty, `.` or `..` segment, so an Azure deployment name that needs percent-encoding is refused at startup), and each option at most once: `noimages` (images are refused for this provider) and
+`max_completion_tokens` (`openai_chat` only: the output limit is sent as `max_completion_tokens` instead of `max_tokens`, which newer OpenAI models
+require). Unset or empty means the built-in `anthropic=anthropic:anthropic` only; an explicit entry named `anthropic` replaces it. A repeated name, an
+unknown kind or option, an option on the wrong kind, a path not starting with `/` or an empty segment stops startup, naming the variable and the entry.
+
+**3. `KUBECLAW_MODEL_ROUTES`: the routes.** `;`-separated `model=provider`. A model id is one token without whitespace or control characters and without `=`, `;` or `,` (the same charset as a fallback name, so a routed model can also be a fallback). Matching is by the exact model id; a model with no route goes to the provider
+named `anthropic`. A route naming an undefined provider, a repeated model or an empty entry stops startup. Unset or empty means no routes.
+
+```
+# OpenAI (Bearer; newer models need max_completion_tokens), an Azure deployment and an in-cluster vLLM next to the default provider
+KUBECLAW_LLM_PROVIDERS="openai=openai_chat:openai:max_completion_tokens;azure=openai_chat:azure-chat:/openai/deployments/<d>/chat/completions?api-version=<v>;local=openai_chat:vllm:noimages"
+KUBECLAW_MODEL_ROUTES="<an OpenAI model id>=openai;<the Azure deployment's model id>=azure;<the served vLLM model id>=local"
+```
+
+The request URL for `local` is `<broker>/vllm/v1/chat/completions`. `KUBECLAW_MODEL` itself can be a routed model; then the default turn model goes
+to that provider. Both variables are in the environment reference.
+
+**Where the variables go.** The three variables are coordinator environment (and, on a Helm install, a chart value), and each new upstream needs its broker egress:
+
+```yaml
+# kustomize: in your overlay's kustomization.yaml (env entries merge by name)
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [
+        {name: KUBECLAW_LLM_PROVIDERS, value: "openai=openai_chat:openai:max_completion_tokens"},
+        {name: KUBECLAW_MODEL_ROUTES, value: "<an OpenAI model id>=openai"}]}]}}}
+# Helm: the same variables as chart values; broker.publicHttpsEgress already admits a public provider on 443,
+# an in-cluster server needs a rule of its own in broker.extraEgress
+# coordinator:
+#   extraEnv:
+#     - { name: KUBECLAW_LLM_PROVIDERS, value: "openai=openai_chat:openai:max_completion_tokens" }
+#     - { name: KUBECLAW_MODEL_ROUTES, value: "<an OpenAI model id>=openai" }
+# broker:
+#   extraEgress:
+#     - to: [{ podSelector: { matchLabels: { app: vllm } } }]
+#       ports: [{ protocol: TCP, port: 8000 }]
+```
+
+**4. `KUBECLAW_MODEL_FALLBACKS`: the fallbacks.** `;`-separated `model=fallback1,fallback2`: when a call to `model` fails in an eligible way, the next
+model in the chain answers instead. A chain has 1 to 3 targets; a model may not name itself or repeat a target; a repeated primary or an empty element
+stops startup, naming the variable and the entry. Unset or empty means no fallbacks. A target may be on any provider (it is routed by
+`KUBECLAW_MODEL_ROUTES` like any model). Chains are not followed transitively: only the chain of the model that was requested is tried, never the chain
+of a target.
+
+```
+KUBECLAW_MODEL_FALLBACKS="<primary model id>=<routed model id>"
+```
+
+**What fallback does.**
+
+- **When a call hops.** Only before any stream event, and after the provider's own retries: a 429, a 5xx (529 included), a client timeout or a
+  transport failure. A 400, 401, 403, 404, 422 or any other 4xx is final, and so is an error that is not one of those: a token that could not be minted,
+  a request the adapter could not map, a malformed chunk. The Anthropic provider retries only 429, 503 and 529, so a 500 or 502 from it hops after one
+  attempt.
+- **Dead keys do not fail over.** A 401 or 403 (an expired or revoked provider key) and a 400 such as Anthropic's "credit balance is too low" are final: the call fails
+  and the fallback is not tried, so a fallback chain does not protect against a bad or exhausted key; watch `kubeclaw_llm_requests_total` for the error status.
+- **Never mid-stream.** A failure after the first stream event is not retried or failed over, because a second answer would duplicate text or tool
+  calls: the turn ends or errors as it does without fallback. An error the provider sends INSIDE a 200 stream (a chunk with a top-level `error`, an
+  Anthropic `event: error`) and a stream that ends with no event at all are failures too: an overload, server or rate-limit error and an empty stream
+  hop when nothing was emitted yet, and after the first event they end the turn with an error instead of a silent empty reply (risk 460).
+- **Thinking is stripped on a hop.** A hop drops the thinking budget and every stored `thinking` and `redacted_thinking` block from the request
+  (signatures are bound to the model that produced them). The output limit is unchanged. Documents and images are mapped for the target's provider: an
+  `openai_chat` target gets `[document omitted]` for every document, and a provider declared `noimages` gets `[image omitted]`, so a target can answer
+  without seeing what the primary saw; startup logs a WARN for a target whose provider lacks images or documents that the primary's has (risk 477).
+- **The served model is accounted.** The first event of every routed stream names the model and provider that answer. The usage ledger,
+  `kubeclaw_llm_calls_total{model}`, the price and the budget spend all use the served model. A cost budget check before the call uses the requested
+  model's counters, and the spend lands at the served model's price. The activity stream's `model_call` keeps the requested model.
+- **Context window caveat.** The turn's compaction threshold and the budget estimate stay the primary's, so a target with a smaller window can answer
+  400 to a request sized for the primary. Startup logs a WARN for a target whose `KUBECLAW_MODEL_CONTEXT_WINDOWS` entry is smaller than the primary's
+  window (its entry, else `KUBECLAW_CONTEXT_WINDOW_TOKENS`); a target with no entry is not known and is not warned about (risk 459).
+- **Profiles.** A fallback primary and every fallback target are accepted profile models (the error text says "or named in `KUBECLAW_MODEL_FALLBACKS`")
+  and need prices in `KUBECLAW_MODEL_PRICES` for cost budgets, like routed ones.
+- **Worst case.** One call can spend up to 4 attempts per hop over up to 4 models, with the backoff of each, before the turn errors; a hop spends
+  against the served model's price (risk 461). A primary that accepts the connection and stalls is bounded by the total request timeout of 300 s on a
+  call without a chain. On a call whose model has a chain, the wait for the response head (status and headers, the retries included) is bounded by
+  `KUBECLAW_LLM_HEAD_TIMEOUT_SECS` (default 60) and counts as a `timeout` hop; the last target of a chain keeps the 300 s. A model that failed
+  eligibly is then skipped for `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` (default 30, `0` turns it off) by later calls that have another target left (it is
+  counted in `kubeclaw_llm_fallbacks_total` like a hop, and the cooldown never skips the last target of a chain nor a model without a chain), so
+  during an outage only one call in each cooldown period pays the primary's wait. The cooldown is not per request: one eligible failure of a model (even one caused by a single oversized or malformed request) cools it for every caller for the whole period, so `0` turns it off where that matters. Both are per coordinator process; a bad value stops startup.
+- **Metrics.** `kubeclaw_llm_requests_total` and `kubeclaw_llm_request_seconds` carry the `provider` label, a hop is counted as its own request, and
+  `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` counts the hops (see the metrics table).
+
+**What routing affects.**
+
+- **Profiles.** An agent profile's `model` may name a routed model without it being on `KUBECLAW_GATEWAY_ALLOWED_MODELS`: a profile PUT, a run
+  admission and the subagent tool offer accept the coordinator model, the gateway list and every routed model (the error text says "or routed in
+  `KUBECLAW_MODEL_ROUTES`"). The workload gateway (`/v1/messages`, `/v1/chat/completions`) still has one upstream per operation; routing applies to the coordinator's own calls only (risk 457).
+- **Prices.** Give every routed model and every fallback model a price in `KUBECLAW_MODEL_PRICES`: a model without one is recorded unpriced, and cost budgets (`PUT /admin/usage/budgets`) are refused with `unpriced_models` until every model the deployment can call, routed ones included, has a price (the startup warning lists them too). `kubeclaw_llm_calls_total{model}` carries the routed model names.
+- **Context windows.** A routed model has the window `KUBECLAW_CONTEXT_WINDOW_TOKENS` gives unless `KUBECLAW_MODEL_CONTEXT_WINDOWS` lists it; list each routed model whose window differs (a subagent run uses its profile model's window, the turn the global one).
+- **Capabilities.** A capability whose upstream credential is any provider entry gets the "bypasses accounting" registration warning, as for `anthropic`.
+
+**Mapping limits to know (accepted risks 453 to 461 and 477).**
+
+- **Thinking is dropped.** The `openai_chat` provider never sends a thinking budget and drops stored `thinking` blocks from the history it sends; a conversation moving to a routed model loses that reasoning from the request (it stays stored).
+- **Tool names are encoded.** Characters outside `[a-zA-Z0-9_-]` in a tool name become `_` (`kubeclaw/list_schedules` is sent as `kubeclaw_list_schedules`), a clash gets a numeric suffix, and the reply is mapped back. Providers that restrict tool-call ids (Mistral's nine characters, OpenAI's 40) reject history carrying longer ids from another provider and are not supported.
+- **Documents are degraded.** Documents are never sent to an `openai_chat` provider: a turn degrades through its existing opt-in path, and a document already in history becomes the text `[document omitted]`.
+- **Vision is per provider, not per model.** `openai_chat` accepts images unless the provider is declared `noimages`. A text-only model behind a vision-capable provider answers 400 to an image; declare a separate provider with `noimages` for it, as `local` above.
+- **Routing is exact.** There is no per-channel, per-principal, pattern or load routing. A mistyped route model never matches, and its calls go to `anthropic`; a model neither routed nor served by `anthropic` fails at the upstream with a final 4xx.
+- **Dialects differ.** A server that ignores `stream_options.include_usage` yields calls with no usage (no cost, no budget spend); one that expects `developer` instead of `system` or streams reasoning in another field is not adapted for. A server that omits tool-call ids gets synthesised ids `call_<nonce>_<n>` (`nonce` is a short random value per reply, `n` is the call's index in the reply), so ids never repeat across replies.
+- **A fallback target may have a smaller context window.** The compaction threshold and the budget estimate stay the primary's; a request sized for the primary can be rejected (400, final) by a smaller target. Startup warns only about windows you configured.
+- **Mid-stream failures are not covered by fallback.** A failure after the first event, an SSE `error` event or a stream with no event is neither retried nor failed over.
+- **Fallback multiplies worst-case latency and cost.** Up to 4 attempts per hop over up to 4 models, with backoff, before the turn errors; a hop spends against the served model's price while the budget check used the requested model's counters.
 
 ### Several hosts for one `local` channel (#149)
 
@@ -569,7 +1072,8 @@ verification step (`kubeclaw_store::identity::resolve_or_provision_oidc`):
 - **Find and disable a user.** `kubeclaw-admin users` prints a JSON array of `{user_id, username, status}`; filter it, for
   example `kubeclaw-admin users | jq -r '.[] | select(.username | startswith("oidc:")) | .username'`. Disable one with
   `kubeclaw-admin user disable 'oidc:<issuer>:<sub>'`: every grant is denied and the user's next turn is refused, while role
-  bindings are kept for `user enable`.
+  bindings are kept for `user enable`. `kubeclaw-admin user get <username>` (`GET /admin/users/:username`, `read` on `admin:users`) prints
+  one user's row.
 
 This is the `open` mode; see Controlling registration to close it, gate it or hold new users for approval.
 
@@ -816,6 +1320,12 @@ start, so a re-run is a no-op instead of a failure:
 kubeclaw-store seed --admin-username admin --if-missing --admin-password-stdin <<<"$ADMIN_PASSWORD"
 ```
 
+Local accounts other than `admin` are made with `kubeclaw-admin user create --username <name> [--password-stdin]` (needs `admin:users`; without
+`--password-stdin` the user is channel-only and can never log in with a password). To set or reset a local account's password use
+`kubeclaw-admin user set-password --username <name>`: the new password is read from **stdin** (never argv), `POST /admin/users/:username/password`,
+needs `admin` on `admin:users`, and is escalation-guarded like `link-identity`, because a password reset is an impersonation path: the
+caller must already hold every grant the target holds. The password is never echoed back.
+
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 
 Every channel type whose manifest declares `"verification": "none"`
@@ -940,6 +1450,11 @@ independent: widening one never widens the other.
 - **Pinning a key at link time:** `kubeclaw-admin link-identity --provider channel:<instance> --subject <id>
   --username <user> --fingerprint <fp>`. Without `--fingerprint` the first fingerprint seen is pinned
   (trust on first use, risk 234).
+- **Looking at and removing a link:** `kubeclaw-admin identity get --provider channel:<instance> --subject <id>` prints one link
+  (`GET /admin/identities/:provider/:subject`, `read` on `admin:users`), and `kubeclaw-admin unlink-identity --provider channel:<instance>
+  --subject <id>` deletes it (`DELETE` on the same URL, `admin` on `admin:users`; it prints nothing on success; like `link-identity` it is escalation-guarded: `403 escalation_refused` unless the caller dominates the linked user's
+  grants). `unlink-identity` requires the `channel:<instance-id>` provider form, as `link-identity` does; `identity get` reads whatever provider it is given
+  (for example an `oidc:` link). To re-link a pair that is already linked, unlink it first.
 - **Key changes:** `kubeclaw-admin identity list --needs-relink [--instance <id>]` shows identities whose
   fingerprint changed (without `--needs-relink` it lists every identity link); the user re-links with a fresh code, or
   `kubeclaw-admin identity clear-relink --instance <id> [--native-identity <id>]` clears the flag
@@ -988,6 +1503,12 @@ Session lifetime, logout and brute-force protection:
 * `kubeclaw-admin logout --token ...` (`POST /admin/logout` with the bearer token) revokes the token immediately
   (204); using it again, or logging out twice, is 401. The CLI stores no session, so also unset
   `KUBECLAW_ADMIN_TOKEN`.
+* `kubeclaw-admin login-oidc` is `login` for an OIDC account (see "Admin OIDC login and per-channel OIDC"): it has no flags, reads the
+  ID token from **stdin** (an ID token is a bearer credential and never goes in argv, so `kubeclaw-admin login-oidc <<<"$ID_TOKEN"`),
+  sends `{"type":"oidc","id_token":...}` to `POST /authenticate` and prints the session token on stdout. It is refused unless the
+  coordinator has `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and the token carries that `aud`.
+* `kubeclaw-admin whoami` (`GET /admin/whoami`, any valid session token or API key, no grant) prints the caller as JSON,
+  `{"user_id": ..., "username": ...}`; use it to check which account a token belongs to.
 * `POST /authenticate` is throttled per attempted **username** and per source **IP** (the TCP peer address;
   `X-Forwarded-For` is not trusted, so behind a proxy or port-forward all clients share one IP and the per-username
   limit is the effective one). After **5 consecutive failures** the key is refused with `429`
@@ -1068,7 +1589,7 @@ Two defences sit between a tool and everything that reads its result (spec `docs
 
 **The log cap.** The coordinator reads at most `KUBECLAW_TOOL_OUTPUT_MAX_BYTES` (default 8 MiB, `65536..=67108864`) of a foreground tool Job's log (wrapper, command-template and sandbox Jobs alike). A longer log becomes the error result `tool output too large` (the typed failure is `tool_unavailable`; a non-zero exit keeps its code in the text but loses the diagnostic tail, and an OOM kill keeps its OOM diagnosis). A log read that fails now fails that call (`the tool could not be run`) instead of reading as empty output. The cap is a ceiling on what the coordinator reads, not a guarantee: the kubelet rotates a container log at its `containerLogMaxSize` (default 10 MiB), so a cap above that cannot be enforced for logs the kubelet already cut. Raise the cap and `containerLogMaxSize` together. Foreground Job logs have their own cap; the background path keeps its own fixed 8 MiB and does not follow the variable.
 
-**Output rules.** An operator with `admin:tool_output_rules` stores up to 100 rules (`kubeclaw-admin tool-output-rule put --file rule.json`, `ls`, `get`, `delete`; the API is in `ADMIN-API.md` "Tool output rules"). A rule has a literal or regex matcher, an action (`redact` replaces each match with `[redacted]` or `[redacted: <label>]`, `withhold` replaces the whole result with `tool output withheld`), the tools it applies to (names as the model sees them, capability tools as `<capability>__<tool>`, or `*`) and an optional `rich: drop`. A write takes effect on the next result of the replica that answered and on other replicas within 5 seconds. Core applies the rules to the text blocks (and text `resource` blocks, their `uri` included) of every tool result that reaches a model or a task row: foreground calls (including a subagent run's inner calls), capability and background task results, and agent-run previews. Delivery filters the two texts it builds itself: the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text. Stored results are not rescanned, and rules are not retroactive.
+**Output rules.** An operator with `admin:tool_output_rules` stores up to 100 rules (`kubeclaw-admin tool-output-rule put --file rule.json`, `kubeclaw-admin tool-output-rule ls` (each rule with its `hits` since the answering replica started), `kubeclaw-admin tool-output-rule get <name>` and `kubeclaw-admin tool-output-rule delete <name>`; `read` on `admin:tool_output_rules` for `ls` and `get`, `admin` for `put` and `delete`; the API is in `ADMIN-API.md` "Tool output rules"). A rule has a literal or regex matcher, an action (`redact` replaces each match with `[redacted]` or `[redacted: <label>]`, `withhold` replaces the whole result with `tool output withheld`), the tools it applies to (names as the model sees them, capability tools as `<capability>__<tool>`, or `*`) and an optional `rich: drop`. A write takes effect on the next result of the replica that answered and on other replicas within 5 seconds. Core applies the rules to the text blocks (and text `resource` blocks, their `uri` included) of every tool result that reaches a model or a task row: foreground calls (including a subagent run's inner calls), capability and background task results, and agent-run previews. Delivery filters the two texts it builds itself: the spill preview (the first 16 000 characters of a Job's spilled output file, including for `core_text` results) and a guard `replace` text. Stored results are not rescanned, and rules are not retroactive.
 
 **Rollout and stored results.** Define rules only after every replica runs the new image: an older replica never reads the rule table, so during a rolling upgrade it applies none and stores results unfiltered. Results already stored but not yet delivered are not rescanned when a rule is added or changed; cancel or delete the task to stop one. Every hit writes its `authz_audit` row inline with the result path, so a `*` rule that matches often adds one insert per hit to that path; scope a rule that matches often to the tools that need it.
 
@@ -1111,6 +1632,11 @@ returns no credential. Lose it and you mint a replacement with `kubeclaw-admin c
 Secret the adapter mounts (the reference adapters read `KUBECLAW_CHANNEL_CREDENTIAL_FILE`). The adapter sends it as the
 `x-kubeclaw-channel-credential` metadata on `ChannelService.Session` and `History`, and as the credential on the blob
 listener (9001).
+
+The other instance verbs need `admin:channel_instances` (`read` for the first two, `admin` for `delete`): `kubeclaw-admin channel-instance list`
+prints every instance as a JSON array, `kubeclaw-admin channel-instance get <id>` prints one (neither ever shows a credential), and
+`kubeclaw-admin channel-instance delete <id>` removes it (`DELETE /admin/channel-instances/:id`, no output on success). A delete is refused
+with 409 `in_use` while the instance still has active or failed schedules (cancel them first, see "Operating schedules").
 
 **Rotate on a schedule, and use TLS.** The session credential never expires and it can also mint broker tokens through renewal, so rotate it at
 least every 90 days and after any suspected leak (`channel-instance rotate-credential`, which refuses the old value at once and ends the live session).
@@ -1158,15 +1684,56 @@ kubeclaw-admin binding create --role irc-tools --subject-kind channel_instance -
 kubeclaw-admin binding create --role irc-tools --subject-kind user --subject dev-user
 ```
 
+Roles, bindings and groups also need inspecting and removing. All of these use `admin:roles` (bindings and roles) or `admin:groups`, `read` for
+the listing verbs and `admin` for the changing ones, and a list prints a JSON array (`--limit N` caps the rows, otherwise every page is fetched):
+
+```bash
+kubeclaw-admin role list                                   # every role with its permissions
+kubeclaw-admin role delete <name>                          # DELETE /admin/roles/:name
+kubeclaw-admin binding list [--role <name>] [--subject <name>]
+kubeclaw-admin binding get --role <name> --subject-kind <kind> --subject <name>
+kubeclaw-admin binding delete --role <name> --subject-kind <kind> --subject <name>
+kubeclaw-admin group create <name>                         # a local group (POST /admin/groups); bind roles to it with --subject-kind group
+kubeclaw-admin group list                                  # each group with its local and IdP member counts
+kubeclaw-admin group get <name>
+kubeclaw-admin group members <name>                        # username and source ("local" or "oidc:<issuer>")
+kubeclaw-admin group add-member --group <name> --username <user>
+kubeclaw-admin group remove-member --group <name> --username <user>
+kubeclaw-admin group delete <name>
+```
+
+`role put` and `role delete` are escalation-guarded: the caller must already hold every permission the role would hold (for `put`, the set after
+the write; for `delete`, the current set), and the same guard covers `binding create` and `binding delete` against the role's permissions.
+`group add-member` and `group remove-member` are guarded the same way against the union of the roles bound to the group; `add-member` is
+idempotent and records source `local`, and `remove-member` removes only a local membership (an IdP-managed one is refused with 409; remove it at the
+identity provider). `group delete` is refused with 409 while any role is still bound to the group: `binding delete` those first.
+
 If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
 parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
 `unverified-ceiling`/`attested-ceiling`/your `ceiling_role`):
 
 ```bash
 kubeclaw-admin audit authz --user dev-user --verdict deny --resource tool:web_search --since 2026-10-01T00:00:00Z
+
+# Stream the log as NDJSON, oldest first; resume with the last id printed on stderr:
+kubeclaw-admin audit export --since 2026-10-01T00:00:00Z --until 2026-11-01T00:00:00Z > audit.ndjson
+kubeclaw-admin audit export --after-id 12345 >> audit.ndjson
 ```
 
 (`--user`, `--resource` and `--since` are optional filters; omit them to see every recent deny.)
+
+### Audit export
+
+`kubeclaw-admin audit export` (`GET /admin/audit/authz/export`, grant `admin:audit`, read) streams the authorization audit log as NDJSON, oldest first, one row per line in the shape of `audit authz` (`id`, `user_id`, `username`, `resource`, `verb`, `verdict`, `reason`, `turn_id`, `via`, `rationale`, `agent_run_id`, `created_at`), so you can ship it to your own log store or keep the erase events that a restore would lose ("After a restore: other state"). Filters: `--user`, `--verdict`, `--resource`, `--since`, `--until` (RFC 3339) and `--after-id`. The rows go to stdout as they arrive; on success the command prints `exported <n> rows, last id <id>` on stderr, and a stream that breaks exits non-zero without that line.
+
+```bash
+kubeclaw-admin audit export --since 2026-12-01T00:00:00Z > audit-2026-12.ndjson      # prints "exported N rows, last id 48213" on stderr
+kubeclaw-admin audit export --after-id 48213 >> audit-2026-12.ndjson                 # the next pull continues after the last id
+```
+
+**Incremental pulls.** Pass the last id you received as `--after-id`: ids only grow, so the pulls join without a gap or a repeat. **The export leaves the newest rows for the next pull**: it serves only rows with an id below the smallest id that was written in the last 5 seconds, so a pull made right after an action may not show it yet (wait a few seconds, or pull again). That cutoff keeps a puller that resumes with `--after-id <last id>` from skipping rows that were still committing. It is a best effort, not a guarantee: the cutoff uses each row's transaction start time, so a transaction that inserted an audit row and commits more than 5 seconds later (a long transaction) can be skipped by an incremental pull that already passed its id (PROJECT-STATE risk 423). `--after-id 0` means from the start. Rows removed by audit retention (`KUBECLAW_RETENTION_AUDIT_DAYS`) between your pulls are gone, so pull more often than the retention age.
+
+**Caps and cost.** An export runs outside the request timeout and reads in batches of 1000, each its own short query (no connection is held while a slow client reads). At most 8 exports run per coordinator process and 2 per principal; more are refused with `429` `export_limit`. The grant and the caller's active status are checked before every batch: a revoked `admin:audit` grant, a disabled caller or a database error ends the body with a broken response (never a silently short success). A client that stops reading for 60 seconds is cut off the same way and its slot is freed. The filters in the start row are cut to 200 characters each. Each export writes one audit row at its start (`audit:export`, verb `read`, the filters in the reason; the row count is unknown at that point). `audit authz` and the export both accept `--until` (rows before that instant).
 
 ### Admin API keys
 
@@ -1206,7 +1773,9 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 
 Register each tool/capability/channel manifest (digest-pinned images from
 step 1) via `kubeclaw-admin registry ...` (requires the matching
-`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list).
+`admin:{tools,capabilities,channels}` grant; see "Admin permissions" for the full list). `kubeclaw-admin registry delete tool|capability|channel --name <name>`
+removes one (`DELETE /admin/registry/<kind>/<name>`, `admin` on the matching resource; for a channel the `--name` is its `type`). A channel manifest that a
+channel instance still references is refused with 409, so delete the instances first. Deleting a capability also retires `svc:<cap>` (see "Operator reference").
 
 A capability manifest's `image` is a provenance field: KubeClaw stores and logs it and never checks it against the pod that
 actually serves the endpoint (PROJECT-STATE risk 211). Pin by digest for your own records, and verify the deployment yourself.
@@ -1476,8 +2045,9 @@ instead of `FAIL` on an egress-filtered cluster with no internet.
 
 ## Operator tools
 
-The images you push in step 1 carry only the service binaries (both are distroless, entrypoint `kubeclaw-broker` or
-`kubeclaw-coordinator`, no shell): the admin and database tools are not in them.
+The broker and coordinator images carry only the service binaries (both are distroless, entrypoint `kubeclaw-broker` or
+`kubeclaw-coordinator`, no shell): the admin and database tools are not in them. The operator tools image `kubeclaw-operator` carries `kubeclaw-admin`
+and `kubeclaw-store` and has no default entrypoint (pass `--entrypoint` or `command:`); `scripts/release.sh` builds it and only the maintainer publishes it.
 
 - **Keyring.** `init-keyring` is a subcommand of the broker image. It writes the file mode `0400`, owned by the image's
   non-root user (uid 65532), so run it into a directory that user can write and read the result with `sudo` or `chown` it:
@@ -1490,7 +2060,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
   # after creating the Secret: shred -u /tmp/keyring-out/keyring.json && rmdir /tmp/keyring-out
   ```
 
-- **`kubeclaw-admin` and `kubeclaw-store`** are built from a checkout of this repository (Rust toolchain required):
+- **`kubeclaw-admin` and `kubeclaw-store`** come in the `kubeclaw-operator` image (see above), or are built from a checkout of this repository (Rust toolchain required):
 
   ```bash
   cargo build --release -p kubeclaw-coordinator --bin kubeclaw-admin -p kubeclaw-store --bin kubeclaw-store
@@ -1500,7 +2070,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
   Use them against `kubectl port-forward`: the admin API on 9002 (`kubectl port-forward -n kubeclaw svc/coordinator 9002:9002`,
   then `KUBECLAW_ADMIN_URL=http://127.0.0.1:9002`) and Postgres for `kubeclaw-store seed` (`svc/postgres 5432:5432`, step 10). A
   port-forward goes through the kubelet and is not subject to NetworkPolicy, so the `kubeclaw.io/admin-client` label is not needed.
-- **From a pod instead** (you must build your own image containing those binaries): `kubectl run` needs the label
+- **From a pod instead** (use the `kubeclaw-operator` image, or build your own image containing those binaries; the example names `REGISTRY/kc-tools:TAG`): `kubectl run` needs the label
   `kubeclaw.io/admin-client=true` for the admin API and `kubeclaw.io/postgres-client=true` for the database (`postgres-ingress`
   refuses an unlabelled pod on 5432), and `kubeclaw-store` needs `DATABASE_URL` from the `postgres-credentials`
   Secret (key `database-url`), which the `--overrides` carries:
@@ -1513,7 +2083,7 @@ The images you push in step 1 carry only the service binaries (both are distrole
     {"name":"KUBECLAW_ADMIN_URL","value":"http://coordinator.kubeclaw.svc.cluster.local:9002"}]}]}}'
   ```
 
-  There is no tools image or release entry yet; shipping one is open follow-up work.
+  The `kubeclaw-operator` image has no default entrypoint, so `command:` (as above) is required; build your own tools image if you prefer.
 
 ### Logs
 
@@ -1596,22 +2166,33 @@ tokens. The channel session credential on 9000 and 9001 never expires, so on a s
 
 | Where | Probe |
 |---|---|
-| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication |
+| Coordinator 9002 (admin), 9001 (blob) | `GET /healthz` returns 200 `ok`, no authentication; `503` with `{"status":"loop_ended","loops":[...]}` once a background loop ended unexpectedly ("Background loops") |
+| Coordinator 9001 (blob) | also `GET /readyz`: 200 `ok` while the database is reachable, else 503 `database unavailable` (readiness, below) |
 | Coordinator 9003 (gateway) | `GET /healthz` (unchanged) |
 | Coordinator 9000 (gRPC) | the standard `grpc.health.v1.Health/Check`, `SERVING` once the coordinator is up |
 | Broker 8443 | `GET /healthz` returns 200 `ok`, no authentication (served ahead of the proxy fallback) |
 
-`deploy/base` now uses them: both coordinator probes are `httpGet` `/healthz` on 9001 and the broker's are `httpGet`
-`/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
-The 9002 (admin) and 9001 endpoints are the same handler. The endpoints report that the process is serving, not the state of Postgres or
-the broker.
+`deploy/base` now uses them: the coordinator's startup and liveness probes are `httpGet` `/healthz` on 9001, its readiness probe is
+`httpGet` `/readyz` on 9001, and the broker's are `httpGet` `/healthz` on 8443 (no Kubernetes version beyond 1.22 is needed). The gRPC health service on 9000 is for clients that want it.
+The 9002 (admin) and 9001 `/healthz` endpoints are the same handler. `/healthz` reports that the process is serving and that none of its
+background loops ended unexpectedly (a loop that registered and then ended outside shutdown turns the answer into the `503` above, sorted loop
+names); it does not report the state of Postgres or the broker. The 9003 (gateway) `/healthz` is its own handler and stays a constant `ok`.
+The kubelet's liveness probe on 9001 therefore restarts a coordinator whose loop died (after the probe's `failureThreshold`, 3 probes 10 s apart, by default).
+
+**Readiness (`/readyz`, 9001 only).** A background checker pings Postgres (`SELECT 1`) every 3 s with a 1 s timeout over its own
+one-connection pool, so a busy main pool never makes the pod unready and a probe never queries the database. The pod is unready
+until the first check succeeds, after 3 consecutive failures (database unreachable, or the checker's dedicated connection cannot be
+obtained, for example because Postgres is out of connection slots), and when no check has completed for 9 s (a dead checker cannot hold the
+pod ready); one success makes it ready again. After the readinessProbe's `failureThreshold` (3 probes, 3 s apart) the pod leaves the
+Service endpoints: new connections to 9000-9003 through the Service are refused, while gRPC streams that are already open stay open. The
+coordinator is not restarted by a database outage (liveness stays on `/healthz`, which fails on a dead loop, never on Postgres).
 
 ## Single-namespace mode
 
 By default some KubeClaw ServiceAccounts hold rights outside their namespace. `restricted-dns` and `broker-dns` can
 list and watch Services, EndpointSlices, Pods and Namespaces cluster-wide, which includes every pod spec. The
 coordinator holds `system:auth-delegator` (TokenReview and SubjectAccessReview). To confine KubeClaw to one namespace,
-add the component `deploy/components/single-namespace`. `deploy/overlays/single-namespace` is the production overlay
+add the component `deploy/components/single-namespace`. It works per install: each install in a cluster can add it for its own namespace. `deploy/overlays/single-namespace` is the production overlay
 with the component already added. The render then has no ClusterRole and no ClusterRoleBinding.
 
 ```bash
@@ -1646,13 +2227,13 @@ What changes:
   - A capability chart's own pods use whatever DNS its chart sets (often the cluster DNS). That is the capability's
     reach, not a KubeClaw right.
 - **Secret backend.** Use `file` or `vault`. `deploy/components/secret-backend-kubernetes` and
-  `deploy/secret-namespaces` are not compatible: their two namespaces are fixed.
+  `deploy/secret-namespaces` are not compatible: the two secret namespaces lie outside yours (their names follow the install's namespace, "Several installs in one cluster").
 - **Egress profiles** with `dns: cluster` give a tool Job the cluster DNS, so it can resolve names in every namespace. Do
   not define them if that matters to you.
 - **Renaming the namespace.** The component copies the Namespace object's name into the two Corefiles. Rename the
   namespace in a kustomization BELOW the one that adds the component. If you rename it in the same kustomization, the
   Corefiles keep `kubeclaw`, and every in-namespace lookup fails closed.
-- **With the least-privilege deployer** (`deploy/reference/deployer-rbac.yaml`), the deployer's ClusterRole only needs
+- **With the least-privilege deployer** (`deploy/reference/deployer/deployer-rbac.yaml`), the deployer's ClusterRole only needs
   `get` on its Namespace. Remove the `clusterroles` and `clusterrolebindings` rules. The deployer is then confined to
   the namespace too, because the ServiceAccounts it can act as hold no cluster rights.
 
@@ -1671,6 +2252,121 @@ for sa in coordinator broker restricted-dns broker-dns; do
     | grep -vE '^selfsubject|^clustertrustbundles\.certificates\.k8s\.io|^ *\[' | sed "s/^/$sa: /"
 done
 ```
+
+## Several installs in one cluster (one install per tenant)
+
+"Tenant" here means **one install**. A cluster can run several complete installs side by side, one per tenant (a customer, a team, a business
+unit), each in its own namespace. Nothing inside one install is tenant-aware: users, roles and grants isolate principals of that install, there is no
+tenant column, no tenant-scoped admin and no per-tenant budget pool inside an install. The spec is `docs/specs/2026-12-03-v2-multi-install.md`; the
+accepted risks are PROJECT-STATE 462 to 468.
+
+**What is separate per install:** the Postgres database (or the external database you give it: one database per install), the broker, its keyring and signing
+key, every Secret and secret backend, the catalog and egress, the admin account and sessions, the models and budgets, the NetworkPolicies, and the Jobs and PVCs the coordinator
+creates. Each install has its own coordinator URL, its own OIDC client (or none) and its own `kubeclaw-admin` login. A token minted by one install is refused by every other.
+
+**What is shared:** the nodes, the CNI (Cilium), kube-dns, the API server, the image registry and the cluster admins; the capability namespaces if you reuse one (below); and the
+secret namespaces if you point two installs at the same ones (do not). **Each install's DNS ClusterRoles read every pod, Service, endpoint and namespace in the cluster** (`list` and `watch`, cluster-wide: the resolvers serve the whole `cluster.local` zone), and
+whoever can run a pod as the `restricted-dns` or `broker-dns` ServiceAccount of one install can read the pod specs, Service names and topology of every other install (writes are blocked, reads are not; risk 476). For mutually untrusted tenants use
+[single-namespace mode](#single-namespace-mode) per install, which removes all five cluster-scoped objects; the chart has no switch for it. Installs isolate data and credentials, not infrastructure: a node compromise, a CNI fault, an overloaded
+kube-dns or a cluster admin crosses every install (risk 463).
+
+**The names.** Five objects are cluster-scoped: the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns`, and the ClusterRoleBindings of the same two names and
+`kubeclaw-coordinator-auth-delegator`. In the default namespace `kubeclaw` they keep these names, so an existing install renders exactly as before. In any other namespace the first
+segment is replaced by the namespace: install `tenant-a` gets `tenant-a-restricted-dns`, `tenant-a-broker-dns` and `tenant-a-coordinator-auth-delegator`. This is a first-segment rename
+of those five objects and not `nameSuffix`, which would also rename every namespaced object and the Services that the catalog and the DNS names depend on. **The prefix rule:** never name
+an install `<other>-secrets` or `<other>-secrets-external`, and keep install names free of each other's prefixes (an install in `acme-secrets` collides with the secret namespace of the
+install in `acme`, risk 466). The two DNS ClusterIPs are pinned per install and must differ between installs.
+
+### With kustomize
+
+1. **Copy the production overlay** and set the namespace. The replacements that rename the cluster-scoped objects and carry the two addresses must stay in the same kustomization as `namespace:`.
+
+   ```bash
+   cp -r deploy/overlays/production deploy/overlays/tenant-a
+   # deploy/overlays/tenant-a/kustomization.yaml: namespace: tenant-a, and your image refs
+   ```
+
+2. **Choose two ClusterIPs** and write them to `deploy/overlays/tenant-a/install-network.yaml` (`restricted_dns_ip`, `broker_dns_ip`; the ConfigMap `kubeclaw-install-network` is a
+   local-config object, never rendered). Both must lie inside the cluster's Service CIDR (step 3), be free, and differ from every other install's. List the taken addresses first:
+   `kubectl get svc -A -o jsonpath='{..clusterIP}'`. A Service's `clusterIP` cannot change on a live Service. Nothing checks the two addresses (risk 468): a taken address makes the Service fail to create.
+3. **Patch the catalog.** The broker catalog ConfigMap embeds the namespace in JSON strings (`.kubeclaw.svc.` in the `kubeclaw-gateway` entry and the other namespace-bearing hosts), which a replacement cannot reach: patch it
+   in the copy, as step 8 says, and `grep kubeclaw.svc` the render for leftovers. A leftover is not silent: **the coordinator refuses to start** when the `kubeclaw-gateway` entry's `host` or a `base_url_envs` value names `<service>.<namespace>.svc` (or `.svc.cluster.local`)
+   with a namespace other than its own `KUBECLAW_NAMESPACE` (compared ignoring case; `<service>.<namespace>.svc.cluster` counts too; a custom cluster domain and the bare `<service>.<namespace>` form are not checked); set `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST=true` only when pointing one install at another's gateway is intended.
+4. **Components** that read the Namespace name (`single-namespace`, `secret-backend-kubernetes`) are included from a thin layer directory above the copy, never inside it, and **the layer sets `namespace: tenant-a` itself**:
+   a component's objects (the `broker` ServiceAccount and the two API-server egress policies of `secret-backend-kubernetes`) take the namespace of the kustomization that includes them, and without one they would be applied to whatever namespace
+   `kubectl` defaults to. The layer, here `deploy/overlays/tenant-a-layer/kustomization.yaml` (the render test builds exactly this shape):
+
+   ```yaml
+   namespace: tenant-a
+   resources:
+     - ../tenant-a
+   components:
+     - ../../components/secret-backend-kubernetes
+   ```
+
+   The components `metrics`, `warm-sandboxes`, `managed-volumes`, `service-policy`, `dynamic-egress`, `tunnel-egress` and `postgres-backup` need nothing else.
+5. **Secrets, signing key and apply:** steps 5 and 6 in the namespace `tenant-a`, then apply **the directory you built last**: `kubectl apply -k deploy/overlays/tenant-a` when you use no layer, or
+   `kubectl apply -k deploy/overlays/tenant-a-layer` when step 4 gave you one (applying the copy alone leaves out the layer's components). Then steps 10 to 13 with `-n tenant-a`. The overlay is a copy: it does not follow later changes to the production overlay, so diff it
+   after an upgrade (risk 468).
+
+### With Helm
+
+```bash
+helm install tenant-a charts/kubeclaw -n tenant-a --create-namespace \
+  --set network.restrictedDnsIP=10.96.0.153 --set network.brokerDnsIP=10.96.0.154 ...
+helm install tenant-b charts/kubeclaw -n tenant-b --create-namespace \
+  --set network.restrictedDnsIP=10.96.0.163 --set network.brokerDnsIP=10.96.0.164 ...
+```
+
+One release per namespace; the release namespace names the three cluster-scoped objects. The other values (images, CIDRs, catalog, OIDC) are per release, and each release's catalog must name its OWN namespace in the `kubeclaw-gateway` host and `ANTHROPIC_BASE_URL`
+(the chart README and the install notes print the example with your release namespace). The chart has no secret namespaces: use kustomize for the `kubernetes` backend. The manual two-install e2e (`scripts/chart/e2e-multi-install.sh`) covers this Helm path only.
+
+### Network isolation
+
+Two policies keep an install's pods from reaching another install's. `broker-ingress` admits port 8443 only from pods of its own namespace and from pods that carry the label `kubeclaw.io/role: capability` in a namespace labelled
+`kubeclaw.io/capability-namespace=true` (and port 8444 only from the coordinator). `restricted-dns-ingress` admits port 53 only from the install's own namespace. Postgres was already limited to the coordinator and the pods labelled `kubeclaw.io/postgres-client`.
+With two installs, a pod of `tenant-a` cannot reach `tenant-b`'s broker (8443), `postgres` (5432) or `restricted-dns` (53), and still reaches its own broker. **This needs a CNI that enforces NetworkPolicy**
+(Cilium in the e2e and in the shipped `CiliumNetworkPolicy` objects); on a CNI that does not, installs are separated by authentication only (risk 465).
+
+**The capability-namespace label is not per install.** A namespace labelled `kubeclaw.io/capability-namespace=true` is reachable by every install's coordinator egress and may call every install's broker ingress. Authentication still
+applies (capability identity tokens), but the network boundary is shared: use one labelled namespace per install (risk 462). The same holds for the metrics opt-in: a namespace and pod carrying `kubeclaw.io/metrics-scraper` can scrape every install's
+coordinator and broker metrics, and the workload-identity exchange reviews every token with the fixed audience `kubeclaw` (not configurable), so a capability's projected token is valid at any install that registered the same namespace and ServiceAccount (risk 462). A capability pod in another namespace needs the label on its namespace and `kubeclaw.io/role: capability`
+on the pod, or the broker no longer admits it. A pod in another namespace that used `restricted-dns` as its resolver (`dnsPolicy: None`) stops resolving: give it its own resolver or move it into the install's namespace.
+
+### Single-namespace mode, secret namespaces and the deployer, per install
+
+- **Single-namespace mode** works per install: add `deploy/components/single-namespace` from the layer above the copy ("Single-namespace mode"). Each install then holds no cluster-scoped right at all: the five cluster-scoped objects are removed, and `POST /v1/service-token` answers 503 (`token_review_unavailable`), as documented there.
+- **Secret namespaces** (the `kubernetes` secret backend). Copy `deploy/secret-namespaces` per install and set `data.namespace` in its `install-namespace.yaml`: the namespaces become `<namespace>-secrets` and `<namespace>-secrets-external`
+  and the Roles `<namespace>-broker-secrets[-external]`, bound to that install's `broker` ServiceAccount. Include `deploy/components/secret-backend-kubernetes` from a layer above the install's overlay: it sets the two broker variables
+  `KUBECLAW_SECRETS_NAMESPACE` and `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE` to match (included inside the kustomization that sets `namespace:`, it leaves the defaults `kubeclaw-secrets` and `kubeclaw-secrets-external`).
+  `deploy/reference/admin-bootstrap.sh --secret-namespaces <dir>` applies the copied directory. The chart has none.
+- **The least-privilege deployer** is per install: copy `deploy/reference/deployer`, set `data.namespace` in `install-namespace.yaml`, edit the two `subjects:` and `kubectl apply -k` it. The ClusterRole and ClusterRoleBinding become
+  `<namespace>-deployer`, and the Role and RoleBinding land in the install's namespace. The deployer of one install cannot write in another, but it can still read cluster-wide pod and Service metadata through that install's DNS ServiceAccounts unless the install runs in single-namespace mode (risk 476).
+- **OIDC and the CLI** are per install: each has its own issuer client and callback, and `kubeclaw-admin` talks to one coordinator URL at a time.
+
+### Sizing
+
+An install is five Deployments (Postgres, broker, `broker-dns`, `restricted-dns`, coordinator), its own database and keyring and its own `postgres-data` claim: budget one install's sizing ("Sizing") times the number of tenants,
+plus the node headroom for their Jobs (risk 464). Set requests per install, since the manifests declare none.
+
+### What this does not do
+
+The quick start (minikube) is a single install. There is no tenancy inside an install and no tenant-scoped admin (risk 467); the isolation is the namespace, the policies above and the separate database and credentials, and holds only as far
+as the cluster does (risk 463).
+
+### The e2e that checked it
+
+`scripts/chart/e2e-multi-install.sh`, run by hand through `cd e2e && KUBECLAW_E2E_MULTI_INSTALL=1 cargo test --test multi_install -- --ignored --nocapture`, builds the three core images, creates its own minikube profile `kubeclaw-tenants` (Cilium),
+installs the chart as `tenant-a` and `tenant-b` with distinct DNS addresses, seeds both admins, checks that tenant-a's token is refused by tenant-b, and probes the isolation above from a pod of tenant-a (own broker reachable; tenant-b's
+broker:8443, postgres:5432 and restricted-dns:53 not). The recorded run (2026-12-03) printed `MULTI_E2E_OK` in 662 s, of which 420 s were the image build. The gate never runs it.
+
+### Upgrading to several installs
+
+- An install in `kubeclaw`: `kubectl apply -k` changes the policy `broker-ingress`, adds `restricted-dns-ingress` and renames nothing. Before you apply, find broker callers outside the namespace: each needs the namespace label
+  `kubeclaw.io/capability-namespace=true` and the pod label `kubeclaw.io/role: capability`, or it is refused (the broker and restricted-dns need no restart).
+- An install in any other namespace: the five cluster-scoped objects get new names (`<namespace>-...`). `kubectl apply -k` (or `helm upgrade`, which deletes the old ones itself) creates the new ones. With kustomize, delete the old
+  `kubeclaw-broker-dns`, `kubeclaw-restricted-dns` (ClusterRole and ClusterRoleBinding) and `kubeclaw-coordinator-auth-delegator` afterwards, but only if no install in the default namespace still uses them.
+- `deploy/reference/deployer-rbac.yaml` moved to `deploy/reference/deployer/deployer-rbac.yaml` (apply with `kubectl apply -k deploy/reference/deployer`).
 
 ## Upgrade notes: verifier ordering, admin OIDC and the startup probe
 
@@ -1696,27 +2392,123 @@ done
 
 ## Retention
 
-Nothing prunes conversation data. Transcripts (messages), summaries, attachment links and the attachment blobs they reference
-are kept **indefinitely** (PROJECT-STATE risk 33) until an adapter erases the conversation with `ChannelService.DeleteConversation`
+Conversation data is kept **indefinitely** (PROJECT-STATE risk 33) unless you set a conversation retention age (below): transcripts (messages),
+summaries, attachment links and the attachment blobs they reference stay until an adapter erases the conversation with `ChannelService.DeleteConversation`
 (see the channel adapter guide, "Deleting a conversation"), an operator erases it (below), or you delete the channel instance.
+Operational rows (the audit log, finished outbox rows, retained task results, finished agent runs, orphaned blobs and a set of short-lived
+queues) are a different matter: a retention loop and a handful of fixed pruners remove them, as described next.
+
+### What is pruned automatically
+
+| Data | Removed when | Setting | Default |
+|---|---|---|---|
+| `authz_audit` rows | older than N days (oldest first) | `KUBECLAW_RETENTION_AUDIT_DAYS` (`7..=3650`) | `0`: kept forever |
+| Finished rows of `principal_lifecycle_outbox` and `task_event_outbox` (delivered or given up) | N days after `delivered_at` or `gave_up_at`; pending rows are never touched | `KUBECLAW_RETENTION_OUTBOX_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
+| `result_content` of tasks whose delivery ended `undeliverable` or `refused` (the row and `result_preview` stay) | N days after the task ended | `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (`1..=3650`) | `0`: kept forever |
+| Finished `agent_run` rows (every terminal status) | N days after the run ended | `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (`1..=3650`) | `0`: kept forever |
+| Ended `turn` rows (the durable record of each turn; `queued` and `running` rows are never deleted) | N days after the turn ended | `KUBECLAW_RETENTION_TURN_DAYS` (`1..=3650`, `0` keeps) | **30 days** |
+| `llm_usage` rows (the per-call usage ledger) | older than N days (oldest first) | `KUBECLAW_RETENTION_USAGE_DAYS` (`1..=3650`, `0` keeps) | **90 days** |
+| `llm_usage_daily` rows (the daily usage rollup that usage budgets and `GET /admin/usage` read) | the UTC day is older than N days | `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (`32..=3650`, `0` keeps; `1..=31` aborts startup) | **400 days** |
+| Whole conversations (messages, summaries, attachment links, derived task text) | idle longer than N days (no message newer than the cutoff); never one with a running turn, an open approval, a running task, a running agent run or a hold | `KUBECLAW_RETENTION_CONVERSATION_DAYS` (`1..=3650`, `0` keeps) and, per channel instance, `conversation_retention_days` in the instance file | **0 (keep)** |
+| Blobs no message references | older than 1 hour; in batches in every retention pass (an upload never sweeps) | fixed | 1 hour |
+| Decided `approval_request` rows | 30 days after the decision (hourly) | fixed | 30 days |
+| `channel_outbound` rows that are `failed` or `expired` | 7 days after they ended; a pending row expires after 7 days | fixed | 7 days |
+| `inbound_seen` dedupe rows | 7 days (hourly) | fixed | 7 days |
+| `link_code` rows | 24 hours after they expired or were used (hourly) | fixed | 24 hours |
+| `hook_notice` rows, sent or not | 24 hours after creation | fixed | 24 hours |
+| `service_notice` rows | not sent within 24 hours | fixed | 24 hours |
+| `approval_notice` rows | `resolved` ones after 24 hours; `created` ones once the request is no longer pending | fixed | 24 hours |
+| `pending_retraction` rows | 24 hours after creation | fixed | 24 hours |
+| `warm_sandbox_scope` rows no warm sandbox uses | untouched for 30 days | fixed | 30 days |
+| Agent-run transcripts | deleted when the run finishes | fixed | at finish |
+| Task output chunks | swept within a tick once the task ended | fixed | at end of task |
+| Activity viewer entries (in memory, not in Postgres) | after the turn ended | `KUBECLAW_ACTIVITY_RETENTION_SECS` (`60..=3600`) | 900 s |
+
+Upgrading changes one default: delivered and given-up rows of the two outboxes are now deleted after 30 days. Nothing reads them
+after they finish; set `KUBECLAW_RETENTION_OUTBOX_DAYS=0` to keep them.
+
+### What is never pruned
+
+- **Conversation data**, unless a conversation retention age is set (below): messages, summaries, attachment links and the blobs they reference stay until the conversation is deleted or the
+  user is erased. An always-active conversation is never aged (there is no message-level pruning), a held conversation is never erased by retention (PROJECT-STATE risk 33 stays open).
+- **Task rows.** Only a large result can be cleared (below); the row stays because its `(capability, external_id)` key must never be reused.
+- **`authz_audit`**, unless `KUBECLAW_RETENTION_AUDIT_DAYS` is set.
+- **Agent-run rows**, unless `KUBECLAW_RETENTION_AGENT_RUN_DAYS` is set.
+- **The raw result of an `undeliverable` or `refused` task**, unless `KUBECLAW_RETENTION_TASK_RESULT_DAYS` is set. Each can hold up to 16 MiB,
+  and nothing else removes it before the user is deleted. Set it (for example `30`) on any install that runs background tasks: it caps the
+  growth from tasks that could not be delivered, while an admin still sees the row, its status and the preview, and `result_pruned_at` says when the result was cleared.
+
+### Conversation retention
+
+`KUBECLAW_RETENTION_CONVERSATION_DAYS` (default `0`, keep) is the deployment default idle age; a channel instance overrides it with
+`conversation_retention_days` in its `channel-instance put` file (`0` keeps that instance's conversations, absent means the default; a `put` that omits it clears a stored value). After the store classes the hourly pass erases idle conversations whole through the
+conversation erase (the audit row has `via` `retention`), oldest first, 50 per batch and at most 10 batches (500 conversations) per pass. It never cancels a running turn: a conversation with a running or queued turn,
+an open approval, a running task or a running agent run is skipped and reconsidered next hour. An idle shared or group conversation is deleted for every member (ownership is ignored). The pass logs
+`conversation retention: examined=.. erased=.. busy=.. open_work=.. changed=.. failed=..`; the count is `kubeclaw_retention_deleted_total{class="conversation"}`.
+
+Exempt a conversation with `kubeclaw-admin conversation hold <id>` (and lift it with `kubeclaw-admin conversation unhold <id>`); a held conversation is shown as `held` by `kubeclaw-admin conversation ls`. Before enabling, count what would go with
+`kubeclaw-admin retention conversations [--days N] [--channel-instance ID]` (`GET /admin/retention/conversations/preview`): `total`, `held` and `would_delete`, an upper bound.
+
+**Rolling it out.** Run the preview first and set a long age: `kubeclaw-admin retention conversations --days 365` counts what a uniform age of 365 days would remove, per instance with `--channel-instance`, and `--days` without a stored policy shows what a candidate value would do. The count is an upper bound (the pass also skips busy conversations, open approvals, running tasks and agent runs). Hold what must stay (`conversation hold <id>`), then set `KUBECLAW_RETENTION_CONVERSATION_DAYS` (or one instance's `conversation_retention_days`) and restart; the first pass runs 5 minutes after start and erases at most 500 conversations per pass, so a large backlog drains over several hours (each pass drains at most 500 conversations however many are due). The candidate query runs under a 60-second `statement_timeout`; if a very large backlog makes it time out, the pass logs the failure and the next hour tries again. The effective age is read again inside the erase transaction (an instance override set or changed since the conversation was selected wins, and `0` keeps it). Take a backup before the first enabling: an erased conversation cannot be recovered except from a dump.
+
+What is deleted is exactly what `DeleteConversation` deletes (messages, summaries, attachment links, retained attachment text, blobs nobody else references, conversation-derived task and schedule text, warm sandbox pods and managed volumes of the conversation; it also overwrites `conversation_ref` with the `erased:<uuid>` placeholder on the conversation's approval rows that are no longer pending (a direct channel's ref names the person; the rows themselves stay until the 30-day approval prune) and sets the model's tool-call rationale to `NULL` on the conversation's approval rows and on the audit rows reachable by its run ids or approval turn ids, so an ordinary chat-turn policy audit row keeps its rationale until audit retention, PROJECT-STATE risk 445) and each deletion writes one audit row (`conversation:<uuid>`, `via` `retention`, reason `conversation erased by retention policy (idle > N days): ...`). "Idle" is the time of the newest message, or the creation time of a conversation with no message; a live schedule (not cancelled, not failed) that targets a conversation counts as open work and keeps it, even when its next firing is months away, so retention never silently cancels a reminder; a cancelled or failed schedule does not. A **shared or group conversation is erased for every member** when it is idle: retention ignores ownership, so use `conversation hold` for a room that must stay, or leave retention off on an instance that hosts rooms. A conversation that never goes idle is **never aged**: there is no message-level pruning, so a long-lived conversation grows without bound (PROJECT-STATE risks 33, 421). The candidate scan is O(conversations) once per hour.
+
+### How the retention loop works
+
+The `retention` loop starts with the coordinator: its first pass runs 5 minutes after start and it repeats hourly. A pass handles nine
+classes in turn (`audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`) and each class is independent:
+a failure in one is logged and makes the pass `failed`, and the others still run. A class whose setting keeps data does nothing.
+Each class deletes in batches of 5000 rows and at most 20 batches per pass, so a pass removes at most about **100,000 rows per class per hour**.
+A large backlog, for example when you first enable audit retention on an old install, drains over many hours rather than in one pass.
+
+Watch it with `kubeclaw_retention_deleted_total{class}` (a counter; cleared task results are counted too) and
+`kubeclaw_loop_last_success_timestamp_seconds{loop="retention"}` (see "Metrics"). Deleting rows frees the space for reuse inside Postgres but does not shrink the
+files on disk: autovacuum reclaims dead tuples, and `VACUUM FULL` or `pg_repack` to return space to the operating system is your choice and your maintenance window.
+
+Effects to know:
+
+- Because finished outbox rows are deleted, the gauge `kubeclaw_outbox_gave_up` (the dead letters still stored) falls as they age out, so `delta()` on it can miss a new dead letter. Alert on the counter `kubeclaw_outbox_gave_up_total`, not the gauge (see "Metrics").
+- A pruned agent run leaves the approvals and child runs that referenced it with a null run or parent.
+- A task whose result was cleared shows `result_pruned_at` and no `result_content` on `task get` and `GET /admin/tasks/:id`; `result_preview` is kept. A user erase clears the result without setting `result_pruned_at`.
+- Migration `0090` builds three partial indexes (the two outboxes and the task results) once, at the first start after the upgrade. The build blocks writes to those tables while it runs, before the listeners serve, so the first start of a large install takes correspondingly longer. The three builds run inside the startup migration, before any listener binds, within the `startupProbe` budget (60 x 5 s = 5 minutes in `deploy/base/coordinator.yaml`). On an install with very large `task`, `principal_lifecycle_outbox` or `task_event_outbox` tables, either raise the `startupProbe` `failureThreshold` for that one rollout, or build the indexes before upgrading, while the old version runs and without blocking writes:
+
+  ```sql
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS task_result_retention_idx
+      ON task (ended_at)
+      WHERE result_content IS NOT NULL AND delivery_status IN ('undeliverable', 'refused');
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS principal_lifecycle_outbox_finished
+      ON principal_lifecycle_outbox ((COALESCE(delivered_at, gave_up_at)))
+      WHERE delivered_at IS NOT NULL OR gave_up_at IS NOT NULL;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS task_event_outbox_finished
+      ON task_event_outbox ((COALESCE(delivered_at, gave_up_at)))
+      WHERE delivered_at IS NOT NULL OR gave_up_at IS NOT NULL;
+  ```
+
+  The migration's `IF NOT EXISTS` then accepts them and the startup build is a no-op. Run each statement on its own (not in a transaction). An interrupted concurrent build leaves an `INVALID` index that the migration would also accept: find it with `SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;`, then `DROP INDEX` it and rebuild. The same applies to migration `0089` (two small partial indexes on the same two outboxes, `principal_lifecycle_outbox_gave_up` and `task_event_outbox_gave_up`): build those with `CREATE INDEX CONCURRENTLY IF NOT EXISTS` first on a very large install.
+- Blob storage is unchanged: attachments still live in Postgres. Only the sweep timing changed: unreferenced blobs older than 1 hour are removed by the hourly retention pass, no longer when an upload arrives (an upload deletes nothing). The sweep is batched: the hourly pass loops batches of 5000.
+
+**Sizing.** The database is the only store, so its backup and disk planning is yours (see "Backup and restore" for dumps, restores and claim sizing). Conversation data and task rows always grow, and by default so do
+the audit log, agent-run rows and undeliverable task results: size the Postgres volume for that growth, or set the three opt-in settings above to bound the latter three.
+Finished outbox rows, orphaned blobs, notices, dedupe rows and decided approvals are bounded by the pruners in the table.
 
 **Conversation ownership.** On an `oidc_jwt` channel the coordinator records the verified user who creates a (non-room)
 conversation as its owner and refuses any other user with `conversation_not_owned`. This protects only conversations created after
 the upgrade: conversations that already existed have no owner and stay shared until you bind them. List them with
 `kubeclaw-admin conversation ls --unowned` (add `--instance <id>` or `--ref <ref>` to narrow), bind one with
 `kubeclaw-admin conversation set-owner <id> <username>` (only a conversation with no owner; there is no transfer), or erase one with
-`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>`, and `conversation get <id>` shows one. All need the grant
+`kubeclaw-admin conversation rm <id>`. `conversation ls` also takes `--owner <username>` (not together with `--unowned`), and `conversation get <id>` shows one: `kubeclaw-admin conversation get <id>` (`GET /admin/conversations/:id`) prints a tab-separated row of id, instance, ref, owner and creation time. All need the grant
 `admin:conversations`: Read for `ls` and `get`, Admin for `rm` and `set-owner`.
 
 **Erasing a person.** `kubeclaw-admin user erase <username>` (needs `admin:users` Admin, and the user must already be disabled with
 `kubeclaw-admin user disable`; you cannot erase yourself, the anonymous principal or a service principal) cancels the user's running
 and queued turns and running tasks, then erases:
 
-- every conversation the user owns: transcript, summaries, attachment links, the text capabilities retained for attachments, blobs no one else references, and conversation-derived
+- every conversation the user owns, and every **direct** conversation only the user wrote in (on `adapter_attested` and `none` channels a conversation has no owner, so it is found by its recorded senders: the conversation is recorded as direct and every user message in it came from one of the user's linked identities on that channel; a group, or a direct conversation another person also wrote in, is not erased; a user message without a recorded sender neither includes nor excludes a conversation, so a direct conversation where another person wrote without a recorded sender could be erased with the user's (rare; adapters that set the sender avoid it)): transcript, summaries, attachment links, the text capabilities retained for attachments, blobs no one else references, and conversation-derived
   text on tasks and schedules (the same erase as `DeleteConversation`);
 - the user's schedules, the content of the user's tasks (the rows are kept as shells; the progress note is erased with the task content), API keys, link codes, quota buckets, group
   memberships and role bindings;
 - the user's per-user services, secret metadata and secret values in the backend;
+- the user's usage ledger (`llm_usage`), its daily rollup (`llm_usage_daily`) and the user's own budgets; the user's agent runs (subagent and API) with their transcripts, and the `run:<id>` conversations of API runs (they are owned conversations); the user's managed volumes (the claims are deleted after the commit) and warm sandboxes; queued hook notices and approval notices addressed to the user; and the user's task groups. **Accounting effect:** the rollup is the source of the group and channel budget totals, so deleting a user's rollup rows lowers those totals for the current period and frees headroom under the group and channel budgets, and cost reports for past days no longer include the user's spend;
 - the account's email address and password hash;
 - `message.native_identity` labels that match the user's linked identities (equality with the linked subjects; the label is
   adapter-asserted).
@@ -1725,7 +2517,18 @@ The erase keeps the account as a disabled tombstone, together with its identity 
 the tombstone and is refused rather than provisioned afresh. It is re-runnable: if an owned conversation is busy the request answers
 `409 conversation_busy`; run it again. Each accepted request writes one `authz_audit` row. What is retained, by design:
 
-- authz_audit rows are retained (they hold a UUID, the security record);
+- authz_audit rows are retained (they hold a UUID, the security record; only `KUBECLAW_RETENTION_AUDIT_DAYS`, off by default, ages them out);
+- the model's stated tool-call rationale is scrubbed, not the audit rows: an erase sets `rationale` to `NULL` on the user's `authz_audit` and
+  `approval_request` rows (`rationale_scrubbed` in the erase counts); who, what and when stay. The scrub of one conversation's erase (admin,
+  retention, adapter or API delete, and the user erase's own conversations) reaches that conversation's approval rows and the audit rows
+  reachable by its run ids or approval turn ids (the sub-agent runs and the approval decisions). An ordinary chat turn's policy audit row
+  carries neither a run nor a turn id, so it keeps its rationale after a conversation erase until a user erase of its principal or
+  `KUBECLAW_RETENTION_AUDIT_DAYS`; approval audit rows whose `approval_request` was already pruned (30 days) are no longer reachable by a
+  conversation erase. With `KUBECLAW_TOOL_RATIONALE` on, set `KUBECLAW_RETENTION_AUDIT_DAYS` (`7..=3650`) to bound how long a rationale
+  that no erase reached is kept; it is the only bound for those policy-path rows;
+- decided `approval_request` rows (without a rationale after an erase of their principal or conversation) stay until the fixed 30-day prune;
+- ended `turn` rows of the user in conversations the erase does not remove (group and shared conversations) stay until
+  `KUBECLAW_RETENTION_TURN_DAYS` (default 30; `0` keeps them);
 - messages in shared-room conversations are retained (room content belongs to the room);
 - messages in conversations with no owner are retained (legacy conversations and non-`oidc_jwt` schemes); only the
   `native_identity` label is scrubbed there. Erase or bind them with `conversation ls --unowned`;
@@ -1741,14 +2544,359 @@ The erase reaches KubeClaw's own data only. A capability that declares the princ
 (`docs/capability-author-guide.md`, section 5m), but events are not retroactive: a capability that keeps per-user data (memory, an index, a workspace database)
 still needs its own retention policy or a periodic reconcile to cover users disabled or erased before it registered (section 5j).
 
+**Self-erasure (`/forget-me`).** A user can erase their own account data without an operator when you opt in with `KUBECLAW_SELF_ERASE=true` (default `false`; read at startup). In a **direct** conversation the user sends `/forget-me` (or `/forget-me@<botname>`; nothing else in the message). The coordinator consumes it before the model (it is never a turn, never stored in history, never logged as text) and answers with a fixed text:
+
+> Erase your account data? This permanently erases: your direct conversations (every message in them), your linked services and secrets, your schedules and tasks, your usage records, and your account's email and password. This keeps: messages you sent in group or shared conversations, audit records, the link between your channel identity and the disabled account, and your username as a disabled account. Reply ERASE ME within 2 minutes to confirm.
+
+Replying `ERASE ME` (any letter case, the whole message) within 2 minutes in the same conversation confirms. The coordinator answers `Your account is being erased. Messages you send from now on are refused.` **before** it touches any data (the native identity is scrubbed by the erase, so the reply route is captured first), writes audit rows, disables the account and erases it with the same code as `user erase` (cancels running turns and tasks, erases the user's direct conversations (and the one the request was made in), services, secrets, schedules and the rest listed above, announces `on_principal_erased` to capabilities that declared the hook). Later messages from the user's identities are refused: the identity rows are kept, so a later message resolves to the disabled account and is refused with `turn_error` and `not permitted: this identity has no access on this channel` on `none`, `adapter_attested`, `matrix_event` and `signed_webhook` channels (the text an unlinked sender also gets, though this identity is linked), and with `identity_invalid` (`identity could not be verified`) on `oidc_jwt` channels. A confirmation that arrives after the 2 minutes gets `That confirmation expired. Send /forget-me again to start over.`; `ERASE ME` without a pending request is ordinary text.
+
+*Availability (first failing check decides; each refusal is a fixed text, one audit row with `via` `self` and a count in `kubeclaw_self_erase_total{outcome="refused"}`):* `KUBECLAW_SELF_ERASE` must be `true` (`Self-erasure is not enabled on this deployment. Ask an operator to erase your account.`); the principal must be a human, not anonymous, and, on a channel whose scheme is `none` or `adapter_attested`, resolved through a linked identity (`Your identity on this channel is not verified well enough to erase your account here. Ask an operator.`); and the account must hold **no `admin:` grant** (`Accounts with administrator access cannot be erased this way. Ask another operator.`). A channel with any other scheme (`oidc_jwt`, `signed_webhook`, `matrix_event` and the like) satisfies the identity rule on its own. Only **direct** conversations are intercepted: `/forget-me` (also `/forget-me@otherbot`) and `ERASE ME` in a group conversation are ordinary messages that go to the model, trigger nothing and write no audit row. If a database read needed to decide fails, the command is never passed to the model: the user gets the generic `identity_unavailable` error and can send it again.
+
+*A failed erase.* The user is told the erase is running before it starts, so a failure (the account is disabled, the erase errored or panicked) leaves the account disabled and part-erased. The flow writes an audit row with reason `self-erase failed` (`via` `self`, the user as principal, resource `user:<uuid>`) and logs an ERROR and counts `kubeclaw_self_erase_total{outcome="failed"}`. To find incomplete erases: `kubeclaw-admin audit authz --verdict deny` (or an `audit export`) and look for that reason. To finish one, run `kubeclaw-admin user erase <username>` (the account is already disabled; the erase is idempotent and re-runnable).
+
+*What is erased and what is kept:* the same lists as "Erasing a person" above. The audit rows of the flow (`user:<uuid>`, `via` `self`, no username) and the disabled tombstone stay.
+
+*The adapter_attested caveat.* On `none` and `adapter_attested` channels the identity is whatever the adapter asserts for a linked account, so a **compromised or malicious adapter can erase any non-admin human account it can impersonate** by sending the two messages. That is why the feature is opt-in and off by default; turn it on only where you trust the adapters of every channel instance (or where users arrive on channels with a verified scheme such as `oidc_jwt`). PROJECT-STATE risk 424.
+
+*Failure and recovery.* The user is told the account is being erased before the work runs. If the erase fails, the account stays **disabled and partly erased**: the failure is logged at ERROR, counted as `kubeclaw_self_erase_total{outcome="failed"}` and recorded as an audit row `self-erase failed`. A coordinator restart between the reply and the end of the erase is resumed automatically: after startup recovery the coordinator finds every user with a `self-erase confirmed` audit row (via `self`) who is still `disabled` and not erased (a disable within ten minutes of the marker, so an account an operator re-enabled and disabled later is not matched), up to 50 per start and five minutes each, and re-runs the idempotent erase (success counts `erased`; failure is logged at ERROR, counted `failed` and audited, and the next start retries). It runs whatever `KUBECLAW_SELF_ERASE` says at that moment, because the user was already told it was happening. Alert on the `failed` counter, then finish it with `kubeclaw-admin user erase <username>` (idempotent; the account is already disabled). PROJECT-STATE risk 425. The metric series are `requested`, `refused`, `erased` and `failed`.
+
 Other retention behaviour, unrelated to the erase lists above:
 
-- **Uploaded blobs that no message references** are swept after **1 hour**: each upload opportunistically deletes unreferenced blobs
-  older than that. A blob that has been attached to a message is not swept; it is removed with its conversation.
+- **Uploaded blobs that no message references** are swept after **1 hour**: the hourly retention pass deletes unreferenced blobs
+  older than that in batches (the `blob` class, 5000 rows per batch, bounded by the `lock_timeout` 2 s and `statement_timeout` 60 s of the other
+  classes and skipping rows another transaction holds), and an upload never sweeps (the retention pass is the only sweeper), so a large backlog is reclaimed over several passes instead of by one unbounded delete. A blob that has been attached to a message is not swept; it is removed with its conversation.
 - **Retained attachment text** (`message_attachment.retained`, written when an `on_attachment` hook that the operator opted in with `hook_config.retain` returns `_meta["kubeclaw/retain"]`) lives with the attachment binding row: conversation erase, `user erase` and message retraction delete it with the rows, and blob garbage collection never strands it. Not recalled: text already read into a tool row (a `retained_text` result) or folded into a summary, copies a capability keeps itself, and text retained under an earlier send of the same file (retracting a later send leaves it). Removing `retain`, or removing the capability, hides its text from later reads and from `list_attachments` without deleting it, and registering it again restores the reads. Group conversations share it as they share the bytes, and a read does not recheck the hook's `hook_scope` or the capability's invoke grant. Parts are matched to capabilities by name, so removing a capability and later registering a different one under the same name with retain on makes the old text readable again — erase the conversation (or retract the message) to remove it for good. At small context windows a read whose result shares its assistant message with other tool results may be shortened when the prompt is rendered (head and tail kept), and the model pages the rest with `kubeclaw/read_message`.
-- **Undeliverable task results** keep their existing behaviour (see "Operating background tasks"): there is no retention job, and
-  such rows keep their raw result until the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results).
-- The database is the only store, so its backup and disk-growth planning is yours: size the Postgres volume for unbounded growth.
+- **Undeliverable task results** keep their raw result (up to 16 MiB per row) until `KUBECLAW_RETENTION_TASK_RESULT_DAYS` clears it (default: never), the conversation is deleted or the user is erased (`user erase` scrubs the content of all of the user's tasks, including undeliverable results). See "What is never pruned" above and "Operating background tasks".
+
+## Backup and restore
+
+Everything KubeClaw stores about users, conversations, tasks, schedules, grants, registered manifests and attachment blobs is in one PostgreSQL database. The bundled Postgres (`deploy/base/postgres.yaml`) is one pod on one volume (`postgres-data`, 10Gi in the production overlay). It has **no replication and no point-in-time recovery**: a lost or damaged volume loses everything since your last copy, and the migrations only move forward (an older coordinator refuses to start against a newer schema), so a rollback means restoring a dump. This section gives you the tooling for dumps and restores of the bundled Postgres. For replication or point-in-time recovery, run an external PostgreSQL (below); that is a deployment decision this repository does not make for you.
+
+**The bundled Postgres restarts with `Recreate`.** Its Deployment uses `strategy: Recreate`, because one replica on a ReadWriteOnce volume can never run two pods at once and the default rolling update would stall. The consequence: any change to the Postgres pod template (an image bump, a new environment variable, a patch of its resources) stops the database for the restart. While it is down the coordinator's `/readyz` answers `503 database unavailable` and the pod leaves the Service endpoints (see "Readiness"); it is not restarted, and it becomes ready again by itself once the database answers. Plan such changes for a quiet moment, and take a dump first.
+
+### Enabling the backup component
+
+`deploy/components/postgres-backup` is opt-in and applies to the **bundled** Postgres only (it does nothing useful if you replaced it with an external server). Add it to your overlay, and set `namespace:` in that overlay: a component's objects take the namespace of the kustomization that lists them, and without one they would land in whatever namespace `kubectl` defaults to.
+
+```yaml
+# <your overlay>/kustomization.yaml (for example deploy/overlays/mysite/kustomization.yaml)
+namespace: kubeclaw
+resources:
+  - ../production
+components:
+  - ../../components/postgres-backup
+```
+
+It adds four objects: the PersistentVolumeClaim `postgres-backup` (20Gi, ReadWriteOnce) where the dumps are kept; the ConfigMap `postgres-backup-scripts` (fixed name, no hash suffix) holding `backup.sh` and `restore.sh`; the CronJob `postgres-backup` (daily at 02:17 in the time zone of the kube-controller-manager, which is UTC on most clusters; see "What you may patch"; `concurrencyPolicy: Forbid`, `backoffLimit: 1`, `activeDeadlineSeconds: 3600`, three finished Jobs of each result kept); and the NetworkPolicy `postgres-maintenance-egress`, which lets pods labelled `kubeclaw.io/postgres-maintenance: "true"` reach `app=postgres` on TCP 5432 and nothing else (no DNS and no internet; the scripts take the address from the `POSTGRES_SERVICE_HOST` variable the kubelet injects). The pods use the same digest-pinned image as the Postgres Deployment, run as uid 70 with a read-only root filesystem, no capabilities and no service-account token, and carry the labels `kubeclaw.io/postgres-client: "true"` (which `postgres-ingress` admits) and `kubeclaw.io/postgres-maintenance: "true"`.
+
+What you may patch: the schedule (`spec.schedule`), the number of dumps kept (the `BACKUP_KEEP` variable, default 7), the claim size and the Job deadline. A strategic-merge patch in your overlay (rendered with the production overlay and checked with `kubectl kustomize`):
+
+```yaml
+patches:
+  - target: {kind: CronJob, name: postgres-backup}
+    patch: |-
+      apiVersion: batch/v1
+      kind: CronJob
+      metadata:
+        name: postgres-backup
+      spec:
+        schedule: "30 3 * * *"
+        jobTemplate:
+          spec:
+            activeDeadlineSeconds: 14400
+            template:
+              spec:
+                containers:
+                  - name: backup
+                    env:
+                      - name: BACKUP_KEEP
+                        value: "14"
+  - target: {kind: PersistentVolumeClaim, name: postgres-backup}
+    patch: |-
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: postgres-backup
+      spec:
+        resources:
+          requests:
+            storage: 50Gi
+```
+
+Growing a claim that is already bound needs a storage class that allows volume expansion; otherwise choose the size before the first apply.
+
+**Time zone.** The CronJob sets no `spec.timeZone`, because this document's minimum is Kubernetes 1.22 and the field exists from 1.25 (beta) and is stable in 1.27. Without it the schedule is evaluated in the time zone of the kube-controller-manager (UTC on most clusters, but not guaranteed). On Kubernetes 1.27 or newer you can pin it by adding `timeZone: "Etc/UTC"` (or another IANA zone) next to `schedule` in the patch above.
+
+**Removing the component deletes the claim.** `postgres-backup` is an ordinary PVC of your overlay. If you drop the component from the overlay and apply with `kubectl apply --prune`, or run `kubectl delete -k <overlay>`, the claim is deleted, and with a storage class whose reclaim policy is `Delete` (the default of most dynamic provisioners) **every dump on it is deleted with it**. Copy the dumps off the cluster first ("Off-site copy" below), and check the reclaim policy of the storage class (`kubectl get storageclass`).
+
+**Resources.** The backup and restore pods declare no resource requests or limits, like the other pods in `deploy/` (none of them declares any). Add them in your overlay if your cluster requires them (a `LimitRange` or quota that demands them will refuse the pods otherwise).
+
+### What a backup run does
+
+`backup.sh` runs these steps in order and stops at the first failure:
+
+1. It refuses to start if `PGHOST` is empty and `POSTGRES_SERVICE_HOST` is not set, if `BACKUP_KEEP` is not a whole number from 1 to 365 without a leading zero (`08` and `010` would be read as octal by the shell), or if `/backup` is not writable.
+2. It names the file `kubeclaw-<UTC timestamp>.dump` (for example `kubeclaw-20261129T021700Z.dump`) and refuses to overwrite an existing file of that name or its `.partial`.
+3. `pg_dump --format=custom` writes `kubeclaw-<timestamp>.dump.partial` (log line `backup: dump written`). `pg_dump` takes one consistent snapshot of the whole database, attachment blobs included.
+4. `pg_restore --list` must read the archive and list the table `public._sqlx_migrations`; otherwise the run fails and the partial file is removed.
+5. The partial file is renamed to `.dump`, so a file named `*.dump` has always passed step 4.
+6. Only after the rename does it prune: of the files named exactly `kubeclaw-YYYYmmddTHHMMSSZ.dump` (the names it generates; the timestamp sorts lexically) it keeps the newest `BACKUP_KEEP` and deletes older ones, and it never deletes the file it just wrote. **Every other file on the claim is never touched and does not count**, so a dump you rename to keep it (for example `kubeclaw-before-upgrade.dump`) is never pruned. An empty `BACKUP_KEEP=` means the default, 7. At the start of every run and again at its end it deletes `kubeclaw-*.dump.partial` files that have not been written for more than `BACKUP_STALE_PARTIAL_MINUTES` minutes (default 120, range 1 to 10080), which are what a killed run leaves behind; a file that is still growing is never stale, and a failure of this clean-up only logs a warning. When you raise `activeDeadlineSeconds`, set `BACKUP_STALE_PARTIAL_MINUTES` to at least twice the deadline in minutes. (`BACKUP_TIMESTAMP`, which replaces the clock reading, exists only for the script tests and is honoured only together with `BACKUP_TEST_MODE=1`; no manifest sets either.)
+
+A failed run deletes its own partial file and deletes nothing else, so the earlier dumps are still there. This includes a run that is stopped: when `activeDeadlineSeconds` expires or the pod is deleted, the script receives the TERM as PID 1, stops `pg_dump`, removes its partial file and exits with code 143 within a moment (it does not wait for the grace period to end in a SIGKILL). A run killed hard (a node loss) can still leave a `.partial` file; every run removes `.partial` files that were last written more than `BACKUP_STALE_PARTIAL_MINUTES` minutes ago (default 120), at its start and again at its end (the deadline is 1 hour; set that variable to at least twice the deadline in minutes if you raise the deadline). A younger partial file might belong to a manual Job that is still running, so **never run a manual backup while another run may still be going**; the CronJob's `concurrencyPolicy: Forbid` only covers the scheduled runs. Look at the results with:
+
+```bash
+kubectl -n kubeclaw get cronjob,job -l app=postgres-backup
+kubectl -n kubeclaw logs job/<job name>       # ends with: backup: done kubeclaw-<timestamp>.dump <bytes> bytes
+```
+
+Run one on demand (not around the scheduled time, see the limits below):
+
+```bash
+kubectl -n kubeclaw create job --from=cronjob/postgres-backup manual-$(date -u +%Y%m%d%H%M)
+kubectl -n kubeclaw wait --for=condition=complete job/manual-<same name> --timeout=15m
+```
+
+### Limits you must know
+
+- **A consistent snapshot holds a transaction open for the whole dump.** On a large database that is a long transaction; it does not block writers, but it delays vacuum's cleanup of old row versions while it runs.
+- **Time and size scale with the attachment blobs**, which live in Postgres. Content that is already compressed (images, archives, PDFs) does not get smaller in the dump. Raise `activeDeadlineSeconds` (default one hour) when a run approaches it.
+- **`pg_restore --list` proves the archive is readable, not that every row is intact.** The only proof of a dump is restoring it; the end-to-end test of this repository does that into a scratch database, and you can do the same (see "Restore" below, `PGDATABASE`).
+- **No point-in-time recovery.** A restore returns the database to the moment of the dump and loses everything written since.
+- **The in-cluster claim is not an off-site copy.** It shares the cluster, the storage class and usually the failure domain of the database it protects. Copy dumps out regularly. A short-lived reader pod that mounts the claim read-only and `kubectl cp` is enough; it needs no network, so it carries none of the labels above:
+
+  ```yaml
+  # postgres-backup-reader.yaml (apply with kubectl -n kubeclaw apply -f)
+  apiVersion: v1
+  kind: Pod
+  metadata:
+    name: postgres-backup-reader
+    labels:
+      app: postgres-backup-reader
+  spec:
+    restartPolicy: Never
+    automountServiceAccountToken: false
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 70
+      runAsGroup: 70
+      fsGroup: 70
+      seccompProfile:
+        type: RuntimeDefault
+    containers:
+      - name: reader
+        image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea   # the digest in deploy/base/postgres.yaml
+        command: ["sleep", "3600"]
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+          - name: backup
+            mountPath: /backup
+            readOnly: true
+    volumes:
+      - name: backup
+        persistentVolumeClaim:
+          claimName: postgres-backup
+          readOnly: true
+  ```
+
+  ```bash
+  kubectl -n kubeclaw apply -f postgres-backup-reader.yaml
+  kubectl -n kubeclaw wait --for=condition=Ready pod/postgres-backup-reader --timeout=120s
+  kubectl -n kubeclaw exec postgres-backup-reader -- ls -l /backup
+  kubectl -n kubeclaw cp postgres-backup-reader:/backup/kubeclaw-<timestamp>.dump ./kubeclaw-<timestamp>.dump
+  kubectl -n kubeclaw delete pod postgres-backup-reader
+  ```
+
+  The claim is **ReadWriteOnce**: a reader pod, a manual Job and the scheduled run can block one another. On a cluster with more than one node, a second pod that lands on another node stays in `ContainerCreating` until the first one is gone, and the CronJob's run is then late or skipped (`concurrencyPolicy: Forbid`). Always use `kubectl wait --timeout`, delete the reader pod when you are done, and do not start a manual job or a reader around the scheduled time (02:17 in the controller manager's time zone unless you changed it).
+
+### Sizing
+
+- **Backup claim:** at least the largest dump times (`BACKUP_KEEP` + 1), because the new dump is written before the oldest is pruned. The dump of a database is usually smaller than its data directory, except for already-compressed attachments, which do not shrink.
+- **Data claim (`postgres-data`):** see "Retention" for what grows without bound (conversations, task rows, and by default the audit log and agent runs) and for the settings that bound the rest. A restore runs as **one transaction** that drops the old contents and loads the dump, so the old and the new contents of the tables exist side by side until it commits: leave write-ahead-log and table headroom on the data volume of roughly the size of the restored data, or the restore fails for lack of space (and then leaves the database as it was).
+- **Deadline:** raise `activeDeadlineSeconds` of the CronJob (patch above) and of your copy of the restore Job for a database that takes a while to dump.
+
+### Restore
+
+The restore is a Job you apply by hand, from `deploy/reference/postgres-restore-job.yaml`; the backup component must be installed (the Job uses its claim, scripts and egress policy). It is an **exact, all-or-nothing** restore over the live database: afterwards the database is the dump, and if anything fails it is exactly as it was (see "What the restore does, exactly" below).
+
+> **Warning: a restore holds the orphan-PVC sweep until you release it.** `restore.sh` writes a marker in the same transaction (table `kubeclaw_restore`), and while the newest marker is unreleased the coordinator deletes **no** orphan managed-volume PVC. After every restore read step 4 and review `kubeclaw-admin volume orphans list` before you release the hold: releasing it deletes every `kc-vol-*` claim the restored database has no row for, with its data. A restore that does not use `restore.sh` writes no marker and holds nothing (step 4).
+
+1. **Stop every writer.** Only the coordinator connects to Postgres.
+
+   ```bash
+   kubectl -n kubeclaw scale deployment/coordinator --replicas=0
+   kubectl -n kubeclaw wait --for=delete pod -l app=coordinator --timeout=120s
+   ```
+
+2. **Choose the dump.** Use the reader pod above (`ls -l /backup`; names sort by time), then delete the reader pod: the claim is ReadWriteOnce.
+3. **Take a safety copy if the database is still readable** (a manual backup Job, above), so a restore of the wrong dump can be undone. It is written before anything is dropped. While it is readable also pull an audit export since the dump (`kubeclaw-admin audit export --since <dump time> > pre-restore-audit.ndjson`): it lists the erasures you must re-run afterwards ("After a restore: other state").
+4. **The orphan-PVC hold (review it after step 7).** The volume sweep of every coordinator process runs about once a minute and deletes a PVC named `kc-vol-<12 hex>` that carries the managed-volume labels, has no owner reference and is no class's claim, once it is older than 10 minutes and **no row of the database accounts for it** (an orphan; `crates/coordinator/src/task/volume_sweep.rs`). After restoring a dump that is older than a volume, that volume has no row, so without a hold its PVC would be deleted **with its data**. `restore.sh` therefore writes a marker, in the restore transaction: it creates the table `kubeclaw_restore` if the dump has none (a dump older than migration `0094`) and inserts one row (`restored_at`, `dump` = the file name). While the row with the greatest id has no `released_at`, the sweep skips the orphan step (the other steps, such as deleting erased volumes, still run), the gauge `kubeclaw_volume_orphan_sweep_held` is `1`, and a warning is logged at most every 10 minutes. The hold is never released automatically, not by time and not by a new coordinator start; a restore of a dump that already holds marker rows keeps them and adds a newer one, so one release covers the newest.
+   - **Review and release (after step 7).** `kubeclaw-admin volume orphans list` (`GET /admin/volumes/orphans`, grant `admin:volumes`) prints `held`, `restored_at`, `dump` and every orphan candidate with its class, size and age, read with the same predicate the sweep uses. Copy out what you need from those claims (`kubectl -n kubeclaw get pvc -l kubeclaw.io/volume=true`; mount one in a pod of your own), then run `kubeclaw-admin volume orphans release --expected-orphans <n>` with `n` equal to the number the list shows now. A different count is refused (`409 orphans_changed`) and releases nothing, and a failed Kubernetes listing (`503`) never releases. The count is compared, and the set too when you pass `--expected-names-sha256 <hash>` with the `names_sha256` the list printed (without it a different set of the same size passes). The release applies only to the restore marker it read: a newer restore that lands meanwhile is refused (`409 hold_changed`). An orphan that ages past the 10-minute grace after the release is deleted by the next sweep. Release writes one audit row (`volumes:orphans`).
+   - **Alert on the gauge.** Leaving the hold on is safe but lets orphan claims accumulate and count against quotas: alert on `kubeclaw_volume_orphan_sweep_held == 1` for longer than you take to review (for example 1 hour).
+   - **Other restore methods.** A manual `pg_restore`, a provider's point-in-time recovery or a copy of the data volume writes no marker and holds nothing. Before the coordinator starts, insert it yourself: `INSERT INTO kubeclaw_restore (dump) VALUES ('manual restore');` (the table exists from migration `0094`; for an older schema create it first with the statement between the `BEGIN kubeclaw_restore` and `END kubeclaw_restore` comments in `deploy/components/postgres-backup/restore.sh`).
+   - If you do not use managed volumes there are no such PVCs; the hold is still written, the list is empty and `release --expected-orphans 0` releases it. A coordinator that cannot touch PVCs (the `managed-volumes` RBAC component is absent) answers `409 volumes_unavailable` to both routes and holds nothing that matters.
+5. **Edit and apply the Job.** Copy `deploy/reference/postgres-restore-job.yaml`, set `BACKUP_FILE` to the file name (the literal `CHANGEME` is rejected), and apply it into the namespace:
+
+   ```bash
+   kubectl -n kubeclaw delete job/postgres-restore --ignore-not-found
+   kubectl -n kubeclaw apply -f postgres-restore-job.yaml
+   kubectl -n kubeclaw wait --for=condition=complete job/postgres-restore --timeout=1h
+   kubectl -n kubeclaw logs job/postgres-restore
+   ```
+
+   A good run prints `restore: verifying <file> with pg_restore --list`, `restore: restoring <file> into 'kubeclaw' on <ip>:5432 (exact restore: ...)`, `restore: restore complete` and a last line such as `restore: <N> migrations applied, latest version <V>`. Compare that line with what you expect of that dump (the count and latest version the coordinator that wrote it had applied). If the Job fails the wait runs to its timeout instead of returning early, so read the log; a failed restore (`restore: ERROR: the restore did not commit ...`) leaves the database exactly as it was.
+
+   The script **refuses to run while other client sessions are connected to the target database** (`restore: ERROR: N other session(s) are connected to 'kubeclaw'; stop the coordinator ... or set FORCE=1`), for example because step 1 was skipped or an operator has a `psql` or port-forward open. Sessions on other databases do not count. Setting `FORCE=1` in the Job's `env` overrides that. The guard is a safety net, not a lock: nothing stops a client from connecting after the check, which is why step 1 comes first.
+6. **Delete the finished Job** (`kubectl -n kubeclaw delete job/postgres-restore`); it has no automatic clean-up and its log is the record you just read. Treat the log of a **failed** restore as sensitive and delete the Job after reading it: `psql` and `pg_restore` error lines (for example a `COPY` error with its `CONTEXT` line) can include the content of the row that failed.
+7. **Start the coordinator with an image that is the same as, or newer than, the one that wrote the dump** (the sweep holds orphan deletion until you release it, step 4). An older binary refuses to start against a newer schema (see the rollback note under "Upgrading"); a newer one applies its migrations forward at startup, before it listens. Then `kubectl -n kubeclaw scale deployment/coordinator --replicas=1`.
+8. **Verify:** `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m`; `/readyz` on 9001 answers `200 ok` (for example `kubectl -n kubeclaw port-forward deploy/coordinator 9001:9001`, then `curl -s localhost:9001/readyz`); an admin call works (`kubeclaw-admin` against the port-forward in "Operator tools"); review and release the orphan hold (step 4), and read "After a restore: other state" below.
+
+**What the restore does, exactly.** `restore.sh` makes the database equal the dump. In **one transaction** it drops schema `public` with everything in it (`DROP SCHEMA public CASCADE`, which includes the `pgcrypto` extension the first migration created), creates it again with the owner (`pg_database_owner`), privileges (`USAGE` for everyone) and comment of a freshly initialised database, and loads the archive (`pg_restore` renders it as SQL and `psql` runs it). Consequences:
+
+- **Objects that are not in the dump are gone**: a table, column, index or constraint added by a migration newer than the dump, extra rows of `_sqlx_migrations`, tables you created by hand. (Plain `pg_restore --clean` would leave them behind, so the database matched neither version and the newer coordinator then failed re-applying its migrations with "already exists".) So **rolling back to an older schema needs no preparation**: restore the pre-upgrade dump, start the older coordinator, or a newer one, which migrates forward again.
+- **Only a KubeClaw dump is accepted.** Before the transaction starts the script requires `pg_restore --list` to list the table `public._sqlx_migrations` (the check `backup.sh` applies when it writes a dump), so a hand-placed `kubeclaw-*.dump` taken from another database is refused and nothing changes. The transaction repeats the check before it commits: it fails, and rolls back, if the restored database has no `public._sqlx_migrations` table or no row in it.
+- **Stopping a restore is safe.** If the Job is deleted or hits its deadline, the script stops `psql` on the TERM and exits with code 143; the server rolls back the open transaction when the connection drops, so the database is as it was.
+- **All or nothing.** The `COMMIT` is written only after `pg_restore` exited successfully and the script checks that `psql` reached it; a truncated archive, a failed `pg_restore` or any SQL error (for example a `GRANT` to a role that does not exist in this server) rolls the whole transaction back, including the `DROP SCHEMA`.
+- **Only schema `public` is supported.** A target database or a dump with another user schema is refused before anything changes (KubeClaw uses none). Roles are not part of a dump and are not created.
+- **The cost:** the old contents are deleted in the same transaction, so old and new exist side by side until it commits (see "Sizing"), and the transaction holds locks on every table; that is why the coordinator is stopped.
+- **Verified by `scripts/tests/postgres_backup_test.sh`** (it needs docker; it builds a database with the repository's real migrations in the pinned Postgres image): the restored database equals a fresh database loaded from the same dump, schema and data, including a database with an extra table that has a foreign key to a dumped table, an extra column, an extra index and an extra migration row; `public`'s owner, privileges and comment, `pgcrypto` (`digest()`, `gen_random_uuid()`) and 16 MiB of `bytea` come back; a **rollback from migration 90 to a dump taken at migration 85** leaves exactly the schema and rows of that dump, and applying migrations 86 to 90 again succeeds and gives the schema of a fresh run; a truncated archive and a restore that fails late (a `GRANT` to a missing role) leave the database byte-for-byte unchanged; a session on another database does not trigger the guard. What the tests do not cover: a non-superuser target role (the bundled Postgres's `kubeclaw` role is the bootstrap superuser), a cluster run of a rollback, and PostgreSQL versions other than the pinned 16.
+- **Verified on a cluster, on request.** The e2e test `restoring_a_dump_over_the_live_database_brings_the_coordinator_back` (`e2e/tests/postgres_backup.rs`) takes a dump, scales the coordinator to 0, runs this restore Job over the live `kubeclaw` database, scales the coordinator back, waits for `/readyz` and answers one chat turn. It is opt-in, not part of the e2e gate, and destructive for the e2e shard it runs on (refresh the shard afterwards with `e2e/cluster-refresh.sh --reset-db`): `cd e2e && KUBECLAW_E2E_RESTORE_LIVE=1 cargo test --test postgres_backup -- --ignored --nocapture --test-threads=1`.
+
+**Restoring into a scratch database.** To prove a dump without touching the live data, create an empty database (`kubectl -n kubeclaw exec deploy/postgres -- psql -U kubeclaw -d postgres -c 'CREATE DATABASE kubeclaw_scratch'`), set `PGDATABASE` in your copy of the restore Job to that name, and compare `SELECT count(*), max(version) FROM _sqlx_migrations` in both. The target database must exist; the restore Job does not create it.
+
+### Disaster recovery into a new cluster or a new volume
+
+1. Re-create the Secrets from "What else to back up" before the apply (above all `broker-signing-key`), or the restored data refers to credentials the new cluster does not have. Then install the **same version** as the one that wrote the dump (sections 1-13 and the overlay you saved), with the `postgres-backup` component, so the new `postgres-backup` claim, the scripts and the egress policy exist. The bundled Postgres initialises an empty database `kubeclaw`.
+2. Keep the coordinator at 0 replicas: `kubectl -n kubeclaw scale deployment/coordinator --replicas=0` right after the apply. (If it ran and migrated the empty database first, that is fine for a same-version restore: the schemas match.)
+3. Copy the dump onto the new claim: use the reader pod manifest above with `readOnly: true` removed from both places, then `kubectl -n kubeclaw cp ./kubeclaw-<timestamp>.dump postgres-backup-reader:/backup/`, check with `ls -l`, and delete the pod.
+4. Run the restore Job (steps 5-6 above), then start the coordinator (steps 7-8). A new cluster has no managed volumes yet, so the hold of step 4 lists nothing: release it with `--expected-orphans 0`.
+
+### What else to back up
+
+The database dump is not a full backup. Keep these too, and keep them as carefully as the credentials they are:
+
+| What | Where it lives | If it is missing or different after a restore |
+|---|---|---|
+| `broker-signing-key` Secret (key `keyring.json`) | the cluster | The database holds no token and nothing encrypted with this key. Tokens are signed JWTs whose header names the key id, and a different keyring cannot verify them: every outstanding token stops working. The coordinator mints its per-turn and per-Job tokens again by itself on the next use; the long-lived ones an operator handed out (capability service tokens, channel tokens) must be minted again by an operator. A new keyring from `init-keyring` is always `k1` with a new key, so old tokens fail on signature. Keep the original keyring with your dump. |
+| `broker-credentials` Secret, and with the `kubernetes` secret backend the Secrets in `kubeclaw-secrets` and `kubeclaw-secrets-external` | the cluster (never the database: the database holds only the metadata of secrets) | A secret value is not in the dump. A service whose key row is missing from the restored database is not usable until the key is stored again; a secret stored after the dump has its value in the backend but no row. Export the Secrets with the dump. |
+| `postgres-credentials` Secret | the cluster | The dump holds no role or password (it is one database, restored with `--no-owner`). The Secret must match the data volume you keep: the password is set when the volume is first initialised. Its `database-url` is what the coordinator reads. |
+| `broker-catalog` ConfigMap | your overlay | The database names catalog entries in registered manifests (`allowed_entries` of channel types, `upstream.credential` of capabilities). A channel-token mint is refused with `entries unknown to the current catalog` for an entry the catalog lacks. Keep the catalog in step with the database; what a capability call does for a missing upstream entry is not described here. |
+| Managed-volume PVCs (`kc-vol-*`) | the cluster | The dump holds the table of volumes, not their contents. See "Restore", step 4: the restore holds orphan deletion until you release it. |
+| Your overlay (`kustomization.yaml`, patches, image refs) | your repository | Not recoverable from the cluster as written. |
+
+```bash
+umask 077   # these files hold secrets
+kubectl -n kubeclaw get secret broker-signing-key broker-credentials postgres-credentials -o yaml > kubeclaw-secrets.yaml
+kubectl -n kubeclaw get configmap broker-catalog -o yaml > broker-catalog.yaml
+# with the kubernetes secret backend:
+kubectl -n kubeclaw-secrets get secret -o yaml > kubeclaw-managed-secrets.yaml
+```
+
+These files are **sensitive** (the Secrets are base64, not encrypted): store them where you keep other credentials, never in the repository. They carry cluster-assigned fields (`uid`, `resourceVersion`, `creationTimestamp`) that you must remove before applying them to another cluster, or you can recreate the Secrets with the commands in sections 5 and 6.
+
+### After a restore: other state
+
+Read from the code, these are the effects of putting an older database next to a cluster and secret backends that moved on:
+
+- **Managed volumes can lose data when the hold is released.** **Read step 4 of "Restore".** A volume created after the dump has no row, so its claim is an orphan; the sweep deletes it (with its data) once the hold written by `restore.sh` is released and the claim is older than 10 minutes. List the candidates with `kubeclaw-admin volume orphans list` and release only after copying out what you need. A restore by other means has no marker (insert one by hand, step 4). Rows for PVCs that no longer exist are not reconciled by the sweep.
+- **Restoring an older dump resurrects erased users, deleted conversations and retention-removed data.** The dump holds whatever existed when it was taken: accounts erased since (`user erase`, `/forget-me`), conversations deleted or aged out by retention since, and rows that retention pruned since all come back, and an erased person's identity row returns with them. **Re-run the erasures performed since the dump.** The audit log you restore is the dump's, so it no longer lists them: pull `kubeclaw-admin audit export --since <dump time> > erasures.ndjson` BEFORE the restore (step 3, while the database is readable) or use an export you took earlier, and re-run `kubeclaw-admin user erase <username>` for each row with resource `user:<uuid>` and a reason starting `principal data erased` (the resource holds the UUID only; the row's `username` is the acting principal, so for a self-erase it is the user, and for an admin erase it is you: keep your own record of who was erased; disable the user first) and `kubeclaw-admin conversation rm <id>` for each row with resource `conversation:<uuid>` and a reason starting `conversation erased`. There is no tombstone log of erasures; the audit export is the record, so keep regular exports (see "Audit export"). Retention removals are not re-run by hand: the next retention pass removes what the policy covers again.
+- **Revocations are rolled back with the database.** A capability service token carries the epoch of its service principal and is refused when the principal's stored epoch is higher. Restoring a database from before a `service-token/rotate` brings the lower epoch back, so tokens revoked since the dump verify again until they expire (default 30 days, at most 90). Admin API keys revoked after the dump (`revoked_at`) are valid again. Rotate or revoke again after a restore.
+- **Schedules due since the dump fire again.** The restored `next_fire_at` values are the dump's: the scheduler finds every schedule whose time has passed on its first tick. A cron schedule fires once and moves past now (not once per missed slot); a one-shot schedule that ran after the dump runs again.
+- **Approvals and tasks.** Pending approvals that are not parked are cancelled at every coordinator start (`coordinator_restart`); parked ones remain. Overdue running tasks are timed out by the task sweeper.
+- **Inbound deduplication is rolled back.** The `inbound_seen` keys recorded after the dump are gone, so an event that a channel delivers again could start a second turn.
+
+Everything else in a restored cluster (running Jobs and pods of tasks the old database does not know, what a user sees for a secret whose value was deleted after the dump) has not been verified; test it after your first restore.
+
+### External PostgreSQL
+
+To get replication, point-in-time recovery or provider-managed backups, run PostgreSQL outside the bundled pod.
+
+- **Requirements:** PostgreSQL **15 or newer** (migration `0034` uses `UNIQUE NULLS NOT DISTINCT`); one database; a role that can create tables, indexes and functions in it and that may run `CREATE EXTENSION IF NOT EXISTS pgcrypto` (the first migration does; `pgcrypto` ships with PostgreSQL's contrib set and is a trusted extension from PostgreSQL 13, so the database owner can create it; check that your provider allows it). No other extension is required.
+- **Credentials:** the coordinator reads only `database-url` from the `postgres-credentials` Secret; create the Secret with that key (step 5, with your server's DSN). Use a connection string with the TLS mode your provider requires.
+- **Overlay:** delete the bundled objects and send the coordinator's egress rule 0 (`podSelector app: postgres`, TCP 5432) to your server instead. Patch the rule in place rather than removing it: the `single-namespace` component patches `/spec/egress/3` by index. The overlay below is the one `e2e/tests/install_render.rs` renders; set the `cidr` to your server's address. The patch replaces only the peer; the rule keeps port 5432, so if your server listens elsewhere also replace `/spec/egress/0/ports/0/port`:
+
+  ```yaml
+  resources:
+    - ../production   # a sibling of deploy/overlays/production (the test renders the same overlay by its path)
+  patches:
+    - target: {kind: Deployment, name: postgres}
+      patch: |-
+        $patch: delete
+        apiVersion: apps/v1
+        kind: Deployment
+        metadata:
+          name: postgres
+    - target: {kind: Service, name: postgres}
+      patch: |-
+        $patch: delete
+        apiVersion: v1
+        kind: Service
+        metadata:
+          name: postgres
+    - target: {kind: PersistentVolumeClaim, name: postgres-data}
+      patch: |-
+        $patch: delete
+        apiVersion: v1
+        kind: PersistentVolumeClaim
+        metadata:
+          name: postgres-data
+    - target: {kind: NetworkPolicy, name: "postgres-ingress|postgres-egress"}
+      patch: |-
+        $patch: delete
+        apiVersion: networking.k8s.io/v1
+        kind: NetworkPolicy
+        metadata:
+          name: unused
+    # The coordinator's egress rule 0 admitted app=postgres pods; point it at the server instead (use your server's address).
+    - target: {kind: NetworkPolicy, name: coordinator-egress}
+      patch: |-
+        - op: replace
+          path: /spec/egress/0/to
+          value:
+            - ipBlock:
+                cidr: 192.0.2.10/32
+  ```
+
+  Pods that connect to the database from inside the cluster (the `kubeclaw.io/postgres-client` label, "Operator tools") need their own egress to your server; the bundled `postgres-ingress` policy no longer exists in this overlay.
+- **Backups:** the `postgres-backup` component and the restore Job do not apply to an external server (they connect to `app=postgres`). Use your provider's backups and its restore procedure; the rules about the coordinator (scale it to 0, start an image the same as or newer than the one that wrote the data) and the non-database state above still apply.
+
+## Upgrading
+
+The general order for every upgrade; features that have their own upgrade notes keep them in their own sections, linked below.
+
+1. **Read the release notes.** In `CHANGELOG.md` read the `Unreleased` section and every version between yours and the target for behaviour changes, new settings and one-time costs. One kind matters for planning: migrations that build an index at the first start. `0089` and `0090` build indexes that block writes to their tables while they run, before the coordinator listens, so the first start of a large install is slower; "Retention" describes how to pre-build them with `CREATE INDEX CONCURRENTLY` and when you need to. `0097` does the same for three partial indexes used by the erase rationale scrub, on `authz_audit` (often the largest table: written on every policy decision, kept forever by default) and `approval_request`; on a large install pre-build them while the old version runs, each statement on its own (not in a transaction):
+
+   ```sql
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS authz_audit_rationale_run_idx ON authz_audit (agent_run_id) WHERE rationale IS NOT NULL;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS authz_audit_rationale_turn_idx ON authz_audit (turn_id) WHERE rationale IS NOT NULL;
+   CREATE INDEX CONCURRENTLY IF NOT EXISTS approval_request_rationale_conv_idx ON approval_request (channel_instance, conversation_ref) WHERE rationale IS NOT NULL;
+   ```
+
+   The migration's `IF NOT EXISTS` then accepts them (drop and rebuild an `INVALID` one, as described under "Retention").
+2. **Take a backup** (see "Backup and restore"); this is the restore point that makes a rollback possible, because migrations only go forward:
+
+   ```bash
+   kubectl -n kubeclaw create job --from=cronjob/postgres-backup pre-upgrade-$(date -u +%Y%m%d%H%M)
+   kubectl -n kubeclaw wait --for=condition=complete job/pre-upgrade-<same name> --timeout=15m
+   kubectl -n kubeclaw logs job/pre-upgrade-<same name> | tail -n 1     # backup: done kubeclaw-<timestamp>.dump <bytes> bytes
+   ```
+
+   Not at the scheduled time (the claim is ReadWriteOnce). Without the component, take a dump by your own means; there is no other restore point.
+3. **Record what is running**, for the rollback:
+
+   ```bash
+   kubectl -n kubeclaw get deployment coordinator broker -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.spec.template.spec.containers[*].image}{"\n"}{end}'
+   ```
+
+4. **Re-run `deploy/reference/admin-bootstrap.sh <your overlay>` as a cluster admin** if you installed without cluster-admin (step 4) and the new version changes a Namespace or RBAC object; the deployer's apply is refused until you do.
+4a. **Several installs.** If your overlay is not in `kubeclaw`, the five cluster-scoped objects are renamed and the old `kubeclaw-*` ones are left behind: see "Upgrading to several installs" under "Several installs in one cluster".
+5. **Apply through your overlay**, with the new image refs: `kubectl apply -k <your overlay>` (the production overlay or one built on it; never `deploy/base` on its own, which carries the e2e cluster's values).
+6. **The coordinator restarts and migrates.** Its Deployment uses `Recreate`: the old pod stops before the new one starts, so expect a gap. The new pod applies the pending migrations at startup, before any listener binds; the `startupProbe` allows 5 minutes (60 probes, 5 s apart) for that. Watch `kubectl -n kubeclaw rollout status deployment/coordinator --timeout=10m` and `kubectl -n kubeclaw logs deploy/coordinator`. If the Postgres pod template changed in the same release, the database restarts too, and the coordinator is unready until it answers.
+7. **Verify:** `/readyz` is `200 ok`; an admin call works; then the feature-specific steps in the sections the release notes name (for example "Upgrading to capability composition (migration 0025)", "Upgrade notes: verifier ordering, admin OIDC and the startup probe", the "Existing-install checklist (secret backends)", the migration notes in "Retention" and in "Usage accounting and budgets").
+8. **Rollback.** A **binary** rollback alone does not work once new migrations have run: the store refuses migrations it does not know, so an older coordinator does not start (`VersionMissing`). To go back: scale the coordinator to 0, restore the pre-upgrade dump ("Restore": the restore is exact, so it also removes the objects of the newer migrations and needs no emptying first; the script tests restore a migration-90 database to a migration-85 dump and migrate forward again), set the recorded images in your overlay, apply, and start the coordinator. Managed volumes created since the dump are deleted by the sweep unless you act first (step 4 of "Restore"). A **configuration** rollback (for example the secret backend) that does not touch migrations needs no database change; the feature sections say which is which. Mind "After a restore: other state": a rollback is a restore.
 
 ## Upgrading to capability composition (migration 0025)
 
@@ -2036,6 +3184,193 @@ none` channels is denied by default.
 
 Third-party authors: see `docs/capability-author-guide.md` and `docs/capability-server-guide.md`.
 
+## Sizing
+
+What the repository fixes, and what it leaves to you.
+
+**The manifests declare no CPU or memory requests or limits.** Not on `broker`, `coordinator`, `postgres`, `restricted-dns` or `broker-dns` in
+`deploy/base`, and not on the backup pods (`deploy/components/postgres-backup/kustomization.yaml` says so). With no requests the pods are
+`BestEffort` and are the first evicted under node pressure, so set them in your overlay (a strategic-merge patch naming the container,
+as in "Choose the model"). This repository has not measured a production load, so it gives no CPU or memory figures: start from what you
+observe (`kubectl top pod`, the Prometheus metrics in "Metrics") and raise from there.
+
+What ships, and what moves with load:
+
+| Component | Shipped | What drives its size |
+|---|---|---|
+| `coordinator` | 1 replica, `Recreate` (`deploy/base/coordinator.yaml`) | concurrent turns and tool calls (`KUBECLAW_TURN_TOOL_CONCURRENCY` default 4 per turn), background work (`KUBECLAW_BACKGROUND_JOBS_MAX` default 32 Jobs, `KUBECLAW_AGENT_MAX_BACKGROUND` default 50 runs), in-memory activity buffers (`KUBECLAW_ACTIVITY_RETENTION_SECS`), the tool log cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, 8 MiB per foreground Job) |
+| `broker` | 1 replica | concurrent upstream calls and tunnels |
+| `postgres` | 1 replica, `Recreate`, `postgres-data` 10Gi (`deploy/overlays/production/postgres-pvc.yaml`) | the database (below) |
+| `restricted-dns`, `broker-dns` | 1 replica each | name lookups |
+| backup component (opt-in) | `postgres-backup` claim 20Gi | at least the largest dump times (`BACKUP_KEEP` + 1) ("Backup and restore", "Sizing") |
+
+**Database.** Everything is in one PostgreSQL database. The coordinator's pool is `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, `2..=100`), plus one
+readiness connection; keep Postgres's own connection limit above that. Raise the pool only when `kubeclaw_db_pool_in_use_connections` stays near
+`kubeclaw_db_pool_max_connections` ("Background loops" in "Metrics"). The size of `postgres-data` grows with:
+
+- conversations, summaries and attachment blobs, which are kept indefinitely unless a conversation retention age is set (`KUBECLAW_RETENTION_CONVERSATION_DAYS`, default `0`; see "Retention"); unreferenced blobs are swept after 1 hour. Plan for steady growth proportional to your users and attachments;
+- the audit log, finished agent runs and task results, which are kept forever by default (`KUBECLAW_RETENTION_AUDIT_DAYS`, `KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS` default to `0`, as does `KUBECLAW_RETENTION_CONVERSATION_DAYS`);
+- the outboxes and durable turn rows, which are pruned after 30 days by default.
+
+A restore needs headroom of roughly the size of the data on top of it ("Backup and restore", "Sizing"). Resize the claim before it fills; a
+volume that cannot grow means a dump and restore.
+
+**Rule of thumb, from those facts only:** a small install is the shipped single replicas with requests set from observation, the 10Gi claim
+and the retention variables above set to values you can afford; a larger one changes the database first (an external PostgreSQL, below), then
+the pool, and keeps the coordinator at one replica regardless ("High availability and restarts").
+
+## High availability and restarts
+
+Be clear about what this install is: **a single-instance deployment that recovers quickly, not a highly available one.**
+
+- **The coordinator runs exactly one replica, by design, and a Postgres lock now enforces it.** The slots and ordering of turns (`TurnControl`),
+  live-turn state, approvals, admin sessions and the activity buffers are in process memory; two replicas would each hold their own queue and could run
+  two turns of one conversation at once, and a cancel reaches only the replica holding the turn (`deploy/base/coordinator.yaml`, `replicas: 1` with the
+  comment; PROJECT-STATE risk 169). Its Deployment is `Recreate`, so an upgrade or restart is a short outage, not a rolling one. Do not scale it; the
+  durable-turn rows make the queue survive a restart but do not make a second replica safe (see "Durable turns" and
+  "Still ONE coordinator replica" under the turn-control section). **The singleton lock.** Every coordinator process takes a session-level Postgres
+  advisory lock on a dedicated database connection BEFORE it runs migrations or touches a row, and keeps it until it has stopped everything else. A second
+  coordinator (a `kubectl scale`, a partitioned node, a wrong strategy) therefore waits: it logs the WARN `another coordinator holds the singleton lock;
+  waiting` (first at once, then every 30 s), starts no listener, so it is never Ready and every probe fails, and the startupProbe restarts it after about 300 s
+  (it looks like a crash loop while the first coordinator is alive: intended, scale back to one). A SIGTERM while it waits ends it at once with exit code 0. A Postgres that is reachable but not ready (starting up, shutting down, too many connections) is waited for the same way, retrying every 2 s with a WARN every 30 s; an unreachable host (refused, unresolvable), wrong credentials or a malformed URL stop the process at once and the kubelet restarts it with backoff.
+  The holder keeps serving untouched. Any loss of the lock connection restarts the coordinator: if the lock session stops answering (a ping, at once and then
+  every 3 s under a 5 s timeout, fails or times out) or the database dropped it (a Postgres restart included), the coordinator logs an ERROR and exits with
+  code 70 at once, without draining (within about 8 s of the loss) and without trying to re-take the lock (a re-taken lock could not rule out that another coordinator held it in
+  between), so the kubelet restarts it; durable turns resume, and it waits behind a new holder if there is one. A SIGTERM already under way ends it normally instead. A coordinator that loses a node releases the lock when Postgres notices the dead connection (keepalives, about 25 s, at once
+  when the socket resets). **Requirements.** The lock connection needs a SESSION-mode connection to Postgres: behind a transaction pooler (PgBouncer in
+  transaction mode) an advisory lock means nothing and nothing detects it, so point `KUBECLAW_DATABASE_URL` at Postgres or a session-mode pooler. The lock
+  connection is outside the pool (`KUBECLAW_DB_MAX_CONNECTIONS` is unchanged) and counts as one more slot against the Postgres `max_connections`.
+  Watch `kubeclaw_coordinator_singleton_held` ("Metrics"). The lock makes "one coordinator" true; it does not make several coordinators work together
+  (risks 111, 169, 420; the lock's own residuals are risks 417 and 443).
+- **The broker is shipped at one replica and is not tested at more.** It holds no database state, but its internal write listener (8444) remembers the ids of
+  the single-use tokens it has accepted in process memory (`InternalState::seen`, `crates/broker/src/internal.rs`), and its per-entry tunnel counters are per
+  process (`crates/broker/src/connect.rs`), so a second replica would split both: replay protection of those tokens and the concurrency caps
+  would apply per replica. This repository neither tests nor documents a multi-replica broker; treat one replica as the supported shape.
+- **Postgres** is either the bundled single pod on one ReadWriteOnce volume (`Recreate`, no replication, no point-in-time recovery: "Backup and restore")
+  or **an external managed PostgreSQL 15 or newer**, which is where you get replication, failover and PITR ("External PostgreSQL"). The coordinator
+  needs the database to be up: while it is down `/readyz` answers `503 database unavailable` ("Readiness") and the coordinator comes back by itself.
+- **The DNS pods** (`restricted-dns`, `broker-dns`) are single replicas too; while one is down the workloads that use it cannot resolve names.
+
+**What survives a restart.** Everything in the database: users, grants, manifests, conversations, tasks, schedules, approvals, and the durable
+`turn` rows. A queued message is run again after a crash, and normally after a restart (the exceptions are listed under "After a restart"), background
+runs are requeued by lease, and results wait for the adapter to reconnect. **A turn that was running is continued ("turn resume").** Every turn of every kind (a user's message, a scheduled firing, a task
+follow-up, a task-group follow-up) whose input had been committed when the coordinator died is continued after the restart from its stored
+transcript, under its ORIGINAL turn id: the channel gets a second Start for that id and then the reply, and the user need not send anything again. A
+scheduled firing that crashed before its prompt was stored is run again from scratch. This is a crash or a SIGTERM equally: on SIGTERM the
+coordinator leaves its running rows `running` (and releases their leases) so the next process resumes them, and after a SIGKILL or a node loss the new
+process resumes every row the dead one owned, with no lease to wait out.
+
+- **What is lost.** Tools are never re-run by resume. A tool call that was in flight is closed with an error result that the model reads:
+  "The coordinator restarted while this tool call was in progress; it may or may not have completed. Check before repeating it." (or, for a call that was
+  waiting for approval, "This tool call was waiting for approval when the coordinator restarted; it did not run."), and the model decides what to do next.
+  **A resumed model may therefore repeat a side effect**, and a call reported "may or may not have completed" may have completed. Also lost: the narration
+  before the restart (the reply of a resumed turn carries only the text produced after it), links and images that tools had produced before the restart,
+  a task follow-up's seeded result attachments, and the memory of an approval the user had refused (the model may ask again). Hooks that run per turn
+  (`on_attachment`, `on_turn_pre`) run again against the stored input, so a paid attachment hook is paid for again on each resume.
+- **When a turn is NOT resumed.** It ends `interrupted` with the End error code `coordinator_restarted` ("it may have partly completed; send it again if
+  needed") when: its input had not been committed yet (an inbound message that was still being admitted, a follow-up not yet injected); it is older than
+  `KUBECLAW_TURN_RESUME_MAX_AGE_SECS`; it has already been resumed `KUBECLAW_TURN_MAX_RESUMES` times; a gate refuses it (the principal was deactivated, the
+  identity needs a re-link, group conversations are refused now, the channel instance or the schedule is gone or cancelled, the schedule's occurrence has
+  been superseded by a later firing, a tool-result guard's reply cover applies (a covered turn is never resumed), the conversation moved on with a newer
+  user message, the input message was retracted, or the user had cancelled the turn); or its stored rows do not form a consistent transcript. The reason
+  is in the coordinator log and in `kubeclaw_turn_resumes_total`, not in the End.
+- **An inbound message cut while its hooks or its transcription run is NOT resumed, and the user must send it again.** An inbound turn gets its
+  resume record only when its user message is stored, and that happens after the `on_attachment` hooks, the speech-to-text of voice notes
+  and the `on_turn_pre` hooks have run. A restart that lands while any of them is still working ends the turn `interrupted` with the
+  `coordinator_restarted` End, and the dedupe key is kept so the adapter's replay does not run it: the user resends. A document extraction
+  or a long transcription (up to the `KUBECLAW_STT_TIMEOUT_SECS` speech-to-text limit, 180 s by default) makes that window minutes long, not milliseconds. It is not re-run from the
+  stored payload because that would pay for the transcription and the hooks a second time (scheduled firings do re-run, from their schedule).
+- **The tokens of the cut attempt stop working.** Every re-execution of a turn under its own id (a resume, a scheduled firing run again, a queued
+  message run again) bumps a per-row execution epoch that the turn's delegation tokens carry; the gateway refuses a token of an earlier execution
+  (`turn_ended`). A tool Job or capability call that survived the restart and still calls the gateway gets 401s and its work is lost to the turn.
+  The per-turn nested-call and subagent-slot counters start from zero at each re-execution, so a turn can use up to
+  `KUBECLAW_TURN_MAX_RESUMES + 1` times those caps (risk 478).
+- **Limits.** `KUBECLAW_TURN_MAX_RESUMES` (default `3`, `0..=10`) bounds the resumes of one turn; `0` turns resume off and every running turn ends
+  `interrupted` as before. Set it to `0` when your tools are not idempotent. `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default `3600`, `60..=86400`) bounds how
+  long the coordinator may have been down. The turn's wall-clock deadline (`KUBECLAW_TURN_MAX_SECONDS`) restarts at each resume, so a turn runs at most
+  `KUBECLAW_TURN_MAX_RESUMES + 1` times, each up to that long. A crash loop therefore consumes the resumes and then ends the turn `interrupted`.
+- **Every restart that stops a running turn consumes one resume.** A deploy or rollout that lands while a turn is running is a restart like any other:
+  with the default of 3, the fourth stop ends the turn. Restarting the coordinator repeatedly during a long-running turn can exhaust its resumes.
+- **What gates the rest of startup.** Recovery of running rows happens before the coordinator serves, in two phases. The first (database only) decides
+  every foreign `turn` row and reserves the conversation slots of the resumed ones; the scheduler and the task loops (which deliver task results, run
+  background-run passes and reap Jobs) do not start until it ends, capped at 30 s, so a new firing or delivery cannot take a slot from a row being resumed.
+  The resumed turns then run in the background. Watch `kubeclaw_turn_resumes_total{kind,outcome}` ("Metrics") and the log line `turn resumed after a
+  coordinator restart` (turn id, kind, resume count).
+- **Still a single replica, now enforced.** Turn resume does not make a second coordinator replica safe: the slots, the live-turn registry, approvals and the
+  scheduler stay per process (risks 111, 169), and there is no misfire policy: a schedule missed while the coordinator was down fires once, late, with
+  the missed occurrences collapsed. The singleton lock above keeps a second process from starting beside the first; a frozen owner now waits behind the lock
+  too. What remains (risk 417) is the time between the database dropping the owner's session (a Postgres restart, `pg_terminate_backend`, a partition) and
+  the owner noticing it, at most about 15 s, during which a successor may hold the lock while the old process still writes.
+
+The details and the 60 s lease are in "After a restart" under "Operating turn control (G5a)" and in "After a restart; leases; run ONE coordinator
+replica" under "Operating subagents"; background Jobs are in "Lifecycle, outages and reaping".
+**What does not survive:** the in-memory state above (live sessions, activity buffers, metrics counters), an `End` buffered for a non-`acks` channel
+when a second restart comes before an adapter attaches (the first restart's drain-window End is resent, see "After a restart"), a queued message whose
+successor started more than about 120 s after SIGTERM (it ends `expired` and the sender resends), and everything in a bundled Postgres whose volume is lost.
+
+## Keyring rotation
+
+The keyring (`broker-signing-key`, file `keyring.json`) holds one active Ed25519 signing key and the public keys of every key still trusted, each under a
+`kid` (`KeyRingFile`, `crates/capability-sdk/src/keyring.rs`). Every token carries its signer's `kid` and is verified against the public key stored under that
+`kid`; the active key signs new tokens. The coordinator and the broker each **load the file once at startup** (`KeyRing::load`); there is no reload, so a changed
+Secret takes effect only when both are restarted.
+
+**Support is partial, and say so precisely.** The code supports a ring with several verification keys (`KeyRing::rotate` adds a key, makes it the active signer and keeps the old
+public key verifying, and `to_json`/`from_json` keep the retired keys across restarts). The `kubeclaw-broker` binary has no `rotate` subcommand: its only keyring command is
+`init-keyring`, which always writes a new single-key ring with the `kid` `k1`. So a rotation is an edit of the JSON file, done offline:
+
+```bash
+# old.json is the current keyring (kubectl get secret broker-signing-key -n kubeclaw -o jsonpath='{.data.keyring\.json}' | base64 -d > old.json)
+kubeclaw-broker init-keyring new.json                  # a fresh key, kid "k1" inside new.json
+jq -n --slurpfile o old.json --slurpfile n new.json --arg kid k2 \
+  '{active_kid: $kid, signing_key_seed: $n[0].signing_key_seed,
+    verifying_keys: ($o[0].verifying_keys + {($kid): $n[0].verifying_keys.k1})}' > rotated.json
+chmod 0400 rotated.json
+kubectl create secret generic broker-signing-key -n kubeclaw --from-file=keyring.json=rotated.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+shred -u old.json new.json rotated.json
+kubectl -n kubeclaw rollout restart deployment/broker deployment/coordinator
+```
+
+The `kid` you choose (`k2` above) must not already be in `verifying_keys`; use a new one each time. The file holds a private key in the clear: handle it as step 6 does.
+The coordinator signs its model-call and Job tokens with the new key from its first use after the restart (a model-call token lasts 5 minutes).
+
+**Retiring the old key.** Tokens signed by the old key verify as long as its public key stays in `verifying_keys`. Remove it (delete the entry, apply the Secret,
+restart both Deployments) only when nothing signed by it should still work, because removing it makes **every** token that key signed fail with `401 invalid token`, until the holder gets a new one:
+
+- broker tokens issued at a capability's exchange last up to 15 minutes (see "Revocation" under "Operating externally-deployed capabilities"): wait that long after the last signing;
+- channel tokens last up to `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` (24 h by default) unless renewed, and capability service tokens 30 days by default (90 at most): mint them again after removal (section 12, "Lifetime and renewal" for channel tokens, and the capability steps). Admin API keys are not affected: they are random `kcak_` values stored as SHA-256 hashes, not keyring-signed.
+
+That is also the revocation path for a leaked token: retire the key that signed it ("Lifetime and renewal" in section 12). Nothing in the database is encrypted with this key
+("Backup and restore", "What else to back up"); losing the keyring, as opposed to rotating it, invalidates every outstanding token.
+
+## Uninstall
+
+Back up first if you may want the data ("Backup and restore"): everything below is irreversible. Read what each command removes before running it.
+
+1. **Stop the traffic.** Disconnect or delete the channel adapters and anything that calls the admin API.
+2. **Delete the namespaced objects.** `kubectl delete -k <your overlay>` removes everything that overlay renders, **including the Namespace itself**
+   (`deploy/base/namespace.yaml`, named `kubeclaw` unless your overlay's `namespace:` renames it; the single-namespace overlay renders it too). Deleting a Namespace cascades to **every namespaced object in it, whether or not the overlay
+   rendered it**: the hand-made Secrets, the run-time Jobs, pods and managed-volume claims of step 3, and the data of every PersistentVolumeClaim. This is irreversible, so take the backup first ("Backup and restore"). The overlay renders the five Deployments, Services, ConfigMaps, ServiceAccounts, Roles and
+   RoleBindings, NetworkPolicies and, **with the production overlay, the PersistentVolumeClaim `postgres-data`, which deletes the database** (the volume's data goes with it if its reclaim
+   policy is `Delete`; with `Retain` the PersistentVolume stays and holds the data until you delete it). Components you added (`postgres-backup`, `metrics`, `managed-volumes`, ...) are removed
+   the same way, and the backup claim `postgres-backup` with its dumps with them: copy the dumps off first.
+   **To keep the namespace or some of its data**, do not run `delete -k` on the whole overlay. Either build the overlay without the Namespace (render it with `kubectl kustomize <your overlay>`, remove the `kind: Namespace` document, and pipe the rest to `kubectl delete -f -`), or delete selectively
+   (`kubectl delete deployment,service,configmap,networkpolicy,serviceaccount,role,rolebinding -n kubeclaw -l ...` or by name) and leave `postgres-data`, `postgres-backup` and the Secrets in place.
+3. **What the coordinator created at run time** (none of it is in the overlay; step 2 removes it only because it removes the Namespace. If you kept the namespace, delete it yourself): tool and capability Jobs and their pods
+   (the coordinator labels them, for example `kubeclaw.io/workload` and `kubeclaw.io/tool`), the Job token Secrets, warm sandboxes (`kubeclaw.io/warm`), and **managed-volume PersistentVolumeClaims**
+   named `kc-vol-<12 hex>` and labelled `kubeclaw.io/volume=true`. Their data is deleted with the claim. Find them with
+   `kubectl get pvc -n kubeclaw -l kubeclaw.io/volume=true`. Deleting the namespace (step 2) removes all of them.
+4. **Secrets you created by hand:** `postgres-credentials`, `broker-credentials`, `broker-signing-key` (and any capability service-token Secret you stored). They are not in the overlay, so only the Namespace delete of step 2 removes them; if you kept the namespace, `kubectl delete secret` them. Revoke the model API key
+   and the OIDC client secret at their providers; deleting a Secret does not.
+5. **Check what is left:** `kubectl get all,pvc,secret,configmap -n kubeclaw` (if the namespace still exists, or `kubectl get namespace kubeclaw` returns `NotFound` when step 2 removed it). If you rendered the overlay without the Namespace and now want it gone, `kubectl delete namespace kubeclaw`.
+6. **Delete the cluster-scoped objects, which a namespace delete does not touch:** the ClusterRoles `kubeclaw-restricted-dns` and `kubeclaw-broker-dns` and the ClusterRoleBindings
+   `kubeclaw-restricted-dns`, `kubeclaw-broker-dns` and `kubeclaw-coordinator-auth-delegator` (`deploy/base`; `kubectl delete -k` removes them as it renders them, but deleting only the namespace does not). With
+   the single-namespace overlay there are none ("Single-namespace mode"). KubeClaw installs no CustomResourceDefinitions and no webhooks (the `CiliumNetworkPolicy` objects are namespaced and need Cilium's own CRD). If you used the least-privilege flow, the cluster admin also created the ClusterRole and ClusterRoleBinding `kubeclaw-deployer` (`deploy/reference/deployer/deployer-rbac.yaml`) and the Namespace's Pod Security labels (`deploy/reference/admin-bootstrap.sh`). Check with `kubectl get clusterrole,clusterrolebinding | grep kubeclaw`.
+7. **Delete the namespaces you added for features:** `kubeclaw-secrets` and `kubeclaw-secrets-external` (for an install in another namespace, its `<namespace>-secrets` and `<namespace>-secrets-external`; `deploy/secret-namespaces`, the `kubernetes` secret backend; they are a separate standalone kustomization, **not** part of any overlay's resources, so step 2 never touches them: `kubectl delete -k deploy/secret-namespaces`; deleting them deletes the managed secrets),
+   and any capability namespaces you labelled `kubeclaw.io/capability-namespace` with what you deployed in them.
+8. **Leftovers outside the cluster:** images in your registry, any external PostgreSQL database, Vault secrets under your prefix, the IdP clients, and your copies of the keyring and dumps.
+
 ## Environment variable reference
 
 Every `KUBECLAW_*` variable the coordinator and the broker read, taken from their parse sites
@@ -2056,6 +3391,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_BROKER_ANTHROPIC_BASE_URL` | **required** | The broker's `anthropic` catalog entry, e.g. `http://broker:8443/anthropic`. It must be an `http`/`https` URL whose path ends in `/anthropic` (one trailing slash is trimmed; a query or fragment is refused). | all |
 | `KUBECLAW_JOB_RUNNER` | `kubernetes` | `kubernetes` or `none`; any other value aborts startup. See "Job runner modes". | all |
 | `KUBECLAW_NAMESPACE` | **required** with `kubernetes`; optional with `none` | The namespace the coordinator runs in and spawns tool Jobs into. | kubernetes |
+| `KUBECLAW_ALLOW_FOREIGN_GATEWAY_HOST` | unset | `true` (exact) lets the `kubeclaw-gateway` catalog entry name a namespace other than `KUBECLAW_NAMESPACE` in its `host` or `base_url_envs` (`<service>.<namespace>.svc[.cluster.local]`). Without it the coordinator refuses to start, so a catalog copied from another install cannot point this install's workloads at that install's broker. | kubernetes |
 | `KUBECLAW_RESTRICTED_DNS_IP` | **required** with `kubernetes`; optional with `none` | ClusterIP of the restricted-DNS Service, pinned into every tool Job's `dnsConfig` (section 3). | kubernetes |
 | `KUBECLAW_WORKSPACE_INIT_IMAGE` | **required** with `kubernetes`; optional with `none` | The coordinator's own image reference, run as the init container that stages attachments for `needs_workspace` tools. | kubernetes |
 | `KUBECLAW_GRPC_BIND` | `0.0.0.0:9000` | Socket address of the channel gRPC service. | all |
@@ -2066,6 +3402,30 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_OIDC_ISSUER` | unset | `iss` an OIDC ID token must carry. The three OIDC variables are a group: an OIDC verifier is wired only when `KUBECLAW_OIDC_ISSUER`, `KUBECLAW_OIDC_AUDIENCE` and `KUBECLAW_BROKER_OIDC_JWKS_URL` are all set; otherwise OIDC credentials are refused (fail closed) and local accounts still work. | all |
 | `KUBECLAW_OIDC_CLOCK_SKEW_SECS` | `60` | Leeway, in seconds, applied to the `exp` of every OIDC ID token the coordinator verifies (channel-instance `oidc_jwt` and the admin OIDC login): a token is still accepted this long after its `exp`. `0..=300`, digits only; anything else aborts startup. A larger value lets an expired token stay usable longer; the e2e overlay sets 5 so expiry tests do not wait a minute. | all |
 | `KUBECLAW_HOOK_NOTICE_TICK_SECS` | `10` | **Test only.** Seconds between the coordinator's hook-notice delivery passes (a queued `_meta["kubeclaw/notice"]` reaches its conversation on the next pass). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2 so the notice tests do not wait out 10 s ticks. | all |
+| `KUBECLAW_RETENTION_AUDIT_DAYS` | `0` | Days to keep `authz_audit` rows. `0` or unset keeps them forever (the default); otherwise `7..=3650`, digits only; anything else aborts startup. The retention loop deletes older rows in batches. | all |
+| `KUBECLAW_RETENTION_OUTBOX_DAYS` | `30` | Days to keep finished (delivered or given-up) rows of the lifecycle and task-event outboxes; pending rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. This is the one retention default that deletes rows on upgrade: finished rows older than 30 days go on the first passes, and the gauge `kubeclaw_outbox_gave_up` falls as dead letters age out (alert on `kubeclaw_outbox_gave_up_total`). | all |
+| `KUBECLAW_RETENTION_TASK_RESULT_DAYS` | `0` | Days after which the retained `result_content` of an undeliverable or refused task is cleared (the task row and its preview stay, and `result_pruned_at` is set). `0` or unset keeps results forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_AGENT_RUN_DAYS` | `0` | Days after which a finished agent run (any terminal status) is deleted. `0` or unset keeps them forever (the default); otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_CONVERSATION_DAYS` | `0` | Idle days after which a whole conversation is erased by the retention loop; a channel instance's `conversation_retention_days` overrides it. `0` keeps conversations; otherwise `1..=3650`, digits only; anything else aborts startup. See "Conversation retention". | all |
+| `KUBECLAW_RETENTION_TURN_DAYS` | `30` | Days to keep ended `turn` rows (the durable per-turn record; a turn's inbound text is never kept there past its user message row). Unfinished rows are never deleted. `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_USAGE_DAYS` | `90` | Days to keep rows of the usage ledger `llm_usage` (one row per recorded model call). `0` keeps them forever; otherwise `1..=3650`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` | `400` | Days to keep rows of the daily usage rollup `llm_usage_daily`, which usage budgets read. `0` keeps them forever; otherwise `32..=3650` (at least the longest month, so a month's budget is never cut), digits only; `1..=31`, or anything else, aborts startup. | all |
+| `KUBECLAW_LLM_PROVIDERS` | empty | Extra model providers: `;`-separated `name=kind:catalog_entry[:path][:option]`; kind `anthropic` or `openai_chat`; options `noimages` and `max_completion_tokens` (`openai_chat` only); a path starts with `/`. Empty or unset means only the built-in `anthropic=anthropic:anthropic`; an explicit `anthropic` entry replaces it. A repeated name, unknown kind or option, bad path, empty segment or a catalog entry the broker does not define aborts startup, naming the variable and the entry. See "Multiple providers, routing and fallback". | all |
+| `KUBECLAW_STT_UPSTREAM` | empty | Broker catalog entry id of an OpenAI-compatible server for the speech-to-text fallback: audio no capability covered is transcribed through `POST /v1/audio/transcriptions`. Unset or empty: off, the old audio error is unchanged. An unknown or `Tcp` entry aborts startup. See "Voice and audio". | all |
+| `KUBECLAW_STT_MODEL` | `whisper-1` | The `model` form field of the transcription request (`[A-Za-z0-9._:/-]{1,128}`); needs `KUBECLAW_STT_UPSTREAM`. | all |
+| `KUBECLAW_STT_TIMEOUT_SECS` | `180` | The bound, in whole seconds (`1..=3600`), on one turn's whole transcription loop (every voice note of the message, fetches and retries included) and on each upstream attempt; past it the turn fails with `audio transcription failed`. It is also the bound on each upstream attempt, so a slow first attempt leaves no time for a retry; the transcripts a failed turn had already obtained are not kept (the memo is per process), so sending the message again pays for them again. Raise it for a CPU-only self-hosted server or long notes; needs `KUBECLAW_STT_UPSTREAM`. See "Voice and audio". | all |
+| `KUBECLAW_TTS_UPSTREAM` | empty | Broker catalog entry id of an OpenAI-compatible server for speech output: registers the `kubeclaw/speak` built-in (`POST /v1/audio/speech`, mp3 only), offered to principals granted `invoke tool:kubeclaw/speak`. Unset or empty: no built-in. See "Voice and audio". | all |
+| `KUBECLAW_TTS_MODEL` | `tts-1` | The `model` of the speech request (`[A-Za-z0-9._:/-]{1,128}`); needs `KUBECLAW_TTS_UPSTREAM`. | all |
+| `KUBECLAW_TTS_VOICE` | `alloy` | The one fixed `voice` of the speech request (`[A-Za-z0-9._-]{1,64}`); needs `KUBECLAW_TTS_UPSTREAM`. | all |
+| `KUBECLAW_MODEL_ROUTES` | empty | Which provider serves which model: `;`-separated `model=provider`, exact model ids; a model without a route goes to `anthropic`. A route to an undefined provider, a repeated model or an empty entry aborts startup. Routed models are also accepted as agent profile models and need prices for cost budgets. | all |
+| `KUBECLAW_MODEL_FALLBACKS` | empty | Fallback models: `;`-separated `model=fallback1,fallback2`, 1 to 3 targets per model, exact model ids; a target may be on any provider. A call to `model` that fails before any stream event with a 429, a 5xx, a timeout or a transport failure moves to the next target; never mid-stream, never on another 4xx; thinking is dropped on a hop. A model naming itself, a repeated target or primary, more than 3 targets or an empty element aborts startup. Chains are not transitive. See "Multiple providers, routing and fallback". | all |
+| `KUBECLAW_LLM_HEAD_TIMEOUT_SECS` | `60` | The longest a call of a model that has a fallback chain waits for the HTTP status and headers of its provider (retries included) before it counts as a `timeout` and hops to the next model, `1` to `300`. Not applied to a model without a chain or to the last target of a chain. See "Multiple providers, routing and fallback". | all |
+| `KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS` | `30` | After a model fails in a way that hops, later calls skip it for this many seconds and go straight to the next target (counted in `kubeclaw_llm_fallbacks_total`); `0` turns it off, at most `3600`. Never skips the last target of a chain nor a model without a chain. | all |
+| `KUBECLAW_MODEL_PRICES` | empty | USD per million tokens by model id, used to cost recorded model calls: `;`-separated entries `<model>=<input>,<output>,<cache_write>,<cache_read>`, each a decimal of at least 0 with up to 6 fractional digits (example: `claude-sonnet-4-5=3,15,3.75,0.30;embed-small=0.02,0,0,0`). A model without an entry is recorded with no cost. A bad entry, a repeated model, a wrong number count or an empty model aborts startup, naming the entry. | all |
+| `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` | `900` | How old a `queued` inbound turn row may be, after a coordinator restart, to be resumed (run through the same credential, re-link and group checks as a message leaving the queue, under its original turn id). Older rows end `expired` with the `coordinator_restarted` End and their dedupe key kept, so the sender sends the message again. `0` never resumes (every queued row expires). Whole seconds `0..=86400`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_TURN_MAX_RESUMES` | `3` | How many times a turn that was `running` when the coordinator stopped (inbound, scheduled, task follow-up) is continued from its stored transcript after a restart, under its own turn id, instead of ending `interrupted`. `0` turns resume off (every running turn ends `interrupted` with the `coordinator_restarted` End, as before); set it when your tools are not idempotent, because a resumed model may repeat a side effect. Every restart that stops a running turn consumes one resume ("High availability and restarts"). Whole number `0..=10`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` | `3600` | A `running` turn whose lease ended more than this long before startup is not resumed (it ends `interrupted` with the `coordinator_restarted` End); after a graceful stop the lease ended at shutdown, after a crash at its last renewal. The turn's wall-clock deadline (`KUBECLAW_TURN_MAX_SECONDS`) restarts at each resume. Whole seconds `60..=86400`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_RETENTION_TICK_SECS` | unset | Sets both the initial delay and the period of the retention loop, in seconds (`1..=3600`, digits only; anything else aborts startup). Unset: the first pass runs 300 s after start and then hourly. A short period only makes passes more frequent; the per-pass batch limits are unchanged. | all |
 | `KUBECLAW_TASK_EVENT_TICK_SECS` | `5` | **Test only.** Seconds between the coordinator's `kubeclaw.on_task_complete` delivery passes over the task-event outbox (the retry backoff after a failed delivery is unchanged). `1..=60`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 2. | all |
 | `KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS` | `30` | **Test only.** Base interval, in seconds, of the background capability prober (`initialize` + `tools/list` per capability; the +-20% jitter and the 5 s probe timeout still apply). A shorter value moves health (`degraded` / `unreachable` / `healthy`) and the recorded tool surface faster and dials every capability more often. `1..=300`, digits only; anything else aborts startup. Leave it unset in production; the e2e overlay sets 10. | all |
 | `KUBECLAW_OIDC_AUDIENCE` | unset | `aud` an OIDC ID token must carry (the web adapter's client id). Part of the OIDC group above. | all |
@@ -2111,13 +3471,17 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_APPROVAL_TIMEOUT_SECONDS` | `120` | How long a tool call waits for the user's `/approve` or `/deny` (tools flagged `requires_approval`, capability tools in `approval_tools`), `10..=3600`, digits only; anything else aborts startup. Read once at startup. | all |
 | `KUBECLAW_APPROVAL_MAX_ARGS_BYTES` | `4000` | The largest canonical arguments, in UTF-8 bytes, an approval prompt shows (1000 to 32768); a gated call over it is refused without a prompt. Raise it for gated tools with long arguments (an email body); keep it below what your channels deliver in one message. A bad value aborts startup. | all |
 | `KUBECLAW_TURN_TOOL_CONCURRENCY` | `4` | Per turn: how many opted-in tool calls (registry tools with `parallel_safe`, capability tools in `parallel_tools`) of one model reply run at once, `1..=8`, digits only; `1` disables concurrency; anything else aborts startup. Turns of different users still run concurrently. | all |
-| `KUBECLAW_TOOL_RATIONALE` | `on` | `on` or `off` (exact, lowercase; anything else aborts startup). `on` adds one optional string property, `kubeclaw_rationale` ("why you are making this call"), to every tool definition sent to the model (object schemas only; a tool that declares that name itself is left alone), so an approval and the audit log can show the assistant's stated reason (untrusted model text, never used in a decision). `off` stops adding it; the property is still removed from any call that carries it. Flipping it changes the tool list and therefore the provider's prompt-cache prefix, so expect one cache miss per conversation. Read once at startup. | all |
+| `KUBECLAW_TOOL_RATIONALE` | `on` | `on` or `off` (exact, lowercase; anything else aborts startup). `on` adds one optional string property, `kubeclaw_rationale` ("why you are making this call"), to every tool definition sent to the model (object schemas only; a tool that declares that name itself is left alone), so an approval and the audit log can show the assistant's stated reason (untrusted model text, never used in a decision). The reason is free text that can paraphrase user content: an erase scrubs it (see "What is retained" in the user-erase section), but not for every row, so with this on set `KUBECLAW_RETENTION_AUDIT_DAYS` to bound how long an unscrubbed rationale is kept. `off` stops adding it; the property is still removed from any call that carries it. Flipping it changes the tool list and therefore the provider's prompt-cache prefix, so expect one cache miss per conversation. Read once at startup. | all |
 | `KUBECLAW_PARKED_APPROVAL_NOTICES` | `true` | `true` or `false` (exact, lowercase; anything else aborts startup). `true` announces a parked background run's approval request in the run's own conversation (a `kubeclaw: ...` message with the tool, the profile, a fingerprint of the arguments, the expiry and `/deny CODE`) and, once it was announced, sends one follow-up when the request is resolved elsewhere. The announcement needs a live adapter session; it is queued while the adapter is offline and dropped when the request expires. `false` sends no notices and creates no codes (the request is still decided in the approval UI). Read once at startup. | all |
+| `KUBECLAW_SELF_ERASE` | `false` | `true` or `false` (exact, lowercase; anything else aborts startup). `true` enables `/forget-me`: a user in a direct conversation can erase their own account data by confirming with `ERASE ME` within 2 minutes (refused for administrators, anonymous or unverified senders and group conversations). `false` answers the command with a fixed "not enabled" refusal. On `none` and `adapter_attested` channels the identity is adapter-asserted, so enable it only where you trust the adapters ("Retention", "Self-erasure"). Read once at startup. | all |
 | `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` | `false` | `true` or `false` (exact, lowercase). `false`: the notice shows only a fingerprint, and the channel can only `/deny CODE`; approving needs the approval UI. `true`: the notice also shows the canonical arguments (escaped like a turn's prompt) and accepts `/approve CODE` from the owning user in that conversation, but only when the arguments fit `KUBECLAW_APPROVAL_MAX_ARGS_BYTES`; otherwise that notice falls back to `/deny` only. The arguments then appear in the conversation history. Read once at startup. | all |
 | `KUBECLAW_APPROVAL_UI_URL` | unset | The public address of the approval UI. Must be `https`, with a host and no userinfo, query or fragment (a path is allowed); anything else aborts startup. When set, notices link to `<url>#approval=<id>`. Unrelated to the UI's own `KCA_PUBLIC_ORIGIN`. | all |
+| `KUBECLAW_DB_MAX_CONNECTIONS` | `10` | Size of the coordinator's main Postgres connection pool, `2..=100`, digits only; anything else aborts startup. The readiness checker holds one additional connection outside this limit, so Postgres must allow at least this value plus 1 for the coordinator. | all |
 | `KUBECLAW_AGENT_MAX_PER_TURN` | `8` | Subagents: how many `kubeclaw/run_agent` and `kubeclaw/start_agent` calls one turn may start, `1..=32`, digits only (the next is refused `subagent limit reached for this turn`); anything else aborts startup. | all |
 | `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` | `3600` | Subagents: the largest `deadline_seconds` a `kubeclaw/start_agent` run may have, `30..=86400`, digits only; a larger request (and a profile default above it) is clamped. Anything else aborts startup. | all |
 | `KUBECLAW_AGENT_MAX_BACKGROUND` | `50` | Subagents: the global cap on pending plus running background (`kubeclaw/start_agent`) runs, `1..=1000`, digits only; anything else aborts startup. | all |
+| `KUBECLAW_AGENT_RUN_API` | `false` | Subagents: `true` or `false` (exact, lowercase; anything else aborts startup). `true` turns on the external agent-run API (`/v1/agent-runs` on the admin listener, `ADMIN-API.md` "Agent runs API") and creates the system channel instance `kubeclaw-api` at startup if it is absent; `false` answers a START (`POST /v1/agent-runs`) `404 agent_run_api_disabled` after authentication; get, list, cancel and delete keep working for the caller's own runs (a run that is already executing is not stopped by the flag). Read once at startup. | all |
+| `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` | `5` | Subagents: how many pending, running or waiting API runs one user may have, `1..=20`, digits only (the next start is `429 too_many_runs`); anything else aborts startup. On top of the 20 running tasks per user and `KUBECLAW_AGENT_MAX_BACKGROUND`, which API runs share with model-started runs. | all |
 | `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS` | `3600` | Subagents: how long an approval request of a parked background run (a gated tool or a guard `ask` inside a `kubeclaw/start_agent` run) stays pending, `60..=86400`, digits only; it never outlives the task's deadline, and an expired request gives the run the expiry text. Separate from `KUBECLAW_APPROVAL_TIMEOUT_SECONDS`, which is sized for a user present in the turn. Anything else aborts startup. | all |
 | `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` | `3` | Subagents: how deep a chain of follow-up turns may go before `kubeclaw/start_agent` is refused (`subagent chain limit reached`), `0..=10`, digits only; `0` refuses every start from a follow-up turn while inbound turns always may start. Anything else aborts startup. | all |
 | `KUBECLAW_AGENT_MAX_RUN_DEPTH` | `1` | Subagents: how deep runs may nest, `0..=1`, digits only. `1` lets a model-started run whose profile `tools` names `kubeclaw/run_agent` start foreground child runs (the children may not nest); `0` turns nesting off. Anything else aborts startup. | all |
@@ -2157,8 +3521,11 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_SECRETS_DIR` | `/var/run/secrets/kubeclaw` | Directory the `file` backend reads `<credential_ref.name>/<key>` from. | all |
 | `KUBECLAW_BROKER_BIND` | `0.0.0.0:8443` | Socket address of the main listener. | all |
 | `KUBECLAW_INTERNAL_LISTEN` | `0.0.0.0:8444` | Coordinator-only write listener for managed secrets. | all |
+| `KUBECLAW_BROKER_METRICS_BIND` | unset (no listener) | Socket address of the opt-in Prometheus `GET /metrics` listener (plain HTTP, unauthenticated, counters only, fixed-word and catalog-entry-name labels). Unset or empty starts no listener; an invalid value or a failed bind aborts startup. Started only when the broker serves (not by `init-keyring`). Reachable only where NetworkPolicy allows it. | all |
 | `KUBECLAW_INTERNAL_RANGES` | empty | Comma list of your pod and service CIDRs (section 3). **Required** (non-empty) when the catalog has a `Range` or `public` entry, the backend is not `file`, or a boundary policy is present; the broker refuses to start without it. | all |
 | `KUBECLAW_SECRET_BACKEND` | `file` | `file`, `kubernetes` or `vault`. An unknown or empty value is a startup error. | all |
+| `KUBECLAW_SECRETS_NAMESPACE` | `kubeclaw-secrets` | Namespace of the broker-written (managed) secrets of the `kubernetes` backend. A DNS-1123 label, read once at startup, must differ from the external namespace; an empty value is a startup error. | all (used only with `kubernetes`) |
+| `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE` | `kubeclaw-secrets-external` | Namespace the `kubernetes` backend reads external (`k8s:` reference) secrets from, read-only. Same rules as `KUBECLAW_SECRETS_NAMESPACE`. | all (used only with `kubernetes`) |
 | `KUBECLAW_SECRET_CACHE_SECONDS` | `60` | TTL cache for shared secret values; `0` disables it, more than `3600` is refused. | all |
 | `KUBECLAW_SERVICE_POLICY_PATH` | unset | The boundary policy file; unset means user-added services are disabled. | all |
 | `KUBECLAW_DYNAMIC_CA_BUNDLE` | built-in roots | Extra CA file for dynamic services (tests, private PKI). | all |
@@ -2178,6 +3545,23 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_ADMIN_TOKEN` | **required** unless an API key is given (or `--token`) | Session token from `kubeclaw-admin login`; preferred over the flag, which leaks through `ps`. | all |
 | `KUBECLAW_ADMIN_API_KEY` | unset (or `--api-key`) | Admin API key (`kcak_...`, from `kubeclaw-admin api-key create`) used instead of a session token; same grants as its owner. Preferred over the flag, which leaks through `ps`. | all |
 | `KUBECLAW_ADMIN_CA_FILE` | unset (or `--ca-file`) | PEM file of an extra CA to trust for an `https://` admin URL (coordinator listener TLS with a private CA). Without it the built-in web roots apply. | all |
+
+Every `kubeclaw-admin` subcommand path is written out in this runbook (a test walks `kubeclaw-admin --help` and fails on one that is not). Where each group is
+described, with the grant it needs (`kubeclaw-admin <group> --help` lists the verbs and flags):
+
+| Commands | Grant | Where |
+|---|---|---|
+| `login`, `login-oidc`, `logout`, `whoami`, `api-key` | none (`admin:users` for another user's keys) | step 12, "Admin API keys" |
+| `users`, `user`, `registration`, `link-identity`, `unlink-identity`, `identity` | `admin:users`, `admin:registration` | "First sign-in", "Controlling registration", step 10, step 11a |
+| `role`, `binding`, `group` | `admin:roles`, `admin:groups` | step 11, "Give a channel's users tool access" |
+| `registry`, `capability`, `channel-token`, `channel-instance` | `admin:tools`, `admin:capabilities`, `admin:channels`, `admin:channel_tokens`, `admin:channel_instances` | step 12 |
+| `quota` | `admin:quota` | "Operating quota buckets" |
+| `usage` | `admin:usage` | "Usage accounting and budgets" |
+| `schedule`, `turn`, `task`, `approval`, `conversation`, `audit` | `admin:schedules`, `admin:turns`, `admin:tasks`, `admin:approvals`, `admin:conversations`, `admin:audit` | "Operating schedules", "Operating turn control", "Operating approvals", "Operating background tasks", "Retention" |
+| `agent-profile`, `agent-run` | `admin:agent_profiles`, `admin:agent_runs` | "Operating subagents" |
+| `run` | none (a start needs `invoke api:agent_runs` and `invoke agent:<profile>`; your own runs only) | "Operating subagents" |
+| `sandbox`, `volume`, `tool-output-rule` | `admin:sandboxes`, `admin:volumes`, `admin:tool_output_rules` | "Operating sandboxes", "Managed volumes", "Tool output defences" |
+| `secret`, `service` | `admin:secrets`, `admin:services` | "Operating secret backends and dynamic services" |
 
 ### Job runner modes
 
@@ -2221,6 +3605,7 @@ Spec `docs/specs/2026-11-26-v2-exec-templates.md`; tool author guide section 13.
 
 Spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; tool author guide section 14; routes in `docs/ADMIN-API.md`, "Sandboxes". Migration `0082` adds the table `sandbox_manifest` (a new table: nothing existing changes, and the image CHECK is the tool table's exact-digest pattern). Apply it before using `kubeclaw-admin sandbox`.
 
+- **Registering and removing sandboxes.** All four verbs need `admin:sandboxes` (`read` for `get` and `list`): `kubeclaw-admin sandbox put --file <sandbox.json>` upserts a sandbox (the file's own `name` is the one that is `PUT`; warnings are printed to stderr), `kubeclaw-admin sandbox get <name>` prints one, `kubeclaw-admin sandbox list` prints every sandbox as a JSON array, and `kubeclaw-admin sandbox delete <name>` removes one. The manifest fields are in the tool author guide, section 14.
 - **Turn it on.** Set `KUBECLAW_SANDBOX_EXEC=true` on the coordinator and grant `invoke sandbox:<name>` to the users and channel instances that may use each sandbox (a separate permission: `tool:*` never covers it). The executor is delivered as for command-template tools (the `kubeclaw-exec-install` init container), so the same coordinator-image requirements apply.
 - **The deny policy.** `deploy/base/networkpolicy.yaml` ships `kubeclaw-sandbox-deny`, which selects `kubeclaw.io/sandbox: "none"` pods and has no rules (no egress, no ingress). The coordinator checks that it exists before every `network: none` dispatch and refuses the call when it does not (cached 30 s when present and 5 s when missing, so a deletion takes up to 30 s to show and a restore up to 5 s). The Role `coordinator-jobs` (`deploy/base/coordinator-rbac.yaml`) therefore holds `get` on `networkpolicies` with `resourceNames: [kubeclaw-sandbox-deny]` and nothing else about NetworkPolicies; an install with its own Role (including the single-namespace one, which inherits the base Role) must add that rule, or every `none` sandbox is refused as if the policy were missing. The least-privilege deployer already manages NetworkPolicies and needs no change.
 - **Check that your CNI enforces it.** "No network" holds only while the policy exists AND the CNI enforces NetworkPolicy; a CNI that does not (flannel without a policy engine, for example) leaves the pod with open egress. Test once on your cluster: register a `network: none` sandbox whose allowlist has `wget` or `nc`, approve a call that fetches `http://broker.<namespace>.svc.cluster.local:8443/`, and expect a connection or name-resolution failure; the same call from a `network: broker` sandbox must get an HTTP answer (the e2e suite `e2e/tests/sandbox_exec.rs` does exactly this on Cilium).
@@ -2235,7 +3620,7 @@ Spec `docs/specs/2026-11-26-v2-sandbox-exec.md`; tool author guide section 14; r
 Spec `docs/specs/2026-11-26-v2-warm-sandboxes.md`; tool author guide section 14, "Warm sandboxes"; fields in `docs/ADMIN-API.md`, "Sandboxes". Migration `0083` adds `sandbox_manifest.warm`, the `first_use` approval value and the tables `warm_sandbox` and `warm_sandbox_scope`; apply it first (it only adds). A sandbox registered with a `warm` block keeps one pod per conversation instead of one container per call; the four environment variables are in the table above.
 
 - **Turn it on.** Three things, all needed: (1) include the kustomize component `deploy/components/warm-sandboxes` in your overlay (`components: [../../components/warm-sandboxes]`); (2) set `KUBECLAW_SANDBOX_EXEC=true` and `KUBECLAW_SANDBOX_WARM=true` on the coordinator; (3) register a sandbox with `warm`. Without (1) or (2) a warm sandbox runs per call (switch off) or its start is refused `warm sandboxes are not enabled on this install` (RBAC missing). With the switch off the sweep also stops every existing warm pod.
-- **The RBAC and its accepted risk.** The component adds a namespaced Role `kubeclaw-coordinator-warm-sandboxes` (`pods` `create`/`delete`; `pods/exec` `create` and `get`, because kube-client's websocket exec is a GET upgrade) and a RoleBinding to the coordinator ServiceAccount. It works as is with `deploy/components/single-namespace` (nothing cluster-scoped). **Accepted risk (PROJECT-STATE risk 362):** with the component a compromised coordinator can exec into ANY pod of its namespace, not just warm pods; pod creation itself adds nothing (the coordinator already creates Jobs). Install it only where warm sandboxes are wanted. With the least-privilege install, the cluster admin applies the Role through `admin-bootstrap.sh` like the others (it holds `escalate`); the deployer gets no `pods` create/delete and no `pods/exec`, only read access to the Role by name (`deploy/reference/deployer-rbac.yaml`).
+- **The RBAC and its accepted risk.** The component adds a namespaced Role `kubeclaw-coordinator-warm-sandboxes` (`pods` `create`/`delete`; `pods/exec` `create` and `get`, because kube-client's websocket exec is a GET upgrade) and a RoleBinding to the coordinator ServiceAccount. It works as is with `deploy/components/single-namespace` (nothing cluster-scoped). **Accepted risk (PROJECT-STATE risk 362):** with the component a compromised coordinator can exec into ANY pod of its namespace, not just warm pods; pod creation itself adds nothing (the coordinator already creates Jobs). Install it only where warm sandboxes are wanted. With the least-privilege install, the cluster admin applies the Role through `admin-bootstrap.sh` like the others (it holds `escalate`); the deployer gets no `pods` create/delete and no `pods/exec`, only read access to the Role by name (`deploy/reference/deployer/deployer-rbac.yaml`).
 - **Startup check.** At startup the coordinator asks the API server (a `SelfSubjectAccessReview`, no extra RBAC) whether it may `create pods/exec` in its namespace and logs `the coordinator may create pods/exec; warm sandboxes are available` or a warning that the component is not installed. A "denied" answer is cached until the coordinator restarts (only a failed check is retried, every 30 s): after adding the component restart the coordinator.
 - **What runs.** The pod is a bare, ownerless Pod built like a per-call sandbox pod (same labels, hardened security context, `network` modes, RuntimeClass, no token for `none`) plus `kubeclaw.io/warm: "true"` and `kubeclaw.io/warm-id`; its main process is `kubeclaw-exec serve`, which kills and reaps processes that escape a call. `activeDeadlineSeconds` equals the lifetime, so Kubernetes removes the pod even if the coordinator is gone. Calls run through `pods/exec` (`kubeclaw-exec line`).
 - **Sweep.** Every 30 s the coordinator stops pods idle past `idle_seconds`, past their lifetime or the ceiling, not running, whose sandbox network policy went missing (`none` pods), or whose principal is disabled, retries the pod deletion of every stopping row (erasing a conversation or a principal already stops its rows and deletes their pods itself; the sweep only retries), and deletes warm-labelled pods older than 120 s that have no row (`orphan`). A pod started inside the 30 s policy-readiness cache can outlive a policy loss by about one cache window plus one tick (risk 363).
@@ -2250,11 +3635,13 @@ Spec `docs/specs/2026-11-26-v2-warm-sandboxes.md`; tool author guide section 14,
 Spec `docs/specs/2026-11-26-v2-managed-volumes.md`; tool author guide section 14, "Managed volumes"; routes in `docs/ADMIN-API.md`, "Managed volumes". Migration `0084` adds the tables `volume_class` and `managed_volume` and the `volumes` column of `tool_manifest` and `sandbox_manifest`; apply it first (it only adds). The environment variables `KUBECLAW_VOLUMES`, `KUBECLAW_VOLUME_MAX_MIB`, `KUBECLAW_VOLUME_PER_PRINCIPAL`, `KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB` and `KUBECLAW_VOLUME_TOTAL` are in the table above.
 
 - **Turn it on.** Three things: (1) include the kustomize component `deploy/components/managed-volumes` in your overlay (`components: [../../components/managed-volumes]`); (2) set `KUBECLAW_VOLUMES=true` on the coordinator; (3) register a class (`kubeclaw-admin volume put --file class.json`) and a tool or sandbox that names it. Without (1) the startup probe is denied, so the coordinator treats volumes as unavailable and tools that declare `volumes` are simply not offered; without (2) they are not offered either. The call-time text `managed volumes are not enabled on this install` appears only in races (the switch or the RBAC changed between the listing and the call).
-- **The RBAC and its accepted risk.** The component adds a namespaced Role `kubeclaw-coordinator-managed-volumes` (`persistentvolumeclaims` `create`, `get`, `list`, `delete`) and a RoleBinding to the coordinator ServiceAccount. It works as is with `deploy/components/single-namespace` (nothing cluster-scoped). **Accepted risk (PROJECT-STATE risk 369):** the Role can delete ANY PVC of the namespace, Postgres's included; PVC names are generated, so `resourceNames` cannot narrow it. The code refuses to delete anything not named `kc-vol-<12 hex>` and labelled `kubeclaw.io/volume=true` with the matching volume id, and only ever reads an operator's claim; those guards are the only protection. Run tool Jobs in a namespace with no other PVCs where you can. In the least-privilege flow the cluster admin applies the component through `admin-bootstrap.sh`; `deploy/reference/deployer-rbac.yaml` only reads the Role by name and gets no PVC verbs.
+- **The RBAC and its accepted risk.** The component adds a namespaced Role `kubeclaw-coordinator-managed-volumes` (`persistentvolumeclaims` `create`, `get`, `list`, `delete`) and a RoleBinding to the coordinator ServiceAccount. It works as is with `deploy/components/single-namespace` (nothing cluster-scoped). **Accepted risk (PROJECT-STATE risk 369):** the Role can delete ANY PVC of the namespace, Postgres's included; PVC names are generated, so `resourceNames` cannot narrow it. The code refuses to delete anything not named `kc-vol-<12 hex>` and labelled `kubeclaw.io/volume=true` with the matching volume id, and only ever reads an operator's claim; those guards are the only protection. Run tool Jobs in a namespace with no other PVCs where you can. In the least-privilege flow the cluster admin applies the component through `admin-bootstrap.sh`; `deploy/reference/deployer/deployer-rbac.yaml` only reads the Role by name and gets no PVC verbs.
 - **Startup check.** The coordinator asks the API server (a `SelfSubjectAccessReview`, no extra RBAC) whether it may `create persistentvolumeclaims` and logs the answer at startup. A definitive answer is cached; after adding the component restart the coordinator.
 - **Storage class requirements.** Coordinator-created claims are `ReadWriteOnce` and use the class's `storage_class` or the cluster default. The storage class must have `reclaimPolicy: Delete`, otherwise a deleted PVC leaves its PV (and the user's data) behind (risk 370); the coordinator has no cluster-scoped rights to check this. A `WaitForFirstConsumer` class works (the claim binds when the first Job is scheduled). Deployment classes mount an operator claim that must offer `ReadOnlyMany` or `ReadWriteMany`.
 - **Erasure timing.** Erasing a conversation or user marks the volumes at once; a sweep every 60 s deletes the PVCs and drops the rows (`volumes_pending` in the erase response counts them). The same sweep deletes idle volumes (class `idle_days`), returns volumes whose lease lapsed to `ready` once no labelled pod remains, and deletes orphan `kc-vol-*` PVCs older than 10 minutes that no row, no class claim and no owner reference accounts for. With `KUBECLAW_VOLUMES` off the sweep still deletes erasing volumes and orphans when RBAC allows. A coordinator restart in the middle of a call delays reuse of its volume by the lease plus up to 60 s (risk 372).
+- **Classes.** `kubeclaw-admin volume put --file <class.json>` upserts a class (the file's own `name` is the one that is `PUT`), `kubeclaw-admin volume get <name>` prints one, `kubeclaw-admin volume list` prints every class as a JSON array and `kubeclaw-admin volume delete <name>` removes one; all need `admin:volumes` (`read` for `get` and `list`).
 - **Operating.** `kubeclaw-admin volume instances <class>` lists a class's volumes; `--erase <id>` or `--erase-all` marks them for deletion. A class cannot be deleted while a manifest names it or instances exist.
+- **After a restore.** `kubeclaw-admin volume orphans list` prints the post-restore hold and the orphan PVC candidates; `kubeclaw-admin volume orphans release --expected-orphans <n>` releases the hold once the list was reviewed (`n` must equal the number listed now). While the hold is on, the sweep deletes no orphan PVC and the gauge `kubeclaw_volume_orphan_sweep_held` is 1.
 - **Metrics.** `kubeclaw_volume_created_total{class}`, `kubeclaw_volume_deleted_total{class,reason}` (`idle`, `erased`, `operator`, `orphan`, and `other` for rows that never got a PVC: `unprovisioned`, `create_failed`; an orphan PVC has no known class and counts under `class="unknown"`), `kubeclaw_volume_busy_total{class}` (calls that gave up waiting), `kubeclaw_volume_delete_failures_total{class}` and the gauge `kubeclaw_volume_active`. The gauge is per process (whichever sweep ran last): with several replicas use the maximum across them. A lapsed volume whose pods persist for 10 sweeps in a row is logged once at warn level (`has had pods for many sweeps in a row`); there is no separate metric. A persistently growing `kubeclaw_volume_delete_failures_total` means a PVC the coordinator cannot delete; it stays counted against the quotas.
 - See PROJECT-STATE risks 369-374.
 
@@ -2263,6 +3650,15 @@ Spec `docs/specs/2026-11-26-v2-managed-volumes.md`; tool author guide section 14
 Two limits of the broker are decisions, not gaps. The broker dials IPv4 only: a destination whose every DNS answer is IPv6 is refused (audit reason `not_ipv4`), an IPv6 literal is refused as a malformed host, and a mixed answer uses its IPv4 half. Plain HTTP is not proxied: a tool gets only `HTTPS_PROXY`, so an `http://` URL from a tool is not proxied, is dropped by the NetworkPolicy, and hangs until its own connect timeout with no clear error. Dual-stack and an absolute-form `HTTP_PROXY` interface were weighed and not built (no scenario needs them; each is a separate design).
 
 Workaround for a tool that truly needs either: an egress profile (see "Operating egress profiles") bound to that tool image, on a cluster whose NetworkPolicy allows the destination (on dual-stack, the operator's policy governs IPv6). This is a weaker posture: the traffic bypasses the broker, so there is no per-connection audit.
+
+## Development and CI
+
+Every check CI runs is one command: `scripts/ci.sh <job>` (`scripts/ci.sh --list` names the jobs). The tests need a local
+Docker daemon (Postgres and Vault run as throwaway containers); the `docs` job needs `kubectl` on `PATH` for `kubectl kustomize`
+but no cluster. After editing anything under `docs/` run `scripts/ci.sh docs`; `docs/DOC-TESTS.md` explains what the doc tests
+check and how to update one. `.github/workflows/ci.yml` runs the same jobs on pushes to main and on pull requests, and
+`.github/workflows/e2e.yml` (manual) runs the smoke tier on one minikube cluster; neither has run on a hosted runner yet. The
+full e2e gate across four clusters is a local procedure (`e2e/gate-shards.sh`). A function-length ratchet (the `fn_length_ratchet` unit test of `test-coordinator-lib`, baseline `scripts/fn-length-baseline.txt`) fails any function over 200 lines that grew past its recorded length; `FN_BASELINE_UPDATE=1 cargo test -p kubeclaw-coordinator --lib fn_length_ratchet` rewrites the baseline shrink-only (a missing baseline is an error: restore it from git, or recreate it deliberately with `FN_BASELINE_UPDATE=bootstrap`), and growth is a hand edit of that file with a `# reason:` comment. The harness's default minikube profile and kubectl context is `kubeclaw-e2e` (override with `KUBECLAW_E2E_PROFILE`); shards 2..4 are `kubeclaw-e2e-2..4`.
 
 ## Running outside Kubernetes
 
@@ -2285,7 +3681,7 @@ What does **not** work without Kubernetes (`KUBECLAW_JOB_RUNNER=none`):
 Conversations, the admin API, users, roles, bindings, channel instances, schedules and the turn loop all work.
 
 ```bash
-# 1. Postgres (any 14+ instance; this one is disposable)
+# 1. Postgres (any 15 or newer instance; this one is disposable)
 docker run -d --name kc-pg -e POSTGRES_PASSWORD=dev -e POSTGRES_DB=kubeclaw -p 127.0.0.1:5432:5432 postgres:16
 export DATABASE_URL=postgres://postgres:dev@127.0.0.1:5432/kubeclaw
 # a fresh Postgres container restarts once during init: connecting too early fails with "Connection reset by peer"
@@ -2480,6 +3876,166 @@ Running Jobs keep the posture they were spawned with, and in-flight Jobs run to 
 - An `admin:tools` holder who registers the exact bound `{name, image}` pair can still change that tool's `credentials`, `resources`, `timeout_seconds` and `background.deadline_seconds`, so a profiled pod can be given more broker credentials. Bind only images whose behaviour is fully fixed by their arguments.
 - Long scans use the background Jobs (set `background.deadline_seconds` in the manifest, up to the operator cap). A tool that declares `background.reporting` can post progress notes and spill a large report; without it there is no progress channel: the user sees nothing until the task completes, the result is the completion follow-up capped by the 8 MiB log cap (`tool output too large` above that); foreground Job logs have their own cap (`KUBECLAW_TOOL_OUTPUT_MAX_BYTES`, default 8 MiB, see "Tool output defences"), and a deadline expiry yields no partial result. A `requires_approval` profile on a scheduled or task-result turn is auto-denied, so such a tool is not usable from a scheduled turn.
 
+## Operating quota buckets
+
+A quota bucket is a token bucket per subject and kind (see the per-feature sections for the kinds that matter to them). `kubeclaw-admin quota set` upserts
+one, and `list`, `get` and `delete` inspect and remove it. All need `admin:quota` (`read` for `list` and `get`, `admin` for `set` and `delete`); there is no
+escalation guard, because a bucket bounds consumption and grants nothing. The subject is exactly one of `--user <username>` or `--channel-instance <id>`:
+
+```bash
+kubeclaw-admin quota set --user <username> --kind llm_turn --capacity 20 --refill-per-second 0.05
+kubeclaw-admin quota list                                  # every bucket, as a JSON array
+kubeclaw-admin quota get --user <username> --kind llm_turn  # GET /admin/quota/user/<username>/llm_turn
+kubeclaw-admin quota get --channel-instance <id> --kind llm_turn
+kubeclaw-admin quota delete --user <username> --kind llm_turn
+```
+
+`--kind` is one of `llm_turn`, `tool_invocation`, `schedule_create`, `schedule_fire`, `llm_call`, `embedding_call`, `task_create`, `attachment_fetch` or
+`agent_run`. A new bucket starts full; an update that lowers `--capacity` clamps the current tokens down to it. **Deleting a bucket is not symmetric:** for a named
+user the kind becomes **unrestricted** again (a missing bucket is opt-in), but for `--user anonymous` it becomes **denied** again unless a `--channel-instance` bucket for that kind also exists: the anonymous principal is
+denied only when neither its own bucket nor the channel-instance bucket exists (a channel-instance bucket alone also admits anonymous senders).
+
+## Usage accounting and budgets
+
+KubeClaw records the tokens (and, with prices, the cost) of every model call made by the coordinator or through the workload gateway, reports them, and can refuse model calls once a **usage budget** is used up. This is separate from quota buckets
+(below). Design: `docs/specs/2026-12-01-v2-usage-budgets.md`; the routes are in `ADMIN-API.md` "Usage and budgets". Everything here needs the grant `admin:usage` (`read` for reports and listing,
+`admin` for changing budgets); there is no escalation guard, because a budget bounds consumption and grants nothing.
+
+### What is recorded, and when
+
+The coordinator records one row per model call, **at the end of the call**, from the usage block the provider returned: uncached input tokens, cache-creation tokens, cache-read tokens and output tokens,
+with the model id sent upstream, the principal, the channel instance (when the call has one), the conversation, turn or subagent run, and where it came from (`source`):
+
+- `turn`: the model calls of an ordinary turn, including the later iterations after tool calls and the turn's reply summary for channel output;
+- `agent`: the model calls of a subagent run (the profile's `model`, or the coordinator model);
+- `compaction`: the summarising call that compacts a long conversation;
+- `gateway`: calls made through the workload gateway by a capability or tool (messages, chat completions, embeddings), with `via` naming the calling capability.
+
+A call that ends without a usage block (an upstream error, a stream the client dropped before the final usage event) leaves **no row**; it is counted in `kubeclaw_llm_usage_unmeasured_total{source}` only,
+so its cost is invisible. A failed ledger write is logged and counted (`kubeclaw_usage_write_failures_total`) and the call carries on, so accounting can undercount but never fails a call. Each call writes the per-call ledger row and adds to a daily rollup in
+one transaction. The ledger holds the individual calls (`kubeclaw-admin usage calls`); the rollup is per UTC day, principal, channel, model and source and feeds `kubeclaw-admin usage report` and every budget check.
+
+### Prices
+
+Cost is computed at write time from `KUBECLAW_MODEL_PRICES` (USD per million tokens, keyed by model id; see the environment reference) and stored with the row. Example, in the coordinator's environment:
+
+```
+KUBECLAW_MODEL_PRICES="claude-sonnet-4-5=3,15,3.75,0.30;claude-haiku-4-5=1,5,1.25,0.10;embed-small=0.02,0,0,0"
+```
+
+The four numbers are the input, output, cache-write and cache-read prices. A model with no entry is **unpriced**: its calls are recorded with no cost and counted as `unpriced_calls`. A malformed value aborts startup, naming the entry. Prices apply
+to calls recorded after the change; stored costs are never recalculated. Token budgets and token reports need no prices.
+
+### Token and cost metrics
+
+A budget counts either `tokens` or `cost_usd`.
+
+- `tokens` is **uncached input + cache-creation + output** tokens. Cache reads are **excluded** from token budgets (they are cheap and large); reports show `cache_read_tokens` separately.
+- `cost_usd` is the summed priced cost. Unpriced calls add 0 and are shown beside the spend as `unpriced_calls`.
+
+### Budgets: subjects, periods and which apply
+
+A budget is `(subject, metric, period, limit)` with one subject: a **user** (a username), a **group** (a name) or a **channel instance** (an id). `period` is `day` or `month` in **UTC**; the period containing now is
+current, and the budget shows `resets_at` (the next UTC midnight, or the first of the next UTC month). There is one budget per (subject, metric, period); `set` again updates its limit.
+
+Before a model call, every budget that applies must have room (`spent < limit`); the first exhausted one refuses the call. Which budgets apply to a call:
+
+- the **user** budgets of the calling principal; the anonymous principal is a user row named `anonymous` (budget it with `--user anonymous`; it is in no group), and a capability's service principal is the user `svc:<capability>` (in no group);
+- the budgets of every **group** the principal currently belongs to; a group's spend is the summed spend of its **current members** in the period, so adding or removing a member moves that member's period history in or out;
+- **channel instance** budgets only when the call has a channel instance (a turn, a subagent run, or a gateway call whose delegation carries one); a call without one is subject to user and group budgets only.
+
+A user's spend counts in every group the user is in, so `usage report --group-by group` rows overlap. Erasing a user (`user erase`) deletes that user's ledger and rollup rows and user budgets, so group totals shrink accordingly; deleting a group or channel instance deletes its budgets.
+A channel instance that is deleted and created again under the **same id** inherits the old period's spend (the rollup keeps no link to the instance row) until retention removes it.
+
+### Enforcement
+
+The check runs **before** each model call, reading the rollup with one query (no cache, so a changed budget applies from the next call):
+
+- every model call of a turn, including the second and later calls of one turn (a turn that exhausts its budget ends at the next check, its terminal message being the refusal text); a turn refused before its first call is refused like a quota refusal, before its message is stored;
+- every model call of a subagent run (the run ends `failed` with the refusal text as its reason); its final report call is checked too, and a refusal there skips the call and keeps the run's own outcome and last text;
+- every gateway call: messages, chat and embeddings, buffered and streamed.
+
+**Compaction is never refused** (a refusal would leave a conversation unable to shrink), and the turn's reply summary for channel output is never refused (the answer already exists); both are recorded. Refusal texts:
+
+- turn: `usage budget reached (<subject>, <period>); resets at <RFC 3339 UTC>`, where `<subject>` is `user <username>`, `group <name>` or `channel <id>`, for example `usage budget reached (group eng, month); resets at 2027-01-01T00:00:00Z`;
+- gateway: HTTP 429, error type `rate_limit_error`, message `usage_budget_exceeded: usage budget reached (<subject>, <period>); resets at <RFC 3339 UTC>`, and a `Retry-After` header with the whole seconds to the reset (at least 1).
+
+Limits to plan around:
+
+- **Overshoot.** There are no reservations: a budget can be exceeded by at most one model call per concurrent in-flight model call (turns, subagent runs and gateway requests running at the same moment).
+- **Fail open.** If the budget read itself fails, the call goes ahead (turns and gateway alike), with a log line and `kubeclaw_budget_check_failures_total`; a database outage cannot turn into refused calls here.
+- **Invisible spend.** Calls without a usage block are not recorded, and an unpriced model's cost is not counted by a cost budget. Transcription and speech spend is not in the ledger either: see the "Voice and audio" chapter (risk 469). A tool or capability that
+  declares the coordinator's own model credential (the `anthropic` catalog entry, or the upstream entry of a configured gateway embeddings or chat
+  operation) can call that provider through the broker with the operator's key: those calls are not in the ledger and no budget refuses them. Registering such a
+  tool, capability or sandbox returns a `warnings` entry (`credential anthropic is the coordinator's model credential: calls made through it bypass usage accounting and
+  budgets; use uses.llm and the workload gateway instead`) and logs an INFO line; it is never refused (risk 441). A capability's own provider entries and users' own
+  credentials are outside the ledger too. A turn compaction that is cancelled or past its deadline mid-stream now records what was measured, or counts as unmeasured.
+- **No per-member default.** A group budget is one total shared by the group's current members (one heavy user can exhaust it for the rest); there is no "each member gets N" budget, so a per-user limit is set on each user.
+- **Streamed chat usage.** The gateway sets `stream_options.include_usage` itself on a streamed `/v1/chat/completions` call and hides the usage chunk from callers that did not ask for it; an upstream that rejects `stream_options` answers those calls 400, and a client that disconnects before the final usage event is under-recorded.
+- **No self-service.** A user cannot read their own spend yet; the refusal text names the subject and when it resets.
+
+### Unpriced models
+
+A cost budget counts only priced calls, so it is only meaningful when every model the deployment can call has a price. Three layers keep that visible:
+
+- `PUT /admin/usage/budgets` (`usage budget set --metric cost-usd`) is refused with `422 unpriced_models` while any model in this set has no price: `KUBECLAW_MODEL`, the `model` of every stored agent profile and every model on the gateway's messages, chat and embeddings allow-lists. The message lists them: `cost budgets need a price for every model the deployment can call; no price for: <m1>, <m2>`. The check is a point in time;
+- when a cost budget exists, the coordinator logs a WARN at startup listing the unpriced models, and a WARN when an agent profile is created or updated with an unpriced model (the profile is not refused);
+- `unpriced_calls` is shown beside every budget's `spent` and in every report row.
+
+### Retention and the calls window
+
+The ledger (`llm_usage`) is kept `KUBECLAW_RETENTION_USAGE_DAYS` days (default 90) and the rollup (`llm_usage_daily`) `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` days (default 400, at least 32 so a month budget is never cut; `0` keeps either forever); see "Retention".
+`usage calls` can therefore only look back as far as the ledger window, while `usage report` reaches back as far as the rollup (a report spans at most 400 days). Raising the ledger retention grows the database by roughly one row per model call.
+
+### Quotas versus usage budgets
+
+A quota bucket (`kubeclaw-admin quota set`, "Operating quota buckets") limits the **rate of calls** with a refilling token bucket and knows nothing of tokens or cost. A usage budget limits the **tokens or cost** used in a
+calendar period and does not refill within it. They are independent and both apply. Order at the gateway: the `llm_call` (or `embedding_call`) quota is charged at admission, then the usage budget is checked, so **a gateway call refused
+for a usage budget still costs one `llm_call` quota unit**.
+
+### Operating budgets
+
+```bash
+# who spent what this month (default: the current UTC month, by user); add --json for the server's JSON
+kubeclaw-admin usage report
+kubeclaw-admin usage report --from 2026-12-01 --to 2026-12-07 --group-by model
+kubeclaw-admin usage report --group-by group --source gateway
+kubeclaw-admin usage report --group-by day --user alice
+
+# individual calls, newest first (the ledger window; at most 100 rows unless the global --limit says otherwise)
+kubeclaw-admin usage calls --user alice --source turn --limit 20
+kubeclaw-admin usage calls --channel-instance <id> --from 2026-12-01T00:00:00Z --to 2026-12-02T00:00:00Z
+
+# budgets: --user, --group or --channel-instance; --metric tokens|cost-usd; --period day|month
+kubeclaw-admin usage budget set --user alice --metric tokens --period day --max 200000
+kubeclaw-admin usage budget set --group eng --metric cost-usd --period month --max 250.00
+kubeclaw-admin usage budget set --user anonymous --metric tokens --period day --max 50000
+kubeclaw-admin usage budget list                       # every budget with spent, unpriced calls and reset time
+kubeclaw-admin usage budget show --group eng --metric cost-usd --period month
+kubeclaw-admin usage budget remove --user alice --metric tokens --period day
+```
+
+`--max` is the budget's ceiling (the global `--limit` is the row cap of list commands, so the budget's limit has its own name here): a positive integer for `tokens` and a USD decimal with at most 6 fraction digits for `cost-usd`.
+`list`, `show` and `report` print tables by default and the server's JSON with `--json`. A new, lowered or removed budget applies from the next model call; removing a budget keeps the recorded usage. Budget changes are logged by the coordinator (an `admin usage budget set` or `removed` line naming the admin), not written to the audit log, the same as quota changes; keep the coordinator logs if you need to answer who changed a budget.
+
+### Upgrading to data governance (migration 0094)
+
+Migration `0094` adds `channel_instance.conversation_retention_days`, `conversation.retention_hold`, the table `self_erase_request` and the table `kubeclaw_restore`; it is fast and the first start is not slower. Migration `0095` adds the partial index `message_user_sender_idx` on `message (native_identity)` for user rows (it speeds up the user erase's search for direct conversations); it is a plain `CREATE INDEX`, so on a very large `message` table the first start takes as long as the index build and writes to `message` wait for it. **Nothing changes unless you opt in, with one exception: every restore now needs an operator step.** `restore.sh` writes a marker row and the coordinator's orphan-PVC sweep stays held after a restore until `kubeclaw-admin volume orphans release --expected-orphans <n>` (see "Restore", step 4; set an alert on `kubeclaw_volume_orphan_sweep_held`). A restore by other means writes no marker, so insert one by hand if you want the hold. New variables, both off by default: `KUBECLAW_RETENTION_CONVERSATION_DAYS` (`0`, keep every conversation; preview with `kubeclaw-admin retention conversations` before setting it; "Retention") and `KUBECLAW_SELF_ERASE` (`false`; read "Erasing a person", the adapter_attested caveat, before setting it). New commands: `kubeclaw-admin conversation hold|unhold`, `retention conversations`, `audit export`, `volume orphans list|release`; new metrics `kubeclaw_retention_deleted_total{class="conversation"}`, `kubeclaw_self_erase_total{outcome}` and `kubeclaw_volume_orphan_sweep_held`. A rollback to a coordinator older than `0094` needs the restore of a pre-upgrade dump like every migration ("Upgrading", step 8). Residual limits: PROJECT-STATE risks 421-428.
+
+### Upgrading to turn resume (migration 0093)
+
+Migration `0093` adds two columns to `turn` (`resume`, a JSON record of ids and flags with no message text, and `resume_count`, default 0); the first start after the upgrade is not slower. **Behaviour change:** a turn that is running when the coordinator restarts (this upgrade's own restart included) used to end `coordinator_restarted`; it is now continued under its own turn id, so channel adapters see a second Start for that turn id followed by the reply (channel adapter guide, section 10), and a resumed model may repeat a side effect of a tool. If your tools are not idempotent, set `KUBECLAW_TURN_MAX_RESUMES=0` before upgrading to keep the old behaviour. Rows written before the upgrade carry no resume record, so turns that were running during the upgrade itself end `interrupted` as before. New variables: `KUBECLAW_TURN_MAX_RESUMES` and `KUBECLAW_TURN_RESUME_MAX_AGE_SECS`; new metric `kubeclaw_turn_resumes_total{kind,outcome}`. A rollback to a version before `0093` is a restore, like any migration rollback (see "Upgrading", step 8).
+
+### Upgrading to usage accounting (migration 0092)
+
+Migration `0092` creates three new, empty tables (`llm_usage`, `llm_usage_daily`, `usage_budget`) and their indexes; it does not touch existing tables, so the first start after the upgrade is not slower. Behaviour after the upgrade:
+
+- recording starts at the upgrade; there is no history before it, so a new budget starts counting from zero;
+- with `KUBECLAW_MODEL_PRICES` unset every call is unpriced (tokens are recorded, cost is not), and cost budgets cannot be set until every model the deployment can call has a price;
+- nothing is refused until you create a budget; quotas are unchanged;
+- retention starts pruning the two new classes by their defaults (90 and 400 days); set `KUBECLAW_RETENTION_USAGE_DAYS=0` and `KUBECLAW_RETENTION_USAGE_DAILY_DAYS=0` to keep everything. The new metrics are in "Metrics".
+- a rollback to a version before `0092` is a restore, like any migration rollback (see "Upgrading", step 8).
+
 ## Operating schedules (migration 0027)
 
 A schedule is a deferred or recurring turn in one conversation, created by the
@@ -2526,8 +4082,8 @@ kubeclaw-admin schedule cancel <schedule-id>   # the `id` field of `list` output
 - Cancelling refunds no quota. `schedule_create` and `schedule_fire` are
   per-principal (and per-channel) rate-limit quota buckets (token buckets);
   `schedule_create` is not an active-schedule count, so there is no slot to
-  return. Manage the buckets with `kubeclaw-admin quota set|list|delete` (see
-  PROJECT-STATE, "quota administration").
+  return. Manage the buckets with `kubeclaw-admin quota set`, `quota list` and `quota delete` (see
+  "Operating quota buckets").
 - The model's tools are `kubeclaw/list_schedules` and `kubeclaw/cancel_schedule`.
   What the model sees: at most 50 schedules of its own conversation (live
   first, then cancelled; `truncated: true` if more), payloads clipped to 500
@@ -2548,7 +4104,8 @@ is busy is queued (up to 8, at most 4 per sender, then `conversation_busy` for t
 turn that runs longer than the deadline is stopped. There is no migration. Spec:
 `docs/specs/2026-10-05-v2-turn-control.md`.
 
-- **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`). The
+- **Run exactly one coordinator replica** (`deploy/base/coordinator.yaml` keeps `replicas: 1`; a Postgres singleton lock now makes a second
+  coordinator wait instead of run, see "High availability and restarts"). The
   ordering, the queue, the cancel registry and the per-turn pending-attachment registry are in memory; a second replica would run its own, so two
   turns of one conversation could run at once and a cancel would only reach the replica that holds the turn.
   Do not scale the coordinator Deployment. The Deployment also uses `strategy: Recreate` (not the default
@@ -2577,6 +4134,7 @@ turn that runs longer than the deadline is stopped. There is no migration. Spec:
 
 ```bash
 kubeclaw-admin turn list                  # running and queued turns, oldest first
+kubeclaw-admin turn get <turn-id>         # one turn (GET /admin/turns/:turn_id)
 kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
 ```
 
@@ -2607,17 +4165,98 @@ kubeclaw-admin turn cancel <turn-id>      # the `turn_id` field of `list`
   line per episode, nothing consumed) and fires once the conversation is free, at most once per occurrence.
   A cron schedule deferred across several occurrences fires once, not once per missed occurrence.
   Cancelling a running scheduled turn does not cancel the schedule (use `kubeclaw-admin schedule cancel`).
-- A queued message is lost from memory if the coordinator restarts; the adapter's replay of unacknowledged
-  messages runs it. Adapters without replay lose it (risk 174).
+- **Durable turns.** Every turn has a row in the `turn` table (migration `0091_turn.sql`) from the moment it is admitted, so a
+  queued message survives a coordinator crash and normally a restart, and a running turn is continued after one (see "After a restart" below and
+  "High availability and restarts"; risks 169 and 411-420). The queue itself (slots, ordering, caps) is still per process.
 - A queued message ends `session_revoked` (no quota, no hooks) if the channel credential that sent it is
   rotated or deleted before it gets its turn; a plain disconnect does not (it still runs, and its reply
   is buffered for redelivery). Rotating a credential therefore discards that session's waiting messages
   (risk 181).
-- **Shutdown and restarts.** On shutdown (a restart or upgrade) new messages are refused with `turn_error`
-  and queued ones end `turn_error`; a RUNNING turn, including a detached scheduled one, is cut when the
-  process exits with no `OutboundEnd`. Adapters replay what they never saw an End for. During the short
-  gRPC grace period (5 s) an incoming message is already refused with `turn_error`.
+- **After a restart.** On graceful shutdown (a restart or upgrade) new messages are refused with `turn_error`; a queued inbound
+  message is normally LEFT `queued` for the next process (no End, its dedupe key kept; see "A queued message survives a crash" below), and any other
+  queued one ends `turn_error` (its dedupe key is released, so the adapter's replay runs it); a RUNNING turn, including a
+  detached scheduled one, is cut when the process exits, but its row is left `running` (its lease released) so the next process can
+  resume it. During the short gRPC grace period (5 s) an incoming message is already refused with `turn_error`. The next process
+  settles EVERY unfinished `turn` row owned by another instance BEFORE its gRPC listener serves, whether or not its lease has lapsed
+  (a single coordinator replica means any other owner is dead; after a crash there is no 60 s lease to wait out), and the 30 s
+  `turn_recovery` loop settles rows whose lease lapsed later. The scheduler and the task loops start only after that first phase
+  (capped at 30 s). The first pass claims the rows in transactions: a claim that fails (a database still warming up after a restart) is retried
+  up to 3 times, after 1 s, 2 s and 4 s, before the pass gives up, and a failed read of a row's facts leaves that row as it is for the retry. A row
+  that still cannot be settled (a database error on that row alone) is logged by id and the 30 s loop settles it, which ENDS it `interrupted` (that loop
+  never resumes), without holding up the others:
+  - **A queued message survives a crash, and normally a restart.** A `queued` inbound row younger than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default
+    900 s) is run again under its ORIGINAL turn id, through the same credential, re-link and group checks as a message
+    leaving the queue (a rotated credential still ends it `session_revoked`). An older row ends `expired` with a
+    `coordinator_restarted` End and its dedupe key kept; the sender sends it again. `0` never resumes. On a graceful SIGTERM the queued
+    inbound message is left for the successor only when `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` is above 120 s and the message's age is at
+    most that maximum minus 120 s (the margin covers the successor's start); otherwise (maximum `0` or at most 120 s, a message that is too
+    old, an unreadable row) it ends `turn_error` as before and the adapter's replay runs it. A successor that starts more than about 120 s after
+    SIGTERM (a slow image pull, a long lock wait) finds the row past the maximum and ends it `expired` with the coded End, and the user resends:
+    "normally survives a rollout", never "always". Non-inbound queued waiters (scheduled turns, follow-ups) are unchanged: their owners recover them.
+  - **A turn that was running is continued.** Only at startup. A `running` row of any kind (inbound, scheduled, task follow-up,
+    task-group follow-up) whose input was committed is taken over (`resume_count` plus one) and its model loop continues from the
+    stored transcript under the SAME turn id: the Start is sent again, the dangling tool calls are closed with the "may or may not have
+    completed" text (or the approval text) of "High availability and restarts", and the loop makes its next model call; if the reply
+    had already been stored but its End not sent, no model call is made and the End is sent. The user message is not stored again, no
+    `llm_turn` quota is charged again, tools are not re-run, and model calls are recorded and budget-checked as normal. The bounds, the
+    refusals and the losses are listed under "High availability and restarts"; the row ends as usual (`completed` and so on). A turn
+    that crashes again resumes again, up to `KUBECLAW_TURN_MAX_RESUMES`.
+  - **A panic in a resumed turn** ends its row `failed` and sends the channel the generic `turn_error` End ("internal error"), as a panic in a live turn
+    does; a scheduled firing's pending delivery is cleared.
+  - **A turn whose reply was already sent is not reported as cut.** A `running` row whose End had already been handed to the End path (or stored for an
+    `acks` instance) that recovery does not resume ends `completed` and no `coordinator_restarted` End follows the reply.
+  - **A turn that is not continued is reported.** Its row ends `interrupted`, its unanswered tool calls and pending
+    approvals are closed, and its channel receives an End with the error code `coordinator_restarted` ("it may have partly
+    completed; send it again if needed"). An `acks` instance has the End stored and resent when an adapter attaches. Any
+    other instance has it buffered in memory and sent when an adapter next attaches; a SECOND restart before that loses the
+    End (best-effort delivery, as for every non-acks End). A turn with no conversation row yet drops the End when no session
+    is live. The periodic 30 s pass never resumes: a `running` row it finds lapsed ends `interrupted`.
+  - **The drain-window End.** A turn that completes while a non-`acks` coordinator is draining has its End only buffered in memory, which
+    the exit would lose. In that case (the instance is not `acks`, the End was only buffered, `KUBECLAW_TURN_MAX_RESUMES` allows a resume and its count is
+    not used up, and the row is within `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` minus 120 s) the row is left `running` with its reply stored, and the
+    next process sends the stored reply's End once, as for any resumed turn whose reply was already stored. Otherwise the row ends `completed` as before
+    and the End is lost with the process. Limits: an adapter that attached in the last instant may have received the End live as well (a possible duplicate
+    End, risk 415); if the successor refuses the resume for another reason (a revoked credential, a gate) the turn ends `interrupted` with a coded End
+    although its reply was produced (the reply stays in the history, risk 444); and the recovered End is itself buffered in memory, so a second restart
+    before an adapter attaches loses it (risk 444).
+  - **Scheduled firings and task follow-ups.** A scheduled turn is resumed like any other (its `pending_delivery` is cleared after
+    its End as for a recovered End); a firing that crashed before its prompt was stored is run again from scratch with the
+    schedule's current prompt, and the occurrence is not lost. A task follow-up whose results had not been injected yet is not
+    resumed: the delivery loop redelivers the result by its own lease as a NEW follow-up turn with a new turn id.
+  - **A graceful restart releases the leases.** `serve` ends by setting the lease of this process's unfinished rows to now,
+    so the next process settles them at once. After a CRASH (a node loss, a force delete, an OOM kill) the rows are claimed at
+    startup regardless of the old lease; only a row that the 30 s loop finds lapsed (one the startup pass did not see) waits for the
+    60 s lease and the next pass.
+  - **Replays.** A message whose dedupe key is recorded is answered `duplicate_delivery`: its turn is durable and either runs
+    (recovered) or has ended with an End. An adapter may therefore see an End, or a Start and End, for a turn id it never bound
+    in this session (channel adapter guide, section 10).
+  - **Ordering.** Recovery at startup precedes new messages of the same conversation. A row recovered later by the loop (its
+    owner was a different, dead process) has no ordering guarantee against live messages.
+  - **Watch.** `kubeclaw_turns_recovered_total{outcome}` (the outcome counts are not exclusive: a `released` row was `resumed` first, so it counts under both), `kubeclaw_turn_resumes_total{kind,outcome}` and `kubeclaw_turn_rows_unfinished` (monitoring section); the loops
+    `turn_lease` and `turn_recovery`. Ended rows are deleted after `KUBECLAW_RETENTION_TURN_DAYS`.
+  - **Still ONE coordinator replica, now enforced.** Durable turns make the queue survive a restart; they do not make a second replica
+    safe: the slots and the queue order (`TurnControl`), live-turn state, approvals, admin sessions and the activity buffers
+    are per process, and recovery assumes that a foreign row belongs to a dead process (risk 169). The singleton lock ("High availability and restarts")
+    makes that assumption true by keeping a second process from starting; it is taken before migrations and before any startup recovery. Turn resume does not change this.
 - Existing installs need no change: adapters that never send `control` behave as before.
+
+## Operating approvals (operator view)
+
+A tool call that needs approval (`requires_approval`, `approval_tools`, a guard `ask`, a sandbox call) is decided by the **user** whose turn raised it, through
+`/approve` in the channel or the `/v1/approvals` API (`docs/ADMIN-API.md`, "User approvals"). An operator with `admin:approvals` sees every user's approvals
+and may refuse a pending one, but can never approve one:
+
+```bash
+kubeclaw-admin approval list [--user <username>] [--state <state>]   # newest first; state is pending|approved|denied|expired|cancelled
+kubeclaw-admin approval get <approval-id>                           # one approval (GET /admin/approvals/:id)
+kubeclaw-admin approval deny <approval-id>                          # POST /admin/approvals/:id/deny
+```
+
+`list` and `get` need `read` on `admin:approvals` and print JSON (a list is an array); the call's arguments are never shown. An unknown `--user` is `not found`.
+`deny` needs `admin`: the model is told that an operator declined the call; it prints the recorded approval object as JSON. It answers 404 for an unknown id,
+202 with the approval still shown as pending when the waiting turn has not acknowledged the decision within the acknowledgement wait (read it again with `get`), and 409 `not_pending` when the
+approval was already decided, expired or cancelled,
+and it also works on a parked request of a background subagent run and on one owned by the anonymous principal (which the user routes never show).
 
 ## Operating background tasks (G5b)
 
@@ -2713,8 +4352,8 @@ kubeclaw-admin task cancel <task-id>   # idempotent
   capability was deleted, or whose manifest no longer declares `uses.tasks`, is cancelled by the coordinator within one tick (5 s) and the capability is notified.
 - **Deleting a conversation or a channel instance cancels its running tasks** (a database trigger). The task rows
   stay (their `external_id` must stay unique for ever); `result_content` is dropped once a result is delivered.
-  There is no retention job: rows of undeliverable or refused results keep their raw result (up to 16 MiB each)
-  until the user is deleted (risk 185).
+  Rows of undeliverable or refused results keep their raw result (up to 16 MiB each) until the user is deleted (risk 185),
+  unless `KUBECLAW_RETENTION_TASK_RESULT_DAYS` is set: the retention loop then clears `result_content` after that many days, sets `result_pruned_at` and keeps the row and its preview (see "Retention").
   An adapter can now erase a conversation (`DeleteConversation`, #50): that cancels its running tasks and scrubs the
   `description`, `result_preview`, `result_content` and `progress_note` of its tasks (the rows remain; risk 185 still holds for the shells).
 - **Run one coordinator replica** (as for turn control): the delivery worker and the conversation slots are in
@@ -2766,7 +4405,7 @@ A capability hook (`kubeclaw.on_tool_result`, `kubeclaw.on_turn_post`, `kubeclaw
 Every attachment the model sees carries a handle (`att_` + the first 12 hex characters of the file's sha256), and tools can fetch an earlier attachment by it. Design: `docs/specs/2026-10-28-v2-attachment-handles.md`. Author-facing description: the capability author guide, section 5e.
 
 - **Migration.** migration `0057_quota_kind_attachment_fetch.sql` only widens the quota-kind CHECK constraint (no table, column or data change). Handles are derived from stored blobs, so there is no backfill.
-- **Grants.** The model-facing built-ins are `kubeclaw/read_attachment {handle}` and `kubeclaw/list_attachments {}`. A principal sees them only with `invoke` on `tool:kubeclaw/read_attachment` and `tool:kubeclaw/list_attachments`. No grant is seeded (as for `read_message`); grant them to the roles that should have them.
+- **Grants.** The model-facing built-ins are `kubeclaw/read_attachment {handle}` and `kubeclaw/list_attachments {}`. A principal sees them only with `invoke` on `tool:kubeclaw/read_attachment` and `tool:kubeclaw/list_attachments`. No grant is seeded (as for `read_message`); grant them to the roles that should have them. The speech tool `kubeclaw/speak` has its own grant, `invoke tool:kubeclaw/speak` ("Voice and audio").
 - **Manifest flag.** `uses.attachments: true` on a tool or capability manifest lets it call `GET /v1/attachments/:handle` on the workload gateway. Existing registrations read as false. It needs a turn- or task-mode delegation: a service-mode token is refused with `no_conversation`. A tool Job with the flag gets `KUBECLAW_DELEGATION_TOKEN` and `KUBECLAW_GATEWAY_URL`; the latter is the `ANTHROPIC_BASE_URL` of the `kubeclaw-gateway` catalog entry (step 1 of the LLM gateway setup above, ~line 1696), so the Job cannot start without that entry.
 - **Quota.** Gateway fetches are charged to quota kind `attachment_fetch`: `kubeclaw-admin quota set --user <name> --kind attachment_fetch` with `--capacity N --refill-per-second S`. Because no bucket is seeded, a named principal is unrestricted until one is set, and the anonymous principal is refused unless a bucket exists. Service principals get no default. A refusal is `429 quota_exceeded` with `Retry-After`.
 - **Audit.** Each fetch writes an `authz_audit` row: resource `attachment:<channel_instance>:<conversation_ref>:<handle>`, verb `read`, via `capability:<n>` or `tool:<n>`, reason `message_id=` followed by the sending message's id on allow and the refusal code on deny. Query with `kubeclaw-admin audit authz --resource attachment:<channel_instance>:<conversation_ref>:<handle>`. The row is written before the bytes are returned; if the write fails the fetch fails with a 500 and serves nothing.
@@ -2795,6 +4434,64 @@ An `on_attachment` hook can have the text it derives from an attachment (a PDF e
 - **Size.** At most 24000 characters are kept per attachment, over all capabilities' parts together, with the marker `\n[… N chars not retained …]` when cut. There is no per-message or per-conversation total beyond that and the attachment count.
 - **Reads.** `read_attachment` returns `{status: "retained_text", original, retained_by, text}` where the file itself cannot be read (above 5 MiB, or a type the model cannot read) or when the model passes `text: true`. A plain bytes read whose capability-manifest lookup fails only loses the label suffix and still succeeds; a text read (above 5 MiB, unreadable, or `text: true`) fails with an error when the manifests cannot be loaded. It takes one of the four reads per turn, and the fifth read of any kind is `attachment_too_large_for_this_turn`: the string speaks of size, but it also covers a fifth text read.
 - **Rollout.** Set `retain` only after every coordinator replica runs this release: an older coordinator refuses the unknown `hook_config` member at the admin PUT (the schema allows no additional properties), and if one is already stored it ignores the member with a warning when reading.
+
+## Voice and audio
+
+Voice notes in, spoken replies out. Design: `docs/specs/2026-12-03-v2-voice.md`. With none of the six variables below set, nothing changes: no built-in is registered and no metric series appears.
+
+- **What works without configuration.** An adapter may attach `audio/*` files (a Signal voice note is `audio/aac`). The coordinator accepts them and hands them to a capability that registers `kubeclaw/on_attachment` for audio, such as the out-of-tree `kubeclaw-capability-transcription`; a capability that answers text covers the item and wins over everything below. With no capability covering an audio item, the turn fails with `audio attachments need a transcription capability; none is enabled`.
+- **The built-in speech-to-text fallback.** Set `KUBECLAW_STT_UPSTREAM` to a broker catalog entry id and an audio item no capability covered is transcribed by the coordinator instead of failing the turn (`KUBECLAW_STT_MODEL` is the `model` form field, default `whisper-1`). The request is `POST <broker>/<entry>/v1/audio/transcriptions`, multipart, like the OpenAI API, and the key is stamped by the broker. The text enters the prompt as a user message, one line per item: `[Voice note k/N (<mime>)]: <text>`; a blank result is `[no speech recognised]`, and a transcript longer than 24000 characters is cut with `[transcript truncated]` appended. The upload file name comes from the container magic first (`ftyp` m4a, `OggS` ogg, `RIFF`..`WAVE` wav, `ID3` or an MPEG frame sync mp3, `fLaC` flac, EBML webm), then from the MIME, and only from the extensions OpenAI accepts (never `.aac`); a Signal voice note (`audio/aac` in an MP4 container) therefore goes up as `.m4a`. A note in a format that matches neither (for example bare ADTS AAC) is not sent and the line reads `[Voice note k/N (<mime>)]: [unsupported audio format]` (risk 472).
+- **Coverage is per attachment.** A capability that answers text for an item covers that item only, and the others are transcribed. (A capability that received several audio items and answered one non-blank text covers all of them, risk 473.) At most 4 uncovered audio items per turn are transcribed; the fifth fails the turn before any request. Only inline audio (up to 5 MiB) is sent; large audio (see "Large attachments") is never given to the fallback and keeps the capability-missing error, so it needs a `by_handle` capability. Whether the upstream decodes a supported container is its business (risk 472). A failing upstream ends the turn with the fixed text `audio transcription failed` (no user message is stored; the upstream's answer is logged by the coordinator and never shown).
+- **The transcript is retained, and that is a privacy decision.** The text is stored as the attachment's retained text (by `kubeclaw/stt`), so a later turn can read it with `kubeclaw/read_attachment` and `text: true` (see "Retained attachment text"). Later turns do not need that grant to know what was said: when earlier messages are loaded for the model (and for compaction), each voice note with a stored `kubeclaw/stt` transcript is followed by the text `[Voice note k/N transcript]: <text>`, so a voice-only conversation keeps the user's side of the history. The message being answered carries the injected line instead, never both. A note that produced no text reads `[Voice note k/N: no speech recognised]` or `[Voice note k/N: unsupported audio format]` there instead (those fixed texts stay stored, so an old unsupported note is not re-transcribed if a later release accepts more formats). If a capability also retains text for the same note and both together exceed the 24000-character retained cap, the transcript part can be cut or dropped from history (risk 479). It is stored for every fallback transcript, with no per-capability opt-in and no switch short of unsetting `KUBECLAW_STT_UPSTREAM`, and it is erased with the conversation, `user erase` and message retraction (risk 470). The raw voice note leaves the cluster for the configured host (risk 475).
+- **Resume reuse.** A resumed turn reuses the stored transcript and makes no second request. When the first run died before the user message was written there is nothing stored and the audio is transcribed again, possibly to different text (risk 471); an identical file sent earlier in the same conversation shares its stored transcript.
+- **Who can spend, and what the model sees.** Transcription needs no grant (only `kubeclaw/speak` does), and the `llm_turn` quota is the only rate limit on STT spend (risk 479); set it for principals you do not trust with spend. `on_turn_pre` hooks see only the typed text of a voice message, never the transcript, and in a group conversation the transcript line names no speaker (risk 479).
+- **Speech output: `kubeclaw/speak`.** Set `KUBECLAW_TTS_UPSTREAM` (a catalog entry id) to register the built-in; `KUBECLAW_TTS_MODEL` (default `tts-1`) and `KUBECLAW_TTS_VOICE` (default `alloy`) choose the model and the one fixed voice. The request is `POST <broker>/<entry>/v1/audio/speech` with `response_format` `mp3`, so the output is `audio/mpeg` only and an adapter that wants Opus or WAV must convert. The model calls `kubeclaw/speak {text}` and the file is attached to its reply. The tool is offered only to a principal granted `invoke tool:kubeclaw/speak` (never seeded; grant it to the role and the channel ceiling), never to a subagent run. `text` is at most 4096 characters. One synthesis, retries included, is cut after 90 seconds (`speech synthesis failed`). A restart between the call and the end of the turn loses the synthesized file while the stored tool row still says it was produced (risk 480). Every refusal happens before the upstream is called, so it spends nothing: a blank or too long `text`, a channel that does not declare `attachments` (`this channel cannot deliver audio`) and a turn whose attachment budget is spent. A scheduled or task-result turn on an instance that never attached has no recorded channel features and is refused the same way; if storing the delivered attachment fails, the reply carries the note `[n attachment(s) could not be delivered]` instead. The model and the stored tool row see `[user-facing attachment: audio/mpeg, n bytes]`, never base64.
+- **A guard that reads `content` sees the base64 audio.** An `on_tool_result` guard that opted into `content` receives the tool's raw result, which for `kubeclaw/speak` is the full base64 audio (up to 5 MiB). This applies to any tool that returns audio, not only this one: do not enable `content` on a guard that cannot take that size, and remember the model chose the text that was spoken.
+- **Catalog entries (OpenAI-compatible servers only).** Both routes are the OpenAI audio API; there is no per-provider dialect. A server that serves `/v1/audio/transcriptions` and `/v1/audio/speech` works, for example OpenAI itself or a self-hosted OpenAI-compatible speech server such as `faster-whisper-server` or `speaches` (check that it serves both routes). A server that does not answer these routes does not work: `whisper-asr-webservice` does not answer these routes. The entry is a normal catalog entry (see "Multiple providers, routing and fallback" for the `position` rules); the same entry may serve both variables.
+
+```json
+{ "id": "openai-audio", "host": "api.openai.com", "port": 443, "scheme": "https",
+  "position": "header", "base_url_envs": {},
+  "credential_ref": { "kind": "Secret", "name": "broker-credentials", "key": "openai-api-key" } }
+```
+
+```json
+{ "id": "speech", "host": "speaches.models.svc.cluster.local", "port": 8000, "scheme": "http",
+  "position": "header", "base_url_envs": {} }
+```
+
+**Where the variables and the egress go.** The six variables are coordinator environment, and the broker needs egress to the audio host (an OpenAI upstream is public HTTPS on 443; a self-hosted server needs a rule for its address and port):
+
+```yaml
+# kustomize: your overlay's kustomization.yaml patches the coordinator env, and the egress is a policy of yours or a clause in broker-egress
+patches:
+  - patch: |-
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata: {name: coordinator}
+      spec: {template: {spec: {containers: [{name: coordinator, env: [
+        {name: KUBECLAW_STT_UPSTREAM, value: openai-audio}, {name: KUBECLAW_TTS_UPSTREAM, value: openai-audio}]}]}}}
+# Helm: coordinator.extraEnv carries the variables; broker.publicHttpsEgress: true admits api.openai.com, broker.extraEgress a self-hosted server
+# coordinator:
+#   extraEnv:
+#     - { name: KUBECLAW_STT_UPSTREAM, value: openai-audio }
+#     - { name: KUBECLAW_TTS_UPSTREAM, value: openai-audio }
+```
+
+```
+# OpenAI for both directions, or two different entries
+KUBECLAW_STT_UPSTREAM=openai-audio
+KUBECLAW_TTS_UPSTREAM=openai-audio
+# for a self-hosted server, name the models it serves
+KUBECLAW_STT_MODEL=<the served speech-to-text model id>
+KUBECLAW_TTS_MODEL=<the served speech model id>
+KUBECLAW_TTS_VOICE=<one of its voices>
+```
+
+- **Egress.** The broker is the only way out. Each entry needs a `to:` clause in `broker-egress` for its host and port, as for an LLM provider; without it the call fails as `502 upstream request failed` and the turn error is `audio transcription failed` (STT) or `speech synthesis failed` (`kubeclaw/speak`). Startup checks that each entry exists in the catalog and is not a `Tcp` entry, so a typo stops the coordinator.
+- **Audio spend is outside budgets.** Transcription and speech requests are not usage-ledger rows, so no budget limits them (risk 469). The per-turn caps (4 voice notes, 5 MiB each, 4096 characters per speak, the attachment and tool limits) bound a turn, not a day. Watch the metrics, and grant `kubeclaw/speak` narrowly. The STT and TTS catalog entries also join the "calls bypass usage accounting" registration-warning list.
+- **Metrics.** `kubeclaw_audio_requests_total{op,outcome}` and `kubeclaw_audio_request_seconds{op}` (see the metrics table); `op` is `stt` or `tts`. A voice-note transcription cut off by the overall `KUBECLAW_STT_TIMEOUT_SECS` bound records `cancelled`, not `timeout` (`timeout` is a single request exceeding its own limit, the same number of seconds, and also a `kubeclaw/speak` synthesis cut at its 90-second total).
+- **Limits.** No streaming voice (a whole file in, a whole file out); no voice-note flag in the channel protocol, so a spoken reply is an ordinary audio attachment (risk 474).
 
 ## Operating background tool Jobs (G5c)
 
@@ -2840,8 +4537,8 @@ Worst cases:
   (`BODY_READ_TIMEOUT`, 30 seconds). A Job that sends its body slowly can therefore make other reporting Jobs receive
   `503 output_busy`, which they retry.
 * Staged chunks of an ended task are dropped by the sweeper within one tick (5 s).
-* The blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed by the next adapter blob upload after the
-  1 hour grace (accepted).
+* The blob of a cancelled, erased, guard-suppressed or never-delivered output is reclaimed by the hourly retention pass (or the next adapter blob upload) after the
+  1 hour grace.
 * Each finished output writes an audit row `task output finished: <n> bytes` (resource `task:<id>`, via `tool:<name>`).
 
 ### RBAC
@@ -2888,7 +4585,9 @@ kubectl auth can-i patch jobs --as=system:serviceaccount:<namespace>:coordinator
   degraded API therefore slows adoption and deletion but never delays a task delivery. A result completed by the
   reconciler is delivered by the next tick (about 5 s later).
 * **After a restart.** Results wait (with the normal backoff, up to a day) until the channel's adapter has reconnected;
-  nothing is lost. A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
+  nothing is lost (the follow-up turn that was running when the coordinator died is resumed under its own turn id once its results were
+  injected, else the delivery loop redelivers the result as a new follow-up turn; a follow-up that cannot be resumed is ended `coordinator_restarted` and
+  the loop redelivers its result: see "Durable turns" under turn control). A Job that was not yet fed its invocation when the coordinator died is failed once its row is older
   than `KUBECLAW_BACKGROUND_JOB_START_SECONDS` (300 s by default; risk 210), so that user hears of it up to that long
   after the restart.
 * **Run one coordinator replica.** The reconciler treats a running task that this process is not supervising as
@@ -2979,29 +4678,91 @@ The coordinator can serve Prometheus text metrics on a separate, opt-in listener
 
 **Switch.** `KUBECLAW_METRICS_BIND` (a socket address such as `0.0.0.0:9004`; unset or empty means no listener). An invalid value or a failed bind aborts startup. After startup the listener is unsupervised: if the metrics server later exits with an error it is only logged, so scraping stops but the coordinator keeps running. The listener serves only `GET /metrics`: `HEAD` and other methods get 405, any other path (including `/healthz`) gets 404. Responses carry `Content-Type: text/plain; version=0.0.4; charset=utf-8` and `Cache-Control: no-store`.
 
-**Families.** Process-wide counters, per coordinator pod:
+**Families.** Process-wide families, per coordinator pod. Labels are fixed words, operator-chosen names (profiles, sandboxes, volume classes) or nothing; they never carry message content, users or principals. Families with a pointer are described in depth in that section.
 
-| Family | Meaning |
-|---|---|
-| `kubeclaw_agent_runs_total{profile,mode,status}` | subagent runs by profile, mode and final status |
-| `kubeclaw_agent_run_seconds` | seconds of the last execution of a finished run (`_sum` and `_count`); a resumed run counts only its final execution, while the token counters are cumulative |
-| `kubeclaw_agent_tokens_total{direction}` | tokens used, `direction` `input` or `output` |
-| `kubeclaw_turn_output_truncated_total` | replies cut off at the output limit |
-| `kubeclaw_reply_summary_total{outcome}` | reply summary calls (channel `summary` reply mode, see "Operating channel output"), `outcome` `ok`, `timeout`, `error` or `empty`; every outcome but `ok` fell back to the final text or the fixed unavailable note |
-| `kubeclaw_reply_summary_store_failures_total` | delivered summaries that could not be stored on the turn's final message (History then omits that turn in summary mode) |
+| Family | Type | Meaning |
+|---|---|---|
+| `kubeclaw_agent_runs_total{profile,mode,status}` | counter | subagent runs by profile, mode and final status |
+| `kubeclaw_agent_api_runs_total{outcome}` | counter | start attempts of the external agent-run API that passed authentication and the gate, by outcome: `started`, `replayed`, `invalid`, `denied`, `capped`, `quota`, `conflict`, `unavailable`, `error` |
+| `kubeclaw_agent_run_seconds` | summary | seconds of the last execution of a finished run (`_sum` and `_count`); a resumed run counts only its final execution, while the token counters are cumulative |
+| `kubeclaw_agent_tokens_total{direction}` | counter | tokens used, `direction` `input` or `output` |
+| `kubeclaw_agent_run_resumes_total{profile}` | counter | background subagent runs requeued after their owner stopped (see "Operating subagents") |
+| `kubeclaw_agent_run_compactions_total{profile,mode}` | counter | subagent run transcripts compacted |
+| `kubeclaw_agent_run_approvals_total{profile,mode,outcome}` | counter | approval requests raised inside subagent runs, by how they ended (`approved`, `denied`, `expired`, `cancelled`, `refused`); a turn's own approvals are not counted |
+| `kubeclaw_turn_output_truncated_total` | counter | replies cut off at the output limit |
+| `kubeclaw_reply_summary_total{outcome}` | counter | reply summary calls (channel `summary` reply mode, see "Operating channel output"), `outcome` `ok`, `timeout`, `error` or `empty`; every outcome but `ok` fell back to the final text or the fixed unavailable note |
+| `kubeclaw_reply_summary_store_failures_total` | counter | delivered summaries that could not be stored on the turn's final message (History then omits that turn in summary mode) |
+| `kubeclaw_sandbox_exec_total{sandbox,outcome}` | counter | `kubeclaw/sandbox_exec` calls (see "Operating sandboxes") |
+| `kubeclaw_sandbox_warm_starts_total{sandbox}` | counter | warm sandbox pods started (see "Warm sandboxes") |
+| `kubeclaw_sandbox_warm_stops_total{sandbox,reason}` | counter | warm sandbox stops by reason (see "Warm sandboxes") |
+| `kubeclaw_sandbox_warm_active` | gauge | live warm sandbox rows at the last sweep of this process |
+| `kubeclaw_volume_created_total{class}` | counter | managed volumes created (see "Managed volumes") |
+| `kubeclaw_volume_deleted_total{class,reason}` | counter | managed volumes removed after their PVC was gone (see "Managed volumes") |
+| `kubeclaw_volume_busy_total{class}` | counter | calls that gave up waiting for a busy managed volume |
+| `kubeclaw_volume_delete_failures_total{class}` | counter | managed volume PVC deletes of the sweep that failed |
+| `kubeclaw_volume_active` | gauge | live (non-erasing) managed volume rows at the last sweep of this process |
+| `kubeclaw_volume_orphan_sweep_held` | gauge | 1 while orphan PVC deletion is held after a restore (release with `kubeclaw-admin volume orphans release`); alert when 1 for long |
+| `kubeclaw_activity_events_total{outcome}` | counter | activity events, `outcome` `stored` or `no_entry` (see "Operating activity") |
+| `kubeclaw_activity_entries_over_cap_total` | counter | activity entries opened above the entry cap because every entry was live |
+| `kubeclaw_roster_reports_total{outcome}` | counter | conversation roster reports by outcome (see "Operating activity") |
+| `kubeclaw_tool_output_rule_hits_total{action}` | counter | output rules that hit a tool result, `action` `redact` or `withhold` (see the tool output rules section) |
+| `kubeclaw_tool_output_scan_overruns_total` | counter | tool results withheld because the rule scan overran its budget or growth bound |
+| `kubeclaw_tool_output_rule_build_errors_total` | counter | stored output rules that could not be compiled and withhold their tools instead |
+| `kubeclaw_tool_output_rule_refresh_failures_total` | counter | failed refreshes of the stored output rules; the replica keeps its last good rules |
+| `kubeclaw_turns_total{kind,outcome}` | counter | turn executions; `kind` `inbound`, `scheduled`, `task_result` or `agent_run`; `outcome` `completed`, `refused`, `failed`, `cancelled`, `timed_out` or `aborted` |
+| `kubeclaw_turn_seconds` | histogram | execution time of a turn; queue wait is not included |
+| `kubeclaw_llm_requests_total{outcome,provider}` | counter | LLM requests; `provider` is the configured provider name (a hop to a fallback counts as its own request; the label is new, so series are re-keyed: update recording rules and alerts that match them exactly); `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled` (a request abandoned by turn cancellation or the turn deadline before it ended); each retried provider attempt counts as its own request |
+| `kubeclaw_llm_request_seconds{provider}` | histogram | duration of an LLM request, per request as issued by the turn loop; a streamed request lasts until its stream ends or fails; a retried request's final observation includes earlier attempts and backoff |
+| `kubeclaw_audio_requests_total{op,outcome}` | counter | speech requests, `op` `stt` or `tts`; `outcome` `ok`, `http_4xx`, `http_429`, `http_5xx`, `timeout`, `transport` or `cancelled`; each retried attempt counts as its own request; absent until the first request (see "Voice and audio") |
+| `kubeclaw_audio_request_seconds{op}` | histogram | duration of a speech request, per `op` `stt` or `tts`; a retried request's final observation includes earlier attempts and backoff |
+| `kubeclaw_llm_fallbacks_total{from_model,to_model,reason}` | counter | LLM calls that moved to a fallback model because the attempt failed before any stream event; `reason` is `http_429`, `http_5xx`, `timeout` or `transport`; the series is absent until the first hop |
+| `kubeclaw_turn_queue_depth` | gauge | turns queued behind a running turn of their conversation, summed over all conversations (appears once the turn control is up) |
+| `kubeclaw_turns_in_flight` | gauge | turns currently holding a conversation slot (appears with `kubeclaw_turn_queue_depth`) |
+| `kubeclaw_turns_recovered_total{outcome}` | counter | durable turn rows settled by restart recovery (at startup and by the 30 s `turn_recovery` loop); `outcome` `resumed` (a queued inbound turn was run again), `interrupted` (a running turn was ended with the `coordinator_restarted` End), `expired` (a queued turn was too old, or its conversation queue was full, and ended with that End) or `released` (a resumed turn was refused by a dequeue check: credential revoked, re-link needed, group conversations refused) |
+| `kubeclaw_turn_resumes_total{kind,outcome}` | counter | startup decisions on turns that were `running` when the coordinator stopped; `kind` `inbound`, `scheduled`, `task_result` or `task_group_result`; `outcome` `resumed` (taken over and continued), `too_old` or `exhausted` (a bound), `refused` (a re-admission check refused it), `not_resumable` (no usable record), `advanced` (the conversation moved on) or `failed` (a database error); an outcome other than `resumed` ended the turn `interrupted` with the `coordinator_restarted` End; a later refusal at body entry counts again under its own outcome |
+| `kubeclaw_turn_rows_unfinished` | gauge | durable turn rows that are `queued` or `running`, sampled every 15 s by the `outbox_sampler` loop (a stuck or growing value means rows no process owns or finishes) |
+| `kubeclaw_db_pool_max_connections` | gauge | configured maximum of the main Postgres pool (`KUBECLAW_DB_MAX_CONNECTIONS`, default 10) |
+| `kubeclaw_db_pool_connections` | gauge | connections open in the main pool (idle plus in use) |
+| `kubeclaw_db_pool_idle_connections` | gauge | open pool connections that are idle |
+| `kubeclaw_db_pool_in_use_connections` | gauge | open pool connections that are checked out |
+| `kubeclaw_loop_passes_total{loop,result}` | counter | passes of a background loop; `result` `ok`, `failed` or `panicked` (see "Background loops") |
+| `kubeclaw_loop_last_success_timestamp_seconds{loop}` | gauge | Unix time of the last successful pass of a loop, 0 before the first |
+| `kubeclaw_loop_running{loop}` | gauge | 1 while a loop's task is alive, 0 once it has ended |
+| `kubeclaw_coordinator_singleton_held` | gauge | 1 while this coordinator holds the Postgres singleton lock, 0 otherwise (alert on `== 0`) |
+| `kubeclaw_outbox_backlog{outbox}` | gauge | rows not yet delivered and not given up, leased rows included (see "Background loops") |
+| `kubeclaw_outbox_oldest_age_seconds{outbox}` | gauge | age of the oldest undelivered row, 0 when empty |
+| `kubeclaw_outbox_gave_up{outbox}` | gauge | rows in the terminal give-up state that are still stored, only for outboxes that have one; it falls as retention prunes them |
+| `kubeclaw_outbox_gave_up_total{outbox}` | counter | rows that entered the give-up state since the process started (`channel_outbound`: became `failed` or `expired`), for `channel_outbound`, `lifecycle` and `task_event`; never falls |
+| `kubeclaw_retention_deleted_total{class}` | counter | rows removed (task results: cleared) by the retention loop, by class: `audit`, `lifecycle_outbox`, `task_event_outbox`, `task_result`, `agent_run`, `turn`, `usage`, `usage_daily`, `blob`, `conversation` (whole conversations) |
+| `kubeclaw_self_erase_total{outcome}` | counter | the `/forget-me` self-erasure flow, by outcome: `requested`, `refused`, `erased`, `failed` (series at 0 from start; no user or text labels) |
+| `kubeclaw_llm_tokens_total{source,class,model}` | counter | model tokens recorded in the usage ledger by call site (`turn`, `agent`, `compaction`, `gateway`), class (`input` is uncached input, `cache_creation`, `cache_read`, `output`) and model |
+| `kubeclaw_llm_cost_microusd_total{source,model}` | counter | priced cost recorded in the usage ledger, in micro-USD; calls of an unpriced model add nothing |
+| `kubeclaw_llm_calls_total{source,model,priced}` | counter | model calls recorded in the usage ledger; `priced` is `false` when the model has no price in `KUBECLAW_MODEL_PRICES` |
+| `kubeclaw_budget_refusals_total{subject_kind,metric}` | counter | model calls refused because a usage budget was exhausted (`subject_kind`: `user`, `group`, `channel_instance`; `metric`: `tokens`, `cost_usd`) |
+| `kubeclaw_usage_write_failures_total` | counter | usage ledger writes that failed; the call went on and is not recorded |
+| `kubeclaw_budget_check_failures_total` | counter | usage budget reads that failed; the check fails open and the call went on |
+| `kubeclaw_llm_usage_unmeasured_total{source}` | counter | model calls that ended without a usage block (including a gateway stream dropped before its usage and an upstream error); no ledger row |
+
+The `kubeclaw_db_pool_*` gauges are read from the pool when scraped (no query is made) and the two queue gauges from the turn control; neither group appears before the coordinator has registered its pool or turn control, the other families are always rendered. The broker has its own listener and families (see "Broker metrics").
 
 Label values are escaped. A family appears with its `HELP` and `TYPE` lines even before it has a sample.
 
-**Enabling it.** Add the component `deploy/components/metrics` to your overlay. It sets `KUBECLAW_METRICS_BIND=0.0.0.0:9004`, adds the `metrics` containerPort 9004 and the NetworkPolicy `coordinator-metrics-ingress`:
+**Enabling it.** Add the component `deploy/components/metrics` to your overlay. It sets `KUBECLAW_METRICS_BIND=0.0.0.0:9004` and adds the `metrics` containerPort 9004 and the NetworkPolicy `coordinator-metrics-ingress` on the coordinator, and sets `KUBECLAW_BROKER_METRICS_BIND=0.0.0.0:9005`, adds the `metrics` containerPort 9005 and the NetworkPolicy `broker-metrics-ingress` on the broker:
 
 ```yaml
+# <your overlay>/kustomization.yaml
+namespace: kubeclaw
+resources:
+  - ../production
 components:
-  - ../../deploy/components/metrics
+  - ../../components/metrics
 ```
 
-Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003.
+Set `namespace:` in the overlay that lists the component: a component's objects take the namespace of the kustomization that includes them, and without one the two NetworkPolicies would be applied to whatever namespace `kubectl` defaults to.
 
-**Trust boundary.** The listener has no authentication. `coordinator-metrics-ingress` has ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The counters carry profile names and usage totals, no message content.
+Without the component, 9004 is closed even if you set the variable: the base ingress policy `coordinator-gateway-ingress` is default-deny and admits only 9000 to 9003. The same holds for the broker: its base ingress policy admits only the broker listener, so 9005 is closed without `broker-metrics-ingress`.
+
+**Trust boundary.** The listeners have no authentication. `coordinator-metrics-ingress` and `broker-metrics-ingress` each have ONE peer that requires both a namespace labelled `kubeclaw.io/metrics-scraper: "true"` AND a pod labelled `kubeclaw.io/metrics-scraper: "true"` in it. A label on a pod in any other namespace, or a labelled namespace with an unlabelled pod, does not open the port. Whoever can label namespaces can make a namespace eligible, and whoever can create or label pods in a labelled namespace can scrape: keep both rights narrow, and label only your monitoring namespace (for example `kubectl label namespace monitoring kubeclaw.io/metrics-scraper=true`) and the Prometheus pods in it. The node and host (CNI host identity) can always reach pod IPs, so the policy does not restrict them. The coordinator's counters carry profile names, sandbox names, volume classes and usage totals, no message content; the broker's carry catalog entry names and fixed words.
 
 **Scraping.** With the Prometheus Operator, a PodMonitor in the monitoring namespace (its pods must carry the label, for example through the Prometheus `podMetadata`):
 
@@ -3026,6 +4787,69 @@ Without the Operator, annotate the coordinator pod template and use the common `
 **No TLS.** The listener is plain HTTP; it has no TLS option. A mesh can encrypt the hop if needed.
 
 **CNI.** The port is protected only by NetworkPolicy. On a CNI that does not enforce NetworkPolicy (check with `deploy/reference/netpol-probe.yaml`) the port stays open to every pod in the cluster once the listener is on.
+
+### Broker metrics
+
+The broker serves its own families on a separate opt-in listener, with no database behind it: every value is process memory and resets when the broker pod restarts.
+
+**Switch.** `KUBECLAW_BROKER_METRICS_BIND` (a socket address such as `0.0.0.0:9005`; unset or empty means no listener). The component `deploy/components/metrics` sets it and opens 9005 (containerPort `metrics`, NetworkPolicy `broker-metrics-ingress`). The listener serves only `GET /metrics`. The broker's `/healthz` on 8443 stays static (it reports that the process is serving) and is unaffected.
+
+| Family | Type | Meaning |
+|---|---|---|
+| `kubeclaw_broker_requests_total{entry,outcome}` | counter | proxied workload requests on 8443 (HTTP proxy request, WebSocket handshake or CONNECT; `/healthz`, `/keys` and `/verify` are not proxied requests) |
+| `kubeclaw_broker_tunnels_active` | gauge | CONNECT tunnels open now (public, tcp and tunnel entries alike) |
+| `kubeclaw_broker_token_rejections_total{reason}` | counter | presented tokens a verifier refused, on either listener |
+| `kubeclaw_broker_dns_denied_total` | counter | DNS answers the filtering resolver refused (every address denied, or non-IPv4) |
+
+`entry` is the catalog entry id the request resolved to, `dynamic` for a dynamic-service request (its identifier is request-supplied, so never a label) or `none` when no entry was resolved. `outcome` is `ok` (an upstream replied, any status relayed from it included, or the broker's own 1xx-3xx), `unauthenticated` (broker 401, or 407 for a CONNECT without credentials), `denied` (403: token not authorising the entry or destination, policy refusal, deny-list hit), `not_found` (404: no catalog entry), `upstream_error` (502 or 504: the dial or exchange with the upstream failed), `bad_request` (any other 4xx) or `error` (any other 5xx: secret store unavailable, concurrency cap, internal failure). `reason` is `expired`, `bad_signature`, `wrong_audience`, `unknown_key`, `wrong_type`, `malformed`, `not_authorized` (verified, but the token does not name the entry), `replayed` (single-use token seen again) or `other`. A request with no token at all is not a rejected token; it shows as `unauthenticated`.
+
+**Scrape trust boundary.** The same as the coordinator's: `broker-metrics-ingress` admits only a pod labelled `kubeclaw.io/metrics-scraper: "true"` in a namespace labelled the same, and the port is closed without the policy. The labels are catalog entry names and fixed words, never a user, principal, destination host, path or token content. Scrape broker pods individually (a PodMonitor with `selector: {matchLabels: {app: broker}}` and the `metrics` port).
+
+### Background loops
+
+The coordinator runs background loops (delivery workers, pruners, the scheduler and others) that are otherwise invisible: a loop that stopped, or that fails every pass, leaves no sign except missing work. Each loop reports `kubeclaw_loop_passes_total{loop,result}`, `kubeclaw_loop_last_success_timestamp_seconds{loop}` and `kubeclaw_loop_running{loop}`.
+
+- **Always-on loops** (every coordinator starts them): `channel_outbox`, `service_notice`, `hook_notice`, `output_rules_refresher`, `background_heartbeat`, `scheduler`, `capability_prober`, `inbound_pruner`, `link_code_pruner`, `approval_pruner`, `service_reaper`, `lifecycle_worker`, `task_event_worker`, `readiness_checker`, `outbox_sampler`, `retention` (the retention pass, see "Retention"), `turn_lease` and `turn_recovery` (the durable-turn loops, see "Operating turn control (G5a)").
+- **Conditional loops** (present only when started): `parked_notice` (`KUBECLAW_PARKED_APPROVAL_NOTICES`), `activity_sweeper` (the activity hub enabled) and `singleton_lock` (the singleton lock's 3 s liveness ping; on in every shipped coordinator, see "High availability and restarts").
+- **Pass result.** `ok` is a pass that completed (a pass with nothing to do is `ok`); `failed` is a pass that returned an error (the loop continues and retries); `panicked` is a pass that panicked. `kubeclaw_loop_running` is 1 while the loop's task is alive and 0 once it has ended, which should not happen while the coordinator runs: a loop that ends outside shutdown is logged as an error, is not restarted inside the process, and turns `/healthz` on 9001 and 9002 into `503 {"status":"loop_ended","loops":[...]}` (a conditional loop that never started cannot fail it), so the kubelet's liveness probe restarts the pod; a loop that fails persistently on start therefore shows as CrashLoopBackOff (risk 442) and in the `kubeclaw_loop_*` series. `kubeclaw_loop_last_success_timestamp_seconds` is 0 until the first successful pass, so a freshly started coordinator reads as stale for a moment.
+
+**Outbox backlog.** `kubeclaw_outbox_backlog{outbox}`, `kubeclaw_outbox_oldest_age_seconds{outbox}` and `kubeclaw_outbox_gave_up{outbox}` cover six outboxes: `channel_outbound`, `lifecycle`, `task_event`, `hook_notice`, `service_notice` and `approval_notice`. `hook_notice`, `service_notice` and `approval_notice` have no give-up series: their rows are deleted on delivery or have no terminal state, so a row either goes away or stays in the backlog (watch its age). The gauges are sampled from the database by the `outbox_sampler` loop every 15 s, so they lag by up to that, and each pod reports the same database state. When a sampling pass fails (for example while the database is down) the gauges keep their last value rather than dropping out, so a flat backlog can be stale: `kubeclaw_loop_last_success_timestamp_seconds{loop="outbox_sampler"}` is the freshness signal for all of them. `kubeclaw_outbox_gave_up` is a level, not a total: it is the number of dead letters still stored, and the retention loop deletes finished `lifecycle` and `task_event` rows (given up or delivered) after `KUBECLAW_RETENTION_OUTBOX_DAYS` days (default 30), so the gauge falls as they age out and `delta()` on it can miss a new one. Alert on the counter `kubeclaw_outbox_gave_up_total{outbox}` instead, which each coordinator increments when it marks a row given up (for `channel_outbound`, when a row becomes `failed` or `expired`) and which never falls; it counts per process since start, so use `increase()` or `rate()` (see the example below). A `hook_notice` can also leave the backlog undelivered: unsent rows older than 24 hours are pruned, so a falling backlog there does not prove delivery.
+
+**Reading the numbers.** Counters reset when the pod restarts (use `rate()` and `increase()`). `kubeclaw_turn_seconds` measures the execution of a turn from its start to its end and excludes the time it queued behind another turn of its conversation, which is `kubeclaw_turn_queue_depth`'s concern. All labels are fixed words or operator-chosen names, never content. The thresholds below are examples to adapt, not defaults shipped with KubeClaw; the right staleness bound depends on each loop's interval.
+
+```promql
+# EXAMPLE: a loop's task has ended
+kubeclaw_loop_running == 0
+
+# EXAMPLE: this coordinator does not hold the singleton lock (it is waiting, or has just lost it and is about to exit with code 70)
+kubeclaw_coordinator_singleton_held == 0
+
+# EXAMPLE: a loop has not succeeded for 10 minutes (pick N per loop; 0 means never succeeded since start)
+# Also apply it to loop="outbox_sampler" (about 15 s interval, so a bound of a few minutes): the outbox gauges keep their last value when sampling fails.
+time() - kubeclaw_loop_last_success_timestamp_seconds{loop="scheduler"} > 600
+
+# EXAMPLE: an outbox is not draining (oldest undelivered row older than 5 minutes)
+kubeclaw_outbox_oldest_age_seconds > 300
+
+# EXAMPLE: new dead letters (rows the outbox gave up on). Alert on the counter, not the gauge: the gauge shows the dead letters still stored
+# and falls as retention deletes finished rows (KUBECLAW_RETENTION_OUTBOX_DAYS, default 30), so delta() on it can miss a new one.
+increase(kubeclaw_outbox_gave_up_total[1h]) > 0
+
+# EXAMPLE: the database pool is saturated
+kubeclaw_db_pool_in_use_connections / kubeclaw_db_pool_max_connections > 0.9
+
+# EXAMPLE: more than 10% of LLM requests fail (`cancelled` counts as a failure here; use outcome!~"ok|cancelled" to leave user cancellations out)
+sum(rate(kubeclaw_llm_requests_total{outcome!="ok"}[5m])) / sum(rate(kubeclaw_llm_requests_total[5m])) > 0.1
+# (a hop that later answers counts one failed request, so this ratio rises during a primary outage even though turns succeed)
+
+# EXAMPLE: calls are moving to a fallback model
+sum by (from_model, to_model) (rate(kubeclaw_llm_fallbacks_total[5m])) > 0
+
+# EXAMPLE: p95 turn latency above 2 minutes
+histogram_quantile(0.95, sum by (le) (rate(kubeclaw_turn_seconds_bucket[10m]))) > 120
+```
+
+If the pool is saturated, raise `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, range 2 to 100) and keep it below Postgres's own connection limit across replicas. Readiness (`/readyz`, see "Health endpoints") uses a separate one-connection pool, so a saturated main pool alone does not make the pod unready.
 
 ## Operating activity
 
@@ -3073,6 +4897,11 @@ Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a m
 kubeclaw-admin agent-profile put scout --file /tmp/scout.json
 # {"description": "Fetches and summarises pages", "system_prompt": "...", "tools": ["http_get"], "max_iterations": 10, "timeout_seconds": 300}
 
+# read and remove them (admin:agent_profiles, read for the first two)
+kubeclaw-admin agent-profile list             # every profile, as a JSON array
+kubeclaw-admin agent-profile get scout
+kubeclaw-admin agent-profile delete scout     # a run already started keeps its snapshot of the profile
+
 # the grants, in a role bound to the user and to the channel instance
 echo '{"permissions": [
   {"verb": "invoke", "resource": "tool:kubeclaw/run_agent"},
@@ -3089,7 +4918,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 
 **Settings.** `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`: runs a turn may start, both tools together), `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (default 3600, `30..=86400`: the clamp on `deadline_seconds`) and `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`: pending plus running background runs of all users; the refusal text is `too many subagents are running; try later` and it still spends a `task_create` token). `KUBECLAW_TURN_TOOL_CONCURRENCY` also bounds how many foreground runs of one turn run at once, and the parallel-safe inner calls of a run (foreground runs share the parent turn's limit; each background run has its own inner-call limit equal to `KUBECLAW_TURN_TOOL_CONCURRENCY`, so the worst case is `KUBECLAW_AGENT_MAX_BACKGROUND` times that many concurrent inner executions). `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (default 3, `0..=10`) bounds a chain of follow-up turns that keep calling `kubeclaw/start_agent`: inbound and scheduled turns are depth 0, a follow-up is 1 plus the deepest task it delivers, and a start from a deeper turn is refused with `subagent chain limit reached` before the slot and the quota are touched (risk 305). `KUBECLAW_MODEL_CONTEXT_WINDOWS` (`model=tokens` list, empty by default) gives a run its profile model's window, and applies only to a profile that names its `model`; a profile without one uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`, like the parent turn, and startup refuses an entry too small for `KUBECLAW_MAX_OUTPUT_TOKENS`. List every profile `model` whose window differs from the fallback. The environment variable reference lists all of them.
 
-**Quotas.** `agent_run` is charged once per run to the principal only (never the channel). Provision it like the others: `kubeclaw-admin quota set --user <name> --kind agent_run --capacity N --refill-per-second S`; the kind is not seeded, so no bucket means no limit. A background start also charges `task_create` and counts toward the 20 running tasks per user. No bucket is seeded; seeding one is still recommended: by default only the per-turn cap (`KUBECLAW_AGENT_MAX_PER_TURN`), 20 running tasks per user and the global background cap bound a chain of runs, for example a prompt-injected page steering follow-up turns, so start with something like `kubeclaw-admin quota set --user <name> --kind agent_run --capacity 20 --refill-per-second 0.01` for each user holding the tools. The inner model calls are not charged `llm_call`; inner tool calls charge `tool_invocation` as ordinary calls do. Quotas count calls, not tokens: one turn can start at most `KUBECLAW_AGENT_MAX_PER_TURN` runs of up to 25 iterations each, and usage (model calls, tokens) is recorded on the run, not enforced.
+**Quotas.** `agent_run` is charged once per run and consumes both the principal's bucket and the bucket of the run's channel instance (the channel of the turn for a model-started run, `kubeclaw-api` for an API run). Provision it like the others: `kubeclaw-admin quota set --user <name> --kind agent_run --capacity N --refill-per-second S`; the kind is not seeded, so no bucket means no limit. A background start also charges `task_create` and counts toward the 20 running tasks per user. No bucket is seeded; seeding one is still recommended: by default only the per-turn cap (`KUBECLAW_AGENT_MAX_PER_TURN`), 20 running tasks per user and the global background cap bound a chain of runs, for example a prompt-injected page steering follow-up turns, so start with something like `kubeclaw-admin quota set --user <name> --kind agent_run --capacity 20 --refill-per-second 0.01` for each user holding the tools. The inner model calls are not charged `llm_call`; inner tool calls charge `tool_invocation` as ordinary calls do. Quotas count calls, not tokens: one turn can start at most `KUBECLAW_AGENT_MAX_PER_TURN` runs of up to 25 iterations each, and usage (model calls, tokens) is recorded on the run, not enforced.
 
 **Tasks.** A background run is a task with `source` `agent`: `capability` is the profile name, `external_id` is `agent:<run id>`, and `origin_tool` is `kubeclaw/start_agent`; `chain_depth` records the depth of the turn that started it. `kubeclaw-admin task list` shows these rows, and cancelling the task stops the run within one poll.
 
@@ -3098,6 +4927,8 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 **Raw results on the tasks API.** An agent task on `/admin/tasks[/:id]` (`result_preview`, `result_content`) carries the run's unguarded result under `admin:tasks`; only `agent_run.result_preview` is guarded.
 
 **Lease heartbeats and foreground runs.** Every coordinator process renews the leases of the runs it drives on a heartbeat (a third of the lease), and only of runs that are live in that process: a background row whose run has left the process (for example a run that stopped itself, below) is not renewed, lapses and is recovered. A background run whose heartbeats keep failing stops itself before its lease lapses and writes NOTHING (like a graceful shutdown): its row stays `running` with its transcript, and lease recovery then decides, as for any lapsed row: it requeues and resumes the run when it is eligible, else fails the row and completes the task with `coordinator_restarted`. A FOREGROUND run cannot be stopped that way (it runs inside its parent turn), so when heartbeats keep failing for longer than the lease a peer can recover its row as `failed` while the run is still running in its turn; the run's own later writes are fenced and change nothing, and the turn still receives its report. Watch for the warning `the agent run lease heartbeat failed` and fix the database connection.
+
+**Agent runs API commands.** A user (not an operator) starts and follows runs through the external API with their own session token or API key: `kubeclaw-admin run start --profile <p> (--task <text> | --task-file <path|->) [--deadline-seconds <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin run list [--status <s>] [--profile <p>] [--cursor <c>]`, `kubeclaw-admin run get <id> [--wait <0-25>]`, `kubeclaw-admin run wait <id> [--timeout <seconds>]` (exit 0 for `completed`, 1 for any other end or the timeout), `kubeclaw-admin run cancel <id>` and `kubeclaw-admin run delete <id>`. Each prints the JSON view of the run (`ADMIN-API.md` "Agent runs API"). The existing `agent-run` commands below are the operator's view and are unchanged.
 
 **Observing runs.** `kubeclaw-admin agent-run list [--principal <name>] [--conversation <id>] [--status <s>] [--profile <p>]` and `agent-run get <id>` (grant `admin:agent_runs`). That grant exposes other users' task text, profile snapshots and result previews, as `admin:tasks` does; a result preview is at most 2000 characters and the full report is never stored: it is the text after the parent's redaction guards (no header) or a fixed core text, never the unguarded report, and the task text of a foreground run is stored only after the `on_tool_call` guards pass, and that of a background run when the run is admitted, after those guards. Every authorization audit row written for a call made inside a run (`tool:`, `capability:` and `guard:` rows) carries the run's id in `authz_audit.agent_run_id`, which is not a foreign key, so audit rows outlive their run. Nested gateway calls a capability makes under a run's delegation (and their refusals, approvals and attachment fetches) carry it too, because the delegation token has an `agent_run` claim. No API or admin route reads a run's transcript: a background run stores it while it runs (see "Run transcripts, resume and compaction") and deletes it when the run ends, and `agent-run get` shows only the counts `resume_count` and `compactions`. Erasing a user deletes the user's runs and their transcripts, and deleting a conversation deletes its runs and transcripts.
 
@@ -3115,7 +4946,7 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 - **Overlapping processes are safe for agent runs.** A process only renews its own live runs and recovers only lapsed leases, so a second process (a rolling update, a restarted Pod next to a not-yet-gone one) never fails a peer's live run. A run whose lease was lost is fenced: a background run missing from its process's renewed set is cancelled at once, and every write of a run is conditional on its `owner_instance`, so a fenced run changes nothing. A background run whose heartbeats keep failing stops itself at lease minus a sixth of it and writes nothing: its row stays `running` and is recovered (requeued, or failed when not eligible) once the lease lapses. Migration `0076` leaves NULL leases on rows written before it; the base Deployment is `Recreate`, so no old process overlaps the migration and those rows are recovered at once.
 - **At-most-once is not promised.** Fencing stops a run's writes, not the tool calls it already has in flight: a tool call of a fenced or recovered run may still complete, and a task that is not idempotent may have run before the run was marked failed (risk 317).
 - **Foreground runs.** A foreground run lives inside its parent turn and cannot be stopped by the heartbeat; if heartbeats keep failing for longer than the lease it can be recovered as `failed` while it is still running in its turn, and its later writes are fenced (risk 319).
-- **Still ONE coordinator replica.** Leases cover agent runs only. Turns, live turns, approvals, admin sessions, background Jobs and the per-turn budget counters are per process, and a cancel on one replica reaches a run on another only through the watcher's next poll (`poll_interval`); a second replica is not supported (risks 111, 203 and 292).
+- **Still ONE coordinator replica.** Leases cover agent runs and the durable `turn` rows (see turn control: a queued message survives a restart, a running turn is resumed from its transcript after a restart), but not the slots. Turns' live state, approvals, admin sessions, background Jobs and the per-turn budget counters are per process, and a cancel on one replica reaches a run on another only through the watcher's next poll (`poll_interval`); a second replica is not supported (risks 111, 203 and 292).
 
 **Run transcripts, resume and compaction.** Migration `0077_agent_run_transcript.sql` adds the table `agent_run_message` and the `agent_run` columns `resume_count`, `compactions`, `resumable`, `execution`, `transcript_summary` and `compacted_through_seq`. Spec `docs/specs/2026-11-24-v2-agent-run-transcripts.md`. Roll every coordinator before the first background run after the upgrade: an older coordinator knows neither the table nor the requeue.
 
@@ -3188,6 +5019,61 @@ A tool is offered only when the user holds at least one `agent:<name>` whose pro
 - **Deadline.** A child's deadline is the earlier of its own profile `timeout_seconds` and its parent run's deadline; cancelling or timing out the parent ends the child `cancelled`. A child is never persisted or resumed: after a crash it fails like any foreground run, and a background parent's in-flight `run_agent` call is closed with the "may or may not have completed" text on resume.
 - **Approvals in nested runs.** A child of a foreground run whose root turn has a user (an inbound turn no capability started) waits on the root turn's approval gate like its parent, through the turn's ordinary prompt. A child of a BACKGROUND run has no user and cannot park, so it gets no approval-gated tools and a guard `ask` is refused `no_user`, stricter than its parent (risk 335).
 - **Lineage.** `GET /admin/agent-runs/:id` and `kubeclaw-admin agent-run get <id>` show `run_depth` and `parent_run_id` (null for a run started by a turn, set null if the parent row is deleted); `parent_turn_id` and `parent_tool_use_id` are as for any run. Hooks, guards, approval labels and `authz_audit.agent_run_id` name the INNERMOST run only; walk `parent_run_id` for the chain (risk 337).
+
+### The agent runs API
+
+Spec: `docs/specs/2026-12-02-v2-agent-run-api.md`; routes: `docs/ADMIN-API.md`, "Agent runs API". A user (not a capability, not the model) starts a background run of an agent profile and follows it to its result: `POST /v1/agent-runs` on the admin listener, with the user's session token or one of their API keys. Runs are asynchronous, the user sees only their own, and nothing is pushed: the caller polls (`GET /v1/agent-runs/<id>?wait=<seconds>` long-polls up to 25 seconds). The commands are the `kubeclaw-admin run` paths listed under "Agent runs API commands" above. A capability that needs a synchronous in-turn run uses the gateway route of the same path instead (capability author guide 5q); the two are different routes on different listeners.
+
+**Enable it.** Set `KUBECLAW_AGENT_RUN_API=true` on the coordinator: in a kustomize overlay a `patches:` entry that sets the env entry on the `coordinator` Deployment (the shape under "Where the variables go" in "Multiple providers, routing and fallback"), on a Helm install the chart value
+`coordinator.extraEnv: [{ name: KUBECLAW_AGENT_RUN_API, value: "true" }]` (a `kubectl set env` is reverted by the next `helm upgrade`, and a START then silently answers 404 again). It is read once at startup and defaults to `false`: with it `false` only a START (`POST /v1/agent-runs`) answers `404 agent_run_api_disabled` after authentication, while get, list, cancel and delete keep working for the caller's own runs, so an owner can still stop and remove a run that the switch (or a lost Helm override) left behind. Runs already running when the flag goes `false` keep executing and spending until they end, are cancelled or reach their deadline (up to 24 hours): to stop the spend, have owners cancel them (`kubeclaw-admin run cancel`) or cancel them yourself with the admin task and agent-run commands before or after turning the flag off. At startup the coordinator creates the channel type `api` and the system channel instance `kubeclaw-api` if they are missing; an error there stops the start. Both names are reserved (`409 reserved_channel` for every attempt to write them by hand, except editing the existing instance with `"type": "api"`), and no credential or channel token can ever be issued for them: no adapter can attach to `kubeclaw-api`. The instance carries the anchor rows of every API run and is where the operator's levers sit.
+
+**Reaching it.** The routes live on the admin listener (9002), which admits only same-namespace pods labelled `kubeclaw.io/admin-client: "true"` (see "Network exposure and listener TLS"): an in-cluster client carries that label. A client outside the cluster is served by a reverse proxy or Ingress that forwards only `/v1/agent-runs*` and `/v1/approvals*` and terminates listener TLS ("Network exposure and listener TLS"). **Never expose 9002 wholesale: it also serves `/authenticate` and `/admin/*`.** The API shares that listener by design (a separate listener is not built). The reference proxy is `deploy/reference/agent-run-api-proxy/` (`kubectl apply -k deploy/reference/agent-run-api-proxy -n kubeclaw` after setting `INGRESS_CONTROLLER_NS` in its `networkpolicy.yaml`): an nginx Deployment labelled `kubeclaw.io/admin-client: "true"`, a Service on port 80 and a NetworkPolicy, whose config forwards only `/v1/agent-runs` and `/v1/approvals` themselves and the paths below them (`/v1/agent-runs/...`, `/v1/approvals/...`; `/v1/agent-runsX` is a 404) to `coordinator:9002` and answers `404` to every other path, `/admin/*` and `/authenticate` included, and to any path with an encoded slash or dot or a dot segment. `e2e/tests/install_render.rs` renders it and asserts the label, the two forwarded locations and the default deny. It speaks plain HTTP to the coordinator (change the `proxy_pass` lines if you enabled listener TLS) and expects your own TLS-terminating Ingress or load balancer in front of its Service; it does not authenticate anyone, the coordinator does (risk 446 in `docs/PROJECT-STATE.md`). **`/v1/approvals` is forwarded on purpose**, so an external client holding an approvals key can decide parked runs; if you want only the run API outside the cluster, delete the two `/v1/approvals` locations from `nginx.conf`. The proxy appends the connecting address to `X-Forwarded-For` (the coordinator does not use it; it is for your logs, and an Ingress in front keeps the real client address), drops a client that takes more than 15 seconds to send its headers or body, and gives the coordinator 60 seconds per request (3600 seconds on `/v1/approvals`, whose event stream stays open).
+
+**Getting a credential for an outside client.** The proxy cannot mint credentials, because it does not forward `/authenticate` or `/admin/*`, so a key is made inside the cluster, from a pod carrying the admin-client label (or `kubectl port-forward`; see "Network exposure and listener TLS"). The coordinator accepts exactly two bearer credentials on `/v1/*`: a session token from `POST /authenticate` (it lasts an hour and is held in the coordinator's memory) and a `kcak_` API key. **An OIDC token is not accepted on `/v1/*` directly**: it is only an input to `POST /authenticate`, which the proxy does not forward, so an outside client cannot use an identity provider's token as its credential. An outside automation therefore holds an API key. An operator holding `admin:users` Admin (and every grant the user holds) mints a regular key for the user in cluster: `kubeclaw-admin api-key create --username <name> --name <label> [--expires-in-secs N]`, and hands the plaintext over once (an API key cannot create keys, so it cannot make itself persistent). A key that must decide approvals (`--approvals`, for runs started with `approvals: true`) can only be created by its own user: the user opens a one-time in-cluster session (logs in with `kubeclaw-admin` from an admin-client pod or a port-forward, or through kc-approval-ui) and runs `kubeclaw-admin api-key create --username <self> --name <label> --approvals`; an operator cannot do it on their behalf (`403 approvals_key_self_only`). Without such a key an approvals run waits until its request expires (risk 436).
+
+**Set it up: two operator steps, both required.** A start is authorized under the channel `kubeclaw-api`, so the channel's own permissions cap what the user holds. Without step 1 or step 2 every start is `403 api_not_permitted` (fail closed), and the authorization audit row (`kubeclaw-admin audit authz --resource api:agent_runs`, `via` `api`) says which cap denied. Do both once, as an operator holding every permission you grant (the escalation guard refuses a role the operator does not itself cover):
+
+```bash
+# Step 1: a role bound to the CHANNEL INSTANCE, carrying what the API may use: the start itself, each profile, and the tools those profiles use.
+# This role is an EXAMPLE: the profile, tool and credential names are yours (replace <tool> and <credential-id>).
+cat > api-runner.json <<'JSON'
+{"permissions": [
+  {"verb": "invoke", "resource": "api:agent_runs"},
+  {"verb": "invoke", "resource": "agent:general"},
+  {"verb": "invoke", "resource": "tool:<tool>"},
+  {"verb": "invoke", "resource": "credential:<credential-id>"}
+]}
+JSON
+kubeclaw-admin role put api-runner --file api-runner.json
+kubeclaw-admin binding create --role api-runner --subject-kind channel_instance --subject kubeclaw-api
+
+# Step 2: the instance's ceiling_role, the same role. PUT replaces the WHOLE instance: read it, keep its fields, and send "type": "api" again.
+kubeclaw-admin channel-instance get kubeclaw-api            # note config, system_prompt, conversation_retention_days if set
+cat > kubeclaw-api.json <<'JSON'
+{"id": "kubeclaw-api", "type": "api", "config": {}, "ceiling_role": "api-runner"}
+JSON
+kubeclaw-admin channel-instance put --file kubeclaw-api.json
+```
+
+Step 1 gives the channel its permissions. Step 2 is needed because `kubeclaw-api` has `verification` `none`: the permissions of such a channel are capped by its `ceiling_role`, or, when none is set, by the install-wide `unverified-ceiling` role, which is empty by default. A role bound without the `ceiling_role`, or the reverse, leaves the API closed. A wide role widens the API only as far as each user's own grants reach: the effective permission set is always the intersection of the user's grants and the channel's.
+
+**Grant the users.** Each user who may start runs holds `invoke api:agent_runs`, `invoke agent:<profile>` for each profile they may run and the tools those profiles name (`invoke tool:<name>` and, for a tool with a credential, `invoke credential:<id>`): `kubeclaw-admin role put` and `binding create --subject-kind user --subject <name>` as usual. Then the user (or an operator for them) creates an API key with `kubeclaw-admin api-key create --username <name> --name <label>` and runs `kubeclaw-admin run start --profile general --task "..." --api-key <key>`. The profile must allow `background` mode. A key created with `--approvals` is a full key and works here too.
+
+**Caps.** `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` (default 5, `1..=20`) bounds one user's pending, running and waiting API runs (the next start is `429 too_many_runs`). The shared caps of background runs apply as well: 20 running background tasks per user over every task source and `KUBECLAW_AGENT_MAX_BACKGROUND` for the install (`429 capacity_reached`). The API cap is exact: the starts of one user are serialized, first by an in-process per-user lock (a waiter holds nothing else) and then by a database lock, within a total budget of 10 seconds; a start that waits that long behind another start of the same user is `409 request_in_progress` (the text names no `Idempotency-Key`), and one that finds every start slot of the process taken by other users' starts is `503 start_busy` with `Retry-After: 2` (retry), so the count and the insert cannot interleave and one user's queued starts cannot hold slots other users need. The 20-task and global caps can still be lost to a start from another source (a non-API start of the same user) after the count was read: see Idempotency. A start refused for a cap before the run is created writes no task row, so its `Idempotency-Key` is not burned.
+
+**Budgets and quotas on `kubeclaw-api`.** Nothing limits the API until the operator does: the kind `agent_run` has no seeded bucket. Seed a channel bucket and a channel budget BEFORE enabling the API for users, for example `kubeclaw-admin quota set --channel-instance kubeclaw-api --kind agent_run --capacity 200 --refill-per-second 0.05`, the same for `--kind task_create` and `--kind tool_invocation`, and `kubeclaw-admin usage budget set --channel-instance kubeclaw-api ...` (see "Usage accounting and budgets"). A run's model calls record under `kubeclaw-api`, so user and group budgets apply too; a budget refusal ends a run as it ends any run. The per-user caps above are the only default.
+
+**Idempotency.** A start with `--idempotency-key <k>` (the `Idempotency-Key` header) derives the run id from the user, the key and the profile: the same key and profile again answers `200` with the same run and starts nothing, whatever the task text. Once the run is deleted, erased or removed by retention the key is burned: the same key answers `409 idempotency_key_used`; use a new key. A start refused for a cap before the run is created burns nothing; one that lost the running-task cap to a concurrent non-API start of the same user burns a sent key, and its `429` text says so (`this Idempotency-Key is used up`): retry with a new key.
+
+**Approvals.** By default a run is started without approvals: a tool that needs approval (`requires_approval`, an `ask` from a guard) is not offered to it. With `--approvals` the run parks (`waiting`) on such a call and the owner decides it on `/v1/approvals` (and its SSE stream, or kc-approval-ui) with a session or an API key created with `--approvals`; an undecided request expires after `KUBECLAW_AGENT_RUN_APPROVAL_SECONDS`. A run started through the API stores no channel notice and no hook notice (no adapter could show them), and an automation holding a regular key cannot decide: its request waits until it expires and the run is given the expiry text (risk 436). Progress is polling only.
+
+The worked sequence: the start answers `202` with `approvals: true`; poll `GET /v1/agent-runs/<id>` until `status` is `waiting` and `pending_approval_id` is set; `GET /v1/approvals/<pending_approval_id>` returns the request and its `arguments_sha256`; `POST /v1/approvals/<pending_approval_id>/decision` with `{"decision":"approve","arguments_sha256":"<that value>"}` decides it (`409 arguments_mismatch` when the hash differs), with a session or an API key created with `kubeclaw-admin api-key create --username <u> --name <n> --approvals`; the run resumes and the next `GET` shows its progress. The routes are in `docs/ADMIN-API.md` ("Agent runs API", "User approvals").
+
+**Retention and growth.** Each API run keeps one conversation, one task row, one run row and its audit rows until something removes them: the owner's `run delete`, a user erase, or the retention settings, all of which default to keep. Set `conversation_retention_days` on `kubeclaw-api` (its conversations hold no messages and age from their creation; a run that has not ended is skipped as open work), `KUBECLAW_RETENTION_AGENT_RUN_DAYS` and `KUBECLAW_RETENTION_TASK_RESULT_DAYS`, or the table grows with every run. Agent-run retention also deletes the `run:<id>` conversation of each pruned run that was started through the API (an unreferenced one only; a conversation a live run or running task still uses stays), so it no longer leaves conversations behind when the instance's own conversation retention is off. A result is text only (files and links are dropped), at most 16000 characters; after the task-result retention only the 2000-character preview remains (`result_source` is then `preview`). The tool output rules apply to the run's tool results.
+
+**Limits.** One coordinator replica is enforced by the singleton lock; the per-user start lock is a database lock, and the long-poll waiter caps are per process (risk 440). Deleting the instance `kubeclaw-api` removes every API run and the API answers `503 agent_run_api_unavailable` until the next coordinator start; the flag is read at startup only. No attachments on a start, no transcript reading and no event stream. Accepted risks 434 to 440 in `docs/PROJECT-STATE.md`.
+
+**Upgrading to the agent runs API (migration 0096).** Migration `0096` replaces the check constraint on `agent_run.started_by` so that `api` is allowed beside `model` and `capability`; it adds no table, column or index. The drop and re-add are brief and the validation takes only a share-update-exclusive lock, so the first start is not slower and writes are not blocked. Rows from before read exactly as they did. The routes stay off (`KUBECLAW_AGENT_RUN_API` defaults to `false`) until you set it; a coordinator that does not know the migration refuses to start after a binary rollback, as for any migration (see "Upgrading", step 8).
 
 ## Operating externally-deployed capabilities (G6a)
 
@@ -3293,8 +5179,10 @@ and cluster DNS; `restricted-dns` already resolves every namespace's `*.svc.clus
 - **The reference policy is advisory unless applied.** Outside the kubeclaw namespace KubeClaw's workload egress policy
   does not apply; the reference policy (`deploy/reference/capability-namespace-networkpolicy.yaml`) is what keeps the
   capability from reaching model providers directly. Apply it (risk 215).
-- **The broker has no ingress policy**, so the exchange route is reachable by anything that can reach the broker
-  (risk 214).
+- **The broker ingress admits only same-namespace pods and capability pods of labelled namespaces on 8443** (and only the
+  coordinator on 8444), so the exchange route is no longer reachable by anything that can reach the broker; a pod of
+  another install is refused. A capability pod in another namespace needs the namespace label and
+  `kubeclaw.io/role: capability` (risk 214, narrowed).
 
 ### TLS
 
@@ -3557,16 +5445,16 @@ kubectl -n kubeclaw set env deployment/broker KUBECLAW_SECRET_BACKEND=kubernetes
 kubectl -n kubeclaw set env deployment/coordinator KUBECLAW_SECRET_BACKEND=kubernetes
 ```
 
-`deploy/secret-namespaces` binds the Roles to the ServiceAccount `broker` in namespace `kubeclaw`; edit the RoleBinding subject if
-your namespace differs. The component's NetworkPolicy and CiliumNetworkPolicy allow the broker to reach the API server on
+`deploy/secret-namespaces` binds the Roles to the ServiceAccount `broker` in namespace `kubeclaw`; for another namespace set `data.namespace` in a copy's
+`install-namespace.yaml` ("Several installs in one cluster"). The component's NetworkPolicy and CiliumNetworkPolicy allow the broker to reach the API server on
 443/6443/8443 only (post-DNAT ports; add your distribution's port if it differs) and assume the default `kubernetes.default`
 address `10.96.0.1`.
 
-* Managed secrets are one Secret each in `kubeclaw-secrets`, named `kcs-<16 hex of sha256(owner 0x00 key)>` (owner is `shared`
+* Managed secrets are one Secret each in `kubeclaw-secrets` (`KUBECLAW_SECRETS_NAMESPACE`), named `kcs-<16 hex of sha256(owner 0x00 key)>` (owner is `shared`
   or the user's uuid), labelled `kubeclaw.io/secret-owner`, with data keys `value` and, for user keys, `host` and `port` (the
   binding). The names are hashed on purpose: use the label to find a user's objects. A user's key is stored under the service's
   uuid.
-* External secrets live in `kubeclaw-secrets-external`, a namespace name that is fixed in the broker (never operator-supplied).
+* External secrets live in `kubeclaw-secrets-external` (the default of `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE`; the install's `<namespace>-secrets-external` when you follow "Several installs in one cluster"), a namespace the broker reads once at startup from its environment.
   The broker's Role there is `get` only. Create one yourself and register a pointer:
 
 ```bash
@@ -3676,7 +5564,9 @@ kubeclaw-admin service add github --url https://api.github.com --auth bearer --s
 kubeclaw-admin service add acme   --url https://api.acme.io/v1 --auth header:X-Api-Key --per-user
 kubeclaw-admin service ls --status pending                                   # also --user <username>, --operator
 kubeclaw-admin service get <id>
-kubeclaw-admin service approve <id>                                          # also reject | disable
+kubeclaw-admin service approve <id>                                          # pending|disabled -> active; prints "<name> <status>"
+kubeclaw-admin service reject <id>                                           # pending -> rejected
+kubeclaw-admin service disable <id>                                          # pending|active -> disabled
 kubeclaw-admin service rm <id>                                               # deletes the backend keys first, then the rows
 ```
 
@@ -3801,6 +5691,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 | `admin:tool_output_rules` | tool output rules (`tool-output-rule ls`, `get`, `put`, `delete`); a rule's matcher value may itself be a secret, and a reader of the grant sees it |
 | `admin:tools` | tool registry entries |
 | `admin:turns` | listing and cancelling running/queued turns |
+| `admin:usage` | model usage reports and usage budgets (`usage report`, `calls`, `budget list`, `show` need `read`; `budget set`, `remove` need `admin`) |
 | `admin:users` | local users, passwords, enable/disable, linked channel identities and re-link state |
 | `admin:volumes` | managed volume classes and their instances (`volume put`, `get`, `list`, `delete`, `instances`); also needed, besides `admin:tools` or `admin:sandboxes`, to register or update a tool or sandbox so that it names a volume class it did not name before |
 
@@ -3941,7 +5832,7 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
 
 1. Apply the new coordinator and broker images; the coordinator's migration run applies `0034_secret_backends.sql` through
    `0037_service_notice.sql`. Nothing else changes for an install that stays on `file` and never creates a service.
-2. Apply `deploy/base` again: the broker `8444` Service port and container port, the `broker-ingress` rule and the coordinator's
+2. Apply your overlay again (`kubectl apply -k <your overlay>`, never `deploy/base` on its own): the broker `8444` Service port and container port, the `broker-ingress` rule and the coordinator's
    egress to 8444, and the optional policy mount and new env on the coordinator. The broker pod keeps
    `automountServiceAccountToken: false` unless you add the `secret-backend-kubernetes` component.
 3. `credential_ref.kind` in the catalog schema is now `"Secret" | "file" | "k8s" | "vault"` (`vault` takes `path` and `field`);
@@ -3955,9 +5846,9 @@ kubectl -n kubeclaw run probe --rm -i --restart=Never --labels=kubeclaw.io/workl
 7. Rollback: a **config** rollback to `file` needs no database change (see "Switching backends: order, smoke test and rollback"
    above). A **binary** rollback does not work against the migrated schema: the store runs its migrations without ignoring
    unknown ones, so an older coordinator refuses to start (`VersionMissing`) once `0034`-`0037` are applied. Restore the database
-   from a backup taken before the upgrade, or drop the four migrations' objects by hand and delete their rows from
+   from a backup taken before the upgrade (see "Backup and restore" and "Upgrading"), or drop the four migrations' objects by hand and delete their rows from
    `_sqlx_migrations`. Managed secrets stay in the backend and are simply unused.
-8. Postgres 15 or newer is required (`0034` uses `UNIQUE NULLS NOT DISTINCT`).
+8. Postgres 15 or newer is required (`0034` uses `UNIQUE NULLS NOT DISTINCT`); the bundled image is 16.
 
 ## Open items carried from the design
 

@@ -2,16 +2,15 @@
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
-use kubeclaw_policy::Verb;
 use kubeclaw_store::registration_policy::{self, RegistrationPolicyRecord};
 use serde::{Deserialize, Serialize};
 
 use super::error::AdminError;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:registration";
 
 #[derive(Serialize)]
 pub struct RegistrationView {
@@ -50,10 +49,8 @@ pub struct PutBody {
 
 pub async fn get_registration_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
 ) -> Result<Json<RegistrationView>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let rec = registration_policy::get(&state.pool).await.map_err(|e| {
         tracing::error!(error = %e, "reading the registration policy failed");
         AdminError::internal()
@@ -63,11 +60,9 @@ pub async fn get_registration_route(
 
 pub async fn put_registration_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<PutBody>,
 ) -> Result<Json<RegistrationView>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let policy = registration_policy::normalize(
         &body.mode,
         body.allowed_groups,

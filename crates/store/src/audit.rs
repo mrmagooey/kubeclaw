@@ -57,16 +57,18 @@ pub struct AuditRow {
 /// planner, and once Postgres switches a cached prepared statement to its
 /// generic plan it can no longer use any index (measured: 0.8 ms with the
 /// index, ~800 ms without, on 1.18M rows). Every value is still bound.
+#[allow(clippy::too_many_arguments)]
 pub async fn list_authz_audit(
     pool: &PgPool,
     principal: Option<Uuid>,
     verdict: Option<&str>,
     resource: Option<&str>,
     since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
     before_id: Option<i64>,
     limit: i64,
 ) -> anyhow::Result<Vec<AuditRow>> {
-    let rows = build_list_authz_audit(principal, verdict, resource, since, before_id, limit)
+    let rows = build_list_authz_audit(principal, verdict, resource, since, until, before_id, limit)
         .build_query_as()
         .fetch_all(pool)
         .await?;
@@ -81,16 +83,34 @@ pub fn build_list_authz_audit<'a>(
     verdict: Option<&'a str>,
     resource: Option<&'a str>,
     since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
     before_id: Option<i64>,
     limit: i64,
 ) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
-    let mut q = sqlx::QueryBuilder::new(
-        r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
+    let mut q = sqlx::QueryBuilder::new(AUDIT_SELECT);
+    push_audit_filters(&mut q, principal, verdict, resource, since, until);
+    if let Some(b) = before_id {
+        q.push(" AND a.id < ").push_bind(b);
+    }
+    q.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit);
+    q
+}
+
+const AUDIT_SELECT: &str = r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.agent_run_id, a.created_at
            FROM authz_audit a
            LEFT JOIN "user" u ON u.id = a.principal
-           WHERE TRUE"#,
-    );
+           WHERE TRUE"#;
+
+/// The filters shared by the list route and the export: `since` is `created_at >=`, `until` is `created_at <`.
+fn push_audit_filters<'a>(
+    q: &mut sqlx::QueryBuilder<'a, sqlx::Postgres>,
+    principal: Option<Uuid>,
+    verdict: Option<&'a str>,
+    resource: Option<&'a str>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+) {
     if let Some(p) = principal {
         q.push(" AND a.principal = ").push_bind(p);
     }
@@ -103,11 +123,58 @@ pub fn build_list_authz_audit<'a>(
     if let Some(s) = since {
         q.push(" AND a.created_at >= ").push_bind(s);
     }
-    if let Some(b) = before_id {
-        q.push(" AND a.id < ").push_bind(b);
+    if let Some(u) = until {
+        q.push(" AND a.created_at < ").push_bind(u);
     }
-    q.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit);
+}
+
+/// Filters of an audit export (docs/specs/2026-12-01-v2-data-governance.md 7.1); the same meaning as the list route's.
+#[derive(Debug, Clone, Default)]
+pub struct ExportFilters {
+    pub principal: Option<Uuid>,
+    pub verdict: Option<String>,
+    pub resource: Option<String>,
+    pub since: Option<DateTime<Utc>>,
+    pub until: Option<DateTime<Utc>>,
+}
+
+/// The prefix cutoff of an export batch (spec 7.2): the smallest id created within the last 5 seconds among the 10 000 newest ids, else
+/// one past the greatest id. Only ids strictly below it are served. The window bounds the scan (`authz_audit` has no index on
+/// `created_at` alone); a window full of young rows only makes the cutoff more conservative. An empty table gives 1.
+pub async fn export_cutoff(pool: &PgPool) -> anyhow::Result<i64> {
+    let cutoff: i64 = sqlx::query_scalar(EXPORT_CUTOFF_SQL).fetch_one(pool).await?;
+    Ok(cutoff)
+}
+
+#[doc(hidden)]
+pub const EXPORT_CUTOFF_SQL: &str = "SELECT COALESCE(
+  (SELECT min(id) FROM (SELECT id, created_at FROM authz_audit ORDER BY id DESC LIMIT 10000) w
+    WHERE created_at > now() - interval '5 seconds'),
+  (SELECT COALESCE(max(id), 0) + 1 FROM authz_audit))";
+
+/// The batch query `export_batch` runs, unexecuted (public only so the plan test explains the exact SQL): ids in `(after_id, cutoff)`
+/// ascending, at most `limit`.
+#[doc(hidden)]
+pub fn build_export_batch<'a>(
+    f: &'a ExportFilters,
+    after_id: i64,
+    cutoff: i64,
+    limit: i64,
+) -> sqlx::QueryBuilder<'a, sqlx::Postgres> {
+    let mut q = sqlx::QueryBuilder::new(AUDIT_SELECT);
+    q.push(" AND a.id > ").push_bind(after_id);
+    q.push(" AND a.id < ").push_bind(cutoff);
+    push_audit_filters(&mut q, f.principal, f.verdict.as_deref(), f.resource.as_deref(), f.since, f.until);
+    q.push(" ORDER BY a.id ASC LIMIT ").push_bind(limit);
     q
+}
+
+/// One export batch (spec 7.2): ascending ids greater than `after_id` and below a cutoff computed now (`export_cutoff`), at most `limit`.
+/// Each call is its own pool query, so no connection is held between batches. An empty result ends the export.
+pub async fn export_batch(pool: &PgPool, f: &ExportFilters, after_id: i64, limit: i64) -> anyhow::Result<Vec<AuditRow>> {
+    let cutoff = export_cutoff(pool).await?;
+    let rows = build_export_batch(f, after_id, cutoff, limit).build_query_as().fetch_all(pool).await?;
+    Ok(rows)
 }
 
 /// `INSERT INTO authz_audit` for every row with no model rationale (the column stays NULL). `via` must come only from a
@@ -460,6 +527,74 @@ pub async fn insert_notice_audit(
     .bind(turn_id)
     .bind(format!("channel:{channel_instance}"))
     .execute(conn)
+    .await?;
+    Ok(())
+}
+
+/// A scheduler deny row: `(principal, 'invoke', resource, 'deny', reason, now())`, no via.
+pub async fn insert_schedule_deny_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: Uuid,
+    resource: &str,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        r#"
+        INSERT INTO authz_audit (principal, verb, resource, verdict, reason, created_at)
+        VALUES ($1, 'invoke', $2, 'deny', $3, now())
+        "#,
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(reason)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A tool-output-rule row: `(principal, 'invoke', resource, verdict, reason, via 'tool_output_rules', agent_run_id,
+/// now())`.
+pub async fn insert_tool_output_rule_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: Option<Uuid>,
+    resource: &str,
+    verdict: &str,
+    reason: &str,
+    agent_run: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, agent_run_id, created_at) \
+         VALUES ($1, 'invoke', $2, $3, $4, 'tool_output_rules', $5, now())",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(verdict)
+    .bind(reason)
+    .bind(agent_run)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// A turn-cancel row: `(principal, resource, verb, 'allow', reason, turn_id)`; `created_at` takes the column default.
+pub async fn insert_turn_cancel_audit(
+    db: impl sqlx::PgExecutor<'_>,
+    principal: Option<Uuid>,
+    resource: &str,
+    verb: &str,
+    reason: &str,
+    turn_id: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, resource, verb, verdict, reason, turn_id) \
+         VALUES ($1, $2, $3, 'allow', $4, $5)",
+    )
+    .bind(principal)
+    .bind(resource)
+    .bind(verb)
+    .bind(reason)
+    .bind(turn_id)
+    .execute(db)
     .await?;
     Ok(())
 }

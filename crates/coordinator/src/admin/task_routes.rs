@@ -7,7 +7,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::task::{self, CancelTaskOutcome, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::PrincipalId;
@@ -15,10 +15,9 @@ use serde::Deserialize;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminState};
 
-const GRANT: &str = "admin:tasks";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -62,6 +61,7 @@ fn task_json(row: &TaskRow) -> serde_json::Value {
         "result_is_error": row.result_is_error,
         "result_preview": row.result_preview,
         "result_filtered": row.result_filtered.as_str(),
+        "result_pruned_at": row.result_pruned_at.map(|t| t.to_rfc3339()),
         "nested_calls": row.nested_calls,
     })
 }
@@ -76,13 +76,10 @@ fn parse_id(id: &str) -> Result<TaskId, AdminError> {
 /// unknown username), then the keyset query (`limit + 1` rows, the extra one decides `next_cursor`).
 pub async fn list_tasks_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListTasksQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
-
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
@@ -95,9 +92,7 @@ pub async fn list_tasks_route(
     let filter = match &q.user {
         Some(username) => {
             let id: Option<uuid::Uuid> =
-                sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                    .bind(username)
-                    .fetch_optional(&state.pool)
+                kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                     .await
                     .map_err(internal)?;
             Some(PrincipalId(id.ok_or_else(|| {
@@ -115,20 +110,16 @@ pub async fn list_tasks_route(
 
 pub async fn get_task_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     let row = task::get_task(&state.pool, id)
         .await
         .map_err(internal)?
         .ok_or_else(|| AdminError::not_found(format!("no task with id `{}`", id.0)))?;
     let username: Option<String> =
-        sqlx::query_scalar(r#"SELECT username FROM "user" WHERE id = $1"#)
-            .bind(row.principal.0)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::username_by_id(&state.pool, row.principal.0)
             .await
             .map_err(internal)?;
     let mut v = task_json(&TaskRow {
@@ -147,11 +138,9 @@ pub async fn get_task_route(
 /// `authz_audit` row under `task:<id>` and the durable `cancelled_by = 'admin:<operator>'`.
 pub async fn cancel_task_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let outcome = task::admin_cancel_task(&state.pool, id, principal)
         .await

@@ -11,7 +11,7 @@ use capability_auth_proxy::proxy::{
     load_keys_until_ready, router, ProxyConfig, ProxyState, BODY_LIMIT,
 };
 use futures_util::StreamExt;
-use kubeclaw_broker::KeyRing;
+use kubeclaw_capability_sdk::KeyRing;
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};

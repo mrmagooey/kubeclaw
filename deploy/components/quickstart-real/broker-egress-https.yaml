@@ -1,0 +1,31 @@
+# Additive to the base's `broker-egress`: the broker may dial any address outside the cluster on TCP 443. The exceptions are the
+# link-local range (cloud metadata, 169.254.169.254), the carrier-grade NAT range 100.64.0.0/10 and the three RFC 1918 ranges, so the
+# policy admits public addresses only; the pod and Service CIDRs the base already pins (broker.yaml KUBECLAW_INTERNAL_RANGES,
+# minikube's defaults) are listed too, though 10.0.0.0/8 and 172.16.0.0/12 cover them, so a cluster with other CIDRs patches
+# the same two literals INSTALL's pinned-address table names. Every `except` entry lies inside the 0.0.0.0/0 it narrows, as the API
+# server requires.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quickstart-broker-egress-https
+spec:
+  podSelector:
+    matchLabels:
+      app: broker
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 10.244.0.0/16
+              - 10.96.0.0/12
+      ports:
+        - protocol: TCP
+          port: 443

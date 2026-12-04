@@ -337,6 +337,7 @@ impl Resolve for FilteringResolver {
                 .collect();
             let survivors = filter_addrs(addrs, exempt, &internal_ranges, api_server);
             if survivors.is_empty() {
+                crate::metrics::dns_denied();
                 return Err(Box::new(ResolverDenied { host: host.clone() })
                     as Box<dyn std::error::Error + Send + Sync>);
             }

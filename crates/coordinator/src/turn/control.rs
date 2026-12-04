@@ -76,6 +76,19 @@ impl Owner {
     pub fn principal(&self) -> PrincipalId {
         self.principal
     }
+
+    /// The owner's two fields, for the durable turn payload (`turn::durable`).
+    pub(crate) fn parts(&self) -> (PrincipalId, Option<&str>) {
+        (self.principal, self.anon_subject.as_deref())
+    }
+
+    /// The inverse of [`Self::parts`].
+    pub(crate) fn from_parts(principal: PrincipalId, anon_subject: Option<String>) -> Self {
+        Owner {
+            principal,
+            anon_subject,
+        }
+    }
 }
 
 /// Who cancelled a turn: recorded with the cancel, used for the audit row.
@@ -334,8 +347,69 @@ pub struct TurnInfo {
     pub cancelling: bool,
 }
 
+/// What [`TurnControl::counts`] reports: turns waiting for their key's slot, and turns holding one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TurnCounts {
+    pub queued: usize,
+    pub running: usize,
+}
+
+/// The restart bounds the shutdown paths consult (docs/specs/2026-12-02-v2-runtime-safety.md sections 2 and 3): the queued inbound
+/// turn left for the next process, and the drain-window End left for its resume. All zero (the `Default`) keeps today's behaviour; the
+/// coordinator binary sets them from `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, `KUBECLAW_TURN_MAX_RESUMES` and
+/// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (the same values its `Recovery` gets).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RestartPolicy {
+    /// `turn_recovery_max_age_secs`: the age beyond which recovery expires a queued inbound row.
+    pub recovery_max_age: Duration,
+    /// `turn_max_resumes`.
+    pub max_resumes: u32,
+    /// `turn_resume_max_age_secs`.
+    pub resume_max_age: Duration,
+}
+
+/// The margin the successor process gets to start (image pull, lock wait) before a left row would be too old to recover.
+pub const RESTART_MARGIN: Duration = Duration::from_secs(120);
+
+/// Whether a queued inbound turn of `age` is left `queued` for the next process on shutdown: the recovery max age exceeds the margin and
+/// the row is young enough that a successor starting within the margin still finds it recoverable. Pure.
+pub fn queued_survives_restart(recovery_max_age: Duration, age: chrono::Duration) -> bool {
+    if recovery_max_age <= RESTART_MARGIN {
+        return false;
+    }
+    let budget = recovery_max_age - RESTART_MARGIN;
+    chrono::Duration::from_std(budget).is_ok_and(|b| age <= b)
+}
+
+/// The drain-window End gate (spec 3): a completed turn's End that was only buffered in memory leaves its row `running` for the next
+/// process's resume when ALL hold. Pure; every condition is an argument.
+#[allow(clippy::too_many_arguments)]
+pub fn drain_end_left_for_resend(
+    shut_down: bool,
+    acks: bool,
+    buffered_only: bool,
+    max_resumes: u32,
+    resume_count: i32,
+    resume_max_age: Duration,
+    age: chrono::Duration,
+) -> bool {
+    if !shut_down || acks || !buffered_only || max_resumes == 0 {
+        return false;
+    }
+    if i64::from(resume_count) >= i64::from(max_resumes) {
+        return false;
+    }
+    if resume_max_age <= RESTART_MARGIN {
+        return false;
+    }
+    let budget = resume_max_age - RESTART_MARGIN;
+    chrono::Duration::from_std(budget).is_ok_and(|b| age <= b)
+}
+
 pub struct TurnControl {
     inner: Mutex<Inner>,
+    /// See [`RestartPolicy`]; zero until the binary (or a test) sets it.
+    restart: Mutex<RestartPolicy>,
     /// Notified whenever a key goes idle (`wait_idle`).
     idle: Notify,
     max_turn: Duration,
@@ -370,6 +444,8 @@ pub struct TurnControl {
     agent_run_limits: AgentRunLimits,
     /// The tool output rules (docs/specs/2026-11-29-v2-tool-output-rules.md); empty until the binary installs the loaded handle.
     output_rules: Arc<crate::output_rules::OutputRules>,
+    /// The speech-to-text fallback handle (docs/specs/2026-12-03-v2-voice.md E3); `None` unless `KUBECLAW_STT_UPSTREAM` is set.
+    stt: Option<Arc<super::stt::Stt>>,
 }
 
 /// The `KUBECLAW_SANDBOX_WARM*` knobs (W1).
@@ -414,10 +490,14 @@ pub const MAX_AGENT_CHAIN_DEPTH: u32 = 10;
 pub const DEFAULT_AGENT_MAX_RUN_DEPTH: u32 = 1;
 /// The ceiling of `KUBECLAW_AGENT_MAX_RUN_DEPTH`.
 pub const MAX_AGENT_RUN_DEPTH: u32 = 1;
+/// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` default and ceiling (docs/specs/2026-12-02-v2-agent-run-api.md section 5).
+pub const DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL: u32 = 5;
+pub const MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL: u32 = 20;
 
 /// What bounds subagent runs: `max_per_turn` counts `run_agent` and `start_agent` starts of one turn, `max_deadline_seconds` clamps a
 /// background run's `deadline_seconds`, `max_background` is the global cap of pending plus running background runs, and
-/// `allowed_models` is `KUBECLAW_GATEWAY_ALLOWED_MODELS` (a profile's `model` must be the coordinator model or listed here).
+/// `allowed_models` is `KUBECLAW_GATEWAY_ALLOWED_MODELS` plus every model routed in `KUBECLAW_MODEL_ROUTES` (a profile's `model` must be
+/// the coordinator model or listed here).
 /// `max_chain_depth` is `KUBECLAW_AGENT_MAX_CHAIN_DEPTH` (a `start_agent` from a turn deeper than it is refused) and `model_windows` is
 /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (docs/specs/2026-11-23-v2-subagent-hardening.md D1, D5).
 /// Not the admin's `AgentLimits`, which validates profile PUTs.
@@ -430,6 +510,8 @@ pub struct AgentRunLimits {
     pub max_chain_depth: u32,
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH` (N2): a run is offered `run_agent` only while its `run_depth` is below this; `0` disables nesting.
     pub max_run_depth: u32,
+    /// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL`: non-terminal API runs per user.
+    pub api_max_per_principal: u32,
     pub model_windows: std::collections::HashMap<String, u32>,
 }
 
@@ -450,6 +532,7 @@ impl Default for AgentRunLimits {
             allowed_models: Vec::new(),
             max_chain_depth: DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             max_run_depth: DEFAULT_AGENT_MAX_RUN_DEPTH,
+            api_max_per_principal: DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL,
             model_windows: std::collections::HashMap::new(),
         }
     }
@@ -470,6 +553,7 @@ impl TurnControl {
         let activity = crate::activity::ActivityHub::new(crate::activity::ActivityConfig::default());
         TurnControl {
             inner: Mutex::new(Inner::default()),
+            restart: Mutex::new(RestartPolicy::default()),
             idle: Notify::new(),
             max_turn,
             prepare_timeout: DEFAULT_PREPARE_TIMEOUT,
@@ -490,13 +574,20 @@ impl TurnControl {
             volume_barrier: crate::turn::volume::BARRIER_TIMEOUT,
             agent_run_limits: AgentRunLimits::default(),
             output_rules: crate::output_rules::OutputRules::empty(),
+            stt: None,
         }
     }
 
     /// The registry the coordinator binary builds from its parsed configuration. One function, so a test can pin that every
     /// configured bound reaches the registry (`tests/turn_tool_concurrency_wiring.rs`).
     pub fn from_config(config: &crate::config::CoordinatorConfig) -> Self {
-        Self::new(config.turn_max)
+        let control = Self::new(config.turn_max);
+        control.set_restart_policy(RestartPolicy {
+            recovery_max_age: Duration::from_secs(config.turn_recovery_max_age_secs),
+            max_resumes: config.turn_max_resumes,
+            resume_max_age: Duration::from_secs(config.turn_resume_max_age_secs),
+        });
+        control
             .with_approval_timeout(config.approval_timeout)
             .with_agent_run_approval(config.agent_run_approval)
             .with_approval_max_args_bytes(config.approval_max_args_bytes)
@@ -530,9 +621,10 @@ impl TurnControl {
                 max_per_turn: config.agent_max_per_turn,
                 max_deadline_seconds: config.agent_max_deadline_seconds,
                 max_background: config.agent_max_background,
-                allowed_models: config.gateway.allowed_models.clone(),
+                allowed_models: config.profile_allowed_models(),
                 max_chain_depth: config.agent_max_chain_depth,
                 max_run_depth: config.agent_max_run_depth,
+                api_max_per_principal: config.agent_run_api_max_per_principal,
                 model_windows: config.model_windows.clone(),
             })
     }
@@ -567,6 +659,16 @@ impl TurnControl {
 
     pub fn output_rules(&self) -> &Arc<crate::output_rules::OutputRules> {
         &self.output_rules
+    }
+
+    /// Installs the speech-to-text fallback (`None` keeps the audio-needs-a-capability turn error).
+    pub fn with_stt(mut self, stt: Option<Arc<super::stt::Stt>>) -> Self {
+        self.stt = stt;
+        self
+    }
+
+    pub fn stt(&self) -> Option<&Arc<super::stt::Stt>> {
+        self.stt.as_ref()
     }
 
     /// Sets whether tool definitions carry the `kubeclaw_rationale` property (`KUBECLAW_TOOL_RATIONALE`, default on).
@@ -726,6 +828,18 @@ impl TurnControl {
         self.prepare_timeout
     }
 
+    /// Running and queued turns over every key, read under the one lock (the `kubeclaw_turns_in_flight` and
+    /// `kubeclaw_turn_queue_depth` gauges). A running turn that is ending still counts as running until its guard drops.
+    pub fn counts(&self) -> TurnCounts {
+        let inner = self.lock();
+        let (mut running, mut queued) = (0, 0);
+        for slot in inner.slots.values() {
+            running += usize::from(slot.running.is_some());
+            queued += slot.queue.len();
+        }
+        TurnCounts { queued, running }
+    }
+
     /// The wall-clock turn deadline `run_turn` applies (spec D13).
     pub fn max_turn(&self) -> Duration {
         self.max_turn
@@ -739,18 +853,40 @@ impl TurnControl {
     /// Admits a message: runs now (idle key), queues FIFO (busy key, room), or is a
     /// duplicate / busy refusal. One lock, so the duplicate check and the insert are atomic.
     pub fn enter(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
-        self.admit(key, adm, true)
+        self.admit(key, adm, true, true)
+    }
+
+    /// `enter` for a queued inbound turn found by restart recovery (docs/specs/2026-11-30-v2-durable-turns.md T6): it was admitted once
+    /// already, so the per-owner queue cap does not apply; the per-key FIFO and its cap of `MAX_QUEUED_PER_KEY` do (`Busy(QueueFull)`).
+    /// An idle key returns `Running`: the caller handles both outcomes.
+    pub fn enter_recovered(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Entered {
+        self.admit(key, adm, true, false)
+    }
+
+    /// Whether `turn_id` is a turn this scheduler knows (running or queued): the orphan sweep's "live set".
+    pub fn is_live(&self, turn_id: &str) -> bool {
+        self.lock().by_turn.contains_key(turn_id)
+    }
+
+    /// The ids of every turn this scheduler knows (running or queued), for the orphan sweep's listing.
+    pub fn live_ids(&self) -> Vec<String> {
+        self.lock().by_turn.keys().cloned().collect()
+    }
+
+    /// Whether a turn holds `key`'s slot right now.
+    pub fn key_busy(&self, key: &SlotKey) -> bool {
+        self.lock().slots.get(key).is_some_and(|s| s.running.is_some())
     }
 
     /// The scheduler's admission: never waits, never queues. `None` = the key is busy.
     pub fn try_start(self: &Arc<Self>, key: SlotKey, adm: Admission) -> Option<SlotGuard> {
-        match self.admit(key, adm, false) {
+        match self.admit(key, adm, false, true) {
             Entered::Running(guard) => Some(guard),
             _ => None,
         }
     }
 
-    fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool) -> Entered {
+    fn admit(self: &Arc<Self>, key: SlotKey, adm: Admission, may_queue: bool, owner_cap: bool) -> Entered {
         let now = Utc::now();
         let mut inner = self.lock();
         if inner.shut_down {
@@ -804,7 +940,7 @@ impl TurnControl {
         if queued_len >= MAX_QUEUED_PER_KEY {
             return Entered::Busy(BusyReason::QueueFull);
         }
-        if owner_queued >= MAX_QUEUED_PER_OWNER {
+        if owner_cap && owner_queued >= MAX_QUEUED_PER_OWNER {
             return Entered::Busy(BusyReason::OwnerCap);
         }
         let (grant, rx) = oneshot::channel();
@@ -1128,6 +1264,21 @@ impl TurnControl {
         }
     }
 
+    /// Sets the restart bounds (see [`RestartPolicy`]).
+    pub fn set_restart_policy(&self, policy: RestartPolicy) {
+        *self.restart.lock().unwrap_or_else(|e| e.into_inner()) = policy;
+    }
+
+    /// The restart bounds.
+    pub fn restart_policy(&self) -> RestartPolicy {
+        *self.restart.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Whether `shutdown` ran: the shutdown flag of docs/specs/2026-12-01-v2-turn-resume.md section 11 (a cut turn's row stays `running`).
+    pub fn is_shut_down(&self) -> bool {
+        self.lock().shut_down
+    }
+
     fn is_busy(&self, key: &SlotKey) -> bool {
         self.lock().slots.contains_key(key)
     }
@@ -1166,6 +1317,44 @@ impl TurnControl {
 mod tests {
     use super::*;
 
+    fn secs(n: i64) -> chrono::Duration {
+        chrono::Duration::seconds(n)
+    }
+
+    #[test]
+    fn the_queued_gate_needs_a_max_age_above_the_margin_and_a_young_enough_row() {
+        let max = |n| Duration::from_secs(n);
+        // Max age 0 or at most 120 s: never left.
+        assert!(!queued_survives_restart(max(0), secs(0)));
+        assert!(!queued_survives_restart(max(60), secs(0)));
+        assert!(!queued_survives_restart(max(120), secs(0)));
+        // 121 s: only a row of age 0 or 1 s.
+        assert!(queued_survives_restart(max(121), secs(1)));
+        assert!(!queued_survives_restart(max(121), secs(2)));
+        // 900 s: exactly at the margin (780 s) is left, one second more is not.
+        assert!(queued_survives_restart(max(900), secs(0)));
+        assert!(queued_survives_restart(max(900), secs(780)));
+        assert!(!queued_survives_restart(max(900), secs(781)));
+    }
+
+    #[test]
+    fn the_drain_gate_is_false_when_any_one_of_its_conditions_is_false() {
+        let max = Duration::from_secs(3600);
+        let gate = |shut, acks, buffered, max_resumes, count, age| {
+            drain_end_left_for_resend(shut, acks, buffered, max_resumes, count, max, secs(age))
+        };
+        assert!(gate(true, false, true, 3, 0, 10));
+        assert!(!gate(false, false, true, 3, 0, 10), "not shutting down");
+        assert!(!gate(true, true, true, 3, 0, 10), "an acks instance");
+        assert!(!gate(true, false, false, 3, 0, 10), "the End was not only buffered");
+        assert!(!gate(true, false, true, 0, 0, 10), "max_resumes 0");
+        assert!(!gate(true, false, true, 3, 3, 10), "resumes exhausted");
+        assert!(gate(true, false, true, 3, 2, 10), "one resume left");
+        assert!(gate(true, false, true, 3, 0, 3480), "exactly at the margin");
+        assert!(!gate(true, false, true, 3, 0, 3481), "too old");
+        assert!(!drain_end_left_for_resend(true, false, true, 3, 0, Duration::from_secs(120), secs(0)));
+    }
+
     #[test]
     fn default_turn_control_has_an_enabled_hub() {
         let c = TurnControl::default();
@@ -1193,10 +1382,34 @@ mod tests {
     }
 
     #[test]
+    fn from_config_feeds_run_admission_the_gateway_list_plus_routed_models() {
+        let mut config = crate::config::CoordinatorConfig::from_lookup(&|k| {
+            let v = match k {
+                "KUBECLAW_DATABASE_URL" => "postgres://u:p@postgres:5432/k",
+                "KUBECLAW_NAMESPACE" => "ns",
+                "KUBECLAW_CATALOG_PATH" => "/c.json",
+                "KUBECLAW_KEYRING_PATH" => "/k.json",
+                "KUBECLAW_BROKER_ANTHROPIC_BASE_URL" => "http://b/anthropic",
+                "KUBECLAW_RESTRICTED_DNS_IP" => "10.0.0.1",
+                "KUBECLAW_WORKSPACE_INIT_IMAGE" => "img",
+                "KUBECLAW_GATEWAY_ALLOWED_MODELS" => "g1",
+                "KUBECLAW_LLM_PROVIDERS" => "openai=openai_chat:chat",
+                "KUBECLAW_MODEL_ROUTES" => "routed-model=openai;g1=openai",
+                _ => return None,
+            };
+            Some(v.into())
+        })
+        .unwrap();
+        assert_eq!(TurnControl::from_config(&config).agent_run_limits().allowed_models, ["g1", "routed-model"]);
+        config.llm = Default::default();
+        assert_eq!(TurnControl::from_config(&config).agent_run_limits().allowed_models, ["g1"]);
+    }
+
+    #[test]
     fn agent_run_limits_default_and_builder() {
         let d = TurnControl::default();
-        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, model_windows: Default::default() });
-        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, model_windows: [("m".to_string(), 64_000)].into() };
+        assert_eq!(d.agent_run_limits(), &AgentRunLimits { max_per_turn: 8, max_deadline_seconds: 3600, max_background: 50, allowed_models: vec![], max_chain_depth: 3, max_run_depth: 1, api_max_per_principal: 5, model_windows: Default::default() });
+        let l = AgentRunLimits { max_per_turn: 2, max_deadline_seconds: 60, max_background: 3, allowed_models: vec!["m".into()], max_chain_depth: 1, max_run_depth: 0, api_max_per_principal: 2, model_windows: [("m".to_string(), 64_000)].into() };
         assert_eq!(TurnControl::default().with_agent_run_limits(l.clone()).agent_run_limits(), &l);
     }
 
@@ -1261,6 +1474,22 @@ mod tests {
             Entered::Queued(w) => w,
             _ => panic!("expected Queued"),
         }
+    }
+
+    #[tokio::test]
+    async fn counts_sum_running_and_queued_turns_over_every_key() {
+        let c = Arc::new(TurnControl::default());
+        assert_eq!(c.counts(), TurnCounts { queued: 0, running: 0 });
+        let g1 = running(c.enter(key(), adm("t1", 1, None)));
+        let _w2 = queued(c.enter(key(), adm("t2", 1, None)));
+        let _w3 = queued(c.enter(key(), adm("t3", 1, None)));
+        let other = SlotKey::new("chan", "other");
+        let _g4 = running(c.enter(other.clone(), adm("t4", 1, None)));
+        let _w5 = queued(c.enter(other, adm("t5", 1, None)));
+        assert_eq!(c.counts(), TurnCounts { queued: 3, running: 2 });
+        drop(g1);
+        // t2 was handed the slot: one fewer queued, still two running.
+        assert_eq!(c.counts(), TurnCounts { queued: 2, running: 2 });
     }
 
     #[tokio::test]
@@ -1340,6 +1569,30 @@ mod tests {
             Entered::Queued(_)
         ));
         drop((mine, theirs));
+    }
+
+    #[tokio::test]
+    async fn a_recovered_entry_ignores_the_owner_cap_but_not_the_key_cap() {
+        let c = Arc::new(TurnControl::default());
+        let _g = running(c.enter(key(), adm("run", 1, None)));
+        let mut held = Vec::new();
+        for i in 0..MAX_QUEUED_PER_OWNER + 2 {
+            held.push(queued(c.enter_recovered(key(), adm(&format!("r{i}"), 1, None))));
+        }
+        assert!(matches!(
+            c.enter(key(), adm("live", 1, None)),
+            Entered::Busy(BusyReason::OwnerCap)
+        ));
+        while held.len() < MAX_QUEUED_PER_KEY {
+            held.push(queued(c.enter_recovered(key(), adm(&format!("f{}", held.len()), 2, None))));
+        }
+        assert!(matches!(
+            c.enter_recovered(key(), adm("over", 3, None)),
+            Entered::Busy(BusyReason::QueueFull)
+        ));
+        let idle = SlotKey::new("chan", "idle");
+        assert!(matches!(c.enter_recovered(idle.clone(), adm("i", 1, None)), Entered::Running(_)));
+        assert!(!c.key_busy(&idle), "the dropped guard freed the key");
     }
 
     #[tokio::test]
@@ -1818,7 +2071,7 @@ mod tests {
     async fn busy_carries_the_reason() {
         let c = Arc::new(TurnControl::default());
         let _g = running(c.enter(key(), adm("run", 1, None)));
-        match c.admit(key(), adm("sched", 1, None), false) {
+        match c.admit(key(), adm("sched", 1, None), false, true) {
             Entered::Busy(BusyReason::Busy) => {}
             other => panic!("expected Busy(Busy), got {other:?}"),
         }

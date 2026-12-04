@@ -50,9 +50,9 @@ use kubeclaw_broker::{CredentialId, KeyRing};
 
 pub const NAMESPACE: &str = "kubeclaw-e2e";
 
-/// The default minikube profile / kubectl context (`e2e/harness-lib.sh`: `PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-v2}"`);
+/// The default minikube profile / kubectl context (`e2e/harness-lib.sh`: `PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-e2e}"`);
 /// a test in `kube_context_pin.rs` keeps the two defaults equal.
-pub const DEFAULT_KUBE_CONTEXT: &str = "kubeclaw-v2";
+pub const DEFAULT_KUBE_CONTEXT: &str = "kubeclaw-e2e";
 
 /// The kubectl context every command is pinned to: `KUBECLAW_E2E_PROFILE` or [`DEFAULT_KUBE_CONTEXT`]. minikube names the
 /// context after the profile, so this is also the `-p` argument of every minikube call.
@@ -141,6 +141,23 @@ pub fn kubectl_cmd() -> Command {
 // broker or the coordinator (M1 removed that variable deliberately; the file is
 // the single source of truth). `KeyRing::generate(kid)` below fixes it.
 pub const SIGNING_KID: &str = "e2e-kid-1";
+
+/// Renders a kustomization directory (repo-relative) with `kubectl kustomize`; needs no cluster. Shared by the
+/// cluster-free `install_render.rs` and the cluster test `install_e2e.rs::production_overlay_passes_a_server_side_dry_run`.
+pub fn kustomize(rel_path: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..").canonicalize().expect("repo root");
+    let out = kubectl_cmd()
+        .args(["kustomize", rel_path])
+        .current_dir(root)
+        .output()
+        .expect("failed to spawn kubectl kustomize -- is kubectl on PATH?");
+    assert!(
+        out.status.success(),
+        "kubectl kustomize {rel_path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).expect("kustomize output is valid UTF-8")
+}
 
 /// Shared body for `kubectl`/`kubectl_run_rm` below -- the two differ in
 /// exactly one thing (the child's stdin), so this is the one place that
@@ -438,7 +455,28 @@ pub fn bring_up_broker_and_coordinator() -> Result<KeyRing> {
     // After the coordinator is up, since it is what runs the migrations
     // this statement then alters, and before any test seeds a fixture.
     relax_tool_image_check_for_local_images()?;
+    restart_key_caching_capabilities()?;
     Ok(keyring)
+}
+
+/// The capability Deployments that fetch and CACHE the broker's verify-only keys. A bring-up regenerates the ring under the SAME kid
+/// (see above), so a running capability keeps the old key for a known kid and rejects every new token with `InvalidSignature` until
+/// it restarts: every later test file on the shard then sees `unknown tool echo__*`. Restart the ones that exist, after the new broker
+/// and coordinator are the only generation answering.
+const KEY_CACHING_CAPABILITIES: [&str; 4] = ["capability-echo", "capability-summarise", "capability-auth-proxy", "capability-external"];
+
+fn restart_key_caching_capabilities() -> Result<()> {
+    for d in KEY_CACHING_CAPABILITIES {
+        let present = kubectl(&["-n", NAMESPACE, "get", "deployment", d, "--ignore-not-found", "-o", "name"])?;
+        if present.trim().is_empty() {
+            continue;
+        }
+        kubectl(&["-n", NAMESPACE, "rollout", "restart", &format!("deployment/{d}")])
+            .with_context(|| format!("failed to restart {d} onto the new signing key"))?;
+        wait_for_rollout_stable(d, &format!("app={d}"), Duration::from_secs(120), Duration::from_secs(60))
+            .with_context(|| format!("{d} never became ready after the signing-key bring-up"))?;
+    }
+    Ok(())
 }
 
 /// Makes sure the coordinator is listening, for tests that only need it up and
@@ -651,7 +689,7 @@ pub fn job_names() -> Result<Vec<String>> {
 
 /// The `spec.template.spec.containers[0].image` a named Job was created
 /// with -- set at CREATE time, before any pull is attempted
-/// (`K8sJobRunner::run`, crates/coordinator/src/jobs/k8s.rs), so this is
+/// (`K8sJobRunner::run`, crates/coordinator/src/jobs/k8s/), so this is
 /// safe to read the instant the Job appears in `job_names()`, regardless
 /// of whether it ever successfully pulls or runs.
 pub fn job_image(name: &str) -> Result<String> {
@@ -1506,13 +1544,18 @@ impl PortForward {
     }
 
     pub fn start_in(namespace: &str, service: &str, remote_port: u16) -> Result<PortForward> {
+        Self::start_target(namespace, &format!("svc/{service}"), remote_port)
+    }
+
+    /// As `start_in`, for any port-forward target (`svc/<name>`, `deploy/<name>`, `pod/<name>`).
+    pub fn start_target(namespace: &str, target: &str, remote_port: u16) -> Result<PortForward> {
         let local_port = free_port();
         let mut cmd = kubectl_cmd();
         cmd.args([
                 "port-forward",
                 "-n",
                 namespace,
-                &format!("svc/{service}"),
+                target,
                 &format!("{local_port}:{remote_port}"),
             ])
             .stdout(Stdio::null())
@@ -1527,7 +1570,7 @@ impl PortForward {
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "HARNESS_BROKEN: kubectl port-forward to {namespace}/svc/{service}:{remote_port} never \
+                    "HARNESS_BROKEN: kubectl port-forward to {namespace}/{target}:{remote_port} never \
                      accepted a local connection on 127.0.0.1:{local_port} (if this is the \
                      coordinator, it may not be up: call support::ensure_control_plane() or \
                      bring_up_broker_and_coordinator() first)"
@@ -2001,15 +2044,7 @@ pub fn mint_channel_token_via_cli(
     let admin_addr = format!("http://127.0.0.1:{}", coordinator_pf.local_port);
     let admin_binary = admin_cli_binary()?;
 
-    let (ok, admin_token, stderr) = run_admin_cli(
-        &admin_binary,
-        &admin_addr,
-        &["login", "--username", admin_username, "--password-stdin"],
-        Some(&format!("{admin_password}\n")),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
+    let admin_token = admin_login_waiting_out_throttle(&admin_binary, &admin_addr, admin_username, admin_password)?;
 
     let out_path = std::env::temp_dir().join(format!(
         "kubeclaw-e2e-channel-token-{workload}-{}",
@@ -3124,6 +3159,34 @@ pub struct AdminSession {
     _pg_pf: PortForward,
 }
 
+/// `kubeclaw-admin login` with the right password, waiting out the login limiter. The limiter's per-address backoff is shared by
+/// every test file on a cluster (all logins arrive through a port-forward), so a file that runs right after one that fails logins
+/// on purpose (`identity`) can be refused with "login throttled" although its own credentials are right. That refusal is retried
+/// for up to 90 s; any other failure is returned at once.
+pub fn admin_login_waiting_out_throttle(
+    binary: &std::path::Path,
+    addr: &str,
+    username: &str,
+    password: &str,
+) -> Result<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    loop {
+        let (ok, token, stderr) = run_admin_cli(
+            binary,
+            addr,
+            &["login", "--username", username, "--password-stdin"],
+            Some(&format!("{password}\n")),
+        )?;
+        if ok {
+            return Ok(token);
+        }
+        if !stderr.contains("login throttled") || std::time::Instant::now() >= deadline {
+            bail!("kubeclaw-admin login failed: {stderr}");
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+}
+
 pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
     ensure_control_plane()?;
     let pg_pf = PortForward::start("postgres", 5432)?;
@@ -3134,15 +3197,7 @@ pub fn admin_session(username: &str, password: &str) -> Result<AdminSession> {
     let admin_pf = PortForward::start("coordinator", 9002)?;
     let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
     let binary = admin_cli_binary()?;
-    let (ok, token, stderr) = run_admin_cli(
-        &binary,
-        &addr,
-        &["login", "--username", username, "--password-stdin"],
-        Some(&format!("{password}\n")),
-    )?;
-    if !ok {
-        bail!("kubeclaw-admin login failed: {stderr}");
-    }
+    let token = admin_login_waiting_out_throttle(&binary, &addr, username, password)?;
     Ok(AdminSession {
         addr,
         binary,
@@ -3382,4 +3437,71 @@ impl SseCollector {
             || format!("{:?} (closed: {}, status: {:?})", self.events(), self.is_closed(), self.status()),
         )
     }
+}
+
+/// Fails unless every field of a manifest that Kubernetes types as an integer, boolean or string has that JSON type in `v`.
+///
+/// Manifests the tests read with `serde_yaml` (YAML 1.2 rules) and re-serialise as JSON for `kubectl apply` are not read the way
+/// kubectl reads them (YAML 1.1): `defaultMode: 0444` is an octal integer to kubectl but a string (or a decimal 444) to serde_yaml,
+/// and the apiserver then rejects the object. This catches that without a cluster.
+pub fn check_k8s_field_types(v: &serde_json::Value) -> Result<()> {
+    use serde_json::Value;
+    const INTS: [&str; 6] = [
+        "defaultMode",
+        "runAsUser",
+        "runAsGroup",
+        "fsGroup",
+        "backoffLimit",
+        "activeDeadlineSeconds",
+    ];
+    const BOOLS: [&str; 5] = [
+        "runAsNonRoot",
+        "allowPrivilegeEscalation",
+        "readOnlyRootFilesystem",
+        "automountServiceAccountToken",
+        "readOnly",
+    ];
+    fn walk(path: &str, v: &Value) -> Result<()> {
+        match v {
+            Value::Object(m) => {
+                for (k, child) in m {
+                    let here = format!("{path}.{k}");
+                    if INTS.contains(&k.as_str()) {
+                        ensure!(
+                            child.is_i64() || child.is_u64(),
+                            "{here} must be an integer, got {child}"
+                        );
+                    }
+                    if BOOLS.contains(&k.as_str()) {
+                        ensure!(child.is_boolean(), "{here} must be a boolean, got {child}");
+                    }
+                    if k == "labels" || k == "annotations" {
+                        for (lk, lv) in child.as_object().into_iter().flatten() {
+                            ensure!(lv.is_string(), "{here}.{lk} must be a string, got {lv}");
+                        }
+                    }
+                    if k == "env" {
+                        for e in child.as_array().into_iter().flatten() {
+                            if let Some(val) = e.get("value") {
+                                ensure!(
+                                    val.is_string(),
+                                    "{here}: env {} value must be a string, got {val}",
+                                    e["name"]
+                                );
+                            }
+                        }
+                    }
+                    walk(&here, child)?;
+                }
+            }
+            Value::Array(a) => {
+                for (i, child) in a.iter().enumerate() {
+                    walk(&format!("{path}[{i}]"), child)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    walk("$", v)
 }

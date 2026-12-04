@@ -1,0 +1,22 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+      - name: c
+        env:
+        - name: KUBECLAW_WORKSPACE_INIT_IMAGE
+          value: x
+        - name: KUBECLAW_OIDC_ISSUER
+          value: http://dex.kubeclaw.svc.cluster.local:5556
+        - name: KUBECLAW_OIDC_AUDIENCE
+          value: kubeclaw-web
+        - name: KUBECLAW_BROKER_OIDC_JWKS_URL
+          value: http://broker.kubeclaw.svc.cluster.local:8443/oidc-jwks/keys
+        - name: KUBECLAW_ADMIN_OIDC_AUDIENCE
+          value: kubeclaw-admin
+        - name: KUBECLAW_BROKER_MATRIX_VERIFY_URL
+          value: http://broker.kubeclaw.svc.cluster.local:8443/matrix-verify

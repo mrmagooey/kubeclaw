@@ -10,27 +10,29 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_proto::{validate, SchemaKind};
 use kubeclaw_store::rbac;
 use kubeclaw_store::registry::{
-    self, ChannelInstance, ChannelInstancePutOutcome, ScheduleInUse, TypeChanged,
+    self, ChannelInstance, ChannelInstancePutOutcome, PutInstanceConflict, ScheduleInUse,
+    TypeChanged,
 };
 use kubeclaw_store::{GroupPolicy, OutputSettings, PrincipalId, ToolLevel};
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 use crate::turn::system_prompt::system_prompt_problem;
-use kubeclaw_policy::Verb;
 
-const GRANT: &str = "admin:channel_instances";
 
 const MEMBERS_WARNING: &str = "group_policy is members: in group conversations each sender's tool output is visible to every member of the group";
 
 const OUTPUT_RESET_WARNING: &str = "output was omitted: the stored output settings were reset to the defaults (narrated replies, no tool activity)";
+
+const RETENTION_RESET_WARNING: &str = "conversation_retention_days was omitted: the stored per-instance override was cleared and the deployment default (KUBECLAW_RETENTION_CONVERSATION_DAYS) applies";
 
 const OUTPUT_DETAIL_GROUPS_WARNING: &str = "output: tool_activity_max is detail and detail_in_groups is true: in group conversations each tool call's arguments and results are sent to the adapter and visible to every member of the group";
 
@@ -160,15 +162,17 @@ type PutBody = (
     Option<String>,
     Option<GroupPolicy>,
     OutputSettings,
+    Option<i32>,
 );
 
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, String> {
-    // `"output": null` means absent.
+    // `"output": null` and `"conversation_retention_days": null` mean absent.
     let stripped;
-    let body = if body.get("output").is_some_and(serde_json::Value::is_null) {
+    let is_null = |k: &str| body.get(k).is_some_and(serde_json::Value::is_null);
+    let body = if is_null("output") || is_null("conversation_retention_days") {
         let mut b = body.clone();
         if let Some(o) = b.as_object_mut() {
-            o.remove("output");
+            o.retain(|k, v| !(v.is_null() && (k == "output" || k == "conversation_retention_days")));
         }
         stripped = b;
         &stripped
@@ -211,6 +215,8 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         None => OutputSettings::default(),
         Some(v) => OutputSettings::from_request(v).map_err(|e| format!("output: {e}"))?,
     };
+    // Schema-checked integer in `0..=3650`; absent = NULL = the deployment default (a PUT replaces the whole instance, as for every other field).
+    let conversation_retention_days = body["conversation_retention_days"].as_i64().and_then(|n| i32::try_from(n).ok());
     Ok((
         type_,
         config,
@@ -221,6 +227,7 @@ fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, 
         system_prompt,
         group_policy,
         output,
+        conversation_retention_days,
     ))
 }
 
@@ -276,6 +283,22 @@ async fn audit_group_policy(
     }
 }
 
+/// One audit row when a PUT changes an instance's `conversation_retention_days` (`verb = 'admin'`, resource
+/// `channel_instance:<id>:conversation_retention`, reason `old -> new` with `default` for NULL). A failed audit write is logged but
+/// does not undo the already applied write.
+async fn audit_conversation_retention(state: &AdminState, admin: PrincipalId, id: &str, old: Option<i32>, new: Option<i32>) {
+    let show = |d: Option<i32>| d.map_or_else(|| "default".to_string(), |n| n.to_string());
+    let (old_s, new_s) = (show(old), show(new));
+    tracing::info!(admin = %admin.0, kind = "channel_instance", name = %id, old = %old_s, new = %new_s, "admin channel instance conversation retention changed");
+    let resource = format!("channel_instance:{id}:conversation_retention");
+    let reason = format!("conversation_retention_days: {old_s} -> {new_s}");
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, admin.0, "admin", &resource, "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = %e, resource = %resource, "writing an admin conversation retention audit row failed");
+    }
+}
+
 /// Checks an instance `oidc` override beyond the schema: `jwks_url` must be an
 /// http(s) URL with a host (the coordinator fetches it itself, so `file:`,
 /// `data:` and the like are refused), and `audience` must not be the admin OIDC
@@ -308,46 +331,9 @@ fn non_blank(s: Option<&str>) -> Option<String> {
     s.filter(|s| !s.trim().is_empty()).map(str::to_string)
 }
 
-/// `true` iff `e`'s root cause is `channel_instance.type`'s foreign-key
-/// violation against `channel_manifest.type` (0003_registry.sql) -- i.e.
-/// the PUT body named a `type` with no matching `channel_manifest` row.
-/// `put_channel_instance` does not map this itself (unlike
-/// `delete_channel`'s `InUse`, which is a dedicated error type): the FK
-/// violation's SQLSTATE is the only signal available, so it is checked
-/// here, on the `anyhow::Error` that `?` produced from the underlying
-/// `sqlx::Error`.
-fn is_unknown_type(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error)
-        .map(|db| db.code().as_deref() == Some("23503"))
-        .unwrap_or(false)
-}
-
-/// `true` iff `e`'s root cause is specifically the new partial unique
-/// index on `channel_instance.verification_credential` (migration 0024,
-/// `channel_instance_verification_credential_idx`, V20) -- i.e. this PUT
-/// named a signing secret another channel_instance already uses. SQLSTATE
-/// `23505` alone is NOT a sufficient signal here (quality review finding
-/// #1): the one `INSERT INTO channel_instance (...)` this guards can also
-/// raise `23505` from the table's own primary key (`id`) -- unreachable
-/// through this route today, since `put_channel_instance`'s advisory lock
-/// serializes a concurrent PUT of the same id into an UPDATE rather than a
-/// second INSERT, but a bare SQLSTATE match would still misreport a future
-/// PK collision (a bug, a second writer, a new unique constraint added
-/// later) as "the credential is already bound" -- a confidently wrong
-/// diagnosis of a different problem. `db.constraint()` (populated by the
-/// Postgres driver for a unique-index violation) is the only signal that
-/// disambiguates the two, so it is checked alongside the SQLSTATE, unlike
-/// `is_unknown_type`'s bare-code check above (that FK has only one
-/// constraint capable of raising `23503`, so no ambiguity to resolve).
-fn is_duplicate_verification_credential(e: &anyhow::Error) -> bool {
-    e.downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error)
-        .map(|db| {
-            db.code().as_deref() == Some("23505")
-                && db.constraint() == Some("channel_instance_verification_credential_idx")
-        })
-        .unwrap_or(false)
+/// The typed conflict `put_channel_instance` attached to `e`, if any.
+fn put_conflict(e: &anyhow::Error) -> Option<PutInstanceConflict> {
+    e.downcast_ref::<PutInstanceConflict>().copied()
 }
 
 /// The stored instance (as GET returns it); on create and on rotation also the one-time `credential`, which is never stored in
@@ -414,13 +400,10 @@ async fn stored_with_credential(
 
 pub async fn put_channel_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let (
         type_,
         config,
@@ -431,7 +414,21 @@ pub async fn put_channel_instance_route(
         system_prompt,
         group_policy,
         output,
+        conversation_retention_days,
     ) = validate_put_body(&id, &body).map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
+    // The system channel of the agent-run API: only an edit of the EXISTING `kubeclaw-api` with type `api` is allowed. Creating it, or
+    // another instance of type `api`, is refused; a type change of the existing one is the generic 409 below.
+    let reserved = if id == registry::API_CHANNEL_INSTANCE {
+        registry::get_channel_instance(&state.pool, &id)
+            .await
+            .map_err(|_| AdminError::internal())?
+            .is_none()
+    } else {
+        type_ == registry::API_CHANNEL_TYPE
+    };
+    if reserved {
+        return Err(super::registry_routes::reserved_channel("the channel instance cannot be created"));
+    }
     if let Some(oidc) = &oidc {
         validate_oidc_override(oidc, state.admin_oidc_audience.as_deref())
             .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
@@ -517,6 +514,7 @@ pub async fn put_channel_instance_route(
         system_prompt.as_deref(),
         new_policy,
         &output,
+        conversation_retention_days,
     )
     .await
     {
@@ -526,6 +524,9 @@ pub async fn put_channel_instance_route(
             }
             if new_policy != GroupPolicy::DmOnly {
                 audit_group_policy(&state, principal, &id, GroupPolicy::DmOnly, new_policy).await;
+            }
+            if conversation_retention_days.is_some() {
+                audit_conversation_retention(&state, principal, &id, None, conversation_retention_days).await;
             }
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
@@ -542,16 +543,23 @@ pub async fn put_channel_instance_route(
         Ok(ChannelInstancePutOutcome::Updated {
             previous_group_policy,
             previous_output,
+            previous_conversation_retention_days,
         }) => {
             // A PUT is a full replace: omitting `output` resets non-default stored settings to the (most exposing) defaults.
             let omitted = body.get("output").is_none_or(serde_json::Value::is_null);
-            let reset_warning: Vec<&str> =
+            let mut reset_warning: Vec<&str> =
                 if omitted && previous_output != OutputSettings::default() { vec![OUTPUT_RESET_WARNING] } else { vec![] };
+            if conversation_retention_days.is_none() && previous_conversation_retention_days.is_some() {
+                reset_warning.push(RETENTION_RESET_WARNING);
+            }
             if output != previous_output {
                 audit_output(&state, principal, &id, &previous_output, &output).await;
             }
             if new_policy != previous_group_policy {
                 audit_group_policy(&state, principal, &id, previous_group_policy, new_policy).await;
+            }
+            if conversation_retention_days != previous_conversation_retention_days {
+                audit_conversation_retention(&state, principal, &id, previous_conversation_retention_days, conversation_retention_days).await;
             }
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, action = "put",
@@ -570,12 +578,12 @@ pub async fn put_channel_instance_route(
             "cannot change an existing channel instance's type".to_string(),
         )
             .into()),
-        Err(e) if is_unknown_type(&e) => Err((
+        Err(e) if put_conflict(&e) == Some(PutInstanceConflict::UnknownChannelType) => Err((
             StatusCode::BAD_REQUEST,
             format!("unknown channel type {type_:?}: no channel_manifest row"),
         )
             .into()),
-        Err(e) if is_duplicate_verification_credential(&e) => {
+        Err(e) if put_conflict(&e) == Some(PutInstanceConflict::VerificationCredentialInUse) => {
             tracing::info!(
                 admin = %principal.0, kind = "channel_instance", name = %id, channel_type = %type_,
                 verification_credential = ?verification_credential,
@@ -595,11 +603,9 @@ pub async fn put_channel_instance_route(
 
 pub async fn get_channel_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<ChannelInstance>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -609,11 +615,9 @@ pub async fn get_channel_instance_route(
 
 pub async fn list_channel_instances_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<ChannelInstance>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let instances = registry::list_channel_instances(&state.pool)
         .await
@@ -630,12 +634,9 @@ pub async fn list_channel_instances_route(
 /// `bool`/`ScheduleInUse`, never the type, and it's gone once the row is.
 pub async fn delete_channel_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -677,12 +678,12 @@ pub async fn delete_channel_instance_route(
 /// log line, never on the response.
 pub async fn rotate_channel_instance_credential_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
+    if id == registry::API_CHANNEL_INSTANCE {
+        return Err(super::registry_routes::reserved_channel("no credential can be issued"));
+    }
     let type_for_log = registry::get_channel_instance(&state.pool, &id)
         .await
         .map_err(|_| AdminError::internal())?
@@ -722,8 +723,6 @@ pub async fn rotate_channel_instance_credential_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::borrow::Cow;
-    use std::fmt;
 
     fn verifiers(oidc: bool, matrix: bool, signed_webhook: bool) -> ChannelVerifiers {
         ChannelVerifiers {
@@ -839,95 +838,21 @@ mod tests {
         );
     }
 
-    /// A minimal `sqlx::error::DatabaseError` test double reporting a
-    /// chosen SQLSTATE `code`/`constraint` pair. There is no public way to
-    /// construct a real `sqlx_postgres::PgDatabaseError` outside an actual
-    /// wire response from Postgres, so this is how
-    /// `is_duplicate_verification_credential` gets unit coverage for the
-    /// "23505 but a DIFFERENT constraint" case (quality review finding #1)
-    /// without forcing a real primary-key collision through the route --
-    /// which `put_channel_instance`'s advisory lock makes unreachable in
-    /// normal operation (see that function's own doc comment).
-    #[derive(Debug)]
-    struct FakeDbError {
-        code: &'static str,
-        constraint: Option<&'static str>,
-    }
-
-    impl fmt::Display for FakeDbError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "fake db error {}", self.code)
+    #[test]
+    fn put_conflict_reads_the_typed_payload_even_under_context() {
+        for c in [
+            PutInstanceConflict::UnknownChannelType,
+            PutInstanceConflict::VerificationCredentialInUse,
+        ] {
+            let e = anyhow::anyhow!("inner").context(c);
+            assert_eq!(put_conflict(&e), Some(c));
         }
-    }
-
-    impl std::error::Error for FakeDbError {}
-
-    impl sqlx::error::DatabaseError for FakeDbError {
-        fn message(&self) -> &str {
-            "fake db error"
-        }
-        fn code(&self) -> Option<Cow<'_, str>> {
-            Some(Cow::Borrowed(self.code))
-        }
-        fn constraint(&self) -> Option<&str> {
-            self.constraint
-        }
-        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
-            self
-        }
-        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
-            self
-        }
-        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
-            self
-        }
-        fn kind(&self) -> sqlx::error::ErrorKind {
-            sqlx::error::ErrorKind::UniqueViolation
-        }
-    }
-
-    fn fake_sqlx_error(code: &'static str, constraint: Option<&'static str>) -> anyhow::Error {
-        anyhow::Error::new(sqlx::Error::Database(Box::new(FakeDbError {
-            code,
-            constraint,
-        })))
     }
 
     #[test]
-    fn is_duplicate_verification_credential_accepts_the_real_constraint_name() {
-        assert!(is_duplicate_verification_credential(&fake_sqlx_error(
-            "23505",
-            Some("channel_instance_verification_credential_idx"),
-        )));
-    }
-
-    /// The property under test: a bare `23505` from a DIFFERENT constraint
-    /// (e.g. the table's own primary key) must NOT be misreported as a
-    /// duplicate `verification_credential` -- this is exactly the gap
-    /// quality review finding #1 flagged against the old `code() ==
-    /// Some("23505")`-only check.
-    #[test]
-    fn is_duplicate_verification_credential_rejects_23505_from_a_different_constraint() {
-        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
-            "23505",
-            Some("channel_instance_pkey"),
-        )));
-    }
-
-    #[test]
-    fn is_duplicate_verification_credential_rejects_23505_with_no_constraint_name_at_all() {
-        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
-            "23505", None,
-        )));
-    }
-
-    #[test]
-    fn is_duplicate_verification_credential_rejects_a_different_sqlstate_even_with_the_right_constraint_name(
-    ) {
-        assert!(!is_duplicate_verification_credential(&fake_sqlx_error(
-            "23503",
-            Some("channel_instance_verification_credential_idx"),
-        )));
+    fn put_conflict_ignores_ordinary_and_sqlx_errors() {
+        assert_eq!(put_conflict(&anyhow::anyhow!("boom")), None);
+        assert_eq!(put_conflict(&anyhow::Error::new(sqlx::Error::PoolTimedOut)), None);
     }
 
     #[test]

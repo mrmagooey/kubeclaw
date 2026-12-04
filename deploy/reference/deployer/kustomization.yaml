@@ -1,0 +1,38 @@
+# The least-privilege deployer reference (deployer-rbac.yaml): `kubectl apply -k deploy/reference/deployer`, after editing the
+# two `subjects:` in deployer-rbac.yaml. The one edit a tenant makes is `data.namespace` in install-namespace.yaml (use a copy of
+# this directory per install): the cluster-scoped names become <namespace>-deployer and the read-only `resourceNames` follow
+# the overlay's renames; the Role and RoleBinding land in that namespace.
+resources:
+  - deployer-rbac.yaml
+  - install-namespace.yaml
+replacements:
+  # (1) FIRST: the `namespaces` rule names the install namespace itself (whole value). The blocks below select the
+  # ClusterRole by its original name, which the second block renames.
+  - source: {kind: ConfigMap, name: kubeclaw-install-namespace, fieldPath: data.namespace}
+    targets:
+      - select: {kind: ClusterRole, name: kubeclaw-deployer}
+        fieldPaths: [rules.0.resourceNames.0]
+  # (2) First dash-segment of every kubeclaw-... name (kubeclaw stays kubeclaw). kustomize takes no wildcards in fieldPaths:
+  # the resourceNames are addressed by index.
+  - source: {kind: ConfigMap, name: kubeclaw-install-namespace, fieldPath: data.namespace}
+    targets:
+      - select: {kind: ClusterRole, name: kubeclaw-deployer}
+        fieldPaths:
+          - metadata.name
+          - rules.1.resourceNames.0
+          - rules.1.resourceNames.1
+          - rules.2.resourceNames.0
+          - rules.2.resourceNames.1
+          - rules.2.resourceNames.2
+        options: {delimiter: "-", index: 0}
+      # (3) the ClusterRoleBinding (the namespaced Role and RoleBinding keep their names).
+      - select: {kind: ClusterRoleBinding}
+        fieldPaths: [metadata.name, roleRef.name]
+        options: {delimiter: "-", index: 0}
+  # (4) the Role and RoleBinding live in the install namespace (whole value).
+  - source: {kind: ConfigMap, name: kubeclaw-install-namespace, fieldPath: data.namespace}
+    targets:
+      - select: {kind: Role}
+        fieldPaths: [metadata.namespace]
+      - select: {kind: RoleBinding}
+        fieldPaths: [metadata.namespace]

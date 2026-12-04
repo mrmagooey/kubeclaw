@@ -221,6 +221,7 @@ fn test_deps_with_window(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -926,6 +927,7 @@ fn workspace_test_deps(
 ) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1141,13 +1143,13 @@ async fn a_needs_workspace_tool_called_in_a_later_turn_with_no_attachments_recei
 
 /// R-TA4 (task-3-spec-review.md finding 4 / controller ruling): a
 /// JobRunner-reported workspace-prep failure (what `K8sJobRunner` now
-/// returns, via `jobs::k8s::workspace_failed`, for an init-container
+/// returns, via `jobs::k8s::exit::workspace_failed`, for an init-container
 /// wait/feed-timeout/attach error -- see the fix-round-1 addendum in
 /// `task-3-report.md`) must surface as an ordinary isError tool result,
 /// never a turn-ending error. `FakeJobRunner` is the seam here -- it
 /// can't exercise `K8sJobRunner`'s real async attach/timeout machinery
 /// without a live cluster (that's covered by the new pure
-/// `workspace_failed_tests` in `jobs/k8s.rs`, plus Task 5's e2e) -- but
+/// `workspace_failed_tests` in `jobs/k8s/exit.rs`, plus Task 5's e2e) -- but
 /// it exercises the exact contract this fix depends on: the turn loop's
 /// handling of a `JobResult::Error` carrying this opaque text must never
 /// end the turn.
@@ -1846,8 +1848,8 @@ async fn a_background_tool_exceeding_the_workspace_caps_creates_no_job_row_and_n
 }
 
 /// #75 trace (measurement, not a design pin): an unreferenced blob older
-/// than the 1 h orphan grace is deleted by the sweep that rides on the NEXT
-/// upload (any upload to any instance); an Inbound that then references it
+/// than the 1 h orphan grace is deleted by the retention `blob` sweep (an upload
+/// never sweeps; this test runs the batch explicitly); an Inbound that then references it
 /// is refused by the ownership lookup (`fetch_owned_blob` finds no row), so
 /// the user sees `AttachmentNotOwned`'s wire text -- "attachment not found
 /// for this channel" -- NOT `AttachmentGone`'s "attachment no longer
@@ -1902,16 +1904,25 @@ async fn an_inbound_referencing_a_blob_swept_after_one_hour_gets_attachment_not_
         .execute(&pool)
         .await
         .unwrap();
-    // Control: nothing sweeps until another upload arrives.
+    // Control: nothing sweeps on its own, and an upload never sweeps.
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
         .bind(&sha)
         .fetch_one(&pool)
         .await
         .unwrap();
-    assert_eq!(before, 1, "an aged orphan survives until the next upload");
+    assert_eq!(before, 1, "an aged orphan survives until the retention sweep");
 
-    // The next upload triggers the sweep.
+    // A later upload deletes nothing; the retention sweep does.
     upload(b"someone else's later upload").await;
+    let still: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
+        .bind(&sha)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(still, 1, "an upload does not sweep");
+    kubeclaw_store::attachment::sweep_orphaned_blobs_batch(&pool, 100)
+        .await
+        .unwrap();
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM blob WHERE sha256 = $1")
         .bind(&sha)
         .fetch_one(&pool)
@@ -1919,7 +1930,7 @@ async fn an_inbound_referencing_a_blob_swept_after_one_hour_gets_attachment_not_
         .unwrap();
     assert_eq!(
         after, 0,
-        "the next upload swept the aged, unreferenced blob"
+        "the retention sweep deleted the aged, unreferenced blob"
     );
 
     // The late Inbound referencing the swept blob.
@@ -2643,10 +2654,7 @@ async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
                 },
             ],
             vec![
-                StreamEvent::Usage {
-                    input_tokens: 20_000,
-                    output_tokens: None,
-                },
+                StreamEvent::usage(20_000, None),
                 StreamEvent::ToolCall {
                     id: "c1".into(),
                     name: "echo_tool".into(),
@@ -2657,10 +2665,7 @@ async fn a_near_budget_document_with_history_and_a_tool_loop_completes() {
                 },
             ],
             vec![
-                StreamEvent::Usage {
-                    input_tokens: 22_000,
-                    output_tokens: None,
-                },
+                StreamEvent::usage(22_000, None),
                 StreamEvent::TextDelta("done".into()),
                 StreamEvent::End {
                     stop_reason: "end_turn".into(),

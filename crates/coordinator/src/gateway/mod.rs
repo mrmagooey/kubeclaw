@@ -412,6 +412,8 @@ pub struct GatewayState {
     pub exchange: exchange::ExchangeState,
     /// Spec 5.1: the broker origin (and catalog / policy) that the service URLs in an exchange response are rendered against.
     pub services: Arc<crate::secrets::resolve::ServiceContext>,
+    /// The model prices gateway calls are costed with (production: the SAME `Arc` as `TurnDeps.usage`); no prices when unset.
+    pub usage: Arc<crate::usage::UsageSettings>,
     /// C17: the SAME `Arc` the turn loop registers the current message's not-yet-persisted attachments into.
     pub pending_attachments: Arc<crate::turn::live::PendingAttachments>,
     /// The SAME `Arc` as `BlobState.large_reads` (`MAX_LARGE_READS` permits): a fetch of a blob above `MAX_ATTACHMENT_BYTES` holds one.
@@ -458,6 +460,12 @@ impl GatewayState {
             tracing::error!("the gateway has no tool output rules handle (startup wiring bug); every task result is withheld");
             FAIL_CLOSED.get_or_init(crate::output_rules::OutputRules::withhold_all).clone()
         }
+    }
+
+    /// Test accessor: the handle a capability's task completion is filtered by (the fail-closed handle when none was set).
+    #[cfg(any(test, feature = "test-fakes"))]
+    pub fn output_rules_handle(&self) -> Arc<crate::output_rules::OutputRules> {
+        self.output_rules()
     }
 
     /// Sets the agent launcher once; a second call is an error (a startup bug, never silently replaced).
@@ -509,6 +517,7 @@ impl GatewayState {
             mcp_deadline: MCP_REQUEST_DEADLINE,
             exchange: exchange::ExchangeState::new(exchange::system_clock()),
             services: Arc::new(Default::default()),
+            usage: Default::default(),
             pending_attachments: Default::default(),
             large_reads: Arc::new(Semaphore::new(crate::blob::MAX_LARGE_READS)),
             agents: std::sync::OnceLock::new(),
@@ -549,6 +558,12 @@ impl GatewayState {
     /// The service context (production: the one `main` builds for the turn loop).
     pub fn with_services(mut self, services: Arc<crate::secrets::resolve::ServiceContext>) -> Self {
         self.services = services;
+        self
+    }
+
+    /// The usage settings (production: the one `main` builds for the turn loop).
+    pub fn with_usage(mut self, usage: Arc<crate::usage::UsageSettings>) -> Self {
+        self.usage = usage;
         self
     }
 
@@ -817,7 +832,9 @@ pub(crate) async fn admit_session(
     match claims.mode {
         DelegationMode::Turn => {
             let turn_id = claims.turn_id.as_deref().unwrap_or_default();
-            if !state.live_turns.is_live(turn_id) {
+            // The claim's epoch is the execution the token was minted under (S3-1): a token of a cut earlier attempt of a resumed turn
+            // is refused like an ended turn's.
+            if !state.live_turns.is_live_at(turn_id, claims.epoch) {
                 return Err(
                     refuse(state, principal, &via, audit_resource, Reason::TurnEnded, run_of(claims)).await,
                 );
@@ -901,9 +918,7 @@ pub(crate) async fn admit_session(
         }
         DelegationMode::Service => {
             let row: Option<(String, String, i32)> =
-                sqlx::query_as(r#"SELECT kind, status, token_epoch FROM "user" WHERE id = $1"#)
-                    .bind(principal.0)
-                    .fetch_optional(&state.pool)
+                kubeclaw_store::rbac::user_kind_status_token_epoch(&state.pool, principal.0)
                     .await
                     .map_err(|e| internal("gateway mode check failed")(e.into()))?;
             let Some((kind, status, token_epoch)) = row else {
@@ -1126,6 +1141,8 @@ pub(crate) async fn admit(
     let via = claims.via.clone();
     Ok(Admitted { claims, via })
 }
+/// The gateway listener's own `/healthz` (workload-facing, not a kubelet probe): a constant `ok`, deliberately NOT `net::healthz_router`,
+/// so a dead coordinator loop never fails the workload gateway's probe.
 async fn healthz() -> &'static str {
     "ok"
 }

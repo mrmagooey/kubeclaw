@@ -17,22 +17,22 @@
 //!   user_service    GET the per-user service URL from _meta["kubeclaw/user_services"] with the x-kubeclaw-user-credentials token -> `user_service status=<n> body=...` or `user_service no_user_credentials`
 //!
 //! Inbound: every `/mcp` request must carry `Authorization: Bearer <identity token>`, verified exactly as the guide
-//! says (EdDSA via the broker's `GET /keys`, `aud` = this capability's name, not expired, one key refresh on a failure);
+//! says (EdDSA via the broker's `GET /keys`, `aud` = this capability's name, not expired, a key refresh only on an unknown `kid`, rate-limited);
 //! anything else is a 401. That also proves the cross-namespace identity path.
 //!
 //! Outbound: the exchanged service token is cached until `expires_at - 60 s` and reused by `llm_as_service`. The
 //! ServiceAccount token FILE is re-read on every exchange because kubelet rotates the projected file in place; a
 //! process that read it once would present an expired token after the rotation.
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kubeclaw_broker::VerifyingKeyRing;
+use kubeclaw_capability_sdk::{bearer_token as sdk_bearer_token, KeyClient};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::RwLock;
 
 /// A cached service token is reused until this many seconds before its `expires_at`.
 const REFRESH_MARGIN_SECS: i64 = 60;
@@ -87,8 +87,8 @@ struct App {
     held_broker: Mutex<Option<String>>,
     /// The last exchange (delegation, and the broker token iff the operator granted a declared credential).
     cache: Mutex<Option<Exchanged>>,
-    /// Refreshed once on a verification failure (the broker rotated), never on a schedule.
-    keys: RwLock<VerifyingKeyRing>,
+    /// Refreshed only when a token names an unknown `kid` (the broker rotated): single-flight, rate-limited, body-capped.
+    keys: KeyClient,
 }
 
 fn now_secs() -> i64 {
@@ -116,40 +116,50 @@ fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(sdk_bearer_token)
         .map(str::to_string)
 }
 
-async fn fetch_keys(http: &reqwest::Client, broker_url: &str) -> anyhow::Result<VerifyingKeyRing> {
-    let resp = http
-        .get(format!("{broker_url}/keys"))
-        .send()
-        .await?
-        .error_for_status()?;
-    Ok(resp.json::<VerifyingKeyRing>().await?)
+/// The slash spelling of a reserved hook name (`kubeclaw.on_x` -> `kubeclaw/on_x`); anything else unchanged. Both spellings of an
+/// unknown tool reach the same "unknown tool" answer, and only after a strict verify.
+fn canonical_name(name: &str) -> std::borrow::Cow<'_, str> {
+    match name.strip_prefix("kubeclaw.") {
+        Some(rest) => std::borrow::Cow::Owned(format!("kubeclaw/{rest}")),
+        None => std::borrow::Cow::Borrowed(name),
+    }
 }
 
-/// Verifies against the cached key set; on failure refreshes the set once and retries once (an unknown `kid` after a
-/// broker rotation looks the same as a bad token until the refresh is tried).
-async fn verify_with_refresh(app: &App, token: &str) -> Result<(), String> {
-    if app
-        .keys
-        .read()
-        .await
-        .verify_identity(token, &app.cfg.capability_name)
-        .is_ok()
-    {
-        return Ok(());
+/// Which verifier a request needs. Chosen from the parsed body only, never from the token (fail-closed).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// A token of any purpose: only for requests that run no tool (`initialize`, `tools/list`, `notifications/*`).
+    AnyPurpose,
+    /// A token with NO purpose (a probe, lifecycle or task_event token is refused). This vehicle serves no hooks, so every
+    /// `tools/call` is strict.
+    Strict,
+}
+
+/// Fail-closed choice of verifier, plus the canonical tool name on `tools/call` (the ONE canonicalisation). Any-purpose ONLY for a
+/// JSON object whose `method` is exactly `initialize`, exactly `tools/list` or starts with `notifications/`. Everything else is
+/// `Strict`: a batch (array) body, an absent, non-string or unknown `method`, and a `tools/call` with an absent or non-string
+/// `params.name`.
+fn verifier_for(body: &Value) -> (Choice, Option<String>) {
+    let Some(method) = body
+        .as_object()
+        .and_then(|o| o.get("method"))
+        .and_then(Value::as_str)
+    else {
+        return (Choice::Strict, None);
+    };
+    match method {
+        "initialize" | "tools/list" => (Choice::AnyPurpose, None),
+        m if m.starts_with("notifications/") => (Choice::AnyPurpose, None),
+        "tools/call" => match body["params"]["name"].as_str() {
+            Some(n) => (Choice::Strict, Some(canonical_name(n).into_owned())),
+            None => (Choice::Strict, None),
+        },
+        _ => (Choice::Strict, None),
     }
-    if let Ok(fresh) = fetch_keys(&app.http, &app.cfg.broker_url).await {
-        *app.keys.write().await = fresh;
-    }
-    app.keys
-        .read()
-        .await
-        .verify_identity(token, &app.cfg.capability_name)
-        .map(|_| ())
-        .map_err(|e| e.to_string())
 }
 
 /// The code of a gateway error body (`error.message` up to the first `:`), or `unparsable`.
@@ -448,7 +458,9 @@ async fn user_service(app: &App, token: Option<&str>, params: &Value) -> String 
     }
 }
 
-async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Value>) -> Response {
+async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    // The order: bearer, parse the body, choose, verify, dispatch. The body is taken as bytes so that a missing token is a 401
+    // even when the body is malformed (the `Json` extractor would answer 400 first).
     let Some(token) = bearer_token(&headers) else {
         return (
             StatusCode::UNAUTHORIZED,
@@ -456,10 +468,37 @@ async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Va
         )
             .into_response();
     };
-    if let Err(e) = verify_with_refresh(&app, &token).await {
+    let parsed = serde_json::from_slice::<Value>(&body);
+    let (choice, canonical) = match &parsed {
+        Ok(req) => verifier_for(req),
+        Err(_) => (Choice::Strict, None),
+    };
+    let verified = match choice {
+        Choice::AnyPurpose => {
+            app.keys
+                .verify_any_purpose_with_refresh(&token, &app.cfg.capability_name)
+                .await
+        }
+        Choice::Strict => {
+            app.keys
+                .verify_with_refresh(&token, &app.cfg.capability_name)
+                .await
+        }
+    };
+    if let Err(e) = verified {
         tracing::warn!(error = %e, "identity token rejected");
         return (StatusCode::UNAUTHORIZED, "identity token rejected").into_response();
     }
+    let req = match parsed {
+        Ok(req) => req,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Failed to parse the request body as JSON: {e}"),
+            )
+                .into_response()
+        }
+    };
     let user_token = headers
         .get(USER_CREDENTIALS_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -475,7 +514,7 @@ async fn mcp(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<Va
                                   "serverInfo": {"name": "capability-external", "version": env!("CARGO_PKG_VERSION")}})),
         "tools/list" => Ok(tools_list()),
         "tools/call" => {
-            let name = req["params"]["name"].as_str().unwrap_or("").to_string();
+            let name = canonical.unwrap_or_default();
             if name == "user_service" {
                 let out = user_service(&app, user_token.as_deref(), &req["params"]).await;
                 Ok(text_result(out))
@@ -514,16 +553,8 @@ async fn main() {
         .build()
         .expect("reqwest client");
     let bind = cfg.bind.clone();
-    // Nothing to serve without a key set: retry until the broker answers, then bind (readiness means "can verify").
-    let keys = loop {
-        match fetch_keys(&http, &cfg.broker_url).await {
-            Ok(k) => break k,
-            Err(e) => {
-                tracing::warn!(error = %e, "fetching verifying keys failed; retrying");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    };
+    // Nothing to serve without a key set: `connect` retries until the broker answers, then bind (readiness means "can verify").
+    let keys = KeyClient::connect(http.clone(), cfg.broker_url.clone()).await;
     let app = Arc::new(App {
         cfg,
         http,
@@ -531,7 +562,7 @@ async fn main() {
         held: Mutex::new(None),
         held_broker: Mutex::new(None),
         cache: Mutex::new(None),
-        keys: RwLock::new(keys),
+        keys,
     });
     let router = router(app);
     let listener = tokio::net::TcpListener::bind(&bind)
@@ -544,7 +575,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::KeyRing;
+    use kubeclaw_capability_sdk::{KeyRing, VerifyingKeyRing};
 
     #[test]
     fn error_code_reads_the_gateway_message_prefix() {
@@ -582,6 +613,11 @@ mod tests {
     }
 
     fn app_with(cfg: Config, keys: VerifyingKeyRing) -> App {
+        let client = KeyClient::from_ring(keys, cfg.broker_url.clone());
+        app_with_client(cfg, client)
+    }
+
+    fn app_with_client(cfg: Config, keys: KeyClient) -> App {
         App {
             cfg,
             http: reqwest::Client::new(),
@@ -592,7 +628,7 @@ mod tests {
             held: Mutex::new(None),
             held_broker: Mutex::new(None),
             cache: Mutex::new(None),
-            keys: RwLock::new(keys),
+            keys,
         }
     }
 
@@ -656,6 +692,235 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn no_token_and_a_malformed_json_body_is_401_before_any_parse_error() {
+        let ring = KeyRing::generate("k1");
+        let app = Arc::new(app_with(
+            cfg_for("http://127.0.0.1:1", "/x"),
+            ring.verifying_only(),
+        ));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let router = router(app);
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let post = |auth: Option<String>, body: &'static str| async move {
+            let mut r = reqwest::Client::new()
+                .post(format!("http://{addr}/mcp"))
+                .header("content-type", "application/json")
+                .body(body);
+            if let Some(t) = auth {
+                r = r.bearer_auth(t);
+            }
+            r.send().await.unwrap().status().as_u16()
+        };
+        assert_eq!(post(None, "{not json").await, 401);
+        assert_eq!(post(None, "").await, 401);
+        assert_eq!(
+            post(Some("not.a.jwt".into()), "{not json").await,
+            401,
+            "a bad token is refused before the parse error too"
+        );
+        // A valid strict token with a malformed body keeps the parse error (400), produced after the verify.
+        let ident = ring
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(post(Some(ident), "{not json").await, 400);
+    }
+
+    #[test]
+    fn verifier_for_is_any_purpose_only_for_the_non_tool_methods() {
+        let m = |method: &str| json!({"jsonrpc": "2.0", "id": 1, "method": method});
+        for method in [
+            "initialize",
+            "tools/list",
+            "notifications/initialized",
+            "notifications/cancelled",
+        ] {
+            assert_eq!(
+                verifier_for(&m(method)),
+                (Choice::AnyPurpose, None),
+                "{method}"
+            );
+        }
+        for method in [
+            "ping",
+            "resources/list",
+            "tools/call",
+            "",
+            "Initialize",
+            "tools/list ",
+            "notifications",
+            "xnotifications/x",
+        ] {
+            assert_eq!(verifier_for(&m(method)).0, Choice::Strict, "{method:?}");
+        }
+        for body in [
+            json!([m("initialize")]),
+            json!([]),
+            json!({"id": 1}),
+            json!({"method": 5}),
+            json!({"method": null}),
+            json!("initialize"),
+            Value::Null,
+        ] {
+            assert_eq!(verifier_for(&body), (Choice::Strict, None), "{body}");
+        }
+        for params in [
+            json!({}),
+            json!({"name": 7}),
+            json!({"name": null}),
+            Value::Null,
+        ] {
+            assert_eq!(
+                verifier_for(&json!({"method": "tools/call", "params": params})),
+                (Choice::Strict, None)
+            );
+        }
+        let call = |n: &str| verifier_for(&json!({"method": "tools/call", "params": {"name": n}}));
+        assert_eq!(
+            call("exchange"),
+            (Choice::Strict, Some("exchange".to_string()))
+        );
+        assert_eq!(
+            call("kubeclaw.x"),
+            (Choice::Strict, Some("kubeclaw/x".to_string()))
+        );
+        assert_eq!(
+            call("kubeclaw/x"),
+            (Choice::Strict, Some("kubeclaw/x".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_verifier_choice_matrix_accepts_each_token_kind_only_where_it_belongs() {
+        use kubeclaw_capability_sdk::PrincipalClaims;
+        let ring = KeyRing::generate("k1");
+        let server = keys_server(&ring, 0).await;
+        let app = Arc::new(app_with(
+            cfg_for(&server.uri(), "/nonexistent"),
+            ring.verifying_only(),
+        ));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let router = router(app);
+        tokio::spawn(async move { axum::serve(l, router).await.unwrap() });
+        let ttl = Duration::from_secs(60);
+        let purposed = |purpose: &str| {
+            ring.mint_identity_with_purpose(
+                "p",
+                "c",
+                "",
+                "external",
+                &PrincipalClaims::default(),
+                Some(purpose),
+                ttl,
+            )
+            .unwrap()
+        };
+        let tokens = vec![
+            (
+                "none",
+                ring.mint_identity("p", "c", "r", "external", ttl).unwrap(),
+            ),
+            ("probe", ring.mint_probe_identity("external", ttl).unwrap()),
+            (
+                "lifecycle",
+                ring.mint_lifecycle_identity("external", ttl).unwrap(),
+            ),
+            (
+                "task_event",
+                purposed(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE),
+            ),
+            ("other", purposed("other")),
+        ];
+        let all = vec!["none", "probe", "lifecycle", "task_event", "other"];
+        let tool = |name: &str| json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": {}}});
+        let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"});
+        let mut cases: Vec<(String, Value, Vec<&str>)> = vec![
+            (
+                "initialize".into(),
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                all.clone(),
+            ),
+            ("tools/list".into(), list.clone(), all.clone()),
+            (
+                "notifications/initialized".into(),
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                all.clone(),
+            ),
+            ("exchange".into(), tool("exchange"), vec!["none"]),
+            ("user_service".into(), tool("user_service"), vec!["none"]),
+            (
+                "ping".into(),
+                json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}),
+                vec!["none"],
+            ),
+            (
+                "batch".into(),
+                json!([tool("exchange"), list.clone()]),
+                vec!["none"],
+            ),
+            (
+                "no method".into(),
+                json!({"jsonrpc": "2.0", "id": 4}),
+                vec!["none"],
+            ),
+            (
+                "nameless tools/call".into(),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"arguments": {}}}),
+                vec!["none"],
+            ),
+            (
+                "non-string name".into(),
+                json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": 3}}),
+                vec!["none"],
+            ),
+        ];
+        for name in [
+            "kubeclaw.x",
+            "kubeclaw/x",
+            "kubeclaw.on_principal_disabled",
+            "kubeclaw/on_task_complete",
+        ] {
+            cases.push((name.into(), tool(name), vec!["none"]));
+        }
+        for (label, body, accepted) in &cases {
+            for (kind, token) in &tokens {
+                let r = reqwest::Client::new()
+                    .post(format!("http://{addr}/mcp"))
+                    .bearer_auth(token)
+                    .json(body)
+                    .send()
+                    .await
+                    .unwrap();
+                let status = r.status().as_u16();
+                assert_eq!(
+                    status != 401,
+                    accepted.contains(kind),
+                    "{label} with a {kind} token: {status}"
+                );
+            }
+        }
+        // A batch is never dispatched: a strict token gets today's "unknown method" error, not a result.
+        let r = reqwest::Client::new()
+            .post(format!("http://{addr}/mcp"))
+            .bearer_auth(&tokens[0].1)
+            .json(&json!([tool("exchange")]))
+            .send()
+            .await
+            .unwrap();
+        let v: Value = r.json().await.unwrap();
+        assert!(
+            v.get("result").is_none()
+                && v["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("unknown method"),
+            "{v}"
+        );
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn an_unknown_tool_is_an_error_not_a_silent_ok() {
         let app = app_with(
             cfg_for("http://127.0.0.1:1", "/nonexistent"),
@@ -677,51 +942,156 @@ mod tests {
             .starts_with("exchange=cannot read the projected token"));
     }
 
+    async fn verify_strict(app: &App, token: &str) -> Result<(), String> {
+        app.keys
+            .verify_with_refresh(token, &app.cfg.capability_name)
+            .await
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    async fn keys_server(ring: &KeyRing, expected_fetches: u64) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/keys"))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ring.verifying_only()))
+            .expect(expected_fetches)
+            .mount(&server)
+            .await;
+        server
+    }
+
     #[tokio::test]
     async fn identity_verification_accepts_only_this_capabilitys_unexpired_broker_signed_token() {
         let ring = KeyRing::generate("k1");
-        let app = app_with(cfg_for("http://127.0.0.1:1", "/x"), ring.verifying_only());
+        // The broker is never asked: every refusal below is a failure that a key refresh cannot fix.
+        let server = keys_server(&ring, 0).await;
+        let app = app_with(cfg_for(&server.uri(), "/x"), ring.verifying_only());
         let good = ring
             .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
             .unwrap();
-        assert_eq!(verify_with_refresh(&app, &good).await, Ok(()));
+        assert_eq!(verify_strict(&app, &good).await, Ok(()));
         let other_aud = ring
             .mint_identity("p", "c", "r", "someone-else", Duration::from_secs(60))
             .unwrap();
         assert!(
-            verify_with_refresh(&app, &other_aud).await.is_err(),
+            verify_strict(&app, &other_aud).await.is_err(),
             "wrong audience"
         );
         let foreign = KeyRing::generate("k1")
             .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
             .unwrap();
         assert!(
-            verify_with_refresh(&app, &foreign).await.is_err(),
+            verify_strict(&app, &foreign).await.is_err(),
             "signed by another key under the same kid"
         );
-        assert!(verify_with_refresh(&app, "not.a.jwt").await.is_err());
-        assert!(verify_with_refresh(&app, "").await.is_err());
+        assert!(verify_strict(&app, "not.a.jwt").await.is_err());
+        assert!(verify_strict(&app, "").await.is_err());
     }
 
     #[tokio::test]
-    async fn stale_cached_keys_are_refreshed_once_from_the_broker_on_an_unknown_kid() {
+    async fn a_token_with_an_unknown_kid_refreshes_the_keys_exactly_once() {
         let mut ring = KeyRing::generate("k1");
         ring.rotate("k2");
         let token = ring
             .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
             .unwrap();
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("GET"))
-            .and(wiremock::matchers::path("/keys"))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(ring.verifying_only()))
-            .expect(1)
-            .mount(&server)
-            .await;
+        let server = keys_server(&ring, 1).await;
         let app = app_with(
             cfg_for(&server.uri(), "/x"),
             KeyRing::generate("k0").verifying_only(),
         );
-        assert_eq!(verify_with_refresh(&app, &token).await, Ok(()));
+        assert_eq!(verify_strict(&app, &token).await, Ok(()));
+        // The refreshed ring now holds the kid: a second token verifies with no further fetch (the mock expects exactly one).
+        assert_eq!(verify_strict(&app, &token).await, Ok(()));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_causes_no_key_fetch() {
+        let ring = KeyRing::generate("k1");
+        let server = keys_server(&ring, 0).await;
+        let app = app_with(cfg_for(&server.uri(), "/x"), ring.verifying_only());
+        let expired = ring
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(0))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(verify_strict(&app, &expired).await.is_err());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_kids_inside_the_rate_limit_window_do_not_refetch() {
+        let known = KeyRing::generate("k1");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/keys"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(known.verifying_only()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let app = app_with(cfg_for(&server.uri(), "/x"), known.verifying_only());
+        for n in 0..5 {
+            let stranger = KeyRing::generate(&format!("stranger-{n}"))
+                .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+                .unwrap();
+            assert!(verify_strict(&app, &stranger).await.is_err());
+        }
+        server.verify().await;
+        // With the limit lifted a second unknown kid does fetch again (positive control that the limit is what held it back).
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/keys"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(known.verifying_only()),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = KeyClient::from_ring(known.verifying_only(), server.uri())
+            .with_min_refresh_interval(Duration::ZERO);
+        let app = app_with_client(cfg_for(&server.uri(), "/x"), client);
+        for n in 0..2 {
+            let stranger = KeyRing::generate(&format!("stranger-{n}"))
+                .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+                .unwrap();
+            assert!(verify_strict(&app, &stranger).await.is_err());
+        }
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_key_set_from_the_broker_is_refused_and_the_old_ring_stays() {
+        let ring = KeyRing::generate("k1");
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/keys"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(VerifyingKeyRing::from_public_keys(std::iter::empty())),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let app = app_with(cfg_for(&server.uri(), "/x"), ring.verifying_only());
+        let stranger = KeyRing::generate("other")
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        assert!(
+            verify_strict(&app, &stranger).await.is_err(),
+            "the unknown kid triggers the one fetch"
+        );
+        let good = ring
+            .mint_identity("p", "c", "r", "external", Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            verify_strict(&app, &good).await,
+            Ok(()),
+            "the old ring is kept"
+        );
+        server.verify().await;
     }
 
     #[tokio::test]

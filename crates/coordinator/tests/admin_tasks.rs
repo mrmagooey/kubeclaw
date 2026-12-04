@@ -240,12 +240,31 @@ async fn list_shape_filters_pagination_get_with_content_and_delete() {
         404
     );
     // After delivery the raw content is gone and the preview stays.
-    task::inject_result(&pool, a2.id, conv, &json!([]), &json!([]), None)
+    task::inject_result(&pool, a2.id, conv, &json!([]), &json!([]), None, None)
         .await
         .unwrap();
     let (_, v) = get(format!("/admin/tasks/{}", a2.id.0)).await;
     assert!(v["result_content"].is_null());
     assert_eq!(v["result_preview"], "the result");
+    assert!(v["result_pruned_at"].is_null(), "null normally: {v}");
+    // After a retention prune of an undeliverable task: content cleared, preview kept, result_pruned_at set (list and GET alike).
+    let a3 = task_for(&pool, alice, "c1", "t-prune").await;
+    task::complete_task(&pool, "capability", "echo", "t-prune", &json!([{"type":"text","text":"old result"}]), false, task::ResultFiltered::None)
+        .await
+        .unwrap();
+    let (s, v) = get(format!("/admin/tasks/{}", a3.id.0)).await;
+    assert_eq!((s, v["result_pruned_at"].is_null()), (200, true));
+    sqlx::query("UPDATE task SET delivery_status = 'undeliverable', ended_at = now() - interval '40 days' WHERE id = $1")
+        .bind(a3.id.0)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let n = kubeclaw_store::retention::prune_task_results_batch(&pool, std::time::Duration::from_secs(30 * 86400), 10).await.unwrap();
+    assert_eq!(n, 1);
+    let (_, v) = get(format!("/admin/tasks/{}", a3.id.0)).await;
+    assert!(v["result_content"].is_null());
+    assert_eq!(v["result_preview"], "old result");
+    assert!(v["result_pruned_at"].as_str().is_some(), "{v}");
     // DELETE: running => cancelled; again => already_finished; finished => its actual status; unknown 404; malformed 400.
     let del = |id: String| {
         let (c, tok) = (c.clone(), tok.clone());

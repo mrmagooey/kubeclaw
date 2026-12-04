@@ -27,7 +27,7 @@ use crate::secrets::{
     SecretStore, StoredSecret, CODE_BACKEND_READ_ONLY, CODE_SECRET_STORE_UNAVAILABLE,
 };
 use crate::service_policy::is_dns_name;
-use crate::token::{secret_admin_op_hash, KeyRing, VerifyingKeyRing};
+use crate::token::{secret_admin_op_hash, KeyRing, SecretAdminVerify, VerifyingKeyRing};
 
 /// Header carrying the secret-admin token (not the 8443 `x-kubeclaw-token`).
 pub const INTERNAL_TOKEN_HEADER: &str = "x-kubeclaw-internal-token";
@@ -281,6 +281,7 @@ async fn write_handler(
     let claims = match st.verifier.verify_secret_admin_at(token, now) {
         Ok(c) => c,
         Err(e) => {
+            crate::metrics::token_rejected(&e);
             diag(format!("kubeclaw-broker: internal token refused: {e}"));
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::UNAUTHORIZED, "unauthorized");
@@ -328,6 +329,10 @@ async fn write_handler(
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "overloaded");
         }
         Err(why) => {
+            crate::metrics::token_rejected_with(match why {
+                JtiRefusal::Replayed => "replayed",
+                _ => "malformed",
+            });
             diag(format!("kubeclaw-broker: internal token refused: {why:?}"));
             audit(&method_str, "-", "-", "denied");
             return refuse(StatusCode::UNAUTHORIZED, "unauthorized");

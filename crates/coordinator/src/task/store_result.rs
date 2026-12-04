@@ -168,16 +168,14 @@ pub async fn record_pass(pool: &PgPool, tool: Option<&str>, hits: &[Hit], overru
 }
 
 async fn insert_row(pool: &PgPool, subject: &AuditSubject, resource: &str, verdict: &str, reason: &str) {
-    let written = sqlx::query(
-        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, agent_run_id, created_at) \
-         VALUES ($1, 'invoke', $2, $3, $4, 'tool_output_rules', $5, now())",
+    let written = kubeclaw_store::audit::insert_tool_output_rule_audit(
+        pool,
+        subject.principal,
+        resource,
+        verdict,
+        reason,
+        subject.agent_run,
     )
-    .bind(subject.principal)
-    .bind(resource)
-    .bind(verdict)
-    .bind(reason)
-    .bind(subject.agent_run)
-    .execute(pool)
     .await;
     if let Err(error) = written {
         tracing::warn!(?error, "writing a tool output rule audit row failed");
@@ -219,4 +217,10 @@ pub async fn set_preview(
 /// The preview write for a text derived from a result a rule pass already filtered: no scan, nothing counted.
 pub(crate) async fn set_preview_prefiltered(pool: &PgPool, run: Uuid, owner: Option<(Uuid, i32)>, text: &str) -> anyhow::Result<bool> {
     kubeclaw_store::agent_run::set_result_preview(pool, run, owner, text).await
+}
+
+/// As [`set_preview_prefiltered`], written only while the run has no preview (one statement): the API run's preview from its task's
+/// stored, already filtered report.
+pub(crate) async fn set_preview_prefiltered_if_empty(pool: &PgPool, run: Uuid, text: &str) -> anyhow::Result<bool> {
+    kubeclaw_store::agent_run::set_result_preview_if_empty(pool, run, text).await
 }

@@ -284,7 +284,7 @@ async fn an_erase_deletes_the_pending_event_and_a_row_for_an_erased_user_gives_u
     let admin = common::insert_user(&w.pool, "root").await;
     finished(&w, "chan", "e-1", "x", false).await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.alice.0).execute(&w.pool).await.unwrap();
-    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.alice.0, admin).await.unwrap();
+    kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.alice.0, admin, "admin").await.unwrap();
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM task_event_outbox").fetch_one(&w.pool).await.unwrap();
     assert_eq!(n, 0, "the erase deleted the undelivered event");
     assert_eq!(deliver_pass(&w.deps).await.unwrap(), PassReport::default());
@@ -298,6 +298,8 @@ async fn an_erase_deletes_the_pending_event_and_a_row_for_an_erased_user_gives_u
 
 #[tokio::test]
 async fn a_missing_channel_instance_gives_up_without_asking_the_policy_engine() {
+    // Process-global counter, parallel tests: assert it rose by at least this row.
+    let before = kubeclaw_coordinator::outbox_metrics::gave_up_total("task_event");
     let w = world().await;
     let server = mcp_server_with(ok_reply()).await;
     register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
@@ -306,6 +308,7 @@ async fn a_missing_channel_instance_gives_up_without_asking_the_policy_engine() 
     sqlx::query("DELETE FROM channel_instance WHERE id = 'chan'").execute(&w.pool).await.unwrap();
     assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(0, 0, 1));
     assert_eq!(row_state(&w.pool).await.1.as_deref(), Some("channel_missing"));
+    assert!(kubeclaw_coordinator::outbox_metrics::gave_up_total("task_event") > before, "kubeclaw_outbox_gave_up_total{{outbox=task_event}} counts the give-up");
     assert_eq!(policy_rows(&w.pool, "allow").await + policy_rows(&w.pool, "deny").await, 0, "no authorize call against a ceiling that does not exist");
     assert!(tool_calls(&server).await.is_empty());
 }
@@ -657,6 +660,26 @@ async fn a_notice_from_an_ok_result_is_queued_for_the_tasks_conversation_and_the
         notice_audits(&w.pool).await,
         vec![("notice:notifier".to_string(), "allow".to_string(), "notice_queued".to_string(), None, Some("channel:chan".to_string()))]
     );
+}
+
+/// S6-4: the system API channel has no adapter, so a notice for one of its tasks is not queued (as `turn::notice` and the parked-notice
+/// path already skip it); the delivery itself is judged as usual, and an ordinary channel's twin task queues its notice.
+#[tokio::test]
+async fn a_notice_for_a_task_of_the_api_channel_is_not_queued_but_an_ordinary_channels_is() {
+    let w = world().await;
+    kubeclaw_store::registry::ensure_api_channel(&w.pool).await.unwrap();
+    let server = mcp_server_with(reply_with_notice(false, json!("all done"))).await;
+    register(&w.pool, "notifier", &server.uri(), &[HOOK], None, json!({})).await;
+    let api = kubeclaw_store::registry::API_CHANNEL_INSTANCE;
+    common::grant_both(&w.pool, &w.alice, api, "capability:notifier").await;
+    widen_unverified_ceiling(&w.pool, "capability:notifier").await; // the API channel is unverified
+    grant(&w, "chan").await;
+    finished(&w, api, "ext-api", "done", false).await;
+    finished(&w, "chan", "ext-chan", "done", false).await;
+    assert_eq!(deliver_pass(&w.deps).await.unwrap(), only(2, 0, 0), "both deliveries succeed");
+    let rows = queued(&w.pool).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].2, "chan");
 }
 
 #[tokio::test]

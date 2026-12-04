@@ -3,6 +3,7 @@
 //! coordinator's worker leases due rows with `lease_due` and records the outcome with the lease-conditional `mark_*`.
 
 use chrono::{DateTime, Utc};
+use crate::Backlog;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -142,4 +143,18 @@ pub async fn mark_gave_up(
     .execute(pool)
     .await?;
     Ok(res.rows_affected() == 1)
+}
+
+/// Backlog gauges' read: pending = neither delivered nor given up (a leased row still counts), the oldest pending age from `occurred_at`,
+/// and the given-up count. One statement; the pending subset is served by the `principal_lifecycle_outbox_pending` partial index. The given-up count is served by the
+/// `principal_lifecycle_outbox_gave_up` partial index (migration 0089; delivered and given-up rows are never pruned).
+pub async fn backlog(pool: &PgPool) -> anyhow::Result<Backlog> {
+    let (pending, oldest, gave_up): (i64, Option<f64>, i64) = sqlx::query_as(
+        "SELECT p.n, p.oldest, (SELECT count(*) FROM principal_lifecycle_outbox WHERE gave_up_at IS NOT NULL) \
+         FROM (SELECT count(*) AS n, EXTRACT(EPOCH FROM now() - min(occurred_at))::float8 AS oldest \
+               FROM principal_lifecycle_outbox WHERE delivered_at IS NULL AND gave_up_at IS NULL) p",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(Backlog { pending, oldest_age_secs: oldest, gave_up: Some(gave_up) })
 }

@@ -55,6 +55,11 @@ fn brace_delta(line: &str) -> i32 {
     d
 }
 
+/// `mod x`, `pub mod x` or any `pub(...) mod x` (the line is already trimmed).
+fn is_mod_line(l: &str) -> bool {
+    l.starts_with("mod ") || l.starts_with("pub mod ") || (l.starts_with("pub(") && l.contains(" mod "))
+}
+
 /// Every `KUBECLAW_[A-Z0-9_]*` token in `src` outside `#[cfg(test)] mod ... { }` blocks and comment lines. A
 /// `#[cfg(test)]` on anything else (a helper fn, an import) hides nothing. A token ending in `_` is a prefix of a
 /// formatted name (`KUBECLAW_SERVICE_{}_URL`), not a variable.
@@ -78,13 +83,13 @@ fn vars_in(src: &str) -> BTreeSet<String> {
                 .iter()
                 .map(|l| l.trim_start())
                 .find(|l| !l.starts_with("#[") && !l.starts_with("//"));
-            if next.is_some_and(|l| l.starts_with("mod ") || l.starts_with("pub mod ")) {
+            if next.is_some_and(is_mod_line) {
                 // the `mod x {` line itself opens the block: fold it into the depth below
                 let mod_line = lines[i..]
                     .iter()
                     .position(|l| {
                         let l = l.trim_start();
-                        l.starts_with("mod ") || l.starts_with("pub mod ")
+                        is_mod_line(l)
                     })
                     .unwrap();
                 i += mod_line;
@@ -245,4 +250,37 @@ fn the_outside_kubernetes_recipe_uses_the_variables_it_needs() {
     ] {
         assert!(section.contains(needle), "recipe lacks {needle:?}");
     }
+}
+
+/// docs/INSTALL.md "Metrics": every family either process renders is named in the document. The names come from the rendered
+/// `# TYPE` lines, so a family added without a row fails here; the pool and queue gauges render only once the binary registers
+/// their sources, so they are listed explicitly.
+#[test]
+fn every_rendered_metric_family_is_documented() {
+    const CONDITIONAL: &[&str] = &[
+        "kubeclaw_db_pool_max_connections",
+        "kubeclaw_db_pool_connections",
+        "kubeclaw_db_pool_idle_connections",
+        "kubeclaw_db_pool_in_use_connections",
+        "kubeclaw_turn_queue_depth",
+        "kubeclaw_turns_in_flight",
+    ];
+    let rendered = [
+        kubeclaw_coordinator::metrics::render_all(),
+        kubeclaw_broker::metrics::render_all(),
+    ];
+    let mut names: BTreeSet<String> = rendered
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter_map(|l| l.strip_prefix("# TYPE "))
+        .filter_map(|l| l.split_whitespace().next())
+        .map(str::to_string)
+        .collect();
+    names.extend(CONDITIONAL.iter().map(|s| s.to_string()));
+    assert!(names.len() > 30, "too few families parsed: {names:?}");
+    let missing: Vec<&String> = names
+        .iter()
+        .filter(|n| !INSTALL.contains(&format!("`{n}")))
+        .collect();
+    assert!(missing.is_empty(), "families missing from docs/INSTALL.md: {missing:?}");
 }

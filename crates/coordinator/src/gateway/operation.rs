@@ -71,6 +71,23 @@ pub(crate) trait Operation: Send + Sync + 'static {
     fn usage_from_body(body: &[u8]) -> Self::Usage;
     /// Usage out of one SSE event block (log line only).
     fn scan_sse_block(block: &str, usage: &mut Self::Usage);
+    /// The usage ledger's view of a read usage (docs/specs/2026-12-01-v2-usage-budgets.md 5.3): `None` = the call carried no usable
+    /// usage block (counted as unmeasured, no row).
+    fn measured(usage: &Self::Usage, model: &str) -> Option<crate::usage::Measured>;
+    /// The body sent upstream (default: the caller's bytes, verbatim). An operation that must change
+    /// the request (chat: `stream_options.include_usage`) prepared the replacement while validating.
+    fn upstream_body(_parsed: &Self::Parsed, body: bytes::Bytes) -> bytes::Bytes {
+        body
+    }
+    /// True when the stream the CALLER sees must drop the events `is_usage_only_event` names (the
+    /// gateway asked for them, the caller did not). They are still scanned for metering.
+    fn strips_usage_events(_parsed: &Self::Parsed) -> bool {
+        false
+    }
+    /// One complete SSE event block that carries only the usage the gateway itself requested.
+    fn is_usage_only_event(_block: &str) -> bool {
+        false
+    }
     /// The operation's own tracing target/line.
     fn log_completed(log: &RequestLog, usage: Self::Usage);
 }
@@ -113,7 +130,91 @@ async fn run<Op: Operation>(
     let parsed = Op::validate(&state.config, &bytes)?;
     // Steps 4-9.
     let admitted = admit(state, claims, Op::target(), Some(Op::quota_kind()), false).await?;
-    perform::<Op>(state, &route, admitted, parsed, bytes, headers, permit).await
+    // The usage budget check (after authentication, the model allow-list and admission; before anything goes upstream). A refusal is a
+    // 429 carrying the budget's reset; a failing budget read fails open (`usage::check`).
+    let ledger = Ledger::of(state, &admitted.claims, &admitted.via, Op::model(&parsed));
+    if let Some(l) = &ledger {
+        let now = chrono::Utc::now();
+        if let Err(refused) = crate::usage::check(
+            &state.pool,
+            l.ctx.principal,
+            l.ctx.channel_instance.as_deref(),
+            now,
+        )
+        .await
+        {
+            tracing::info!(target: "gateway.usage", sub = %admitted.claims.sub, via = %admitted.via, "gateway request refused: usage budget reached");
+            let reason = Reason::UsageBudgetExceeded {
+                retry_after_secs: refused.retry_after_secs(now),
+            };
+            return Ok(reason.render_with_message(Op::ERROR_SHAPE, &refused.gateway_text()));
+        }
+    }
+    perform::<Op>(
+        state,
+        &route,
+        admitted,
+        parsed,
+        bytes,
+        headers,
+        (permit, ledger.map(Ledger::into_guard)),
+    )
+    .await
+}
+
+/// What records one gateway call in the usage ledger: the state (pool and prices), who and what, and the request's model (the id sent
+/// upstream, which keys the prices).
+struct Ledger {
+    state: Arc<GatewayState>,
+    ctx: crate::usage::UsageContext,
+    model: String,
+}
+
+impl Ledger {
+    /// `None` when the delegation's `sub` is not a principal id (admission already refused such a token).
+    fn of(
+        state: &Arc<GatewayState>,
+        claims: &kubeclaw_broker::DelegationClaims,
+        via: &str,
+        model: &str,
+    ) -> Option<Ledger> {
+        let principal = uuid::Uuid::parse_str(&claims.sub).ok()?;
+        let channel_instance = match claims.mode {
+            DelegationMode::Turn | DelegationMode::Task => claims.channel_instance.clone(),
+            DelegationMode::Service => None,
+        };
+        Some(Ledger {
+            state: state.clone(),
+            ctx: crate::usage::UsageContext {
+                principal,
+                channel_instance,
+                conversation_id: None,
+                turn_id: claims
+                    .turn_id
+                    .as_deref()
+                    .and_then(|t| uuid::Uuid::parse_str(t).ok()),
+                agent_run_id: super::run_of(claims),
+                source: kubeclaw_store::usage::Source::Gateway,
+                via: Some(via.to_string()),
+            },
+            model: model.to_string(),
+        })
+    }
+
+    /// The guard that records this call exactly once however the request ends (the response ends, the client disconnects and drops
+    /// the handler or the stream): see [`crate::usage::RecordOnDrop`].
+    fn into_guard(self) -> crate::usage::RecordOnDrop {
+        crate::usage::RecordOnDrop::new(&self.state.pool, &self.state.usage, self.ctx, &self.model)
+    }
+}
+
+/// Counts a call that produced no usage when no guard exists for it (a delegation whose `sub` is not a principal id).
+fn miss(rec: Option<crate::usage::RecordOnDrop>) {
+    match rec {
+        // Nothing was measured: the guard counts it unmeasured as it drops.
+        Some(r) => drop(r),
+        None => crate::usage::unmeasured(kubeclaw_store::usage::Source::Gateway),
+    }
 }
 
 /// Owns what must live exactly as long as a streamed response: the concurrency permit
@@ -124,9 +225,10 @@ struct StreamGuard<Op: Operation> {
     usage: Op::Usage,
     buf: String,
     scanning: bool,
-    /// Bytes at the front of `buf` already searched for an event terminator (the incomplete
-    /// tail), so a slow stream of small reads never rescans it (no O(n^2)).
-    searched: usize,
+    /// Where the search for the end of the current event stopped, so a slow stream of small reads never rescans (no O(n^2)).
+    cursor: EventCursor,
+    /// Records the call when the stream ends (`finish`) or, if the caller dropped it first, when this guard drops.
+    ledger: Option<crate::usage::RecordOnDrop>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -137,8 +239,34 @@ impl<Op: Operation> StreamGuard<Op> {
             usage: Op::Usage::default(),
             buf: String::new(),
             scanning: true,
-            searched: 0,
+            cursor: EventCursor::default(),
+            ledger: None,
             _permit: permit,
+        }
+    }
+
+    fn with_ledger(mut self, ledger: Option<crate::usage::RecordOnDrop>) -> Self {
+        self.ledger = ledger;
+        self
+    }
+
+    /// The stream ended (or failed): records the call once, from whatever usage was scanned.
+    async fn finish(&mut self) {
+        self.scan_tail();
+        if let Some(mut l) = self.ledger.take() {
+            let m = Op::measured(&self.usage, l.model());
+            l.set_measured(m);
+            l.finish().await;
+        }
+    }
+
+    /// The stream ended with an unterminated event (or an undecided trailing `\r`): it is still an event, so its usage is read.
+    /// Does nothing once scanning stopped at the buffer bound.
+    fn scan_tail(&mut self) {
+        if self.scanning && !self.buf.is_empty() {
+            Op::scan_sse_block(&self.buf, &mut self.usage);
+            self.buf.clear();
+            self.cursor = EventCursor::default();
         }
     }
 
@@ -149,21 +277,16 @@ impl<Op: Operation> StreamGuard<Op> {
         self.buf.push_str(&String::from_utf8_lossy(chunk));
         // Drain every COMPLETE event first: one read may carry far more than the bound in
         // finished events, and only the unfinished tail is what the bound is about.
-        let (mut start, mut from) = (0, self.searched);
-        while let Some(rel) = self.buf.as_bytes()[from..]
-            .windows(2)
-            .position(|w| w == b"\n\n")
-        {
-            let end = from + rel + 2;
+        let mut start = 0;
+        while let Some(end) = self.cursor.next_end(self.buf.as_bytes()) {
             Op::scan_sse_block(&self.buf[start..end], &mut self.usage);
-            (start, from) = (end, end);
+            start = end;
         }
         self.buf.drain(..start);
-        // Resume next time one byte before the end: the terminator may straddle two reads.
-        self.searched = self.buf.len().saturating_sub(1);
+        self.cursor.rebase(start);
         // Bounded like the coordinator's own SSE reader: never abort the
         // caller's stream over a scan problem, just stop scanning.
-        if self.buf.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES {
+        if self.buf.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES {
             self.scanning = false;
             self.buf.clear();
         }
@@ -173,6 +296,12 @@ impl<Op: Operation> StreamGuard<Op> {
 impl<Op: Operation> Drop for StreamGuard<Op> {
     fn drop(&mut self) {
         Op::log_completed(&self.log, self.usage);
+        // The caller dropped the stream before it ended: what usage was already scanned is still recorded (the guard's drop); none is
+        // unmeasured.
+        if let Some(mut l) = self.ledger.take() {
+            let m = Op::measured(&self.usage, l.model());
+            l.set_measured(m);
+        }
     }
 }
 
@@ -191,6 +320,144 @@ fn upstream_failure<Op: Operation>(e: UpstreamError) -> Reason {
     }
 }
 
+/// Finds the ends of SSE events (WHATWG framing): a line ends with `\r\n`, `\n` or a lone `\r`, and an event ends at a blank line,
+/// i.e. a line terminator immediately followed by another. Each byte is examined once: the cursor remembers where the search stopped.
+#[derive(Default)]
+struct EventCursor {
+    /// Next byte to examine.
+    pos: usize,
+    /// The previous thing examined was a line terminator.
+    after_terminator: bool,
+}
+
+impl EventCursor {
+    /// The end offset (after the blank line's terminator) of the next complete event in `buf`, which starts where the last one ended.
+    /// A `\r` at the very end of `buf` is undecided (it may be the first half of `\r\n`): the search resumes there on the next read.
+    fn next_end(&mut self, buf: &[u8]) -> Option<usize> {
+        while self.pos < buf.len() {
+            let len = match buf[self.pos] {
+                b'\n' => 1,
+                b'\r' => match buf.get(self.pos + 1) {
+                    Some(b'\n') => 2,
+                    Some(_) => 1,
+                    None => return None,
+                },
+                _ => {
+                    self.after_terminator = false;
+                    self.pos += 1;
+                    continue;
+                }
+            };
+            self.pos += len;
+            if std::mem::replace(&mut self.after_terminator, true) {
+                self.after_terminator = false;
+                return Some(self.pos);
+            }
+        }
+        None
+    }
+
+    /// `n` bytes were removed from the front of the buffer.
+    fn rebase(&mut self, n: usize) {
+        self.pos -= n;
+    }
+}
+
+/// Drops the usage-only events the gateway requested but the caller did not (see
+/// `Operation::strips_usage_events`). Only COMPLETE events are released, so a client sees whole
+/// events (framing as in [`EventCursor`]). An event that never terminates within the SSE bound
+/// turns stripping off and the rest is passed through.
+struct EventStripper<Op: Operation> {
+    buf: Vec<u8>,
+    cursor: EventCursor,
+    off: bool,
+    _op: std::marker::PhantomData<Op>,
+}
+
+impl<Op: Operation> Default for EventStripper<Op> {
+    fn default() -> Self {
+        EventStripper {
+            buf: Vec::new(),
+            cursor: EventCursor::default(),
+            off: false,
+            _op: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<Op: Operation> EventStripper<Op> {
+    /// The bytes to send on for one upstream read.
+    fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
+        if self.off {
+            return chunk.to_vec();
+        }
+        self.buf.extend_from_slice(chunk);
+        let mut out = Vec::new();
+        let mut start = 0;
+        while let Some(end) = self.cursor.next_end(&self.buf) {
+            let event = &self.buf[start..end];
+            if !Op::is_usage_only_event(&String::from_utf8_lossy(event)) {
+                out.extend_from_slice(event);
+            }
+            start = end;
+        }
+        self.buf.drain(..start);
+        self.cursor.rebase(start);
+        if self.buf.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES {
+            self.off = true;
+            out.append(&mut self.buf);
+        }
+        out
+    }
+
+    /// The unterminated tail left when the upstream ended: released unless it is itself the usage-only chunk. (When the upstream
+    /// stream errors instead, the held partial event is dropped with the stripper: the caller's stream ends in an error anyway.)
+    fn finish(&mut self) -> Vec<u8> {
+        let tail = std::mem::take(&mut self.buf);
+        if Op::is_usage_only_event(&String::from_utf8_lossy(&tail)) {
+            Vec::new()
+        } else {
+            tail
+        }
+    }
+}
+
+/// The caller's stream: every upstream read passes through the usage scan and the optional stripper;
+/// the call is recorded once, before the caller sees the end of the body.
+fn tee<Op: Operation>(
+    upstream: reqwest::Response,
+    mut guard: StreamGuard<Op>,
+    mut strip: Option<EventStripper<Op>>,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, std::io::Error>> {
+    async_stream::stream! {
+        let mut upstream = Box::pin(upstream.bytes_stream());
+        while let Some(chunk) = upstream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    guard.scan(&bytes);
+                    let out = match strip.as_mut() {
+                        Some(s) => bytes::Bytes::from(s.push(&bytes)),
+                        None => bytes,
+                    };
+                    if !out.is_empty() {
+                        yield Ok::<bytes::Bytes, std::io::Error>(out);
+                    }
+                }
+                Err(e) => {
+                    guard.finish().await;
+                    yield Err(std::io::Error::other(e));
+                    return;
+                }
+            }
+        }
+        // The upstream ended: the call is recorded once, here, before the caller sees the end of the body.
+        guard.finish().await;
+        if let Some(tail) = strip.as_mut().map(EventStripper::finish).filter(|t| !t.is_empty()) {
+            yield Ok(bytes::Bytes::from(tail));
+        }
+    }
+}
+
 async fn perform<Op: Operation>(
     state: &Arc<GatewayState>,
     route: &UpstreamRoute,
@@ -198,15 +465,23 @@ async fn perform<Op: Operation>(
     parsed: Op::Parsed,
     body: bytes::Bytes,
     headers: HeaderMap,
-    permit: tokio::sync::OwnedSemaphorePermit,
+    (permit, ledger): (
+        tokio::sync::OwnedSemaphorePermit,
+        Option<crate::usage::RecordOnDrop>,
+    ),
 ) -> Result<Response, Reason> {
     // The ONLY caller-derived headers that travel upstream.
     let extra = Op::forward_headers(&headers);
-    let upstream = state
-        .upstream
-        .forward(route, body, &extra)
-        .await
-        .map_err(upstream_failure::<Op>)?;
+    let strip = Op::strips_usage_events(&parsed).then(EventStripper::<Op>::default);
+    let body = Op::upstream_body(&parsed, body);
+    let upstream = match state.upstream.forward(route, body, &extra).await {
+        Ok(r) => r,
+        Err(e) => {
+            // An upstream failure produced no usage block.
+            miss(ledger);
+            return Err(upstream_failure::<Op>(e));
+        }
+    };
     let status = upstream.status();
     let mut builder = Response::builder().status(status);
     // Pass through exactly content-type, retry-after and the operation's request-id; nothing else.
@@ -235,24 +510,9 @@ async fn perform<Op: Operation>(
     };
 
     if status.is_success() && Op::wants_stream(&parsed) {
-        let mut guard = StreamGuard::<Op>::new(log, permit);
-        let tee = async_stream::stream! {
-            let mut upstream = Box::pin(upstream.bytes_stream());
-            while let Some(chunk) = upstream.next().await {
-                match chunk {
-                    Ok(bytes) => {
-                        guard.scan(&bytes);
-                        yield Ok::<bytes::Bytes, std::io::Error>(bytes);
-                    }
-                    Err(e) => {
-                        yield Err(std::io::Error::other(e));
-                        break;
-                    }
-                }
-            }
-        };
+        let guard = StreamGuard::<Op>::new(log, permit).with_ledger(ledger);
         return builder
-            .body(Body::from_stream(tee))
+            .body(Body::from_stream(tee(upstream, guard, strip)))
             .map_err(|_| Reason::Internal);
     }
 
@@ -267,6 +527,7 @@ async fn perform<Op: Operation>(
             // request id still correlates with the upstream's logs; no usage is read.
             log.status = 502;
             Op::log_completed(&log, Op::Usage::default());
+            miss(ledger);
             return Err(Op::OVERSIZE);
         }
         collected.extend_from_slice(&chunk);
@@ -277,6 +538,16 @@ async fn perform<Op: Operation>(
         Op::Usage::default()
     };
     Op::log_completed(&log, usage);
+    // A non-2xx upstream answer carries no usage: no row (D22'), counted unmeasured. The record runs on its own task, so a client
+    // that disconnects while it is written (dropping this handler) cannot lose it.
+    match ledger {
+        Some(mut l) if status.is_success() => {
+            let m = Op::measured(&usage, l.model());
+            l.set_measured(m);
+            l.finish().await;
+        }
+        other => miss(other),
+    }
     drop(permit);
     builder
         .body(Body::from(collected))
@@ -334,9 +605,9 @@ mod tests {
     fn one_read_of_many_complete_events_still_yields_the_usage_chunk() {
         use super::super::chat::Chat;
         let filler = "data: {\"choices\":[{\"delta\":{\"content\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}],\"usage\":null}\n\n";
-        let n = crate::llm::anthropic::MAX_SSE_BUFFER_BYTES / filler.len() + 10;
+        let n = crate::llm::common::MAX_SSE_BUFFER_BYTES / filler.len() + 10;
         let read = format!("{}{USAGE_EVENT}data: [DONE]\n\n", filler.repeat(n));
-        assert!(read.len() > crate::llm::anthropic::MAX_SSE_BUFFER_BYTES);
+        assert!(read.len() > crate::llm::common::MAX_SSE_BUFFER_BYTES);
         let mut g = test_guard::<Chat>();
         g.scan(read.as_bytes());
         assert_eq!(g.usage.total_tokens, Some(7));
@@ -349,7 +620,7 @@ mod tests {
     fn an_unterminated_event_stops_scanning_at_the_bound_and_split_events_reassemble() {
         use super::super::chat::Chat;
         let mut g = test_guard::<Chat>();
-        let junk = "x".repeat(crate::llm::anthropic::MAX_SSE_BUFFER_BYTES + 1);
+        let junk = "x".repeat(crate::llm::common::MAX_SSE_BUFFER_BYTES + 1);
         g.scan(format!("data: {junk}").as_bytes());
         assert!(!g.scanning);
         g.scan(USAGE_EVENT.as_bytes());
@@ -365,22 +636,176 @@ mod tests {
         assert_eq!(g.usage.total_tokens, Some(7));
     }
 
-    /// Risk 165: the guard frames events on `\n\n` only, so a CRLF-framed (`\r\n\r\n`) stream
-    /// yields NO usage (omitted, never invented); the LF-framed control proves the scan is live.
+    /// Risk 165 (reworded): every SSE line ending frames events (`\r\n`, `\n`, lone `\r`; a blank line ends one), so CRLF and
+    /// mixed-framed streams are metered like LF ones; a `\r\n` split between reads and a trailing `\r` wait for the next byte.
     #[test]
-    fn a_crlf_framed_sse_event_yields_no_usage() {
-        use super::super::chat::{Chat, Usage};
-        let guard = test_guard::<Chat>;
+    fn crlf_and_mixed_framed_sse_events_are_metered() {
+        use super::super::chat::Chat;
         let event = r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#;
-        let mut crlf = guard();
-        crlf.scan(format!("{event}\r\n\r\ndata: [DONE]\r\n\r\n").as_bytes());
-        assert_eq!(crlf.usage, Usage::default());
-        let mut lf = guard();
-        lf.scan(format!("{event}\n\ndata: [DONE]\n\n").as_bytes());
+        for sep in [
+            "\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n", "\r\r", "\r\n\r", "\r\r\n",
+        ] {
+            let all = format!("{event}{sep}data: [DONE]{sep}");
+            for cut in 0..=all.len() {
+                let mut g = test_guard::<Chat>();
+                g.scan(&all.as_bytes()[..cut]);
+                g.scan(&all.as_bytes()[cut..]);
+                assert_eq!(g.usage.total_tokens, Some(7), "{sep:?} cut {cut}");
+            }
+        }
+        // no blank line, no event: a lone line ending never frames one
+        let mut g = test_guard::<Chat>();
+        g.scan(format!("{event}\r\n").as_bytes());
+        assert_eq!(g.usage.total_tokens, None);
+    }
+
+    #[test]
+    fn the_cursor_scans_each_byte_once_and_resumes_after_a_split_crlf() {
+        let mut c = EventCursor::default();
+        assert_eq!(c.next_end(b"a\r\n\r"), None);
         assert_eq!(
-            lf.usage.total_tokens,
-            Some(7),
-            "control: LF framing is scanned"
+            c.pos, 3,
+            "the undecided trailing \\r is where the search resumes"
+        );
+        assert_eq!(c.next_end(b"a\r\n\r\nb"), Some(5));
+        assert_eq!(c.next_end(b"a\r\n\r\nb"), None);
+        assert_eq!(c.pos, 6);
+    }
+
+    #[test]
+    fn the_stripper_releases_whole_events_and_drops_only_the_usage_chunk() {
+        use super::super::chat::Chat;
+        let usage =
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n";
+        let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":null}\n\n";
+        let all = format!("{delta}{usage}data: [DONE]\n\n");
+        // split at every byte: the result is the same
+        for cut in 0..all.len() {
+            let mut s = EventStripper::<Chat>::default();
+            let mut out = s.push(&all.as_bytes()[..cut]);
+            out.extend(s.push(&all.as_bytes()[cut..]));
+            out.extend(s.finish());
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                format!("{delta}data: [DONE]\n\n"),
+                "cut {cut}"
+            );
+        }
+        // CRLF framing is stripped too; an unterminated tail is flushed at the end
+        let crlf = usage.replace("\n\n", "\r\n\r\n");
+        let mut s = EventStripper::<Chat>::default();
+        let mut out = s.push(format!("{crlf}data: [DONE]").as_bytes());
+        out.extend(s.finish());
+        assert_eq!(out, b"data: [DONE]");
+    }
+
+    const USAGE_CHUNK: &str =
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4}}\n\n";
+
+    fn strip_all(reads: &[&[u8]]) -> Vec<u8> {
+        use super::super::chat::Chat;
+        let mut s = EventStripper::<Chat>::default();
+        let mut out = Vec::new();
+        for r in reads {
+            out.extend(s.push(r));
+        }
+        out.extend(s.finish());
+        out
+    }
+
+    /// `\n\r\n` and lone-`\r` framing end events too, and a CRLF split between `\r` and `\n` still frames.
+    #[test]
+    fn the_stripper_frames_on_every_line_ending() {
+        for sep in ["\n\r\n", "\r\n\n", "\r\r", "\r\n\r\n"] {
+            let usage = USAGE_CHUNK.replace("\n\n", sep);
+            let keep = format!("data: {{\"choices\":[{{}}]}}{sep}");
+            let all = format!("{keep}{usage}data: [DONE]{sep}");
+            for cut in 0..=all.len() {
+                let out = strip_all(&[&all.as_bytes()[..cut], &all.as_bytes()[cut..]]);
+                assert_eq!(
+                    String::from_utf8(out).unwrap(),
+                    format!("{keep}data: [DONE]{sep}"),
+                    "{sep:?} cut {cut}"
+                );
+            }
+        }
+    }
+
+    /// The usage chunk in the same read as `[DONE]`, comment and keep-alive lines around it, a multi-line `data:` event, and an
+    /// unterminated usage tail at the end of the stream.
+    #[test]
+    fn the_stripper_handles_one_read_comments_multiline_data_and_a_usage_tail() {
+        let one_read = format!("{USAGE_CHUNK}data: [DONE]\n\n");
+        assert_eq!(strip_all(&[one_read.as_bytes()]), b"data: [DONE]\n\n");
+        let noisy = format!(": ping\n\n: a\n: b\n{USAGE_CHUNK}: keep-alive\n\ndata: [DONE]\n\n");
+        assert_eq!(
+            String::from_utf8(strip_all(&[noisy.as_bytes()])).unwrap(),
+            ": ping\n\n: keep-alive\n\ndata: [DONE]\n\n",
+            "the usage event goes with its own comment lines; separate keep-alive events stay"
+        );
+        let multi = "data: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":1}}\n\n";
+        assert!(
+            strip_all(&[multi.as_bytes()]).is_empty(),
+            "multi-line data is joined"
+        );
+        let tail = USAGE_CHUNK.trim_end();
+        let all = format!("data: [DONE]\n\n{tail}");
+        assert_eq!(
+            strip_all(&[all.as_bytes()]),
+            b"data: [DONE]\n\n",
+            "an unterminated usage tail is dropped too"
+        );
+    }
+
+    /// An event that never terminates within the SSE bound flips stripping off for good: later reads pass through untouched, usage
+    /// chunk included.
+    #[test]
+    fn the_stripper_falls_back_to_passthrough_at_the_sse_bound() {
+        use super::super::chat::Chat;
+        let mut s = EventStripper::<Chat>::default();
+        let junk = format!(
+            "data: {}",
+            "x".repeat(crate::llm::common::MAX_SSE_BUFFER_BYTES + 1)
+        );
+        assert_eq!(
+            s.push(junk.as_bytes()),
+            junk.as_bytes(),
+            "the held bytes are released"
+        );
+        assert!(s.off);
+        assert_eq!(s.push(USAGE_CHUNK.as_bytes()), USAGE_CHUNK.as_bytes());
+        assert!(s.finish().is_empty());
+    }
+
+    /// A usage event unterminated at the end of the stream, or ending in an undecided `\r`, is still metered; once scanning stopped at
+    /// the buffer bound nothing is read (the usage stays absent, never invented).
+    #[test]
+    fn an_unterminated_usage_event_at_the_end_of_the_stream_is_measured() {
+        use super::super::chat::Chat;
+        let event = r#"data: {"choices":[],"usage":{"prompt_tokens":3,"completion_tokens":4,"total_tokens":7}}"#;
+        for tail in ["", "\n", "\r", "\n\r", "\r\r", "\r\n"] {
+            let mut g = test_guard::<Chat>();
+            g.scan(format!("data: [DONE-ish]\n\n{event}{tail}").as_bytes());
+            assert_eq!(
+                g.usage.total_tokens, None,
+                "{tail:?}: not read before the end"
+            );
+            g.scan_tail();
+            assert_eq!(g.usage.total_tokens, Some(7), "{tail:?}");
+        }
+        let mut g = test_guard::<Chat>();
+        g.scan(
+            format!(
+                "data: {}",
+                "x".repeat(crate::llm::common::MAX_SSE_BUFFER_BYTES + 1)
+            )
+            .as_bytes(),
+        );
+        assert!(!g.scanning);
+        g.scan_tail();
+        assert_eq!(
+            g.usage.total_tokens, None,
+            "the bound stopped scanning for good"
         );
     }
 }

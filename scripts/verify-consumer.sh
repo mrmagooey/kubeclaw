@@ -8,6 +8,8 @@
 #       3 forge unreachable from the container (gate blocked), 64 usage error.
 # NOTE: a PASS proves only reachability from THIS host's network. If the forge resolves to a private
 # address (printed below) it says nothing about the public internet; rerun from an external network.
+# (It fetches kubeclaw-proto, kubeclaw-capability-sdk and kubeclaw-channel-sdk, the three crates a consumer depends on by git; the
+# harness crates are binaries from the same tag, one tag versions them all.)
 set -euo pipefail
 
 usage() { echo "usage: verify-consumer.sh (--rev SHA | --tag vX.Y.Z)" >&2; exit 64; }
@@ -45,7 +47,7 @@ fi
 
 INNER='set -e
 mkdir -p /tmp/h /tmp/c/src && cd /tmp/c
-printf "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nkubeclaw-proto = { git = \"%s\", %s = \"%s\", default-features = false }\n" "$URL" "$SEL" "$VAL" > Cargo.toml
+printf "[package]\nname = \"consumer\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nkubeclaw-proto = { git = \"%s\", %s = \"%s\", default-features = false }\nkubeclaw-capability-sdk = { git = \"%s\", %s = \"%s\" }\nkubeclaw-channel-sdk = { git = \"%s\", %s = \"%s\" }\n" "$URL" "$SEL" "$VAL" "$URL" "$SEL" "$VAL" "$URL" "$SEL" "$VAL" > Cargo.toml
 echo "fn main() {}" > src/main.rs
 cargo fetch'
 

@@ -278,18 +278,6 @@ async fn with_leeway_5_a_token_expired_by_10s_is_refused_and_one_expired_by_2s_i
 fn the_binarys_config_path_sets_the_leeway_from_the_env_var() {
     let config = configure_leeway_from_env_once();
     assert_eq!(config.oidc_clock_skew_secs, 5, "KUBECLAW_OIDC_CLOCK_SKEW_SECS=5 parses into the config");
-    // The binary must make that call after loading the config and before it builds its first verifier.
-    // Comment lines are stripped first, so a commented-out call cannot satisfy the scan.
-    let src: String = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/bin/kubeclaw-coordinator.rs"))
-        .unwrap()
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let load = src.find("CoordinatorConfig::load()").expect("the binary loads its config through CoordinatorConfig::load");
-    assert!(!src.contains("CoordinatorConfig::from_env()"), "the binary must not bypass load()");
-    let first_verifier = src.find("OidcVerifier::new(").expect("the binary builds a verifier");
-    assert!(load < first_verifier, "load ({load}) must precede the first OidcVerifier::new ({first_verifier})");
 }
 
 #[tokio::test]

@@ -1,0 +1,24 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+spec:
+  template:
+    spec:
+      containers:
+      - name: c
+        env:
+        - name: KUBECLAW_WORKSPACE_INIT_IMAGE
+          value: x
+{{- if .Values.oidc.enabled }}
+        - name: KUBECLAW_OIDC_ISSUER
+          value: {{ .Values.oidc.issuer | default (printf "http://dex.%s.svc.cluster.local:5556" .Release.Namespace) | quote }}
+        - name: KUBECLAW_OIDC_AUDIENCE
+          value: {{ .Values.oidc.audience | quote }}
+        - name: KUBECLAW_BROKER_OIDC_JWKS_URL
+          value: {{ .Values.oidc.brokerJwksUrl | default (printf "http://broker.%s.svc.cluster.local:8443/oidc-jwks/keys" .Release.Namespace) | quote }}
+        - name: KUBECLAW_ADMIN_OIDC_AUDIENCE
+          value: {{ .Values.oidc.adminAudience | quote }}
+{{- end }}
+        - name: KUBECLAW_BROKER_MATRIX_VERIFY_URL
+          value: http://broker.{{ .Release.Namespace }}.svc.cluster.local:8443/matrix-verify

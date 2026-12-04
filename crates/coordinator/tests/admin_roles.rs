@@ -586,10 +586,9 @@ async fn put_refuses_a_superuser_permission_set_on_a_group_bound_role_with_409()
 /// with 403, and the right grant (`admin:roles`) succeeds. Table-driven
 /// over all four; DELETE runs last since it consumes the fixture row.
 ///
-/// Mutation-verified directly against the handlers: temporarily removing
-/// the `require_admin_grant` call from `get_role_route` and, separately,
-/// from `delete_role_route`, each made this test fail (see the
-/// implementation report for the exact failing lines).
+/// Mutation this guards against: changing the `Access::Grant` entry of
+/// `GET /admin/roles/:name` or `DELETE /admin/roles/:name` in the admin
+/// access table (router registration) to a different kind.
 #[tokio::test]
 async fn each_of_the_four_routes_requires_admin_roles_not_a_different_kinds() {
     let (pool, _c) = test_pool().await;

@@ -63,7 +63,7 @@ impl SecretOwner {
 /// A pointer to a value somebody else owns (never written or deleted by KubeClaw). Always outside the managed area.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum ExternalRef {
-    /// `kubeclaw-secrets-external/<name>#<key>` (the namespace is fixed in the store, never operator-supplied).
+    /// `kubeclaw-secrets-external/<name>#<key>` (the namespace is operator-supplied via `KUBECLAW_SECRETS_EXTERNAL_NAMESPACE`, fixed per process).
     K8s { name: String, key: String },
     /// `<mount>/<path>` (the KV v2 mount is the first segment) and the field inside the secret.
     Vault { path: String, field: String },

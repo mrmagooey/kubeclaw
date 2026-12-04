@@ -459,3 +459,21 @@ async fn due_resends_for_only_returns_the_named_instances() {
             .unwrap();
     assert_eq!(one.len(), 1);
 }
+
+#[tokio::test]
+async fn backlog_counts_pending_and_failed_rows() {
+    let (pool, _g) = setup().await;
+    let b = kubeclaw_store::channel_outbound::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, Some(0)));
+    for t in ["t1", "t2", "t3"] {
+        put(&pool, "chan-a", t).await;
+    }
+    let b = kubeclaw_store::channel_outbound::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (3, Some(0)));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    assert!(ack(&pool, "chan-a", "t1").await.unwrap());
+    assert_eq!(kubeclaw_store::channel_outbound::backlog(&pool).await.unwrap().pending, 2);
+    assert!(fail(&pool, "chan-a", "t2", "code", "msg").await.unwrap());
+    let b = kubeclaw_store::channel_outbound::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (1, Some(1)));
+}

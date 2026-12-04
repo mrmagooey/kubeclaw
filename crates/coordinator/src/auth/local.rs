@@ -60,12 +60,8 @@ impl Authenticator for LocalAuthenticator {
             anyhow::bail!("local authenticator does not accept this credential type");
         };
 
-        let row: Option<(uuid::Uuid, Option<String>, String, String)> = sqlx::query_as(
-            r#"SELECT id, password_hash, status, kind FROM "user" WHERE username = $1"#,
-        )
-        .bind(username)
-        .fetch_optional(&self.pool)
-        .await?;
+        let row: Option<(uuid::Uuid, Option<String>, String, String)> =
+            kubeclaw_store::rbac::user_login_row_by_username(&self.pool, username).await?;
 
         // An unknown user -- or one with no password set -- still pays the
         // full argon2 verification, against a fixed dummy hash. See

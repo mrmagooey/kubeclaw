@@ -268,7 +268,10 @@ pub enum ScheduleWrite {
 /// Classifies an UPDATE that matched 0 rows. `Some(false)` (exists, not
 /// cancelled) cannot happen -- nothing un-cancels -- and is an error, never a
 /// silent success.
-async fn classify_unwritten(pool: &PgPool, id: ScheduleId) -> anyhow::Result<ScheduleWrite> {
+async fn classify_unwritten(
+    pool: impl sqlx::PgExecutor<'_>,
+    id: ScheduleId,
+) -> anyhow::Result<ScheduleWrite> {
     let cancelled: Option<bool> =
         sqlx::query_scalar("SELECT cancelled_at IS NOT NULL FROM schedule WHERE id = $1")
             .bind(id.0)
@@ -328,6 +331,21 @@ pub async fn set_pending_delivery(
     Ok(())
 }
 
+/// [`set_pending_delivery`] on the caller's connection (and transaction): the scheduled firing's single write transaction
+/// (docs/specs/2026-11-30-v2-durable-turns.md T10).
+pub async fn set_pending_delivery_tx(
+    conn: &mut sqlx::PgConnection,
+    id: ScheduleId,
+    pending: bool,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE schedule SET pending_delivery = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(pending)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 /// Records which turn a schedule's most recent firing produced. Written by
 /// `fire_one` (crates/coordinator/src/schedule/mod.rs) the moment it binds
 /// the turn -- this is the turn_id -> schedule mapping
@@ -341,6 +359,20 @@ pub async fn set_last_turn_id(pool: &PgPool, id: ScheduleId, turn_id: &str) -> a
         .bind(id.0)
         .bind(turn_id)
         .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// [`set_last_turn_id`] on the caller's connection (and transaction): see [`set_pending_delivery_tx`].
+pub async fn set_last_turn_id_tx(
+    conn: &mut sqlx::PgConnection,
+    id: ScheduleId,
+    turn_id: &str,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE schedule SET last_turn_id = $2 WHERE id = $1")
+        .bind(id.0)
+        .bind(turn_id)
+        .execute(conn)
         .await?;
     Ok(())
 }
@@ -396,6 +428,18 @@ pub async fn advance_next_fire_at(
     trigger: &Trigger,
     now: DateTime<Utc>,
 ) -> anyhow::Result<ScheduleWrite> {
+    let mut conn = pool.acquire().await?;
+    advance_next_fire_at_tx(&mut conn, id, trigger, now).await
+}
+
+/// [`advance_next_fire_at`] on the caller's connection (and transaction): the scheduled firing merges the advance with the turn row
+/// (docs/specs/2026-11-30-v2-durable-turns.md T10). On `SkippedCancelled` / `Missing` nothing was written, so the caller may roll back.
+pub async fn advance_next_fire_at_tx(
+    conn: &mut sqlx::PgConnection,
+    id: ScheduleId,
+    trigger: &Trigger,
+    now: DateTime<Utc>,
+) -> anyhow::Result<ScheduleWrite> {
     let done = match trigger {
         Trigger::Cron(expr) => {
             let next = next_cron_occurrence(expr, now)?;
@@ -404,7 +448,7 @@ pub async fn advance_next_fire_at(
             )
             .bind(id.0)
             .bind(next)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
         }
         Trigger::OneShot(_) => {
@@ -413,14 +457,14 @@ pub async fn advance_next_fire_at(
                  WHERE id = $1 AND cancelled_at IS NULL",
             )
             .bind(id.0)
-            .execute(pool)
+            .execute(&mut *conn)
             .await?
         }
     };
     if done.rows_affected() == 1 {
         return Ok(ScheduleWrite::Applied);
     }
-    classify_unwritten(pool, id).await
+    classify_unwritten(&mut *conn, id).await
 }
 
 // ---------------------------------------------------------------------
@@ -558,6 +602,49 @@ pub async fn list_conversation_schedules(
     .fetch_all(pool)
     .await?;
     raw.into_iter().map(ScheduleSummary::try_from).collect()
+}
+
+/// What a resumed scheduled turn re-checks (docs/specs/2026-12-01-v2-turn-resume.md 8.3, 9.2, 10.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeView {
+    pub principal: PrincipalId,
+    pub channel_instance: String,
+    pub conversation_ref: String,
+    /// The CURRENT prompt (a `pre_input` resume re-reads it).
+    pub payload: String,
+    pub cancelled_at: Option<DateTime<Utc>>,
+    pub failed_reason: Option<String>,
+    pub last_turn_id: Option<String>,
+}
+
+/// The schedule row a resume needs, cancelled or failed rows included; `None` when the schedule does not exist.
+pub async fn resume_view(pool: &PgPool, id: ScheduleId) -> anyhow::Result<Option<ResumeView>> {
+    #[derive(sqlx::FromRow)]
+    struct Raw {
+        principal: uuid::Uuid,
+        channel_instance_id: String,
+        conversation_ref: String,
+        payload: String,
+        cancelled_at: Option<DateTime<Utc>>,
+        failed_reason: Option<String>,
+        last_turn_id: Option<String>,
+    }
+    let r: Option<Raw> = sqlx::query_as(
+        "SELECT principal, channel_instance_id, conversation_ref, payload, cancelled_at, failed_reason, last_turn_id \
+         FROM schedule WHERE id = $1",
+    )
+    .bind(id.0)
+    .fetch_optional(pool)
+    .await?;
+    Ok(r.map(|r| ResumeView {
+        principal: PrincipalId(r.principal),
+        channel_instance: r.channel_instance_id,
+        conversation_ref: r.conversation_ref,
+        payload: r.payload,
+        cancelled_at: r.cancelled_at,
+        failed_reason: r.failed_reason,
+        last_turn_id: r.last_turn_id,
+    }))
 }
 
 /// Operator view of one schedule by id (cancelled rows included); `None` when unknown.

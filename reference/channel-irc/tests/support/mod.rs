@@ -147,7 +147,14 @@ pub fn channel_irc_binary() -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop(); // reference/
     path.pop(); // workspace root
-    path.push("target/debug/kubeclaw-channel-irc");
+
+    // `cargo build` above wrote into CARGO_TARGET_DIR when it is set (CI jobs and scripts/ci.sh may relocate it).
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        path = PathBuf::from(dir);
+    } else {
+        path.push("target");
+    }
+    path.push("debug/kubeclaw-channel-irc");
     assert!(
         path.exists(),
         "expected channel-irc binary at {path:?}; did the package name change?"

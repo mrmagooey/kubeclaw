@@ -868,3 +868,46 @@ pub async fn erase_principal(
     .fetch_all(&mut *tx)
     .await?)
 }
+
+/// The newest `kubeclaw_restore` row (the marker `restore.sh` writes; migration 0094, docs/specs/2026-12-01-v2-data-governance.md 9.1).
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RestoreMarker {
+    pub id: i64,
+    pub restored_at: DateTime<Utc>,
+    pub dump: Option<String>,
+    pub released_at: Option<DateTime<Utc>>,
+    pub released_by: Option<Uuid>,
+}
+
+/// The restore hold on orphan-PVC deletion (spec 9.3): `Some` while the row with the GREATEST id has `released_at` NULL, `None` when
+/// the table is empty or that newest row is released. Older rows never matter (old released or unreleased rows, repeated restores). A
+/// database error is returned as `Err`: the caller must treat it as held (fail closed).
+pub async fn restore_hold(pool: &PgPool) -> anyhow::Result<Option<RestoreMarker>> {
+    let newest = newest_restore_marker(pool).await?;
+    Ok(newest.filter(|m| m.released_at.is_none()))
+}
+
+/// The row with the greatest id, released or not; `None` for an empty table. Errors are surfaced.
+pub async fn newest_restore_marker(pool: &PgPool) -> anyhow::Result<Option<RestoreMarker>> {
+    Ok(sqlx::query_as(
+        "SELECT id, restored_at, dump, released_at, released_by FROM kubeclaw_restore ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?)
+}
+
+/// Releases the hold the caller READ (`marker_id`, from [`restore_hold`]): stamps `released_at` and `released_by` on that row only if it
+/// is still the newest (greatest id) and still unreleased. `false` = that marker no longer holds (released meanwhile, or a newer
+/// restore added a newer marker that the caller has not reviewed): the caller answers `409`.
+pub async fn release_restore_hold(pool: &PgPool, actor: crate::PrincipalId, marker_id: i64) -> anyhow::Result<bool> {
+    let n = sqlx::query(
+        "UPDATE kubeclaw_restore SET released_at = now(), released_by = $1 \
+         WHERE id = $2 AND id = (SELECT max(id) FROM kubeclaw_restore) AND released_at IS NULL",
+    )
+    .bind(actor.0)
+    .bind(marker_id)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(n == 1)
+}

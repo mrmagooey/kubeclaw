@@ -4,19 +4,17 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
-use kubeclaw_policy::Verb;
-use kubeclaw_store::conversation::{self, OwnerFilter, SetOwner};
+use kubeclaw_store::conversation::{self, OwnerFilter, SetHold, SetOwner};
 use serde::Deserialize;
 
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 use crate::channel::delete::{acquire_slot, BUSY_POLL};
 use crate::turn::control::{Canceller, SlotKey};
-
-pub const GRANT: &str = "admin:conversations";
 
 fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %format!("{e:#}"), "admin conversation route failed");
@@ -39,24 +37,18 @@ pub(crate) struct ListQuery {
 
 pub async fn list_conversations_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<serde_json::Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match q.owner.as_deref() {
         None => OwnerFilter::Any,
         Some("none") => OwnerFilter::None,
-        Some(name) => match sqlx::query_scalar::<_, uuid::Uuid>(
-            r#"SELECT id FROM "user" WHERE username = $1"#,
-        )
-        .bind(name)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(internal)?
+        Some(name) => match kubeclaw_store::rbac::user_id_by_username(&state.pool, name)
+            .await
+            .map_err(internal)?
         {
             Some(u) => OwnerFilter::User(u),
             // An unknown owner matches nothing: an empty page, not an error.
@@ -84,11 +76,9 @@ pub async fn list_conversations_route(
 
 pub async fn get_conversation_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     let row = conversation::get_conversation_admin(&state.pool, id)
         .await
@@ -104,16 +94,15 @@ fn conversation_json(r: &conversation::ConversationAdminRow) -> serde_json::Valu
         "ref": r.conversation_ref,
         "owner": r.owner_username,
         "created_at": r.created_at.to_rfc3339(),
+        "retention_hold": r.retention_hold,
     })
 }
 
 pub async fn delete_conversation_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let not_found = || AdminError::not_found(format!("no conversation `{id}`")).with_field("id");
     let Some((instance, conv_ref)) = conversation::conversation_slot(&state.pool, id)
@@ -150,10 +139,37 @@ pub async fn delete_conversation_route(
             }
             // The erased conversation's roster members lose their activity access now, not at the next keepalive.
             state.turns.activity().notify_roster_changed(c.conversation_id);
-            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, "admin conversation erase");
+            tracing::info!(admin = %principal.0, conversation_id = %c.conversation_id, messages = c.messages, blobs = c.blobs, conversation_members_removed = c.conversation_members_removed, rationale_scrubbed = c.rationale_scrubbed, "admin conversation erase");
             Ok(StatusCode::NO_CONTENT)
         }
         None => Err(not_found()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetHoldBody {
+    hold: bool,
+}
+
+/// `PUT /admin/conversations/:id/hold` `{"hold": bool}` (docs/specs/2026-12-01-v2-data-governance.md 6.4): sets the retention hold.
+/// Idempotent; one audit row per change (written by the store in the same transaction).
+#[allow(clippy::result_large_err)]
+pub async fn set_conversation_hold_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    Path(id): Path<String>,
+    AdminJson(body): AdminJson<SetHoldBody>,
+) -> Result<Json<serde_json::Value>, AdminError> {
+    let id = parse_id(&id)?;
+    match conversation::set_hold(&state.pool, id, body.hold, principal).await.map_err(internal)? {
+        SetHold::NotFound => Err(AdminError::not_found(format!("no conversation `{id}`")).with_field("id")),
+        outcome => {
+            if outcome == SetHold::Changed {
+                tracing::info!(admin = %principal.0, conversation_id = %id, hold = body.hold, "admin conversation retention hold changed");
+            }
+            Ok(Json(serde_json::json!({ "id": id.to_string(), "retention_hold": body.hold })))
+        }
     }
 }
 
@@ -164,17 +180,13 @@ pub struct SetOwnerBody {
 
 pub async fn set_conversation_owner_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
     AdminJson(body): AdminJson<SetOwnerBody>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let target: Option<(uuid::Uuid, String, String)> =
-        sqlx::query_as(r#"SELECT id, kind, status FROM "user" WHERE username = $1"#)
-            .bind(&body.username)
-            .fetch_optional(&state.pool)
+        kubeclaw_store::rbac::user_id_kind_status_by_username(&state.pool, &body.username)
             .await
             .map_err(internal)?;
     let Some((owner, kind, status)) = target else {

@@ -7,11 +7,10 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::SecondsFormat;
-use kubeclaw_policy::Verb;
 use kubeclaw_store::tool_output_rule::{self as store, PutResult, ToolOutputRule};
 use kubeclaw_store::PrincipalId;
 use serde_json::{json, Value};
@@ -19,10 +18,10 @@ use serde_json::{json, Value};
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
 use super::AdminJson;
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::access::Authed;
+use super::{AdminState};
 use crate::output_rules::validate;
 
-const RESOURCE: &str = "admin:tool_output_rules";
 
 fn view(r: &ToolOutputRule) -> Value {
     json!({
@@ -97,13 +96,10 @@ async fn reinstall(state: &AdminState) {
 
 pub async fn put_rule_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
-
     let invalid = |e: validate::FieldError| AdminError::bad_request("invalid_rule", e.message).with_field(e.field);
     let rule = validate::validate(&name, &body).map_err(invalid)?.0;
 
@@ -138,22 +134,18 @@ pub async fn put_rule_route(
 
 pub async fn get_rule_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let rule = store::get(&state.pool, &name).await.map_err(|_| AdminError::internal())?.ok_or_else(|| not_found(&name))?;
     Ok(Json(view_with_hits(&rule, &state.turns.output_rules().rule_hits())))
 }
 
 pub async fn list_rules_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let page = page.resolve()?;
     let all = store::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     let hits = state.turns.output_rules().rule_hits();
@@ -163,11 +155,9 @@ pub async fn list_rules_route(
 
 pub async fn delete_rule_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     if !store::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())? {
         return Err(not_found(&name));
     }

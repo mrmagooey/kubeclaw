@@ -1,0 +1,27 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: kubeclaw
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: coordinator
+  namespace: kubeclaw
+  # namespace: kubeclaw in a comment is not an anchored line
+spec:
+  template:
+    spec:
+      containers:
+      - name: c
+        env:
+        - name: POSTGRES_USER
+          value: kubeclaw
+        - name: KUBECLAW_NAMESPACE
+          value: kubeclaw
+        - name: KUBECLAW_URL
+          value: http://broker.kubeclaw.svc.cluster.local:8443
+        - name: OTHER_URL
+          value: http://broker.kubeclaw-e2e.svc.cluster.local:8443
+        - name: POSTGRES_DB
+          value: kubeclaw

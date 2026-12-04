@@ -229,6 +229,19 @@ pub async fn sweep_pending(pool: &PgPool) -> anyhow::Result<u64> {
     Ok(r.rows_affected())
 }
 
+/// Cancels ONE turn's `pending` rows that are not parked, resolution `coordinator_restart`: the per-turn form of [`sweep_pending`] for
+/// restart recovery of a turn another process owned (docs/specs/2026-11-30-v2-durable-turns.md T7). Returns how many were cancelled.
+pub async fn cancel_pending_for_turn(exec: impl sqlx::PgExecutor<'_>, turn_id: &str) -> Result<u64, sqlx::Error> {
+    Ok(sqlx::query(
+        "UPDATE approval_request SET state = 'cancelled', resolution = 'coordinator_restart', decided_at = now() \
+         WHERE turn_id = $1 AND state = 'pending' AND NOT parked",
+    )
+    .bind(turn_id)
+    .execute(exec)
+    .await?
+    .rows_affected())
+}
+
 /// Deletes resolved rows decided more than `age` ago (spec section 3), in `PRUNE_BATCH_SIZE` batches like
 /// `inbound::prune_inbound_seen`. Pending rows are never deleted. Returns the number removed.
 pub async fn prune_resolved_older_than(pool: &PgPool, age: Duration) -> anyhow::Result<u64> {
@@ -671,4 +684,26 @@ pub async fn declined_of_run(pool: &PgPool, run: Uuid) -> anyhow::Result<Vec<Dec
     .bind(run)
     .fetch_all(pool)
     .await?)
+}
+
+/// A request of a turn that the restart cancelled (`state = 'cancelled'`, `resolution = 'coordinator_restart'`): what a resumed turn
+/// uses to word its dangling calls (docs/specs/2026-12-01-v2-turn-resume.md 10.3). The table keeps no `tool_use` id, so a call is
+/// matched by `tool` name and `arguments_sha256` (the canonical arguments' hash the prompt was raised with).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartCancelled {
+    pub tool: String,
+    pub arguments_sha256: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The turn's requests cancelled with `coordinator_restart`, oldest first.
+pub async fn restart_cancelled_for_turn(pool: &PgPool, turn_id: &str) -> anyhow::Result<Vec<RestartCancelled>> {
+    let rows: Vec<(String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT tool, arguments_sha256, created_at FROM approval_request \
+         WHERE turn_id = $1 AND state = 'cancelled' AND resolution = 'coordinator_restart' ORDER BY created_at, id",
+    )
+    .bind(turn_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|(tool, arguments_sha256, created_at)| RestartCancelled { tool, arguments_sha256, created_at }).collect())
 }

@@ -1,21 +1,7 @@
 //! Docs gate for retained attachment text (docs/specs/2026-11-08-v2-retained-attachment-text.md section 11). No cluster: string presence in
 //! the shipped docs and sources, whitespace-normalised.
-use std::path::PathBuf;
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, repo_root};
 
 #[test]
 fn the_author_guide_documents_the_retain_shape_the_opt_in_the_cap_and_the_read_back() {
@@ -177,7 +163,7 @@ fn the_changelog_entry_is_under_0_1_0_and_the_gate_files_list_the_new_stem() {
     let at_released = log.find("## [0.1.0]").expect("[0.1.0]");
     let at_unreleased = log.find("## [Unreleased]").expect("[Unreleased]");
     assert!(at_unreleased < at_released && at_released < at_entry, "the entry is under [0.1.0], not [Unreleased]");
-    let gate = root().join("e2e").join("gate");
+    let gate = repo_root().join("e2e").join("gate");
     let no_cluster = std::fs::read_to_string(gate.join("no-cluster.txt")).unwrap();
     assert!(no_cluster.lines().any(|l| l.trim() == "docs_retained_attachment_text"));
     let baseline = std::fs::read_to_string(gate.join("baseline-durations.txt")).unwrap();

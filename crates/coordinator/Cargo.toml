@@ -18,6 +18,7 @@ kubeclaw-proto = { path = "../proto" }
 # edited a second time.
 kubeclaw-store = { path = "../store" }
 kubeclaw-broker = { path = "../broker" }
+kubeclaw-metrics = { path = "../metrics" }
 # Not used by this task's own code -- added here for Task 5's turn loop,
 # which authorizes every turn/tool-invocation via kubeclaw-policy alongside
 # this task's quota check. Declared now so this manifest is not edited a
@@ -126,6 +127,8 @@ tokio = { workspace = true, features = ["test-util"] }
 libc = "0.2"
 kubeclaw-test-support = { path = "../test-support" }
 wiremock = "0.6"
+# S10-4: a real multipart parser reads `multipart_body` in a unit test (a dev-dependency only; no production use).
+multer = { version = "3", default-features = false }
 # Test-only: `tests/signed_webhook.rs`'s wiremock stand-in for the broker's
 # own `/verify/{entry_id}` route computes a REAL HMAC-SHA256 (not a canned
 # response) so a tampered-body test genuinely exercises a different code
@@ -146,7 +149,7 @@ rcgen = "0.13"
 # tokens with and publishes as a JWKS. Never a runtime dependency -- the
 # coordinator only ever *verifies* against keys an IdP publishes.
 rsa = "0.9"
-# Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s.rs's own
+# Fix round 1 (R-G1-2), gap/followups-g1b: lets jobs/k8s/'s own
 # `#[cfg(test)]` module build a real `kube::Client` over a fake (non-
 # cluster) apiserver via `Client::new(service, ns)` (kube 0.95 accepts any
 # `tower::Service`), so `K8sJobRunner::attempt`/`run_and_collect` can be
@@ -160,5 +163,5 @@ tower = { version = "0.4", features = ["util"] }
 fake-llm = { path = "../../reference/fake-llm" }
 http = "1"
 http-body-util = "0.1"
-# jobs/k8s.rs stdin_delivery_tests: a fake attach websocket server (already locked via kube's `ws` feature).
+# jobs/k8s/foreground.rs stdin_delivery_tests: a fake attach websocket server (already locked via kube's `ws` feature).
 tokio-tungstenite = "0.24"

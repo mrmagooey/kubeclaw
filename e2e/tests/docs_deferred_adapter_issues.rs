@@ -1,18 +1,8 @@
 //! Docs gate for the deferred adapter issues (#51 #52 #54 #59 #60 #64 #67). No cluster: string presence in the shipped
 //! docs, whitespace-normalised so a re-wrap does not break it.
-use std::path::PathBuf;
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    let raw = std::fs::read_to_string(repo_root().join(rel)).unwrap_or_else(|e| panic!("reading {rel}: {e}"));
-    raw.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
 fn fold(s: &str) -> String { s.replace('`', "").to_lowercase() }
 fn assert_absent(name: &str, doc: &str, needles: &[&str]) {
     let d = fold(doc);

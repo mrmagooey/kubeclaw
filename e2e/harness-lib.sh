@@ -2,7 +2,7 @@
 # e2e/harness-lib.sh -- sourced by cluster-up.sh, cluster-down.sh and secret-backends-up.sh (forgejo #56).
 #
 # Everything destructive the harness does goes through this file so that one place decides what the harness owns:
-#   * profile/namespace names come from KUBECLAW_E2E_PROFILE / KUBECLAW_E2E_NAMESPACE (defaults kubeclaw-v2 / kubeclaw-e2e);
+#   * profile/namespace names come from KUBECLAW_E2E_PROFILE / KUBECLAW_E2E_NAMESPACE (defaults kubeclaw-e2e / kubeclaw-e2e);
 #   * `minikube delete` of an existing profile is refused when it holds a namespace outside the harness set
 #     (override: KUBECLAW_E2E_FORCE_RECREATE=1);
 #   * the fixed-name host containers are removed only when they carry the label kubeclaw.e2e=1
@@ -28,7 +28,7 @@
 #   Host containers are only ever removed by the profile whose docker network they are attached to (cluster-down.sh), so
 #   tearing down a shard can never take the fixture profile's containers with it.
 
-PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-v2}"
+PROFILE="${KUBECLAW_E2E_PROFILE:-kubeclaw-e2e}"
 NAMESPACE="${KUBECLAW_E2E_NAMESPACE:-kubeclaw-e2e}"
 # Per-uid; must equal support::run_dir_for() in e2e/tests/support/mod.rs (same derivation, empty variables count as unset).
 RUN_DIR="${KUBECLAW_E2E_RUN_DIR:-${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}/kubeclaw-e2e-$(id -u)-${PROFILE}}"

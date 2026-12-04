@@ -1,0 +1,10 @@
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: KUBECLAW_SECRETS_NAMESPACE
+    value: kubeclaw-secrets
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: KUBECLAW_SECRETS_EXTERNAL_NAMESPACE
+    value: kubeclaw-secrets-external

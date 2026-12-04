@@ -46,7 +46,7 @@ fn skip(id: &'static str, d: impl Into<String>) -> CheckResult {
 }
 
 /// Reserved hook tool names: `kubeclaw/…` and its dotted alias `kubeclaw.…`. Duplicated from the store crate's
-/// `hook_names::is_reserved_hook_prefix` on purpose: this kit depends on nothing but the broker.
+/// `hook_names::is_reserved_hook_prefix` on purpose: this kit depends on nothing but the capability SDK.
 pub fn is_reserved(name: &str) -> bool {
     name.starts_with("kubeclaw/") || name.starts_with("kubeclaw.")
 }
@@ -835,7 +835,7 @@ mod tests {
     }
 
     fn ring() -> SharedRing {
-        Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate(
+        Arc::new(Mutex::new(kubeclaw_capability_sdk::KeyRing::generate(
             "conformance-1",
         )))
     }

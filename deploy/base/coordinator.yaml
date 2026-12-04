@@ -30,7 +30,7 @@
 # NetworkPolicy (networkpolicy.yaml) permits DNS egress only to that one
 # address, never to the cluster's default kube-dns, so a Job with no
 # explicit dnsConfig could never resolve TOOL_BASE_URL's hostname at all.
-# 10.96.0.53 matches restricted-dns.yaml's own pinned clusterIP.
+# 10.96.0.53 matches restricted-dns.yaml's own pinned clusterIP. An install in a shared cluster sets this in the overlay's install-network.yaml; this literal is the default.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -214,8 +214,9 @@ spec:
               mountPath: /etc/kubeclaw/service-policy
               readOnly: true
           # #11: real health endpoints instead of a bare TCP connect. The blob listener's unauthenticated
-          # GET /healthz (9001) is the probe for both; httpGet needs no Kubernetes beyond 1.22. With
-          # KUBECLAW_LISTENER_TLS_* set, add `scheme: HTTPS` to both probes (docs/INSTALL.md). The gRPC
+          # GET /healthz (9001) is the startup and liveness probe and GET /readyz (9001) the readiness probe (503 while the
+          # database is unreachable); httpGet needs no Kubernetes beyond 1.22. With
+          # KUBECLAW_LISTENER_TLS_* set, add `scheme: HTTPS` to all three probes (docs/INSTALL.md). The gRPC
           # listener also answers grpc.health.v1 for clients that want it.
           # #57: nothing answers on 9001 until first-boot migrations finish (listeners bind after
           # run_migrations). Liveness/readiness are held off until this succeeds; 60 x 5 s = 5 min
@@ -230,10 +231,11 @@ spec:
             timeoutSeconds: 2
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: 9001
             initialDelaySeconds: 3
             periodSeconds: 3
+            failureThreshold: 3
           livenessProbe:
             httpGet:
               path: /healthz
@@ -388,7 +390,7 @@ spec:
 # adapter, capability and tool Job already carries) or `kubeclaw.io/coordinator-client:
 # "true"` (the opt-in for a client that is neither, e.g. a third-party adapter). An adapter
 # in another namespace needs a `namespaceSelector` peer added here (docs/INSTALL.md,
-# "Network exposure and listener TLS"). The kubelet's /healthz probe on 9001 is
+# "Network exposure and listener TLS"). The kubelet's /healthz and /readyz probes on 9001 are
 # host-originated and not subject to this policy. 9002 (the admin REST API,
 # #7) is source-restricted to pods labelled `kubeclaw.io/admin-client: "true"` IN
 # THIS NAMESPACE (a bare podSelector never matches other namespaces); `kubectl

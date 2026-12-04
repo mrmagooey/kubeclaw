@@ -6,11 +6,13 @@
 pub mod activity;
 pub mod admin;
 pub(crate) mod agent_names;
+pub mod audio_config;
 pub mod auth;
 pub mod blob;
 pub mod capability;
 pub mod channel;
 pub mod config;
+pub mod db_metrics;
 pub mod egress;
 pub mod fake_sync;
 pub mod gateway;
@@ -25,12 +27,21 @@ pub mod metrics;
 pub mod net;
 pub mod output_rules;
 pub mod principal_claims;
+pub mod principal_erase;
+pub mod self_erase;
 pub mod quota;
+pub mod outbox_metrics;
+pub mod retention;
+pub mod readiness;
 pub mod registration;
 pub mod schedule;
 pub mod secrets;
+pub mod server;
+pub mod singleton;
+pub mod supervise;
 pub mod task;
 pub mod turn;
+pub mod usage;
 pub mod workspace_frame;
 
 pub use admin::{router as admin_router, AdminState};
@@ -130,3 +141,12 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+pub(crate) mod source_scan;
+
+#[cfg(test)]
+mod fn_length_ratchet;
+
+#[cfg(test)]
+mod sql_boundary_tests;

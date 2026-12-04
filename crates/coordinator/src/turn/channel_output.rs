@@ -135,13 +135,7 @@ pub(super) async fn resolve(
             Verification::None
         }
     };
-    let direct = match sqlx::query_scalar::<_, Option<i16>>(
-        "SELECT kind FROM conversation WHERE id = $1",
-    )
-    .bind(ctx.conversation.0)
-    .fetch_optional(&deps.pool)
-    .await
-    {
+    let direct = match kubeclaw_store::conversation::conversation_kind(&deps.pool, ctx.conversation.0).await {
         Ok(kind) => kind.flatten() == Some(1),
         Err(error) => {
             tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the conversation kind failed; tool activity detail and thinking are lowered");
@@ -585,25 +579,40 @@ async fn summarise(
         thinking_budget: None,
     };
     let call = async {
-        let mut stream = deps.llm.complete(req).await?;
-        trail.metrics().begin_call();
-        let mut usage = super::metrics::CallUsage::new(&trail.metrics);
-        let mut text = String::new();
-        let mut limit_cut = false;
-        while let Some(ev) = stream.next().await {
-            match ev? {
-                StreamEvent::TextDelta(d) => text.push_str(&d),
-                StreamEvent::Usage {
-                    input_tokens,
-                    output_tokens,
-                } => usage.set(input_tokens, output_tokens),
-                StreamEvent::End { stop_reason } => {
-                    limit_cut = super::is_output_truncation(Some(&stop_reason))
+        // The turn's reply summary is a model call of the turn: recorded (never refused: the answer already exists) however it ends
+        // (a mid-stream error, the summary timeout dropping this future) by the guard, then the error propagates.
+        let mut rec = crate::usage::RecordOnDrop::new(&deps.pool, &deps.usage, super::usage_context(ctx, kubeclaw_store::usage::Source::Turn), &deps.model);
+        let streamed: anyhow::Result<(String, bool)> = async {
+            let mut stream = crate::llm::complete_metered(deps.llm.as_ref(), req).await?;
+            trail.metrics().begin_call();
+            let mut usage = super::metrics::CallUsage::new(&trail.metrics);
+            let mut text = String::new();
+            let mut limit_cut = false;
+            while let Some(ev) = stream.next().await {
+                match ev? {
+                    StreamEvent::TextDelta(d) => text.push_str(&d),
+                    StreamEvent::Usage {
+                        input_tokens,
+                        uncached_input_tokens,
+                        cache_creation_tokens,
+                        cache_read_tokens,
+                        output_tokens,
+                    } => {
+                        usage.set(input_tokens, output_tokens);
+                        rec.usage.set(uncached_input_tokens, cache_creation_tokens, cache_read_tokens, output_tokens);
+                    }
+                    StreamEvent::End { stop_reason } => {
+                        limit_cut = super::is_output_truncation(Some(&stop_reason))
+                    }
+                    StreamEvent::Served { model, .. } => rec.set_model(&model),
+                    _ => {}
                 }
-                _ => {}
             }
+            Ok((text, limit_cut))
         }
-        anyhow::Ok((text, limit_cut))
+        .await;
+        rec.finish().await;
+        streamed
     };
     let limit = summary_limit(tokio::time::Instant::now(), input.deadline);
     match tokio::time::timeout(limit, call).await {

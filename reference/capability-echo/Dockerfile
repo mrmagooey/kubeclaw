@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
-# Path-depends on kubeclaw-broker (VerifyingKeyRing::verify_identity, spec
-# S5) -- a workspace sibling -- so, like crates/broker/Dockerfile and
+# Path-depends on kubeclaw-capability-sdk (KeyClient, VerifyingKeyRing::verify_identity,
+# spec S5) -- a workspace sibling -- so, like crates/broker/Dockerfile and
 # crates/coordinator/Dockerfile, the build context here must be the repo
 # root: `docker build -f reference/capability-echo/Dockerfile <repo-root>`.
 FROM rust:1.98.1-alpine AS builder

@@ -4,19 +4,18 @@
 
 use super::error::AdminError;
 use super::service_principal::ensure_default_buckets;
-use super::{authenticated_principal, require_admin_grant, AdminState, OptionalAdminJson};
+use super::access::Authed;
+use super::{AdminState, OptionalAdminJson};
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_broker::{DelegationClaims, DelegationMode};
-use kubeclaw_policy::Verb;
 use kubeclaw_store::registry::WorkloadDecl;
 use kubeclaw_store::{identity, registry};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
-const GRANT: &str = "admin:capabilities";
 /// Spec §4.10: default 30 d, max 90 d.
 const DEFAULT_TTL_SECS: u64 = 2_592_000;
 const MAX_TTL_SECS: u64 = 7_776_000;
@@ -112,12 +111,10 @@ async fn refuse_if_disabled(state: &AdminState, capability: &str) -> Result<(), 
 
 pub async fn mint_service_token_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal: admin, .. }: Authed,
     Path(capability): Path<String>,
     OptionalAdminJson(body): OptionalAdminJson<ServiceTokenRequest>,
 ) -> Result<Json<ServiceTokenResponse>, AdminError> {
-    let admin = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), admin, GRANT, Verb::Admin).await?;
     let ttl = ttl(&body)?;
     let Some(manifest) = registry::get_capability(&state.pool, &capability)
         .await
@@ -164,12 +161,10 @@ pub async fn mint_service_token_route(
 
 pub async fn rotate_service_token_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal: admin, .. }: Authed,
     Path(capability): Path<String>,
     OptionalAdminJson(body): OptionalAdminJson<ServiceTokenRequest>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let admin = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), admin, GRANT, Verb::Admin).await?;
     refuse_if_disabled(&state, &capability).await?;
     // ponytail: a pre-rotate read is only a hint for whether `ttl_secs` is validated up front (a workload rotate
     // ignores it); the response shape below is decided from the POST-rotate manifest.

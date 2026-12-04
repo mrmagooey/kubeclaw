@@ -98,7 +98,8 @@ pub fn to_new_notices(
 /// ids and reason only, never the text, and loses this batch; it never changes the turn's outcome.
 pub async fn enqueue_buffered(deps: &TurnDeps, ctx: &TurnContext, buf: &NoticeBuffer) {
     let batch = to_new_notices(ctx.principal.0, &ctx.channel_instance, &ctx.conversation_ref, &ctx.turn_id.0, buf.drain());
-    if batch.is_empty() {
+    // The system API channel has no adapter to show a notice (docs/specs/2026-12-02-v2-agent-run-api.md 10.3).
+    if batch.is_empty() || ctx.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
         return;
     }
     if let Err(e) = store::enqueue(&deps.pool, &batch).await {

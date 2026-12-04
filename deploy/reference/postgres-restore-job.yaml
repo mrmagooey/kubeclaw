@@ -1,0 +1,94 @@
+# Reference: restore a dump written by the postgres-backup component over the BUNDLED Postgres (spec P3). NOT part of any
+# kustomization; applied by hand. Full procedure: docs/INSTALL.md, "Backup and restore". In brief:
+#   NS=kubeclaw; F=deploy/reference/postgres-restore-job.yaml
+#   1. kubectl -n $NS scale deploy/coordinator --replicas=0          # nothing else may write while you restore
+#      (read docs/INSTALL.md "Restore" first: a restore of an OLDER dump makes the managed-volume sweep delete newer volumes)
+#   2. list the dumps and pick one (the claim is mounted by the Job; a throwaway pod works as well), then edit BACKUP_FILE below
+#   3. kubectl -n $NS delete job/postgres-restore --ignore-not-found; kubectl -n $NS apply -f $F
+#   4. kubectl -n $NS wait --for=condition=complete job/postgres-restore --timeout=1h; kubectl -n $NS logs job/postgres-restore
+#   5. kubectl -n $NS scale deploy/coordinator --replicas=1          # same version as, or newer than, the one that wrote the dump
+# The Job is not removed automatically (no ttlSecondsAfterFinished): read its log, then delete it. The restore is EXACT and
+# all-or-nothing: in ONE transaction it empties schema `public` of the target database and loads the dump, so afterwards the
+# database equals the dump (objects a newer migration added are gone) and a failure leaves it exactly as it was. It refuses to run while other sessions are connected
+# to the target database unless FORCE=1. The pod needs the `postgres-backup` component (claim, scripts and egress policy).
+# The namespace comes from `kubectl -n`; none is hardcoded.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: postgres-restore
+  labels:
+    app: postgres-restore
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  template:
+    metadata:
+      labels:
+        app: postgres-restore
+        kubeclaw.io/postgres-client: "true"
+        kubeclaw.io/postgres-maintenance: "true"
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 70
+        runAsGroup: 70
+        fsGroup: 70
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: restore
+          # Must stay identical to the image in deploy/base/postgres.yaml and the postgres-backup CronJob.
+          image: postgres:16-alpine@sha256:721873c34ceb9f8d8fc265984940dc982404c105f19ad51be9fdc5970a6080ea
+          command: ["/bin/sh", "/scripts/restore.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: PGPASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: postgres-credentials
+                  key: password
+            - name: PGUSER
+              value: kubeclaw
+            - name: PGDATABASE
+              value: kubeclaw
+            - name: PGPORT
+              value: "5432"
+            - name: HOME
+              value: /tmp
+            - name: BACKUP_DIR
+              value: /backup
+            # REQUIRED: the file name of one dump in the claim, e.g. kubeclaw-20250101T021700Z.dump. The literal CHANGEME is
+            # rejected by the script.
+            - name: BACKUP_FILE
+              value: CHANGEME
+            # Optional: restore into another, already existing database (a scratch copy) instead of `kubeclaw`:
+            # - name: PGDATABASE
+            #   value: kubeclaw_scratch   (replace the PGDATABASE entry above with this one)
+            # Optional: proceed although other sessions are connected to the target database:
+            # - name: FORCE
+            #   value: "1"
+          volumeMounts:
+            - name: backup
+              mountPath: /backup
+              readOnly: true      # the restore only reads the dump; it writes nothing to the claim
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: backup
+          persistentVolumeClaim:
+            claimName: postgres-backup
+        - name: scripts
+          configMap:
+            name: postgres-backup-scripts
+            defaultMode: 292 # 0444 in decimal: YAML 1.1 and 1.2 parsers disagree on a leading 0
+        - name: tmp
+          emptyDir: {}

@@ -7,7 +7,7 @@ use kubeclaw_store::registry::{
     get_channel, get_channel_instance, get_tool, hash_credential, list_capabilities, list_channels,
     list_tools, put_capability, put_channel, put_channel_instance, put_tool,
     rotate_channel_instance_credential, CapabilityManifest, ChannelInstance,
-    ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutOutcome,
+    ChannelInstancePutOutcome, ChannelManifest, ChannelPutOutcome, InUse, PutInstanceConflict, PutOutcome,
     RunAs, ScheduleInUse, ToolManifest, TypeChanged, Uses,
 };
 use kubeclaw_store::{channel_group_policy, GroupPolicy};
@@ -429,6 +429,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -465,6 +466,7 @@ async fn put_channel_instance_creates_and_mints_a_credential_exactly_once() {
     assert_eq!(
         fetched,
         ChannelInstance {
+            conversation_retention_days: None,
             oidc: None,
             system_prompt: None,
             id: "inst-1".to_string(),
@@ -502,6 +504,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -524,6 +527,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -532,6 +536,7 @@ async fn put_channel_instance_on_an_existing_id_updates_config_and_never_touches
         ChannelInstancePutOutcome::Updated {
             previous_group_policy: GroupPolicy::DmOnly,
             previous_output: Default::default(),
+            previous_conversation_retention_days: None,
         }
     );
 
@@ -569,6 +574,7 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -585,6 +591,7 @@ async fn put_channel_instance_refuses_to_change_type_on_an_existing_id() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap_err();
@@ -618,6 +625,7 @@ async fn rotate_channel_instance_credential_replaces_the_hash_and_reports_none_f
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -673,6 +681,7 @@ async fn delete_channel_instance_removes_the_row_and_every_ceiling_binding() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -732,6 +741,7 @@ async fn delete_channel_instance_refuses_while_a_schedule_references_it() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -803,6 +813,7 @@ async fn put_channel_instance_persists_verification_credential_and_namespace() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -837,6 +848,7 @@ async fn put_channel_instance_with_no_verification_fields_leaves_them_null() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -871,6 +883,7 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -887,16 +900,41 @@ async fn two_instances_sharing_one_verification_credential_is_refused() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap_err();
-    let db_err = err
-        .downcast_ref::<sqlx::Error>()
-        .and_then(sqlx::Error::as_database_error);
     assert_eq!(
-        db_err.and_then(|d| d.code().map(|c| c.to_string())),
-        Some("23505".to_string()),
+        err.downcast_ref::<PutInstanceConflict>().copied(),
+        Some(PutInstanceConflict::VerificationCredentialInUse),
         "a second instance naming an already-claimed verification_credential must violate the partial unique index"
+    );
+}
+
+/// A type with no `channel_manifest` row trips the FK (23503) and comes
+/// back classified as `UnknownChannelType`.
+#[tokio::test]
+async fn put_channel_instance_with_an_unknown_type_is_classified() {
+    let (pool, _c) = test_pool().await;
+    let err = put_channel_instance(
+        &pool,
+        "orphan",
+        "no-such-type",
+        &serde_json::json!({}),
+        None,
+        None,
+        None,
+        None,
+        None,
+        GroupPolicy::DmOnly,
+        &Default::default(),
+        None,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<PutInstanceConflict>().copied(),
+        Some(PutInstanceConflict::UnknownChannelType)
     );
 }
 
@@ -922,6 +960,7 @@ async fn many_instances_with_a_null_verification_credential_are_all_allowed() {
             None,
             GroupPolicy::DmOnly,
             &Default::default(),
+            None,
         )
         .await
         .unwrap();
@@ -1300,6 +1339,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1321,6 +1361,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1342,6 +1383,7 @@ async fn channel_instance_ceiling_role_round_trips_and_is_fk_checked() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap_err();
@@ -1371,6 +1413,7 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1392,6 +1435,7 @@ async fn channel_instance_oidc_override_round_trips_and_clears() {
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1626,6 +1670,7 @@ async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_wi
         Some("be brief"),
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1667,6 +1712,7 @@ async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_wi
         None,
         GroupPolicy::DmOnly,
         &Default::default(),
+        None,
     )
     .await
     .unwrap();
@@ -1689,6 +1735,7 @@ async fn channel_instance_system_prompt_round_trips_lists_and_clears_on_a_put_wi
 fn channel_instance_debug_never_prints_the_system_prompt() {
     use kubeclaw_store::registry::ChannelInstance;
     let mut ci = ChannelInstance {
+        conversation_retention_days: None,
         id: "i".into(),
         type_: "http".into(),
         config: serde_json::json!({}),
@@ -1819,6 +1866,7 @@ async fn put_group_policy_instance(
         None,
         group_policy,
         &Default::default(),
+        None,
     )
     .await
     .unwrap()
@@ -1843,6 +1891,7 @@ async fn group_policy_is_stored_serialized_and_reports_the_previous_value() {
         ChannelInstancePutOutcome::Updated {
             previous_group_policy: GroupPolicy::Members,
             previous_output: Default::default(),
+            previous_conversation_retention_days: None,
         }
     );
     let third = put_group_policy_instance(&pool, "gp-1", GroupPolicy::DmOnly).await;
@@ -1851,6 +1900,7 @@ async fn group_policy_is_stored_serialized_and_reports_the_previous_value() {
         ChannelInstancePutOutcome::Updated {
             previous_group_policy: GroupPolicy::Members,
             previous_output: Default::default(),
+            previous_conversation_retention_days: None,
         }
     );
     let got = get_channel_instance(&pool, "gp-1").await.unwrap().unwrap();
@@ -1916,6 +1966,7 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
         async move {
             put_channel_instance(
                 &pool, "out-1", "http", &serde_json::json!({}), None, None, None, None, None, GroupPolicy::DmOnly, &out,
+                None,
             )
             .await
             .unwrap()
@@ -1943,7 +1994,8 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
         outcome,
         ChannelInstancePutOutcome::Updated {
             previous_group_policy: GroupPolicy::DmOnly,
-            previous_output: OutputSettings::default()
+            previous_output: OutputSettings::default(),
+            previous_conversation_retention_days: None,
         }
     );
     assert_eq!(channel_instance_output(&pool, "out-1").await.unwrap(), custom);
@@ -1952,7 +2004,7 @@ async fn channel_instance_output_defaults_round_trips_and_reports_the_previous_v
     assert_eq!(serde_json::to_value(&got).unwrap()["output"]["tool_activity_max"], "detail");
     assert_eq!(
         put(OutputSettings::default()).await,
-        ChannelInstancePutOutcome::Updated { previous_group_policy: GroupPolicy::DmOnly, previous_output: custom }
+        ChannelInstancePutOutcome::Updated { previous_group_policy: GroupPolicy::DmOnly, previous_output: custom, previous_conversation_retention_days: None }
     );
     // a missing instance reads as the defaults; an unparseable stored value fails closed
     assert_eq!(channel_instance_output(&pool, "nope").await.unwrap(), OutputSettings::default());

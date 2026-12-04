@@ -14,7 +14,7 @@
 // echo's hook always acknowledges `ok`, and the hook-`isError` retry is pinned by the coordinator integration tests.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with the coordinator and capability-echo images rebuilt from this branch
-// (`bash e2e/build-images.sh --load kubeclaw-v2`), and must run with `--test-threads=1`.
+// (`bash e2e/build-images.sh --load kubeclaw-e2e`), and must run with `--test-threads=1`.
 mod support;
 
 use std::io::Write;

@@ -53,6 +53,7 @@ users tool access.
 - **Credentials pasted in chat (`/secret`): read section 14.** Send `conversation_kind` DIRECT only for a genuine 1:1
   conversation (a key is refused anywhere else), carry the platform message id in `native_message_id`, strip reply fallbacks and
   quotes before sending text, and, if your platform can delete a message, declare `redaction` and implement `Redact`.
+- **Self-erasure (`/forget-me`, `ERASE ME`): read section 14.** When the operator enables it, the coordinator consumes both whole messages in a DIRECT conversation before the model; keep them unmodified (no quote or reply fallback in front) and show its replies.
 - **Retractions: read section 3.** Send `MessageRetracted` with the same `native_message_id` you sent on the Inbound, never reuse ids, and tell users that a retraction is
   best effort.
 
@@ -159,16 +160,102 @@ ignore any it receives anyway.
 
 An old adapter that never heard of field 6 simply does not declare it.
 
-`Register` is authoritative. The channel manifest's own `features` object
-(set by the operator at `registry put channel`) is optional and informational;
-if present it accepts the same flags (including `consulted_links`,
-`redaction` and `presence`), every field optional, and `max_message_bytes: 0` means no limit (no limit of your own; the coordinator's inbound limit in section 3 still applies).
-The manifest's `image` is optional too. A channel instance's `config` is
-optional (stored as `{}`); **do not put secrets in it**: it is delivered to the adapter in
-`Registered.config_json` and returned by the admin API (use the channel credential, or `/secret` and
-the secret backends, for anything sensitive). An instance may carry an optional
-`ceiling_role` naming the role that caps it instead of the install-wide
-`unverified-ceiling` / `attested-ceiling` (see `docs/INSTALL.md`).
+`Register` is authoritative. The channel manifest's own `features` object is stored and returned by the admin API and is
+informational only: the coordinator never reads it at runtime (`ChannelManifest.features` in `crates/store/src/registry.rs`; the only readers of
+`channel_manifest.features` are the registry GET and list routes). What the coordinator uses is `Register.features`, clamped as
+described in "Effective features" below. Declaring a feature in the manifest does not enable it, and omitting it does not
+disable it.
+
+### Effective features
+
+The coordinator computes `Registered.effective_features` once at `Register` (`effective_features` in
+`crates/coordinator/src/channel/mod.rs`, `output::echo_features` in `crates/coordinator/src/channel/output.rs`), stores the clamped
+value on the session, and echoes it back. The rules, exactly:
+
+| Field | Rule |
+|---|---|
+| `approvals` | clamped OFF unless the instance's verification scheme covers `Inbound.control`: kept as declared on `none`, `adapter_attested` and `oidc_jwt`; always false on `matrix_event` and `signed_webhook` (`approval_control_covered` = `cancel_covered`, both in `channel/mod.rs`). This is the only field the stored session value clamps. |
+| `reply_mode` | echoed as the effective value for a DIRECT, uncovered conversation: the declared mode lowered to the instance's `output.reply_max`, or `output.reply_default` when nothing known was declared. A declared UNSPECIFIED that resolves to `narrated` stays UNSPECIFIED. The per-turn value is authoritative (section 6b). |
+| `tool_activity` | the declared level lowered to `output.tool_activity_max`; `detail` drops to `status` when the instance's verification is `none` (`output::effective_output` and `output::echo_features` in `output.rs`). Per-turn clamps for groups and reply hooks are applied later. |
+| `thinking` | echoed as `stream` only when declared AND `output.thinking_max` is `stream` AND verification is not `none` (`output::effective_thinking` in `output.rs`); group and hook clamps apply per turn. |
+| every other field (`streaming`, `attachments`, `consulted_links`, `redaction`, `presence`, `tool_events`, `retractions`, `acks`, `roster`, `max_message_bytes`) | echoed exactly as declared. In particular `roster` is accepted or refused per frame, not at `Register` (section 6d). |
+
+Read `effective_features`, not your own declaration, for `approvals`, `reply_mode`, `tool_activity` and `thinking`.
+
+### Channel manifest reference
+
+A channel TYPE is registered with `kubeclaw-admin registry put channel <file>` (`PUT /admin/registry/channels/<type>`). The
+body is checked against `crates/proto/schemas/manifest-channel.schema.json`; no other keys are allowed
+(`additionalProperties: false`). The name must not use the reserved `kubeclaw` namespace.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `type` | string `^[a-z0-9-]+$` | yes | | The channel type name; instances refer to it. |
+| `image` | string, digest-pinned (`...@sha256:<64 hex>`) | no | none | Informational. Nothing spawns a channel image (migration 0040); the pin shape is checked when present. |
+| `credential_mode` | `brokered` or `local` | yes | | Whether the adapter's outbound credentials live in the broker (`brokered`) or with the adapter (`local`, section "State of a `credential_mode: local` adapter"). |
+| `verification` | `none`, `oidc_jwt`, `matrix_event`, `signed_webhook`, `adapter_attested` | yes | | The scheme that proves who sent an `Inbound` (section 8). Flipping an existing type from `adapter_attested` to `none` is allowed but logged and audited, because the unverified ceiling may be wider. |
+| `allowed_entries` | array of unique non-empty strings | yes | | Broker catalog entry ids this channel type may name. Each must exist in the live catalog and be compatible with `credential_mode` (otherwise 400). |
+| `features` | object | no | none | Informational only (see above). It accepts the same flags as `Register.features` (including `consulted_links`, `redaction` and `presence`): optional booleans `streaming`, `attachments`, `threads`, `reactions`, `consulted_links`, `redaction`, `presence`, and integer `max_message_bytes` (>= 0, 0 = no limit). Unknown keys are refused. |
+| `verification_config` | object | required when `verification` is `signed_webhook`, forbidden otherwise | | The vendor shape of a signed webhook (below). |
+
+#### `verification_config` (`signed_webhook` only)
+
+Parsed by `signed_webhook::VerificationConfig` (`crates/coordinator/src/auth/signed_webhook.rs`); the pipeline runs in the order of `verify_signed_webhook`:
+size limits (body 1 MiB, 64 headers, 16 KiB of header bytes), headers, skew, JSON body, namespace, guards,
+conversation ref, then the one broker round trip that checks the HMAC-SHA256. Pointers are RFC 6901 JSON pointers into the
+signed JSON body and must start with `/`.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `signature_header` | string | yes | | Name of the request header carrying the signature (matched case-insensitively). |
+| `signature_prefix` | string | no | `""` | Stripped from the start of the header value before the hex signature is read (for example `v0=`); a value without it is `signature_invalid`. |
+| `timestamp_header` | string | yes | | Header carrying the request time as integer seconds. |
+| `basestring_template` | string | yes | | The signed string, with `{timestamp}` and `{body}` substituted. Both placeholders are required at least once and no other placeholder is allowed; an unterminated `{` is refused at registration (`registry_routes::validate_basestring_template`). |
+| `max_skew_secs` | integer 1-900 | no | `300` | The largest allowed difference between the timestamp header and the coordinator's clock; beyond it the delivery is refused as `skew`. |
+| `identity` | object | yes | | Who the sender is. |
+| `identity.subject_pointer` (`verification_config.identity.subject_pointer`) | pointer | yes | | The sender's id in the body (must resolve to a string). The principal is looked up as `<namespace>:<subject>` under the provider `channel:<instance>`. |
+| `identity.namespace_pointer` (`verification_config.identity.namespace_pointer`) | pointer | yes | | A body value (for example a workspace id) that must equal the instance's `verification_namespace`, else `namespace_mismatch`. |
+| `text_pointer` | pointer | yes | | The message text in the body (must resolve to a string). |
+| `conversation_pointer` | pointer | yes | | The conversation id in the body. The adapter's `Inbound.conversation_ref` must equal the derived ref, else `conversation_mismatch`. |
+| `thread_pointer` | pointer | no | none | When set and it resolves, the conversation ref is `<conversation>:<thread>`; when it does not resolve the ref is the conversation alone. |
+| `guards` | object | no | no guards | Extra conditions on the body, checked before the signature. |
+| `guards.require_equals` | array of `{pointer, value}` | no | `[]` | Each entry's `pointer` must resolve to a string equal to its `value` (`verification_config.guards.require_equals`, `verification_config.guards.require_equals.pointer`, `verification_config.guards.require_equals.value`). |
+| `guards.require_present` (`verification_config.guards.require_present`) | array of pointers | no | `[]` | Each pointer must resolve to some value. |
+| `guards.require_absent` (`verification_config.guards.require_absent`) | array of pointers | no | `[]` | Each pointer must NOT resolve (for example to ignore bot messages). |
+
+A message with attachments is refused (`attachments_not_supported`) on this scheme.
+
+### Channel instance manifest reference
+
+An instance is registered with `kubeclaw-admin channel-instance put <file>` (`PUT /admin/channel-instances/<id>`, scope
+`admin:channel_instances`). It is a full replace: every optional field omitted resets to its default. The body is checked
+against `crates/proto/schemas/manifest-channel-instance.schema.json` (no other keys allowed) and then by
+`crates/coordinator/src/admin/channel_instance_routes.rs`.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `id` | string `^[a-z0-9-]+$` | yes | | Must equal the id in the URL. |
+| `type` | string | yes | | A registered channel type (unknown: 400). Cannot be changed on an existing instance (409). |
+| `config` | object | no | `{}` | Operator-supplied settings delivered to the adapter in `Registered.config_json`. Not a place for secrets. |
+| `oidc` | object `{issuer, audience, jwks_url}`, all required non-empty strings | no | install-wide verifier | Per-instance `oidc_jwt` verifier override. `jwks_url` must be http(s) with a host; `audience` must differ from the admin OIDC audience. Section 8a. |
+| `ceiling_role` | string | no | install-wide ceiling | Name of an existing role that caps this instance instead of `unverified-ceiling` / `attested-ceiling` (unknown role: 400). |
+| `verification_credential` | string | required when the type is `signed_webhook` | none | The broker catalog entry id of the HMAC signing secret (the id, never the secret). One entry may be bound to only one instance (409 otherwise). A whitespace-only value counts as absent. |
+| `verification_namespace` | string | required when the type is `signed_webhook` | none | The value that `verification_config.identity.namespace_pointer` must resolve to (for example a Slack team id), and the prefix of the principal's wire subject. |
+| `system_prompt` | string, non-blank | no | none (the install-wide prompt applies) | The system prompt for turns on this instance, at most 32768 UTF-8 bytes, no NUL (INSTALL, "Operator system prompt"). |
+| `group_policy` | `dm_only` or `members` | no | `dm_only` | `members` is accepted only for `adapter_attested` types (else 400 `group_policy_not_applicable`); section 13 "Groups". |
+| `conversation_retention_days` | integer `0..=3650` | no | none (`KUBECLAW_RETENTION_CONVERSATION_DAYS` applies) | Idle days after which the coordinator erases this instance's conversations whole; `0` keeps them (INSTALL, "Retention"). |
+| `output` | object | no | every default below | Caps what adapters may receive (INSTALL, "Operating channel output"; sections 6b and 6c). `null` means absent; unknown keys are refused. |
+| `output.reply_max` | `narrated`, `final`, `summary` | no | `narrated` | Most of a turn's text the instance may deliver. |
+| `output.reply_default` | same enum | no | `reply_max` | What an adapter that declares nothing gets; more exposing than `reply_max` is a 400. |
+| `output.tool_activity_max` | `none`, `status`, `detail` | no | `none` | Most tool activity an adapter may receive. |
+| `output.detail_in_groups` | boolean | no | `false` | Whether `detail` is delivered in group conversations. |
+| `output.thinking_max` | `none`, `stream` | no | `none` | Whether thinking frames may be delivered. |
+| `output.thinking_in_groups` | boolean | no | `false` | Whether thinking is delivered in group conversations. |
+| `output.activity_detail` | boolean | no | `false` | Whether the activity viewer may show detail. |
+| `output.activity_members` | boolean | no | `false` | Whether group members may watch the conversation's activity (needs `members`; INSTALL "Conversation members"). |
+
+Other conditions on a PUT: the type's scheme must be configured on this coordinator (`verifier_not_configured`), and a
+`signed_webhook` type needs both `verification_*` fields.
 
 ## 3. A turn on the wire
 
@@ -176,7 +263,7 @@ the secret backends, for anything sensitive). An instance may carry an optional
   before anything else (including frames buffered while you were disconnected). It carries
   `instance_id`, `verification` (the instance's scheme: `none`, `oidc_jwt`, `adapter_attested`,
   `signed_webhook` or `matrix_event`), `effective_features` (the features the coordinator will use
-  for this session: what you declared, unclamped today), `limits` (`max_attachment_bytes`,
+  for this session: what you declared, with `approvals` clamped and the output fields resolved as in "Effective features" in section 2), `limits` (`max_attachment_bytes`,
   `max_pending_per_conversation`, `outbound_buffer_frames`, and `max_inbound_text_bytes` and
   `max_conversation_ref_bytes`, which are 0 from a coordinator that predates them, meaning "not stated"; see
   "Inbound limits" below), `server_version`, and `config_json`
@@ -919,6 +1006,7 @@ delays later messages of the same session from being accepted, at most 30 s, aft
   | `unsupported_control` | you sent a `control` value the coordinator does not know | no (a bug) |
   | `duplicate_delivery` | this message is a replay of one already handled (a replay the coordinator dropped, or a queued message that turned out to be one) | **no** |
   | `session_revoked` | the channel credential that sent this queued message was rotated or deleted before it got its turn; it was not run (re-send it on your new session if the user still wants it) | yes |
+  | `coordinator_restarted` | the coordinator restarted while this turn was running and the turn could not be resumed (too old, resumes exhausted, a re-admission check refused it, a covered turn, resume disabled with `KUBECLAW_TURN_MAX_RESUMES=0`, or a resumed turn refused at entry; it may have partly completed: tools may have run), or while the message was queued for longer than `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` so it was not run; the message is user-safe ("send it again if needed"). A turn that CAN be resumed is not ended with this code: it is continued under its own `turn_id` (section 10, "After a coordinator restart"). Not retried by the coordinator | yes |
   | `task_undeliverable` | a background task's result could not be delivered to this conversation (the generic notice; see section 11) | yes |
   | `message_too_large` | `Inbound.text` is over `Registered.limits.max_inbound_text_bytes` (256 KiB); section 3, "Inbound limits" | yes |
   | `conversation_not_owned` | the conversation belongs to another verified user (`oidc_jwt` channels only; section 8a, "Conversation ownership"). The message is always `this conversation belongs to another user`; do not resend | yes |
@@ -1063,10 +1151,12 @@ used to be recorded when it started running), so a replay of a queued message is
 shutdown, a revoked credential or a re-link, the key is released; a message the user cancelled while queued keeps its key. Before a turn is admitted, a message lives only in coordinator memory and its
 `idempotency_key` is not yet recorded. If the coordinator restarts, replay your unacknowledged
 messages with the same keys: a message that had not been admitted runs (at-least-once before start); one
-whose key was recorded is dropped (at-most-once after that; a crash mid-turn loses that turn). Two crash windows are
-accepted and not fixed: (1) a queued message whose key is recorded is released only if the process lives, so a coordinator crash while it waits answers its replay as a duplicate;
-(2) the key is recorded before the user message row is written, so a crash between the two loses the message and its replay is answered as a duplicate. A recovered handler panic after a key is
-recorded also leaves the key recorded. On a graceful stop (you half-close the stream) the coordinator waits up to 10 s for your in-flight inbound messages to be
+whose key was recorded is answered `duplicate_delivery` (at-most-once per key). Since durable turns (migration `0091`) a recorded key
+has a durable turn behind it, written in the same transaction: a QUEUED message survives a coordinator crash and runs after the restart
+(within `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS`, default 900 s; an older one ends with `coordinator_restarted` and its key stays recorded, so
+the user sends it again), and a turn that was RUNNING when the coordinator died is RESUMED under its original turn id (turn resume, docs/specs/2026-12-01-v2-turn-resume.md; INSTALL, "High availability and restarts") and ends normally; only a turn that cannot be resumed ends with `coordinator_restarted`, instead of never ending.
+The End is for the original turn id (see the next list). A recovered handler panic after a key is
+recorded still leaves the key recorded. On a graceful stop (you half-close the stream) the coordinator waits up to 10 s for your in-flight inbound messages to be
 admitted (their Start or refusal End sent) before it detaches the session; the session stays live meanwhile. How a
 replay looks on the wire depends on where the message was, but it is never silent:
 - a replay the coordinator drops on arrival (its key is already recorded, or already running or
@@ -1078,13 +1168,35 @@ replay looks on the wire depends on where the message was, but it is never silen
 - one that was QUEUED (you had already seen its Start) and then turns out to be a replay of a recorded
   key ends with the same `duplicate_delivery` End after its original Start (do not render it), and the
   next queued message starts.
+- **After a coordinator restart, ids you never bound can arrive.** The coordinator settles its durable turn rows before it serves: an End
+  (or a Start and End) can arrive for a `turn_id` that is not bound in the current session, because your session died with the old
+  process: the reply of a turn that was running and was resumed, `coordinator_restarted` for a turn that was running and could not be resumed, a normal reply for a queued message that was run again, or an End for a
+  schedule or task follow-up. Treat it like any unsolicited End of its `conversation_ref` (accept an End without its Start,
+  section 7; with `acks`, render it as an unsolicited end, as the strict-binding rule says); never fail on it. A queued message that was
+  run again keeps its ORIGINAL `turn_id`, so a SECOND Start for a `turn_id` is possible (a Start you saw before the crash and the
+  recovered turn's Start): bind it to the same message, do not treat it as a new one. Its Start carries the original `native_message_id` but
+  an EMPTY `idempotency_key` (the coordinator keeps only a hash of the key), so correlate by `turn_id` and `native_message_id`. Without
+  `acks`, an End for the interrupted turn is buffered in coordinator memory until a session attaches; a second restart before that loses it.
+- **A resumed turn re-emits its Start.** A turn that was running when the coordinator died, and whose input had been committed, is
+  continued from its stored transcript under the SAME `turn_id`: the coordinator sends a Start again (with the original
+  `native_message_id` and an empty `idempotency_key` for a user's message; scheduled and follow-up turns carry no meta), then Chunks and the
+  End. A second Start for a `turn_id` that already rendered Chunks (before your adapter or the coordinator went down) means the turn
+  restarted: reset that turn's render (discard the partial text, start a new message or edit the old one from the start) and render the
+  new Chunks and End. The End's text is only the part produced AFTER the restart: the narration before the crash is not repeated, and tool
+  attachments and links the tools produced before it are not re-attached. Push-style channels (a chat room, Signal) therefore show the
+  reply with no resend by the user. A request/response adapter whose client request ended with the old process receives the End
+  unsolicited, as for any recovered turn (it has no waiting request to answer, so route it by `conversation_ref`): "the user need
+  not send it again" holds only for push-style channels. A turn that cannot be resumed still ends `coordinator_restarted` (a user-safe
+  "send it again if needed" End); a turn can be resumed more than once (`KUBECLAW_TURN_MAX_RESUMES`, default 3), so the Start may
+  repeat.
 
 A message the user explicitly cancelled while queued is recorded and will not run again. A message
 refused as `conversation_busy` is not recorded: resending it with the same key later works. A queued
 message whose session credential was revoked ends `session_revoked` and is not recorded either.
 
 **Deadline.** A turn is limited to `KUBECLAW_TURN_MAX_SECONDS` (default 3600), measured from when
-it starts running (queue time excluded); it then ends with `turn_timed_out`. Work that needs
+it starts running (queue time excluded); it then ends with `turn_timed_out`. After a coordinator restart the deadline restarts at each resume, so a turn
+runs at most `KUBECLAW_TURN_MAX_RESUMES + 1` times (default 4), each up to the limit; a resumed turn's `turn_timed_out` is measured against its current run. Work that needs
 hours is not a turn. The operator sets the limit (INSTALL, "Operating turn control (G5a)"); it applies
 to schedule-fired turns too, and the turn's `on_turn_post` hook runs after it for up to its budget more (10 s by default, up to 120 s per capability).
 
@@ -1290,6 +1402,8 @@ too because an End may be the only frame that carries it (the Start can fall out
 The flag is the reliable signal for your own stored copy. Redact stays live and best effort for the platform's visible
 message; the two are independent, so do both.
 
+**`/forget-me` and `ERASE ME` (self-erasure).** When the operator enables `KUBECLAW_SELF_ERASE`, the coordinator also consumes two more whole-message commands before the model: `/forget-me` (or `/forget-me@<botname>`), then `ERASE ME` within two minutes, and only in a DIRECT conversation. The same rules apply: set `conversation_kind` DIRECT only for a genuine 1:1 conversation and strip reply fallbacks and quotes (the command must be the whole message; any other words make it ordinary text). Both messages are consumed like a link code: never a turn, never in the history, not logged as text, and a duplicate delivery gets the duplicate-delivery reply. The coordinator answers each with an ordinary reply (the confirmation prompt, then "Your account is being erased. Messages you send from now on are refused.") or a `self_erase_refused` `Error` whose text it authors; show that text to the user. There is nothing to redact (neither message carries a secret) and no `inbound_consumed_secret` flag. After the confirmation every later message from the identity is refused as `identity_invalid`, because the account is a disabled tombstone. On `none` and `adapter_attested` channels the account is the one linked to the sender identity you assert, so a user can erase their account only through an identity you vouch for (INSTALL, "Erasing a person").
+
 **Retraction versus `Redact`.** `Redact` removes the platform's visible copy of a message KubeClaw itself consumed (a `/secret`). A retraction (section 3) tells KubeClaw that
 the user took a message back, and tombstones KubeClaw's stored copy of it, found by its `native_message_id`. They answer different questions; neither replaces the other.
 
@@ -1456,15 +1570,22 @@ Rules to know:
 
 The wire contract is one file, `crates/proto/proto/kubeclaw/channel/v1/channel.proto` (package `kubeclaw.channel.v1`, no imports),
 and the crate `kubeclaw-proto` (`crates/proto`) compiles it with the vendored `protoc`, so you need no system `protoc`. Nothing is
-published to crates.io. The first release tag is **v0.1.0**; pin a tag. The tag, the harness binary and the image below exist once the
-maintainer has published the release (`scripts/release.sh 0.1.0 --publish`); until then pin a commit with `rev = "<sha>"` instead of `tag`. Two ways to consume it:
+published to crates.io.
+
+**State today: no release has been tagged.** The repository has no `v0.1.0` tag (the tags it has, `credential-istio-complete`,
+`credential-migration-complete` and `split-baseline`, are internal milestone markers, not releases). The first release, `0.1.0`, is prepared:
+`CHANGELOG.md` has its `[0.1.0]` section, every published crate carries version `0.1.0`, and `scripts/release.sh 0.1.0` (a dry run) packages
+and builds everything. Tagging and publishing it (`scripts/release.sh 0.1.0 --publish`) is the maintainer's act and has not happened. **Pin a
+commit with `rev = "<sha>"` until it does**; from then on pin the tag. Two ways to consume the contract:
 
 **A. Git dependency on `crates/proto`** (Rust adapters; the repository is public at `https://github.com/mrmagooey/kubeclaw.git`, and a fork or mirror substitutes its own URL):
 
 ```toml
 [dependencies]
-kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", tag = "v0.1.0", default-features = false }
+kubeclaw-proto = { git = "https://github.com/mrmagooey/kubeclaw.git", rev = "<sha>", default-features = false }
 ```
+
+Once `v0.1.0` is published, replace `rev = "<sha>"` with `tag = "v0.1.0"`.
 
 `default-features = false` drops the `schemas` feature (the `jsonschema`, `serde_json` and `once_cell` dependencies and the
 manifest validators), which an adapter does not need. Cargo finds the crate inside the workspace by its package name. The crate
@@ -1484,15 +1605,41 @@ repository is public and the fetch was verified anonymously only from the mainta
 fails with a `401` from yours, set that option and report it.
 
 **B. Vendor the `.proto`** (any language, or Rust without the git dependency): copy
-`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known tag (or commit) and generate a client with your own
+`crates/proto/proto/kubeclaw/channel/v1/channel.proto` into your repository at a known commit (or tag, once one exists) and generate a client with your own
 toolchain (`tonic-build`/`prost-build`, `grpc_tools`, `buf`, ...). The file has no imports; generate the `ChannelService` client. Re-copy
 it when you move to a newer tag, and read the diff and `CHANGELOG.md`.
 
-**Compatibility.** The tag `vX.Y.Z` is the version of both the proto and the harness. While the version is `0.x`, additive wire changes (new
-fields, messages, rpcs, enum values) ship as a patch release (`0.1.y`). Anything that breaks an existing adapter bumps the minor and is listed
-under "Changed" in `CHANGELOG.md`: a removed or renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the
-previous release's checks. A coordinator built from tag `vX.Y.Z` accepts adapters built against any `v0.Y.*` with the same minor. Optional behaviour is
-negotiated through `Register.features`; adapters must ignore unknown fields, frames, `oneof` variants and enum values.
+**Compatibility (the policy for tagged releases).** One tag `vX.Y.Z` is the version of every published artifact: `kubeclaw-proto` (the
+channel protocol and the JSON Schemas), the two SDK crates (`kubeclaw-capability-sdk`, `kubeclaw-channel-sdk`) and the two conformance
+harnesses. The same tag also names the three core images (`kubeclaw-broker`, `kubeclaw-coordinator`, `kubeclaw-operator`) and the Helm chart `charts/kubeclaw`, which an operator deploys rather than depends on. Nothing is published to crates.io: consume a tag with `git = ..., tag = "vX.Y.Z"`. While the version is `0.x`, an additive change
+ships as a patch release (`0.1.y`); anything that breaks an existing consumer bumps the minor and is listed under "Changed" in
+`CHANGELOG.md`. What "breaking" means depends on the artifact. **Wire protocol** (`channel.proto`, `Register.features`): a removed or
+renumbered field, a changed meaning, or a new harness check that fails an adapter that passed the previous release's checks. **SDK crates**:
+a removed or changed public Rust item (type, function, field, trait, feature name, or an MSRV raise); items marked `#[doc(hidden)]` are
+not public API. **Capability and tool contracts** (identity-token claims, hook argument and result schemas, manifest schemas): the same
+rule applies on a best-effort basis, and no further. The token claims and the hooks are covered by the capability harness and the SDK's
+schema tests; the tool and manifest contracts have no harness coverage that guarantees it, so read `CHANGELOG.md` before upgrading. A
+coordinator built from tag `vX.Y.Z` accepts adapters and capabilities built against any `v0.Y.*` with the same minor. Optional behaviour is
+negotiated through `Register.features`; adapters and capabilities must ignore unknown fields, frames, `oneof` variants, claims and enum
+values.
+
+**The channel SDK.** A Rust adapter that needs only the coordinator link (connect, `Register` first, credential re-read on every attempt,
+reconnect with backoff, an outbox that survives reconnects) depends on `kubeclaw-channel-sdk` from the same repository and tag instead of
+copying the link code (`ChannelLink`; see section 18 and `crates/channel-sdk/README.md`). It has no acknowledgement, redelivery or attach
+machinery, and no jitter.
+
+### Moving from `rev =` to `tag =`
+
+When `v0.1.0` is published, a satellite repository moves in one change:
+
+1. Replace `rev = "<sha>"` by `tag = "v0.1.0"` in every `kubeclaw-*` git dependency. All of them come from the same repository and the same
+   tag, because one tag versions them together; Cargo resolves each crate by package name inside the workspace.
+2. Drop `default-features = false` only if you want the schema validators.
+3. Move a hand-rolled `VerifyingKeyRing` copy or `jsonwebtoken` verification onto `kubeclaw-capability-sdk` (core features), and a
+   hand-rolled coordinator link onto `kubeclaw-channel-sdk`.
+4. Replace `cargo install --rev` of the harness by `--tag`, or use the released binary.
+5. Run the harness against the new tag.
+6. In the README ecosystem table, the row's "Core pin" becomes the tag.
 
 **Running the conformance harness.** Three ways, all the same program (`kubeclaw-conformance-channel`, a fake coordinator on the address you give):
 
@@ -1537,7 +1684,7 @@ work with your adapter unchanged.
 | Name | Meaning | Required | Read by |
 |---|---|---|---|
 | `KUBECLAW_COORDINATOR_ADDR` | gRPC address of the coordinator's channel listener, e.g. `http://coordinator:9000` (plaintext unless the operator enabled listener TLS; see INSTALL "Network exposure and listener TLS") | yes | all |
-| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and as `x-kubeclaw-channel-instance` | yes | all |
+| `KUBECLAW_CHANNEL_INSTANCE_ID` | the instance id the operator created; sent as `Register.instance_id` and, by adapters that call the blob or history endpoints, as `x-kubeclaw-channel-instance` (the channel SDK sends the credential header always and this header only when configured) | yes | all |
 | `KUBECLAW_CHANNEL_CREDENTIAL_FILE` | path to a file holding the session credential (mounted from a Secret; re-read on every connection attempt, so a rotation needs no rebuild) | yes | all |
 | `KUBECLAW_CHANNEL_TYPE` | the `channel_type` sent in `Register`; must equal the instance's registered type (`FAILED_PRECONDITION` otherwise) | no, default `http` / `webhook`; the other reference adapters hardcode theirs | channel-http, channel-webhook |
 | `KUBECLAW_HTTP_BIND` | `host:port` for the adapter's own HTTP surface; port `0` picks a free one | no, default `0.0.0.0:8080` | channel-http, channel-web, channel-webhook, channel-device |
@@ -1550,6 +1697,11 @@ work with your adapter unchanged.
 | `KUBECLAW_CHANNEL_DECLARE_STREAMING`, `_ATTACHMENTS`, `_CONSULTED_LINKS`, `KUBECLAW_MAX_MESSAGE_BYTES` | what `Register.features` declares; only the exact value `false` turns a feature off | no | channel-http (streaming also channel-web) |
 
 The adapter-specific variables (`KUBECLAW_IRC_*`, `MATRIX_*`, `KUBECLAW_OIDC_*`, ...) are documented in each adapter's `main.rs`.
+
+**The channel SDK.** The channel SDK (`kubeclaw-channel-sdk`) runs the coordinator link; `reference/channel-webhook` and
+`reference/channel-device` use it and are the examples; the other vehicles are hand-rolled. The SDK always sends the credential header
+(`x-kubeclaw-channel-credential`, the file re-read on every attempt) and sends the instance header (`x-kubeclaw-channel-instance`) only
+when `LinkConfig::instance_header` is set; the two ported vehicles do not set it.
 
 **The `KUBECLAW_HTTP_BOUND=` line.** Once its HTTP listener is bound and before it serves, an adapter prints one line to stdout:
 `KUBECLAW_HTTP_BOUND=127.0.0.1:41873` (the real address). With `KUBECLAW_HTTP_BIND=127.0.0.1:0` the port is chosen by the OS, and this line is

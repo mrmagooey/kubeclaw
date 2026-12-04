@@ -1,0 +1,17 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: x
+spec:
+  template:
+    spec:
+      containers:
+      - name: broker
+        image: REGISTRY/kubeclaw-broker:CHANGEME
+      - name: coordinator
+        image: REGISTRY/kubeclaw-coordinator:CHANGEME
+        env:
+        - name: KUBECLAW_WORKSPACE_INIT_IMAGE
+          value: REGISTRY/kubeclaw-coordinator:CHANGEME
+      - name: pg
+        image: postgres:16-alpine@sha256:abc

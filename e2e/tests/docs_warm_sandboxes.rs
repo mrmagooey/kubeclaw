@@ -1,21 +1,7 @@
 //! Docs gate for warm sandboxes (docs/specs/2026-11-26-v2-warm-sandboxes.md section 4). No cluster: string presence in the shipped docs and
 //! files, whitespace-normalised.
-use std::path::PathBuf;
-
-fn root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm, repo_root};
 
 #[test]
 fn the_tool_author_guide_documents_warm_sandboxes_and_first_use() {
@@ -70,7 +56,7 @@ fn install_documents_the_component_the_accepted_risk_and_the_switches() {
             "`SelfSubjectAccessReview`",
             "cached until the coordinator restarts",
             "`deploy/components/single-namespace`",
-            "`deploy/reference/deployer-rbac.yaml`",
+            "`deploy/reference/deployer/deployer-rbac.yaml`",
             "`kubeclaw_sandbox_warm_starts_total{sandbox}`",
             "`kubeclaw_sandbox_warm_stops_total{sandbox,reason}`",
             "`kubeclaw_sandbox_warm_active`",
@@ -98,7 +84,7 @@ fn admin_api_and_changelog_mention_the_feature() {
 
 #[test]
 fn project_state_records_the_warm_sandbox_risks() {
-    let raw = std::fs::read_to_string(root().join("docs/PROJECT-STATE.md")).expect("PROJECT-STATE.md");
+    let raw = std::fs::read_to_string(repo_root().join("docs/PROJECT-STATE.md")).expect("PROJECT-STATE.md");
     let doc = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     for n in 362..=368 {
         assert!(raw.lines().any(|l| l.starts_with(&format!("{n}. **"))), "docs/PROJECT-STATE.md has no accepted-risk entry numbered {n}");
@@ -132,7 +118,7 @@ fn the_component_overlay_and_deployer_block_are_wired() {
     );
     let overlay = read_norm("e2e/manifests/kustomization.yaml");
     assert_mentions("e2e/manifests/kustomization.yaml", &overlay, &["- ../../deploy/components/warm-sandboxes", "KUBECLAW_SANDBOX_WARM"]);
-    assert_mentions("deploy/reference/deployer-rbac.yaml", &read_norm("deploy/reference/deployer-rbac.yaml"), &["deploy/components/warm-sandboxes", "\"kubeclaw-coordinator-warm-sandboxes\""]);
-    let deployer = read_norm("deploy/reference/deployer-rbac.yaml");
+    assert_mentions("deploy/reference/deployer/deployer-rbac.yaml", &read_norm("deploy/reference/deployer/deployer-rbac.yaml"), &["deploy/components/warm-sandboxes", "\"kubeclaw-coordinator-warm-sandboxes\""]);
+    let deployer = read_norm("deploy/reference/deployer/deployer-rbac.yaml");
     assert!(!deployer.contains("resources: [\"pods/exec\"]"), "the deployer must not get pods/exec");
 }

@@ -1,0 +1,108 @@
+//! The background loops `serve` starts once the listeners are up.
+
+use std::sync::Arc;
+
+use kubeclaw_broker::shutdown::Shutdown;
+
+use super::Wiring;
+use crate::channel::{run_inbound_pruner, run_link_code_pruner};
+use crate::task::background::BackgroundJobs;
+
+/// Spawns the activity sweeper, the output-rule refresher, the heartbeat, the scheduler, the capability prober,
+/// the pruners and the service, lifecycle and task-event workers. Returns the background-job registry that
+/// `serve` shuts down last, and the `turn_lease` loop's handle (it ends on the shutdown signal; a caller that must release this
+/// process's turn leases awaits it first, so no renewal can re-extend a released lease: docs/specs/2026-11-30-v2-durable-turns.md T9).
+pub fn spawn_background_loops(
+    wiring: &Wiring,
+    shutdown: &Shutdown,
+    gate: crate::turn::durable::Phase1Gate,
+) -> (Arc<BackgroundJobs>, tokio::task::JoinHandle<()>) {
+    let config = &wiring.config;
+    let pool = &wiring.pool;
+    let deps = &wiring.deps;
+    let turn_control = &wiring.turn_control;
+    let output_rules = &wiring.output_rules;
+    let health = &wiring.health;
+    let capabilities = &wiring.capabilities;
+    let keyring = &wiring.keyring;
+    let secret_writer = &wiring.secret_writer;
+    // L2/L5: this process's identity, and the heartbeat that keeps its running agent_run rows leased (stopped by `shutdown_agents`).
+    tracing::info!(
+        instance = %deps.background.instance_id(),
+        agent_run_lease = ?deps.background.agent_lease(),
+        "agent run instance id"
+    );
+    // The singleton lock's watchdog (spec section 1); a hook-off or lock-less wiring (tests) has nothing to watch. Stops on the shutdown signal.
+    if config.singleton_lock {
+        if let Some(lock) = &wiring.singleton {
+            let _singleton_loop = lock.spawn_default_loop(shutdown.clone());
+        }
+    }
+    // T5: keeps this process's unfinished `turn` rows leased (every 20 s, 60 s lease); stops on the shutdown signal.
+    let turn_lease = crate::turn::durable::spawn_lease_loop(pool.clone(), deps.background.instance_id(), shutdown.clone());
+    // Hourly retention: the store classes, then the conversation step (needs the turn dependencies, so it starts here, not with the
+    // database; the first pass is 5 minutes after start).
+    crate::retention::spawn(deps.clone(), crate::retention::RetentionSettings::from_config(config), config.retention_tick_secs);
+    // The activity hub's retention sweep (docs/specs/2026-11-27-v2-activity.md section 4.2); stops with the hub.
+    turn_control.activity().spawn_sweeper();
+    // Picks up rule edits made through another replica or directly in the database.
+    output_rules.spawn_refresher(pool.clone(), crate::output_rules::REFRESH_EVERY);
+    tokio::spawn(crate::task::background::run_heartbeat(deps.background.clone(), pool.clone()));
+    let background_for_shutdown = deps.background.clone();
+    // Registered now, runs only once the startup recovery's phase 1 has fired `gate` (turn resume spec 7).
+    tokio::spawn(crate::schedule::run_scheduler(deps.clone(), gate));
+
+    // G6c: the background capability prober (one initialize + tools/list per capability per ~30 s, or the test-only
+    // KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS; stops on shutdown).
+    tokio::spawn(
+        crate::capability::probe::run_capability_prober(
+            pool.clone(),
+            health.clone(),
+            capabilities.clone(),
+            keyring.clone(),
+            crate::capability::probe::ProbeConfig {
+                interval: std::time::Duration::from_secs(config.capability_probe_interval_secs),
+                ..crate::capability::probe::ProbeConfig::default()
+            },
+            shutdown.clone(),
+        ),
+    );
+
+    // M2d follow-ups #3: `inbound_seen` (Matrix/M7 dedupe) otherwise grows
+    // without bound. Its own `pool` handle, not `deps.pool.clone()` through
+    // `deps` -- this loop outlives no other subsystem's shutdown ordering
+    // and has no other dependency on `TurnDeps`, so there is no reason to
+    // couple it to that struct.
+    tokio::spawn(run_inbound_pruner(pool.clone()));
+    tokio::spawn(run_link_code_pruner(pool.clone()));
+    tokio::spawn(crate::turn::approval_row::run_approval_pruner(pool.clone()));
+
+    // Retries `deleting` services, and deletes the services / keys of users that no longer exist, backend first (spec 5.6).
+    let _service_reaper = crate::secrets::lifecycle::spawn_service_reaper(
+        crate::secrets::lifecycle::LifecycleDeps {
+            pool: pool.clone(),
+            writer: secret_writer.clone(),
+        },
+    );
+    // #99: delivers principal-lifecycle events (disabled / enabled / erased) from the outbox to the capabilities that declare the hooks.
+    let _lifecycle_worker = crate::lifecycle::spawn_lifecycle_worker(
+        crate::lifecycle::LifecycleDeps {
+            pool: pool.clone(),
+            client: capabilities.clone(),
+            keyring: Arc::new(keyring.clone()),
+        },
+        crate::lifecycle::LIFECYCLE_TICK,
+    );
+    // docs/specs/2026-10-28-v2-task-complete-hook.md: delivers `kubeclaw.on_task_complete` events from the task-event outbox.
+    let _task_event_worker = crate::task::events::spawn_task_event_worker(
+        crate::task::events::TaskEventDeps {
+            pool: pool.clone(),
+            client: capabilities.clone(),
+            keyring: Arc::new(keyring.clone()),
+            policy: Arc::new(kubeclaw_policy::SqlPolicyEngine::new(pool.clone())),
+            identity_token_max_bytes: config.gateway.identity_token_max_bytes,
+        },
+        std::time::Duration::from_secs(config.task_event_tick_secs),
+    );
+    (background_for_shutdown, turn_lease)
+}

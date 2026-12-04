@@ -1,0 +1,40 @@
+[package]
+name = "kubeclaw-capability-sdk"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "SDK for KubeClaw capabilities: identity-token verification, hook types, optional key fetching"
+readme = "README.md"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+jsonwebtoken = "9"
+base64 = "0.22"
+# Feature `fetch`: the `KeyClient` that fetches the broker's `/keys` and refreshes on an unknown kid.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"], optional = true }
+tokio = { version = "1", features = ["sync", "time"], optional = true }
+tracing = { version = "0.1", optional = true }
+# Feature `mint`: the signing `KeyRing` (the capability harness and tests use it; production capabilities never sign).
+ed25519-dalek = { version = "2", features = ["alloc", "pkcs8", "rand_core"], optional = true }
+rand = { version = "0.8", optional = true }
+
+[features]
+default = []
+fetch = ["dep:reqwest", "dep:tokio", "dep:tracing"]
+mint = ["dep:ed25519-dalek", "dep:rand"]
+
+[[example]]
+name = "minimal_capability"
+required-features = ["fetch"]
+
+[dev-dependencies]
+# The `schemas` feature (default) validates the hook types against the proto JSON Schemas.
+kubeclaw-proto = { path = "../proto", version = "0.1.0" }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+axum = "0.7"
+tempfile = "3"
+uuid = { workspace = true }

@@ -1264,6 +1264,75 @@ pub async fn put_channel(pool: &PgPool, m: &ChannelManifest) -> anyhow::Result<C
     })
 }
 
+/// The channel type of the external agent-run API's system channel (docs/specs/2026-12-02-v2-agent-run-api.md section 6).
+pub const API_CHANNEL_TYPE: &str = "api";
+/// The id of the system channel instance every API run is anchored to.
+pub const API_CHANNEL_INSTANCE: &str = "kubeclaw-api";
+
+/// What [`ensure_api_channel`] created.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnsureOutcome {
+    pub manifest_created: bool,
+    pub instance_created: bool,
+}
+
+/// Creates the `api` channel manifest and the `kubeclaw-api` instance when absent, never overwriting an existing row. One transaction
+/// under the advisory locks `put_channel` (`channel:api`) and `put_channel_instance` (`channel_instance:kubeclaw-api`) take, in that
+/// order. The instance's `credential_ref` is the hash of a random credential that is dropped here: no adapter can attach. After the
+/// inserts: an existing `kubeclaw-api` of another type is an error naming it; a manifest `api` whose `verification` is not `none`, or
+/// another instance of type `api`, is logged at WARN and left alone.
+pub async fn ensure_api_channel(pool: &PgPool) -> anyhow::Result<EnsureOutcome> {
+    let mut tx = pool.begin().await?;
+    for key in [format!("channel:{API_CHANNEL_TYPE}"), format!("channel_instance:{API_CHANNEL_INSTANCE}")] {
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))").bind(key).execute(&mut *tx).await?;
+    }
+    let manifest_created = sqlx::query(
+        "INSERT INTO channel_manifest (type, image, credential_mode, verification, features, allowed_entries, verification_config) \
+         VALUES ($1, NULL, 'local', 'none', NULL, '{}', NULL) ON CONFLICT (type) DO NOTHING",
+    )
+    .bind(API_CHANNEL_TYPE)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let instance_created = sqlx::query(
+        "INSERT INTO channel_instance (id, type, config, credential_ref) VALUES ($1, $2, '{}'::jsonb, $3) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(API_CHANNEL_INSTANCE)
+    .bind(API_CHANNEL_TYPE)
+    .bind(hash_credential(&generate_credential()))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    let instance_type: String = sqlx::query_scalar("SELECT type FROM channel_instance WHERE id = $1")
+        .bind(API_CHANNEL_INSTANCE)
+        .fetch_one(&mut *tx)
+        .await?;
+    if instance_type != API_CHANNEL_TYPE {
+        anyhow::bail!(
+            "channel instance {API_CHANNEL_INSTANCE} exists with type {instance_type}; it is reserved for the agent-run API (type {API_CHANNEL_TYPE})"
+        );
+    }
+    let verification: String = sqlx::query_scalar("SELECT verification FROM channel_manifest WHERE type = $1")
+        .bind(API_CHANNEL_TYPE)
+        .fetch_one(&mut *tx)
+        .await?;
+    if verification != "none" {
+        tracing::warn!(verification, "channel manifest {API_CHANNEL_TYPE} has verification other than none (operator-created before the reservation); left as is");
+    }
+    let others: Vec<String> = sqlx::query_scalar("SELECT id FROM channel_instance WHERE type = $1 AND id <> $2 ORDER BY id")
+        .bind(API_CHANNEL_TYPE)
+        .bind(API_CHANNEL_INSTANCE)
+        .fetch_all(&mut *tx)
+        .await?;
+    if !others.is_empty() {
+        tracing::warn!(instances = ?others, "other channel instances of type {API_CHANNEL_TYPE} exist (operator-created before the reservation); left as is");
+    }
+    tx.commit().await?;
+    Ok(EnsureOutcome { manifest_created, instance_created })
+}
+
 type ChannelRow = (
     String,
     Option<String>,
@@ -1395,6 +1464,10 @@ pub struct ChannelInstance {
     pub group_policy: crate::GroupPolicy,
     /// Output caps (migration 0085) with every default applied; always serialized.
     pub output: crate::OutputSettings,
+    /// Conversation retention override in days (migration 0094): `None` = the deployment default, `0` = keep, `1..=3650` = idle days
+    /// after which conversations are erased (docs/specs/2026-12-01-v2-data-governance.md 6.1).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_retention_days: Option<i32>,
 }
 
 /// Manual `Debug`: `system_prompt` prints as its byte length, never its content.
@@ -1412,6 +1485,7 @@ impl std::fmt::Debug for ChannelInstance {
             .field("system_prompt", &prompt)
             .field("group_policy", &self.group_policy)
             .field("output", &self.output)
+            .field("conversation_retention_days", &self.conversation_retention_days)
             .finish()
     }
 }
@@ -1428,6 +1502,8 @@ pub enum ChannelInstancePutOutcome {
     Updated {
         previous_group_policy: crate::GroupPolicy,
         previous_output: crate::OutputSettings,
+        /// The stored `conversation_retention_days` before this PUT (`None` = NULL).
+        previous_conversation_retention_days: Option<i32>,
     },
 }
 
@@ -1499,79 +1575,136 @@ pub async fn put_channel_instance(
     system_prompt: Option<&str>,
     group_policy: crate::GroupPolicy,
     output: &crate::OutputSettings,
+    conversation_retention_days: Option<i32>,
 ) -> anyhow::Result<ChannelInstancePutOutcome> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("channel_instance:{id}"))
-        .execute(&mut *tx)
-        .await?;
-
-    let existing: Option<(String, String, serde_json::Value)> =
-        sqlx::query_as("SELECT type, group_policy, output FROM channel_instance WHERE id = $1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
+    // Database constraint refusals are classified into a typed
+    // `PutInstanceConflict` payload on the way out (`TypeChanged` and every
+    // other error pass through untouched).
+    let result: anyhow::Result<ChannelInstancePutOutcome> = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("channel_instance:{id}"))
+            .execute(&mut *tx)
             .await?;
 
-    match existing {
-        Some((existing_type, previous_group_policy, previous_output)) => {
-            if existing_type != type_ {
-                return Err(TypeChanged {
-                    id: id.to_string(),
-                    existing_type,
-                    attempted_type: type_.to_string(),
+        let existing: Option<(String, String, serde_json::Value, Option<i32>)> =
+            sqlx::query_as("SELECT type, group_policy, output, conversation_retention_days FROM channel_instance WHERE id = $1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+
+        match existing {
+            Some((existing_type, previous_group_policy, previous_output, previous_days)) => {
+                if existing_type != type_ {
+                    return Err(TypeChanged {
+                        id: id.to_string(),
+                        existing_type,
+                        attempted_type: type_.to_string(),
+                    }
+                    .into());
                 }
-                .into());
+                // Both new columns are written every call, same cadence as
+                // `config` -- rotating a signing secret is "PUT again with the
+                // new verification_credential", never a separate rotate verb
+                // (unlike the machine-generated bearer credential, which has
+                // its own `rotate_channel_instance_credential`).
+                sqlx::query(
+                    "UPDATE channel_instance SET config = $2, verification_credential = $3, \
+                     verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7, group_policy = $8, output = $9, \
+                     conversation_retention_days = $10 WHERE id = $1",
+                )
+                .bind(id)
+                .bind(config)
+                .bind(verification_credential)
+                .bind(verification_namespace)
+                .bind(oidc)
+                .bind(ceiling_role)
+                .bind(system_prompt)
+                .bind(group_policy.as_db_str())
+                .bind(output.to_value())
+                .bind(conversation_retention_days)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(ChannelInstancePutOutcome::Updated {
+                    previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
+                    previous_output: crate::OutputSettings::from_stored(&previous_output),
+                    previous_conversation_retention_days: previous_days,
+                })
             }
-            // Both new columns are written every call, same cadence as
-            // `config` -- rotating a signing secret is "PUT again with the
-            // new verification_credential", never a separate rotate verb
-            // (unlike the machine-generated bearer credential, which has
-            // its own `rotate_channel_instance_credential`).
-            sqlx::query(
-                "UPDATE channel_instance SET config = $2, verification_credential = $3, \
-                 verification_namespace = $4, oidc = $5, ceiling_role = $6, system_prompt = $7, group_policy = $8, output = $9 WHERE id = $1",
-            )
-            .bind(id)
-            .bind(config)
-            .bind(verification_credential)
-            .bind(verification_namespace)
-            .bind(oidc)
-            .bind(ceiling_role)
-            .bind(system_prompt)
-            .bind(group_policy.as_db_str())
-            .bind(output.to_value())
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(ChannelInstancePutOutcome::Updated {
-                previous_group_policy: crate::GroupPolicy::from_db_str(&previous_group_policy)?,
-                previous_output: crate::OutputSettings::from_stored(&previous_output),
-            })
+            None => {
+                let credential = generate_credential();
+                let hashed = hash_credential(&credential);
+                sqlx::query(
+                    "INSERT INTO channel_instance \
+                     (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy, output, \
+                      conversation_retention_days) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                )
+                .bind(id)
+                .bind(type_)
+                .bind(config)
+                .bind(&hashed)
+                .bind(verification_credential)
+                .bind(verification_namespace)
+                .bind(oidc)
+                .bind(ceiling_role)
+                .bind(system_prompt)
+                .bind(group_policy.as_db_str())
+                .bind(output.to_value())
+                .bind(conversation_retention_days)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(ChannelInstancePutOutcome::Created { credential })
+            }
         }
-        None => {
-            let credential = generate_credential();
-            let hashed = hash_credential(&credential);
-            sqlx::query(
-                "INSERT INTO channel_instance \
-                 (id, type, config, credential_ref, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy, output) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-            )
-            .bind(id)
-            .bind(type_)
-            .bind(config)
-            .bind(&hashed)
-            .bind(verification_credential)
-            .bind(verification_namespace)
-            .bind(oidc)
-            .bind(ceiling_role)
-            .bind(system_prompt)
-            .bind(group_policy.as_db_str())
-            .bind(output.to_value())
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(ChannelInstancePutOutcome::Created { credential })
+    }
+    .await;
+    result.map_err(|e| match classify_put_conflict(&e) {
+        Some(c) => e.context(c),
+        None => e,
+    })
+}
+
+/// Why `put_channel_instance` was refused by a database constraint. Attached
+/// as the anyhow payload (like `TypeChanged`) so the admin route maps it by
+/// variant instead of matching SQLSTATEs itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PutInstanceConflict {
+    /// FK violation (23503) of `channel_instance_type_fkey` (`channel_instance.type` to `channel_manifest.type`): no such channel
+    /// type. A 23503 from any other constraint is deliberately NOT classified.
+    UnknownChannelType,
+    /// Unique violation (23505) of `channel_instance_verification_credential_idx`:
+    /// another instance already uses this signing secret. A 23505 from any other
+    /// constraint (e.g. the primary key) is deliberately NOT classified.
+    VerificationCredentialInUse,
+}
+
+impl std::fmt::Display for PutInstanceConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownChannelType => write!(f, "unknown channel type: no channel_manifest row"),
+            Self::VerificationCredentialInUse => {
+                write!(f, "verification_credential is already bound to a different channel instance")
+            }
         }
+    }
+}
+impl std::error::Error for PutInstanceConflict {}
+
+fn classify_put_conflict(e: &anyhow::Error) -> Option<PutInstanceConflict> {
+    let db = e.downcast_ref::<sqlx::Error>()?.as_database_error()?;
+    match db.code().as_deref() {
+        Some("23503") if db.constraint() == Some("channel_instance_type_fkey") => {
+            Some(PutInstanceConflict::UnknownChannelType)
+        }
+        Some("23505")
+            if db.constraint() == Some("channel_instance_verification_credential_idx") =>
+        {
+            Some(PutInstanceConflict::VerificationCredentialInUse)
+        }
+        _ => None,
     }
 }
 
@@ -1586,6 +1719,7 @@ type ChannelInstanceRow = (
     Option<String>,
     String,
     serde_json::Value,
+    Option<i32>,
 );
 
 fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelInstance> {
@@ -1600,6 +1734,7 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelI
         system_prompt,
         group_policy,
         output,
+        conversation_retention_days,
     ) = row;
     Ok(ChannelInstance {
         id,
@@ -1612,11 +1747,12 @@ fn channel_instance_from_row(row: ChannelInstanceRow) -> anyhow::Result<ChannelI
         system_prompt,
         group_policy: crate::GroupPolicy::from_db_str(&group_policy)?,
         output: crate::OutputSettings::from_stored(&output),
+        conversation_retention_days,
     })
 }
 
 const CHANNEL_INSTANCE_COLUMNS: &str =
-    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy, output";
+    "id, type, config, verification_credential, verification_namespace, oidc, ceiling_role, system_prompt, group_policy, output, conversation_retention_days";
 
 /// The instance's operator system prompt, `None` when unset (or no such instance).
 pub async fn channel_instance_system_prompt(
@@ -1804,4 +1940,233 @@ pub async fn load_acks_flags(db: impl sqlx::PgExecutor<'_>) -> anyhow::Result<Ve
     Ok(sqlx::query_as("SELECT id, acks FROM channel_instance")
         .fetch_all(db)
         .await?)
+}
+
+// Reads moved out of the coordinator (spec docs/specs/2026-11-30-v2-store-boundary.md S2/S6): SQL verbatim, the raw
+// `sqlx::Error` returned so each call site keeps its own error mapping.
+
+/// `SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)`.
+pub async fn channel_instance_exists(
+    db: impl sqlx::PgExecutor<'_>,
+    id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
+        .bind(id)
+        .fetch_one(db)
+        .await
+}
+
+/// The instance's `credential_ref` (the stored SHA-256 hex digest): outer `None` when the instance does not exist, inner
+/// `None` when it has no credential.
+pub async fn channel_instance_credential_ref(
+    db: impl sqlx::PgExecutor<'_>,
+    id: &str,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = $1")
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
+/// The signed-webhook inputs of an instance: `(manifest verification_config, instance verification_credential, instance
+/// verification_namespace)`, joined through `channel_instance.type`; `None` when there is no such instance or manifest.
+pub async fn signed_webhook_config(
+    db: impl sqlx::PgExecutor<'_>,
+    instance_id: &str,
+) -> Result<Option<(Option<serde_json::Value>, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT m.verification_config, i.verification_credential, i.verification_namespace \
+         FROM channel_instance i JOIN channel_manifest m ON m.type = i.type \
+         WHERE i.id = $1",
+    )
+    .bind(instance_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// `(manifest verification, instance ceiling_role)` of an instance, joined through `channel_instance.type`.
+pub async fn channel_verification_and_ceiling_role(
+    db: impl sqlx::PgExecutor<'_>,
+    instance_id: &str,
+) -> Result<Option<(String, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cm.verification, ci.ceiling_role FROM channel_instance ci \
+         JOIN channel_manifest cm ON cm.type = ci.type WHERE ci.id = $1",
+    )
+    .bind(instance_id)
+    .fetch_optional(db)
+    .await
+}
+
+/// `(instance id, role name)` for every role bound to an instance of channel type `type_`, ordered by instance then role.
+pub async fn channel_instance_roles_of_type(
+    db: impl sqlx::PgExecutor<'_>,
+    type_: &str,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ci.id, r.name FROM channel_instance ci \
+         JOIN role_binding rb ON rb.subject_kind = 'channel_instance' AND rb.subject_id = ci.id \
+         JOIN role r ON r.id = rb.role_id WHERE ci.type = $1 ORDER BY ci.id, r.name",
+    )
+    .bind(type_)
+    .fetch_all(db)
+    .await
+}
+
+/// Which of `names` are registered capabilities (`SELECT name FROM capability_manifest WHERE name = ANY($1)`).
+pub async fn existing_capability_names(
+    db: impl sqlx::PgExecutor<'_>,
+    names: &[String],
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM capability_manifest WHERE name = ANY($1)")
+        .bind(names)
+        .fetch_all(db)
+        .await
+}
+
+/// One `tool_manifest` row as the coordinator's `load_all_tool_manifests` selects it (JSONB columns cast to text). A
+/// struct, not a tuple: the columns are past sqlx's 16-tuple limit.
+#[derive(sqlx::FromRow)]
+pub struct ToolManifestSqlRow {
+    pub name: String,
+    pub image: String,
+    pub description: String,
+    pub schema_text: String,
+    pub credentials: Vec<String>,
+    pub resources_text: String,
+    pub timeout_seconds: i32,
+    pub needs_workspace: bool,
+    pub uses_text: String,
+    pub identity_claims_text: Option<String>,
+    pub background_text: Option<String>,
+    pub user_services: bool,
+    pub gates_text: String,
+    pub scratch_mib: Option<i32>,
+    pub run_as_text: Option<String>,
+    pub shm_mib: Option<i32>,
+    pub exec_text: Option<String>,
+    pub volumes_text: Option<String>,
+}
+
+/// Every `tool_manifest` row, JSONB columns fetched cast to `::text` (the coordinator parses them with `serde_json`).
+pub async fn load_tool_manifest_sql_rows(
+    db: impl sqlx::PgExecutor<'_>,
+) -> Result<Vec<ToolManifestSqlRow>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT name, image, description, args_json_schema::text AS schema_text, credentials,
+                  resources::text AS resources_text, timeout_seconds, needs_workspace, uses::text AS uses_text,
+                  identity_claims::text AS identity_claims_text,
+                  -- the background pair is folded for the same reason as run_as below.
+                  (CASE WHEN background_deadline_seconds IS NULL THEN NULL
+                        ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds,
+                                                'reporting', background_reporting) END)::text AS background_text,
+                  user_services,
+                  -- requires_approval and parallel_safe are folded into one value for the same reason (the tuple would pass 16).
+                  jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe)::text AS gates_text,
+                  scratch_mib,
+                  -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
+                  (CASE WHEN run_as_uid IS NULL THEN NULL
+                        ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text AS run_as_text,
+                  shm_mib,
+                  exec::text AS exec_text,
+                  volumes::text AS volumes_text
+           FROM tool_manifest"#,
+    )
+    .fetch_all(db)
+    .await
+}
+
+#[cfg(test)]
+mod put_conflict_tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    /// `sqlx::error::DatabaseError` double reporting a chosen SQLSTATE and
+    /// constraint name (a real `PgDatabaseError` cannot be built off the wire).
+    #[derive(Debug)]
+    struct FakeDbError {
+        code: &'static str,
+        constraint: Option<&'static str>,
+    }
+    impl std::fmt::Display for FakeDbError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "fake db error {}", self.code)
+        }
+    }
+    impl std::error::Error for FakeDbError {}
+    impl sqlx::error::DatabaseError for FakeDbError {
+        fn message(&self) -> &str {
+            "fake db error"
+        }
+        fn code(&self) -> Option<Cow<'_, str>> {
+            Some(Cow::Borrowed(self.code))
+        }
+        fn constraint(&self) -> Option<&str> {
+            self.constraint
+        }
+        fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+            self
+        }
+        fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+            self
+        }
+        fn kind(&self) -> sqlx::error::ErrorKind {
+            sqlx::error::ErrorKind::UniqueViolation
+        }
+    }
+
+    fn fake(code: &'static str, constraint: Option<&'static str>) -> anyhow::Error {
+        anyhow::Error::new(sqlx::Error::Database(Box::new(FakeDbError { code, constraint })))
+    }
+
+    #[test]
+    fn fk_violation_is_unknown_channel_type() {
+        assert_eq!(
+            classify_put_conflict(&fake("23503", Some("channel_instance_type_fkey"))),
+            Some(PutInstanceConflict::UnknownChannelType)
+        );
+        // Any other FK violation, or one with no constraint name, stays an ordinary error.
+        assert_eq!(classify_put_conflict(&fake("23503", None)), None);
+        assert_eq!(
+            classify_put_conflict(&fake("23503", Some("channel_instance_ceiling_role_fkey"))),
+            None
+        );
+    }
+
+    #[test]
+    fn verification_credential_index_is_in_use() {
+        assert_eq!(
+            classify_put_conflict(&fake(
+                "23505",
+                Some("channel_instance_verification_credential_idx")
+            )),
+            Some(PutInstanceConflict::VerificationCredentialInUse)
+        );
+    }
+
+    #[test]
+    fn other_unique_violations_are_not_classified() {
+        assert_eq!(classify_put_conflict(&fake("23505", Some("channel_instance_pkey"))), None);
+        assert_eq!(classify_put_conflict(&fake("23505", None)), None);
+    }
+
+    #[test]
+    fn right_constraint_name_with_a_different_sqlstate_is_not_in_use() {
+        assert_eq!(
+            classify_put_conflict(&fake(
+                "23514",
+                Some("channel_instance_verification_credential_idx")
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn non_database_errors_are_not_classified() {
+        assert_eq!(classify_put_conflict(&anyhow::Error::new(sqlx::Error::PoolTimedOut)), None);
+        assert_eq!(classify_put_conflict(&anyhow::anyhow!("boom")), None);
+    }
 }

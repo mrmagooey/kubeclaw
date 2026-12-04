@@ -4,6 +4,7 @@
 //! AT LEAST ONCE (a crash between `send_end` and the `sent_at` commit can repeat one notice); rows are never deleted on send (the rate
 //! limit counts them) and are pruned 24 hours after `created_at`. Each row is claimed in its own transaction with `FOR UPDATE SKIP
 //! LOCKED`, so replicas never double-send and a crash repeats at most one notice.
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,7 +27,7 @@ pub fn wire_text(capability: &str, text: &str) -> String {
 }
 
 async fn channel_exists(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
-    Ok(sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)").bind(id).fetch_one(pool).await?)
+    Ok(kubeclaw_store::registry::channel_instance_exists(pool, id).await?)
 }
 
 /// One sweep; returns how many notices were sent. Prunes first (by the database clock), then serves only instances with a live
@@ -95,15 +96,21 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, due: DueNotice)
 /// The first pass runs at once, then one every `every` (`TICK` unless configured); a panic inside a pass is logged and the loop
 /// continues.
 pub fn spawn_hook_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>, every: Duration) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("hook_notice", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(run_hook_notice_pass(&pool, outbound.as_ref())).catch_unwind().await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::error!(error = ?e, "hook notice pass failed"),
-                Err(panic) => tracing::error!(panic = %crate::panic_message(&*panic), "hook notice pass panicked; continuing"),
+                Ok(Ok(_)) => handle.pass(PassResult::Ok),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = ?e, "hook notice pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(panic = %crate::panic_message(&*panic), "hook notice pass panicked; continuing")
+                }
             }
         }
     })

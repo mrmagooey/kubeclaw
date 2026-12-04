@@ -706,6 +706,7 @@ pub async fn delete_pvcs(jobs: &dyn JobRunner, names: &[String]) {
 }
 
 pub use super::volume_metrics::{
-    active, busy, created, delete_failures, deleted, record_busy, record_created,
-    record_delete_failure, record_deleted, render, set_active,
+    active, busy, created, delete_failures, deleted, orphan_sweep_held, record_busy,
+    record_created, record_delete_failure, record_deleted, render, set_active,
+    set_orphan_sweep_held,
 };

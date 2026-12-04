@@ -10,6 +10,7 @@ use crate::capability::{CapabilityClient, ErrorClass, McpTarget};
 use kubeclaw_broker::KeyRing;
 use kubeclaw_policy::{AuthzRequest, Decision, PermissionSet, PolicyEngine, ResourceRef, Verb};
 use kubeclaw_store::capability::CapabilityRow;
+use kubeclaw_store::registry::ToolManifestSqlRow;
 use kubeclaw_store::ChannelInstanceId;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -56,6 +57,8 @@ pub struct MediaCtx<'a> {
     pub tool_use_id: &'a str,
     pub rich: &'a mut super::rich::TurnRichState,
     pub llm: &'a dyn crate::llm::LlmProvider,
+    /// The model of the calling loop (the turn's `TurnDeps.model`, or a run's profile model): capability questions go to the provider that answers it.
+    pub model: &'a str,
     pub window: u32,
 }
 
@@ -496,30 +499,6 @@ pub async fn authorize_capability_in_run(
     .await
 }
 
-/// One `tool_manifest` row as `load_all_tool_manifests` selects it (JSONB columns cast to text). A struct, not a tuple: the
-/// columns are past sqlx's 16-tuple limit.
-#[derive(sqlx::FromRow)]
-struct ToolManifestSqlRow {
-    name: String,
-    image: String,
-    description: String,
-    schema_text: String,
-    credentials: Vec<String>,
-    resources_text: String,
-    timeout_seconds: i32,
-    needs_workspace: bool,
-    uses_text: String,
-    identity_claims_text: Option<String>,
-    background_text: Option<String>,
-    user_services: bool,
-    gates_text: String,
-    scratch_mib: Option<i32>,
-    run_as_text: Option<String>,
-    shm_mib: Option<i32>,
-    exec_text: Option<String>,
-    volumes_text: Option<String>,
-}
-
 /// The text form of the folded `run_as` column -> `RunAs`. Text that is not JSON becomes `Null`, which the store's
 /// `run_as_from_db` rejects with the WARN; a zero id is rejected the same way, so the Job falls back to 65532.
 fn run_as_from_db(tool: &str, text: &str) -> Option<kubeclaw_store::registry::RunAs> {
@@ -543,28 +522,7 @@ fn background_pair(text: &str) -> (Option<i32>, bool) {
 /// here, rather than via sqlx's `Json<T>` support, so this module needs no
 /// extra sqlx cargo feature beyond what Tasks 1-4 already enabled.
 async fn load_all_tool_manifests(pool: &sqlx::PgPool) -> anyhow::Result<Vec<ToolManifestRow>> {
-    let rows: Vec<ToolManifestSqlRow> = sqlx::query_as(
-        r#"SELECT name, image, description, args_json_schema::text AS schema_text, credentials,
-                  resources::text AS resources_text, timeout_seconds, needs_workspace, uses::text AS uses_text,
-                  identity_claims::text AS identity_claims_text,
-                  -- the background pair is folded for the same reason as run_as below.
-                  (CASE WHEN background_deadline_seconds IS NULL THEN NULL
-                        ELSE jsonb_build_object('deadline_seconds', background_deadline_seconds,
-                                                'reporting', background_reporting) END)::text AS background_text,
-                  user_services,
-                  -- requires_approval and parallel_safe are folded into one value for the same reason (the tuple would pass 16).
-                  jsonb_build_object('requires_approval', requires_approval, 'parallel_safe', parallel_safe)::text AS gates_text,
-                  scratch_mib,
-                  -- run_as_uid/gid are folded into one value: the 14 existing columns plus 2 reach sqlx's 16-tuple limit.
-                  (CASE WHEN run_as_uid IS NULL THEN NULL
-                        ELSE jsonb_build_object('uid', run_as_uid, 'gid', run_as_gid) END)::text AS run_as_text,
-                  shm_mib,
-                  exec::text AS exec_text,
-                  volumes::text AS volumes_text
-           FROM tool_manifest"#,
-    )
-    .fetch_all(pool)
-    .await?;
+    let rows: Vec<ToolManifestSqlRow> = kubeclaw_store::registry::load_tool_manifest_sql_rows(pool).await?;
 
     rows.into_iter()
         .map(

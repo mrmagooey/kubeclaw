@@ -1015,3 +1015,168 @@ async fn erase_removes_assistant_rows_that_hold_thinking() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// Data governance errata E1: an ownerless DIRECT conversation only the user wrote in is erased by the admin erase too; a group, and a
+/// direct conversation another person also wrote in, stay (with the sender label scrubbed).
+#[tokio::test]
+async fn erase_removes_the_users_direct_conversations_found_by_sender_and_keeps_groups_and_shared_ones() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim-d", "correct-horse-battery-314").await;
+    let other = seed_local_user(&pool, "other-d", "correct-horse-battery-315").await;
+    for (who, subject) in [(victim, "V1"), (other, "O1")] {
+        sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c1', $1, $2)")
+            .bind(subject)
+            .bind(who.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let mk = |r: &'static str, kind: i32, senders: &'static [&'static str]| {
+        let pool = pool.clone();
+        async move {
+            let c = conv(&pool, r, None).await;
+            kubeclaw_store::conversation::record_kind(&pool, kubeclaw_store::conversation::ConversationId(c), kind)
+                .await
+                .unwrap();
+            for s in senders {
+                sqlx::query("INSERT INTO message (conversation_id, role, content, native_identity) VALUES ($1, 'user', '\"hi\"'::jsonb, $2)")
+                    .bind(c)
+                    .bind(*s)
+                    .execute(&pool)
+                    .await
+                    .unwrap();
+            }
+            c
+        }
+    };
+    let direct = mk("d-victim", 1, &["V1", "V1"]).await;
+    let shared_direct = mk("d-both", 1, &["V1", "O1"]).await;
+    let group = mk("g-room", 2, &["V1"]).await;
+    let others = mk("d-other", 1, &["O1"]).await;
+
+    let client = reqwest::Client::new();
+    let addr = spawn_admin(pool.clone(), Arc::new(TurnControl::default()), Duration::from_millis(500)).await;
+    let token = root_token(&pool, addr, &client).await;
+    set_status(&pool, "victim-d", "disabled").await;
+    let r = erase(&client, addr, &token, "victim-d").await;
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["conversations_erased"], 1, "{body}");
+    let exists = |c: Uuid| {
+        let pool = pool.clone();
+        async move { n(&pool, "SELECT count(*) FROM conversation WHERE id = $1", c).await }
+    };
+    assert_eq!(exists(direct).await, 0, "the user's direct conversation is erased");
+    for (name, c) in [("shared direct", shared_direct), ("group", group), ("other's direct", others)] {
+        assert_eq!(exists(c).await, 1, "{name} stays");
+    }
+}
+
+#[tokio::test]
+async fn a_direct_conversation_that_gains_another_sender_while_waiting_for_its_slot_is_not_erased() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim-t", "correct-horse-battery-316").await;
+    let other = seed_local_user(&pool, "other-t", "correct-horse-battery-317").await;
+    for (who, subject) in [(victim, "V1"), (other, "O1")] {
+        sqlx::query("INSERT INTO identity (provider, subject, user_id) VALUES ('channel:c1', $1, $2)")
+            .bind(subject)
+            .bind(who.0)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let c = conv(&pool, "d-toctou", None).await;
+    kubeclaw_store::conversation::record_kind(&pool, kubeclaw_store::conversation::ConversationId(c), 1)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO message (conversation_id, role, content, native_identity) VALUES ($1, 'user', '\"hi\"'::jsonb, 'V1')")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let turns = Arc::new(TurnControl::default());
+    let Entered::Running(held) = turns.enter(
+        SlotKey::new("c1", "d-toctou"),
+        Admission {
+            turn_id: "t-held".into(),
+            owner: Owner::new(PrincipalId(Uuid::new_v4()), ""),
+            idempotency_key: None,
+        },
+    ) else {
+        panic!("running")
+    };
+    let addr = spawn_admin(pool.clone(), turns, Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+    set_status(&pool, "victim-t", "disabled").await;
+    let req = {
+        let client = client.clone();
+        let token = token.clone();
+        tokio::spawn(async move { erase(&client, addr, &token, "victim-t").await })
+    };
+    // The erase listed the conversation and now waits for its slot; another person writes in it, then the slot frees.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    sqlx::query("INSERT INTO message (conversation_id, role, content, native_identity) VALUES ($1, 'user', '\"hello\"'::jsonb, 'O1')")
+        .bind(c)
+        .execute(&pool)
+        .await
+        .unwrap();
+    drop(held);
+    let r = req.await.unwrap();
+    assert_eq!(r.status(), 200);
+    let body: Value = r.json().await.unwrap();
+    assert_eq!(body["conversations_erased"], 0, "{body}");
+    assert_eq!(n(&pool, "SELECT count(*) FROM conversation WHERE id = $1", c).await, 1);
+}
+
+/// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the erase JSON reports `rationale_scrubbed`, the user's audit and approval rows lose
+/// their model rationale, and a re-run reports 0. An approval row of the user's own erased conversation is scrubbed by that conversation's
+/// erase (its numbers are in the conversation's audit row, not in this count).
+#[tokio::test]
+async fn erase_scrubs_the_users_rationale_and_reports_the_count_and_a_rerun_reports_zero() {
+    let (pool, _c) = test_pool().await;
+    insert_channel(&pool, "c1").await;
+    let victim = seed_local_user(&pool, "victim-r", "correct-horse-battery-313").await;
+    conv(&pool, "r-owned", Some(victim)).await;
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, rationale, created_at) \
+         VALUES ($1, 'invoke', 'tool:t', 'allow', 'ok', 'quotes the user', now())",
+    )
+    .bind(victim.0)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (turn, conv_ref) in [("t-owned", "r-owned"), ("t-else", "elsewhere")] {
+        sqlx::query(
+            "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, reasons, arguments_sha256, \
+                 state, expires_at, decided_at, rationale) \
+             VALUES (gen_random_uuid(), $1, $2, 'c1', $3, 'tool', '{}'::jsonb, '[]'::jsonb, 'x', 'approved', now() + interval '1 hour', now(), 'asked about the user')",
+        )
+        .bind(victim.0)
+        .bind(turn)
+        .bind(conv_ref)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    set_status(&pool, "victim-r", "disabled").await;
+    let addr = spawn_admin(pool.clone(), Arc::new(TurnControl::default()), Duration::from_secs(10)).await;
+    let client = reqwest::Client::new();
+    let token = root_token(&pool, addr, &client).await;
+
+    let first = erase(&client, addr, &token, "victim-r").await.json::<Value>().await.unwrap();
+    assert_eq!(first["rationale_scrubbed"], 2, "the policy-path-style audit row and the approval row of the other ref: {first}");
+    let left: i64 = sqlx::query_scalar(
+        "SELECT (SELECT count(*) FROM authz_audit WHERE principal = $1 AND rationale IS NOT NULL) \
+              + (SELECT count(*) FROM approval_request WHERE principal = $1 AND rationale IS NOT NULL)",
+    )
+    .bind(victim.0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(left, 0, "the owned conversation's approval row went with that conversation's erase");
+    let again = erase(&client, addr, &token, "victim-r").await.json::<Value>().await.unwrap();
+    assert_eq!(again["rationale_scrubbed"], 0, "{again}");
+}

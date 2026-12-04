@@ -39,7 +39,13 @@ fn reference_adapter_binary() -> PathBuf {
     let mut path = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     path.pop(); // conformance/
     path.pop(); // workspace root
-    path.push("target/debug/kubeclaw-channel-http");
+    // `cargo build` above wrote into CARGO_TARGET_DIR when it is set (CI jobs and scripts/ci.sh may relocate it).
+    if let Some(dir) = std::env::var_os("CARGO_TARGET_DIR") {
+        path = PathBuf::from(dir);
+    } else {
+        path.push("target");
+    }
+    path.push("debug/kubeclaw-channel-http");
     assert!(
         path.exists(),
         "expected reference adapter binary at {path:?}; did the package name change?"
@@ -47,7 +53,7 @@ fn reference_adapter_binary() -> PathBuf {
     path
 }
 
-/// Reads the reference adapter's first stdout line -- its own new startup
+/// Reads the reference adapter's stdout up to its startup
 /// contract (`reference/channel-http/src/main.rs`: `KUBECLAW_HTTP_BOUND=<addr>`,
 /// printed once, before it starts serving) -- to learn the real address it
 /// bound. The adapter is spawned with `KUBECLAW_HTTP_BIND=127.0.0.1:0` so the
@@ -58,14 +64,22 @@ fn reference_adapter_binary() -> PathBuf {
 async fn read_bound_addr(adapter: &mut Child) -> SocketAddr {
     let stdout = adapter.stdout.take().expect("adapter stdout was piped");
     let mut lines = BufReader::new(stdout).lines();
-    let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
-        .await
-        .expect("reference adapter printed no KUBECLAW_HTTP_BOUND line within 5s")
-        .expect("reading reference adapter stdout failed")
-        .expect("reference adapter stdout closed before printing its bound address");
-    let addr = line
-        .strip_prefix("KUBECLAW_HTTP_BOUND=")
-        .unwrap_or_else(|| panic!("expected adapter's first stdout line to be KUBECLAW_HTTP_BOUND=<addr>, got {line:?}"));
+    // The adapter's tracing output also goes to stdout, so a log line can come before the
+    // announcement under load: skip lines until it.
+    let addr = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("reading reference adapter stdout failed")
+                .expect("reference adapter stdout closed before printing its bound address");
+            if let Some(addr) = line.strip_prefix("KUBECLAW_HTTP_BOUND=") {
+                break addr.to_string();
+            }
+        }
+    })
+    .await
+    .expect("reference adapter printed no KUBECLAW_HTTP_BOUND line within 5s");
     addr.trim()
         .parse()
         .unwrap_or_else(|e| panic!("adapter reported an unparseable bound address {addr:?}: {e}"))

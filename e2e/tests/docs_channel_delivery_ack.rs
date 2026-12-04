@@ -1,22 +1,7 @@
 //! Docs gate for durable channel delivery with acknowledgement (#155, #171). No cluster: string presence in the shipped
 //! docs, whitespace-normalised.
-use std::path::PathBuf;
-
-fn read_norm(rel: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("e2e crate has a parent")
-        .to_path_buf();
-    std::fs::read_to_string(root.join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
 #[test]
 fn guide_documents_both_modes_and_the_ack_contract() {
@@ -55,8 +40,8 @@ fn guide_documents_the_inbound_side_and_the_inbox_caveat() {
             "A queued message's key is recorded when it is queued",
             "a message the user cancelled while queued keeps its key",
             "waits up to 10 s for your in-flight inbound messages",
-            "Two crash windows are accepted and not fixed",
-            "A recovered handler panic after a key is recorded also leaves the key recorded",
+            "a QUEUED message survives a coordinator crash and runs after the restart",
+            "A recovered handler panic after a key is recorded still leaves the key recorded",
             "`GET /v1/conversations/{conversation_ref}/inbox`",
             "at most 32 per conversation",
             "It is unauthenticated and scoped by `conversation_ref` only",

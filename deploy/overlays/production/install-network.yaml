@@ -1,0 +1,12 @@
+# The ONE place a second install in a cluster changes its two DNS addresses (docs/INSTALL.md step 3 and
+# "Several installs in one cluster"). A local-config object: it is read by the replacements in kustomization.yaml and never
+# rendered. Both must be free ClusterIPs inside the cluster's Service CIDR and distinct from every other install's.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubeclaw-install-network
+  annotations:
+    config.kubernetes.io/local-config: "true"
+data:
+  restricted_dns_ip: 10.96.0.53
+  broker_dns_ip: 10.96.0.54

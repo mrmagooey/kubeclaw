@@ -19,7 +19,7 @@
 #
 # The Role is namespaced, so it works as is with deploy/components/single-namespace; the subject carries no namespace, kustomize's namespace
 # transformer supplies it (as for the base bindings). In the least-privilege flow the cluster admin applies it through admin-bootstrap.sh
-# (which holds `escalate`); the deployer (deploy/reference/deployer-rbac.yaml) only reads the Role by name and gets no PVC permissions.
+# (which holds `escalate`); the deployer (deploy/reference/deployer/deployer-rbac.yaml) only reads the Role by name and gets no PVC permissions.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:

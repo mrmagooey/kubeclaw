@@ -1103,7 +1103,7 @@ async fn principal_erase_removes_parent_and_child_runs() {
     let (parent, child) = parent_and_child(&w).await;
     sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#).bind(w.user).execute(&w.pool).await.unwrap();
     let admin = insert_user(&w.pool, "admin", None, "active").await;
-    let c = kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.user, kubeclaw_store::PrincipalId(admin)).await.unwrap();
+    let c = kubeclaw_store::principal_erase::erase_principal_rows(&w.pool, w.user, kubeclaw_store::PrincipalId(admin), "admin").await.unwrap();
     assert_eq!(c.agent_runs_removed, 2);
     assert!(agent_run::get(&w.pool, parent).await.unwrap().is_none());
     assert!(agent_run::get(&w.pool, child).await.unwrap().is_none());

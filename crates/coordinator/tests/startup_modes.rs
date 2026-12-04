@@ -31,6 +31,7 @@ fn free_addr() -> String {
 struct Coordinator {
     child: Child,
     grpc: String,
+    gateway: String,
     stderr_path: std::path::PathBuf,
     _dir: tempfile::TempDir,
 }
@@ -49,6 +50,24 @@ fn spawn_none(db_url: &str, llm_addr: &str, url_suffix: &str) -> Coordinator {
 }
 
 fn spawn_none_with(db_url: &str, llm_addr: &str, url_suffix: &str, extra_env: &[(&str, &str)]) -> Coordinator {
+    let mut c = launch_none(db_url, llm_addr, url_suffix, extra_env);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while TcpStream::connect(&c.grpc).is_err() {
+        if let Some(st) = c.child.try_wait().unwrap() {
+            let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
+            panic!("coordinator exited during startup: {st}\n{log}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "coordinator never started serving"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    c
+}
+
+/// Starts the coordinator like [`spawn_none_with`] but does not wait for it: for the tests that expect it to refuse to start.
+fn launch_none(db_url: &str, llm_addr: &str, url_suffix: &str, extra_env: &[(&str, &str)]) -> Coordinator {
     let dir = tempfile::tempdir().unwrap();
     let catalog = dir.path().join("catalog.json");
     std::fs::write(&catalog, r#"{"entries":[]}"#).unwrap();
@@ -85,25 +104,13 @@ fn spawn_none_with(db_url: &str, llm_addr: &str, url_suffix: &str, extra_env: &[
         .stderr(stderr_file)
         .spawn()
         .expect("spawn kubeclaw-coordinator");
-    let mut c = Coordinator {
+    Coordinator {
         child,
         grpc,
+        gateway,
         stderr_path,
         _dir: dir,
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while TcpStream::connect(&c.grpc).is_err() {
-        if let Some(st) = c.child.try_wait().unwrap() {
-            let log = std::fs::read_to_string(&c.stderr_path).unwrap_or_default();
-            panic!("coordinator exited during startup: {st}\n{log}");
-        }
-        assert!(
-            Instant::now() < deadline,
-            "coordinator never started serving"
-        );
-        std::thread::sleep(Duration::from_millis(100));
     }
-    c
 }
 
 fn seed(db_url: &str) -> String {
@@ -381,4 +388,93 @@ async fn the_metrics_listener_is_off_by_default_serves_when_configured_and_a_fai
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success() && err.contains("binding metrics listener"), "{err}");
+}
+
+/// Waits for `c` to exit (60 s at most) while asserting that nothing ever accepts a connection on its gateway port; returns the exit
+/// success flag and the log.
+fn expect_refusal(c: &mut Coordinator) -> (bool, String) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(
+            TcpStream::connect(&c.gateway).is_err(),
+            "the gateway port accepted a connection: startup did not stop before the listeners"
+        );
+        if let Some(st) = c.child.try_wait().unwrap() {
+            return (st.success(), std::fs::read_to_string(&c.stderr_path).unwrap_or_default());
+        }
+        assert!(Instant::now() < deadline, "the coordinator neither started nor exited");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Row 10 of docs/specs/2026-11-30-v2-god-module-split.md (`the_binary_validates_model_windows_before_listener_setup`): a model window
+/// with no room for the output limit stops startup before any listener binds. The control starts with the same environment but a
+/// window that leaves room, so the refusal is about the window.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_too_small_model_window_stops_startup_before_the_gateway_ever_listens() {
+    let (db_url, _guard) = kubeclaw_test_support::fresh_db_url().await;
+    let llm = serve_fake_llm().await;
+    // The check refuses a model when `KUBECLAW_MAX_OUTPUT_TOKENS >= threshold(window)`, the threshold being 75% of the window:
+    // `m=64000` gives 48000 <= 50000 (refused); the control `m=80000` gives 60000 > 50000 (accepted).
+    let env = |windows: &'static str| {
+        [
+            ("KUBECLAW_CONTEXT_WINDOW_TOKENS", "200000"),
+            ("KUBECLAW_MAX_OUTPUT_TOKENS", "50000"),
+            ("KUBECLAW_MODEL_CONTEXT_WINDOWS", windows),
+        ]
+    };
+    let (url, l) = (db_url.clone(), llm.clone());
+    let ok = tokio::task::spawn_blocking(move || spawn_none_with(&url, &l, "/", &env("m=80000")))
+        .await
+        .unwrap();
+    drop(ok);
+
+    let (success, log) = tokio::task::spawn_blocking(move || {
+        let mut bad = launch_none(&db_url, &llm, "/", &env("m=64000"));
+        expect_refusal(&mut bad)
+    })
+    .await
+    .unwrap();
+    assert!(!success, "{log}");
+    assert!(
+        log.contains("KUBECLAW_MODEL_CONTEXT_WINDOWS") && log.contains("leaves no room"),
+        "the error names the variable and the cause: {log}"
+    );
+    assert!(!log.contains("workload gateway listening"), "no listener was set up: {log}");
+}
+
+/// Row 7 (`run_server_marks_the_process_ending_on_every_return`): a startup error AFTER `spawn_background_loops` ends the process
+/// non-zero, with the real error in the log and no "a background loop ended outside shutdown" line from the loops the failed start
+/// drops. The failing step is the gRPC bind (the last fallible step of `serve`: the admin and blob binds happen in spawned tasks that only
+/// log, so they cannot fail the start). The log must show the loops were spawned before the failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_startup_error_after_the_loops_were_spawned_does_not_log_them_as_crashed() {
+    let (db_url, _guard) = kubeclaw_test_support::fresh_db_url().await;
+    let llm = serve_fake_llm().await;
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let busy = held.local_addr().unwrap().to_string();
+    let (success, log) = tokio::task::spawn_blocking(move || {
+        let mut c = launch_none(&db_url, &llm, "/", &[("KUBECLAW_GRPC_BIND", &busy)]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(st) = c.child.try_wait().unwrap() {
+                return (st.success(), std::fs::read_to_string(&c.stderr_path).unwrap_or_default());
+            }
+            assert!(Instant::now() < deadline, "the coordinator neither started nor exited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .await
+    .unwrap();
+    drop(held);
+    assert!(!success, "{log}");
+    assert!(log.contains("agent run instance id"), "the loops were spawned before the failure: {log}");
+    assert!(
+        log.contains("Address already in use") || log.contains("transport error"),
+        "the log carries the bind error: {log}"
+    );
+    assert!(
+        !log.contains("a background loop ended outside shutdown"),
+        "the loops dropped by the failed start must not log as crashed: {log}"
+    );
 }

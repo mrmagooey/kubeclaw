@@ -198,6 +198,8 @@ pub struct BlobState {
     /// What `POST /v1/channel-token` needs to sign a renewal. `None` (tests that only exercise blobs) means the
     /// route answers 503: it never mints without them.
     pub token_minting: Option<TokenMinting>,
+    /// What `/healthz` reports: the process-global loop registry in production; a test injects its own.
+    pub loop_health: crate::supervise::LoopHealth,
 }
 
 /// The signing half of `POST /v1/channel-token`: the same keyring and live catalog the admin mint route uses, and
@@ -218,7 +220,14 @@ impl BlobState {
             large_uploads: Arc::new(Semaphore::new(MAX_LARGE_UPLOADS)),
             large_reads: Arc::new(Semaphore::new(MAX_LARGE_READS)),
             token_minting: None,
+            loop_health: crate::supervise::LoopHealth::global(),
         }
+    }
+
+    /// Test seam: the loop-health view `/healthz` answers from.
+    pub fn with_loop_health(mut self, health: crate::supervise::LoopHealth) -> Self {
+        self.loop_health = health;
+        self
     }
 
     /// Production wiring (`main` passes the parsed `KUBECLAW_LARGE_ATTACHMENT_MAX_BYTES`); unset keeps `MAX_ATTACHMENT_BYTES` (tier off).
@@ -472,11 +481,7 @@ async fn upload_blob(
         }
     };
 
-    // A7: opportunistic, best-effort -- a failed sweep must never fail
-    // the upload it happened to ride along with.
-    if let Err(e) = kubeclaw_store::attachment::sweep_orphaned_blobs(&state.pool).await {
-        tracing::warn!(error = %e, "opportunistic blob GC sweep failed");
-    }
+    // No sweep here: the retention `blob` class (hourly, batched) is the only sweeper, so an upload never runs deletes on the request path.
 
     let body: Value = json!({
         "uri": format!("blob:sha256:{}", blob.sha256),
@@ -764,6 +769,7 @@ async fn renew_channel_token(
 pub fn router(state: Arc<BlobState>) -> Router {
     let request_timeout = state.request_timeout;
     let permits = Arc::new(Semaphore::new(state.max_concurrent_uploads));
+    let health = state.loop_health.clone();
     Router::new()
         .route("/v1/blobs", post(upload_blob))
         .route("/v1/blobs/:sha256", get(fetch_blob))
@@ -780,7 +786,7 @@ pub fn router(state: Arc<BlobState>) -> Router {
             concurrency_limit_layer,
         ))
         .with_state(state)
-        .merge(crate::net::healthz_router())
+        .merge(crate::net::healthz_router(health))
 }
 
 #[cfg(test)]

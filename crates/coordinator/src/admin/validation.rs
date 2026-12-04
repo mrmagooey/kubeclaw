@@ -943,6 +943,24 @@ pub fn ungranted_credential_warnings(
         .collect()
 }
 
+/// R1 (docs/specs/2026-12-02-v2-runtime-safety.md section 5): one warning per declared credential id that is one of the coordinator's
+/// own model credentials (`llm_ids`: the `anthropic` catalog entry and the configured gateway upstream ids), sorted and deduped.
+/// A call a tool or capability makes through such a credential is not metered. Advisory: the registration is stored either way.
+/// Each match also logs one INFO audit line (`kind` is `tool` or `capability`).
+pub fn llm_credential_warnings(kind: &str, name: &str, declared: &[String], llm_ids: &[String]) -> Vec<String> {
+    let mut ids: Vec<&str> = declared.iter().map(String::as_str).filter(|d| llm_ids.iter().any(|l| l == d)).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.into_iter()
+        .map(|id| {
+            tracing::info!(kind, name = %name, credential = %id, "manifest declares the coordinator's model credential");
+            format!(
+                "credential {id} is the coordinator's model credential: calls made through it bypass usage accounting and budgets; use uses.llm and the workload gateway instead"
+            )
+        })
+        .collect()
+}
+
 /// `user_credentials` semantic validation (the schema only checks the shape): each name must be a valid service name and
 /// the DISTINCT names may not exceed `MAX_SVC_DESCRIPTORS` (one broker token carries them all). Repeats are deduplicated at
 /// resolve time and do not count. Names are NOT looked up: a template may be created after the capability.
@@ -1242,7 +1260,8 @@ pub fn newly_mandatory_hooks(
 }
 
 /// The operator limits an agent profile is checked against: the coordinator's configured model and output-token ceiling
-/// (`KUBECLAW_MODEL`, `KUBECLAW_MAX_OUTPUT_TOKENS`) and `KUBECLAW_GATEWAY_ALLOWED_MODELS`.
+/// (`KUBECLAW_MODEL`, `KUBECLAW_MAX_OUTPUT_TOKENS`) and the allowed models (`KUBECLAW_GATEWAY_ALLOWED_MODELS` plus the routed models of
+/// `KUBECLAW_MODEL_ROUTES`, `CoordinatorConfig::profile_allowed_models`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentLimits {
     pub coordinator_model: String,
@@ -1361,7 +1380,7 @@ pub fn agent_profile_errors(url_name: &str, body: &serde_json::Value, limits: &A
             if *m != limits.coordinator_model && !limits.allowed_models.contains(m) {
                 errs.push((
                     "model",
-                    format!("model {m:?} is neither the coordinator model nor in KUBECLAW_GATEWAY_ALLOWED_MODELS"),
+                    format!("model {m:?} is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"),
                 ));
             }
         }
@@ -2362,6 +2381,20 @@ mod tests {
 
     fn warn(cap: &str, id: &str) -> String {
         format!("credential {id:?} is declared but svc:{cap} holds no credential:{id} grant; the capability gets no broker token for it until an operator binds a role granting it")
+    }
+
+    #[test]
+    fn llm_credential_warnings_table() {
+        let v = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let w = |id: &str| format!("credential {id} is the coordinator's model credential: calls made through it bypass usage accounting and budgets; use uses.llm and the workload gateway instead");
+        assert!(llm_credential_warnings("tool", "t", &v(&["anthropic"]), &[]).is_empty(), "no configured ids, no warnings");
+        assert!(llm_credential_warnings("tool", "t", &[], &v(&["anthropic"])).is_empty());
+        assert!(llm_credential_warnings("tool", "t", &v(&["github"]), &v(&["anthropic"])).is_empty(), "an unrelated id");
+        assert_eq!(
+            llm_credential_warnings("capability", "c", &v(&["zeta", "embed", "anthropic", "anthropic"]), &v(&["anthropic", "embed", "chat"])),
+            vec![w("anthropic"), w("embed")],
+            "sorted, deduped, only the matches"
+        );
     }
 
     #[test]
@@ -4078,6 +4111,35 @@ mod agent_profile_tests {
             "max_iterations": 25, "max_output_tokens": 100, "timeout_seconds": 10, "default_deadline_seconds": 86400, "modes": "both"});
         assert!(fields("p", full).is_empty());
         assert!(fields("a_b1", good()).is_empty());
+    }
+
+    #[test]
+    fn a_routed_model_is_accepted_through_the_allow_list_and_the_refusal_names_the_routes() {
+        let mut b = good();
+        b["model"] = json!("routed-model");
+        assert_eq!(fields("p", b.clone()), vec!["model"], "not allowed until it is on the list");
+        let l = AgentLimits { allowed_models: vec!["ok".into(), "routed-model".into()], ..limits() };
+        assert!(agent_profile_errors("p", &b, &l).is_empty());
+        b["model"] = json!("nope");
+        let errs = agent_profile_errors("p", &b, &l);
+        assert_eq!(
+            errs[0].1,
+            "model \"nope\" is neither the coordinator model, nor in KUBECLAW_GATEWAY_ALLOWED_MODELS, nor routed in KUBECLAW_MODEL_ROUTES, nor named in KUBECLAW_MODEL_FALLBACKS"
+        );
+    }
+
+    #[test]
+    fn a_model_named_only_as_a_fallback_primary_or_target_is_accepted_through_the_allow_list() {
+        // `profile_allowed_models` appends `LlmRouting::models()` to the gateway list; with no gateway list it is that list.
+        let routing = crate::llm::routing_config::LlmRouting::default()
+            .with_fallbacks(Some(std::ffi::OsStr::new("primary-only=target-only")))
+            .unwrap();
+        let l = AgentLimits { allowed_models: routing.models(), ..limits() };
+        for m in ["primary-only", "target-only"] {
+            let mut b = good();
+            b["model"] = json!(m);
+            assert!(agent_profile_errors("p", &b, &l).is_empty(), "{m}");
+        }
     }
 
     #[test]

@@ -7,7 +7,7 @@
 //! No escalation guard here (unlike `role_routes.rs`/`binding_routes.rs`):
 //! a quota bucket bounds resource consumption, it grants no permission, so
 //! there is nothing for `admin:quota` to dominate or be dominated by --
-//! `require_admin_grant` is the whole authorization story for this route.
+//! the route's `admin:quota` grant (its access-table entry) is the whole authorization story.
 //!
 //! `subject.user = "anonymous"` is not special-cased: it resolves through
 //! the exact same `"user"` table lookup as any other username (the
@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::registry;
 use serde::{Deserialize, Serialize};
@@ -36,10 +36,9 @@ use crate::quota::{self, BucketSubject, PutBucketOutcome, QuotaKind};
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:quota";
 
 fn no_body(status: StatusCode) -> AdminError {
     AdminError::from(status)
@@ -69,9 +68,7 @@ async fn resolve_subject(
 ) -> Result<BucketSubject, AdminError> {
     if let Some(username) = &wire.user {
         let id: Option<uuid::Uuid> =
-            sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(pool)
+            kubeclaw_store::rbac::user_id_by_username(pool, username)
                 .await
                 .map_err(|_| AdminError::internal())?;
         let id = id.ok_or_else(|| {
@@ -110,12 +107,9 @@ pub(crate) struct PutQuotaRequest {
 /// create-fills-to-capacity / update-clamps-to-capacity behaviour).
 pub async fn put_quota_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<PutQuotaRequest>,
 ) -> Result<(StatusCode, Json<QuotaBucketResponse>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
-
     if let Some(msg) = validation::quota_subject_error(
         body.subject.user.as_deref(),
         body.subject.channel_instance.as_deref(),
@@ -231,11 +225,9 @@ fn path_subject(subject_kind: &str, subject: String) -> Result<QuotaSubjectWire,
 /// `GET /admin/quota/:subject_kind/:subject/:kind`: one bucket. 400 for an unknown subject kind or quota kind, 404 when absent.
 pub async fn get_quota_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path((subject_kind, subject, kind)): Path<(String, String, String)>,
 ) -> Result<Json<QuotaBucketResponse>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let wire = path_subject(&subject_kind, subject)?;
     let kind = QuotaKind::parse(&kind).ok_or_else(|| {
         (
@@ -250,11 +242,9 @@ pub async fn get_quota_route(
 /// reasoning as `list_roles_route` -- a read carries no escalation risk.
 pub async fn list_quota_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<QuotaBucketResponse>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let buckets = quota::list_buckets(&state.pool)
         .await
@@ -288,11 +278,9 @@ struct DeleteQuota {
 /// this route's own behaviour.
 pub async fn delete_quota_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path((subject_kind, subject, kind)): Path<(String, String, String)>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let body = DeleteQuota {
         subject: path_subject(&subject_kind, subject)?,
         kind,

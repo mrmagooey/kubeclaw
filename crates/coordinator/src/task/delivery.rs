@@ -52,6 +52,9 @@ pub enum DeliveryOutcome {
     GaveUp,
     /// A group with no included member left (all cancelled, refused or left): no follow-up, no quota spend.
     Empty,
+    /// The task belongs to the system API channel: no adapter, no conversation turn, so it ends `undeliverable` (`api_run`) with no deny
+    /// audit row and no notice. Not logged (docs/specs/2026-12-02-v2-agent-run-api.md 10.4).
+    ApiRun,
 }
 
 /// `toolu_task_<32 lowercase hex of the task id>`.
@@ -487,10 +490,7 @@ async fn deliver_inner(deps: &Arc<TurnDeps>, now: DateTime<Utc>) -> anyhow::Resu
 
 pub(crate) async fn channel_exists(pool: &sqlx::PgPool, id: &str) -> anyhow::Result<bool> {
     Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
+        kubeclaw_store::registry::channel_instance_exists(pool, id).await?,
     )
 }
 
@@ -564,6 +564,28 @@ async fn send_notice(deps: &TurnDeps, row: &TaskRow) {
     }
 }
 
+/// Writes `agent_run.result_preview` of an API run from its task's result text with the framing header line dropped, unless the run
+/// already has a preview. The task's result went through the output rules when it was stored, so no second scan runs here.
+async fn store_api_run_preview(deps: &TurnDeps, row: &TaskRow) -> anyhow::Result<()> {
+    let Some(run) = kubeclaw_store::agent_run::get(&deps.pool, row.id.0).await? else {
+        return Ok(());
+    };
+    if run.task_id != Some(row.id.0) || !run.result_preview.is_empty() {
+        return Ok(());
+    }
+    let Some(raw) = task::api_result_text(&deps.pool, row.id.0).await? else {
+        return Ok(());
+    };
+    let text = crate::admin::agent_run_api::report_text(&raw);
+    if text.is_empty() {
+        return Ok(());
+    }
+    // The task's report went through the output rules when it was stored, so no second scan; the write itself is conditional on an
+    // empty preview in ONE statement.
+    super::store_result::set_preview_prefiltered_if_empty(&deps.pool, run.id, &text).await?;
+    Ok(())
+}
+
 async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::Result<Attempt> {
     // 0. The principal must still be active, BEFORE anything is sent to the channel (including the give-up notice:
     //    access was lost, so the channel learns nothing, spec D8). (`SqlPolicyEngine::authorize` also refuses a
@@ -571,6 +593,16 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
     //    `principal_disabled` reason.)
     if !task::principal_is_active(&deps.pool, row.principal).await? {
         return end_refused(deps, &row, "principal_disabled").await;
+    }
+    // 0b. An API run's result is read through the API, never delivered: no give-up notice, no deny row, no conversation checks.
+    if row.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
+        // The run's preview: the task's stored (already rule-filtered) report without its header line, for a run that ended without writing
+        // one (a completed background run keeps its report on the task). An error is logged and never blocks the end of the delivery.
+        if let Err(error) = store_api_run_preview(deps, &row).await {
+            tracing::warn!(?error, task = %row.id.0, "could not store the preview of an API run");
+        }
+        task::mark_undeliverable(&deps.pool, row.id, "api_run").await?;
+        return Ok(Attempt::Done(DeliveryOutcome::ApiRun));
     }
     // 1. Give up? (the 24 h / 50 attempt cap)
     let age = now - row.ended_at.unwrap_or(now);
@@ -669,6 +701,23 @@ async fn attempt(deps: &TurnDeps, row: TaskRow, now: DateTime<Utc>) -> anyhow::R
         drop(slot);
         return Ok(Attempt::Done(DeliveryOutcome::Deferred));
     }
+    // T11: the follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
+    if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
+        crate::turn::durable::insert_followup_row(
+            &deps.pool,
+            crate::turn::durable::running_row(
+                deps.background.instance_id(),
+                kubeclaw_store::turn::TurnKind::TaskResult,
+                id,
+                &row.channel_instance,
+                &row.conversation_ref,
+                row.principal.0,
+                conversation,
+                row.id.0.to_string(),
+            ),
+        )
+        .await;
+    }
     // 8. Run.
     Ok(Attempt::Run(Box::new(FollowUp {
         ctx: TurnContext {
@@ -721,6 +770,7 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
     })
     .catch_unwind()
     .await;
+    let failed_early = !matches!(ran, Ok(Ok(())));
     match ran {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!(task = %id.0, error = ?e, "a task follow-up turn failed"),
@@ -729,6 +779,11 @@ async fn run_followup(deps: Arc<TurnDeps>, f: FollowUp) {
             "PANIC in a task follow-up turn -- recovered; its conversation slot was released. \
              This is an operational emergency: investigate the root cause."
         ),
+    }
+    // A failure BEFORE the turn started (building the injection) leaves its row unfinished: end it (a no-op once the turn ended it).
+    // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
+    if failed_early && !deps.turn_control.is_shut_down() {
+        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     // The turn failed BEFORE the injection (principal disabled in the gap, a quota race, a build error): the
     // row is still pending. Back off, never a tight loop; an injected row is `delivered` and is left alone.
@@ -904,6 +959,23 @@ async fn attempt_group(deps: &TurnDeps, group: GroupRow, now: DateTime<Utc>) -> 
         drop(slot);
         return Ok(GroupAttempt::Done(DeliveryOutcome::Deferred));
     }
+    // T11: the group follow-up's durable row, `running` (the slot and the lease are held). Recovery only ever ends it `interrupted`.
+    if let Some(id) = crate::turn::durable::turn_uuid(&turn_id.0) {
+        crate::turn::durable::insert_followup_row(
+            &deps.pool,
+            crate::turn::durable::running_row(
+                deps.background.instance_id(),
+                kubeclaw_store::turn::TurnKind::TaskGroupResult,
+                id,
+                &group.channel_instance_id,
+                &group.conversation_ref,
+                principal.0,
+                group.conversation_id,
+                group.id.to_string(),
+            ),
+        )
+        .await;
+    }
     // 9. Run.
     let header = group_header(group.id, authorized.len(), group.size, &cancelled);
     Ok(GroupAttempt::Run(Box::new(GroupFollowUp {
@@ -945,6 +1017,7 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
     })
     .catch_unwind()
     .await;
+    let failed_early = !matches!(ran, Ok(Ok(())));
     match ran {
         Ok(Ok(())) => {}
         Ok(Err(e)) => tracing::error!(group = %gid, error = ?e, "a task group follow-up turn failed"),
@@ -953,6 +1026,11 @@ async fn run_group_followup(deps: Arc<TurnDeps>, f: GroupFollowUp) {
             "PANIC in a task group follow-up turn -- recovered; its conversation slot was released. \
              This is an operational emergency: investigate the root cause."
         ),
+    }
+    // A failure BEFORE the turn started (building the injections) leaves its row unfinished: end it (a no-op once the turn ended it).
+    // The shutdown flag (turn resume spec 11 item 3): while the process drains the row stays `running` for the next process to resume.
+    if failed_early && !deps.turn_control.is_shut_down() {
+        crate::turn::durable::end_row(&deps.pool, &turn_id, kubeclaw_store::turn::EndReason::Failed).await;
     }
     match task_group::get_group(&deps.pool, gid).await {
         Ok(Some(g)) if g.status == "open" => {
@@ -1177,6 +1255,7 @@ mod tests {
             progress_at: None,
             origin_tool: None,
             group_id: None,
+            result_pruned_at: None,
             username: None,
         }
     }

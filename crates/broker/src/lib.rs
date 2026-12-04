@@ -17,6 +17,7 @@ pub mod connect;
 pub mod dns_filter;
 pub mod dynamic;
 pub mod internal;
+pub mod metrics;
 pub mod position;
 pub mod proxy;
 pub mod public;
@@ -48,11 +49,11 @@ pub use service_policy::ServicePolicy;
 pub use token::{
     secret_admin_op_hash, within_token_budget, Claims, DelegationClaims, DelegationMode,
     GroupClaim, IdentityClaims, IdentityClaimsTooLarge, KeyRing, PrincipalClaims,
-    SecretAdminClaims, ServicePosition, SvcDescriptor, SvcSecret, VerifyingKeyRing,
-    BROKER_INTERNAL_AUDIENCE, GATEWAY_AUDIENCE, IDENTITY_CLAIMS_TOO_LARGE, LIFECYCLE_PURPOSE,
-    LIFECYCLE_SUBJECT, MAX_SVC_DESCRIPTORS, PROBE_PURPOSE, PROBE_SUBJECT, SERVICE_TOKEN_MAX_TTL,
-    TASK_EVENT_PURPOSE, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY, TYP_SECRET_ADMIN, TYP_TUNNEL,
-    USER_CREDENTIAL_TTL,
+    SecretAdminClaims, SecretAdminVerify, ServicePosition, SvcDescriptor, SvcSecret,
+    VerifyingKeyRing, BROKER_INTERNAL_AUDIENCE, GATEWAY_AUDIENCE, IDENTITY_CLAIMS_TOO_LARGE,
+    LIFECYCLE_PURPOSE, LIFECYCLE_SUBJECT, MAX_SVC_DESCRIPTORS, PROBE_PURPOSE, PROBE_SUBJECT,
+    SERVICE_TOKEN_MAX_TTL, TASK_EVENT_PURPOSE, TYP_BROKER, TYP_DELEGATION, TYP_IDENTITY,
+    TYP_SECRET_ADMIN, TYP_TUNNEL, USER_CREDENTIAL_TTL,
 };
 pub use websocket::production_client_config;
 

@@ -51,11 +51,11 @@ pub struct CoordinatorConfig {
     pub keyring_path: PathBuf,
     /// The broker's own base URL, scoped to the `anthropic` catalog
     /// entry (e.g. `http://broker.<ns>.svc:8443/anthropic`) -- NOT the
-    /// bare broker origin. `AnthropicProvider` hardcodes the
-    /// `/anthropic/v1/messages` suffix that matches its own
-    /// `ANTHROPIC_CREDENTIAL` constant, so callers of `AnthropicProvider::
-    /// new` must strip this field's trailing `/anthropic` before handing
-    /// it over -- see `kubeclaw-coordinator`'s `main.rs`, which is the one
+    /// bare broker origin. Its bare origin (this value without the trailing
+    /// `/anthropic`) is the base of EVERY LLM provider: each one appends
+    /// `/<catalog entry><path>` (`KUBECLAW_LLM_PROVIDERS`, `llm::routing_config`),
+    /// so callers must strip the trailing `/anthropic` before handing it
+    /// over -- see `kubeclaw-coordinator`'s `main.rs`, which is the one
     /// place that seam is bridged.
     pub broker_anthropic_base_url: String,
     /// `KUBECLAW_BROKER_PROXY_URL` (docs/specs/2026-10-25-v2-https-proxy.md H12): the broker's proxy listener. `None` = tool Jobs get no `HTTPS_PROXY`.
@@ -119,6 +119,9 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_PARKED_APPROVAL_NOTICES` (`true|false`, default `true`, docs/specs/2026-11-25-v2-parked-approval-notices.md A6): whether a
     /// parked background approval is announced in the run's conversation (with a code for `/deny`). `false` = no notices and no codes.
     pub parked_approval_notices: bool,
+    /// `KUBECLAW_SELF_ERASE` (`true|false`, default `false`, docs/specs/2026-12-01-v2-data-governance.md 10): enables `/forget-me`, the channel command
+    /// with which a user erases their own account data.
+    pub self_erase: bool,
     /// `KUBECLAW_APPROVAL_NOTICE_ARGUMENTS` (`true|false`, default `false`, A3): whether the notice shows the canonical arguments and
     /// accepts `/approve CODE`.
     pub approval_notice_arguments: bool,
@@ -149,6 +152,9 @@ pub struct CoordinatorConfig {
     pub approval_ui_url: Option<String>,
     /// `KUBECLAW_AGENT_MAX_PER_TURN` (default 8, `1..=32`, docs/specs/2026-11-21-v2-subagents.md Q12): `run_agent` plus `start_agent` starts per turn.
     pub agent_max_per_turn: u32,
+    /// `KUBECLAW_DB_MAX_CONNECTIONS` (default 10, `2..=100`): the main Postgres pool's size. The readiness checker holds one more
+    /// connection outside this limit.
+    pub db_max_connections: u32,
     /// `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS` (default 3600, `30..=86400`): the clamp of a background run's `deadline_seconds`.
     pub agent_max_deadline_seconds: u64,
     /// `KUBECLAW_AGENT_MAX_BACKGROUND` (default 50, `1..=1000`): pending plus running background runs, all principals.
@@ -158,9 +164,16 @@ pub struct CoordinatorConfig {
     pub agent_max_chain_depth: u32,
     /// `KUBECLAW_AGENT_MAX_RUN_DEPTH` (default 1, `0..=1`, docs/specs/2026-11-24-v2-nested-agent-runs.md N2): how deep runs may nest; `0` turns nesting off.
     pub agent_max_run_depth: u32,
+    /// `KUBECLAW_AGENT_RUN_API` (default false, docs/specs/2026-12-02-v2-agent-run-api.md section 5): the external agent-run API on the admin
+    /// listener; also the startup ensure of the `kubeclaw-api` channel instance.
+    pub agent_run_api: bool,
+    /// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` (default 5, `1..=20`): non-terminal API runs per user.
+    pub agent_run_api_max_per_principal: u32,
     /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (default empty, D5): per-model context windows, `model=tokens` comma list. A model without an entry
     /// uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`. Check with `validate_model_windows` once `KUBECLAW_MAX_OUTPUT_TOKENS` is known.
     pub model_windows: std::collections::HashMap<String, u32>,
+    /// `KUBECLAW_LLM_PROVIDERS` and `KUBECLAW_MODEL_ROUTES` (docs/specs/2026-12-02-v2-multi-llm.md section 4): the model providers and which model each answers.
+    pub llm: crate::llm::routing_config::LlmRouting,
     /// The `iss` value `OidcVerifier` requires an ID token to carry
     /// (spec §2). `None` when this deployment has no OIDC IdP configured --
     /// unlike the vars above, OIDC is not a precondition for the
@@ -172,6 +185,56 @@ pub struct CoordinatorConfig {
     /// `KUBECLAW_HOOK_NOTICE_TICK_SECS` (test-only; default 10, `1..=60`): how often the hook-notice worker sweeps
     /// (`crate::hook_notice::TICK`). The e2e overlay shortens it so tests do not wait out a 10 s tick.
     pub hook_notice_tick_secs: u64,
+    /// `KUBECLAW_RETENTION_AUDIT_DAYS` (default 0 = keep forever; else `7..=3650`): `authz_audit` rows older than this are deleted
+    /// by the retention loop (docs/specs/2026-11-29-v2-retention.md T2).
+    pub retention_audit_days: u32,
+    /// `KUBECLAW_RETENTION_OUTBOX_DAYS` (default 30; 0 = keep forever; else `1..=3650`): finished rows of the lifecycle and task-event
+    /// outboxes older than this are deleted (T3).
+    pub retention_outbox_days: u32,
+    /// `KUBECLAW_RETENTION_TASK_RESULT_DAYS` (default 0 = keep forever; else `1..=3650`): the `result_content` of undeliverable and
+    /// refused tasks ended longer ago than this is cleared (T4).
+    pub retention_task_result_days: u32,
+    /// `KUBECLAW_RETENTION_AGENT_RUN_DAYS` (default 0 = keep forever; else `1..=3650`): terminal agent runs ended longer ago than this
+    /// are deleted (T5).
+    pub retention_agent_run_days: u32,
+    /// `KUBECLAW_RETENTION_TURN_DAYS` (default 30; 0 = keep forever; else `1..=3650`): ended `turn` rows older than this are deleted
+    /// (docs/specs/2026-11-30-v2-durable-turns.md T12).
+    pub retention_turn_days: u32,
+    /// `KUBECLAW_RETENTION_USAGE_DAYS` (default 90; 0 = keep forever; else `1..=3650`): `llm_usage` ledger rows older than this are deleted
+    /// (docs/specs/2026-12-01-v2-usage-budgets.md D23').
+    pub retention_usage_days: u32,
+    /// `KUBECLAW_RETENTION_USAGE_DAILY_DAYS` (default 400; 0 = keep forever; else `32..=3650`, so a whole month's budget is never cut):
+    /// `llm_usage_daily` rollup rows older than this are deleted.
+    pub retention_usage_daily_days: u32,
+    /// `KUBECLAW_RETENTION_CONVERSATION_DAYS` (default 0 = keep; else `1..=3650`): the deployment default idle age after which a
+    /// conversation is erased as a whole; a channel instance's `conversation_retention_days` overrides it
+    /// (docs/specs/2026-12-01-v2-data-governance.md D4).
+    pub retention_conversation_days: u32,
+    /// `KUBECLAW_MODEL_PRICES` (unset or empty = no prices): USD per million tokens by model id, parsed strictly
+    /// (`crate::usage::ModelPrices::parse`). A model without a price is recorded with a NULL cost.
+    pub model_prices: crate::usage::ModelPrices,
+    /// `KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS` (default 900; `0..=86400`; `0` = never resume): a queued inbound turn row found after a
+    /// coordinator restart is resumed only when it was admitted within this many seconds, else it ends `expired`
+    /// (docs/specs/2026-11-30-v2-durable-turns.md T6).
+    pub turn_recovery_max_age_secs: u64,
+    /// `KUBECLAW_TURN_MAX_RESUMES` (default 3; `0..=10`; `0` = today's behaviour: every `running` row found at startup ends
+    /// `interrupted`): how many times one turn is continued from its durable transcript after a coordinator restart
+    /// (docs/specs/2026-12-01-v2-turn-resume.md R16).
+    pub turn_max_resumes: u32,
+    /// `KUBECLAW_TURN_RESUME_MAX_AGE_SECS` (default 3600; `60..=86400`): a `running` row whose `lease_until` is older than this at
+    /// startup is not resumed (`interrupted`).
+    pub turn_resume_max_age_secs: u64,
+    /// Test hook (no environment variable; default `true`): the startup recovery claims EVERY unfinished row of another owner whatever
+    /// its lease (spec 7). Tests that run two `Wiring`s on one database set it `false`, so `serve` keeps the lapsed-only claim.
+    #[doc(hidden)]
+    pub startup_claim_all: bool,
+    /// Test hook (no environment variable; default `true`): `open_database` takes the Postgres singleton lock before migrating and
+    /// `serve` runs the `singleton_lock` loop (docs/specs/2026-12-02-v2-runtime-safety.md section 1). Production always has it on.
+    #[doc(hidden)]
+    pub singleton_lock: bool,
+    /// `KUBECLAW_RETENTION_TICK_SECS` (`1..=3600`): both the initial delay and the period of the retention loop. `None` (unset):
+    /// 300 s initial delay, 3600 s period. A short period only makes passes more frequent; the batch limits are unchanged.
+    pub retention_tick_secs: Option<u64>,
     /// `KUBECLAW_TASK_EVENT_TICK_SECS` (test-only; default 5, `1..=60`): how often the `kubeclaw.on_task_complete` worker sweeps
     /// `task_event_outbox` (`crate::task::events::TASK_EVENT_TICK`).
     pub task_event_tick_secs: u64,
@@ -279,11 +342,15 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("approval_max_args_bytes", &self.approval_max_args_bytes)
             .field("turn_tool_concurrency", &self.turn_tool_concurrency)
             .field("agent_max_per_turn", &self.agent_max_per_turn)
+            .field("db_max_connections", &self.db_max_connections)
             .field("agent_max_deadline_seconds", &self.agent_max_deadline_seconds)
             .field("agent_max_background", &self.agent_max_background)
             .field("agent_max_chain_depth", &self.agent_max_chain_depth)
             .field("agent_max_run_depth", &self.agent_max_run_depth)
+            .field("agent_run_api", &self.agent_run_api)
+            .field("agent_run_api_max_per_principal", &self.agent_run_api_max_per_principal)
             .field("model_windows", &self.model_windows)
+            .field("llm", &self.llm)
             .field("tool_rationale", &self.tool_rationale)
             .field("activity", &self.activity)
             .field("activity_retention", &self.activity_retention)
@@ -291,6 +358,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("tool_output_max_bytes", &self.tool_output_max_bytes)
             .field("tool_output_scan_budget", &self.tool_output_scan_budget)
             .field("parked_approval_notices", &self.parked_approval_notices)
+            .field("self_erase", &self.self_erase)
             .field("approval_notice_arguments", &self.approval_notice_arguments)
             .field("sandbox_exec", &self.sandbox_exec)
             .field("sandbox_warm", &self.sandbox_warm)
@@ -306,6 +374,21 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("oidc_issuer", &self.oidc_issuer)
             .field("oidc_clock_skew_secs", &self.oidc_clock_skew_secs)
             .field("hook_notice_tick_secs", &self.hook_notice_tick_secs)
+            .field("retention_audit_days", &self.retention_audit_days)
+            .field("retention_outbox_days", &self.retention_outbox_days)
+            .field("retention_task_result_days", &self.retention_task_result_days)
+            .field("retention_agent_run_days", &self.retention_agent_run_days)
+            .field("retention_turn_days", &self.retention_turn_days)
+            .field("retention_usage_days", &self.retention_usage_days)
+            .field("retention_usage_daily_days", &self.retention_usage_daily_days)
+            .field("retention_conversation_days", &self.retention_conversation_days)
+            .field("model_prices", &self.model_prices)
+            .field("turn_recovery_max_age_secs", &self.turn_recovery_max_age_secs)
+            .field("turn_max_resumes", &self.turn_max_resumes)
+            .field("turn_resume_max_age_secs", &self.turn_resume_max_age_secs)
+            .field("startup_claim_all", &self.startup_claim_all)
+            .field("singleton_lock", &self.singleton_lock)
+            .field("retention_tick_secs", &self.retention_tick_secs)
             .field("task_event_tick_secs", &self.task_event_tick_secs)
             .field("capability_probe_interval_secs", &self.capability_probe_interval_secs)
             .field("oidc_audience", &self.oidc_audience)
@@ -453,54 +536,83 @@ impl CoordinatorConfig {
         Ok(config)
     }
 
+    /// The models an agent profile's `model` may name besides the coordinator model: `KUBECLAW_GATEWAY_ALLOWED_MODELS` followed by every
+    /// routed model (`KUBECLAW_MODEL_ROUTES`), fallback primary and fallback target (`KUBECLAW_MODEL_FALLBACKS`) not already listed. One list feeds the admin PUT check, run admission and the tool offer.
+    pub fn profile_allowed_models(&self) -> Vec<String> {
+        let mut out = self.gateway.allowed_models.clone();
+        out.extend(self.llm.models().into_iter().filter(|m| !self.gateway.allowed_models.contains(m)));
+        out
+    }
+
+    /// Every catalog entry id the coordinator itself spends a credential of: `anthropic` first, the LLM provider entries, then the gateway
+    /// chat and embeddings upstreams; deduplicated. The admin registration warning ("bypasses accounting") reads it.
+    pub fn llm_credential_ids(&self) -> Vec<String> {
+        let gateway = self.gateway.embeddings.iter().chain(self.gateway.chat.iter()).map(|u| u.upstream.clone());
+        let mut out: Vec<String> = Vec::new();
+        for id in self.llm.entry_ids().into_iter().chain(gateway) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// The process environment as the config source.
     pub fn from_env() -> anyhow::Result<Self> {
-        let grpc_bind = std::env::var("KUBECLAW_GRPC_BIND")
+        Self::from_lookup(&|k| std::env::var_os(k))
+    }
+
+    /// Builds the config from `lookup` (a variable name to its raw value). Nothing in here reads the process environment: `from_env`
+    /// passes `std::env::var_os`, tests pass a map. A string setting whose value is not UTF-8 reads as unset, as `std::env::var(..).ok()` did.
+    pub fn from_lookup(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<Self> {
+        let var = |k: &str| -> Result<String, ()> { lookup(k).and_then(|v| v.into_string().ok()).ok_or(()) };
+        let grpc_bind = var("KUBECLAW_GRPC_BIND")
             .unwrap_or_else(|_| "0.0.0.0:9000".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_GRPC_BIND must be a socket address: {e}"))?;
-        let database_url = std::env::var("KUBECLAW_DATABASE_URL")
+        let database_url = var("KUBECLAW_DATABASE_URL")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_DATABASE_URL must be set"))?;
-        let blob_bind = std::env::var("KUBECLAW_BLOB_BIND")
+        let blob_bind = var("KUBECLAW_BLOB_BIND")
             .unwrap_or_else(|_| "0.0.0.0:9001".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_BLOB_BIND must be a socket address: {e}"))?;
-        let admin_bind = std::env::var("KUBECLAW_ADMIN_BIND")
+        let admin_bind = var("KUBECLAW_ADMIN_BIND")
             .unwrap_or_else(|_| "0.0.0.0:9002".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_ADMIN_BIND must be a socket address: {e}"))?;
-        let gateway_bind = std::env::var("KUBECLAW_GATEWAY_BIND")
+        let gateway_bind = var("KUBECLAW_GATEWAY_BIND")
             .unwrap_or_else(|_| "0.0.0.0:9003".to_string())
             .parse()
             .map_err(|e| anyhow::anyhow!("KUBECLAW_GATEWAY_BIND must be a socket address: {e}"))?;
-        let metrics_bind = match std::env::var("KUBECLAW_METRICS_BIND") {
+        let metrics_bind = match var("KUBECLAW_METRICS_BIND") {
             Ok(v) if !v.is_empty() => Some(
                 v.parse()
                     .map_err(|e| anyhow::anyhow!("KUBECLAW_METRICS_BIND must be a socket address: {e}"))?,
             ),
             _ => None,
         };
-        let gateway = crate::gateway::GatewayConfig::from_env()?;
+        let gateway = crate::gateway::GatewayConfig::from_lookup(|k| var(k).ok())?;
         let job_runner =
-            JobRunnerKind::parse(std::env::var("KUBECLAW_JOB_RUNNER").ok().as_deref())?;
+            JobRunnerKind::parse(var("KUBECLAW_JOB_RUNNER").ok().as_deref())?;
         // These three only matter to `K8sJobRunner`; with no job runner they are optional.
-        let k8s_var = |name: &str| match std::env::var(name) {
+        let k8s_var = |name: &str| match var(name) {
             Ok(v) => Ok(v),
             Err(_) if job_runner == JobRunnerKind::None => Ok(String::new()),
             Err(_) => Err(anyhow::anyhow!("{name} must be set")),
         };
         let namespace = k8s_var("KUBECLAW_NAMESPACE")?;
-        let catalog_path = std::env::var("KUBECLAW_CATALOG_PATH")
+        let catalog_path = var("KUBECLAW_CATALOG_PATH")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_CATALOG_PATH must be set"))?
             .into();
-        let keyring_path = std::env::var("KUBECLAW_KEYRING_PATH")
+        let keyring_path = var("KUBECLAW_KEYRING_PATH")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_KEYRING_PATH must be set"))?
             .into();
-        let broker_anthropic_base_url = std::env::var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
+        let broker_anthropic_base_url = var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL")
             .map_err(|_| anyhow::anyhow!("KUBECLAW_BROKER_ANTHROPIC_BASE_URL must be set"))?;
         let broker_anthropic_base_url = normalize_anthropic_base_url(&broker_anthropic_base_url)?;
-        let broker_proxy_url = parse_broker_proxy_url(std::env::var_os("KUBECLAW_BROKER_PROXY_URL").as_deref())?;
+        let broker_proxy_url = parse_broker_proxy_url(lookup("KUBECLAW_BROKER_PROXY_URL").as_deref())?;
         let egress_profiles_path =
-            parse_egress_profiles_path(std::env::var_os("KUBECLAW_EGRESS_PROFILES_PATH").as_deref())?;
+            parse_egress_profiles_path(lookup("KUBECLAW_EGRESS_PROFILES_PATH").as_deref())?;
         let egress_profiles = std::sync::Arc::new(match &egress_profiles_path {
             Some(path) => crate::egress::EgressProfiles::load(path)?,
             None => crate::egress::EgressProfiles::default(),
@@ -510,19 +622,31 @@ impl CoordinatorConfig {
         // Optional as a group, matching `Credentials::Oidc` being an
         // optional credential type: a deployment with no OIDC IdP simply
         // never wires an `OidcVerifier`, and must still start.
-        let oidc_issuer = std::env::var("KUBECLAW_OIDC_ISSUER").ok();
-        let oidc_clock_skew_secs =
-            parse_oidc_clock_skew(std::env::var_os("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
+        let oidc_issuer = var("KUBECLAW_OIDC_ISSUER").ok();
+        let oidc_clock_skew_secs = parse_oidc_clock_skew(lookup("KUBECLAW_OIDC_CLOCK_SKEW_SECS").as_deref())?;
         let hook_notice_tick_secs =
-            parse_hook_notice_tick(std::env::var_os("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
+            parse_hook_notice_tick(lookup("KUBECLAW_HOOK_NOTICE_TICK_SECS").as_deref())?;
+        let retention_audit_days = parse_retention_days("KUBECLAW_RETENTION_AUDIT_DAYS", lookup("KUBECLAW_RETENTION_AUDIT_DAYS").as_deref(), 0, 7, 3650)?;
+        let retention_outbox_days = parse_retention_days("KUBECLAW_RETENTION_OUTBOX_DAYS", lookup("KUBECLAW_RETENTION_OUTBOX_DAYS").as_deref(), 30, 1, 3650)?;
+        let retention_task_result_days = parse_retention_days("KUBECLAW_RETENTION_TASK_RESULT_DAYS", lookup("KUBECLAW_RETENTION_TASK_RESULT_DAYS").as_deref(), 0, 1, 3650)?;
+        let retention_agent_run_days = parse_retention_days("KUBECLAW_RETENTION_AGENT_RUN_DAYS", lookup("KUBECLAW_RETENTION_AGENT_RUN_DAYS").as_deref(), 0, 1, 3650)?;
+        let retention_turn_days = parse_retention_days("KUBECLAW_RETENTION_TURN_DAYS", lookup("KUBECLAW_RETENTION_TURN_DAYS").as_deref(), 30, 1, 3650)?;
+        let retention_usage_days = parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", lookup("KUBECLAW_RETENTION_USAGE_DAYS").as_deref(), 90, 1, 3650)?;
+        let retention_usage_daily_days = parse_retention_usage_daily_days(lookup("KUBECLAW_RETENTION_USAGE_DAILY_DAYS").as_deref())?;
+        let retention_conversation_days = parse_retention_days("KUBECLAW_RETENTION_CONVERSATION_DAYS", lookup("KUBECLAW_RETENTION_CONVERSATION_DAYS").as_deref(), 0, 1, 3650)?;
+        let model_prices = parse_model_prices(lookup("KUBECLAW_MODEL_PRICES").as_deref())?;
+        let turn_recovery_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", lookup("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS").as_deref(), 900, 0, 86400)?;
+        let turn_max_resumes = parse_bounded_seconds("KUBECLAW_TURN_MAX_RESUMES", lookup("KUBECLAW_TURN_MAX_RESUMES").as_deref(), 3, 0, 10)? as u32;
+        let turn_resume_max_age_secs = parse_bounded_seconds("KUBECLAW_TURN_RESUME_MAX_AGE_SECS", lookup("KUBECLAW_TURN_RESUME_MAX_AGE_SECS").as_deref(), 3600, 60, 86400)?;
+        let retention_tick_secs = parse_retention_tick(lookup("KUBECLAW_RETENTION_TICK_SECS").as_deref())?;
         let task_event_tick_secs =
-            parse_task_event_tick(std::env::var_os("KUBECLAW_TASK_EVENT_TICK_SECS").as_deref())?;
+            parse_task_event_tick(lookup("KUBECLAW_TASK_EVENT_TICK_SECS").as_deref())?;
         let capability_probe_interval_secs =
-            parse_capability_probe_interval(std::env::var_os("KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS").as_deref())?;
-        let oidc_audience = std::env::var("KUBECLAW_OIDC_AUDIENCE").ok();
-        let broker_oidc_jwks_url = std::env::var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
+            parse_capability_probe_interval(lookup("KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS").as_deref())?;
+        let oidc_audience = var("KUBECLAW_OIDC_AUDIENCE").ok();
+        let broker_oidc_jwks_url = var("KUBECLAW_BROKER_OIDC_JWKS_URL").ok();
         let admin_oidc = AdminOidcConfig::from_lookup(
-            |k| std::env::var(k).ok(),
+            |k| var(k).ok(),
             oidc_issuer.as_deref(),
             oidc_audience.as_deref(),
             broker_oidc_jwks_url.as_deref(),
@@ -530,77 +654,82 @@ impl CoordinatorConfig {
         // Optional on its own, not grouped with anything: a deployment with
         // no Matrix channel configured simply never wires a
         // `MatrixVerifier`, and must still start.
-        let broker_matrix_verify_url = std::env::var("KUBECLAW_BROKER_MATRIX_VERIFY_URL").ok();
+        let broker_matrix_verify_url = var("KUBECLAW_BROKER_MATRIX_VERIFY_URL").ok();
         // Optional on its own, matching `broker_matrix_verify_url`: a
         // deployment with no `signed_webhook` channel configured simply
         // never wires a `SignedWebhookVerifier`, and must still start.
-        let broker_verify_base_url = std::env::var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
-        let turn_max = parse_turn_max(std::env::var_os("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
-        let approval_timeout = parse_approval_timeout(std::env::var_os("KUBECLAW_APPROVAL_TIMEOUT_SECONDS").as_deref())?;
-        let agent_run_approval = parse_agent_run_approval(std::env::var_os("KUBECLAW_AGENT_RUN_APPROVAL_SECONDS").as_deref())?;
-        let approval_max_args_bytes = parse_approval_max_args_bytes(std::env::var_os("KUBECLAW_APPROVAL_MAX_ARGS_BYTES").as_deref())?;
+        let broker_verify_base_url = var("KUBECLAW_BROKER_VERIFY_BASE_URL").ok();
+        let turn_max = parse_turn_max(lookup("KUBECLAW_TURN_MAX_SECONDS").as_deref())?;
+        let approval_timeout = parse_approval_timeout(lookup("KUBECLAW_APPROVAL_TIMEOUT_SECONDS").as_deref())?;
+        let agent_run_approval = parse_agent_run_approval(lookup("KUBECLAW_AGENT_RUN_APPROVAL_SECONDS").as_deref())?;
+        let approval_max_args_bytes = parse_approval_max_args_bytes(lookup("KUBECLAW_APPROVAL_MAX_ARGS_BYTES").as_deref())?;
         let turn_tool_concurrency =
-            parse_turn_tool_concurrency(std::env::var_os("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
-        let tool_rationale = parse_tool_rationale(std::env::var_os("KUBECLAW_TOOL_RATIONALE").as_deref())?;
-        let activity = parse_activity(std::env::var_os("KUBECLAW_ACTIVITY").as_deref())?;
-        let activity_retention = parse_activity_retention(std::env::var_os("KUBECLAW_ACTIVITY_RETENTION_SECS").as_deref())?;
-        let roster_max_age = parse_roster_max_age(std::env::var_os("KUBECLAW_ROSTER_MAX_AGE_SECS").as_deref())?;
-        let tool_output_max_bytes = parse_tool_output_max_bytes(std::env::var_os("KUBECLAW_TOOL_OUTPUT_MAX_BYTES").as_deref())?;
+            parse_turn_tool_concurrency(lookup("KUBECLAW_TURN_TOOL_CONCURRENCY").as_deref())?;
+        let tool_rationale = parse_tool_rationale(lookup("KUBECLAW_TOOL_RATIONALE").as_deref())?;
+        let activity = parse_activity(lookup("KUBECLAW_ACTIVITY").as_deref())?;
+        let activity_retention = parse_activity_retention(lookup("KUBECLAW_ACTIVITY_RETENTION_SECS").as_deref())?;
+        let roster_max_age = parse_roster_max_age(lookup("KUBECLAW_ROSTER_MAX_AGE_SECS").as_deref())?;
+        let tool_output_max_bytes = parse_tool_output_max_bytes(lookup("KUBECLAW_TOOL_OUTPUT_MAX_BYTES").as_deref())?;
         let tool_output_scan_budget =
-            parse_tool_output_scan_budget(std::env::var_os("KUBECLAW_TOOL_OUTPUT_SCAN_BUDGET_MS").as_deref())?;
+            parse_tool_output_scan_budget(lookup("KUBECLAW_TOOL_OUTPUT_SCAN_BUDGET_MS").as_deref())?;
+        let self_erase = parse_true_false("KUBECLAW_SELF_ERASE", lookup("KUBECLAW_SELF_ERASE").as_deref(), false)?;
         let parked_approval_notices =
-            parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", std::env::var_os("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
+            parse_true_false("KUBECLAW_PARKED_APPROVAL_NOTICES", lookup("KUBECLAW_PARKED_APPROVAL_NOTICES").as_deref(), true)?;
         let approval_notice_arguments =
-            parse_true_false("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", std::env::var_os("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS").as_deref(), false)?;
-        let sandbox_exec = parse_true_false("KUBECLAW_SANDBOX_EXEC", std::env::var_os("KUBECLAW_SANDBOX_EXEC").as_deref(), false)?;
-        let sandbox_warm = parse_true_false("KUBECLAW_SANDBOX_WARM", std::env::var_os("KUBECLAW_SANDBOX_WARM").as_deref(), false)?;
+            parse_true_false("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", lookup("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS").as_deref(), false)?;
+        let sandbox_exec = parse_true_false("KUBECLAW_SANDBOX_EXEC", lookup("KUBECLAW_SANDBOX_EXEC").as_deref(), false)?;
+        let sandbox_warm = parse_true_false("KUBECLAW_SANDBOX_WARM", lookup("KUBECLAW_SANDBOX_WARM").as_deref(), false)?;
         let sandbox_warm_max_seconds = parse_bounded_seconds(
             "KUBECLAW_SANDBOX_WARM_MAX_SECONDS",
-            std::env::var_os("KUBECLAW_SANDBOX_WARM_MAX_SECONDS").as_deref(),
+            lookup("KUBECLAW_SANDBOX_WARM_MAX_SECONDS").as_deref(),
             DEFAULT_SANDBOX_WARM_MAX_SECONDS,
             300,
             14_400,
         )?;
         let sandbox_warm_per_principal = parse_bounded_seconds(
             "KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL",
-            std::env::var_os("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL").as_deref(),
+            lookup("KUBECLAW_SANDBOX_WARM_PER_PRINCIPAL").as_deref(),
             2,
             1,
             10,
         )? as u32;
         let sandbox_warm_total =
-            parse_bounded_seconds("KUBECLAW_SANDBOX_WARM_TOTAL", std::env::var_os("KUBECLAW_SANDBOX_WARM_TOTAL").as_deref(), 50, 1, 500)? as u32;
-        let volumes = parse_true_false("KUBECLAW_VOLUMES", std::env::var_os("KUBECLAW_VOLUMES").as_deref(), false)?;
+            parse_bounded_seconds("KUBECLAW_SANDBOX_WARM_TOTAL", lookup("KUBECLAW_SANDBOX_WARM_TOTAL").as_deref(), 50, 1, 500)? as u32;
+        let volumes = parse_true_false("KUBECLAW_VOLUMES", lookup("KUBECLAW_VOLUMES").as_deref(), false)?;
         let volume_max_mib = parse_bounded_seconds(
             "KUBECLAW_VOLUME_MAX_MIB",
-            std::env::var_os("KUBECLAW_VOLUME_MAX_MIB").as_deref(),
+            lookup("KUBECLAW_VOLUME_MAX_MIB").as_deref(),
             DEFAULT_VOLUME_MAX_MIB,
             64,
             1_048_576,
         )?;
         let volume_per_principal =
-            parse_bounded_seconds("KUBECLAW_VOLUME_PER_PRINCIPAL", std::env::var_os("KUBECLAW_VOLUME_PER_PRINCIPAL").as_deref(), 10, 1, 100)? as u32;
+            parse_bounded_seconds("KUBECLAW_VOLUME_PER_PRINCIPAL", lookup("KUBECLAW_VOLUME_PER_PRINCIPAL").as_deref(), 10, 1, 100)? as u32;
         let volume_principal_max_mib = parse_bounded_seconds(
             "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
-            std::env::var_os("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB").as_deref(),
+            lookup("KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB").as_deref(),
             20_480,
             64,
             1_048_576,
         )?;
         let volume_total =
-            parse_bounded_seconds("KUBECLAW_VOLUME_TOTAL", std::env::var_os("KUBECLAW_VOLUME_TOTAL").as_deref(), 500, 1, 10_000)? as u32;
-        let approval_ui_url = parse_approval_ui_url(std::env::var_os("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
-        let agent_max_per_turn = parse_agent_max_per_turn(std::env::var_os("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
+            parse_bounded_seconds("KUBECLAW_VOLUME_TOTAL", lookup("KUBECLAW_VOLUME_TOTAL").as_deref(), 500, 1, 10_000)? as u32;
+        let approval_ui_url = parse_approval_ui_url(lookup("KUBECLAW_APPROVAL_UI_URL").as_deref())?;
+        let db_max_connections = parse_db_max_connections(lookup("KUBECLAW_DB_MAX_CONNECTIONS").as_deref())?;
+        let agent_max_per_turn = parse_agent_max_per_turn(lookup("KUBECLAW_AGENT_MAX_PER_TURN").as_deref())?;
         let agent_max_deadline_seconds =
-            parse_agent_max_deadline_seconds(std::env::var_os("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
-        let agent_max_background = parse_agent_max_background(std::env::var_os("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?;
-        let agent_max_chain_depth = parse_agent_max_chain_depth(std::env::var_os("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
-        let agent_max_run_depth = parse_agent_max_run_depth(std::env::var_os("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?;
-        let model_windows = parse_model_windows(std::env::var_os("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
-        let background = BackgroundConfig::from_lookup(|k| std::env::var_os(k))?;
-        let listener_tls = ListenerTlsFiles::from_lookup(|k| std::env::var(k).ok())?;
+            parse_agent_max_deadline_seconds(lookup("KUBECLAW_AGENT_MAX_DEADLINE_SECONDS").as_deref())?;
+        let agent_max_background = parse_agent_max_background(lookup("KUBECLAW_AGENT_MAX_BACKGROUND").as_deref())?;
+        let agent_max_chain_depth = parse_agent_max_chain_depth(lookup("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
+        let agent_max_run_depth = parse_agent_max_run_depth(lookup("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?;
+        let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", lookup("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
+        let agent_run_api_max_per_principal =
+            parse_agent_run_api_max_per_principal(lookup("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL").as_deref())?;
+        let model_windows = parse_model_windows(lookup("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
+        let background = BackgroundConfig::from_lookup(|k| lookup(k))?;
+        let listener_tls = ListenerTlsFiles::from_lookup(|k| var(k).ok())?;
         let channel_token_max_ttl_secs = parse_channel_token_max_ttl(
-            std::env::var_os("KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS").as_deref(),
+            lookup("KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS").as_deref(),
         )?;
         Ok(CoordinatorConfig {
             grpc_bind,
@@ -632,6 +761,7 @@ impl CoordinatorConfig {
             tool_output_max_bytes,
             tool_output_scan_budget,
             parked_approval_notices,
+            self_erase,
             approval_notice_arguments,
             sandbox_exec,
             sandbox_warm,
@@ -645,14 +775,33 @@ impl CoordinatorConfig {
             volume_total,
             approval_ui_url,
             agent_max_per_turn,
+            db_max_connections,
             agent_max_deadline_seconds,
             agent_max_background,
             agent_max_chain_depth,
             agent_max_run_depth,
+            agent_run_api,
+            agent_run_api_max_per_principal,
             model_windows,
+            llm: crate::llm::routing_config::LlmRouting::from_lookup(lookup)?,
             oidc_issuer,
             oidc_clock_skew_secs,
             hook_notice_tick_secs,
+            retention_audit_days,
+            retention_outbox_days,
+            retention_task_result_days,
+            retention_agent_run_days,
+            retention_turn_days,
+            retention_usage_days,
+            retention_usage_daily_days,
+            retention_conversation_days,
+            model_prices,
+            turn_recovery_max_age_secs,
+            turn_max_resumes,
+            turn_resume_max_age_secs,
+            startup_claim_all: true,
+            singleton_lock: true,
+            retention_tick_secs,
             task_event_tick_secs,
             capability_probe_interval_secs,
             oidc_audience,
@@ -931,6 +1080,59 @@ pub fn parse_bounded_seconds(
     Ok(n)
 }
 
+/// Parses one `KUBECLAW_RETENTION_*_DAYS` variable: unset or empty = `default`; `0` = keep forever; otherwise ASCII digits within
+/// `min..=max`. Anything else is a startup error naming the variable.
+pub fn parse_retention_days(var: &str, raw: Option<&std::ffi::OsStr>, default: u32, min: u32, max: u32) -> anyhow::Result<u32> {
+    let Some(raw) = raw else { return Ok(default) };
+    let bad = || anyhow::anyhow!("{var} must be 0 (keep forever) or an integer between {min} and {max}, got {raw:?}");
+    let s = raw.to_str().ok_or_else(bad)?;
+    if s.is_empty() {
+        return Ok(default);
+    }
+    if !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(bad());
+    }
+    let n: u32 = s.parse().map_err(|_| bad())?;
+    if n != 0 && !(min..=max).contains(&n) {
+        return Err(bad());
+    }
+    Ok(n)
+}
+
+/// Minimum `KUBECLAW_RETENTION_USAGE_DAILY_DAYS`: the longest month, so a month's budget is never cut.
+pub const MIN_RETENTION_USAGE_DAILY_DAYS: u32 = 32;
+
+/// Parses `KUBECLAW_RETENTION_USAGE_DAILY_DAYS`: unset or empty = 400; `0` keeps forever; else digits in `32..=3650`. A value in `1..=31` is
+/// a startup error naming the floor.
+pub fn parse_retention_usage_daily_days(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    const VAR: &str = "KUBECLAW_RETENTION_USAGE_DAILY_DAYS";
+    if let Some(s) = raw.and_then(|r| r.to_str()) {
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n @ 1..=31) = s.parse::<u32>() {
+                anyhow::bail!("{VAR} must be at least {MIN_RETENTION_USAGE_DAILY_DAYS} (the longest month); got {n}");
+            }
+        }
+    }
+    parse_retention_days(VAR, raw, 400, MIN_RETENTION_USAGE_DAILY_DAYS, 3650)
+}
+
+/// Parses `KUBECLAW_MODEL_PRICES` (docs/specs/2026-12-01-v2-usage-budgets.md 5.1): unset or empty = no prices; anything malformed is a
+/// startup error naming the entry.
+pub fn parse_model_prices(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<crate::usage::ModelPrices> {
+    let Some(raw) = raw else { return Ok(Default::default()) };
+    let s = raw.to_str().ok_or_else(|| anyhow::anyhow!("KUBECLAW_MODEL_PRICES is not valid UTF-8"))?;
+    crate::usage::ModelPrices::parse(s).map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Parses `KUBECLAW_RETENTION_TICK_SECS`: unset or empty = `None`; otherwise whole seconds in `1..=3600`.
+pub fn parse_retention_tick(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<u64>> {
+    match raw {
+        None => Ok(None),
+        Some(r) if r.is_empty() => Ok(None),
+        Some(r) => parse_bounded_seconds("KUBECLAW_RETENTION_TICK_SECS", Some(r), 0, 1, 3600).map(Some),
+    }
+}
+
 /// Default for KUBECLAW_OIDC_CLOCK_SKEW_SECS: the leeway applied to an OIDC ID token's `exp`.
 pub const DEFAULT_OIDC_CLOCK_SKEW_SECS: u64 = 60;
 
@@ -1002,6 +1204,17 @@ pub fn parse_turn_tool_concurrency(raw: Option<&std::ffi::OsStr>) -> anyhow::Res
     Ok(usize::try_from(n)?)
 }
 
+/// Default for `KUBECLAW_DB_MAX_CONNECTIONS`.
+pub const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
+
+/// Parses `KUBECLAW_DB_MAX_CONNECTIONS`: unset or empty = 10; otherwise ASCII digits only within `2..=100`; anything else is a
+/// startup error naming the variable.
+pub fn parse_db_max_connections(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let raw = raw.filter(|r| !r.is_empty());
+    let n = parse_bounded_seconds("KUBECLAW_DB_MAX_CONNECTIONS", raw, DEFAULT_DB_MAX_CONNECTIONS as u64, 2, 100)?;
+    Ok(u32::try_from(n)?)
+}
+
 /// Parses `KUBECLAW_AGENT_MAX_PER_TURN`: unset = 8; otherwise ASCII digits only within `1..=32`; anything else is a startup error.
 pub fn parse_agent_max_per_turn(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
     let n = parse_bounded_seconds(
@@ -1057,6 +1270,18 @@ pub fn parse_agent_max_run_depth(raw: Option<&std::ffi::OsStr>) -> anyhow::Resul
         crate::turn::control::DEFAULT_AGENT_MAX_RUN_DEPTH as u64,
         0,
         crate::turn::control::MAX_AGENT_RUN_DEPTH as u64,
+    )?;
+    Ok(u32::try_from(n)?)
+}
+
+/// Parses `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL`: unset = 5; otherwise ASCII digits only within `1..=20`.
+pub fn parse_agent_run_api_max_per_principal(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<u32> {
+    let n = parse_bounded_seconds(
+        "KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL",
+        raw,
+        crate::turn::control::DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL as u64,
+        1,
+        crate::turn::control::MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL as u64,
     )?;
     Ok(u32::try_from(n)?)
 }
@@ -1239,6 +1464,10 @@ pub fn parse_turn_max(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<std::time
         .map(std::time::Duration::from_secs)
 }
 
+// The environment lock and cleaner of the tests below, shared with `server::params`'s tests (process environment is global).
+#[cfg(test)]
+pub(crate) use tests::{clear_all, ENV_LOCK};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,6 +1483,7 @@ mod tests {
         "KUBECLAW_TURN_TOOL_CONCURRENCY",
         "KUBECLAW_TOOL_RATIONALE",
         "KUBECLAW_PARKED_APPROVAL_NOTICES",
+        "KUBECLAW_SELF_ERASE",
         "KUBECLAW_APPROVAL_NOTICE_ARGUMENTS",
         "KUBECLAW_SANDBOX_EXEC",
         "KUBECLAW_SANDBOX_WARM",
@@ -1266,16 +1496,29 @@ mod tests {
         "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB",
         "KUBECLAW_VOLUME_TOTAL",
         "KUBECLAW_APPROVAL_UI_URL",
+        "KUBECLAW_DB_MAX_CONNECTIONS",
         "KUBECLAW_AGENT_MAX_PER_TURN",
         "KUBECLAW_AGENT_MAX_DEADLINE_SECONDS",
         "KUBECLAW_AGENT_MAX_BACKGROUND",
         "KUBECLAW_AGENT_MAX_CHAIN_DEPTH",
         "KUBECLAW_AGENT_MAX_RUN_DEPTH",
+        "KUBECLAW_AGENT_RUN_API",
+        "KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL",
         "KUBECLAW_MODEL_CONTEXT_WINDOWS",
+        "KUBECLAW_LLM_PROVIDERS",
+        "KUBECLAW_MODEL_ROUTES",
+        "KUBECLAW_MODEL_FALLBACKS",
+        "KUBECLAW_LLM_HEAD_TIMEOUT_SECS",
+        "KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS",
+        "KUBECLAW_MODEL_PRICES",
+        "KUBECLAW_RETENTION_USAGE_DAYS",
+        "KUBECLAW_RETENTION_USAGE_DAILY_DAYS",
+        "KUBECLAW_RETENTION_CONVERSATION_DAYS",
         "KUBECLAW_APPROVAL_MAX_ARGS_BYTES",
         "KUBECLAW_AGENT_RUN_APPROVAL_SECONDS",
         "KUBECLAW_OIDC_CLOCK_SKEW_SECS",
         "KUBECLAW_HOOK_NOTICE_TICK_SECS",
+        "KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS",
         "KUBECLAW_TASK_EVENT_TICK_SECS",
         "KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS",
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
@@ -1317,6 +1560,8 @@ mod tests {
         "KUBECLAW_BACKGROUND_JOB_START_SECONDS",
         "KUBECLAW_AGENT_RUN_LEASE_SECONDS",
         "KUBECLAW_AGENT_RUN_MAX_RESUMES",
+        "KUBECLAW_TURN_MAX_RESUMES",
+        "KUBECLAW_TURN_RESUME_MAX_AGE_SECS",
         "KUBECLAW_TOOL_SCRATCH_MAX_MIB",
         "KUBECLAW_TOOL_SHM_MAX_MIB",
         "KUBECLAW_TASK_OUTPUT_MAX_BYTES",
@@ -1324,7 +1569,7 @@ mod tests {
         "KUBECLAW_EGRESS_PROFILES_PATH",
     ];
 
-    fn clear_all() {
+    pub(crate) fn clear_all() {
         for v in ALL_VARS {
             std::env::remove_var(v);
         }
@@ -1336,7 +1581,7 @@ mod tests {
     /// nondeterministically depending on interleaving, not on any real
     /// defect in `from_env`. Every test below takes this lock for its
     /// entire body before touching an env var.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn from_env_parses_the_metrics_bind() {
@@ -1590,6 +1835,7 @@ mod tests {
             tool_output_max_bytes: DEFAULT_TOOL_OUTPUT_MAX_BYTES,
             tool_output_scan_budget: DEFAULT_TOOL_OUTPUT_SCAN_BUDGET,
             parked_approval_notices: true,
+            self_erase: false,
             approval_notice_arguments: false,
             sandbox_exec: false,
             sandbox_warm: false,
@@ -1603,14 +1849,33 @@ mod tests {
             volume_total: 500,
             approval_ui_url: None,
             agent_max_per_turn: crate::turn::control::DEFAULT_AGENT_MAX_PER_TURN,
+            db_max_connections: DEFAULT_DB_MAX_CONNECTIONS,
             agent_max_deadline_seconds: crate::turn::control::DEFAULT_AGENT_MAX_DEADLINE_SECONDS,
             agent_max_background: crate::turn::control::DEFAULT_AGENT_MAX_BACKGROUND,
             agent_max_chain_depth: crate::turn::control::DEFAULT_AGENT_MAX_CHAIN_DEPTH,
             agent_max_run_depth: crate::turn::control::DEFAULT_AGENT_MAX_RUN_DEPTH,
+            agent_run_api: false,
+            agent_run_api_max_per_principal: crate::turn::control::DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL,
             model_windows: Default::default(),
+            llm: Default::default(),
             oidc_issuer: None,
             oidc_clock_skew_secs: 60,
             hook_notice_tick_secs: DEFAULT_HOOK_NOTICE_TICK_SECS,
+            retention_audit_days: 0,
+            retention_outbox_days: 30,
+            retention_task_result_days: 0,
+            retention_agent_run_days: 0,
+            retention_turn_days: 30,
+            retention_usage_days: 90,
+            retention_usage_daily_days: 400,
+            retention_conversation_days: 0,
+            model_prices: Default::default(),
+            turn_recovery_max_age_secs: 900,
+            turn_max_resumes: 3,
+            turn_resume_max_age_secs: 3600,
+            startup_claim_all: true,
+            singleton_lock: true,
+            retention_tick_secs: None,
             task_event_tick_secs: DEFAULT_TASK_EVENT_TICK_SECS,
             capability_probe_interval_secs: DEFAULT_CAPABILITY_PROBE_INTERVAL_SECS,
             oidc_audience: None,
@@ -1667,6 +1932,31 @@ mod tests {
             use std::os::unix::ffi::OsStrExt;
             assert!(parse_broker_proxy_url(Some(std::ffi::OsStr::from_bytes(&[0xff]))).is_err());
         }
+    }
+
+    #[test]
+    fn retention_settings_map_each_variable_to_its_own_setting() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        for (var, v) in [
+            ("KUBECLAW_RETENTION_AUDIT_DAYS", "11"),
+            ("KUBECLAW_RETENTION_OUTBOX_DAYS", "22"),
+            ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", "33"),
+            ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", "44"),
+            ("KUBECLAW_RETENTION_TURN_DAYS", "55"),
+            ("KUBECLAW_RETENTION_USAGE_DAYS", "66"),
+            ("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "77"),
+            ("KUBECLAW_RETENTION_CONVERSATION_DAYS", "88"),
+        ] {
+            std::env::set_var(var, v);
+        }
+        let c = CoordinatorConfig::from_env().unwrap();
+        let s = crate::retention::RetentionSettings::from_config(&c);
+        // Distinct values: a swapped field fails. The one outbox setting serves both outbox classes (checked in tests/retention.rs).
+        assert_eq!(s, crate::retention::RetentionSettings { audit_days: 11, outbox_days: 22, task_result_days: 33, agent_run_days: 44, turn_days: 55, usage_days: 66, usage_daily_days: 77, conversation_days: 88 });
+        clear_all();
     }
 
     #[test]
@@ -2209,6 +2499,13 @@ mod tests {
     #[test]
     fn chain_depth_and_model_windows_parse_and_refuse_garbage() {
         let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_agent_run_api_max_per_principal(None).unwrap(), 5);
+        assert_eq!(parse_agent_run_api_max_per_principal(os("1")).unwrap(), 1);
+        assert_eq!(parse_agent_run_api_max_per_principal(os("20")).unwrap(), 20);
+        for bad in ["0", "21", "", "-1", "+3", "3.0", " 3", "x"] {
+            let e = parse_agent_run_api_max_per_principal(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL"), "{bad:?}: {e}");
+        }
         assert_eq!(parse_agent_max_chain_depth(None).unwrap(), 3);
         assert_eq!(parse_agent_max_chain_depth(os("0")).unwrap(), 0);
         assert_eq!(parse_agent_max_chain_depth(os("10")).unwrap(), 10);
@@ -2260,15 +2557,27 @@ mod tests {
         let cfg = CoordinatorConfig::from_env().unwrap();
         assert_eq!(cfg.agent_max_chain_depth, 3);
         assert_eq!(cfg.agent_max_run_depth, 1);
+        assert!(!cfg.agent_run_api);
+        assert_eq!(cfg.agent_run_api_max_per_principal, 5);
         assert!(cfg.model_windows.is_empty());
         std::env::set_var("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "5");
         std::env::set_var("KUBECLAW_AGENT_MAX_RUN_DEPTH", "0");
+        std::env::set_var("KUBECLAW_AGENT_RUN_API", "true");
+        std::env::set_var("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL", "20");
         std::env::set_var("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=64000");
         let cfg = CoordinatorConfig::from_env().unwrap();
         assert_eq!(cfg.agent_max_chain_depth, 5, "positive control: the overrides apply");
         assert_eq!(cfg.agent_max_run_depth, 0);
+        assert!(cfg.agent_run_api);
+        assert_eq!(cfg.agent_run_api_max_per_principal, 20);
         assert_eq!(cfg.model_windows["m"], 64_000);
-        for (var, bad) in [("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "11"), ("KUBECLAW_AGENT_MAX_RUN_DEPTH", "2"), ("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=oops")] {
+        for (var, bad) in [
+            ("KUBECLAW_AGENT_MAX_CHAIN_DEPTH", "11"),
+            ("KUBECLAW_AGENT_MAX_RUN_DEPTH", "2"),
+            ("KUBECLAW_AGENT_RUN_API", "TRUE"),
+            ("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL", "21"),
+            ("KUBECLAW_MODEL_CONTEXT_WINDOWS", "m=oops"),
+        ] {
             let good = std::env::var(var).unwrap();
             std::env::set_var(var, bad);
             let err = CoordinatorConfig::from_env().expect_err(bad);
@@ -2276,6 +2585,88 @@ mod tests {
             std::env::set_var(var, good);
         }
         clear_all();
+    }
+
+    fn llm_cfg(extra: &[(&str, &str)]) -> anyhow::Result<CoordinatorConfig> {
+        let mut vars: std::collections::HashMap<String, String> = [
+            ("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k"),
+            ("KUBECLAW_NAMESPACE", "ns"),
+            ("KUBECLAW_CATALOG_PATH", "/c.json"),
+            ("KUBECLAW_KEYRING_PATH", "/k.json"),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic"),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1"),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img"),
+        ]
+        .iter()
+        .chain(extra)
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        vars.retain(|_, v| v != "<unset>");
+        CoordinatorConfig::from_lookup(&|k| vars.get(k).map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn llm_variables_parse_through_from_lookup_and_name_the_variable_when_bad() {
+        let cfg = llm_cfg(&[]).unwrap();
+        assert_eq!(cfg.llm, crate::llm::routing_config::LlmRouting::default());
+        let cfg = llm_cfg(&[("KUBECLAW_LLM_PROVIDERS", "openai=openai_chat:chat"), ("KUBECLAW_MODEL_ROUTES", "m=openai")]).unwrap();
+        assert_eq!(cfg.llm.provider_name_for("m"), "openai");
+        assert_eq!(cfg.llm.providers["openai"].entry, "chat");
+        let cfg = llm_cfg(&[("KUBECLAW_LLM_PROVIDERS", ""), ("KUBECLAW_MODEL_ROUTES", "")]).unwrap();
+        assert!(cfg.llm.routes.is_empty(), "empty means none");
+        for (var, bad) in [
+            ("KUBECLAW_LLM_PROVIDERS", "x=nope:y"),
+            ("KUBECLAW_MODEL_ROUTES", "m=undefined"),
+            ("KUBECLAW_MODEL_FALLBACKS", "m=m"),
+        ] {
+            let e = llm_cfg(&[(var, bad)]).unwrap_err().to_string();
+            assert!(e.contains(var), "{var}: {e}");
+        }
+    }
+
+    #[test]
+    fn profile_allowed_models_and_credential_ids_add_the_llm_routing_without_duplicates() {
+        let cfg = llm_cfg(&[
+            ("KUBECLAW_GATEWAY_ALLOWED_MODELS", "g1,routed-b"),
+            ("KUBECLAW_LLM_PROVIDERS", "openai=openai_chat:chat;second=openai_chat:chat;third=anthropic:other"),
+            ("KUBECLAW_MODEL_ROUTES", "routed-b=openai;routed-a=second"),
+            ("KUBECLAW_GATEWAY_CHAT_UPSTREAM", "chat"),
+            ("KUBECLAW_GATEWAY_CHAT_MODELS", "c"),
+            ("KUBECLAW_GATEWAY_EMBEDDINGS_UPSTREAM", "emb"),
+            ("KUBECLAW_GATEWAY_EMBEDDINGS_MODELS", "e"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.profile_allowed_models(), ["g1", "routed-b", "routed-a"]);
+        assert_eq!(cfg.llm_credential_ids(), ["anthropic", "chat", "other", "emb"]);
+        let plain = llm_cfg(&[]).unwrap();
+        assert_eq!(plain.llm_credential_ids(), ["anthropic"]);
+    }
+
+    #[test]
+    fn profile_allowed_models_and_callable_models_include_fallback_primaries_and_targets() {
+        let cfg = llm_cfg(&[
+            ("KUBECLAW_LLM_PROVIDERS", "openai=openai_chat:chat"),
+            ("KUBECLAW_MODEL_ROUTES", "routed-b=openai"),
+            ("KUBECLAW_MODEL_FALLBACKS", "primary-x=routed-b,target-y;routed-b=target-y"),
+        ])
+        .unwrap();
+        assert_eq!(cfg.profile_allowed_models(), ["primary-x", "routed-b", "target-y"]);
+        assert_eq!(cfg.llm.models(), ["primary-x", "routed-b", "target-y"], "what callable_models is built from");
+        assert_eq!(cfg.llm_credential_ids(), ["anthropic", "chat"], "a fallback adds no credential");
+    }
+
+    #[test]
+    fn db_max_connections_parses_within_bounds_and_names_the_variable() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_db_max_connections(None).unwrap(), 10);
+        assert_eq!(parse_db_max_connections(os("")).unwrap(), 10);
+        assert_eq!(parse_db_max_connections(os("2")).unwrap(), 2);
+        assert_eq!(parse_db_max_connections(os("25")).unwrap(), 25);
+        assert_eq!(parse_db_max_connections(os("100")).unwrap(), 100);
+        for bad in ["1", "0", "101", "x", "-5", " 5", "5.0"] {
+            let e = parse_db_max_connections(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_DB_MAX_CONNECTIONS"), "{bad:?}: {e}");
+        }
     }
 
     #[test]
@@ -2333,6 +2724,144 @@ mod tests {
         for bad in ["", "ON", "true", " on", "off "] {
             let e = p(Some(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_ACTIVITY"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn parse_retention_days_bounds() {
+        use std::ffi::OsStr;
+        let p = |var: &str, s: Option<&str>, d, min, max| parse_retention_days(var, s.map(OsStr::new), d, min, max);
+        // (variable, default, min, max)
+        for (var, d, min, max) in [
+            ("KUBECLAW_RETENTION_AUDIT_DAYS", 0, 7, 3650),
+            ("KUBECLAW_RETENTION_OUTBOX_DAYS", 30, 1, 3650),
+            ("KUBECLAW_RETENTION_TASK_RESULT_DAYS", 0, 1, 3650),
+            ("KUBECLAW_RETENTION_AGENT_RUN_DAYS", 0, 1, 3650),
+            ("KUBECLAW_RETENTION_TURN_DAYS", 30, 1, 3650),
+            ("KUBECLAW_RETENTION_CONVERSATION_DAYS", 0, 1, 3650),
+        ] {
+            assert_eq!(p(var, None, d, min, max).unwrap(), d, "{var} unset");
+            assert_eq!(p(var, Some(""), d, min, max).unwrap(), d, "{var} empty");
+            assert_eq!(p(var, Some("0"), d, min, max).unwrap(), 0, "{var} zero");
+            assert_eq!(p(var, Some(&min.to_string()), d, min, max).unwrap(), min);
+            assert_eq!(p(var, Some("3650"), d, min, max).unwrap(), 3650);
+            for bad in ["3651", "abc", "-1", "1.5", " 7", "99999999999"] {
+                let e = p(var, Some(bad), d, min, max).unwrap_err().to_string();
+                assert!(e.contains(var), "{var} {bad:?}: {e}");
+            }
+        }
+        let e = p("KUBECLAW_RETENTION_AUDIT_DAYS", Some("3"), 0, 7, 3650).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_RETENTION_AUDIT_DAYS"), "{e}");
+    }
+
+    #[test]
+    fn usage_retention_defaults_bounds_and_the_daily_floor() {
+        use std::ffi::OsStr;
+        let l = |s: Option<&str>| parse_retention_days("KUBECLAW_RETENTION_USAGE_DAYS", s.map(OsStr::new), 90, 1, 3650);
+        assert_eq!((l(None).unwrap(), l(Some("")).unwrap(), l(Some("0")).unwrap(), l(Some("3650")).unwrap()), (90, 90, 0, 3650));
+        assert!(l(Some("3651")).is_err());
+        let d = |s: Option<&str>| parse_retention_usage_daily_days(s.map(OsStr::new));
+        assert_eq!((d(None).unwrap(), d(Some("")).unwrap(), d(Some("0")).unwrap(), d(Some("32")).unwrap(), d(Some("3650")).unwrap()), (400, 400, 0, 32, 3650));
+        for below in ["1", "31"] {
+            let e = d(Some(below)).unwrap_err().to_string();
+            assert_eq!(e, format!("KUBECLAW_RETENTION_USAGE_DAILY_DAYS must be at least 32 (the longest month); got {below}"));
+        }
+        for bad in ["3651", "abc", "-1", "1.5"] {
+            assert!(d(Some(bad)).unwrap_err().to_string().contains("KUBECLAW_RETENTION_USAGE_DAILY_DAYS"), "{bad}");
+        }
+    }
+
+    #[test]
+    fn model_prices_unset_or_empty_is_none_and_a_bad_entry_is_a_startup_error() {
+        use std::ffi::OsStr;
+        assert!(parse_model_prices(None).unwrap().is_empty());
+        assert!(parse_model_prices(Some(OsStr::new(""))).unwrap().is_empty());
+        assert!(!parse_model_prices(Some(OsStr::new("m=1,2,3,4"))).unwrap().is_empty());
+        let e = parse_model_prices(Some(OsStr::new("m=1,2,3,4;bad=1"))).unwrap_err().to_string();
+        assert!(e.contains("KUBECLAW_MODEL_PRICES entry \"bad=1\""), "{e}");
+    }
+
+    #[test]
+    fn usage_settings_reach_the_config_and_a_bad_value_aborts_from_env() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!((c.retention_usage_days, c.retention_usage_daily_days, c.model_prices.is_empty()), (90, 400, true));
+        std::env::set_var("KUBECLAW_MODEL_PRICES", "m=3,15,3.75,0.30");
+        std::env::set_var("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "31");
+        let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+        assert!(e.contains("at least 32"), "{e}");
+        std::env::set_var("KUBECLAW_RETENTION_USAGE_DAILY_DAYS", "32");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert!(c.model_prices.is_priced("m"));
+        std::env::set_var("KUBECLAW_MODEL_PRICES", "m=1,2");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("entry \"m=1,2\""));
+        clear_all();
+    }
+
+    #[test]
+    fn turn_recovery_max_age_defaults_to_900_and_rejects_out_of_range() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        assert_eq!(CoordinatorConfig::from_env().unwrap().turn_recovery_max_age_secs, 900);
+        for (v, want) in [("0", 0), ("86400", 86400), ("30", 30)] {
+            std::env::set_var("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", v);
+            assert_eq!(CoordinatorConfig::from_env().unwrap().turn_recovery_max_age_secs, want);
+        }
+        for bad in ["86401", "-1", "abc", "", "1.5"] {
+            std::env::set_var("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS", bad);
+            let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TURN_RECOVERY_MAX_AGE_SECS"), "{bad:?}: {e}");
+        }
+        clear_all();
+    }
+
+    #[test]
+    fn turn_resume_variables_default_and_reject_out_of_range() {
+        let _g = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_none_mode_env("http://b/anthropic");
+        std::env::set_var("KUBECLAW_JOB_RUNNER", "none");
+        let c = CoordinatorConfig::from_env().unwrap();
+        assert_eq!((c.turn_max_resumes, c.turn_resume_max_age_secs, c.startup_claim_all), (3, 3600, true));
+        assert!(c.singleton_lock, "the singleton lock hook defaults on");
+        for (v, want) in [("0", 0), ("10", 10), ("1", 1)] {
+            std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", v);
+            assert_eq!(CoordinatorConfig::from_env().unwrap().turn_max_resumes, want);
+        }
+        for bad in ["11", "-1", "abc", "", "1.5"] {
+            std::env::set_var("KUBECLAW_TURN_MAX_RESUMES", bad);
+            let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TURN_MAX_RESUMES"), "{bad:?}: {e}");
+        }
+        std::env::remove_var("KUBECLAW_TURN_MAX_RESUMES");
+        for (v, want) in [("60", 60), ("86400", 86400), ("100", 100)] {
+            std::env::set_var("KUBECLAW_TURN_RESUME_MAX_AGE_SECS", v);
+            assert_eq!(CoordinatorConfig::from_env().unwrap().turn_resume_max_age_secs, want);
+        }
+        for bad in ["59", "0", "86401", "-1", "abc", "", "1.5"] {
+            std::env::set_var("KUBECLAW_TURN_RESUME_MAX_AGE_SECS", bad);
+            let e = CoordinatorConfig::from_env().unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_TURN_RESUME_MAX_AGE_SECS"), "{bad:?}: {e}");
+        }
+        clear_all();
+    }
+
+    #[test]
+    fn parse_retention_tick_bounds() {
+        use std::ffi::OsStr;
+        let p = |s: Option<&str>| parse_retention_tick(s.map(OsStr::new));
+        assert_eq!(p(None).unwrap(), None);
+        assert_eq!(p(Some("")).unwrap(), None);
+        assert_eq!(p(Some("1")).unwrap(), Some(1));
+        assert_eq!(p(Some("3600")).unwrap(), Some(3600));
+        for bad in ["0", "3601", "abc", "-1"] {
+            let e = p(Some(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_RETENTION_TICK_SECS"), "{bad:?}: {e}");
         }
     }
 
@@ -2454,6 +2983,7 @@ mod tests {
         }
         let c = CoordinatorConfig::from_env().unwrap();
         assert!(c.parked_approval_notices && !c.approval_notice_arguments && c.approval_ui_url.is_none() && !c.sandbox_exec, "defaults");
+        assert!(!c.self_erase, "KUBECLAW_SELF_ERASE defaults to false");
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "true");
         assert!(CoordinatorConfig::from_env().unwrap().sandbox_exec);
         std::env::set_var("KUBECLAW_SANDBOX_EXEC", "yes");
@@ -2524,6 +3054,11 @@ mod tests {
         for var in ["KUBECLAW_VOLUME_PER_PRINCIPAL", "KUBECLAW_VOLUME_TOTAL", "KUBECLAW_VOLUME_MAX_MIB", "KUBECLAW_VOLUME_PRINCIPAL_MAX_MIB"] {
             std::env::remove_var(var);
         }
+        std::env::set_var("KUBECLAW_SELF_ERASE", "true");
+        assert!(CoordinatorConfig::from_env().unwrap().self_erase);
+        std::env::set_var("KUBECLAW_SELF_ERASE", "yes");
+        assert!(CoordinatorConfig::from_env().unwrap_err().to_string().contains("KUBECLAW_SELF_ERASE"));
+        std::env::remove_var("KUBECLAW_SELF_ERASE");
         std::env::set_var("KUBECLAW_PARKED_APPROVAL_NOTICES", "false");
         std::env::set_var("KUBECLAW_APPROVAL_NOTICE_ARGUMENTS", "true");
         std::env::set_var("KUBECLAW_APPROVAL_UI_URL", "https://ui.example.com/x");
@@ -2880,5 +3415,62 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+    }
+
+    fn set_mandatory() {
+        std::env::set_var("KUBECLAW_DATABASE_URL", "postgres://u:p@postgres:5432/k");
+        std::env::set_var("KUBECLAW_NAMESPACE", "ns");
+        std::env::set_var("KUBECLAW_CATALOG_PATH", "/c.json");
+        std::env::set_var("KUBECLAW_KEYRING_PATH", "/k.json");
+        std::env::set_var("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic");
+        std::env::set_var("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1");
+        std::env::set_var("KUBECLAW_WORKSPACE_INIT_IMAGE", "img");
+    }
+
+    /// `from_env` is `from_lookup` over the process environment: the default and one representative set read the same through both, a
+    /// non-UTF-8 value of a string setting reads as unset, and the lookup alone decides (a conflicting process variable is ignored).
+    #[test]
+    fn from_lookup_matches_from_env() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_all();
+        set_mandatory();
+        let via_lookup = |extra: &[(&str, OsString)]| {
+            let extra: std::collections::HashMap<String, OsString> = extra.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+            CoordinatorConfig::from_lookup(&|k| extra.get(k).cloned().or_else(|| std::env::var_os(k))).unwrap()
+        };
+        assert_eq!(format!("{:?}", CoordinatorConfig::from_env().unwrap()), format!("{:?}", via_lookup(&[])), "default");
+
+        std::env::set_var("KUBECLAW_METRICS_BIND", "0.0.0.0:9004");
+        std::env::set_var("KUBECLAW_RETENTION_AUDIT_DAYS", "9");
+        std::env::set_var("KUBECLAW_RETENTION_TICK_SECS", "2");
+        std::env::set_var("KUBECLAW_OIDC_ISSUER", "https://idp.example");
+        let env = CoordinatorConfig::from_env().unwrap();
+        assert_eq!(format!("{env:?}"), format!("{:?}", via_lookup(&[])), "representative set");
+        assert_eq!((env.retention_audit_days, env.retention_tick_secs), (9, Some(2)));
+        assert_eq!(env.oidc_issuer.as_deref(), Some("https://idp.example"));
+
+        // The map alone decides: a non-UTF-8 string setting is unset, and the conflicting process variables are not consulted.
+        let only: std::collections::HashMap<&str, OsString> = [
+            ("KUBECLAW_DATABASE_URL", OsString::from("postgres://map/k")),
+            ("KUBECLAW_NAMESPACE", "ns".into()),
+            ("KUBECLAW_CATALOG_PATH", "/c.json".into()),
+            ("KUBECLAW_KEYRING_PATH", "/k.json".into()),
+            ("KUBECLAW_BROKER_ANTHROPIC_BASE_URL", "http://b/anthropic".into()),
+            ("KUBECLAW_RESTRICTED_DNS_IP", "10.0.0.1".into()),
+            ("KUBECLAW_WORKSPACE_INIT_IMAGE", "img".into()),
+            ("KUBECLAW_OIDC_ISSUER", OsString::from_vec(vec![0x66, 0xff, 0x6f])),
+            ("KUBECLAW_RETENTION_AUDIT_DAYS", "11".into()),
+        ]
+        .into_iter()
+        .collect();
+        let c = CoordinatorConfig::from_lookup(&|k| only.get(k).cloned()).unwrap();
+        assert_eq!(c.database_url, "postgres://map/k");
+        assert_eq!(c.oidc_issuer, None, "non-UTF-8 reads as unset");
+        assert_eq!(c.retention_audit_days, 11, "the map wins over the process variable");
+        assert_eq!(c.retention_tick_secs, None, "the process variable is not consulted");
+        assert_eq!(c.metrics_bind, None);
+        clear_all();
     }
 }

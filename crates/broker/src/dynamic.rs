@@ -806,6 +806,7 @@ pub(crate) async fn handle(
     let claims = match state.keyring.verify(token) {
         Ok(c) => c,
         Err(e) => {
+            crate::metrics::token_rejected(&e);
             return opaque_error(
                 StatusCode::UNAUTHORIZED,
                 format!("dynamic service {svc_id}: token verification failed: {e}"),

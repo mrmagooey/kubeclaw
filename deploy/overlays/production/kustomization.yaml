@@ -1,7 +1,12 @@
+# A second install in the same cluster: copy this directory (cp -r deploy/overlays/production deploy/overlays/tenant-a),
+# change `namespace:` below and the two addresses in install-network.yaml, and patch the catalog's namespace-bearing JSON
+# (docs/INSTALL.md "Several installs in one cluster"). The replacements at the end keep the five cluster-scoped names and the two DNS
+# ClusterIPs per install; they must stay in the SAME kustomization as `namespace:`, so never layer them from above.
 namespace: kubeclaw
 resources:
   - ../../base
   - postgres-pvc.yaml
+  - install-network.yaml
 patches:
   - path: broker-imagepullpolicy-patch.yaml
     target:
@@ -56,3 +61,63 @@ replacements:
           name: coordinator
         fieldPaths:
           - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_WORKSPACE_INIT_IMAGE].value
+  # Cluster-scoped names: the first dash-segment of kubeclaw-<x> becomes the install's namespace (kubeclaw stays kubeclaw).
+  - source:
+      kind: Namespace
+      fieldPath: metadata.name
+    targets:
+      - select:
+          kind: ClusterRole
+        fieldPaths:
+          - metadata.name
+        options:
+          delimiter: "-"
+          index: 0
+      - select:
+          kind: ClusterRoleBinding
+        fieldPaths:
+          - metadata.name
+        options:
+          delimiter: "-"
+          index: 0
+      - select:
+          kind: ClusterRoleBinding
+        reject:
+          - name: kubeclaw-coordinator-auth-delegator   # its roleRef is the built-in system:auth-delegator
+        fieldPaths:
+          - roleRef.name
+        options:
+          delimiter: "-"
+          index: 0
+  # The two pinned DNS Service ClusterIPs, from install-network.yaml (never rendered).
+  - source:
+      kind: ConfigMap
+      name: kubeclaw-install-network
+      fieldPath: data.restricted_dns_ip
+    targets:
+      - select:
+          kind: Service
+          name: restricted-dns
+        fieldPaths:
+          - spec.clusterIP
+      - select:
+          kind: Deployment
+          name: coordinator
+        fieldPaths:
+          - spec.template.spec.dnsConfig.nameservers.0
+          - spec.template.spec.containers.[name=coordinator].env.[name=KUBECLAW_RESTRICTED_DNS_IP].value
+  - source:
+      kind: ConfigMap
+      name: kubeclaw-install-network
+      fieldPath: data.broker_dns_ip
+    targets:
+      - select:
+          kind: Service
+          name: broker-dns
+        fieldPaths:
+          - spec.clusterIP
+      - select:
+          kind: Deployment
+          name: broker
+        fieldPaths:
+          - spec.template.spec.dnsConfig.nameservers.0

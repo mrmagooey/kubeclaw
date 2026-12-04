@@ -1,0 +1,108 @@
+# Doc tests: what they pin and how to change them
+
+The doc tests keep the shipped documents true. They need no cluster and no database. A failing doc test after you edit a
+document means the document and a pinned fact have parted: fix the document, or, when the change is deliberate, the pin.
+
+## Where they live
+
+- `e2e/tests/docs_*.rs`: prose and structure pins, one file per feature, each a no-cluster file listed in
+  `e2e/gate/no-cluster.txt`. They share `e2e/tests/support_docs/mod.rs` (`read_norm`, `assert_mentions`, `assert_absent`,
+  `assert_heading`, `assert_table_row`, and the structural `assert_risk_exists`, `assert_scenario_status`, `assert_changelog_mentions`), which is itself tested by `e2e/tests/docs_support_selftest.rs`. Example: `docs_usage_budgets.rs`
+  pins the usage budgets docs (PROJECT-STATE risks 405-410, the scenario-gaps row, the changelog entry); `docs_data_governance.rs` pins the data governance docs (risks 421-428, the INSTALL texts of retention, self-erasure, audit export and the restore hold, the scenario-gaps row now `present`, the changelog entry); `docs_ecosystem.rs` pins the extension ecosystem docs (the README ecosystem table parses with a remote, pin and status per row, the versioning policy and the `rev =` to `tag =` section, the verbatim JOSE recipe of capability guide 5b against the JWKS fields the broker and SDK tests serve, the scenario-gaps row staying `partial`, the changelog headings, risks 429-433 and 450, the guide 5b verifier-choice and rotation sentences, the example quotes against `crates/capability-sdk/examples/minimal_capability.rs`, the R3b-1 changelog security-fix entry); `docs_agent_run_api.rs` pins the agent runs API docs (the INSTALL section "The agent runs API" with the two operator steps and their commands, the `kubeclaw-admin run` paths, the ADMIN-API group, the capability guide 5q note on the two routes, the scenario-gaps row now `present`, risks 434-440, the changelog entry, the e2e overlay variable); `docs_turn_resume.rs` pins the turn resume docs (risks 411-420, the scenario-gaps row now `present`, the INSTALL texts and variables, the guide's second-Start rule, the changelog entry). `docs_runtime_safety.rs` pins the runtime-safety remediation docs (the INSTALL singleton lock, queued-message, drain-window End, loop liveness, credential bypass and blob sweep texts, the ADMIN-API `/healthz` answer, risks 441-444 and the narrowed 417, the status row, the scenario-gaps and changelog entries); `docs_multi_llm.rs` pins the multi-LLM 7a and 7b docs (the INSTALL section "Multiple providers, routing and fallback" with the Bearer versus named-header text, the grammar and the mapping limits, both variable rows, the `KUBECLAW_MODEL_FALLBACKS` rules and metrics rows, the scenario-gaps row `present`, risks 453-461, the changelog entries, the M2a erratum, the e2e overlay); `docs_governance.rs` pins the remediation R2 docs (risks 445-449 and the highest risk (461 since multi-LLM 7b), the R2 status row, the scenario statuses and a CHANGELOG keyword structurally, plus four exact trust statements: never expose 9002 wholesale, the rationale limit of ordinary policy rows, the `/forget-me` "This keeps" sentence, the audit-retention advice); the INSTALL loop lists are derived from `supervise::LOOP_NAMES` and `CONDITIONAL_LOOP_NAMES` in `crates/coordinator/tests/docs_derived.rs`.
+- `crates/coordinator/tests/docs_*.rs`: derived checks (`docs_env_reference.rs`, `docs_admin_api.rs`, `docs_derived.rs`,
+  `docs_install_b2.rs`, and the per-feature files `docs_capability_credentials.rs`, `docs_capability_health.rs`,
+  `docs_device_identity.rs`, `docs_registration_policy.rs`, `docs_workload_identity.rs`).
+
+## The three kinds
+
+1. **Derived**: the fact comes from code, so the test reads the code. Example: `docs_env_reference.rs` scans the source for
+   `KUBECLAW_*` variables and requires a row for each in INSTALL; `docs_derived.rs` walks `kubeclaw-admin --help` and requires
+   every subcommand path in INSTALL, and every property of each manifest schema in its author guide; `docs_admin_api.rs` checks
+   ADMIN-API.md against the admin route table in both directions and, since the docs phase, the field sets of the approval,
+   agent-run, schedule, audit and channel-instance objects, the run statuses and the `409` code table against the handlers;
+   `docs_install_b2.rs` checks that INSTALL's contents and quick start links resolve, that the documented `anthropic` catalog
+   entry parses with the broker's own parser, that every Service-CIDR literal in `deploy/` is a row of step 3 (right file and
+   line), and that the PostgreSQL minimum is stated as 15 everywhere.
+2. **Structural**: a heading or table row exists. Example: `docs_thinking.rs` pins `## Operating thinking` and the row
+   ``| `KUBECLAW_THINKING_BUDGET_TOKENS` | unset (off) |``.
+3. **Prose pin**: an exact sentence. Example: `docs_thinking.rs` pins `**Thinking text is untrusted.**`.
+
+## Rules for a new one
+
+- Derive when the fact comes from code. A typed copy of a code fact is a second place to forget.
+- Pin a heading or table row for structure (the rest of the text may then be reworded freely).
+- Pin an exact sentence only for a statement a reader could be harmed by if it went missing (a safety or trust statement) or
+  that was once wrong; put a comment above the needle saying which. Keep needles short (a phrase, not a paragraph) and
+  normalised: `read_norm` collapses whitespace, so a re-wrap never breaks one.
+- **Structural, not prose.** A risk, a scenario status or a CHANGELOG entry is pinned with `assert_risk_exists`, `assert_scenario_status` and
+  `assert_changelog_mentions` (existence, status word, a keyword), never with the exact title, cell text or sentence; exact pins stay for
+  safety and trust statements. Prose pins that remain guard trust statements, so editing such a sentence still needs a test edit (accepted
+  risk 447 in `docs/PROJECT-STATE.md`).
+- Use `assert_absent` for wording that must not come back. Do not remove a needle to make a test pass; change it to the new
+  wording, and say in the commit why.
+
+## Reading a failure
+
+All failing needles of one call are listed, each with the closest passage of the document and where the needle first parts
+from it. The first line is stable (`<doc> does not mention <k> of <n> needle(s)`), so it can be searched for:
+
+```
+INSTALL.md does not mention 1 of 9 needle(s)
+  [1/1] missing needle: "The configured model needs to support thinking"
+      closest passage (at byte 217336 of 453860): "stops the coordinator at startup. The configured model must support thinking (an upstream rejection fails the turn l"
+      the first 21 character(s) of the needle are in the document (at byte 217370); then the needle has "needs to support thinking" and the document has "must support thinking (an upstream rejec"
+```
+
+To update a pin: edit the needle in the `docs_*.rs` file to the new wording (copy it from the closest passage), rerun that
+test. If you refactor test files themselves, `scripts/doc-test-needles.py` prints every needle with its polarity and
+document; for a pure refactor of the test files the output before and after must be identical (`docs/specs/2026-11-29-v2-ci-and-doc-tests.md` section 4). A deliberate conversion to the structural helpers removes needles by design: the commit says which. There is no needle-count ratchet.
+
+## No exemptions
+
+`docs_derived.rs` asserts that every `kubeclaw-admin` subcommand path is written in INSTALL and every manifest schema property
+is mentioned in the author guide of its manifest. It has no exemption list: the former `KNOWN_UNDOCUMENTED_CLI` and
+`KNOWN_UNDOCUMENTED_MANIFEST_FIELDS` were emptied and removed by the docs phase, so a new subcommand or schema property that is
+not documented fails the test. Never add an exemption to make a new gap pass; document it. (`CLI_PATH_FLOOR` only guards the
+help walker: it fails if the walk finds fewer paths than expected.)
+
+## Running them
+
+```
+# everything: the coordinator doc tests, the e2e cluster-free set (needs `kubectl` on PATH for `kubectl kustomize`, no cluster),
+# release_test.sh and the CI self-test
+scripts/ci.sh docs
+```
+
+The pieces, for a quicker loop while editing one file:
+
+```
+# one e2e doc test file
+cd e2e && CARGO_BUILD_JOBS=6 cargo test --test docs_thinking
+# the derived checks
+CARGO_BUILD_JOBS=6 scripts/test.sh -p kubeclaw-coordinator --test docs_derived --test docs_env_reference --test docs_admin_api
+```
+
+The same command is the `docs` job of `.github/workflows/ci.yml`.
+
+The quick start (INSTALL "Quick start on minikube (one command)") has three tests: `scripts/tests/quickstart_test.sh` (stubbed
+minikube, kubectl and docker; runs in `scripts/ci.sh docs`), `scripts/tests/quickstart_bootstrap_test.sh` (docker; builds the musl
+images, so manual) and `e2e/tests/quickstart.rs` (manual: `#[ignore]` and skipped unless `KUBECLAW_E2E_QUICKSTART=1`; it drives the scripts on
+its own `kubeclaw-quickstart` profile; listed in `e2e/gate/no-cluster.txt` only so the gate bookkeeping holds, and the gate never runs it).
+Run it by hand after a change under `scripts/quickstart/**` or `deploy/**/quickstart*`:
+`cd e2e && KUBECLAW_E2E_QUICKSTART=1 cargo test --test quickstart -- --ignored --nocapture`.
+
+The Helm chart (INSTALL "Install with Helm") has two tests. `scripts/tests/chart_test.sh` runs in `scripts/ci.sh docs`: it regenerates the chart with `python3 -I scripts/chart/generate.py --check`, renders it with `helm template` and compares object sets; it needs `helm` (install the pinned, sha256-checked version with `scripts/install-helm.sh ~/.local/bin`) and PyYAML. Without helm it skips unless `KUBECLAW_REQUIRE_HELM=1` (which `ci.sh docs` sets). After a change under `deploy/` regenerate the chart with `python3 -I scripts/chart/generate.py`. `e2e/tests/chart_install.rs` is manual, in the style of the quick start's: `#[ignore]` and skipped unless `KUBECLAW_E2E_CHART=1`; it builds the three core images and installs the chart on its own `kubeclaw-chart` minikube profile through `scripts/chart/e2e-install.sh`; listed in `e2e/gate/no-cluster.txt` only so the gate bookkeeping holds, and the gate never runs it. Run it by hand after a change under `charts/**` or `scripts/chart/**`: `cd e2e && KUBECLAW_E2E_CHART=1 cargo test --test chart_install -- --ignored --nocapture`.
+
+`scripts/tests/chart_test.sh` also checks the tenant renders (the cluster-scoped names per release namespace) and the e2e scripts statically, and `install_render` builds temporary tenant copies of the production overlay under `e2e/target`. `e2e/tests/docs_multi_install.rs` pins the INSTALL section "Several installs in one cluster", the scenario row, risks 462 to 468, the changelog entry and the I3 erratum. `e2e/tests/docs_voice.rs` pins the INSTALL section "Voice and audio" (place, Contents entry, the five variables, `kubeclaw/speak` and its grant, the fixed error texts, the metrics, the `audio/aac` and OpenAI-compatible server notes, the `whisper-asr-webservice` sentence), the scenario row `present`, the OAuth row staying `absent` as skipped by the user, risks 469 to 475, the status row, the changelog entry and the spec and plan files. The e2e `voice` test (`e2e/tests/voice.rs`, spec `docs/specs/2026-12-03-v2-voice.md`) runs the uncovered voice note, `kubeclaw/speak` and the no-attachments refusal against fake-llm's audio routes.
+
+The multi-tenant install (`e2e/tests/multi_install.rs`, spec `docs/specs/2026-12-03-v2-multi-install.md`) is manual in the style of the chart's: `#[ignore]` and skipped unless `KUBECLAW_E2E_MULTI_INSTALL=1`; it builds the three core images and installs the chart twice (tenant-a, tenant-b) on its own `kubeclaw-tenants` minikube profile (4 CPUs and 8 GiB; stop two shard profiles first on a small host) through `scripts/chart/e2e-multi-install.sh`, prints `MULTI_E2E_OK` on success, and is never run by the gate (listed in `e2e/gate/no-cluster.txt` only for the bookkeeping). Run it by hand after a change under `deploy/overlays/production/**`, `charts/**` or the network policies: `cd e2e && KUBECLAW_E2E_MULTI_INSTALL=1 cargo test --test multi_install -- --ignored --nocapture`.
+
+The live restore (`restoring_a_dump_over_the_live_database_brings_the_coordinator_back` in `e2e/tests/postgres_backup.rs`) is also
+manual: `#[ignore]`, skipped unless `KUBECLAW_E2E_RESTORE_LIVE=1`, never run by the gate, and destructive for the shard it runs on
+(it restores a dump over the live database). Run it by hand on a quiet shard after a change to `deploy/components/postgres-backup/**`
+or `deploy/reference/postgres-restore-job.yaml`, then refresh the shard with `e2e/cluster-refresh.sh --reset-db`:
+`cd e2e && KUBECLAW_E2E_RESTORE_LIVE=1 cargo test --test postgres_backup -- --ignored --nocapture --test-threads=1`.
+
+`install_render` is cluster-free: its one test that needs an API server (`production_overlay_passes_a_server_side_dry_run`) lives in
+`install_e2e.rs`. `scripts/ci.sh docs` runs the cluster-free set with an empty kubeconfig and a context that does not exist, so a
+test that reaches for a cluster fails loudly.

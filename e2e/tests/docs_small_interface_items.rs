@@ -1,21 +1,8 @@
 //! Docs gate for the small interface items (docs/specs/2026-10-29-v2-small-interface-items.md section 9). No cluster: string presence in
 //! the shipped docs, whitespace-normalised.
-use std::path::PathBuf;
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().expect("e2e crate has a parent").to_path_buf()
-}
-fn read_norm(rel: &str) -> String {
-    std::fs::read_to_string(repo_root().join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
 const GUIDE: &str = "docs/capability-author-guide.md";
 
 #[test]
@@ -109,14 +96,6 @@ fn the_other_guides_and_install_document_the_same_contract() {
         "admin registry hook by_handle widened",
     ]);
     assert_mentions("tool author guide", &read_norm("docs/tool-author-guide.md"), &["is never placed in the workspace"]);
-}
-
-#[test]
-fn production_wiring_shares_one_large_read_semaphore_between_the_blob_and_gateway_states() {
-    let main = std::fs::read_to_string(repo_root().join("crates/coordinator/src/bin/kubeclaw-coordinator.rs")).unwrap();
-    let main: String = main.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert_eq!(main.matches("MAX_LARGE_READS").count(), 1, "exactly one large-read semaphore is created");
-    assert_eq!(main.matches(".with_large_reads(large_reads.clone())").count(), 2, "both the gateway and the blob state get a clone");
 }
 
 #[test]

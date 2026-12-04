@@ -1,7 +1,7 @@
 //! The suite's own `/keys` and `/keys.jwks` endpoints (broker shapes) and the tokens it signs.
 use axum::{extract::State, routing::get, Json, Router};
 use base64::Engine;
-use kubeclaw_broker::{KeyRing, VerifyingKeyRing};
+use kubeclaw_capability_sdk::{KeyRing, VerifyingKeyRing};
 use std::{
     sync::{Arc, Mutex},
     time::Duration,
@@ -78,8 +78,8 @@ pub fn task_event_token(ring: &SharedRing, audience: &str) -> anyhow::Result<Str
             "conformance",
             "",
             audience,
-            &kubeclaw_broker::PrincipalClaims::default(),
-            Some(kubeclaw_broker::TASK_EVENT_PURPOSE),
+            &kubeclaw_capability_sdk::PrincipalClaims::default(),
+            Some(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE),
             TTL,
         )
 }
@@ -111,7 +111,7 @@ mod tests {
     use super::*;
 
     fn ring() -> SharedRing {
-        Arc::new(Mutex::new(kubeclaw_broker::KeyRing::generate(
+        Arc::new(Mutex::new(kubeclaw_capability_sdk::KeyRing::generate(
             "conformance-1",
         )))
     }

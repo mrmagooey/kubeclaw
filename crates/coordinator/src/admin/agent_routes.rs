@@ -8,10 +8,9 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_policy::Verb;
 use kubeclaw_store::agent_profile::{self, AgentMode, AgentProfile, PutOutcome, MAX_PROFILES};
 use kubeclaw_store::agent_run::{self, RunFilter, RunRow, RunStatus};
 use kubeclaw_store::registry;
@@ -22,10 +21,9 @@ use uuid::Uuid;
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::validation;
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const PROFILES_GRANT: &str = "admin:agent_profiles";
-const RUNS_GRANT: &str = "admin:agent_runs";
 
 fn profile_view(p: &AgentProfile) -> Value {
     json!({
@@ -98,11 +96,9 @@ fn run_full(r: &RunRow, pending_approval_id: Option<Uuid>) -> Value {
 /// `GET /admin/agent-profiles`: every profile (at most 20), ordered by name.
 pub async fn list_agent_profiles_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, PROFILES_GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let rows = agent_profile::list(&state.pool).await.map_err(|_| AdminError::internal())?;
     let page = Page::from_all(rows, &page, |p| vec![p.name.clone()]);
@@ -112,11 +108,9 @@ pub async fn list_agent_profiles_route(
 /// `GET /admin/agent-profiles/:name`.
 pub async fn get_agent_profile_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, PROFILES_GRANT, Verb::Read).await?;
     let p = agent_profile::get(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -128,12 +122,10 @@ pub async fn get_agent_profile_route(
 /// `limit_reached` for a 21st profile.
 pub async fn put_agent_profile_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, PROFILES_GRANT, Verb::Admin).await?;
     if let Some((field, message)) = validation::agent_profile_errors(&name, &body, &state.agent_limits).into_iter().next() {
         return Err(AdminError::bad_request("invalid_agent_profile", message).with_field(field));
     }
@@ -195,6 +187,7 @@ pub async fn put_agent_profile_route(
         .map_err(|_| AdminError::internal())?
         .unwrap_or(profile);
     tracing::info!(admin = %principal.0, profile = %name, created = (status == StatusCode::CREATED), "admin agent profile put");
+    state.usage.warn_profile_model(&state.pool, &name, stored.model.as_deref()).await;
     let mut out = profile_view(&stored);
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -205,11 +198,9 @@ pub async fn put_agent_profile_route(
 /// `DELETE /admin/agent-profiles/:name`: 204; 404 when absent. A running run keeps its snapshot (Q21).
 pub async fn delete_agent_profile_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, PROFILES_GRANT, Verb::Admin).await?;
     let removed = agent_profile::delete(&state.pool, &name).await.map_err(|_| AdminError::internal())?;
     if !removed {
         return Err(AdminError::not_found(format!("no agent profile named `{name}`")));
@@ -229,12 +220,10 @@ pub(crate) struct ListRunsQuery {
 /// `GET /admin/agent-runs[?principal=<username>&conversation=<uuid>&status=&profile=&limit=&cursor=]`: newest first.
 pub async fn list_agent_runs_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListRunsQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RUNS_GRANT, Verb::Read).await?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let status = match q.status.as_deref() {
@@ -252,9 +241,7 @@ pub async fn list_agent_runs_route(
     let owner = match &q.principal {
         None => None,
         Some(username) => {
-            let id: Option<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(&state.pool)
+            let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(|_| AdminError::internal())?;
             Some(id.ok_or_else(|| {
@@ -273,11 +260,9 @@ pub async fn list_agent_runs_route(
 /// `GET /admin/agent-runs/:id`: the run with its profile snapshot, effective tools and task text.
 pub async fn get_agent_run_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RUNS_GRANT, Verb::Read).await?;
     let id = Uuid::parse_str(&id)
         .map_err(|_| AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id"))?;
     let run = agent_run::get(&state.pool, id)

@@ -1448,6 +1448,7 @@ async fn principal_erase_cancels_pending_parked_requests() {
         &w.pool,
         victim,
         kubeclaw_store::PrincipalId(w.user),
+        "admin",
     )
     .await
     .unwrap();

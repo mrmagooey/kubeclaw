@@ -5,6 +5,7 @@
 //! adapters have not re-attached), the notice row is deleted only AFTER a successful send, so delivery is at least once (a crash between send and delete
 //! can repeat a notice), and anything older than 24 h is dropped. No LLM call, no quota.
 
+use crate::supervise::PassResult;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,12 +33,7 @@ pub fn notice_text(outcome: NoticeOutcome, name: &str, host: &str) -> String {
 }
 
 async fn channel_exists(pool: &PgPool, id: &str) -> anyhow::Result<bool> {
-    Ok(
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1)")
-            .bind(id)
-            .fetch_one(pool)
-            .await?,
-    )
+    Ok(kubeclaw_store::registry::channel_instance_exists(pool, id).await?)
 }
 
 fn origin(svc: &ServiceRow) -> Option<(&str, &str)> {
@@ -114,12 +110,16 @@ pub fn spawn_service_notice_worker(
     pool: PgPool,
     outbound: Arc<dyn OutboundSink>,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("service_notice", move |handle| async move {
         let mut tick = tokio::time::interval(TICK);
         loop {
             tick.tick().await;
-            if let Err(e) = run_notice_pass(&pool, outbound.as_ref()).await {
-                tracing::error!(error = ?e, "service notice pass failed");
+            match run_notice_pass(&pool, outbound.as_ref()).await {
+                Ok(_) => handle.pass(PassResult::Ok),
+                Err(e) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = ?e, "service notice pass failed");
+                }
             }
         }
     })

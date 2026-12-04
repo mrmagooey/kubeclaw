@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
 use kubeclaw_store::secret_meta::{self, SecretMetaRow, SecretMode};
 use kubeclaw_store::PrincipalId;
@@ -20,10 +20,9 @@ use crate::secrets::writer::SecretWriteError;
 
 use super::error::AdminError;
 use super::pagination::{AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
-use kubeclaw_policy::Verb;
+use super::access::Authed;
+use super::{AdminJson, AdminState};
 
-const GRANT: &str = "admin:secrets";
 /// The 1..=8192 byte bound of a secret value (spec 5.2 uses the same bound for pasted keys).
 pub const MAX_SECRET_VALUE_BYTES: usize = 8192;
 pub const BACKEND_READ_ONLY: &str = "backend_read_only";
@@ -133,12 +132,10 @@ pub(crate) struct PutSecretRequest {
 /// accepted the value, so a failed write changes nothing.
 pub async fn put_secret_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<PutSecretRequest>,
 ) -> Result<Json<SharedSecretView>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
@@ -212,11 +209,9 @@ pub(crate) struct RegisterSecretRequest {
 /// pointer is allowed; replacing a managed secret is a 409.
 pub async fn register_secret_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<RegisterSecretRequest>,
 ) -> Result<(StatusCode, Json<SharedSecretView>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     if let Some(msg) = secret_name_error(&body.name) {
         return Err(AdminError::bad_request("invalid_name", msg).with_field("name"));
     }
@@ -277,11 +272,9 @@ fn referenced_conflict(ids: &[Uuid]) -> AdminError {
 /// backend FIRST (a backend failure leaves the metadata row so the call can be retried), an external one only drops the pointer.
 pub async fn delete_secret_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let Some(meta) = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
@@ -358,11 +351,9 @@ impl SecretEntry {
 /// admin sees only a per-owner count in the list (the keys belong to the user).
 pub async fn get_secret_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<SharedSecretView>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let row = secret_meta::get_secret_meta(&state.pool, None, &name)
         .await
         .map_err(|e| db_err("reading secret metadata", &name, e))?
@@ -421,12 +412,10 @@ impl KindFilter {
 /// per-user cursor under `kind=shared` simply yields an empty last page.
 pub async fn list_secrets_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(query): AdminQuery<ListSecretsQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<SecretEntry>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let kind = KindFilter::parse(query.kind.as_deref())?;
     let page = page.resolve()?;
     let rows = secret_meta::list_secret_meta(&state.pool, None)
@@ -447,9 +436,7 @@ pub async fn list_secrets_route(
     }
     let owners: Vec<Uuid> = counts.keys().copied().collect();
     let names: Vec<(Uuid, String)> =
-        sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
-            .bind(&owners)
-            .fetch_all(&state.pool)
+        kubeclaw_store::rbac::usernames_by_ids(&state.pool, &owners)
             .await
             .map_err(|e| {
                 tracing::error!(error = %e, "admin secret list: reading user names failed");

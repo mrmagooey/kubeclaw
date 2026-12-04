@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: broker
+spec:
+  template:
+    spec:
+      containers:
+        - name: broker
+          ports:
+            - name: metrics
+              containerPort: 9005
+              protocol: TCP
+          env:
+            - name: KUBECLAW_BROKER_METRICS_BIND
+              value: "0.0.0.0:9005"

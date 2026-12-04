@@ -229,6 +229,7 @@ async fn spawn_channel_grpc(
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: std::sync::Arc::new(
             kubeclaw_coordinator::task::background::BackgroundJobs::new(
                 kubeclaw_coordinator::config::BackgroundConfig::default(),
@@ -1313,10 +1314,9 @@ async fn delete_is_404_when_missing_and_409_while_a_schedule_references_it() {
 /// the right grant (`admin:channel_instances`) succeeds. Table-driven over
 /// all five; DELETE runs last since it consumes the fixture row.
 ///
-/// Mutation-verified directly against the handlers: temporarily removing
-/// the `require_admin_grant` call from `rotate_channel_instance_credential_route`
-/// and, separately, from `delete_channel_instance_route`, each made this
-/// test fail (see the implementation report for the exact failing lines).
+/// Mutation this guards against: changing the `Access::Grant` entry of the
+/// credential-rotation route or of `DELETE /admin/channel-instances/:name`
+/// in the admin access table (router registration) to a different kind.
 #[tokio::test]
 async fn each_of_the_five_routes_requires_its_own_kinds_grant_not_a_different_kinds() {
     let (pool, _c) = test_pool().await;

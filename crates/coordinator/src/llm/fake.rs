@@ -77,6 +77,10 @@ impl LlmProvider for FakeLlm {
         self.documents && super::READABLE_DOCUMENT_MIME.contains(&mime)
     }
 
+    fn provider_label(&self) -> &str {
+        "fake"
+    }
+
     async fn complete(&self, req: CompletionRequest) -> anyhow::Result<CompletionStream> {
         self.requests
             .lock()

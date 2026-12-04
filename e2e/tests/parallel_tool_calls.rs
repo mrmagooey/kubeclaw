@@ -6,7 +6,7 @@
 // persisted tool rows), never by a threshold on how long the turn took.
 //
 // Requires a cluster from `cd e2e && ./cluster-up.sh` with the coordinator, capability-echo and fake-llm images rebuilt from this
-// branch (`bash e2e/build-images.sh --load kubeclaw-v2`), and must run with `--test-threads=1`.
+// branch (`bash e2e/build-images.sh --load kubeclaw-e2e`), and must run with `--test-threads=1`.
 mod support;
 
 use std::io::Write;

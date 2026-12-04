@@ -436,13 +436,18 @@ impl ActivityHub {
             return;
         }
         let weak = Arc::downgrade(self);
-        tokio::spawn(async move {
+        crate::supervise::spawn_loop("activity_sweeper", move |handle| async move {
             let mut interval = tokio::time::interval(SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                let Some(hub) = weak.upgrade() else { break };
+                let Some(hub) = weak.upgrade() else {
+                    handle.finish(); // the owner is gone: a normal end
+                    break;
+                };
+                // A panic here ends the task (no catch_unwind: it is a lock and a retain), which `spawn_loop` reports.
                 hub.sweep();
+                handle.pass(crate::supervise::PassResult::Ok);
             }
         });
     }
@@ -993,13 +998,7 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
     if !deps.turn_control.activity().enabled() {
         return None;
     }
-    let conversation_kind = match sqlx::query_scalar::<_, Option<i16>>(
-        "SELECT kind FROM conversation WHERE id = $1",
-    )
-    .bind(ctx.conversation.0)
-    .fetch_optional(&deps.pool)
-    .await
-    {
+    let conversation_kind = match kubeclaw_store::conversation::conversation_kind(&deps.pool, ctx.conversation.0).await {
         Ok(kind) => match kind.flatten() {
             Some(1) => ConversationKind::Direct,
             Some(2) => ConversationKind::Group,
@@ -1010,13 +1009,7 @@ pub async fn open_info(deps: &TurnDeps, ctx: &TurnContext) -> Option<EntryInfo> 
             ConversationKind::Unknown
         }
     };
-    let owner_name = match sqlx::query_scalar::<_, String>(
-        r#"SELECT username FROM "user" WHERE id = $1"#,
-    )
-    .bind(ctx.principal.0)
-    .fetch_optional(&deps.pool)
-    .await
-    {
+    let owner_name = match kubeclaw_store::rbac::username_by_id(&deps.pool, ctx.principal.0).await {
         Ok(name) => name,
         Err(error) => {
             tracing::warn!(%error, turn_id = %ctx.turn_id.0, "reading the owner's username for the activity entry failed");

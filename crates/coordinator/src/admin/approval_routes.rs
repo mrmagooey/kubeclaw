@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::Json;
-use kubeclaw_policy::Verb;
 use kubeclaw_store::approval_request::{self, Decider};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
@@ -19,10 +18,10 @@ use uuid::Uuid;
 use super::approval_api::{await_decision, check_state, decide_parked_route, internal, merged, not_found, parse_id, pending_page, row_view, to_json};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::access::Authed;
+use super::{AdminState};
 use crate::turn::approval::{ApprovalView, Decision, IdCheck, Surface};
 
-const GRANT: &str = "admin:approvals";
 
 #[derive(Deserialize)]
 pub(crate) struct ListApprovalsQuery {
@@ -40,9 +39,7 @@ fn admin_json(view: &ApprovalView, username: Option<&str>) -> Value {
 /// Usernames for the owners of registry entries, in one query.
 async fn usernames(state: &AdminState, views: &[ApprovalView]) -> Result<HashMap<Uuid, String>, AdminError> {
     let ids: Vec<Uuid> = views.iter().map(|v| v.principal.0).collect();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(r#"SELECT id, username FROM "user" WHERE id = ANY($1)"#)
-        .bind(&ids)
-        .fetch_all(&state.pool)
+    let rows: Vec<(Uuid, String)> = kubeclaw_store::rbac::usernames_by_ids(&state.pool, &ids)
         .await
         .map_err(internal)?;
     Ok(rows.into_iter().collect())
@@ -52,20 +49,16 @@ async fn usernames(state: &AdminState, views: &[ApprovalView]) -> Result<HashMap
 /// reads the table, with the stale-row rule of the user API.
 pub async fn list_approvals_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(q): AdminQuery<ListApprovalsQuery>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     check_state(q.state.as_deref())?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
     let owner = match &q.user {
         Some(username) => {
-            let id: Option<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
-                .bind(username)
-                .fetch_optional(&state.pool)
+            let id: Option<Uuid> = kubeclaw_store::rbac::user_id_by_username(&state.pool, username)
                 .await
                 .map_err(internal)?;
             Some(PrincipalId(id.ok_or_else(|| {
@@ -100,11 +93,9 @@ pub async fn list_approvals_route(
 /// `GET /admin/approvals/:id`: the object, never its arguments.
 pub async fn get_approval_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Read).await?;
     let id = parse_id(&id)?;
     if let Some((view, _arguments)) = state.turns.approvals().get(id) {
         let names = usernames(&state, std::slice::from_ref(&view)).await?;
@@ -118,11 +109,9 @@ pub async fn get_approval_route(
 /// the gate has not acknowledged within the ack wait, `409 not_pending`, `404`.
 pub async fn deny_approval_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(id): Path<String>,
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, GRANT, Verb::Admin).await?;
     let id = parse_id(&id)?;
     let (ack, acked) = tokio::sync::oneshot::channel();
     let decided = state.turns.approvals().decide_by_id(

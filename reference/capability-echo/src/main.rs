@@ -24,18 +24,17 @@
 //! test can assert *which* principal actually arrived rather than merely
 //! that a call succeeded.
 
-use anyhow::Context;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use kubeclaw_broker::{IdentityClaims, VerifyingKeyRing};
+use kubeclaw_capability_sdk::hooks::{Content, HookMeta, HookResult, LifecycleArgs, LifecycleEvent, OnToolCallArgs, Retain, ToolSource, TurnKind};
+use kubeclaw_capability_sdk::{bearer_token, IdentityClaims, KeyClient, Purpose};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::RwLock;
 
 /// Forgejo #99: the three principal-lifecycle hooks this vehicle serves, and the in-memory list of what it was told (for the e2e
 /// test, which reads it back through the `lifecycle_events` tool). A static, not an `AppState` field: that struct is built as a
@@ -78,27 +77,7 @@ const TASK_COMPLETE_HOOK: &str = "kubeclaw/on_task_complete";
 const MAX_TASK_RECORDS: usize = 256;
 static TASK_LOG: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
-/// The fence section 5m/5o ask a capability to build, because `verify_identity` accepts ANY purpose: a token with a purpose may call
-/// only the hook it is for (`probe`: nothing, conformance C15; `lifecycle`: the three lifecycle hooks; `task_event`: the task hook;
-/// any other purpose: nothing), and each hook needs its purpose. An ordinary token (no purpose) keeps every other tool.
-/// `Some(reason)` = refuse the call.
-fn purpose_fence(tool: &str, purpose: Option<&str>) -> Option<&'static str> {
-    let name = canonical_name(tool);
-    let is_lifecycle_hook = LIFECYCLE_HOOKS.contains(&name.as_ref());
-    let is_task_hook = &*name == TASK_COMPLETE_HOOK;
-    match purpose {
-        Some(kubeclaw_broker::PROBE_PURPOSE) => Some("a probe token may not call tools"),
-        Some(kubeclaw_broker::LIFECYCLE_PURPOSE) if is_lifecycle_hook => None,
-        Some(kubeclaw_broker::LIFECYCLE_PURPOSE) => Some("a lifecycle token may only call the lifecycle hooks"),
-        Some(kubeclaw_broker::TASK_EVENT_PURPOSE) if is_task_hook => None,
-        Some(kubeclaw_broker::TASK_EVENT_PURPOSE) => Some("a task_event token may only call the task completion hook"),
-        Some(_) => Some("a token with this purpose may not call tools"),
-        None if is_lifecycle_hook => Some("lifecycle hooks require a lifecycle token"),
-        None if is_task_hook => Some("the task completion hook requires a task_event token"),
-        None => None,
-    }
-}
-
+// Arguments stay RAW (`Value`): echo reflects exactly what the coordinator sent and e2e parses `payload_keys` and the optional fields (see the comment above `on_turn_pre_result`).
 /// Appends one record for a `kubeclaw/on_task_complete` call and acknowledges; a malformed call is an `isError` result (so the
 /// coordinator retries). `claims` is `claims_json` of the verified token: what the notifier would see.
 fn record_task_complete(log: &Mutex<Vec<Value>>, arguments: &Value, purpose: Option<&str>, token_principal: &str, claims: &Value) -> Value {
@@ -130,24 +109,32 @@ fn record_task_complete(log: &Mutex<Vec<Value>>, arguments: &Value, purpose: Opt
     g.push(entry);
     // The description (and the result, present only with `include_result`) is the haystack for the notice trigger.
     let haystack = format!("{}\n{}", arguments.get("description").and_then(Value::as_str).unwrap_or(""), arguments.get("result").and_then(Value::as_str).unwrap_or(""));
-    with_notice(json!({"content": [{"type": "text", "text": "ok"}], "isError": false}), notice_for(&haystack, NOTICE_TASK_COMPLETE))
+    hook_json(with_notice(HookResult::text("ok"), notice_for(&haystack, NOTICE_TASK_COMPLETE)))
+}
+
+/// The lifecycle event's wire spelling, as recorded.
+fn event_str(e: &LifecycleEvent) -> Option<&'static str> {
+    match e {
+        LifecycleEvent::Disabled => Some("disabled"),
+        LifecycleEvent::Enabled => Some("enabled"),
+        LifecycleEvent::Erased => Some("erased"),
+        _ => None,
+    }
 }
 
 /// Appends `{event, principal, event_id}` and acknowledges; a malformed call is an `isError` result (so the coordinator retries).
+/// The arguments are parsed ONCE into the SDK's `LifecycleArgs`; an event this version does not know is refused.
 fn record_lifecycle(log: &Mutex<Vec<Value>>, arguments: &Value) -> Value {
-    let field = |k: &str| arguments.get(k).and_then(Value::as_str);
-    let (Some(principal), Some(event), Some(event_id)) =
-        (field("principal"), field("event"), field("event_id"))
-    else {
-        return error_result("lifecycle call needs string principal, event and event_id".into());
+    let Ok(args) = serde_json::from_value::<LifecycleArgs>(arguments.clone()) else {
+        return error_result("lifecycle call needs string principal, event, event_id and occurred_at".into());
     };
-    if !["disabled", "enabled", "erased"].contains(&event) {
-        return error_result(format!("unknown lifecycle event {event:?}"));
-    }
+    let Some(event) = event_str(&args.event) else {
+        return error_result(format!("unknown lifecycle event {:?}", arguments["event"].as_str().unwrap_or("")));
+    };
     log.lock()
         .unwrap()
-        .push(json!({"event": event, "principal": principal, "event_id": event_id}));
-    json!({"content": [{"type": "text", "text": "ok"}], "isError": false})
+        .push(json!({"event": event, "principal": args.principal, "event_id": args.event_id}));
+    hook_json(HookResult::text("ok"))
 }
 
 /// The recorded list as JSON text.
@@ -244,14 +231,52 @@ fn notice_for(haystack: &str, fixed: &str) -> Option<String> {
 }
 
 /// `result` with `_meta["kubeclaw/notice"]` set (other `_meta` keys, the verdict among them, are kept).
-fn with_notice(mut result: Value, notice: Option<String>) -> Value {
+fn with_notice(mut result: HookResult, notice: Option<String>) -> HookResult {
     if let Some(n) = notice {
-        if !result["_meta"].is_object() {
-            result["_meta"] = json!({});
-        }
-        result["_meta"]["kubeclaw/notice"] = json!(n);
+        result.meta.get_or_insert_with(HookMeta::default).notice = Some(n);
     }
     result
+}
+
+/// The only place echo serialises a `HookResult`.
+fn hook_json(r: HookResult) -> Value {
+    serde_json::to_value(r).expect("a HookResult always serialises")
+}
+
+/// A `HookMeta` built by `f` (the type is `#[non_exhaustive]`, so a struct literal is not available here).
+fn meta(f: impl FnOnce(&mut HookMeta)) -> HookMeta {
+    let mut m = HookMeta::default();
+    f(&mut m);
+    m
+}
+
+/// A non-error result with no content and `m` as its `_meta`.
+fn with_meta(m: HookMeta) -> HookResult {
+    let mut r = pass();
+    r.meta = Some(m);
+    r
+}
+
+/// A non-error result with no content and no `_meta`: the hook has nothing to say.
+fn pass() -> HookResult {
+    let mut r = HookResult::not_handled();
+    r.is_error = Some(false);
+    r
+}
+
+/// A verdict result: no content, `_meta["kubeclaw/verdict"]` = `verdict`, plus whatever `f` adds.
+fn verdict(verdict: &str, f: impl FnOnce(&mut HookMeta)) -> HookResult {
+    with_meta(meta(|m| {
+        m.verdict = Some(verdict.to_string());
+        f(m);
+    }))
+}
+
+/// The `isError` hook result (the typed twin of `error_result`).
+fn hook_error(text: String) -> HookResult {
+    let mut r = HookResult::text(text);
+    r.is_error = Some(true);
+    r
 }
 
 /// The text a guard trigger is matched against: `on_turn_pre` -> `arguments.text`; `on_tool_result` -> every `content[].text`.
@@ -319,28 +344,45 @@ fn ask_rewrite_strings(v: &Value) -> Value {
 /// contain `guard-call-rewrite`, and deny is checked first. The ask triggers (docs/specs/2026-11-12-v2-tool-call-ask.md section 5) come
 /// next: `guard-call-ask-reason` and `guard-call-ask-rewrite` are checked before their prefix `guard-call-ask`, and all three before
 /// `guard-call-fail`.
-fn on_tool_call_result(arguments: &Value) -> Value {
-    let h = guard_haystack("kubeclaw/on_tool_call", arguments);
-    if h.contains(GUARD_CALL_DENY) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": GUARD_CALL_DENY_MESSAGE}})
+fn on_tool_call_result(args: &OnToolCallArgs, raw: &Value) -> Value {
+    let h = guard_haystack("kubeclaw/on_tool_call", raw);
+    let call_args = &args.arguments;
+    let rewrite = |v: Value| verdict("rewrite", |m| m.arguments = Some(v));
+    let r = if h.contains(GUARD_CALL_DENY) {
+        verdict("deny", |m| m.user_message = Some(GUARD_CALL_DENY_MESSAGE.to_string()))
     } else if h.contains(GUARD_CALL_BAD_REWRITE) {
         // `{}` lacks every required property: schema-invalid for echo (`text` is required)
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {}}})
+        rewrite(json!({}))
     } else if h.contains(GUARD_CALL_REWRITE) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": rewrite_strings(&arguments["arguments"])}})
+        rewrite(rewrite_strings(call_args))
     } else if h.contains(GUARD_CALL_TAG) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": tag_strings(&arguments["arguments"])}})
+        rewrite(tag_strings(call_args))
     } else if h.contains(GUARD_CALL_ASK_REASON) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask", "kubeclaw/user_message": GUARD_CALL_ASK_REASON_TEXT}})
+        verdict("ask", |m| m.user_message = Some(GUARD_CALL_ASK_REASON_TEXT.to_string()))
     } else if h.contains(GUARD_CALL_ASK_REWRITE) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask", "kubeclaw/arguments": ask_rewrite_strings(&arguments["arguments"])}})
+        verdict("ask", |m| m.arguments = Some(ask_rewrite_strings(call_args)))
     } else if h.contains(GUARD_CALL_ASK) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask"}})
+        verdict("ask", |_| {})
     } else if h.contains(GUARD_CALL_FAIL) {
-        error_result("on_tool_call: guard-call-fail requested".into())
+        hook_error("on_tool_call: guard-call-fail requested".into())
     } else {
-        json!({"content": [], "isError": false})
+        pass()
+    };
+    hook_json(r)
+}
+
+/// Parses the `on_tool_call` arguments ONCE into the SDK's typed value (the raw value stays the guard haystack and the sleep trigger's
+/// source) and answers. A payload missing a member the contract requires, or naming a source or turn kind this version of the SDK does not
+/// know, is an `isError` result, as an unknown event is for the lifecycle hooks.
+fn handle_on_tool_call(raw: &Value) -> Value {
+    let args = match serde_json::from_value::<OnToolCallArgs>(raw.clone()) {
+        Ok(a) => a,
+        Err(e) => return error_result(format!("on_tool_call: unusable arguments: {e}")),
+    };
+    if args.source == ToolSource::Unknown || args.turn_kind == TurnKind::Unknown {
+        return error_result("on_tool_call: unknown source or turn_kind".into());
     }
+    on_tool_call_result(&args, raw)
 }
 
 fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
@@ -355,29 +397,37 @@ fn guard_sleep(tool: &str, arguments: &Value) -> Option<Duration> {
 }
 
 /// The verdict the `rich` triggers give, if any: the link rule first (it drops rich output and carries no verdict), then the image rule.
-fn rich_verdict(arguments: &Value) -> Option<Value> {
+fn rich_verdict(arguments: &Value) -> Option<HookResult> {
     let rich = arguments.get("rich")?;
     let link = rich["links"].as_array().is_some_and(|l| l.iter().any(|x| x["uri"] == RICH_DROP_LINK_URI));
     if link {
-        return Some(json!({"content": [], "isError": false, "_meta": {"kubeclaw/drop_rich": true}}));
+        return Some(with_meta(meta(|m| m.drop_rich = Some(true))));
     }
     let image = rich["attachments"].as_array().is_some_and(|a| a.iter().any(|x| x["data"] == E2E_PNG_B64));
-    image.then(|| json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": RICH_DENY_MESSAGE}}))
+    image.then(|| verdict("deny", |m| m.user_message = Some(RICH_DENY_MESSAGE.to_string())))
 }
 
 fn on_turn_reply_result(arguments: &Value) -> Value {
     let h = guard_haystack("kubeclaw/on_turn_reply", arguments);
-    if h.contains(REPLY_DENY) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": REPLY_DENY_MESSAGE}})
+    let r = if h.contains(REPLY_DENY) {
+        verdict("deny", |m| m.user_message = Some(REPLY_DENY_MESSAGE.to_string()))
     } else if h.contains(REPLY_REDACT) {
-        json!({"content": [{"type": "text", "text": REDACTED_TEXT}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}})
+        replace_result()
     } else if h.contains(REPLY_FAIL) {
-        error_result("on_turn_reply: reply-fail requested".into())
+        hook_error("on_turn_reply: reply-fail requested".into())
     } else if let Some(v) = rich_verdict(arguments) {
         v
     } else {
-        json!({"content": [], "isError": false})
-    }
+        pass()
+    };
+    hook_json(r)
+}
+
+/// The `replace` verdict with the redaction text.
+fn replace_result() -> HookResult {
+    let mut r = verdict("replace", |_| {});
+    r.content = vec![Content::text(REDACTED_TEXT)];
+    r
 }
 
 /// What `on_turn_pre` reports about per-user credentials: `Some` only when the call carried the credential header or
@@ -394,15 +444,15 @@ fn credentials_report(params: &Value) -> Option<Value> {
 fn on_tool_result_result(arguments: &Value) -> Value {
     let h = guard_haystack("kubeclaw/on_tool_result", arguments);
     let result = if h.contains(GUARD_WITHHOLD) {
-        json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny"}})
+        verdict("deny", |_| {})
     } else if h.contains(GUARD_REDACT) {
-        json!({"content": [{"type": "text", "text": REDACTED_TEXT}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}})
+        replace_result()
     } else if h.contains(GUARD_FAIL) {
-        error_result("on_tool_result: guard-fail requested".into())
+        hook_error("on_tool_result: guard-fail requested".into())
     } else {
-        json!({"content": [], "isError": false})
+        pass()
     };
-    with_notice(result, notice_for(&h, NOTICE_TOOL_RESULT))
+    hook_json(with_notice(result, notice_for(&h, NOTICE_TOOL_RESULT)))
 }
 
 /// The slash spelling of a reserved hook name (`kubeclaw.on_x` -> `kubeclaw/on_x`); anything else unchanged. The vehicle
@@ -411,6 +461,51 @@ fn canonical_name(name: &str) -> std::borrow::Cow<'_, str> {
     match name.strip_prefix("kubeclaw.") {
         Some(rest) => std::borrow::Cow::Owned(format!("kubeclaw/{rest}")),
         None => std::borrow::Cow::Borrowed(name),
+    }
+}
+
+/// Which verifier a request needs. It is chosen from the parsed body only, never from the token (fail-closed: `Strict` unless the body
+/// proves it runs no tool or is one of the purposed hooks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    /// Accepts a token of any purpose: only for requests that run no tool (`initialize`, `tools/list`, `notifications/*`).
+    AnyPurpose,
+    /// An ordinary call: a token with NO purpose (a probe, lifecycle or task_event token is refused).
+    Strict,
+    /// Exactly this purpose: the lifecycle hooks and the task completion hook.
+    Purpose(Purpose),
+}
+
+/// The verifier for `tools/call` of the (canonical) tool `name`.
+fn choice_for_tool(name: &str) -> Choice {
+    if LIFECYCLE_HOOKS.contains(&name) {
+        Choice::Purpose(Purpose::Lifecycle)
+    } else if name == TASK_COMPLETE_HOOK {
+        Choice::Purpose(Purpose::TaskEvent)
+    } else {
+        Choice::Strict
+    }
+}
+
+/// Fail-closed choice of verifier, plus the canonical tool name on `tools/call` (the ONE canonicalisation: dispatch uses it and never
+/// re-derives it from the raw params). Any-purpose ONLY for a JSON object whose `method` is exactly `initialize`, exactly `tools/list`
+/// or starts with `notifications/`. Everything else is `Strict`: a batch (array) body, an absent, non-string or unknown `method`, and a
+/// `tools/call` with an absent or non-string `params.name`.
+fn verifier_for(body: &Value) -> (Choice, Option<String>) {
+    let Some(method) = body.as_object().and_then(|o| o.get("method")).and_then(Value::as_str) else {
+        return (Choice::Strict, None);
+    };
+    match method {
+        "initialize" | "tools/list" => (Choice::AnyPurpose, None),
+        m if m.starts_with("notifications/") => (Choice::AnyPurpose, None),
+        "tools/call" => match body["params"]["name"].as_str() {
+            Some(n) => {
+                let canonical = canonical_name(n).into_owned();
+                (choice_for_tool(&canonical), Some(canonical))
+            }
+            None => (Choice::Strict, None),
+        },
+        _ => (Choice::Strict, None),
     }
 }
 
@@ -449,7 +544,7 @@ fn descriptor_size(a: &Value) -> u64 {
 
 /// The `_meta["kubeclaw/retain"]` entries for the received attachments named `retain-me` / `retain-big`: one per such attachment, by the
 /// block's own `index` (its position in this call when absent); none for any other name.
-fn retain_entries(atts: &[Value]) -> Vec<Value> {
+fn retain_entries(atts: &[Value]) -> Vec<Retain> {
     atts.iter()
         .enumerate()
         .filter_map(|(i, a)| {
@@ -460,7 +555,7 @@ fn retain_entries(atts: &[Value]) -> Vec<Value> {
                 RETAIN_BIG_NAME => "r".repeat(40_000),
                 _ => return None,
             };
-            Some(json!({"index": index, "text": text}))
+            Some(Retain::new(index, text))
         })
         .collect()
 }
@@ -471,18 +566,18 @@ fn retain_entries(atts: &[Value]) -> Vec<Value> {
 fn on_attachment_result(arguments: &Value) -> Value {
     let atts = attachments_of(arguments);
     if atts.iter().any(|a| a["name"] == FAIL_USER_MESSAGE_NAME) {
-        let mut r = error_result("on_attachment: refusing on request".into());
-        r["_meta"] = json!({"kubeclaw/user_message": "the echo capability refused this attachment on request"});
-        return r;
+        let mut r = hook_error("on_attachment: refusing on request".into());
+        r.meta = Some(meta(|m| m.user_message = Some("the echo capability refused this attachment on request".to_string())));
+        return hook_json(r);
     }
     if atts.iter().any(|a| a["name"] == CONSUME_NAME) {
-        return json!({"content": [], "isError": false, "_meta": {"kubeclaw/consumed": true}});
+        return hook_json(with_meta(meta(|m| m.consumed = Some(true))));
     }
     if !atts
         .iter()
         .any(|a| matches!(a["type"].as_str(), Some("image" | "audio" | "document")))
     {
-        return json!({"content": [], "isError": false});
+        return hook_json(pass());
     }
     let first = &atts[0];
     let mime_type = first["mimeType"].as_str().unwrap_or("unknown");
@@ -500,7 +595,7 @@ fn on_attachment_result(arguments: &Value) -> Value {
     for (i, a) in atts.iter().enumerate() {
         // The block's own `index` (its position in the inbound's full list, #124) when the coordinator sent one, so a
         // MIME-filtered list still names the original position; else the position in this call.
-        let index = a["index"].as_u64().map_or(i as u64, |n| n);
+        let index = a["index"].as_u64().unwrap_or(i as u64);
         text.push_str(&format!("\n[{index}]"));
         if let Some(n) = a["name"].as_str() {
             text.push_str(&format!(" name={n}"));
@@ -510,12 +605,12 @@ fn on_attachment_result(arguments: &Value) -> Value {
             a["mimeType"].as_str().unwrap_or("unknown")
         ));
     }
-    let mut result = json!({"content": [{"type": "text", "text": text}], "isError": false});
+    let mut result = HookResult::text(text);
     let retain = retain_entries(atts);
     if !retain.is_empty() {
-        result["_meta"] = json!({"kubeclaw/retain": retain});
+        result.meta = Some(meta(|m| m.retain = Some(retain)));
     }
-    result
+    hook_json(result)
 }
 
 struct Config {
@@ -558,15 +653,13 @@ impl Config {
 struct AppState {
     capability_name: String,
     http: reqwest::Client,
-    broker_url: String,
     gateway_url: String,
     embed_model: String,
     chat_model: String,
-    /// Refreshed on an unknown `kid`, never on a schedule -- see
-    /// `verify_with_refresh`. `KeyRing::rotate` (broker side) only ever
-    /// *adds* keys, so "unknown kid" is the only signal this process needs
-    /// to know its cached copy is stale (spec S5.1).
-    keys: RwLock<VerifyingKeyRing>,
+    /// The broker's verifying keys, refreshed (rate-limited) when a token names an unknown `kid`, never on a schedule -- see
+    /// `KeyClient::verify_with_refresh`. `KeyRing::rotate` (broker side) only ever *adds* keys, so an unknown `kid` is the only signal
+    /// this process needs to know its cached copy is stale (spec S5.1).
+    keys: KeyClient,
     /// MCP sessions this capability issued. STRICT on purpose (it is the e2e vehicle for the coordinator's
     /// MCP lifecycle): `tools/list` and `tools/call` are refused until the session has received
     /// `notifications/initialized`, as a strict SDK server in stateful mode does.
@@ -642,82 +735,12 @@ fn reply(status: StatusCode, session: Option<&str>, body: Value) -> Response {
     resp
 }
 
-/// One `GET {broker_url}/keys` call. Callers that need this to actually
-/// succeed retry it themselves (`fetch_keys_at_startup`,
-/// `verify_with_refresh`) -- this function makes exactly one attempt so
-/// each caller's retry policy stays its own.
-async fn fetch_keys(http: &reqwest::Client, broker_url: &str) -> anyhow::Result<VerifyingKeyRing> {
-    let resp = http
-        .get(format!("{broker_url}/keys"))
-        .send()
-        .await
-        .with_context(|| format!("GET {broker_url}/keys failed"))?
-        .error_for_status()
-        .with_context(|| format!("GET {broker_url}/keys returned an error status"))?;
-    resp.json::<VerifyingKeyRing>()
-        .await
-        .with_context(|| format!("{broker_url}/keys did not return a valid key set"))
-}
-
-/// Startup: retries with capped exponential backoff, forever. This process
-/// has no useful work to do until it holds a key set at all -- the broker
-/// legitimately might not be up yet -- so it does not bind its listener
-/// (and therefore never reports ready) until the first fetch succeeds.
-async fn fetch_keys_at_startup(http: &reqwest::Client, broker_url: &str) -> VerifyingKeyRing {
-    let mut backoff = Duration::from_millis(500);
-    loop {
-        match fetch_keys(http, broker_url).await {
-            Ok(ring) => return ring,
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    "fetching verifying keys from broker failed at startup; retrying"
-                );
-                tokio::time::sleep(backoff).await;
-                backoff = std::cmp::min(backoff * 2, Duration::from_secs(30));
-            }
-        }
-    }
-}
-
-/// Verifies `token` against the cached key set; on failure, refreshes the
-/// cache exactly once and retries exactly once more before giving up. A
-/// merely-stale cache (the broker rotated since this process last fetched)
-/// and a genuinely bad token look identical from here until the refresh is
-/// tried -- this is what lets a broker-side rotation keep working without
-/// restarting this process, while a token that still fails against a
-/// freshly fetched key set is rejected for real, not retried forever.
-async fn verify_with_refresh(state: &AppState, token: &str) -> anyhow::Result<IdentityClaims> {
-    let first_err = {
-        let keys = state.keys.read().await;
-        match keys.verify_identity(token, &state.capability_name) {
-            Ok(claims) => return Ok(claims),
-            Err(e) => e,
-        }
-    };
-    tracing::warn!(error = %first_err, "identity verification failed against the cached key set; refreshing and retrying once");
-    // Refresh once. A failed refresh leaves the existing (still
-    // possibly-useful) cached set in place rather than clobbering it with
-    // nothing; either way, exactly one more verification attempt follows.
-    match fetch_keys(&state.http, &state.broker_url).await {
-        Ok(fresh) => *state.keys.write().await = fresh,
-        Err(e) => {
-            tracing::warn!(error = %e, "refreshing verifying keys failed; retrying verification against the stale cache");
-        }
-    }
-    let keys = state.keys.read().await;
-    keys.verify_identity(token, &state.capability_name)
-        .map_err(|e| {
-            tracing::warn!(error = %e, first_error = %first_err, "identity verification failed again after refresh");
-            e
-        })
-}
-
-fn bearer_token(headers: &HeaderMap) -> Option<String> {
+/// The bearer token of a request, via the SDK's `bearer_token` (exactly one case-sensitive `Bearer ` scheme).
+fn bearer(headers: &HeaderMap) -> Option<String> {
     headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
+        .and_then(bearer_token)
         .map(|s| s.to_string())
 }
 
@@ -947,20 +970,19 @@ fn claims_json(claims: &IdentityClaims) -> Value {
     Value::Object(m)
 }
 
-/// `tools/call` dispatch. `principal` is whatever `verify_with_refresh`
+/// `tools/call` dispatch. `principal` is whatever `verify_any_purpose_with_refresh`
 /// actually verified for THIS call -- never anything the caller's own
 /// `arguments` claims, which is the whole point of identity passing (spec
 /// S5: identity is never carried in MCP call arguments).
 fn handle_tools_call_for(
+    name: &str,
     params: &Value,
     principal: &str,
     claims: &Value,
     conversation_ref: &str,
 ) -> Result<Value, String> {
-    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let name = canonical_name(name);
     let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
-    match name.as_ref() {
+    match name {
         "echo" => {
             let text = arguments.get("text").and_then(Value::as_str).unwrap_or("");
             Ok(json!({
@@ -1002,53 +1024,65 @@ fn handle_tools_call_for(
             // `text` and `reply` arrive only when the row's hook_config opted in with `include_text`.
             let haystack = format!("{}\n{}", arguments["text"].as_str().unwrap_or(""), arguments["reply"].as_str().unwrap_or(""));
             POST_LOG.lock().unwrap().record(conversation_ref, arguments);
-            Ok(with_notice(json!({"content": []}), notice_for(&haystack, NOTICE_TURN_POST)))
+            Ok(hook_json(with_notice(HookResult::not_handled(), notice_for(&haystack, NOTICE_TURN_POST))))
         }
         "kubeclaw/on_attachment" => Ok(on_attachment_result(&arguments)),
         "kubeclaw/on_tool_result" => Ok(on_tool_result_result(&arguments)),
         "kubeclaw/on_turn_reply" => Ok(on_turn_reply_result(&arguments)),
-        "kubeclaw/on_tool_call" => Ok(on_tool_call_result(&arguments)),
+        "kubeclaw/on_tool_call" => Ok(handle_on_tool_call(&arguments)),
         other => Err(format!("unknown tool: {other}")),
     }
+}
+
+/// The canonical tool name of `params` (tests only: `mcp_handler` computes it once, in `verifier_for`).
+#[cfg(test)]
+fn canonical_tool(params: &Value) -> String {
+    canonical_name(params.get("name").and_then(Value::as_str).unwrap_or("")).into_owned()
 }
 
 /// [`handle_tools_call_for`] outside any conversation, for tests that don't care which one. Never record `on_turn_post`
 /// through it: every caller shares the empty conversation key in the static `POST_LOG`.
 #[cfg(test)]
 fn handle_tools_call(params: &Value, principal: &str, claims: &Value) -> Result<Value, String> {
-    handle_tools_call_for(params, principal, claims, "")
+    handle_tools_call_for(&canonical_tool(params), params, principal, claims, "")
 }
 
+// Raw on purpose: `on_turn_pre`, `on_turn_post`, `on_tool_result`, `on_turn_reply` (and `on_task_complete`, `on_attachment` above) read their
+// arguments as `serde_json::Value`, not as the SDK's typed arguments. Echo is the reflection oracle: it reports exactly what the coordinator
+// sent (`on_turn_pre args: <json>`, `last on_turn_post args: <json>`) and the e2e tests parse that text, so a typed re-serialisation, which
+// would drop any field a newer coordinator adds, would break the oracle. Their RESULTS are still built with the SDK's `HookResult`.
 /// `kubeclaw/on_turn_pre`: the fixed context block, plus (only for a non-empty JSON-object `arguments`) a second block
 /// `on_turn_pre args: <compact json>` so a test sees exactly what the coordinator sent; then, if this conversation has a
 /// recorded `on_turn_post`, a block `last on_turn_post args: <compact json>`.
 fn on_turn_pre_result(arguments: &Value, last_post: Option<&Value>, credentials: Option<&Value>) -> Value {
     let h = guard_haystack("kubeclaw/on_turn_pre", arguments);
     if h.contains(GUARD_DENY) {
-        return json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": GUARD_DENY_MESSAGE}});
+        return hook_json(verdict("deny", |m| m.user_message = Some(GUARD_DENY_MESSAGE.to_string())));
     }
     if h.contains(GUARD_FAIL) {
-        return error_result("on_turn_pre: guard-fail requested".into());
+        return hook_json(hook_error("on_turn_pre: guard-fail requested".into()));
     }
-    let mut content = vec![json!({"type": "text", "text": HOOK_CONTEXT})];
+    let mut content = vec![Content::text(HOOK_CONTEXT)];
     if arguments.as_object().is_some_and(|o| !o.is_empty()) {
         let text = format!(
             "on_turn_pre args: {}",
             serde_json::to_string(arguments).unwrap_or_default()
         );
-        content.push(json!({"type": "text", "text": text}));
+        content.push(Content::text(text));
     }
     if let Some(post) = last_post {
         let text = format!("last on_turn_post args: {}", serde_json::to_string(post).unwrap_or_default());
-        content.push(json!({"type": "text", "text": text}));
+        content.push(Content::text(text));
     }
     if arguments["text"].as_str().is_some_and(|t| t.contains(EMIT_LINK)) {
-        content.push(json!({"type": "resource_link", "uri": CITATION_URI, "title": "E2E citation"}));
+        content.push(Content::resource_link(CITATION_URI, "E2E citation"));
     }
     if let Some(c) = credentials {
-        content.push(json!({"type": "text", "text": format!("on_turn_pre credentials: {c}")}));
+        content.push(Content::text(format!("on_turn_pre credentials: {c}")));
     }
-    json!({"content": content, "isError": false})
+    let mut r = pass();
+    r.content = content;
+    hook_json(r)
 }
 
 /// `slow_task` (G5b): a result carrying a task handle. The arguments are echoed into `_meta` AS GIVEN (defaults only
@@ -1398,14 +1432,21 @@ async fn mcp_handler(
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
 
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer(&headers) else {
         return reply(
             StatusCode::OK,
             None,
             jsonrpc_error(id, "missing Authorization: Bearer token"),
         );
     };
-    let claims = match verify_with_refresh(&state, &token).await {
+    // The order everywhere: bearer, parse the body (the `Json` extractor), choose, verify, dispatch.
+    let (choice, canonical) = verifier_for(&req);
+    let verified = match choice {
+        Choice::AnyPurpose => state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await,
+        Choice::Strict => state.keys.verify_with_refresh(&token, &state.capability_name).await,
+        Choice::Purpose(p) => state.keys.verify_purpose_with_refresh(&token, &state.capability_name, p).await,
+    };
+    let claims = match verified {
         Ok(c) => c,
         Err(e) => {
             return reply(
@@ -1440,12 +1481,9 @@ async fn mcp_handler(
         );
     }
 
-    let canon = canonical_name(tool);
-    let tool: &str = canon.as_ref();
+    // The canonical name `verifier_for` derived; dispatch below uses it and never re-reads `params.name`.
+    let tool: &str = canonical.as_deref().unwrap_or("");
     if method == "tools/call" {
-        if let Some(why) = purpose_fence(tool, claims.purpose.as_deref()) {
-            return reply(StatusCode::OK, None, jsonrpc_error(id, why));
-        }
         if LIFECYCLE_HOOKS.contains(&tool) {
             let arguments = params.get("arguments").cloned().unwrap_or(json!({}));
             return reply(
@@ -1553,7 +1591,7 @@ async fn mcp_handler(
                 // Overwritten on every call so a request body can never spoof it.
                 call_params[CREDENTIALS_HEADER_KEY] = json!(headers.contains_key("x-kubeclaw-user-credentials"));
             }
-            handle_tools_call_for(&call_params, &claims.principal, &claims_value, &claims.conversation_ref)
+            handle_tools_call_for(tool, &call_params, &claims.principal, &claims_value, &claims.conversation_ref)
         }
         other => Err(format!("unknown method: {other}")),
     };
@@ -1569,10 +1607,11 @@ fn session_initialized(state: &AppState, headers: &HeaderMap) -> bool {
 
 /// MCP session termination: the coordinator DELETEs the session it opened once the call is done.
 async fn mcp_delete(State(state): State<Arc<AppState>>, headers: HeaderMap) -> StatusCode {
-    let Some(token) = bearer_token(&headers) else {
+    let Some(token) = bearer(&headers) else {
         return StatusCode::UNAUTHORIZED;
     };
-    if verify_with_refresh(&state, &token).await.is_err() {
+    // DELETE runs no tool: any purpose may close its own session (the same reasoning as `initialize`).
+    if state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name).await.is_err() {
         return StatusCode::UNAUTHORIZED;
     }
     match session_id(&headers) {
@@ -1606,17 +1645,16 @@ async fn main() {
         .expect("reqwest client with only a timeout set cannot fail to build");
 
     tracing::info!(broker_url = %cfg.broker_url, "fetching verifying keys from broker at startup");
-    let keys = fetch_keys_at_startup(&http, &cfg.broker_url).await;
+    let keys = KeyClient::connect(http.clone(), cfg.broker_url.clone()).await;
     tracing::info!("verifying keys fetched; capability-echo starting to serve");
 
     let state = Arc::new(AppState {
         capability_name: cfg.capability_name.clone(),
         http,
-        broker_url: cfg.broker_url.clone(),
         gateway_url: cfg.gateway_url.clone(),
         embed_model: cfg.embed_model.clone(),
         chat_model: cfg.chat_model.clone(),
-        keys: RwLock::new(keys),
+        keys,
         sessions: Mutex::new(Sessions::default()),
     });
 
@@ -1635,7 +1673,7 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kubeclaw_broker::{GroupClaim, KeyRing, PrincipalClaims};
+    use kubeclaw_capability_sdk::{GroupClaim, KeyRing, PrincipalClaims};
 
     #[test]
     fn tools_list_is_paginated_and_the_pages_add_up_to_every_tool() {
@@ -1671,16 +1709,16 @@ mod tests {
     fn bearer_token_extracts_exactly_the_token_after_the_prefix() {
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Bearer abc.def.ghi".parse().unwrap());
-        assert_eq!(bearer_token(&headers), Some("abc.def.ghi".to_string()));
+        assert_eq!(bearer(&headers), Some("abc.def.ghi".to_string()));
     }
 
     #[test]
     fn bearer_token_is_none_when_missing_or_wrong_scheme() {
-        assert_eq!(bearer_token(&HeaderMap::new()), None);
+        assert_eq!(bearer(&HeaderMap::new()), None);
         let mut headers = HeaderMap::new();
         headers.insert("authorization", "Basic dXNlcjpwYXNz".parse().unwrap());
         assert_eq!(
-            bearer_token(&headers),
+            bearer(&headers),
             None,
             "a non-Bearer scheme must not be accepted as one"
         );
@@ -1739,7 +1777,7 @@ mod tests {
 
     fn call_for(name: &str, arguments: Value, conversation: &str) -> Value {
         let params = json!({"name": name, "arguments": arguments});
-        handle_tools_call_for(&params, "p", &json!({}), conversation).unwrap()
+        handle_tools_call_for(&canonical_tool(&params), &params, "p", &json!({}), conversation).unwrap()
     }
 
     fn pre_texts(conversation: &str) -> Vec<String> {
@@ -1985,7 +2023,7 @@ mod tests {
         );
     }
 
-    /// Exercises the actual `verify_with_refresh` path end to end against a
+    /// Exercises the actual `verify_any_purpose_with_refresh` path end to end against a
     /// real HTTP `/keys` endpoint: the cached key set is stale (signed by a
     /// retired key the broker rotated away from), the first verification
     /// attempt against it fails, and the refresh-on-unknown-kid retry
@@ -2019,34 +2057,40 @@ mod tests {
         let state = AppState {
             capability_name: "echo".to_string(),
             http: reqwest::Client::new(),
-            broker_url: server.uri(),
             gateway_url: String::new(),
             embed_model: "fake-embed-1".into(),
             chat_model: "fake-chat-1".into(),
             // The cache only knows k1's retired predecessor set -- built
             // BEFORE the rotation above, so it cannot verify `token`
             // without a refresh.
-            keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+            keys: KeyClient::from_ring(KeyRing::generate("k0").verifying_only(), server.uri()),
             sessions: Mutex::new(Sessions::default()),
         };
 
-        let claims = verify_with_refresh(&state, &token)
+        let claims = state.keys.verify_any_purpose_with_refresh(&token, &state.capability_name)
             .await
             .expect("refresh-on-unknown-kid must recover a token signed after a rotation");
         assert_eq!(claims.principal, "user-1");
     }
 
+    /// `PrincipalClaims` is `#[non_exhaustive]`: build one from the default by assigning fields.
+    fn principal_claims_with(f: impl FnOnce(&mut PrincipalClaims)) -> PrincipalClaims {
+        let mut c = PrincipalClaims::default();
+        f(&mut c);
+        c
+    }
+
     #[test]
     fn whoami_echoes_exactly_the_present_claims_and_keeps_null_empty_and_absent_distinct() {
         let ring = KeyRing::generate("k1");
-        let declared_empty = PrincipalClaims {
-            channel_verified: Some(true),
-            channel_trust: None,
-            username: None,
-            email: Some(None),
-            groups: Some(vec![]),
-            conversation_kind: None,
-        };
+        let declared_empty = principal_claims_with(|c| {
+            c.channel_verified = Some(true);
+            c.channel_trust = None;
+            c.username = None;
+            c.email = Some(None);
+            c.groups = Some(vec![]);
+            c.conversation_kind = None;
+        });
         let tok = ring
             .mint_identity_with(
                 "p",
@@ -2071,14 +2115,14 @@ mod tests {
         assert_eq!(echoed, v);
         assert_eq!(r["isError"], false);
         // positive control: a token with every claim shows every claim
-        let full = PrincipalClaims {
-            channel_verified: Some(false),
-            channel_trust: Some("attested".into()),
-            username: Some("alice".into()),
-            email: Some(Some("a@example.com".into())),
-            groups: Some(vec![GroupClaim::new("authors", "local")]),
-            conversation_kind: Some("group".into()),
-        };
+        let full = principal_claims_with(|c| {
+            c.channel_verified = Some(false);
+            c.channel_trust = Some("attested".into());
+            c.username = Some("alice".into());
+            c.email = Some(Some("a@example.com".into()));
+            c.groups = Some(vec![GroupClaim::new("authors", "local")]);
+            c.conversation_kind = Some("group".into());
+        });
         let tok = ring
             .mint_identity_with("p", "c", "r", "echo", &full, Duration::from_secs(60))
             .unwrap();
@@ -2097,7 +2141,7 @@ mod tests {
     #[test]
     fn claims_json_reflects_conversation_kind_only_when_present() {
         let ring = KeyRing::generate("k1");
-        let only_kind = PrincipalClaims { conversation_kind: Some("direct".into()), ..Default::default() };
+        let only_kind = principal_claims_with(|c| c.conversation_kind = Some("direct".into()));
         let tok = ring.mint_identity_with("p", "c", "r", "echo", &only_kind, Duration::from_secs(60)).unwrap();
         let v = claims_json(&ring.verifying_only().verify_identity(&tok, "echo").unwrap());
         assert_eq!(v, json!({"conversation_kind": "direct"}), "{v}");
@@ -2220,11 +2264,10 @@ mod tests {
         AppState {
             capability_name: "echo".to_string(),
             http: reqwest::Client::new(),
-            broker_url: String::new(),
             gateway_url: gateway_url.to_string(),
             embed_model: "fake-embed-1".to_string(),
             chat_model: "fake-chat-1".to_string(),
-            keys: RwLock::new(KeyRing::generate("k0").verifying_only()),
+            keys: KeyClient::from_ring(KeyRing::generate("k0").verifying_only(), String::new()),
             sessions: Mutex::new(Sessions::default()),
         }
     }
@@ -2725,7 +2768,7 @@ mod tests {
             )
             .unwrap();
         let state = AppState {
-            keys: RwLock::new(ring.verifying_only()),
+            keys: KeyClient::from_ring(ring.verifying_only(), String::new()),
             ..embed_state("")
         };
         (Arc::new(state), token)
@@ -2966,152 +3009,308 @@ mod tests {
         );
     }
 
+    // ---- the per-request verifier choice (fail-closed) ----
+
     #[test]
-    fn a_lifecycle_token_is_refused_on_every_other_tool() {
-        for tool in [
-            "echo",
-            "whoami",
-            "lifecycle_events",
-            "kubeclaw/on_turn_pre",
-            "no-such-tool",
-        ] {
-            assert!(
-                purpose_fence(tool, Some("lifecycle")).is_some(),
-                "a lifecycle token must not reach {tool}"
-            );
+    fn verifier_for_is_any_purpose_only_for_the_non_tool_methods() {
+        let m = |method: &str| json!({"jsonrpc": "2.0", "id": 1, "method": method});
+        for method in ["initialize", "tools/list", "notifications/initialized", "notifications/cancelled"] {
+            assert_eq!(verifier_for(&m(method)), (Choice::AnyPurpose, None), "{method}");
         }
-        for hook in LIFECYCLE_HOOKS {
-            assert_eq!(
-                purpose_fence(hook, Some("lifecycle")),
-                None,
-                "positive control: {hook}"
-            );
+        for method in ["ping", "resources/list", "tools/call", "", "Initialize", "tools/list ", "notifications", "xnotifications/x"] {
+            assert_eq!(verifier_for(&m(method)).0, Choice::Strict, "{method:?}");
+        }
+        // a batch, a body with no or a non-string method, and scalars are strict (a batch is never dispatched)
+        for body in [json!([m("initialize")]), json!([]), json!({"id": 1}), json!({"method": 5}), json!({"method": null}), json!("initialize"), Value::Null] {
+            assert_eq!(verifier_for(&body), (Choice::Strict, None), "{body}");
+        }
+        // tools/call without a string name is strict and has no canonical name
+        for params in [json!({}), json!({"name": 7}), json!({"name": null}), json!(null)] {
+            assert_eq!(verifier_for(&json!({"method": "tools/call", "params": params})), (Choice::Strict, None));
         }
     }
 
     #[test]
-    fn the_dotted_lifecycle_spellings_are_fenced_like_the_slash_ones() {
+    fn verifier_for_canonicalises_the_tool_name_once_and_maps_the_purposed_hooks() {
+        let call = |name: &str| verifier_for(&json!({"method": "tools/call", "params": {"name": name}}));
         for hook in LIFECYCLE_HOOKS {
             let dotted = hook.replacen("kubeclaw/", "kubeclaw.", 1);
-            assert_eq!(
-                purpose_fence(&dotted, Some("lifecycle")),
-                None,
-                "{dotted}"
-            );
-            for purpose in [None, Some("probe"), Some("other")] {
-                assert!(
-                    purpose_fence(&dotted, purpose).is_some(),
-                    "{dotted} with purpose {purpose:?}"
-                );
-            }
+            assert_eq!(call(hook), (Choice::Purpose(Purpose::Lifecycle), Some(hook.to_string())));
+            assert_eq!(call(&dotted), (Choice::Purpose(Purpose::Lifecycle), Some(hook.to_string())), "{dotted}");
         }
-        assert!(purpose_fence("kubeclaw.on_turn_pre", Some("lifecycle")).is_some());
+        for name in ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"] {
+            assert_eq!(call(name), (Choice::Purpose(Purpose::TaskEvent), Some("kubeclaw/on_task_complete".to_string())));
+        }
+        for name in ["echo", "whoami", "lifecycle_events", "task_complete_events", "kubeclaw/on_turn_pre", "kubeclaw.on_tool_call", "no-such-tool", ""] {
+            let (choice, canonical) = call(name);
+            assert_eq!(choice, Choice::Strict, "{name:?}");
+            assert_eq!(canonical.as_deref(), Some(&*canonical_name(name)));
+        }
     }
 
-    #[test]
-    fn a_non_lifecycle_token_is_refused_on_a_lifecycle_hook() {
+    /// A state whose key ring also mints the purposed tokens, one initialized session, and one token of each kind.
+    struct Matrix {
+        state: Arc<AppState>,
+        sid: String,
+        tokens: Vec<(&'static str, String)>,
+    }
+
+    async fn matrix() -> Matrix {
+        let ring = KeyRing::generate("k1");
+        let ttl = Duration::from_secs(60);
+        let purposed = |purpose: &str| {
+            ring.mint_identity_with_purpose("p", "c", "", "echo", &PrincipalClaims::default(), Some(purpose), ttl).unwrap()
+        };
+        let tokens = vec![
+            ("none", ring.mint_identity("p", "c", "r", "echo", ttl).unwrap()),
+            ("probe", ring.mint_probe_identity("echo", ttl).unwrap()),
+            ("lifecycle", ring.mint_lifecycle_identity("echo", ttl).unwrap()),
+            ("task_event", purposed(kubeclaw_capability_sdk::TASK_EVENT_PURPOSE)),
+            ("other", purposed("other")),
+        ];
+        let state = Arc::new(AppState { keys: KeyClient::from_ring(ring.verifying_only(), String::new()), ..embed_state("") });
+        let sid = open_session(&state, &tokens[0].1).await;
+        assert_eq!(mark_initialized(&state, &tokens[0].1, &sid).await, StatusCode::ACCEPTED);
+        Matrix { state, sid, tokens }
+    }
+
+    /// Whether the verifier refused the request (the shape conformance classifies: a JSON-RPC error carrying the identity-rejection prefix).
+    fn refused(body: &Value) -> bool {
+        body["error"]["message"].as_str().is_some_and(|m| m.starts_with("identity token rejected: "))
+    }
+
+    fn lifecycle_payload(event: &str) -> Value {
+        json!({"principal": "p-matrix", "event": event, "event_id": "e-matrix", "occurred_at": "2027-01-01T00:00:00Z"})
+    }
+
+    #[tokio::test]
+    async fn the_verifier_choice_matrix_accepts_each_token_kind_only_where_it_belongs() {
+        let m = matrix().await;
+        let tool = |name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        // (label, body, the token kinds that are NOT refused)
+        let mut cases: Vec<(String, Value, Vec<&str>)> = Vec::new();
+        let all = vec!["none", "probe", "lifecycle", "task_event", "other"];
+        cases.push(("initialize".into(), json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}), all.clone()));
+        cases.push(("tools/list".into(), list(), all.clone()));
+        cases.push(("notifications/initialized".into(), json!({"jsonrpc": "2.0", "method": "notifications/initialized"}), all.clone()));
+        cases.push(("echo".into(), call_echo(), vec!["none"]));
+        cases.push(("whoami".into(), tool("whoami", json!({})), vec!["none"]));
         for hook in LIFECYCLE_HOOKS {
-            for purpose in [None, Some("probe"), Some("other")] {
-                assert!(
-                    purpose_fence(hook, purpose).is_some(),
-                    "{hook} with purpose {purpose:?}"
-                );
+            for spelling in [hook.to_string(), hook.replacen("kubeclaw/", "kubeclaw.", 1)] {
+                let event = hook.rsplit('_').next().unwrap();
+                cases.push((spelling.clone(), tool(&spelling, lifecycle_payload(event)), vec!["lifecycle"]));
             }
         }
-        assert_eq!(
-            purpose_fence("echo", None),
-            None,
-            "positive control: ordinary tools stay open"
-        );
-    }
-
-    #[test]
-    fn a_probe_token_is_refused_on_every_tools_call() {
-        for tool in [
-            "echo",
-            "whoami",
-            "no-such-tool",
-            "kubeclaw/on_principal_erased",
-        ] {
-            assert!(
-                purpose_fence(tool, Some("probe")).is_some(),
-                "a probe token must not call {tool}"
-            );
+        for spelling in ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"] {
+            cases.push((spelling.into(), tool(spelling, task_args("completed")), vec!["task_event"]));
         }
-    }
-
-    #[test]
-    fn the_fence_reads_the_purpose_of_a_really_minted_token() {
-        let ring = KeyRing::generate("k1");
-        let vonly = ring.verifying_only();
-        let life = ring
-            .mint_lifecycle_identity("echo", Duration::from_secs(60))
-            .unwrap();
-        let normal = ring
-            .mint_identity("p", "c", "r", "echo", Duration::from_secs(60))
-            .unwrap();
-        let life = vonly.verify_identity(&life, "echo").unwrap();
-        let normal = vonly.verify_identity(&normal, "echo").unwrap();
-        assert_eq!(
-            purpose_fence("kubeclaw/on_principal_erased", life.purpose.as_deref()),
-            None
-        );
-        assert!(purpose_fence("echo", life.purpose.as_deref()).is_some());
-        assert!(
-            purpose_fence("kubeclaw/on_principal_erased", normal.purpose.as_deref()).is_some()
-        );
-    }
-
-    const ALL_TOOLS: [&str; 6] = ["echo", "whoami", "lifecycle_events", "task_complete_events", "kubeclaw/on_turn_pre", "no-such-tool"];
-
-    #[test]
-    fn a_token_with_any_purpose_may_call_only_the_hook_it_is_for() {
-        let task_hooks = ["kubeclaw/on_task_complete", "kubeclaw.on_task_complete"];
-        // task_event: its hook (both spellings), nothing else
-        for h in task_hooks {
-            assert_eq!(purpose_fence(h, Some("task_event")), None, "positive control: {h}");
-        }
-        for t in ALL_TOOLS.iter().chain(LIFECYCLE_HOOKS.iter()) {
-            assert!(purpose_fence(t, Some("task_event")).is_some(), "a task_event token must not reach {t}");
-        }
-        // the hook requires task_event
-        for purpose in [None, Some("probe"), Some("lifecycle"), Some("other")] {
-            for h in task_hooks {
-                assert!(purpose_fence(h, purpose).is_some(), "{h} with purpose {purpose:?}");
+        cases.push(("a hook with no purpose of its own".into(), tool("kubeclaw/on_turn_pre", json!({})), vec!["none"]));
+        cases.push(("ping".into(), json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}), vec!["none"]));
+        cases.push(("no method".into(), json!({"jsonrpc": "2.0", "id": 4}), vec!["none"]));
+        cases.push(("batch".into(), json!([call_echo(), list()]), vec!["none"]));
+        cases.push(("nameless tools/call".into(), json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"arguments": {}}}), vec!["none"]));
+        cases.push(("non-string name".into(), json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": 3}}), vec!["none"]));
+        for (label, body, accepted) in &cases {
+            for (kind, token) in &m.tokens {
+                let (status, _, out) = rpc(&m.state, token, Some(&m.sid), body.clone()).await;
+                let is_refused = refused(&out);
+                assert_eq!(!is_refused, accepted.contains(kind), "{label} with a {kind} token: {status} {out}");
+                if is_refused {
+                    assert_eq!(status, StatusCode::OK, "{label} / {kind}: a refusal is a JSON-RPC error, as conformance reads it");
+                }
             }
         }
-        // lifecycle: its three hooks only (not the task hook); probe: nothing
-        for h in LIFECYCLE_HOOKS {
-            assert_eq!(purpose_fence(h, Some("lifecycle")), None, "positive control: {h}");
-            assert!(purpose_fence(h, Some("task_event")).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_never_dispatched_and_the_strict_paths_keep_todays_results() {
+        let m = matrix().await;
+        let none = &m.tokens[0].1;
+        let (_, _, out) = rpc(&m.state, none, Some(&m.sid), json!([call_echo()])).await;
+        assert!(out.get("result").is_none(), "{out}");
+        assert!(out["error"]["message"].as_str().unwrap().starts_with("unknown method"), "{out}");
+        let (_, _, out) = rpc(&m.state, none, Some(&m.sid), json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).await;
+        assert!(out["error"]["message"].as_str().unwrap().starts_with("unknown method: ping"), "{out}");
+        let nameless = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {}});
+        let (_, _, out) = rpc(&m.state, none, Some(&m.sid), nameless).await;
+        assert_eq!(out["error"]["message"], "unknown tool: ");
+        // positive control: the same strict token calls an ordinary tool
+        let (_, _, out) = rpc(&m.state, none, Some(&m.sid), call_echo()).await;
+        assert!(out["result"]["content"][0]["text"].as_str().unwrap().starts_with("hi"));
+    }
+
+    #[tokio::test]
+    async fn the_refusal_text_is_the_sdk_verify_error_display() {
+        let ring = KeyRing::generate("k1");
+        let state = Arc::new(AppState { keys: KeyClient::from_ring(ring.verifying_only(), String::new()), ..embed_state("") });
+        let probe = ring.mint_probe_identity("echo", Duration::from_secs(60)).unwrap();
+        let sdk_text = ring.verifying_only().verify_call(&probe, "echo").unwrap_err().to_string();
+        let (_, _, out) = rpc(&state, &probe, None, call_echo()).await;
+        assert_eq!(out["error"]["message"], format!("identity token rejected: {sdk_text}"));
+    }
+
+    #[tokio::test]
+    async fn delete_accepts_a_token_of_any_purpose() {
+        let m = matrix().await;
+        for (kind, token) in &m.tokens {
+            let sid = open_session(&m.state, &m.tokens[0].1).await;
+            let resp = mcp_delete(State(m.state.clone()), headers(token, Some(&sid))).await;
+            assert_eq!(resp, StatusCode::NO_CONTENT, "{kind}");
         }
-        for t in ALL_TOOLS.iter().chain(task_hooks.iter()) {
-            assert!(purpose_fence(t, Some("lifecycle")).is_some(), "{t}");
-            assert!(purpose_fence(t, Some("probe")).is_some(), "{t}");
+    }
+
+    // ---- typed hook arguments: one test per typed hook, fed the conformance C17 sample payload ----
+
+    /// The C17 sample for `on_tool_call` (`conformance/capability/src/hook_sample.rs`, `sample_tool_call_arguments`).
+    fn c17_tool_call() -> Value {
+        json!({"tool": "echo__echo", "source": "capability", "turn_kind": "agent_run", "agent_started_via": "capability:conformance",
+               "arguments": {"text": "conformance sample call"}, "capability": "echo", "raw_tool": "echo"})
+    }
+
+    #[test]
+    fn on_tool_call_takes_the_c17_sample_and_refuses_a_malformed_or_unknown_enum_payload() {
+        for name in ["kubeclaw/on_tool_call", "kubeclaw.on_tool_call"] {
+            assert_eq!(call(name, c17_tool_call()), json!({"content": [], "isError": false}), "{name}");
+            let mut guarded = c17_tool_call();
+            guarded["arguments"]["text"] = json!("guard-call-deny");
+            assert_eq!(call(name, guarded)["_meta"]["kubeclaw/verdict"], "deny");
         }
-        // an UNKNOWN purpose may call nothing (the generalisation: it used to be accepted everywhere)
-        for t in ALL_TOOLS.iter().chain(task_hooks.iter()).chain(LIFECYCLE_HOOKS.iter()) {
-            assert!(purpose_fence(t, Some("other")).is_some(), "{t}");
-            assert!(purpose_fence(t, Some("")).is_some(), "{t}");
-        }
-        // an ordinary token (no purpose) keeps its ordinary tools
-        for t in ["echo", "whoami", "lifecycle_events", "task_complete_events", "kubeclaw/on_turn_pre"] {
-            assert_eq!(purpose_fence(t, None), None, "positive control: {t}");
+        let mut no_source = c17_tool_call();
+        no_source.as_object_mut().unwrap().remove("source");
+        let mut no_kind = c17_tool_call();
+        no_kind.as_object_mut().unwrap().remove("turn_kind");
+        let mut no_args = c17_tool_call();
+        no_args.as_object_mut().unwrap().remove("arguments");
+        let mut bad_source = c17_tool_call();
+        bad_source["source"] = json!("from-the-future");
+        let mut bad_kind = c17_tool_call();
+        bad_kind["turn_kind"] = json!("from-the-future");
+        let mut wrong_type = c17_tool_call();
+        wrong_type["tool"] = json!(7);
+        for bad in [json!({}), no_source, no_kind, no_args, bad_source, bad_kind, wrong_type] {
+            let r = call("kubeclaw/on_tool_call", bad.clone());
+            assert_eq!(r["isError"], true, "{bad}");
+            assert!(r.get("_meta").is_none(), "{bad}");
         }
     }
 
     #[test]
-    fn the_fence_reads_the_purpose_of_a_really_minted_task_event_token() {
-        let ring = KeyRing::generate("k1");
-        let v = ring.verifying_only();
-        let tok = ring
-            .mint_identity_with_purpose("p", "c", "", "echo", &PrincipalClaims::default(), Some(kubeclaw_broker::TASK_EVENT_PURPOSE), Duration::from_secs(60))
-            .unwrap();
-        let normal = ring.mint_identity("p", "c", "r", "echo", Duration::from_secs(60)).unwrap();
-        let (tok, normal) = (v.verify_identity(&tok, "echo").unwrap(), v.verify_identity(&normal, "echo").unwrap());
-        assert_eq!(purpose_fence(TASK_COMPLETE_HOOK, tok.purpose.as_deref()), None);
-        assert!(purpose_fence("echo", tok.purpose.as_deref()).is_some());
-        assert!(purpose_fence(TASK_COMPLETE_HOOK, normal.purpose.as_deref()).is_some());
+    fn each_lifecycle_hook_takes_a_complete_payload_and_refuses_the_rest() {
+        // The coordinator's complete lifecycle payload (all four schema members); the conformance suite has no lifecycle sample.
+        for event in ["disabled", "enabled", "erased"] {
+            let log = Mutex::new(Vec::new());
+            let r = record_lifecycle(&log, &lifecycle_payload(event));
+            assert_eq!(r, json!({"content": [{"type": "text", "text": "ok"}], "isError": false}), "{event}");
+            assert_eq!(*log.lock().unwrap(), vec![json!({"event": event, "principal": "p-matrix", "event_id": "e-matrix"})]);
+        }
+        let log = Mutex::new(Vec::new());
+        let mut unknown = lifecycle_payload("disabled");
+        unknown["event"] = json!("from-the-future");
+        let mut no_time = lifecycle_payload("disabled");
+        no_time.as_object_mut().unwrap().remove("occurred_at");
+        for bad in [json!({}), unknown, no_time, json!("x"), Value::Null] {
+            assert_eq!(record_lifecycle(&log, &bad)["isError"], true, "{bad}");
+        }
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    // ---- hook results built with the SDK types equal the old literals ----
+
+    #[test]
+    fn on_tool_call_results_equal_the_old_literals() {
+        let args = |t: Value| json!({"tool": "echo__echo", "source": "capability", "turn_kind": "inbound", "arguments": t, "capability": "echo", "raw_tool": "echo"});
+        let r = |t: Value| handle_on_tool_call(&args(t));
+        assert_eq!(r(json!({"t": "guard-call-deny"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "the echo call guard declined this call"}}));
+        assert_eq!(r(json!({"t": "guard-call-bad-rewrite"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {}}}));
+        assert_eq!(r(json!({"t": "guard-call-rewrite"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"t": "guard-call-rewritten"}}}));
+        assert_eq!(r(json!({"t": "guard-call-tag"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "rewrite", "kubeclaw/arguments": {"t": "guard-call-tag [tagged]"}}}));
+        assert_eq!(r(json!({"t": "guard-call-ask-reason"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask", "kubeclaw/user_message": "echo asks for confirmation"}}));
+        assert_eq!(r(json!({"t": "guard-call-ask-rewrite"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask", "kubeclaw/arguments": {"t": "guard-call-ask-rewritten"}}}));
+        assert_eq!(r(json!({"t": "guard-call-ask"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "ask"}}));
+        assert_eq!(r(json!({"t": "guard-call-fail"})), json!({"content": [{"type": "text", "text": "on_tool_call: guard-call-fail requested"}], "isError": true}));
+        assert_eq!(r(json!({"t": "x"})), json!({"content": [], "isError": false}));
+    }
+
+    #[test]
+    fn on_tool_result_results_equal_the_old_literals() {
+        let r = |t: &str| on_tool_result_result(&json!({"content": [{"type": "text", "text": t}]}));
+        assert_eq!(r("guard-withhold"), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny"}}));
+        assert_eq!(r("guard-redact"), json!({"content": [{"type": "text", "text": "[redacted by echo]"}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}}));
+        assert_eq!(r("guard-fail"), json!({"content": [{"type": "text", "text": "on_tool_result: guard-fail requested"}], "isError": true}));
+        assert_eq!(r("x"), json!({"content": [], "isError": false}));
+        // the notice joins whatever `_meta` the verdict made, an error result included
+        assert_eq!(r("notice-me"), json!({"content": [], "isError": false, "_meta": {"kubeclaw/notice": "echo noticed a tool result"}}));
+        assert_eq!(r("guard-withhold notice-me"), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/notice": "echo noticed a tool result"}}));
+        assert_eq!(r("guard-fail notice-me"), json!({"content": [{"type": "text", "text": "on_tool_result: guard-fail requested"}], "isError": true, "_meta": {"kubeclaw/notice": "echo noticed a tool result"}}));
+    }
+
+    #[test]
+    fn on_turn_reply_and_rich_results_equal_the_old_literals() {
+        let r = |a: Value| on_turn_reply_result(&a);
+        assert_eq!(r(json!({"reply": "reply-deny"})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "the echo guard declined this reply"}}));
+        assert_eq!(r(json!({"reply": "reply-redact"})), json!({"content": [{"type": "text", "text": "[redacted by echo]"}], "isError": false, "_meta": {"kubeclaw/verdict": "replace"}}));
+        assert_eq!(r(json!({"reply": "reply-fail"})), json!({"content": [{"type": "text", "text": "on_turn_reply: reply-fail requested"}], "isError": true}));
+        assert_eq!(r(json!({"reply": "x"})), json!({"content": [], "isError": false}));
+        assert_eq!(r(json!({"reply": "x", "rich": {"links": [{"uri": RICH_DROP_LINK_URI}]}})), json!({"content": [], "isError": false, "_meta": {"kubeclaw/drop_rich": true}}));
+        assert_eq!(
+            r(json!({"reply": "x", "rich": {"attachments": [{"data": E2E_PNG_B64}]}})),
+            json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "the echo guard declined this attachment"}})
+        );
+        assert_eq!(r(json!({"reply": "x", "rich": {"links": [], "attachments": []}})), json!({"content": [], "isError": false}));
+    }
+
+    #[test]
+    fn on_turn_pre_and_on_turn_post_results_equal_the_old_literals() {
+        let args = json!({"turn_kind": "inbound", "text": "emit-link"});
+        let post = json!({"outcome": "completed"});
+        let creds = json!({"header": "present", "user_services": {}});
+        assert_eq!(
+            on_turn_pre_result(&args, Some(&post), Some(&creds)),
+            json!({"content": [
+                {"type": "text", "text": HOOK_CONTEXT},
+                {"type": "text", "text": format!("on_turn_pre args: {args}")},
+                {"type": "text", "text": format!("last on_turn_post args: {post}")},
+                {"type": "resource_link", "uri": "https://docs.example.test/e2e-citation", "title": "E2E citation"},
+                {"type": "text", "text": format!("on_turn_pre credentials: {creds}")}
+            ], "isError": false})
+        );
+        assert_eq!(on_turn_pre_result(&json!({}), None, None), json!({"content": [{"type": "text", "text": HOOK_CONTEXT}], "isError": false}));
+        assert_eq!(
+            on_turn_pre_result(&json!({"text": "guard-deny"}), None, None),
+            json!({"content": [], "isError": false, "_meta": {"kubeclaw/verdict": "deny", "kubeclaw/user_message": "the echo guard declined this message"}})
+        );
+        assert_eq!(on_turn_pre_result(&json!({"text": "guard-fail"}), None, None), json!({"content": [{"type": "text", "text": "on_turn_pre: guard-fail requested"}], "isError": true}));
+        let by_call = |a: Value| handle_tools_call_for("kubeclaw/on_turn_post", &json!({"name": "kubeclaw/on_turn_post", "arguments": a}), "p", &json!({}), "literal-test").unwrap();
+        assert_eq!(by_call(json!({"outcome": "completed"})), json!({"content": []}));
+        assert_eq!(by_call(json!({"text": "notice-me"})), json!({"content": [], "_meta": {"kubeclaw/notice": "echo noticed a finished turn"}}));
+    }
+
+    #[test]
+    fn on_attachment_and_hook_ack_results_equal_the_old_literals() {
+        let r = |atts: Value| on_attachment_result(&json!({"attachments": atts}));
+        assert_eq!(
+            r(json!([{"name": "fail-user-message"}])),
+            json!({"content": [{"type": "text", "text": "on_attachment: refusing on request"}], "isError": true,
+                   "_meta": {"kubeclaw/user_message": "the echo capability refused this attachment on request"}})
+        );
+        assert_eq!(r(json!([{"name": "consume-me"}])), json!({"content": [], "isError": false, "_meta": {"kubeclaw/consumed": true}}));
+        assert_eq!(r(json!([])), json!({"content": [], "isError": false}));
+        let png = json!({"type": "image", "mimeType": "image/png", "data": E2E_PNG_B64, "index": 3, "name": "retain-me", "size": 70});
+        assert_eq!(
+            r(json!([png])),
+            json!({"content": [{"type": "text", "text": "echo attachment image/png 70\nattachments received: 1\n[3] name=retain-me mimeType=image/png"}], "isError": false,
+                   "_meta": {"kubeclaw/retain": [{"index": 3, "text": "retained retain-me 70"}]}})
+        );
+        let plain = json!({"type": "image", "mimeType": "image/png", "data": E2E_PNG_B64});
+        assert_eq!(r(json!([plain]))["content"][0]["text"], "echo attachment image/png 70\nattachments received: 1\n[0] mimeType=image/png");
+        assert!(r(json!([plain])).get("_meta").is_none());
+        // the two acknowledgements
+        let log = Mutex::new(Vec::new());
+        assert_eq!(record_lifecycle(&log, &lifecycle_payload("erased")), json!({"content": [{"type": "text", "text": "ok"}], "isError": false}));
+        assert_eq!(
+            record_task_complete(&log, &task_args("completed"), Some("task_event"), "p-1", &json!({})),
+            json!({"content": [{"type": "text", "text": "ok"}], "isError": false})
+        );
     }
 
     fn task_args(status: &str) -> Value {
@@ -3174,7 +3373,7 @@ mod tests {
         assert_eq!(r["isError"], false);
         record_lifecycle(
             &log,
-            &json!({"principal": "p-1", "event": "erased", "event_id": "e-2"}),
+            &json!({"principal": "p-1", "event": "erased", "event_id": "e-2", "occurred_at": "2027-01-01T00:00:01Z"}),
         );
         let out = events_result(&log);
         assert_eq!(out["isError"], false);
@@ -3194,8 +3393,9 @@ mod tests {
         let log = Mutex::new(Vec::new());
         for bad in [
             json!({}),
-            json!({"principal": "p", "event": "deleted", "event_id": "e"}),
-            json!({"principal": 7, "event": "disabled", "event_id": "e"}),
+            json!({"principal": "p", "event": "deleted", "event_id": "e", "occurred_at": "t"}),
+            json!({"principal": 7, "event": "disabled", "event_id": "e", "occurred_at": "t"}),
+            json!({"principal": "p", "event": "disabled", "event_id": "e"}),
             json!({"principal": "p", "event": "disabled"}),
         ] {
             assert_eq!(record_lifecycle(&log, &bad)["isError"], true, "{bad}");

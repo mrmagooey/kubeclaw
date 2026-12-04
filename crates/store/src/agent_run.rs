@@ -13,6 +13,10 @@ pub const RESULT_PREVIEW_CHARS: usize = 2000;
 /// The fixed `result_preview` of a run ended by recovery (its owner process stopped). The original startup-reconcile text.
 pub const RECOVERED_PREVIEW: &str = "the coordinator restarted while this run was in progress";
 
+/// The six terminal statuses as stored (the complement of `Pending`, `Running`, `Waiting`); a unit test ties it to
+/// [`RunStatus::is_terminal`]. The retention pass deletes only rows in one of these.
+pub const TERMINAL_STATUSES: [&str; 6] = ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStatus {
     Pending,
@@ -80,12 +84,14 @@ impl From<&crate::attachment_handle::AttachmentSummary> for RunAttachment {
     }
 }
 
-/// Who started a run (G10): the parent model's tool call, or a capability through the gateway.
+/// Who started a run (G10): the parent model's tool call, a capability through the gateway, or a user through the external
+/// agent-run API (`api`, `started_via` NULL).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StartedBy {
     #[default]
     Model,
     Capability,
+    Api,
 }
 
 impl StartedBy {
@@ -93,6 +99,7 @@ impl StartedBy {
         match self {
             StartedBy::Model => "model",
             StartedBy::Capability => "capability",
+            StartedBy::Api => "api",
         }
     }
 }
@@ -173,7 +180,7 @@ pub struct RunRow {
     pub chain_depth: i32,
     /// `[{handle, sha256, mime, size, name}]` (A7).
     pub attachments: Value,
-    /// `model` or `capability` (G10).
+    /// `model`, `capability` or `api` (G10, agent-run API).
     pub started_by: String,
     /// `capability:<name>` when a capability started the run.
     pub started_via: Option<String>,
@@ -388,6 +395,22 @@ pub async fn set_result_preview(pool: &PgPool, id: Uuid, owner: Option<(Uuid, i3
     .bind(preview)
     .bind(owner.map(|o| o.0))
     .bind(owner.map(|o| o.1))
+    .execute(pool)
+    .await?
+    .rows_affected()
+        > 0)
+}
+
+/// Writes the preview of an ended run only while it has none (one statement, so a concurrent preview is never overwritten). Same
+/// fencing as [`set_result_preview`] for the status; no owner form. Returns whether a row moved.
+pub async fn set_result_preview_if_empty(pool: &PgPool, id: Uuid, text: &str) -> anyhow::Result<bool> {
+    let preview: String = text.chars().take(RESULT_PREVIEW_CHARS).filter(|c| *c != '\0').collect();
+    Ok(sqlx::query(
+        "UPDATE agent_run SET result_preview = $2 WHERE id = $1 AND result_preview = '' \
+           AND status NOT IN ('pending', 'running', 'waiting')",
+    )
+    .bind(id)
+    .bind(preview)
     .execute(pool)
     .await?
     .rows_affected()
@@ -820,6 +843,318 @@ pub async fn list_page(
     .await?)
 }
 
+/// The system channel instance of the external agent-run API (`registry::API_CHANNEL_INSTANCE`).
+const API_INSTANCE: &str = crate::registry::API_CHANNEL_INSTANCE;
+
+/// What an API run id is for one principal ([`api_run_state`]).
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)] // the spec's shape; a short-lived value
+pub enum ApiRunState {
+    /// No run of this principal's API has the id and no task burned it: a start may use it.
+    Free,
+    /// The principal's own API run.
+    Existing(RunRow),
+    /// The run row is gone (erased) but its task `agent:<id>` remains, and task keys are unique forever: the id may not be reused.
+    Burned,
+}
+
+/// The state of API run `id` for `principal`: their row on `kubeclaw-api` is `Existing`; else a task with `source = 'agent'` and
+/// `external_key = agent:<id>` means `Burned`; else `Free`. Another principal's row is not visible here (a row of theirs reads as
+/// `Burned` through the task key only when their run row is gone, never as `Existing`).
+pub async fn api_run_state(pool: &PgPool, id: Uuid, principal: Uuid) -> anyhow::Result<ApiRunState> {
+    if let Some(row) = sqlx::query_as::<_, RunRow>(&format!(
+        "SELECT {COLUMNS} FROM agent_run WHERE id = $1 AND channel_instance_id = $2 AND principal = $3"
+    ))
+    .bind(id)
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(ApiRunState::Existing(row));
+    }
+    let burned: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM task WHERE source = 'agent' AND external_key = $1)")
+        .bind(crate::task::external_key(&crate::task::agent_external_id(id)))
+        .fetch_one(pool)
+        .await?;
+    Ok(if burned { ApiRunState::Burned } else { ApiRunState::Free })
+}
+
+/// An API run with its task's deadline.
+#[derive(Debug, Clone)]
+pub struct ApiRun {
+    pub row: RunRow,
+    /// `task.deadline_at` of the run's task; `None` when the run has no task.
+    pub deadline_at: Option<DateTime<Utc>>,
+}
+
+impl ApiRun {
+    /// The view of a run THIS call just inserted, built from the insert's own inputs with no database read: a fresh run is `pending`,
+    /// has no counters, no result and no owner. `created_at` and `deadline_at` come from the task row `create_task` returned.
+    pub fn fresh(new: &NewRun, id: Uuid, created_at: DateTime<Utc>, deadline_at: DateTime<Utc>) -> ApiRun {
+        ApiRun {
+            row: RunRow {
+                id,
+                profile: new.profile.clone(),
+                mode: new.mode.clone(),
+                principal: new.principal,
+                conversation_id: new.conversation_id,
+                channel_instance_id: new.channel_instance_id.clone(),
+                conversation_ref: new.conversation_ref.clone(),
+                parent_turn_id: new.parent_turn_id.clone(),
+                parent_tool_use_id: new.parent_tool_use_id.clone(),
+                task_id: new.task_id,
+                status: RunStatus::Pending.as_str().to_string(),
+                profile_snapshot: new.profile_snapshot.clone(),
+                effective_tools: new.effective_tools.clone(),
+                model: new.model.clone(),
+                task_text: new.task_text.clone(),
+                iterations: 0,
+                tool_calls: 0,
+                model_calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                result_preview: String::new(),
+                created_at,
+                started_at: None,
+                ended_at: None,
+                chain_depth: i32::try_from(new.chain_depth).unwrap_or(i32::MAX),
+                attachments: serde_json::to_value(&new.attachments).unwrap_or(Value::Array(Vec::new())),
+                started_by: new.started_by.as_str().to_string(),
+                started_via: new.started_via.clone(),
+                owner_instance: None,
+                lease_until: None,
+                resume_count: 0,
+                compactions: 0,
+                resumable: true,
+                execution: 0,
+                approvals: 0,
+                approval_reachable: new.approval_reachable,
+                run_depth: new.run_depth,
+                parent_run_id: new.parent_run_id,
+            },
+            deadline_at: Some(deadline_at),
+        }
+    }
+}
+
+/// The principal's API run `id` (a run of another principal, of another channel, or none is `None`), with the task's deadline.
+pub async fn get_api_run(pool: &PgPool, id: Uuid, principal: Uuid) -> anyhow::Result<Option<ApiRun>> {
+    let q = format!(
+        "SELECT {}, t.deadline_at AS api_deadline_at FROM agent_run r LEFT JOIN task t ON t.id = r.task_id \
+         WHERE r.id = $1 AND r.channel_instance_id = $2 AND r.principal = $3",
+        prefixed("r")
+    );
+    let Some(row) = sqlx::query(&q).bind(id).bind(API_INSTANCE).bind(principal).fetch_optional(pool).await? else {
+        return Ok(None);
+    };
+    let deadline_at: Option<DateTime<Utc>> = row.try_get("api_deadline_at")?;
+    Ok(Some(ApiRun { row: <RunRow as sqlx::FromRow<sqlx::postgres::PgRow>>::from_row(&row)?, deadline_at }))
+}
+
+/// One keyset page of the principal's API runs, newest first (as [`list_page`]); only `kubeclaw-api` rows of `principal`.
+pub async fn list_api_runs(
+    pool: &PgPool,
+    principal: Uuid,
+    status: Option<RunStatus>,
+    profile: Option<&str>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<RunRow>> {
+    let (after_ts, after_id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM agent_run \
+         WHERE channel_instance_id = $1 AND principal = $2 \
+           AND ($3::text IS NULL OR status = $3) \
+           AND ($4::text IS NULL OR profile = $4) \
+           AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+         ORDER BY created_at DESC, id DESC LIMIT $7"
+    ))
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .bind(status.map(RunStatus::as_str))
+    .bind(profile)
+    .bind(after_ts)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The task deadlines of the principal's API runs `ids` (one query for a list page); a run with no task has no entry.
+pub async fn api_deadlines(pool: &PgPool, principal: Uuid, ids: &[Uuid]) -> anyhow::Result<Vec<(Uuid, DateTime<Utc>)>> {
+    Ok(sqlx::query_as(
+        "SELECT r.id, t.deadline_at FROM agent_run r JOIN task t ON t.id = r.task_id \
+         WHERE r.id = ANY($1) AND r.channel_instance_id = $2 AND r.principal = $3",
+    )
+    .bind(ids)
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// The principal's API runs that are not finished (`pending`, `running`, `waiting`).
+pub async fn count_active_api_runs(pool: &PgPool, principal: Uuid) -> anyhow::Result<i64> {
+    Ok(sqlx::query_scalar(
+        "SELECT count(*) FROM agent_run WHERE channel_instance_id = $1 AND principal = $2 AND status IN ('pending', 'running', 'waiting')",
+    )
+    .bind(API_INSTANCE)
+    .bind(principal)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// The fixed namespace of the per-principal start lock of the external agent-run API.
+const API_START_LOCK_NAMESPACE: &str = "agent-run-api-start";
+
+/// The advisory-lock key text of one principal's API starts (hashed by the server with `hashtextextended`, as every advisory key here).
+fn api_start_lock_key(principal: Uuid) -> String {
+    format!("{API_START_LOCK_NAMESPACE}:{principal}")
+}
+
+/// A session advisory lock on one principal's API starts, held on a dedicated pooled connection (a transaction lock cannot span the
+/// separate statements of a start). Release it with [`ApiStartLock::unlock`]; dropped without that, the connection is detached from
+/// the pool and closed, which makes the server release the lock (a lock must never go back into the pool with its connection). It also
+/// holds the principal's in-process turn (so a same-user start waits before it takes anything scarce) and one permit of the
+/// process-wide gate that caps how many starts pin a connection at once.
+pub struct ApiStartLock {
+    conn: Option<sqlx::pool::PoolConnection<sqlx::Postgres>>,
+    key: String,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    _turn: PrincipalTurn,
+}
+
+/// The number of concurrent start-lock holders for a pool of `max_connections`: a quarter of it (at least 1), so the holders, which each
+/// pin a connection and need more for their own work, leave most of the pool to everything else.
+pub fn api_start_gate_permits(max_connections: u32) -> usize {
+    usize::try_from((max_connections / 4).max(1)).unwrap_or(1)
+}
+
+type PrincipalMutexes = std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+
+/// The process-wide start gate: a semaphore of [`api_start_gate_permits`] permits plus one in-process async mutex per principal. The
+/// mutex is taken BEFORE the permit, so a waiter of a user who already has a start in flight holds nothing scarce and cannot starve other
+/// users of permits. The map holds weak references and an entry is removed when the last holder or waiter of its principal is gone.
+#[derive(Clone)]
+pub struct ApiStartGate {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+    principals: std::sync::Arc<PrincipalMutexes>,
+}
+
+impl ApiStartGate {
+    pub fn new(permits: usize) -> Self {
+        ApiStartGate { permits: std::sync::Arc::new(tokio::sync::Semaphore::new(permits)), principals: Default::default() }
+    }
+
+    /// The number of map entries, dead ones included (tests assert it returns to zero once no start holds or waits).
+    pub fn map_len(&self) -> usize {
+        self.principals.lock().map(|m| m.len()).unwrap_or(0)
+    }
+
+    fn mutex_of(&self, principal: Uuid) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self.principals.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(live) = map.get(&principal).and_then(std::sync::Weak::upgrade) {
+            return live;
+        }
+        let fresh = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(principal, std::sync::Arc::downgrade(&fresh));
+        fresh
+    }
+}
+
+/// One principal's turn at the in-process mutex (held or being waited for). Dropping it releases the mutex and removes the principal's
+/// map entry when no other holder or waiter is left.
+struct PrincipalTurn {
+    gate: ApiStartGate,
+    principal: Uuid,
+    mutex: Option<std::sync::Arc<tokio::sync::Mutex<()>>>,
+    guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl Drop for PrincipalTurn {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        drop(self.mutex.take());
+        let mut map = self.gate.principals.lock().unwrap_or_else(|e| e.into_inner());
+        if map.get(&self.principal).is_some_and(|w| w.strong_count() == 0) {
+            map.remove(&self.principal);
+        }
+    }
+}
+
+/// Why [`lock_api_start`] gave up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartLockTimeout {
+    /// Another start of the SAME principal still held its turn or its advisory lock when the budget ran out (409 `request_in_progress`).
+    SamePrincipal,
+    /// The principal had its turn but no gate permit (or no pool connection) came free in time: other users' starts hold them (503 `start_busy`).
+    Busy,
+}
+
+/// Takes the principal's API start lock within `wait` in total, in this order: (1) the principal's in-process mutex, so a same-user
+/// waiter never holds a gate permit; (2) a permit of the gate (bounding the connections holders pin); (3) a pool connection and
+/// `pg_try_advisory_lock`, polled until the deadline (the lock is also what excludes another process). The permit, the mutex and the
+/// connection acquisition are bounded by what is left of `wait`; the try-lock query itself is a non-blocking statement and is not.
+/// The `Err` side says which kind of wait ran out. A waiter returns its connection to the pool between polls.
+pub async fn lock_api_start(
+    pool: &PgPool,
+    gate: &ApiStartGate,
+    principal: Uuid,
+    wait: Duration,
+) -> anyhow::Result<Result<ApiStartLock, StartLockTimeout>> {
+    let key = api_start_lock_key(principal);
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut turn = PrincipalTurn { gate: gate.clone(), principal, mutex: Some(gate.mutex_of(principal)), guard: None };
+    let waiting_on = turn.mutex.clone().unwrap_or_default();
+    let Ok(guard) = tokio::time::timeout_at(deadline, waiting_on.lock_owned()).await else {
+        return Ok(Err(StartLockTimeout::SamePrincipal));
+    };
+    turn.guard = Some(guard);
+    let Ok(Ok(permit)) = tokio::time::timeout_at(deadline, gate.permits.clone().acquire_owned()).await else {
+        return Ok(Err(StartLockTimeout::Busy));
+    };
+    // Once the try-lock has answered "held", running out of time is the same principal's doing (another start holds the lock).
+    let mut contended = false;
+    loop {
+        let Ok(conn) = tokio::time::timeout_at(deadline, pool.acquire()).await else {
+            return Ok(Err(if contended { StartLockTimeout::SamePrincipal } else { StartLockTimeout::Busy }));
+        };
+        let mut conn = conn?;
+        let got: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock(hashtextextended($1, 0))").bind(&key).fetch_one(&mut *conn).await?;
+        if got {
+            return Ok(Ok(ApiStartLock { conn: Some(conn), key, _permit: permit, _turn: turn }));
+        }
+        drop(conn);
+        contended = true;
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Err(StartLockTimeout::SamePrincipal));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+impl ApiStartLock {
+    /// Releases the lock and returns the connection to the pool. A failed unlock closes the connection instead (which also releases it).
+    pub async fn unlock(mut self) {
+        let Some(mut conn) = self.conn.take() else { return };
+        let released: Result<bool, sqlx::Error> =
+            sqlx::query_scalar("SELECT pg_advisory_unlock(hashtextextended($1, 0))").bind(&self.key).fetch_one(&mut *conn).await;
+        if !matches!(released, Ok(true)) {
+            tracing::warn!(?released, "could not release the agent-run API start lock; the connection is closed");
+            drop(conn.detach());
+        }
+    }
+}
+
+impl Drop for ApiStartLock {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            drop(conn.detach());
+        }
+    }
+}
+
 /// The outcome of [`park_run`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Park {
@@ -961,4 +1296,19 @@ pub async fn pending_approval_id(pool: &PgPool, run: Uuid) -> anyhow::Result<Opt
 /// The run's stored `parked_call` (P16), if any: what a resume of an approved or refused parked call acts on.
 pub async fn parked_call_of(pool: &PgPool, run: Uuid) -> anyhow::Result<Option<Value>> {
     Ok(sqlx::query_scalar("SELECT parked_call FROM agent_run WHERE id = $1").bind(run).fetch_optional(pool).await?.flatten())
+}
+
+#[cfg(test)]
+mod terminal_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_statuses_are_exactly_the_terminal_run_statuses() {
+        let all = ["pending", "running", "waiting", "completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"];
+        for s in all {
+            let terminal = RunStatus::parse(s).unwrap().is_terminal();
+            assert_eq!(TERMINAL_STATUSES.contains(&s), terminal, "{s}");
+        }
+        assert_eq!(TERMINAL_STATUSES.len(), all.iter().filter(|s| RunStatus::parse(s).unwrap().is_terminal()).count());
+    }
 }

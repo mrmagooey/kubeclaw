@@ -1536,10 +1536,7 @@ async fn presence_brackets_a_covered_turn_with_zero_chunks() {
 
 #[tokio::test]
 async fn mid_turn_compaction_never_summarises_held_text_and_the_next_prompt_still_has_it() {
-    let usage = |n: u32| StreamEvent::Usage {
-        input_tokens: n,
-        output_tokens: None,
-    };
+    let usage = |n: u32| StreamEvent::usage(n, None);
     let script = vec![
         vec![
             StreamEvent::TextDelta("HELD-TEXT ".into()),
@@ -1623,10 +1620,7 @@ async fn a_covered_scheduled_turn_with_tool_iterations_emits_zero_chunks() {
 
 #[tokio::test]
 async fn mid_turn_compaction_summarises_a_prefix_that_contains_a_held_row_without_its_text() {
-    let usage = |n: u32| StreamEvent::Usage {
-        input_tokens: n,
-        output_tokens: None,
-    };
+    let usage = |n: u32| StreamEvent::usage(n, None);
     let call = |id: &str| StreamEvent::ToolCall {
         id: id.into(),
         name: "mail__peek".into(),
@@ -1720,10 +1714,7 @@ fn calls(list: &[(&str, &str)]) -> Vec<StreamEvent> {
     v
 }
 fn usage(input: u32, output: Option<u32>) -> StreamEvent {
-    StreamEvent::Usage {
-        input_tokens: input,
-        output_tokens: output,
-    }
+    StreamEvent::usage(input, output)
 }
 /// `[(name, source, outcome)]` of a report's tools, asserting every duration is an integer.
 fn tool_triples(report: &Value) -> Vec<(String, String, String)> {
@@ -2546,7 +2537,7 @@ async fn a_covered_turn_reloaded_after_compaction_still_replays_held_rows_with_t
     let think = |sig: &str| {
         StreamEvent::ThinkingBlock(json!({"type": "thinking", "thinking": format!("PRIVATE-{sig}"), "signature": format!("SIG-{sig}")}))
     };
-    let usage = |n: u32| StreamEvent::Usage { input_tokens: n, output_tokens: None };
+    let usage = |n: u32| StreamEvent::usage(n, None);
     let call = |id: &str| StreamEvent::ToolCall { id: id.into(), name: "mail__peek".into(), arguments: json!({}) };
     let tool_end = || StreamEvent::End { stop_reason: "tool_use".into() };
     let script = vec![

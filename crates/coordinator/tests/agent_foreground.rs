@@ -103,7 +103,7 @@ fn text_turn(t: &str) -> Vec<StreamEvent> {
 fn text_usage(t: &str, input: u32, output: u32) -> Vec<StreamEvent> {
     vec![
         StreamEvent::TextDelta(t.to_string()),
-        StreamEvent::Usage { input_tokens: input, output_tokens: Some(output) },
+        StreamEvent::usage(input, Some(output)),
         StreamEvent::End { stop_reason: "end_turn".into() },
     ]
 }
@@ -488,7 +488,7 @@ async fn run_uses_its_models_context_window() {
     // A reply measuring a 46000-token prompt: over the limit of a 64000 window (48000 - 4096), far under that of the default 200000.
     async fn go(windows: &[(&str, u32)]) -> String {
         let mut first = tool_call("r1", "http_get", json!({}));
-        first.insert(1, StreamEvent::Usage { input_tokens: 46_000, output_tokens: Some(5) });
+        first.insert(1, StreamEvent::usage(46_000, Some(5)));
         let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![first, text_turn("FINAL")]);
         let mut w = world(router, page_jobs(), &["http_get"]).await;
         sqlx::query("UPDATE agent_profile SET model = 'small' WHERE name = 'general'").execute(&w.pool).await.unwrap();
@@ -506,7 +506,7 @@ async fn a_run_without_its_own_model_uses_the_coordinator_window() {
     // The profile names no model, so the run runs on the coordinator's model and window like the parent: an entry for that model's name
     // must not shrink it (the 46000-token prompt fits the 200000 window, not a 64000 one).
     let mut first = tool_call("r1", "http_get", json!({}));
-    first.insert(1, StreamEvent::Usage { input_tokens: 46_000, output_tokens: Some(5) });
+    first.insert(1, StreamEvent::usage(46_000, Some(5)));
     let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![first, text_turn("FINAL")]);
     let mut w = world(router, page_jobs(), &["http_get"]).await;
     let model = w.deps.model.clone();
@@ -654,7 +654,7 @@ async fn mandatory_result_guard_withholds_a_run_result() {
 async fn context_exhaustion_returns_a_final_report() {
     // The first reply measures a prompt right at the limit (window 200k: threshold 150k minus the 4096 output reserve).
     let mut first = tool_call("r1", "http_get", json!({}));
-    first.insert(1, StreamEvent::Usage { input_tokens: 146_000, output_tokens: Some(5) });
+    first.insert(1, StreamEvent::usage(146_000, Some(5)));
     let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run("go", vec![first, text_turn("FINAL: what I found")]);
     let w = world(router, page_jobs(), &["http_get"]).await;
     turn(&w).await;
@@ -930,7 +930,7 @@ async fn usage_is_recorded_on_the_run_row() {
     let router = Router::new(vec![calls(&[run_call("c1", "go")]), text_turn("end")]).run(
         "go",
         vec![
-            vec![StreamEvent::Usage { input_tokens: 100, output_tokens: Some(10) }]
+            vec![StreamEvent::usage(100, Some(10))]
                 .into_iter()
                 .chain(tool_call("r1", "http_get", json!({})))
                 .collect(),
@@ -1038,7 +1038,7 @@ async fn refused_foreground_call_stores_no_task_text() {
 
 #[tokio::test]
 async fn parent_cancel_records_run_usage() {
-    let first: Vec<StreamEvent> = vec![StreamEvent::Usage { input_tokens: 100, output_tokens: Some(10) }]
+    let first: Vec<StreamEvent> = vec![StreamEvent::usage(100, Some(10))]
         .into_iter()
         .chain(tool_call("r1", "http_get", json!({})))
         .collect();

@@ -257,9 +257,11 @@ content-type: application/json
 - Everything else (`tools`, `tool_choice`, `response_format`, `logprobs`, `modalities`, `audio`, `web_search_options`,
   `service_tier`, `store`, `user`, ...) passes through to the upstream untouched and is priced and judged there.
 - **Streaming.** `"stream": true` streams the upstream's SSE back unchanged (the in-flight permit is held until the stream
-  ends or you disconnect). The gateway does not rewrite your body: ask for usage yourself with
-  `"stream_options": {"include_usage": true}` (the final chunk then carries `usage` and an empty `choices`; the stream ends
-  with `data: [DONE]`). Usage is logged by the gateway only when the upstream sent it; nothing is metered from it.
+  ends or you disconnect). The gateway always asks the upstream for usage on a streamed call (it sets
+  `stream_options.include_usage = true`, keeping your other `stream_options`), and the usage it reads is what the usage ledger and budgets
+  count, so a streamed call is metered whether or not you ask. The final chunk (`usage` with an empty `choices`) reaches you only when you
+  ask for it yourself with `"stream_options": {"include_usage": true}`; otherwise the gateway removes it from your stream. The stream ends
+  with `data: [DONE]`. An upstream that sends no usage leaves the call unmeasured (no ledger row, no budget spend).
 
   ```python
   stream = client.chat.completions.create(
@@ -417,8 +419,67 @@ A verified example is `reference/capability-summarise` (tool
 Every request the coordinator or gateway sends your capability carries
 `Authorization: Bearer <identity token>`. Verify it before doing any work and
 before calling the gateway; reject the request if it fails. The verified
-pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
-`fetch_keys`, `verify_with_refresh`).
+pattern is the capability SDK, `kubeclaw-capability-sdk` (`crates/capability-sdk`): `bearer_token` reads the header,
+`KeyClient::load` (feature `fetch`) fetches `/keys` at startup (10 s timeout, 1 MiB cap, retrying with backoff), `KeyClient::verify_with_refresh` (feature `fetch`) caches it and refreshes it, single-flight
+and at most once per 5 s, ONLY when a token names an unknown `kid` (a bad token never causes a fetch). It is the strict tool-call check: it
+accepts a token with no `purpose` and nothing else; `verify_purpose_with_refresh(token, aud, Purpose::Probe | Lifecycle | TaskEvent)` is the
+check for the hooks that carry a purpose. Every failure is a typed, `#[non_exhaustive]` `VerifyError` whose `Display` is the rejection text.
+`VerifyingKeyRing::verify_identity` is the check itself. The SDK's typed hook arguments and results (`kubeclaw_capability_sdk::hooks`) are forward compatible: unknown fields are ignored, an
+unrecognised enum value reads as `Unknown`, and the types are `#[non_exhaustive]`; the proto schemas stay the authority for what the
+coordinator sends. `HookResult` builds the hook results (`HookResult::text`, `HookResult::veto`), and `HookMeta::drop_rich` and
+`Content::resource_link` (with `uri` and `title`) set the `kubeclaw/drop_rich` marker and a `resource_link` block.
+
+**Choose the verifier per request, fail closed.** The reference capabilities (`capability-echo`, `capability-summarise`,
+`capability-external` and `capability-auth-proxy`) all use `KeyClient`. `capability-echo`, `capability-summarise` and `capability-external` choose the verifier per request from the parsed request body, never from
+the token; the auth-proxy verifies any-purpose and fences by body. `verify_any_purpose_with_refresh` (any `purpose`) applies ONLY to `initialize`, `tools/list`, `notifications/*` and the
+`DELETE /mcp` that ends a session, because those run no tool. The lifecycle hooks use `Purpose::Lifecycle`, the task hook uses
+`Purpose::TaskEvent`, and everything else is strict (`verify_with_refresh`, a token with no `purpose`): a `tools/call`, an unknown method such as
+`ping`, a batch body, and a `tools/call` with no string name. A probe, lifecycle or task_event token therefore never runs a tool.
+`verify_any_purpose_with_refresh` is for body-fencing proxies only (the auth-proxy is the one consumer): it is unsafe for tool calls on its own.
+The order is: read the bearer, parse the body, choose, verify, dispatch. (`capability-echo` and `capability-summarise` use axum's `Json` extractor, so a malformed body is refused (400/415) before auth and nothing is dispatched; `capability-external` and the example verify strictly first, so a malformed body gets 401 unless the token is valid.)
+
+**Worked example.** `crates/capability-sdk/examples/minimal_capability.rs` is a compiled, tested capability (`cargo run -p
+kubeclaw-capability-sdk --example minimal_capability --features fetch`). Its verifier choice is:
+
+```rust
+let parsed = serde_json::from_slice::<Value>(&body);
+// A body that does not parse is verified strictly first: 401 for a bad token, 400 only for a good one.
+let (choice, tool) = match &parsed {
+    Ok(req) => verifier_for(req),
+    Err(_) => (Choice::Strict, None),
+};
+let verified = match choice {
+    Choice::AnyPurpose => {
+        app.keys
+            .verify_any_purpose_with_refresh(token, app.audience)
+            .await
+    }
+    Choice::Strict => app.keys.verify_with_refresh(token, app.audience).await,
+};
+```
+
+and a typed hook, parsing the arguments with the SDK type and answering with the SDK result type:
+
+```rust
+let args = match serde_json::from_value::<OnTurnPreArgs>(arguments.clone()) {
+    ...
+let result = if text.contains("forbidden") {
+    HookResult::veto("that word is not allowed here")
+} else {
+    HookResult::text(format!("turn kind: {:?}", args.turn_kind))
+};
+```
+
+The reference vehicles (`reference/capability-echo/src/main.rs`, `reference/capability-summarise/src/main.rs`,
+`reference/capability-external/src/main.rs`, `reference/capability-auth-proxy/src/proxy.rs`) follow the same shape.
+Depend on it from a tag (channel adapter guide, section 17):
+
+```toml
+kubeclaw-capability-sdk = { git = "https://github.com/mrmagooey/kubeclaw.git", tag = "v0.1.0", features = ["fetch"] }
+```
+
+(`rev = "<sha>"` until the first tag exists.) The `mint` feature is a signing key ring for tests and the conformance harness; an author
+does not need it, because only the broker signs tokens in production.
 
 - **Keys.** `GET {broker_url}/keys` (unauthenticated; the keys are public)
   returns JSON `{"verifying_keys": {"<kid>": "<base64url Ed25519 public key,
@@ -434,7 +495,7 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   the signature against that key, that it has not expired (no clock-skew
   leeway), that its type claim marks it an identity token, and that `aud`
   equals your own registered capability name
-  (`VerifyingKeyRing::verify_identity`, `crates/broker/src/token.rs`).
+  (`VerifyingKeyRing::verify_identity`, `crates/capability-sdk/src/verify.rs`).
 - **Claims you get:** `sub` (the charged principal's UUID; that principal's username is the
   user's own, or `svc:<capability>` for a service principal), `channel_instance` and `conversation_ref`. The
   last two are empty strings in service mode, including calls that arrive
@@ -442,9 +503,27 @@ pattern is `reference/capability-echo/src/main.rs` (`bearer_token`,
   claims of section 5c. `principal` is the Rust field name on `IdentityClaims` after verification; it is not a claim on the wire.
 - **Tool Jobs.** A tool Job's identity file uses `aud` = `tool:<name>`, not the bare name (see
   section 5c).
-- **Rotation.** On any verification failure (typically an unknown `kid`
-  after the broker rotated keys), refresh the key set once and retry once
-  before rejecting. A token that still fails against fresh keys is rejected.
+- **Rotation.** Refresh the key set ONLY on an unknown `kid` (after the broker rotated keys), single-flight and rate-limited to
+  once per 5 s, then retry once before rejecting; a token that still fails against fresh keys is rejected. A bad signature or an expired
+  token never causes a fetch. Always rotate under a new `kid`: a key re-issued under an existing `kid` is not picked up until restart.
+
+### Verifying with a stock JOSE library (TypeScript)
+
+A TypeScript capability needs no SDK: the broker serves its keys as a JWK Set, and stock `jose` verifies the token against it.
+
+```ts
+import { createRemoteJWKSet, jwtVerify } from "jose";
+const jwks = createRemoteJWKSet(new URL(`${process.env.KUBECLAW_BROKER_URL}/keys.jwks`));
+export async function verifyIdentity(token: string, capabilityName: string) {
+  const { payload } = await jwtVerify(token, jwks, { audience: capabilityName, algorithms: ["EdDSA"], clockTolerance: 0 });
+  if (payload.typ !== "identity") throw new Error("not an identity token");
+  return payload; // sub, channel_instance, conversation_ref, purpose, ... (the claims table above)
+}
+```
+
+- The remote set refetches on an unknown `kid` (jose's cooldown applies), which covers key rotation.
+- A tool Job passes `tool:<name>` as the audience (section 5c), not the bare capability name.
+- A `purpose` claim must be fenced by the caller: a probe, lifecycle or task-event token verifies like any other (sections 5m and 5o).
 
 ### Identity token claims on the wire
 
@@ -476,7 +555,7 @@ Use this to check your verifier. This key pair exists only in this guide. It is 
 your verifier must load keys only from the broker's `/keys`. In your own unit tests you may load this key pair directly; do not ship any
 code path in your capability that accepts it. The seed is the Ed25519 private key; the token is signed with it and has a far-future `exp`
 (2100-01-01) so the vector stays valid. Verifying the token with the public key and the audience `echo` must succeed;
-any other audience must fail. A broker unit test (`crates/broker/src/token.rs`) checks this vector and the claim table
+any other audience must fail. A test in the broker crate (`crates/broker/tests/sdk_guide_docs.rs`, which depends on the SDK) checks this vector and the claim table
 above against the code, so neither can drift unnoticed.
 
 ```text
@@ -548,7 +627,7 @@ unknown key under it is rejected at `put`.
 
 Three states are distinct and a verifier must keep them so: **absent** (not declared, or not
 disclosed), **`[]`** (a group list that is declared and empty) and **`null`** (an email that is
-declared and not on record). In Rust, `kubeclaw-broker` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`, `channel_trust: Option<String>`,
+declared and not on record). In Rust, `kubeclaw-capability-sdk` exports `IdentityClaims`, which is `#[non_exhaustive]` with `channel_verified: Option<bool>`, `channel_trust: Option<String>`,
 `username: Option<String>`, `email: Option<Option<String>>` and
 `groups: Option<Vec<GroupClaim>>` and `conversation_kind: Option<String>`, where `GroupClaim { name, source }`.
 
@@ -1678,7 +1757,8 @@ this release, because an older replica ignores the stored member and would offer
 
 `kubeclaw-conformance-capability` (crate `conformance/capability`) is an MCP client you point at your endpoint to prove it
 interoperates with the coordinator (section 5i) and verifies tokens (section 5b). It speaks raw HTTP, needs no coordinator
-and no cluster, and mints its own tokens.
+and no cluster, and mints its own tokens. The crate depends on `kubeclaw-capability-sdk` (feature `mint`), not on the broker, so
+it builds and packages on its own; it is published with the other artifacts under the one tag (channel adapter guide, section 17).
 
 ```
 kubeclaw-conformance-capability --url http://127.0.0.1:8080/mcp --audience my-capability \
@@ -1726,7 +1806,7 @@ qualified-name pattern and the `inputSchema` check.
 | C18 | task_event token refused on tools/call (5o) | with `--tool`: a `purpose` = `task_event` token is rejected on `tools/call` of that tool (a refusal at initialize is tolerated); SKIP otherwise |
 
 C15 and C16 test the purpose fence. C18 tests it for `task_event` tokens. `verify_identity` accepts any `purpose`, so only your capability can enforce it: nothing else in the
-platform stops a probe, lifecycle or task_event token from running a normal tool. A sketch of the check, on the verified claims, before you run any tool:
+platform stops a probe, lifecycle or task_event token from running a normal tool. The SDK does this for you: use the strict verifier for tool calls (see the worked example in section 5b). A sketch of the check, if you write it yourself, on the verified claims, before you run any tool:
 
 ```rust
 // `claims` came from verify_identity (section 5b). A token with a purpose may call only the hook it is for: a probe token never
@@ -1770,8 +1850,9 @@ event, not the caller).
 
 **The token.** `Authorization: Bearer <identity token>` as in [section 5b](#5b-verifying-the-identity-token), with `aud` = your capability
 name, `purpose` = `lifecycle` and `sub` = `channel_instance` = `conversation_ref` = `kubeclaw-lifecycle` (not a UUID; there are no
-principal claims, the user is in the arguments). Verify it exactly as section 5b says. `verify_identity` accepts any purpose, so the fence is yours:
-refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool. More generally, any token with a `purpose` may call only the hook it is for (section 5o).
+principal claims, the user is in the arguments). Verify it exactly as section 5b says. `verify_identity` accepts any purpose, so the fence is yours
+(in Rust, `VerifyingKeyRing::verify_lifecycle` is that fence for the lifecycle hooks, and `verify_call` refuses a token with any purpose; the arguments
+deserialize into the SDK's `LifecycleArgs`, whose `event` is the `LifecycleEvent` enum): refuse these three hooks for any token whose `purpose` is not `lifecycle`, and refuse a `lifecycle` token on every other tool. More generally, any token with a `purpose` may call only the hook it is for (section 5o).
 
 **The delivery contract.**
 - Delivery is at-least-once, not exactly-once: **deduplicate by `event_id`** (a retry or a slow answer after the lease can repeat an event).
@@ -1794,10 +1875,10 @@ the payload is a UUID and an event name only.
 An attachment hook turns what the user sent (a voice note, a photo) into content the model can use: a transcript, a caption, a
 description. Declare `kubeclaw.on_attachment` in the manifest's `hooks` array and serve a tool of that name. Both spellings are valid:
 `kubeclaw.on_attachment` is the preferred one and `kubeclaw/on_attachment` stays accepted. The same goes for every reserved hook
-(`kubeclaw.on_turn_pre`, `kubeclaw.on_turn_post`, `kubeclaw.on_principal_disabled`, `kubeclaw.on_principal_enabled`,
-`kubeclaw.on_principal_erased`). Declaring both spellings of the same hook is a 400. The coordinator calls your capability with the
+(`kubeclaw.on_turn_pre`, `kubeclaw.on_turn_reply`, `kubeclaw.on_turn_post`, `kubeclaw.on_tool_result`, `kubeclaw.on_tool_call`,
+`kubeclaw.on_principal_disabled`, `kubeclaw.on_principal_enabled`, `kubeclaw.on_principal_erased`, `kubeclaw.on_task_complete`). Declaring both spellings of the same hook is a 400. The coordinator calls your capability with the
 spelling you declared, so serve that one (answering both is harmless). Any tool name that starts with `kubeclaw.` or `kubeclaw/` is never shown to the model and is
-refused on the gateway's `/mcp`, whether or not it is one of the six hook names.
+refused on the gateway's `/mcp`, whether or not it is one of the ten hook names (the ten are listed in the manifest reference, [section 5r](#5r-capability-manifest-reference)).
 
 **The call.** `tools/call` of `kubeclaw.on_attachment` with `arguments` `{"attachments": [block, ...]}`. Each block has:
 
@@ -1873,7 +1954,7 @@ conversation: the next turn does not see it unless you return it again. Text you
 
 **Audio needs a transcript.** If the message has an audio attachment, at least one capability that was sent audio must return a text block with
 non-whitespace text. Otherwise the turn fails with a fixed "audio attachments need a transcription capability" error: an image captioner that
-received the audio and returned nothing for it does not count, and neither does a capability whose `mime` filter excluded the audio.
+received the audio and returned nothing for it does not count, and neither does a capability whose `mime` filter excluded the audio. With `KUBECLAW_STT_UPSTREAM` set, the coordinator transcribes uncovered audio itself (see INSTALL "Voice and audio").
 
 **Documents are opt-in.** A document is a new kind of data, so a hook that was deployed for images or audio is never sent one unless its manifest says so: add `application/pdf` (or `application/*`, `text/*`) to its `hook_config` `mime` filter; an explicit wildcard entry such as `text/*` or `application/*` counts as asking for documents. If the message has a document attachment, at least one capability that was sent a document must return a text block with non-whitespace text. Otherwise the turn fails before anything is stored with the fixed error `document attachments need a capability whose on_attachment mime filter covers them; none is enabled`; a capability that received the document and returned nothing does not count, and neither does one whose filter excluded it. The fixed error applies only to a document whose type the provider cannot read; the types it can read are sent natively, as described below. When audio and documents are both uncovered the audio error is the one the user sees. Coverage is per document: a document is covered when a capability that was sent it returns a text block with non-whitespace text. One capability's non-blank text covers every document that capability was sent, so return empty or blank text for attachments you did not handle (non-blank text marks every document you received as covered and suppresses native delivery), and put the `index` or `name` in your text when it matters. The coordinator does not sniff document bytes (it stores the type the channel declared, as for images and audio), so treat them as untrusted and possibly mis-labelled: a `.docx` may not be a zip, a `.pdf` may not be a PDF. A document that no capability covers goes to the model in the provider's own format when the provider can read its type (with Anthropic: `application/pdf`, `text/plain`, `text/markdown`, `text/csv` and `application/json`; the Office types are never sent natively), and the message is refused with the fixed error above when it cannot. A text document is decoded as UTF-8 and invalid UTF-8 bytes become replacement characters. A native document is sent for the current turn only: later turns and summaries see the `[attachment att_...: ...]` label, and a compaction in the middle of a turn that folds the message away drops it from the rest of that turn. Behaviour change: a PDF or text document that no hook covers used to be refused and never reached the model provider; it is now sent to the provider. To keep documents away from the provider, deploy an `on_attachment` hook whose `mime` filter covers the type; its text then replaces the document. The native documents of one message must fit a quarter of the context window less 2048 tokens (a text document counts one token per 3 bytes, a PDF 50 tokens per KiB) and 20 MiB of base64, otherwise the turn fails with the fixed error `the documents in this message are too large for the model to read directly; send a smaller document, or ask the operator to enable a capability that extracts them`. The provider enforces its own limits: a PDF over 100 pages is rejected by the provider and the turn ends with the generic error. Upgrade note: a deployed hook whose `mime` filter is `text/*` or `application/*` starts receiving documents when the coordinator is upgraded.
 
@@ -1959,7 +2040,7 @@ A withheld tool result does not end the turn: the model sees the fixed text and 
 channel sees a start and an error end; the wire error code stays `turn_error`). The turn's outcome is `refused` for a deny and `failed` for a closed Failure.
 
 **What you receive.** `on_tool_result` arguments (schema `crates/proto/schemas/hook-on-tool-result-args.schema.json`):
-`{"tool": "echo__echo", "source": "builtin" | "registry" | "capability" | "sandbox" | "task", "is_error": <bool>, "turn_kind": "inbound" | "scheduled" | "task_result" | "agent_run", "content": [...]}` (`"agent_run"` for a call a subagent run made, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)).
+`{"tool": "echo__echo", "source": "builtin" | "registry" | "capability" | "sandbox" | "task", "is_error": <bool>, "turn_kind": "inbound" | "scheduled" | "task_result" | "agent_run", "content": [...], "agent_started_via": "capability:<name>"}` (`"agent_run"` for a call a subagent run made, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent); `agent_started_via` only inside a run a capability started; `content` only with `include_content`).
 `content` is the raw MCP content array exactly as the tool returned it, and is present only with `include_content`; without it you see the metadata only. The request
 `_meta` carries `kubeclaw/turn_id` and `kubeclaw/tool_use_id`; tool arguments are never sent (an `on_tool_call` guard is the one hook that receives arguments, see [5n-3](#5n-3-argument-guard-kubeclawon_tool_call)). The payload is built per capability under the 8 MiB inline ceiling; oversize is a
 Failure. A replacement is your text blocks joined with `"\n"` (non-text blocks are ignored), at most the call's `max_response_bytes`, and then flows through the normal
@@ -2061,7 +2142,21 @@ Spec: `docs/specs/2026-10-30-v2-tool-call-guard.md`. An argument guard is a capa
 {"tool": "mail__send", "source": "capability", "turn_kind": "inbound", "arguments": {...}, "capability": "mail", "raw_tool": "send"}
 ```
 
-`tool` is the model-visible name; `source` is `"builtin"`, `"registry"`, `"capability"` or `"sandbox"` (a `kubeclaw/sandbox_exec` call); `turn_kind` is `"inbound"`, `"scheduled"`, `"task_result"` or `"agent_run"` (a call made inside a subagent run, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent); a strict mandatory guard must accept it). `capability` and `raw_tool` are present only for `source: "capability"`. `arguments` is the JSON the model sent, validated against the tool's input schema except for builtin (`kubeclaw/*`) tools, whose arguments are checked later by the tool itself (`kubeclaw/sandbox_exec` is the exception: its arguments ARE schema-checked before the guard, unlike the other `kubeclaw/*` builtins); a guard must not assume a builtin's arguments are a well-formed object. For `kubeclaw/sandbox_exec` the guard sees `argv` BEFORE basename resolution (the model's `argv[0]` as sent), so a guard denying `/bin/rm` must also deny the bare `rm`. The request `_meta` carries `kubeclaw/turn_id` and `_meta["kubeclaw/tool_use_id"]`. The payload is built per capability under the 8 MiB inline ceiling; an oversize payload is a Failure.
+Every field (built by `tool_call_args` and `tool_call_args_for`, `crates/coordinator/src/turn/hooks.rs:1451-1480`; pinned to the schema, which allows no other key):
+
+| Field | Type | Present | Meaning |
+|---|---|---|---|
+| `tool` | string | always | The model-visible tool name (`<cap>__<tool>` for a capability tool). |
+| `source` | `"builtin"`, `"registry"`, `"capability"`, `"sandbox"` | always | Where the tool comes from; `"sandbox"` is a `kubeclaw/sandbox_exec` call. |
+| `turn_kind` | `"inbound"`, `"scheduled"`, `"task_result"`, `"gateway"`, `"agent_run"` | always | The kind of turn. `"gateway"` is a call another capability makes through the workload gateway's `/mcp` under a user-mode delegation (no model turn exists; no `kubeclaw/tool_use_id`; 5n-4); `"agent_run"` is a call made inside a subagent run (5p). |
+| `arguments` | any JSON | always | What the model sent (validated, see below). |
+| `capability` | string | only when `source` is `"capability"` | The capability that serves the tool. |
+| `raw_tool` | string | only when `source` is `"capability"` | The tool's name as that capability lists it. |
+| `agent_started_via` | string `capability:<name>` | only inside a subagent run that a capability started | Who started the run; never present for a model-started run or an ordinary turn or a gateway call (`ctx.started_via`). `on_tool_result` carries it too. |
+
+A guard that checks `turn_kind` strictly must accept all five values.
+
+`tool` is the model-visible name; `source` is `"builtin"`, `"registry"`, `"capability"` or `"sandbox"` (a `kubeclaw/sandbox_exec` call); `turn_kind` is `"inbound"`, `"scheduled"`, `"task_result"`, `"gateway"` (a call through the workload gateway's `/mcp`) or `"agent_run"` (a call made inside a subagent run, [5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)); a strict mandatory guard must accept all five. `capability` and `raw_tool` are present only for `source: "capability"`. `arguments` is the JSON the model sent, validated against the tool's input schema except for builtin (`kubeclaw/*`) tools, whose arguments are checked later by the tool itself (`kubeclaw/sandbox_exec` is the exception: its arguments ARE schema-checked before the guard, unlike the other `kubeclaw/*` builtins); a guard must not assume a builtin's arguments are a well-formed object. For `kubeclaw/sandbox_exec` the guard sees `argv` BEFORE basename resolution (the model's `argv[0]` as sent), so a guard denying `/bin/rm` must also deny the bare `rm`. The request `_meta` carries `kubeclaw/turn_id` and `_meta["kubeclaw/tool_use_id"]`. The payload is built per capability under the 8 MiB inline ceiling; an oversize payload is a Failure.
 
 **Verdicts.** The same `_meta["kubeclaw/verdict"]` channel as 5n-1, with two more values (`rewrite` and `ask`):
 
@@ -2370,6 +2465,8 @@ A BACKGROUND run whose coordinator restarted (or was stopped for a deploy) is re
 
 Spec: `docs/specs/2026-11-23-v2-gateway-agent-runs.md`. Operator notes: `docs/INSTALL.md`, "Operating subagents"; admin view: `docs/ADMIN-API.md`, "Subagents". A capability that is called during a live turn can start a subagent run of an operator-defined profile ([5p](#5p-subagents-kubeclawrun_agent-kubeclawstart_agent)) and take its report, without the model asking for it. Background runs are not available this way: only the synchronous, in-turn form exists.
 
+**Two routes share the path `POST /v1/agent-runs`.** This section is about the one on the workload gateway: it is synchronous (the call returns the report when the run ends), a capability calls it with a capability delegation token in `x-kubeclaw-delegation`, and it works only inside a live turn. The route of the same path on the admin listener is another API for users and their automation: it is asynchronous (`202` with a run id, then `GET /v1/agent-runs/<id>`), it is called with a user session token or an API key, and it is not available to a capability. See `docs/ADMIN-API.md`, "Agent runs API", and `docs/INSTALL.md`, "The agent runs API".
+
 ### Declare it
 
 List the profiles you may start in `uses.agents` ([section 1](#1-declare-uses)); add `uses.attachments` too if you pass attachments. The user must hold `invoke tool:kubeclaw/run_agent` and `invoke agent:<profile>` (and `invoke tool:kubeclaw/read_attachment` when you pass attachments), under the channel ceiling, exactly as for a model-started run. Neither is seeded.
@@ -2451,6 +2548,51 @@ Errors use the gateway's Anthropic-shaped body (`{"type": "error", "error": {"ty
 The run's context is `origin: not_direct`, so per-user service credentials are not available to its tools, the same as for background runs.
 
 The run's tools are the profile's tools narrowed by the user's grants and the channel ceiling, exactly as for a model-started run. They are NOT bounded by your own `uses`. Listing a profile in `uses.agents` therefore lets your capability drive that profile's whole tool set with task text of its own choosing, as the user, so operators must review the profile's tools before listing it (risk 312). Declare only the profiles you need, and say in your own documentation what task text you send.
+
+## 5r. Capability manifest reference
+
+Every field of a capability manifest, from `crates/proto/schemas/manifest-capability.schema.json` (no other key is allowed: `additionalProperties: false`) and
+the checks on `PUT /admin/registry/capabilities/<name>` (`kubeclaw-admin registry put capability <file>`;
+`parse_capability_manifest` and `validate_parsed_capability` in `crates/coordinator/src/admin/registry_routes.rs:517-600`, helpers in
+`crates/coordinator/src/admin/validation.rs`). Stored manifests are never re-validated at load, only at PUT.
+
+| Field | Type | Required | Default | Meaning |
+|---|---|---|---|---|
+| `name` | string `^[a-z0-9]+(_[a-z0-9]+)*$`, at most 61 characters | yes | | The capability's name (section "Capability names"). Not in the reserved `kubeclaw` namespace. |
+| `image` | string, digest-pinned (`...@sha256:<64 hex>`) | yes | | The image the capability runs from. Recorded with the manifest and returned by GET; the coordinator dials `endpoint`, it does not start this image for a capability. |
+| `endpoint` | URI, scheme `http` or `https` | yes | | Where the coordinator dials `tools/call` and hook calls. With `workload`, the host must be exactly `<service>.<workload.namespace>.svc.cluster.local` (no userinfo, no IP literal); with `upstream`, it must match the catalog entry's scheme, host and port. Plain `http` and a host that is not a cluster service name are accepted with a warning. |
+| `credentials` | array of at most 16 catalog credential ids | yes (may be `[]`) | | Broker catalog entries this capability may be given a token for (section 5h "Third-party credentials"). Every id must exist in the catalog (or be a service name); a tunnel or verify-only entry is refused. Declaring one confers nothing: the service principal needs a grant. |
+| `user_credentials` | array of at most 64 service names `^[a-z0-9][a-z0-9-]{0,62}$` | no | `[]` | Per-user service credentials the capability may receive (section 5h "Per-user credentials"); at most 16 DISTINCT names. Not looked up at PUT. |
+| `hooks` | array of hook names | yes (may be `[]`) | | The reserved hooks the capability serves. There are ten hook kinds, each with two spellings (`kubeclaw.on_x` preferred, `kubeclaw/on_x` accepted): `on_turn_pre`, `on_attachment`, `on_tool_result`, `on_tool_call`, `on_turn_reply`, `on_turn_post`, `on_principal_disabled`, `on_principal_enabled`, `on_principal_erased`, `on_task_complete` (`crates/store/src/hook_names.rs`, `HookKind::ALL`). An unknown name is a 400; declaring both spellings of one hook is a 400. |
+| `hook_config` | object keyed by a declared hook name | no | `{}` | Per-hook settings (below). A key must name a hook that `hooks` declares, once. |
+| `approval_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls wait for the user's approval (section 5f-1). |
+| `parallel_tools` | array of at most 64 unique tool names or `"*"` | no | `[]` | Tools whose calls may overlap within a turn (section 5f-2); an item also in `approval_tools` is gated and runs alone (warning). |
+| `uses` | object | no | `{}` | Spend and reach declared for the delegation token: `llm`, `embeddings`, `chat`, `attachments`, `tasks` (booleans), `agents` (at most 20 profile names), `capabilities` (names of other capabilities). Section 1. |
+| `identity_claims` | object | no | none (no claim is disclosed) | What the identity token discloses about the user: `username`, `email`, `conversation_kind` (booleans) and `groups` (`true`, or an object `{prefixes, sources}`, at least one of the two, `prefixes` 1 or more strings of at most 128 characters, `sources` `local`, `oidc:*` or `oidc:<issuer>`). Section 5c. |
+| `workload` | object `{namespace, service_account}` | no | none | The Kubernetes ServiceAccount the capability runs as, so it can exchange its pod token for a delegation (section 5h "The exchange"). `namespace` must not be the KubeClaw namespace; the pair may be declared by one capability only. Setting or changing it needs the actor to dominate the capability's service principal's grants. |
+| `upstream` | object `{credential}` | no | none | Registers a third-party MCP server the coordinator reaches through the broker (section 5k-1). |
+| `upstream.credential` | string, 1 to 63 characters | yes, inside `upstream` | | The catalog `Host` entry that stamps the credential; its host, port and scheme must equal `endpoint`'s. `upstream` cannot be combined with `hooks`, `user_credentials`, `credentials`, `uses`, `identity_claims` or `workload`. |
+| `tools` | object | no | none (every tool the server lists) | The tool surface policy for a fronted server (section 5k-2): `allow` (up to 256 unique tool names), `pins` (tool name to the 64-hex SHA-256 of its definition, up to 256) and `descriptions` (tool name to replacement description, 1 to 2048 characters, up to 256). With `allow` present, `pins` and `descriptions` may name only listed tools. |
+
+#### `hook_config` entry
+
+Each entry is an object with no other keys; the checks are `hook_config_errors` (`validation.rs:979`). Every member is optional.
+
+| Member | Type | Allowed on | Default | Meaning |
+|---|---|---|---|---|
+| `budget_secs` | integer 1 to 120 | `on_turn_pre`, `on_attachment`, `on_tool_result`, `on_tool_call`, `on_turn_reply`, `on_turn_post`, `on_task_complete` | 10 | How long the coordinator waits for the hook. |
+| `mime` | array of 1 to 16 MIME patterns | `on_attachment` | images and audio only | Which attachment types are sent (section 5n). |
+| `include_text` | boolean | `on_turn_pre`, `on_turn_reply`, `on_turn_post` | false | Send the turn's text. |
+| `on_error` | `open` or `closed` | `on_turn_pre`, `on_tool_result`, `on_turn_reply`, `on_tool_call` | `open` on `on_turn_pre`, `closed` on the other three | What a Failure does. |
+| `include_content` | boolean | `on_tool_result` | false | Send the raw result content. |
+| `include_rich` | boolean | `on_turn_reply` | false | Send attachments and links. |
+| `include_metadata` | boolean | `on_turn_post` | false | Send tool and usage metadata. |
+| `include_result` | boolean | `on_task_complete` | false | Send the task's result text (at most 16,000 characters). |
+| `by_handle` | boolean | `on_attachment` | false | Also send attachments above 5 MiB as a handle. |
+| `retain` | boolean | `on_attachment` | false | Store the text the hook returns for later turns. |
+| `scope` | `granted` or `all` | the four guards: `on_turn_pre`, `on_turn_reply`, `on_tool_result`, `on_tool_call` | `granted` | `all` runs the guard for every principal (section 5n-4). |
+
+The lifecycle hooks (`on_principal_*`) accept none of these members. A member on a hook that does not allow it is a 400 naming the allowed hooks.
 
 ## 6. What to expect
 

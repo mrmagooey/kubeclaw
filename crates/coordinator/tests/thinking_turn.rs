@@ -368,10 +368,7 @@ async fn read_message_returns_no_thinking() {
 #[tokio::test]
 async fn compaction_never_sends_thinking_to_the_summariser() {
     use kubeclaw_coordinator::turn::context::SUMMARIZE_SYSTEM_PROMPT;
-    let usage = |n: u32| StreamEvent::Usage {
-        input_tokens: n,
-        output_tokens: None,
-    };
+    let usage = |n: u32| StreamEvent::usage(n, None);
     let mut w = world(
         vec![
             vec![

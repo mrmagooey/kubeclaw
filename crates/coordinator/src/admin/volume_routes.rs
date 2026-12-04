@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kubeclaw_policy::Verb;
@@ -18,9 +18,13 @@ use uuid::Uuid;
 
 use super::error::AdminError;
 use super::pagination::{ts_id_key, AdminQuery, Page, PageQuery};
-use super::{authenticated_principal, require_admin_grant, AdminJson, AdminState};
+use super::access::Authed;
+use super::{require_admin_grant, AdminJson, AdminState};
 
 pub const RESOURCE: &str = "admin:volumes";
+
+/// A class cannot be named this: `/admin/volumes/orphans` is the post-restore orphan list route, which wins over `/admin/volumes/:name`.
+pub const RESERVED_NAME: &str = "orphans";
 
 /// The default `idle_days` of a principal or conversation class (V3).
 pub const DEFAULT_IDLE_DAYS: u32 = 30;
@@ -264,6 +268,9 @@ fn validate_class(body: &serde_json::Value, ceiling: u64) -> Result<VolumeClass,
     if !is_class_name(&c.name) {
         return Err(invalid("name", format!("name {:?} must be 1-40 characters of a-z, 0-9, `_` and `-`, starting and ending with a letter or digit", c.name)));
     }
+    if c.name == RESERVED_NAME {
+        return Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")));
+    }
     if !volume::SCOPES.contains(&c.scope.as_str()) {
         return Err(invalid(
             "scope",
@@ -380,12 +387,10 @@ async fn check_claim(state: &AdminState, claim: &str) -> Result<(), AdminError> 
 
 pub async fn put_volume_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
     AdminJson(body): AdminJson<serde_json::Value>,
 ) -> Result<Response, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     let class = validate_class(&body, state.volume_max_mib)?;
     if class.name != name {
         return Err(invalid(
@@ -431,11 +436,9 @@ pub async fn put_volume_route(
 
 pub async fn get_volume_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<VolumeClass>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     volume::get_class(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?
@@ -445,11 +448,9 @@ pub async fn get_volume_route(
 
 pub async fn list_volumes_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<VolumeClass>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let page = page.resolve()?;
     let all = volume::list_classes(&state.pool)
         .await
@@ -459,11 +460,9 @@ pub async fn list_volumes_route(
 
 pub async fn delete_volume_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     match volume::delete_class(&state.pool, &name).await {
         Ok(true) => {
             tracing::info!(admin = %principal.0, kind = "volume", name = %name, action = "delete", "admin volume class delete");
@@ -483,6 +482,156 @@ pub async fn delete_volume_route(
             Err(AdminError::internal())
         }
     }
+}
+
+// ---------- orphan PVCs and the post-restore hold (docs/specs/2026-12-01-v2-data-governance.md 9.4) ----------
+
+/// `PUT /admin/volumes/orphans`: the static orphan route shadows `/admin/volumes/:name`, so a PUT of the reserved name lands here
+/// and is answered with the same 400 a body naming it gets.
+#[allow(clippy::result_large_err)]
+pub async fn put_reserved_name_route(_: Authed) -> Result<Response, AdminError> {
+    Err(invalid("name", format!("the class name {RESERVED_NAME:?} is reserved (it is the orphan PVC route)")))
+}
+
+/// `DELETE /admin/volumes/orphans`: a class created under that name before it was reserved must stay deletable.
+#[allow(clippy::result_large_err)]
+pub async fn delete_reserved_name_route(
+    state: State<Arc<AdminState>>,
+    authed: Authed,
+) -> Result<StatusCode, AdminError> {
+    delete_volume_route(state, authed, Path(RESERVED_NAME.to_string())).await
+}
+
+fn volumes_unavailable() -> AdminError {
+    AdminError::conflict(
+        "volumes_unavailable",
+        "this coordinator cannot list or delete PVCs (managed volumes are not available here); the hold is unchanged",
+    )
+}
+
+fn kubernetes_unavailable() -> AdminError {
+    AdminError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "kubernetes_unavailable",
+        "listing the managed volume PVCs failed; try again later (the hold is unchanged)",
+    )
+}
+
+/// The orphan candidates as the sweep sees them (`volume_sweep::orphans`), or the answer to send instead.
+#[allow(clippy::result_large_err)]
+async fn current_orphans(state: &AdminState) -> Result<Vec<crate::jobs::ManagedPvc>, AdminError> {
+    let jobs = match &state.jobs {
+        Some(j) if j.volume_available() => j.clone(),
+        _ => return Err(volumes_unavailable()),
+    };
+    crate::task::volume_sweep::orphans(&state.pool, jobs.as_ref()).await.map_err(|e| {
+        tracing::warn!(error = ?e, "listing the orphan managed volume PVCs failed");
+        kubernetes_unavailable()
+    })
+}
+
+#[allow(clippy::result_large_err)]
+async fn read_hold(state: &AdminState) -> Result<Option<volume::RestoreMarker>, AdminError> {
+    volume::restore_hold(&state.pool).await.map_err(|e| {
+        tracing::error!(error = ?e, "reading the restore hold failed");
+        AdminError::internal()
+    })
+}
+
+/// `GET /admin/volumes/orphans`: the hold state and the orphan candidates (oldest first), read with the sweep's own predicate.
+#[allow(clippy::result_large_err)]
+pub async fn list_orphans_route(State(state): State<Arc<AdminState>>, _: Authed) -> Result<Json<serde_json::Value>, AdminError> {
+    let hold = read_hold(&state).await?;
+    let orphans = current_orphans(&state).await?;
+    let names: Vec<String> = orphans.iter().map(|p| p.name.clone()).collect();
+    let now = chrono::Utc::now();
+    let items: Vec<_> = orphans
+        .into_iter()
+        .map(|p| {
+            json!({
+                "name": p.name,
+                "volume_id": p.volume_id,
+                "class": p.class,
+                "size": p.size,
+                "created_at": p.created,
+                "age_seconds": (now - p.created).num_seconds().max(0),
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "held": hold.is_some(),
+        "restored_at": hold.as_ref().map(|h| h.restored_at),
+        "dump": hold.as_ref().and_then(|h| h.dump.clone()),
+        "orphans": items,
+        "names_sha256": names_sha256(&names),
+    })))
+}
+
+/// The hex SHA-256 of the sorted orphan PVC names joined by `\n` (the optional second guard of a release: the reviewed SET, not just its size).
+pub(crate) fn names_sha256<S: AsRef<str>>(names: &[S]) -> String {
+    use sha2::Digest;
+    let mut sorted: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    sorted.sort_unstable();
+    format!("{:x}", sha2::Sha256::digest(sorted.join("\n").as_bytes()))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseBody {
+    expected_orphans: u64,
+    /// Optional: the `names_sha256` of the list that was reviewed; when present it must equal the current one.
+    #[serde(default)]
+    expected_names_sha256: Option<String>,
+}
+
+/// `POST /admin/volumes/orphans/release {"expected_orphans": N}`. Order: auth and grant, body, `409 no_hold`, `409 volumes_unavailable`,
+/// the listing (`503`: never released blind), `409 orphans_changed` (the count, and the names hash when one was given), then the release
+/// of the marker read at the start only (`409 hold_changed` when a newer restore marker replaced it meanwhile, `409 no_hold` when it was
+/// released meanwhile), one audit row and the gauge.
+#[allow(clippy::result_large_err)]
+pub async fn release_orphans_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    AdminJson(body): AdminJson<ReleaseBody>,
+) -> Result<Response, AdminError> {
+    let no_hold = || AdminError::conflict("no_hold", "no restore hold is on");
+    let marker = read_hold(&state).await?.ok_or_else(no_hold)?;
+    let orphans = current_orphans(&state).await?;
+    let current = orphans.len() as u64;
+    let names: Vec<String> = orphans.iter().map(|p| p.name.clone()).collect();
+    if current != body.expected_orphans {
+        let message = format!("expected {} orphan PVC(s) but {current} are listed now; review and retry", body.expected_orphans);
+        return Ok(AdminError::conflict("orphans_changed", message).into_response_with_current(current));
+    }
+    if let Some(expected) = &body.expected_names_sha256 {
+        if !expected.eq_ignore_ascii_case(&names_sha256(&names)) {
+            let message = format!("the {current} listed orphan PVC(s) are not the ones you reviewed (their names differ); review and retry");
+            return Ok(AdminError::conflict("orphans_changed", message).into_response_with_current(current));
+        }
+    }
+    match volume::release_restore_hold(&state.pool, principal, marker.id).await {
+        Ok(true) => {}
+        Ok(false) => {
+            // The marker read above is no longer the newest unreleased one: say which.
+            return Err(match read_hold(&state).await? {
+                Some(_) => AdminError::conflict("hold_changed", "a newer restore marker replaced the hold you reviewed; list the orphans again"),
+                None => no_hold(),
+            });
+        }
+        Err(e) => {
+            tracing::error!(error = ?e, "releasing the restore hold failed");
+            return Err(AdminError::internal());
+        }
+    }
+    crate::turn::volume::set_orphan_sweep_held(false);
+    let reason = format!("restore hold released: expected_orphans={}", body.expected_orphans);
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "volumes:orphans", "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = ?e, "writing the restore hold release audit row failed");
+    }
+    tracing::info!(admin = %principal.0, orphans = current, "restore hold released");
+    Ok(Json(json!({ "released": true, "orphans": current })).into_response())
 }
 
 // ---------- instance routes ----------
@@ -529,12 +678,10 @@ async fn require_class(state: &AdminState, name: &str) -> Result<VolumeClass, Ad
 
 pub async fn list_instances_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
     AdminQuery(page): AdminQuery<PageQuery>,
 ) -> Result<Json<Page<InstanceView>>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Read).await?;
     let page = page.resolve()?;
     require_class(&state, &name).await?;
     let rows = volume::instances(&state.pool, &name)
@@ -549,11 +696,9 @@ pub async fn list_instances_route(
 /// `DELETE /admin/volumes/:name/instances`: every live instance -> `erasing` (`operator`). The PVCs are deleted by the sweep.
 pub async fn delete_instances_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     require_class(&state, &name).await?;
     let rows = volume::mark_class_erasing(&state.pool, &name, "operator")
         .await
@@ -565,11 +710,9 @@ pub async fn delete_instances_route(
 /// `DELETE /admin/volumes/:name/instances/:id`: one instance -> `erasing` (`operator`); idempotent (an already erasing row is 204).
 pub async fn delete_instance_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    Authed { principal, .. }: Authed,
     Path((name, id)): Path<(String, String)>,
 ) -> Result<StatusCode, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, RESOURCE, Verb::Admin).await?;
     let id = Uuid::parse_str(&id).map_err(|_| {
         AdminError::bad_request("invalid_id", "the instance id must be a UUID").with_field("id")
     })?;

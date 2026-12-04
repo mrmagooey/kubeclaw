@@ -4,14 +4,13 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
 use axum::Json;
-use kubeclaw_policy::Verb;
 use kubeclaw_store::capability_health::ToolSurfaceRow;
 use kubeclaw_store::registry;
 
 use super::error::AdminError;
-use super::{authenticated_principal, require_admin_grant, AdminState};
+use super::access::Authed;
+use super::{AdminState};
 use crate::capability::tool_policy::ToolSurface;
 
 fn rfc3339(t: chrono::DateTime<chrono::Utc>) -> String {
@@ -42,11 +41,9 @@ pub(super) fn tool_surface_view(row: Option<ToolSurfaceRow>) -> serde_json::Valu
 
 pub async fn get_capability_tools_route(
     State(state): State<Arc<AdminState>>,
-    headers: HeaderMap,
+    _: Authed,
     Path(name): Path<String>,
 ) -> Result<Json<serde_json::Value>, AdminError> {
-    let principal = authenticated_principal(&state, &headers).await?;
-    require_admin_grant(state.policy.as_ref(), principal, "admin:capabilities", Verb::Read).await?;
     registry::get_capability(&state.pool, &name)
         .await
         .map_err(|_| AdminError::internal())?

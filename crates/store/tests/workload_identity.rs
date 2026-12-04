@@ -510,6 +510,7 @@ async fn an_exchange_audit_row_accepts_a_null_principal_and_a_null_via() {
         Some("service-token:unknown"),
         None,
         None,
+        None,
         10,
     )
     .await
@@ -526,6 +527,7 @@ async fn an_exchange_audit_row_accepts_a_null_principal_and_a_null_via() {
         Some(id),
         Some("allow"),
         Some("service-token:docs"),
+        None,
         None,
         None,
         10,

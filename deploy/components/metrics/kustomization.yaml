@@ -1,13 +1,16 @@
-# Opt-in: exposes the coordinator's Prometheus /metrics listener (docs/specs/2026-11-23-v2-metrics-endpoint.md, M7).
+# Opt-in: exposes the coordinator's and the broker's Prometheus /metrics listeners (docs/specs/2026-11-23-v2-metrics-endpoint.md,
+# M7; docs/specs/2026-11-29-v2-runtime-visibility.md, V8/V10).
 # NOT part of the base. Enable from an overlay:
 #
 #   components:
 #     - ../../components/metrics
 #
-# Sets KUBECLAW_METRICS_BIND=0.0.0.0:9004 and a `metrics` containerPort on the coordinator, and adds a SEPARATE
-# NetworkPolicy, coordinator-metrics-ingress (coordinator-gateway-ingress is not patched). Only pods labelled
-# `kubeclaw.io/metrics-scraper: "true"` in namespaces labelled the same way can reach 9004: the cross-namespace trust
-# boundary is that whoever can label pods in a labelled namespace can scrape (docs/INSTALL.md).
+# Sets KUBECLAW_METRICS_BIND=0.0.0.0:9004 and a `metrics` containerPort on the coordinator, and KUBECLAW_BROKER_METRICS_BIND=
+# 0.0.0.0:9005 and a `metrics` containerPort on the broker. It adds a SEPARATE NetworkPolicy for each, coordinator-metrics-ingress
+# (9004) and broker-metrics-ingress (9005); coordinator-gateway-ingress and broker-ingress are not patched. Only pods labelled
+# `kubeclaw.io/metrics-scraper: "true"` in namespaces labelled the same way can reach those ports: the cross-namespace trust
+# boundary is that whoever can label pods in a labelled namespace can scrape (docs/INSTALL.md). The policies select pods, not
+# namespaces, so the single-namespace component needs no handling.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 resources:
@@ -17,3 +20,7 @@ patches:
     target:
       kind: Deployment
       name: coordinator
+  - path: broker-patch.yaml
+    target:
+      kind: Deployment
+      name: broker

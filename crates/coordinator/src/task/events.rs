@@ -22,6 +22,7 @@ use kubeclaw_store::hook_notice::{self as notice_store, NewNotice};
 use kubeclaw_store::task::{self, TaskId, TaskRow, TaskStatus};
 use kubeclaw_store::task_event_outbox::{self, OutboxRow};
 use sqlx::PgPool;
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -151,6 +152,7 @@ async fn finish(
 async fn give_up(deps: &TaskEventDeps, row: &OutboxRow, reason: &str, attempts: i32, last_error: Option<&str>) -> Outcome {
     match finish(deps, row, Some(reason), attempts, false, last_error).await {
         Ok(true) => {
+            crate::outbox_metrics::note_gave_up("task_event", 1);
             tracing::warn!(capability = %row.capability, task = %row.task_id, event_id = %row.event_id, reason, "task event given up");
             Outcome::GaveUp
         }
@@ -316,10 +318,14 @@ async fn deliver_one(deps: &TaskEventDeps, row: OutboxRow) -> Outcome {
 }
 
 /// Queues the capability's notice for the task's own conversation. A task whose conversation was erased (the `erased:` placeholder
-/// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it. A store failure is logged with ids
+/// `store::conversation::erase` leaves in `conversation_ref`) gets none: the worker would drop it; neither does a task of the system API channel (no adapter). A store failure is logged with ids
 /// only (never the text) and changes nothing else: the event is delivered and recorded as usual.
 async fn queue_notice(deps: &TaskEventDeps, row: &OutboxRow, task: &TaskRow, text: String) {
     if task.conversation_ref.starts_with("erased:") {
+        return;
+    }
+    // The system API channel has no adapter to show a notice (docs/specs/2026-12-02-v2-agent-run-api.md 10.3): as `turn::notice` does.
+    if task.channel_instance == kubeclaw_store::registry::API_CHANNEL_INSTANCE {
         return;
     }
     let notice = NewNotice {
@@ -360,19 +366,26 @@ pub async fn deliver_pass(deps: &TaskEventDeps) -> anyhow::Result<PassReport> {
 
 /// Same loop as `lifecycle::spawn_lifecycle_worker`: the first pass at once, a panic inside a pass is logged and the loop continues.
 pub fn spawn_task_event_worker(deps: TaskEventDeps, every: Duration) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("task_event_worker", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(deliver_pass(&deps)).catch_unwind().await {
                 Ok(Ok(report)) => {
+                    handle.pass(PassResult::Ok);
                     if report != PassReport::default() {
                         tracing::info!(?report, "task event delivery pass");
                     }
                 }
-                Ok(Err(e)) => tracing::error!(error = %e, "task event delivery pass failed"),
-                Err(panic) => tracing::error!(panic = %crate::panic_message(&*panic), "task event delivery pass panicked; continuing"),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = %e, "task event delivery pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(panic = %crate::panic_message(&*panic), "task event delivery pass panicked; continuing")
+                }
             }
         }
     })
@@ -401,7 +414,7 @@ mod tests {
             deadline_at: at(3_600_000_000), ended_at: Some(at(123_456)), delivered_at: None, cancelled_by: None, cancel_reason: None,
             result_is_error: Some(false), result_preview: Some("p".into()), result_content: None, result_filtered: kubeclaw_store::task::ResultFiltered::None, nested_calls: 0,
             cap_notified_at: None, cap_notify_attempts: 0, notice_sent_at: None, progress_note: Some("halfway".into()),
-            progress_at: None, origin_tool: Some("start_scan".into()), group_id: None, username: None,
+            progress_at: None, origin_tool: Some("start_scan".into()), group_id: None, result_pruned_at: None, username: None,
         }
     }
 

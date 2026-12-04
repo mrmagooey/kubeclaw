@@ -18,8 +18,9 @@
 #     service token (`kubeclaw-admin capability service-token mint`).
 #   * The coordinator no longer opens egress to capability pods in other namespaces: capabilities run in this namespace.
 #
-# Not compatible with deploy/components/secret-backend-kubernetes (its namespaces are fixed: kubeclaw-secrets and
-# kubeclaw-secrets-external). Use the `file` or `vault` secret backend.
+# Not compatible with deploy/components/secret-backend-kubernetes: the two secret namespaces lie outside this one and
+# are configurable (KUBECLAW_SECRETS_NAMESPACE, KUBECLAW_SECRETS_EXTERNAL_NAMESPACE), but the broker's secret-namespace
+# RBAC (deploy/secret-namespaces) is cluster-level. Use the `file` or `vault` secret backend.
 #
 # The namespace name is copied from the Namespace object into the two Corefiles. Rename the namespace BELOW the
 # kustomization that includes this component (as deploy/base's Namespace is renamed for the production overlay), not in

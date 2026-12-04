@@ -3,9 +3,21 @@
 # FALLBACK that applies only when no other rule matched the path. `e2e/tests/<x>.rs` (selects <x>) is built into gate.sh.
 # Anything under crates/ reference/ conformance/ deploy/ e2e/ that no rule matches selects @full.
 docs/* @docs
+.github/* @docs
+scripts/ci.sh @docs
+charts/* @docs
+scripts/chart/* @docs
+scripts/install-helm.sh @docs
+scripts/tests/chart_test.sh @docs
+scripts/release.sh @docs
+scripts/tests/release_test.sh @docs
+scripts/*-baseline.txt @docs
+scripts/tests/ci_test.sh @docs
 CHANGELOG.md @docs
 README* @docs
 e2e/tests/support/* @full
+e2e/tests/support_docs/* @docs
+scripts/doc-test-needles.* @docs
 e2e/gate.sh @none
 e2e/gate/* @none
 ~e2e/*.sh install_e2e harness_safety keyring_adoption
@@ -18,7 +30,7 @@ e2e/manifests/service-policy.yaml secret_backends
 e2e/manifests/egress-profiles.yaml egress egress_profiles
 e2e/manifests/broker-egress-patch.yaml egress egress_profiles capability_upstream
 e2e/manifests/upstream-mcp.yaml capability_upstream
-e2e/manifests/broker-catalog-patch.yaml capability_upstream
+e2e/manifests/broker-catalog-patch.yaml capability_upstream llm_routing voice
 e2e/manifests/dex.yaml tool_approval identity conversation_ownership admin_login registration_policy
 e2e/manifests/channel-*.yaml irc matrix device_identity channel_delivery_ack channel_limits group_policy
 e2e/manifests/kustomization.yaml @full
@@ -39,8 +51,8 @@ crates/broker/src/tcp* egress egress_profiles public_egress https_proxy tcp_entr
 crates/broker/src/public* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 crates/broker/src/egress* egress egress_profiles public_egress https_proxy tcp_entries range_egress tunnel websocket
 ~crates/broker/* cred_positions secret_backends capability_credentials capability_user_credentials capability_auth_proxy turn workload_identity triage_batch_a task_complete_hook conversation_context capability_upstream
-crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes tool_output_rules
-crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items
+crates/coordinator/src/turn/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles task_complete_hook small_interface_items guard_hooks typed_tool_failures hook_notices task_progress_output task_join mandatory_hook_scope conversation_context parallel_tool_calls retained_attachment_text capability_upstream capability_tools hook_extensions tool_approval subagents agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes tool_output_rules llm_routing voice
+crates/coordinator/src/llm/* turn turn_control oidc_cancel context findings session_pin tool_argument_validation tool_call_meta rich_results websocket attachment_handles small_interface_items llm_routing voice
 crates/coordinator/src/capability/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks typed_tool_failures mandatory_hook_scope parallel_tool_calls capability_upstream capability_tools attachment_hook_contract
 crates/coordinator/src/gateway/* capability capability_conformance capability_credentials capability_health capability_composition capability_auth_proxy workload_identity hook_extensions guard_hooks system_prompt_turn_pre_args turn_post_text background_tasks attachment_handles task_complete_hook small_interface_items task_progress_output mandatory_hook_scope capability_upstream capability_tools tool_approval subagents activity tool_output_rules
 crates/coordinator/src/jobs/* background_jobs background_tasks tool_scratch tool_pod_small graceful_shutdown oidc_cancel egress_profiles tool_approval attachment_handles typed_tool_failures task_progress_output task_join parallel_tool_calls subagents sandbox_exec warm_sandboxes managed_volumes tool_output_rules
@@ -49,6 +61,7 @@ crates/coordinator/src/admin/approval_* structured_approvals tool_approval admin
 crates/coordinator/src/turn/approval* structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs sandbox_exec warm_sandboxes activity
 crates/coordinator/src/turn/rationale.rs structured_approvals tool_approval agent_run_approvals parked_approval_notices nested_agent_runs
 crates/coordinator/src/turn/mod.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes activity tool_output_rules
+crates/coordinator/src/turn/body.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes activity tool_output_rules
 crates/coordinator/src/turn/tools.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs exec_templates sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/audit_routes.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
 crates/store/src/audit.rs structured_approvals agent_run_approvals parked_approval_notices nested_agent_runs
@@ -68,7 +81,8 @@ crates/coordinator/src/lifecycle.rs principal_lifecycle task_complete_hook
 crates/coordinator/src/hook_notice.rs hook_notices
 crates/coordinator/src/quota* quota_admin audit_admin attachment_handles
 crates/coordinator/src/secrets* secret_backends capability_user_credentials typed_tool_failures
-crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context group_policy structured_approvals
+crates/coordinator/src/channel/* channel_delivery_ack channel_limits presence attachments attachment_names attachment_hook_contract irc matrix signed_webhook device_identity tunnel registration_policy small_interface_items typed_tool_failures conversation_context group_policy structured_approvals voice
+crates/coordinator/src/audio_config.rs voice
 crates/coordinator/src/blob.rs attachments attachment_names attachment_hook_contract triage_batch_a small_interface_items
 crates/coordinator/src/schedule/* schedule_lifecycle turn_control typed_tool_failures
 reference/channel-http/* @full structured_approvals
@@ -85,18 +99,27 @@ reference/tool-slow/* tool_scratch tool_pod_small background_jobs oidc_cancel at
 reference/echo-args/* exec_templates
 crates/exec/* exec_templates sandbox_exec warm_sandboxes
 crates/coordinator/src/jobs/exec_template.rs exec_templates sandbox_exec warm_sandboxes
-crates/coordinator/src/jobs/k8s.rs exec_templates sandbox_exec warm_sandboxes managed_volumes
+crates/coordinator/src/jobs/k8s/* exec_templates sandbox_exec warm_sandboxes managed_volumes
 reference/tool-http-get/* turn egress cred_positions turn_control session_pin
 reference/tool-http-request/* secret_backends
 reference/tool-workspace-read/* attachments
 reference/tcp-echo/* tcp_entries tunnel
-reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents
+reference/fake-llm/* turn context findings attachments websocket capability_composition attachment_handles small_interface_items parallel_tool_calls subagents llm_routing voice
 conformance/* capability capability_conformance hook_extensions task_complete_hook guard_hooks
-deploy/components/metrics/* metrics_endpoint install_render deploy_ops_render
+deploy/components/metrics/* metrics_endpoint runtime_visibility install_render deploy_ops_render
 crates/coordinator/src/metrics.rs metrics_endpoint
 crates/coordinator/src/turn/agent/run_metrics.rs metrics_endpoint
 crates/coordinator/src/config.rs metrics_endpoint
 crates/coordinator/src/bin/kubeclaw-coordinator.rs metrics_endpoint
+crates/coordinator/src/server/* metrics_endpoint
+crates/metrics/* runtime_visibility metrics_endpoint
+crates/coordinator/src/supervise.rs runtime_visibility singleton_lock
+crates/coordinator/src/singleton.rs singleton_lock restart_recovery
+crates/coordinator/src/readiness.rs runtime_visibility
+crates/coordinator/src/db_metrics.rs runtime_visibility
+crates/coordinator/src/outbox_metrics.rs runtime_visibility
+crates/coordinator/src/turn/metrics.rs runtime_visibility
+crates/broker/src/metrics.rs runtime_visibility install_render
 crates/coordinator/src/turn/sandbox.rs sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/mod.rs sandbox_exec warm_sandboxes managed_volumes
 crates/coordinator/src/admin/sandbox_routes.rs sandbox_exec warm_sandboxes managed_volumes
@@ -106,6 +129,9 @@ crates/coordinator/src/turn/warm.rs warm_sandboxes
 crates/coordinator/src/task/warm_sweep.rs warm_sandboxes
 crates/store/src/warm_sandbox.rs warm_sandboxes
 deploy/components/managed-volumes/* managed_volumes install_render
+deploy/components/postgres-backup/* postgres_backup install_render sweep_hold
+deploy/reference/postgres-restore-job.yaml postgres_backup install_render
+deploy/base/postgres.yaml postgres_backup install_render
 crates/store/src/volume.rs managed_volumes
 crates/coordinator/src/admin/volume_routes.rs managed_volumes
 crates/coordinator/src/turn/volume*.rs managed_volumes
@@ -126,6 +152,7 @@ crates/coordinator/src/channel/output.rs channel_output
 crates/coordinator/src/channel/history.rs channel_output
 crates/coordinator/src/turn/channel_output.rs channel_output
 crates/coordinator/src/turn/mod.rs channel_output
+crates/coordinator/src/turn/body.rs channel_output
 crates/store/src/output.rs channel_output
 reference/channel-http/* channel_output
 reference/fake-llm/* channel_output
@@ -139,6 +166,7 @@ crates/coordinator/src/turn/context.rs thinking
 crates/coordinator/src/turn/held.rs thinking
 crates/coordinator/src/turn/channel_output.rs thinking
 crates/coordinator/src/turn/mod.rs thinking
+crates/coordinator/src/turn/body.rs thinking
 crates/coordinator/src/channel/output.rs thinking
 crates/coordinator/src/channel/* thinking
 crates/store/src/output.rs thinking activity
@@ -153,6 +181,7 @@ reference/fake-llm/* thinking
 conformance/* thinking
 crates/coordinator/src/llm/* thinking
 crates/coordinator/src/bin/kubeclaw-coordinator.rs thinking
+crates/coordinator/src/server/* thinking voice
 crates/coordinator/src/admin/* thinking
 crates/coordinator/src/turn/agent/* thinking activity tool_output_rules
 crates/store/src/agent_profile.rs thinking
@@ -161,3 +190,57 @@ crates/coordinator/src/activity/* activity tool_output_rules
 crates/coordinator/src/admin/activity_api.rs activity
 crates/coordinator/src/admin/task_routes.rs activity
 crates/coordinator/src/turn/control.rs activity tool_output_rules
+crates/coordinator/src/retention.rs retention
+crates/store/src/retention.rs retention
+crates/store/migrations/0090_retention.sql retention
+crates/coordinator/src/turn/recovery.rs restart_recovery
+crates/coordinator/src/turn/durable.rs restart_recovery
+crates/coordinator/src/channel/sink.rs restart_recovery
+crates/coordinator/src/server/* restart_recovery singleton_lock
+crates/store/src/turn.rs restart_recovery
+crates/store/migrations/0091_turn.sql restart_recovery
+crates/coordinator/src/turn/resume.rs restart_recovery
+crates/coordinator/src/turn/resume_decide.rs restart_recovery
+crates/store/migrations/0093_turn_resume.sql restart_recovery
+crates/coordinator/src/usage.rs usage_budgets llm_routing
+crates/coordinator/src/admin/usage_routes.rs usage_budgets
+crates/store/src/usage.rs usage_budgets
+crates/store/migrations/0092_usage.sql usage_budgets
+# docs/specs/2026-12-01-v2-data-governance.md: conversation retention, audit export, self-erasure, post-restore sweep hold.
+crates/store/migrations/0094_data_governance.sql @full
+crates/coordinator/src/self_erase.rs self_erase
+crates/coordinator/src/principal_erase.rs self_erase principal_lifecycle user_disable
+crates/store/src/self_erase.rs self_erase
+crates/store/src/principal_erase.rs self_erase principal_lifecycle user_disable
+crates/coordinator/src/channel/inbound_prep.rs self_erase
+crates/coordinator/src/channel/mod.rs self_erase
+crates/coordinator/src/admin/audit_export.rs audit_export
+crates/coordinator/src/admin/audit_routes.rs audit_export audit_admin
+crates/store/src/audit.rs audit_export audit_admin
+crates/store/src/volume.rs sweep_hold
+crates/coordinator/src/admin/volume_routes.rs sweep_hold
+crates/coordinator/src/task/volume_sweep.rs sweep_hold
+crates/coordinator/src/turn/volume.rs sweep_hold
+crates/coordinator/src/retention.rs self_erase
+crates/store/src/retention.rs self_erase
+crates/store/src/conversation.rs self_erase
+# docs/specs/2026-12-02-v2-agent-run-api.md: the external agent-run API (`/v1/agent-runs` on the admin listener, the system channel `kubeclaw-api`).
+crates/store/migrations/0096_agent_run_api.sql @full
+crates/coordinator/src/admin/agent_run_api.rs agent_run_api
+crates/coordinator/src/turn/agent/api.rs agent_run_api
+crates/coordinator/src/turn/agent/mod.rs agent_run_api
+crates/coordinator/src/task/agent.rs agent_run_api
+crates/coordinator/src/task/delivery.rs agent_run_api
+crates/store/src/agent_run.rs agent_run_api
+crates/store/src/task.rs agent_run_api
+crates/store/src/registry.rs agent_run_api
+crates/store/src/conversation.rs agent_run_api
+crates/coordinator/src/admin/registry_routes.rs agent_run_api
+crates/coordinator/src/admin/channel_instance_routes.rs agent_run_api
+crates/coordinator/src/admin/channel_token_routes.rs agent_run_api
+# SR7 (scenario review S6-5): the run engine, the policy ceiling and the access/key paths the external API rests on.
+crates/coordinator/src/turn/* agent_run_api
+crates/coordinator/src/task/* agent_run_api
+crates/policy/* agent_run_api
+crates/coordinator/src/admin/access.rs agent_run_api
+crates/coordinator/src/admin/api_key_routes.rs agent_run_api

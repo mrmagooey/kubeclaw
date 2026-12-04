@@ -88,6 +88,7 @@ pub async fn delete_conversation(
                 attachments = c.attachments, blobs = c.blobs, tasks_scrubbed = c.tasks_scrubbed,
                 schedules_cancelled = c.schedules_cancelled, task_groups_removed = c.task_groups_removed,
                 conversation_members_removed = c.conversation_members_removed,
+                rationale_scrubbed = c.rationale_scrubbed,
                 "conversation erased"
             );
             Ok(Response::new(DeleteConversationResponse {}))

@@ -43,10 +43,7 @@ async fn fetch_credential_ref(
     pool: &sqlx::PgPool,
     instance_id: &str,
 ) -> Result<Option<Option<String>>, sqlx::Error> {
-    sqlx::query_scalar("SELECT credential_ref FROM channel_instance WHERE id = $1")
-        .bind(instance_id)
-        .fetch_optional(pool)
-        .await
+    kubeclaw_store::registry::channel_instance_credential_ref(pool, instance_id).await
 }
 
 /// Verifies a connection's presented credential against the

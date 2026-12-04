@@ -58,9 +58,12 @@ pub fn principal_claims(
 ) -> PrincipalClaims {
     // D4: disclosed iff channel_verified is absent (service mode) or true.
     let disclosed = channel_verified != Some(false);
-    let mut out = PrincipalClaims {
-        channel_verified,
-        ..Default::default()
+    // `PrincipalClaims` is `#[non_exhaustive]` (other crate): start from the default and assign.
+    #[allow(clippy::field_reassign_with_default)]
+    let mut out = {
+        let mut c = PrincipalClaims::default();
+        c.channel_verified = channel_verified;
+        c
     };
     if !disclosed {
         return out;
@@ -195,16 +198,14 @@ async fn conversation_kind_claim(
     if conversation_ref.is_empty() {
         return Ok(CONVERSATION_KIND_GROUP);
     }
-    let kind: Option<Option<i16>> = sqlx::query_scalar(
-        "SELECT kind FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2",
-    )
-    .bind(instance)
-    .bind(conversation_ref)
-    .fetch_optional(pool)
-    .await
-    .map_err(|e| {
-        ClaimsMintError::Internal(anyhow::Error::new(e).context("conversation kind lookup failed"))
-    })?;
+    let kind: Option<Option<i16>> =
+        kubeclaw_store::conversation::conversation_kind_by_ref(pool, instance, conversation_ref)
+            .await
+            .map_err(|e| {
+                ClaimsMintError::Internal(
+                    anyhow::Error::new(e).context("conversation kind lookup failed"),
+                )
+            })?;
     Ok(if kind.flatten() == Some(1) {
         CONVERSATION_KIND_DIRECT
     } else {
@@ -413,13 +414,7 @@ mod tests {
         let a = attrs(&[("authors", IDP)]);
         let all = decl(serde_json::json!({"username": true, "email": true, "groups": true}));
         let c = principal_claims(&all, &a, Some(false));
-        assert_eq!(
-            c,
-            PrincipalClaims {
-                channel_verified: Some(false),
-                ..Default::default()
-            }
-        );
+        assert_eq!(c.channel_verified, Some(false));
         assert_eq!(c.names(), vec!["channel_verified"]);
         // positive controls: the same declaration IS disclosed on a verified channel and in service mode
         assert_eq!(

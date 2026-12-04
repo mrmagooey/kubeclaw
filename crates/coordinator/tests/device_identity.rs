@@ -321,6 +321,7 @@ async fn spawn(
     let sink = Arc::new(RegistryOutboundSink::new(registry.clone()));
     let deps = Arc::new(TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),
@@ -1257,7 +1258,7 @@ async fn an_adapter_that_never_sends_conversation_kind_cannot_redeem_on_none_eit
     );
 }
 
-use kubeclaw_coordinator::identity_link::{LinkDeviceBuiltin, LINK_DEVICE_TOOL};
+use kubeclaw_coordinator::identity_link::LinkDeviceBuiltin;
 use kubeclaw_coordinator::turn::tools::{BuiltinTool, CallMeta};
 
 async fn call_tool(
@@ -1519,20 +1520,6 @@ async fn link_device_may_refresh_the_requesters_own_flagged_identity_but_not_ano
         .await
         .expect("the requester's own flagged row is refreshable");
     let _ = other;
-}
-
-#[test]
-fn the_tool_is_registered_in_the_coordinator_binary() {
-    let src = include_str!("../src/bin/kubeclaw-coordinator.rs");
-    assert!(
-        src.contains("LinkDeviceBuiltin::new("),
-        "the request tool must be wired into the builtins"
-    );
-    assert!(
-        src.contains("run_link_code_pruner"),
-        "the pruner must be spawned"
-    );
-    assert_eq!(LINK_DEVICE_TOOL, "kubeclaw/link_device");
 }
 
 /// The hash itself binds the declared target (not only the `target_native_identity` column): a row that names ACI_B but holds the hash

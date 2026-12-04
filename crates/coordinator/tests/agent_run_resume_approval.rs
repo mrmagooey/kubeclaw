@@ -136,7 +136,7 @@ fn measured(script: Script, tokens: u32) -> Script {
     match script {
         Script::Events(mut ev) => {
             let end = ev.pop().expect("a scripted reply ends with End");
-            ev.push(StreamEvent::Usage { input_tokens: tokens, output_tokens: Some(5) });
+            ev.push(StreamEvent::usage(tokens, Some(5)));
             ev.push(end);
             Script::Events(ev)
         }

@@ -331,6 +331,16 @@ impl H {
         sqlx::query_scalar("SELECT COUNT(*) FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1")
             .bind(&self.instance).fetch_one(&self.pool).await.unwrap()
     }
+    /// The `content` of every stored message of this harness's channel instance, as text.
+    async fn stored_contents(&self) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT m.content::text FROM message m JOIN conversation c ON c.id = m.conversation_id WHERE c.channel_instance_id = $1",
+        )
+        .bind(&self.instance)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
     async fn meta_version(&self, service: Uuid) -> Option<i64> {
         sqlx::query_scalar("SELECT version FROM secret_meta WHERE owner_user_id = $1 AND key = $2")
             .bind(self.alice)
@@ -1147,5 +1157,82 @@ async fn a_secret_with_an_attachment_stores_nothing_and_emits_no_presence() {
     assert!(
         typing > 0,
         "an ordinary turn emits Presence, so the zero above is meaningful"
+    );
+}
+
+/// Behavioural replacement for the old `prepare(`-count source test (spec 2026-11-30 G7, row 16): a `/secret` sent through the
+/// full inbound path leaves no trace of its value in the stored messages, the model's prompts or any frame to the adapter, and
+/// an ordinary message on the same conversation does (the control).
+#[tokio::test]
+async fn a_secret_inbound_leaves_no_trace_in_messages_prompts_or_outbound_frames() {
+    const SECRET: &str = "sk-live-9";
+    let mut h = H::start(true, true).await;
+    h.own_service("acme", "active").await;
+
+    // Every frame to the adapter, up to and including the next OutboundEnd, as Debug text.
+    async fn frames_until_end(h: &mut H) -> String {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut seen = String::new();
+            loop {
+                let m = h
+                    .stream
+                    .message()
+                    .await
+                    .expect("stream error")
+                    .expect("stream ended");
+                seen.push_str(&format!("{m:?}\n"));
+                if matches!(m.payload, Some(coordinator_msg::Payload::OutboundEnd(_))) {
+                    return seen;
+                }
+            }
+        })
+        .await
+        .expect("no OutboundEnd within 10 s")
+    }
+
+    let mut frames = String::new();
+    h.send(H::inb(NATIVE, "c1", "k1", "/secret acme")).await; // the preview that arms the store
+    frames.push_str(&frames_until_end(&mut h).await);
+    h.send(H::inb(NATIVE, "c1", "k2", &format!("/secret acme {SECRET}")))
+        .await;
+    frames.push_str(&frames_until_end(&mut h).await);
+    assert_eq!(
+        h.writer.calls.lock().unwrap().len(),
+        1,
+        "control: the secret was intercepted and stored"
+    );
+
+    let stored = h.stored_contents().await;
+    assert!(
+        stored.iter().all(|c| !c.contains(SECRET)),
+        "(a) a stored message holds the secret: {stored:?}"
+    );
+    assert!(
+        h.llm.requests().is_empty(),
+        "(b) no turn runs for a /secret, so the model received nothing"
+    );
+    assert!(
+        !frames.contains(SECRET),
+        "(c) an outbound frame carries the secret: {frames}"
+    );
+
+    // Control: an ordinary message is stored and does reach the model.
+    h.send(H::inb(NATIVE, "c1", "k3", "ordinary-marker-7")).await;
+    let ordinary = frames_until_end(&mut h).await;
+    assert!(!ordinary.contains(SECRET));
+    let stored = h.stored_contents().await;
+    assert!(
+        stored.iter().any(|c| c.contains("ordinary-marker-7")),
+        "control: an ordinary message is stored: {stored:?}"
+    );
+    let reqs = h.llm.requests();
+    assert_eq!(reqs.len(), 1, "control: the ordinary message ran one turn");
+    assert!(
+        format!("{reqs:?}").contains("ordinary-marker-7"),
+        "control: the prompt carried the ordinary message"
+    );
+    assert!(
+        !format!("{reqs:?}").contains(SECRET),
+        "(b) the prompt holds the secret"
     );
 }

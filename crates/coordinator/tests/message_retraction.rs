@@ -64,6 +64,7 @@ impl OutboundSink for RecordingSink {
 pub fn turn_deps(pool: &PgPool, llm: Arc<dyn LlmProvider>, outbound: Arc<dyn OutboundSink>) -> TurnDeps {
     TurnDeps {
         services: Default::default(),
+        usage: Default::default(),
         background: Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
             kubeclaw_coordinator::config::BackgroundConfig::default(),
         )),

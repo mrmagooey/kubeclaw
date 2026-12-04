@@ -4,6 +4,7 @@
 //! the prompt, with the same code). One notice is claimed per transaction (the store locks the request row first, then the notice), the send
 //! is bounded by [`SEND_BOUND`] (a timeout rolls back and the row stays queued, so a resolver waiting on the request lock is delayed at most
 //! that long), and the delivery commit deletes the notice and marks the request announced. Nothing a notice says is ever logged.
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,14 +61,9 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
         return Ok(Step::Stop);
     };
     // Access was lost or the conversation is gone (A9): the channel learns nothing.
-    let (channel, conversation): (bool, bool) = sqlx::query_as(
-        "SELECT EXISTS(SELECT 1 FROM channel_instance WHERE id = $1), \
-                EXISTS(SELECT 1 FROM conversation WHERE channel_instance_id = $1 AND conversation_ref = $2)",
-    )
-    .bind(&n.channel_instance)
-    .bind(&n.conversation_ref)
-    .fetch_one(&mut *tx)
-    .await?;
+    let (channel, conversation): (bool, bool) =
+        kubeclaw_store::conversation::channel_instance_and_conversation_exist(&mut tx, &n.channel_instance, &n.conversation_ref)
+            .await?;
     if !channel || !conversation {
         store::delete(&mut tx, n.id).await?;
         tx.commit().await?;
@@ -109,15 +105,21 @@ async fn deliver_one(pool: &PgPool, outbound: &dyn OutboundSink, instance: &str)
 
 /// The first pass runs at once, then one every `every`; a panic inside a pass is logged and the loop continues.
 pub fn spawn_parked_notice_worker(pool: PgPool, outbound: Arc<dyn OutboundSink>, every: Duration) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("parked_notice", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(run_parked_notice_pass(&pool, outbound.as_ref())).catch_unwind().await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => tracing::error!(error = ?e, "parked approval notice pass failed"),
-                Err(panic) => tracing::error!(panic = %crate::panic_message(&*panic), "parked approval notice pass panicked; continuing"),
+                Ok(Ok(_)) => handle.pass(PassResult::Ok),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = ?e, "parked approval notice pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(panic = %crate::panic_message(&*panic), "parked approval notice pass panicked; continuing")
+                }
             }
         }
     })

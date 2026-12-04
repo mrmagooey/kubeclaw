@@ -2,6 +2,7 @@
 //! `deleting` (never minted) and the reaper retries. A user's rows may outlive the "user" row (migration 0035); the reaper finds
 //! them by anti-join and deletes the backend value before the row, so no backend secret is ever orphaned.
 
+use crate::supervise::PassResult;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
@@ -77,13 +78,9 @@ async fn bound_keys(
         ServiceScope::Shared => Ok(Vec::new()),
         ServiceScope::PerUser => {
             let key = row.id.to_string();
-            let mut owners: Vec<Uuid> = sqlx::query_scalar(
-                "SELECT owner_user_id FROM secret_meta WHERE key = $1 AND owner_user_id IS NOT NULL",
-            )
-            .bind(&key)
-            .fetch_all(pool)
-            .await
-            .map_err(store)?;
+            let mut owners: Vec<Uuid> = secret_meta::owners_of_key(pool, &key)
+                .await
+                .map_err(store)?;
             if let Some(owner) = row.owner_user_id {
                 if !owners.contains(&owner) {
                     owners.push(owner);
@@ -165,13 +162,9 @@ fn backend_down(e: &LifecycleError) -> bool {
 pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleError> {
     let mut report = ReapReport::default();
 
-    let deleting: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT id FROM service WHERE status = 'deleting' ORDER BY updated_at, id LIMIT $1",
-    )
-    .bind(BATCH)
-    .fetch_all(&deps.pool)
-    .await
-    .map_err(store)?;
+    let deleting: Vec<Uuid> = service::deleting_service_ids(&deps.pool, BATCH)
+        .await
+        .map_err(store)?;
     for id in deleting {
         match delete_service(deps, id).await {
             Ok(()) => report.services_deleted += 1,
@@ -187,17 +180,9 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
     }
 
     // A failed attempt marks the row `deleting` (and touches it), so it moves to phase (a) of the next tick, behind older rows.
-    let orphaned: Vec<Uuid> = sqlx::query_scalar(
-        r#"SELECT s.id FROM service s
-           WHERE s.owner_user_id IS NOT NULL AND s.status <> 'deleting'
-             AND NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id = s.owner_user_id)
-           ORDER BY s.updated_at, s.id
-           LIMIT $1"#,
-    )
-    .bind(BATCH)
-    .fetch_all(&deps.pool)
-    .await
-    .map_err(store)?;
+    let orphaned: Vec<Uuid> = service::orphaned_service_ids(&deps.pool, BATCH)
+        .await
+        .map_err(store)?;
     for id in orphaned {
         match delete_service(deps, id).await {
             Ok(()) => report.orphan_services += 1,
@@ -216,20 +201,10 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
     // This sweep deletes any user key with no service row or no owner, so a key written before its service row would be reaped
     // while the service is still being created. The grace window is only a backstop for that ordering (and for clock skew), not a
     // substitute for it.
-    let stray: Vec<(Uuid, String)> = sqlx::query_as(
-        r#"SELECT m.owner_user_id, m.key FROM secret_meta m
-           WHERE m.owner_user_id IS NOT NULL
-             AND m.updated_at < now() - make_interval(secs => $2)
-             AND (NOT EXISTS (SELECT 1 FROM "user" u WHERE u.id = m.owner_user_id)
-                  OR NOT EXISTS (SELECT 1 FROM service s WHERE s.id::text = m.key))
-           ORDER BY m.updated_at, m.owner_user_id, m.key
-           LIMIT $1"#,
-    )
-    .bind(BATCH)
-    .bind(STRAY_GRACE.as_secs_f64())
-    .fetch_all(&deps.pool)
-    .await
-    .map_err(store)?;
+    let stray: Vec<(Uuid, String)> =
+        secret_meta::stray_user_keys(&deps.pool, BATCH, STRAY_GRACE.as_secs_f64())
+            .await
+            .map_err(store)?;
     for (owner, key) in stray {
         let result = async {
             delete_backend_key(deps.writer.as_ref(), owner, &key).await?;
@@ -247,13 +222,7 @@ pub async fn reap_once(deps: &LifecycleDeps) -> Result<ReapReport, LifecycleErro
                     break;
                 }
                 // The key itself is the problem: send it to the back (it re-enters after the grace window).
-                let _ = sqlx::query(
-                    "UPDATE secret_meta SET updated_at = now() WHERE owner_user_id = $1 AND key = $2",
-                )
-                .bind(owner)
-                .bind(&key)
-                .execute(&deps.pool)
-                .await;
+                let _ = secret_meta::touch_user_key(&deps.pool, owner, &key).await;
             }
         }
     }
@@ -270,22 +239,29 @@ pub fn spawn_service_reaper_with_interval(
     deps: LifecycleDeps,
     every: Duration,
 ) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
+    crate::supervise::spawn_loop("service_reaper", move |handle| async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
             match AssertUnwindSafe(reap_once(&deps)).catch_unwind().await {
                 Ok(Ok(report)) => {
+                    handle.pass(PassResult::Ok);
                     if report.touched() {
                         tracing::info!(?report, "service reaper pass");
                     }
                 }
-                Ok(Err(e)) => tracing::error!(error = %e, "service reaper pass failed"),
-                Err(panic) => tracing::error!(
-                    panic = %crate::panic_message(&*panic),
-                    "service reaper pass panicked; continuing"
-                ),
+                Ok(Err(e)) => {
+                    handle.pass(PassResult::Failed);
+                    tracing::error!(error = %e, "service reaper pass failed")
+                }
+                Err(panic) => {
+                    handle.pass(PassResult::Panicked);
+                    tracing::error!(
+                        panic = %crate::panic_message(&*panic),
+                        "service reaper pass panicked; continuing"
+                    )
+                }
             }
         }
     })

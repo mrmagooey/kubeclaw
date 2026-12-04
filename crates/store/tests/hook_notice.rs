@@ -261,20 +261,40 @@ async fn erasing_a_principal_removes_only_its_notices() {
     let (pool, _g, alice) = world().await;
     let victim = insert_user(&pool, "victim", None, "disabled").await;
     // Erase once with nothing queued, so the flag/event are spent: the next erase's `audited` can only come from the notices.
-    let first = erase_principal_rows(&pool, victim, PrincipalId(alice)).await.unwrap();
+    let first = erase_principal_rows(&pool, victim, PrincipalId(alice), "admin").await.unwrap();
     assert!(first.newly_erased && first.audited, "positive control: the first erase is audited on its own");
     for k in ["v-1", "v-2"] {
         hn::enqueue(&pool, &[notice(victim, "echo", k)]).await.unwrap();
     }
     hn::enqueue(&pool, &[notice(alice, "echo", "a-1")]).await.unwrap();
-    let c = erase_principal_rows(&pool, victim, PrincipalId(alice)).await.unwrap();
+    let c = erase_principal_rows(&pool, victim, PrincipalId(alice), "admin").await.unwrap();
     assert_eq!(c.hook_notices_removed, 2);
     assert!(!c.newly_erased, "the user was already erased, so only the notices can have made this erase count");
     assert!(c.audited, "a notices-only erase still writes the audit row");
     assert_eq!(count(&pool, "SELECT count(*) FROM hook_notice").await, 1);
     let left: Uuid = sqlx::query_scalar("SELECT principal FROM hook_notice").fetch_one(&pool).await.unwrap();
     assert_eq!(left, alice);
-    let again = erase_principal_rows(&pool, victim, PrincipalId(alice)).await.unwrap();
+    let again = erase_principal_rows(&pool, victim, PrincipalId(alice), "admin").await.unwrap();
     assert_eq!(again.hook_notices_removed, 0, "idempotent");
     assert!(!again.audited, "nothing removed, nothing audited");
+}
+
+#[tokio::test]
+async fn backlog_counts_unsent_rows_and_has_no_give_up_state() {
+    let (pool, _g, alice) = world().await;
+    let b = hn::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.oldest_age_secs, b.gave_up), (0, None, None));
+    hn::enqueue(&pool, &[notice(alice, "cap", "k1"), notice(alice, "cap", "k2")])
+        .await
+        .unwrap();
+    let b = hn::backlog(&pool).await.unwrap();
+    assert_eq!((b.pending, b.gave_up), (2, None));
+    assert!(b.oldest_age_secs.unwrap() >= 0.0);
+    let id: Uuid = sqlx::query_scalar("SELECT id FROM hook_notice WHERE dedupe_key = 'k1'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    hn::mark_sent(&mut conn, id).await.unwrap();
+    assert_eq!(hn::backlog(&pool).await.unwrap().pending, 1);
 }

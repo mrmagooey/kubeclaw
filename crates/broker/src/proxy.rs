@@ -673,6 +673,7 @@ pub(crate) fn verify_capability_token(
     let claims = match keyring.verify(token) {
         Ok(c) => c,
         Err(e) => {
+            crate::metrics::token_rejected(&e);
             return Err(TokenRefusal {
                 response: opaque_error(
                     StatusCode::UNAUTHORIZED,
@@ -686,6 +687,7 @@ pub(crate) fn verify_capability_token(
     // Fail closed: a *valid* token is necessary but not sufficient -- it
     // must specifically name this catalog entry's credential id.
     if !claims.creds.iter().any(|c| c == entry_id) {
+        crate::metrics::token_rejected_with("not_authorized");
         return Err(TokenRefusal {
             response: opaque_error(
                 StatusCode::FORBIDDEN,
@@ -983,14 +985,43 @@ pub(crate) fn relay_upstream_response(resp: reqwest::Response) -> Response {
         builder = builder.header(name.clone(), value.clone());
     }
     // Stream, don't buffer: this is what makes an SSE/streaming LLM response usable through the broker.
-    builder
+    let mut out = builder
         .body(Body::from_stream(
             futures_util::TryStreamExt::map_err(resp.bytes_stream(), |e| e.without_url()),
         ))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    // The one place "an upstream replied" is decided, for `kubeclaw_broker_requests_total`'s `ok` outcome.
+    out.extensions_mut().insert(crate::metrics::UpstreamReplied);
+    out
 }
 
+/// The metrics label for the entry a path resolves to: a catalog entry id (static `Catalog::route`), `dynamic` for a
+/// `/s/<uuid>` request, else `none`. Never request-supplied text.
+pub(crate) fn entry_label(state: &AppState, path: &str) -> String {
+    if crate::dynamic::is_dynamic_path(path) {
+        return crate::metrics::ENTRY_DYNAMIC.to_string();
+    }
+    state
+        .catalog
+        .route(path)
+        .map_or_else(|| crate::metrics::ENTRY_NONE.to_string(), |(entry, _)| entry.id.clone())
+}
+
+/// The request-counting front door of the fallback proxy route; the decision logic is `proxy_inner`.
 async fn proxy_handler(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> Response {
+    let entry = entry_label(&state, uri.path());
+    let resp = proxy_inner(State(state), method, uri, headers, body).await;
+    crate::metrics::record_response(&entry, &resp);
+    resp
+}
+
+async fn proxy_inner(
     State(state): State<Arc<AppState>>,
     method: Method,
     uri: Uri,

@@ -1,22 +1,7 @@
 //! Docs gate for the inbound-document follow-ups (native delivery, per-document coverage, size errors). No cluster: string
 //! presence in the shipped docs, whitespace-normalised, plus the stale phrases that must be gone.
-use std::path::PathBuf;
-
-fn read_norm(rel: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("e2e crate has a parent")
-        .to_path_buf();
-    std::fs::read_to_string(root.join(rel))
-        .unwrap_or_else(|e| panic!("reading {rel}: {e}"))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-fn assert_mentions(name: &str, doc: &str, needles: &[&str]) {
-    let missing: Vec<&&str> = needles.iter().filter(|n| !doc.contains(**n)).collect();
-    assert!(missing.is_empty(), "{name} does not mention: {missing:?}");
-}
+mod support_docs;
+use support_docs::{assert_mentions, read_norm};
 
 const TOO_LARGE_FOR_MODEL: &str = "the documents in this message are too large for the model to read directly; send a smaller document, or ask the operator to enable a capability that extracts them";
 const ATTACHMENTS_TOO_LARGE: &str = "the attachments in this message are too large to send to a capability together; send them in separate messages";
