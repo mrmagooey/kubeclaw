@@ -340,9 +340,11 @@ fn a_run_on_a_failing_primary_is_answered_by_the_fallback_and_the_ledger_names_t
         chat >= 2,
         "the run's calls were answered by the fallback: {delta:#?}"
     );
+    // KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS (default 30): the first call tries the primary for its 4 attempts and hops; later calls
+    // skip the cooled primary straight to the fallback. A primary still cooled by an earlier test in this file is not tried at all.
     ensure!(
-        down == 4 * chat,
-        "every model call tried the primary for its 4 attempts, then hopped once ({down} primary, {chat} fallback): {delta:#?}"
+        down == 4 || down == 0,
+        "the primary is tried for its 4 attempts at most once, then skipped while cooled ({down} primary, {chat} fallback): {delta:#?}"
     );
     ensure!(
         calls_of(&delta, "/v1/chat/completions", DOWN_MODEL) == 0,
@@ -415,9 +417,11 @@ fn an_exhausted_chain_fails_the_run_after_both_hops() -> Result<()> {
     put_profile(&env.admin, DOWN_PROFILE, DOWN_MODEL)?;
     // stateless: the fallback target receives the same history, so it fails too
     let (_reply, delta) = run_down_profile(&env, "FAIL_STATUS:503 please")?;
+    // the primary's four attempts, or none when an earlier test in this file left it cooled (KUBECLAW_MODEL_FALLBACK_COOLDOWN_SECS)
+    let down = calls_of(&delta, "/v1/messages", DOWN_MODEL);
     ensure!(
-        calls_of(&delta, "/v1/messages", DOWN_MODEL) == 4,
-        "the primary's four attempts: {delta:#?}"
+        down == 4 || down == 0,
+        "the primary's four attempts or a cooled skip: {delta:#?}"
     );
     ensure!(
         calls_of(&delta, "/v1/chat/completions", ROUTED_MODEL) == 4,
