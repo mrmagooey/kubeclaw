@@ -244,3 +244,16 @@ crates/coordinator/src/task/* agent_run_api
 crates/policy/* agent_run_api
 crates/coordinator/src/admin/access.rs agent_run_api
 crates/coordinator/src/admin/api_key_routes.rs agent_run_api
+# journeys.rs: one conversation per test across the turn loop, the LLM path, tool Jobs, tasks, schedules, approvals, the admin API and the store.
+crates/coordinator/src/turn/* journeys
+crates/coordinator/src/llm/* journeys
+crates/coordinator/src/jobs/* journeys
+crates/coordinator/src/task/* journeys
+crates/coordinator/src/schedule/* journeys
+crates/coordinator/src/admin/* journeys
+crates/coordinator/src/channel/* journeys
+crates/coordinator/src/usage* journeys
+crates/store/src/* journeys
+reference/fake-llm/* journeys
+reference/tool-http-get/* journeys
+reference/tool-slow/* journeys
