@@ -873,6 +873,30 @@ impl Drop for RunApprovalMetric {
     }
 }
 
+/// The row of a foreground approval, from the view the registry entry holds; `required` is the call's recorded `invoke` resources (O3).
+fn foreground_row(
+    ctx: &TurnContext,
+    view: &approval::ApprovalView,
+    expires_at: chrono::DateTime<chrono::Utc>,
+    required: Option<Vec<String>>,
+) -> kubeclaw_store::approval_request::NewApproval {
+    kubeclaw_store::approval_request::NewApproval {
+        id: view.id,
+        principal: ctx.principal.0,
+        turn_id: ctx.turn_id.0.clone(),
+        channel_instance: ctx.channel_instance.clone(),
+        conversation_ref: ctx.conversation_ref.clone(),
+        tool: view.tool.clone(),
+        source: view.source.clone(),
+        reasons: view.reasons.clone(),
+        rewritten_by: view.rewritten_by.clone(),
+        arguments_sha256: view.arguments_sha256.clone(),
+        rationale: view.rationale.clone(),
+        expires_at,
+        required_resources: required,
+    }
+}
+
 /// Spec 4.1: holds a gated call until the turn's owner answers `/approve` or `/deny`. `Proceed`, `Refused` (the
 /// model-visible refusal) or, for a background run's call, `Parked` (P6). Fail closed throughout. Cancel and deadline drop this future, and with it the registry guard.
 /// The arguments and the code are never logged or audited.
@@ -1109,21 +1133,7 @@ async fn approval_gate(
 
     // Step 3: the row task inserts the pending row and owns it from here. Dropping this future closes its channel, which
     // resolves the row `cancelled` / `turn_cancelled`.
-    let row = kubeclaw_store::approval_request::NewApproval {
-        id,
-        principal: ctx.principal.0,
-        turn_id: ctx.turn_id.0.clone(),
-        channel_instance: ctx.channel_instance.clone(),
-        conversation_ref: ctx.conversation_ref.clone(),
-        tool: name.to_string(),
-        source: view.source.clone(),
-        reasons: view.reasons.clone(),
-        rewritten_by: view.rewritten_by.clone(),
-        arguments_sha256: view.arguments_sha256.clone(),
-        rationale: view.rationale.clone(),
-        expires_at,
-        required_resources: required,
-    };
+    let row = foreground_row(ctx, &view, expires_at, required);
     let approval_row::RowTask { inserted, resolve } =
         approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
     // A closed channel (the task died during the insert) is an insert failure too.

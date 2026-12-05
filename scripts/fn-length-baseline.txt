@@ -39,8 +39,8 @@ crates/coordinator/src/turn/agent/run.rs::drive 256
 crates/coordinator/src/turn/body.rs::run_turn_body 367
 crates/coordinator/src/turn/hooks.rs::run_phase_in 409
 crates/coordinator/src/turn/mod.rs::admit_tool_call_steps 321
-crates/coordinator/src/turn/mod.rs::approval_gate 344
-crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 428
+crates/coordinator/src/turn/mod.rs::approval_gate 334
+crates/coordinator/src/turn/mod.rs::dispatch_external_tool_call 425
 crates/coordinator/src/turn/tools.rs::visible_capability_tools 214
 crates/coordinator/src/turn/warm.rs::dispatch 206
 crates/store/src/conversation.rs::erase_attempt 390
