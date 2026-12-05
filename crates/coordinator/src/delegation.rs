@@ -240,6 +240,7 @@ pub struct Subject<'a> {
 }
 
 /// What [`decide_access`] found.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// No active `approvals_decide` grant on the owner (or the caller is the owner): the one 404.

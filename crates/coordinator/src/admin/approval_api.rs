@@ -405,6 +405,7 @@ pub(crate) fn not_pending(state: ApprovalState) -> AdminError {
 }
 
 /// The `decision` of a decision body: `approve` or `deny`, else `400 invalid_decision`.
+#[allow(clippy::result_large_err)]
 pub(crate) fn parse_decision(decision: &str) -> Result<Decision, AdminError> {
     match decision {
         "approve" => Ok(Decision::Approve),

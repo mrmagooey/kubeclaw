@@ -1175,12 +1175,7 @@ async fn approval_gate(
         None => (outcome_of(None, &ctx.channel_instance), None),
     };
     let mut resolved_view = view;
-    metric.set(match outcome.state {
-        approval::ApprovalState::Approved => "approved",
-        approval::ApprovalState::Denied => "denied",
-        approval::ApprovalState::Expired => "expired",
-        _ => "cancelled",
-    });
+    metric.set(outcome_metric(outcome.state));
     resolved_view.state = outcome.state;
     resolved_view.resolution = Some(outcome.resolution);
     resolved_view.decided_at = Some(chrono::Utc::now());
@@ -1223,6 +1218,16 @@ async fn approval_gate(
             GateOutcome::Refused(failure::FailureCode::InternalError, error_result(approval::RECORD_FAILED_TEXT))
         }
         Some(r) => refuse_resolved(r),
+    }
+}
+
+/// The `kubeclaw_tool_approvals` outcome label of a resolved gate.
+fn outcome_metric(state: approval::ApprovalState) -> &'static str {
+    match state {
+        approval::ApprovalState::Approved => "approved",
+        approval::ApprovalState::Denied => "denied",
+        approval::ApprovalState::Expired => "expired",
+        _ => "cancelled",
     }
 }
 
