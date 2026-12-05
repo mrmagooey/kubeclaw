@@ -5075,6 +5075,20 @@ The worked sequence: the start answers `202` with `approvals: true`; poll `GET /
 
 **Upgrading to the agent runs API (migration 0096).** Migration `0096` replaces the check constraint on `agent_run.started_by` so that `api` is allowed beside `model` and `capability`; it adds no table, column or index. The drop and re-add are brief and the validation takes only a share-update-exclusive lock, so the first start is not slower and writes are not blocked. Rows from before read exactly as they did. The routes stay off (`KUBECLAW_AGENT_RUN_API` defaults to `false`) until you set it; a coordinator that does not know the migration refuses to start after a binary rollback, as for any migration (see "Upgrading", step 8).
 
+### Direct tool calls
+
+Spec: `docs/specs/2026-12-05-v2-tool-call-api.md`; routes: `docs/ADMIN-API.md`, "Tool calls API". A user (or a program holding one of the user's API keys) runs ONE registered tool with given arguments and reads its result: `POST /v1/tool-calls` on the admin listener. No model is asked; the call is otherwise an API run and is governed as one (the user's grants and the `kubeclaw-api` ceiling, the argument schema, quotas, argument guards, the approval gate, the Job behind the broker, the output rules, the audit). Use it for a client that has its own agent loop and needs KubeClaw only to execute tools under its rules; use the agent runs API when KubeClaw's model should choose the calls.
+
+**Enable it.** The switch is the agent runs API's (`KUBECLAW_AGENT_RUN_API=true`, above), and so are the listener, the reverse proxy advice (forward `/v1/tool-calls*` as well) and the credential advice. What is separate is the permission: a start needs `invoke api:tool_calls`, for the user AND in the role bound to `kubeclaw-api` that is its `ceiling_role`, next to `invoke tool:<name>` (and `credential:<id>`) for each tool. `api:agent_runs` does not include it and it does not include `api:agent_runs`, so an install can offer either API without the other. Without the permission every start is `403 api_not_permitted` (audited: `kubeclaw-admin audit authz --resource api:tool_calls`).
+
+**Which tools.** A foreground registry tool the user is granted, inside the ceiling. Built-in tools, capability tools, the sandbox tool and background tools are not callable this way (`403 tool_not_available`, the same answer as an unknown or ungranted tool). A tool with `requires_approval` is callable only with `approvals: true`: the call then waits (`status` `waiting`) until its owner decides on `/v1/approvals`, with a session or an approvals key; the caller's own key cannot decide.
+
+**Tool-call keys.** `kubeclaw-admin api-key create --username <user> --name <label> --tool <name> [--tool <name>...]` makes a key that works only on `/v1/tool-calls` and starts calls only for the named tools (1 to 64). Give an external client such a key instead of an ordinary one: an ordinary key is the whole user on every route that accepts keys. The scope narrows and never grants, cannot be combined with `--approvals`, and is shown as `tools` by `api-key list`. To limit one client to one set of tools without a scope, give it its own user.
+
+**Commands.** `kubeclaw-admin tool-call start --tool <name> [--arguments '<json object>'] [--deadline-seconds <n>] [--approvals] [--idempotency-key <k>] [--wait <0-25>]`, `kubeclaw-admin tool-call list [--status <s>] [--cursor <c>]`, `kubeclaw-admin tool-call get <id> [--wait <0-25>]`, `kubeclaw-admin tool-call cancel <id>`, `kubeclaw-admin tool-call delete <id>`; each takes `--token` or `--api-key`.
+
+**Limits.** `tool` and `arguments` together are at most 16000 characters; a result longer than about 15000 characters of JSON is cut and marked `truncated`. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, is picked up by the agent pass like a run (so it starts within the task tick, not instantly), and appears to operators under `kubeclaw-admin agent-run list --profile kubeclaw-tool-call`.
+
 ## Operating externally-deployed capabilities (G6a)
 
 ### What it is and what it is not

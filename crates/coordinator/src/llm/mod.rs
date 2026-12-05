@@ -17,6 +17,7 @@ use std::pin::Pin;
 pub mod anthropic;
 pub mod audio;
 pub(crate) mod common;
+pub mod direct;
 pub mod fake;
 pub mod openai_chat;
 pub mod router;

@@ -1,0 +1,407 @@
+//! Direct tool calls on the admin listener (docs/specs/2026-12-05-v2-tool-call-api.md): an authenticated user runs ONE tool call with
+//! given arguments, with no model in between, and reads, lists, cancels and deletes their OWN calls.
+//!
+//! - `POST /v1/tool-calls`, `GET /v1/tool-calls`, `GET /v1/tool-calls/:id[?wait=0..25]`, `POST /v1/tool-calls/:id/cancel`,
+//!   `DELETE /v1/tool-calls/:id`.
+//! - A tool call IS an API run (`admin::agent_run_api`) of the reserved profile `kubeclaw-tool-call`, whose "model" is the in-process
+//!   `llm::direct::DirectCallProvider`. So the call takes the same path as a tool call a model makes in a run: the user's grants and
+//!   the API channel's ceiling, the argument schema, the `tool_invocation` quota, the argument guards, the approval gate (parking the
+//!   call when the start said `approvals: true`), the Job behind the broker, the output rules and the audit. Read, list, cancel and
+//!   delete are the run handlers, restricted to this kind (an agent run's id is a 404 here and the reverse).
+//! - A start needs `invoke api:tool_calls` (user and channel ceiling) and the same switch as the runs API (`KUBECLAW_AGENT_RUN_API`).
+//! - A tool-call KEY (a key created with `tools`) authenticates only these routes, and only starts for the tools it names; reads,
+//!   cancels and deletes of the user's calls are not narrowed by the scope.
+
+#![allow(clippy::result_large_err)]
+
+use std::sync::Arc;
+
+use axum::body::Bytes;
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use kubeclaw_store::agent_run::{ApiRun, RunStatus};
+use serde_json::{json, Value};
+
+use super::access::{Access, AdminRoutes, Authed};
+use super::agent_run_api::{self as runs, Kind, RunResult};
+use super::error::AdminError;
+use super::{AdminState, Credential};
+use crate::llm::direct::{parse_direct_task, DirectResult};
+use crate::turn::agent::api::{ApiRefusal, ApiStartOutcome, ApiStartRequest};
+use crate::turn::agent::{run_metrics, validate_tool_call_start, TOOL_NOT_AVAILABLE};
+
+/// The path prefix of these routes: the only paths a tool-call key authenticates (`admin::access::enforce`).
+pub(crate) const PATH_PREFIX: &str = "/v1/tool-calls";
+
+/// Session or API key; own calls only; a start needs the `api:tool_calls` invoke grant and, with a tool-call key, a tool the key names.
+const TOOL_CALLS: Access = Access::Authenticated {
+    handler_enforced: Some(
+        "session or API key; own tool calls only; a start needs invoke api:tool_calls and, with a tool-call key, a tool in the key's scope",
+    ),
+};
+
+pub(crate) fn routes() -> AdminRoutes {
+    AdminRoutes::new()
+        .post("/v1/tool-calls", start_route, TOOL_CALLS)
+        .get("/v1/tool-calls", list_route, TOOL_CALLS)
+        .get("/v1/tool-calls/:id", get_route, TOOL_CALLS)
+        .post("/v1/tool-calls/:id/cancel", cancel_route, TOOL_CALLS)
+        .delete("/v1/tool-calls/:id", delete_route, TOOL_CALLS)
+}
+
+/// The refusal of a credential that may not be used here: a tool-call key outside `/v1/tool-calls`, or for a tool it does not name.
+pub(crate) fn key_scope_refusal() -> AdminError {
+    AdminError::forbidden_because(
+        "key_scope",
+        "this API key is limited to tool calls for the tools it names",
+    )
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Views
+
+/// The tool and arguments of a call, from the run's stored task (`null`s for a row that does not carry one).
+fn tool_and_arguments(run: &ApiRun) -> (Value, Value) {
+    match parse_direct_task(&run.row.task_text) {
+        Some((tool, arguments)) => (json!(tool), arguments),
+        None => (Value::Null, Value::Null),
+    }
+}
+
+fn is_terminal(run: &ApiRun) -> bool {
+    run.row.status().is_some_and(RunStatus::is_terminal)
+}
+
+/// An item of the list (pub: the docs test derives the documented keys from it): the call without `arguments`, `result`, `is_error`,
+/// `truncated` and `pending_approval_id`.
+pub fn list_item(run: &ApiRun) -> Value {
+    let r = &run.row;
+    json!({
+        "id": r.id,
+        "tool": tool_and_arguments(run).0,
+        "status": r.status,
+        "created_at": r.created_at,
+        "started_at": r.started_at,
+        "ended_at": r.ended_at,
+        "deadline_at": run.deadline_at,
+        "approvals": r.approval_reachable,
+    })
+}
+
+fn view(run: &ApiRun, result: Value, is_error: Value, truncated: bool, pending: Value) -> Value {
+    let mut v = list_item(run);
+    v["arguments"] = tool_and_arguments(run).1;
+    v["pending_approval_id"] = pending;
+    v["is_error"] = is_error;
+    v["result"] = result;
+    v["truncated"] = json!(truncated);
+    v
+}
+
+/// The view of a call this very request started (pub: the docs test derives the documented keys from it): `pending`, no result.
+pub fn fresh_view(run: &ApiRun) -> Value {
+    view(run, Value::Null, Value::Null, false, Value::Null)
+}
+
+/// The full view. A call that completed carries the tool's own result and error flag; a call that ended any other way (timed out,
+/// cancelled, failed) carries the run's report as `result` with `is_error` true; a call that has not ended carries neither.
+pub(crate) fn full_view(run: &ApiRun, read: &RunResult) -> Value {
+    let pending = json!(read.pending);
+    if !is_terminal(run) {
+        return view(run, Value::Null, Value::Null, false, pending);
+    }
+    let completed = run.row.status() == Some(RunStatus::Completed);
+    match read
+        .text
+        .as_deref()
+        .and_then(DirectResult::parse)
+        .filter(|_| completed)
+    {
+        Some(r) => view(run, json!(r.text), json!(r.is_error), r.truncated, pending),
+        None => view(run, json!(read.text), json!(true), false, pending),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// POST /v1/tool-calls
+
+async fn start_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    runs::finish(start(&state, &authed, &headers, &body).await)
+}
+
+/// The scope of the key that authenticated the request: `None` for a session or an ordinary key.
+async fn key_scope(state: &AdminState, authed: &Authed) -> Result<Option<Vec<String>>, AdminError> {
+    let Credential::ApiKey {
+        scope_of: Some(key_id),
+        ..
+    } = authed.credential
+    else {
+        return Ok(None);
+    };
+    // A scoped key whose scope cannot be read is refused, never treated as unscoped.
+    match kubeclaw_store::api_key::tool_scope(&state.pool, key_id).await {
+        Ok(Some(scope)) => Ok(Some(scope)),
+        Ok(None) => Err(key_scope_refusal()),
+        Err(e) => Err(runs::internal(e)),
+    }
+}
+
+async fn start(
+    state: &AdminState,
+    authed: &Authed,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<Response, AdminError> {
+    let principal = runs::start_caller(state, authed)?;
+    let invalid = |e: AdminError| {
+        run_metrics::record_api("invalid");
+        e
+    };
+    let key = runs::idempotency_key(headers).map_err(invalid)?;
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
+        invalid(runs::invalid_request(
+            "the request body must be a JSON object",
+        ))
+    })?;
+    let start =
+        validate_tool_call_start(&parsed).map_err(|text| invalid(runs::invalid_request(&text)))?;
+    // The key's own limit comes before anything is authorized or spent: a tool outside the scope is not looked up at all.
+    if let Some(scope) = key_scope(state, authed).await? {
+        if !start.tool_call.as_ref().is_some_and(|t| scope.contains(t)) {
+            return Err(key_scope_refusal());
+        }
+    }
+    let starter = state.agent_run_api.as_ref().and_then(|w| w.upgrade());
+    let Some(starter) = starter else {
+        run_metrics::record_api("unavailable");
+        return Err(AdminError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "agent_run_api_unavailable",
+            crate::turn::agent::api::UNAVAILABLE_TEXT,
+        ));
+    };
+    match starter
+        .start(ApiStartRequest {
+            principal,
+            idempotency_key: key,
+            start,
+        })
+        .await
+    {
+        ApiStartOutcome::Started(run) => {
+            let mut response = runs::json_response(StatusCode::ACCEPTED, fresh_view(&run));
+            if let Ok(location) = HeaderValue::from_str(&format!("{PATH_PREFIX}/{}", run.row.id)) {
+                response.headers_mut().insert(header::LOCATION, location);
+            }
+            Ok(response)
+        }
+        // A replay is the CURRENT call (possibly finished): the same view a read gives.
+        ApiStartOutcome::Replayed(run) => {
+            let id = run.row.id.to_string();
+            runs::get(state, authed, &id, &Uri::from_static("/"), Kind::ToolCall).await
+        }
+        ApiStartOutcome::Refused(ApiRefusal::StartBusy) => {
+            let mut response = runs::refusal_error(&ApiRefusal::StartBusy).into_response();
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                HeaderValue::from(crate::turn::agent::api::START_BUSY_RETRY_AFTER_SECS),
+            );
+            Ok(response)
+        }
+        // The run path's "no such profile" is, for a direct call, "no such tool for you here".
+        ApiStartOutcome::Refused(ApiRefusal::AgentNotAvailable) => Err(
+            AdminError::forbidden_because("tool_not_available", TOOL_NOT_AVAILABLE),
+        ),
+        ApiStartOutcome::Refused(refusal) => Err(runs::refusal_error(&refusal)),
+        ApiStartOutcome::Internal => Err(AdminError::internal()),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Read, list, cancel, delete: the run handlers, for this kind
+
+async fn list_route(State(state): State<Arc<AdminState>>, authed: Authed, uri: Uri) -> Response {
+    runs::finish(runs::list(&state, &authed, &uri, Kind::ToolCall).await)
+}
+
+async fn get_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Response {
+    runs::finish(runs::get(&state, &authed, &id, &uri, Kind::ToolCall).await)
+}
+
+async fn cancel_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> Response {
+    runs::finish(runs::cancel(&state, &authed, &id, Kind::ToolCall).await)
+}
+
+async fn delete_route(
+    State(state): State<Arc<AdminState>>,
+    authed: Authed,
+    Path(id): Path<String>,
+) -> Response {
+    runs::finish(runs::delete(&state, &authed, &id, Kind::ToolCall).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::llm::direct::direct_task;
+    use kubeclaw_store::agent_run::{NewRun, StartedBy, TOOL_CALL_PROFILE};
+    use uuid::Uuid;
+
+    fn call(status: RunStatus) -> ApiRun {
+        let new = NewRun {
+            chain_depth: 0,
+            started_by: StartedBy::Api,
+            started_via: None,
+            approval_reachable: true,
+            run_depth: 0,
+            parent_run_id: None,
+            id: None,
+            profile: TOOL_CALL_PROFILE.to_string(),
+            mode: "background".to_string(),
+            principal: Uuid::new_v4(),
+            conversation_id: Uuid::new_v4(),
+            channel_instance_id: "kubeclaw-api".to_string(),
+            conversation_ref: "run:x".to_string(),
+            parent_turn_id: "api:x".to_string(),
+            parent_tool_use_id: String::new(),
+            task_id: None,
+            status: RunStatus::Pending,
+            profile_snapshot: json!({}),
+            effective_tools: json!(["http_get"]),
+            model: None,
+            task_text: direct_task("http_get", &json!({"path": "/get"})),
+            attachments: Vec::new(),
+        };
+        let mut run = ApiRun::fresh(&new, Uuid::new_v4(), chrono::Utc::now(), chrono::Utc::now());
+        run.row.status = status.as_str().to_string();
+        run
+    }
+
+    fn read(text: Option<&str>) -> RunResult {
+        RunResult {
+            text: text.map(str::to_string),
+            source: text.map(|_| "task"),
+            pending: None,
+        }
+    }
+
+    #[test]
+    fn a_fresh_call_names_its_tool_and_arguments_and_has_no_result() {
+        let v = fresh_view(&call(RunStatus::Pending));
+        assert_eq!(
+            (
+                v["tool"].clone(),
+                v["arguments"].clone(),
+                v["status"].clone()
+            ),
+            (json!("http_get"), json!({"path": "/get"}), json!("pending"))
+        );
+        assert_eq!(
+            (
+                v["result"].clone(),
+                v["is_error"].clone(),
+                v["approvals"].clone()
+            ),
+            (Value::Null, Value::Null, json!(true))
+        );
+        // The run view's own fields are not part of this API.
+        for absent in [
+            "profile",
+            "task",
+            "iterations",
+            "model_calls",
+            "result_source",
+        ] {
+            assert!(v.get(absent).is_none(), "{absent}");
+        }
+    }
+
+    #[test]
+    fn a_completed_call_carries_the_tools_own_result_and_error_flag() {
+        let ok = full_view(
+            &call(RunStatus::Completed),
+            &read(Some(r#"{"is_error":false,"text":"out"}"#)),
+        );
+        assert_eq!(
+            (
+                ok["result"].clone(),
+                ok["is_error"].clone(),
+                ok["truncated"].clone()
+            ),
+            (json!("out"), json!(false), json!(false))
+        );
+        let failed = full_view(
+            &call(RunStatus::Completed),
+            &read(Some(
+                r#"{"is_error":true,"text":"upstream returned 500","truncated":true}"#,
+            )),
+        );
+        assert_eq!(
+            (
+                failed["result"].clone(),
+                failed["is_error"].clone(),
+                failed["truncated"].clone()
+            ),
+            (json!("upstream returned 500"), json!(true), json!(true))
+        );
+    }
+
+    #[test]
+    fn a_call_that_ended_otherwise_is_an_error_with_the_report_as_its_result() {
+        for status in [RunStatus::TimedOut, RunStatus::Cancelled, RunStatus::Failed] {
+            let v = full_view(&call(status), &read(Some("the run timed out")));
+            assert_eq!(
+                (v["result"].clone(), v["is_error"].clone()),
+                (json!("the run timed out"), json!(true)),
+                "{status:?}"
+            );
+        }
+        // A report that happens to look like a result is still the report of a call that did not complete.
+        let v = full_view(
+            &call(RunStatus::Cancelled),
+            &read(Some(r#"{"is_error":false,"text":"x"}"#)),
+        );
+        assert_eq!(v["is_error"], json!(true));
+        let none = full_view(&call(RunStatus::Failed), &read(None));
+        assert_eq!(
+            (none["result"].clone(), none["is_error"].clone()),
+            (Value::Null, json!(true))
+        );
+    }
+
+    #[test]
+    fn a_waiting_call_names_its_pending_approval_and_nothing_else() {
+        let id = Uuid::new_v4();
+        let v = full_view(
+            &call(RunStatus::Waiting),
+            &RunResult {
+                text: None,
+                source: None,
+                pending: Some(id),
+            },
+        );
+        assert_eq!(
+            (
+                v["pending_approval_id"].clone(),
+                v["result"].clone(),
+                v["is_error"].clone()
+            ),
+            (json!(id), Value::Null, Value::Null)
+        );
+    }
+}

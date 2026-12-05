@@ -71,7 +71,7 @@ parentheses, and starts a `404` with `not found: `.
 | --- | --- | --- |
 | 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured`, `invalid_idempotency_key`, `invalid_request`, `invalid_status` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
-| 403 | `forbidden`, `escalation_refused`, `api_not_permitted`, `agent_not_available` | the caller lacks the grant, or the change would exceed the caller's own grants |
+| 403 | `forbidden`, `escalation_refused`, `api_not_permitted`, `agent_not_available`, `tool_not_available`, `key_scope` | the caller lacks the grant, or the change would exceed the caller's own grants; `key_scope`: a tool-call key used outside `/v1/tool-calls` or for a tool it does not name |
 | 404 | `not_found`, `agent_run_api_disabled` | no such resource; `POST /v1/agent-runs` (a start only) while `KUBECLAW_AGENT_RUN_API` is off (after authentication) |
 | 409 | `conflict` and the specific codes in [409 conflict codes](#409-conflict-codes) | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
@@ -109,7 +109,7 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `user_pending` | `POST /admin/users/:username/enable`, `POST /admin/users/:username/api-keys` | the user is pending approval (approve or reject it first) |
 | `user_erased` | `POST /admin/users/:username/enable` | an erased user stays a disabled tombstone |
 | `user_not_disabled` | `POST /admin/users/:username/erase` | the user is not disabled (also when it was re-enabled during the erase) |
-| `conversation_busy` | `DELETE /admin/conversations/:id`, `DELETE /v1/agent-runs/:id`, `POST /admin/users/:username/erase` | the conversation's turn slot could not be taken in time; retry |
+| `conversation_busy` | `DELETE /admin/conversations/:id`, `DELETE /v1/agent-runs/:id`, `DELETE /v1/tool-calls/:id`, `POST /admin/users/:username/erase` | the conversation's turn slot could not be taken in time; retry |
 | `conversation_already_owned` | `PUT /admin/conversations/:id/owner` | the conversation already has an owner |
 | `api_key_name_taken` | `POST /admin/users/:username/api-keys` | the user already has a key with that name |
 | `already_linked` | `POST /admin/identities` | the identity is already linked |
@@ -135,9 +135,9 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `secret_referenced` | `DELETE /admin/secrets/:name` | a service references the secret (the message lists the service ids) |
 | `raced_with_service` | `DELETE /admin/secrets/:name` | a service began using the secret while its backend value was deleted: the value is gone and must be set again |
 | `reserved_channel` | `PUT /admin/registry/channels/api`, `DELETE /admin/registry/channels/api`, `PUT /admin/channel-instances/:id`, `POST /admin/channel-instances/kubeclaw-api/credential`, `POST /admin/channel-tokens` | the channel type `api` and the instance `kubeclaw-api` belong to the agent runs API: the type cannot be written or deleted, no other instance of type `api` can exist and `kubeclaw-api` cannot be created by hand or given another type (editing the existing instance with `"type": "api"` is allowed), and no credential or channel token can be issued for them |
-| `idempotency_key_used` | `POST /v1/agent-runs` | the key's run no longer exists (deleted, erased, retention), or another start of the same key won the race for it; use a new key |
-| `request_in_progress` | `POST /v1/agent-runs` | another start of the same user was still running after 10 seconds, so this start waited out its budget behind it (the message names no `Idempotency-Key`), or a concurrent start with the same `Idempotency-Key` has not made its run visible yet; retry |
-| `run_not_terminal` | `DELETE /v1/agent-runs/:id` | the run has not ended; cancel it first |
+| `idempotency_key_used` | `POST /v1/agent-runs`, `POST /v1/tool-calls` | the key's run no longer exists (deleted, erased, retention), or another start of the same key won the race for it; use a new key |
+| `request_in_progress` | `POST /v1/agent-runs`, `POST /v1/tool-calls` | another start of the same user was still running after 10 seconds, so this start waited out its budget behind it (the message names no `Idempotency-Key`), or a concurrent start with the same `Idempotency-Key` has not made its run visible yet; retry |
+| `run_not_terminal` | `DELETE /v1/agent-runs/:id`, `DELETE /v1/tool-calls/:id` | the run or tool call has not ended; cancel it first |
 
 ### Pagination
 
@@ -394,7 +394,7 @@ manage their own keys (session or key), anyone else needs `admin:users` (`read` 
 or revoke). The caller's right is decided before the target's existence is revealed, so a caller without it gets `403`
 for a user that does not exist too. Only human users have keys (`400 api_key_unsupported_user` otherwise).
 
-A key row is `{id, name, prefix, approvals, created_at, expires_at, last_used_at, revoked_at}`: `prefix` is the first 8
+A key row is `{id, name, prefix, approvals, tools, created_at, expires_at, last_used_at, revoked_at}` (`tools` is the scope of a tool-call key, `null` for an ordinary key): `prefix` is the first 8
 characters of the random part, for recognising a key; the plaintext and its hash are never returned again.
 `last_used_at` is recorded at most once a minute.
 
@@ -402,8 +402,8 @@ characters of the random part, for recognising a key; the plaintext and its hash
 
 Admin. Body `{"name": "...", "expires_in_secs": 3600, "approvals": false}`: `name` is 1 to 64 characters without control characters (unique
 per user, else `409 api_key_name_taken`); `expires_in_secs` is optional, 60 to 315360000 (ten years), absent = no
-expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `201 {id, name, prefix, approvals, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**. Errors:
-`400 invalid_name` / `invalid_expiry` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
+expiry; `approvals` is an optional boolean, default `false`: `true` makes the key an approvals key, which the `/v1/approvals` routes accept (see [User approvals](#user-approvals)), and only the user themself may set it (`403 approvals_key_self_only` for an `admin:users` holder minting for someone else; an API key can never mint, as above). `kubeclaw-admin api-key create --approvals`. `tools` is an optional array of 1 to 64 distinct tool names (each 1 to 128 characters): it makes the key a **tool-call key**, which authenticates only the [`/v1/tool-calls`](#tool-calls-api) routes (every other route answers `403 key_scope`) and starts calls only for the tools it names. The scope narrows and never grants: the user's grants and the API channel's ceiling still decide. A key cannot carry both `approvals` and `tools` (a key that could call a gated tool and approve the call would defeat the approval). `kubeclaw-admin api-key create --tool <name> [--tool <name>...]`. `201 {id, name, prefix, approvals, tools, key, created_at, expires_at}`; `key` is the plaintext, **shown only here**; `tools` is `null` for an ordinary key. Errors:
+`400 invalid_name` / `invalid_expiry` / `invalid_tools` (naming the field), `403 api_key_cannot_mint` when the caller authenticated with
 an API key (authenticate with a session), `403 escalation_refused` when issuing a key for another user who holds grants
 the caller lacks, `409 user_pending` when the user is pending approval, `404 user_not_found`.
 
@@ -1266,6 +1266,40 @@ Empty body. Cancels the run's task (`cancelled_by` `api:<user>`, one audit row `
 ### DELETE /v1/agent-runs/:id
 
 Deletes a run that has ended, with its conversation and stored data; `204`. A run that has not ended is `409 run_not_terminal` (`cancel the run first`); `409 conversation_busy` when the run's turn slot could not be taken in time (retry). The deletion writes one audit row (`conversation:<uuid>`, `via` `api`). The run's `Idempotency-Key` is burned. `404` as above, and for a run deleted meanwhile.
+
+## Tool calls API
+
+Routes under `/v1/tool-calls` let a user run ONE tool call with given arguments, with no model in between, and follow it (`docs/specs/2026-12-05-v2-tool-call-api.md`). A tool call is an API run of the reserved profile `kubeclaw-tool-call`, so it takes the same path as a tool call a model makes in a run: the user's grants and the API channel's ceiling, the argument schema, the `tool_invocation` quota, the argument guards, the approval gate, the Job behind the broker, the output rules and the audit. The routes are served on the admin listener, need **no** `admin:*` grant, are owner-only, and share the switch of the agent runs API: unless the coordinator runs with `KUBECLAW_AGENT_RUN_API=true`, a START answers `404 agent_run_api_disabled`; get, list, cancel and delete keep working for the caller's own calls.
+
+- **Credentials.** The user's own session token, any ordinary API key of that user, or a **tool-call key** (a key created with `tools`, see [POST /admin/users/:username/api-keys](#post-adminusersusernameapi-keys)). A tool-call key authenticates these routes and nothing else (every other route answers `403 key_scope`), and it starts calls only for the tools it names (`403 key_scope` otherwise, before anything is looked up); its reads, cancels and deletes cover all of the user's calls. A missing or unknown credential and the anonymous principal are `401`.
+- **Authorization.** Only a start is authorized: `invoke api:tool_calls` under the channel instance `kubeclaw-api` (the user's own grant AND a role bound to `kubeclaw-api` AND that instance's `ceiling_role`, as for `api:agent_runs`; neither permission includes the other), else `403 api_not_permitted` with an audit row (`via` `api`). The tool itself must be one the user could be offered in an API run: granted to the user and inside the ceiling, a **foreground registry tool** (not a built-in, a capability tool, the sandbox tool or a background tool), and not approval-gated unless the start said `approvals: true`. Anything else is one answer, `403 tool_not_available` (`tool not available`), which writes and spends nothing.
+- **One answer for foreign ids.** An id that does not exist, another user's call and an agent run's id are one `404 not_found` (and a tool call's id is a `404` on `/v1/agent-runs`).
+- **Object.** `{id, tool, arguments, status, created_at, started_at, ended_at, deadline_at, approvals, pending_approval_id, is_error, result, truncated}`; every key is always present, timestamps are RFC 3339 UTC. `status` is a run status (the table under [GET /admin/agent-runs](#get-adminagent-runs)). `approvals` is whether the start asked for approvals. `pending_approval_id` names the approval a `waiting` call is parked on (decide it on [`/v1/approvals`](#user-approvals)). `is_error` and `result` are `null` until the call ends. A call that `completed` carries the tool's own text as `result` and the tool's own error flag as `is_error`; a call that ended any other way (`timed_out`, `cancelled`, `failed`) has `is_error` `true` and the run's report (or `null`) as `result`. `truncated` is `true` when the tool's text was longer than a call can return (about 15000 characters of JSON) and was cut.
+- **Limits.** `tool` and `arguments` together are at most 16000 characters. A call counts as an API run for `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` and the `agent_run` and `task_create` quotas, and it is listed under [GET /admin/agent-runs](#get-adminagent-runs) with profile `kubeclaw-tool-call`. It makes no model request and records no tokens, but a usage budget that is already spent refuses it like any run.
+- **Headers.** Every response carries `Cache-Control: no-store`.
+- **Code summary.** `401`; `404 agent_run_api_disabled` (start only), `404 not_found`; `400 invalid_idempotency_key` / `invalid_request` / `invalid_id` / `invalid_query` / `invalid_status` / `invalid_limit` / `invalid_cursor`; `403 key_scope` / `api_not_permitted` / `tool_not_available`; `409 idempotency_key_used` / `request_in_progress` / `run_not_terminal` / `conversation_busy`; `429 too_many_runs` / `quota_exceeded` / `capacity_reached` / `too_many_waiters`; `503 agent_run_api_unavailable` / `start_busy`.
+
+### POST /v1/tool-calls
+
+Starts a call as the authenticated user. Optional header `Idempotency-Key` (1 to 128 visible ASCII characters; the id is derived from the user and the key, a repeat answers `200` with the current object, and a key stays used for good as on `/v1/agent-runs`). Body, a strict JSON object (an unknown key is `400 invalid_request`): `tool` (string, 1 to 128 characters, the registered name), `arguments` (optional object, default `{}`), `deadline_seconds` (optional integer `30..=86400`, default 300, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`) and `approvals` (optional boolean, default `false`: `true` lets an approval-gated tool park the call for a decision on `/v1/approvals`).
+
+Success is `202` with the object (status `pending`) and `Location: /v1/tool-calls/<id>`. Refusals, in the order they are checked: `401`; `404 agent_run_api_disabled`; `400 invalid_idempotency_key`; `400 invalid_request`; `403 key_scope` (a tool-call key that does not name the tool); `503 agent_run_api_unavailable`; `403 api_not_permitted`; `409 idempotency_key_used`; `403 tool_not_available`; then the run refusals of [POST /v1/agent-runs](#post-v1agent-runs) (`429 too_many_runs`, `429 quota_exceeded`, `429 capacity_reached`, `409 request_in_progress`, `503 start_busy`). `kubeclaw-admin tool-call start --tool <name> [--arguments '<json>'] [--approvals] [--wait N]`.
+
+### GET /v1/tool-calls
+
+The caller's tool calls, newest first, in the standard `{items, next_cursor}` page (`limit`, `cursor` as every list). Filter: `status` (a run status, else `400 invalid_status`); `profile` and any unknown parameter are `400 invalid_query`. An item is the call object without `arguments`, `result`, `is_error`, `truncated` and `pending_approval_id`.
+
+### GET /v1/tool-calls/:id
+
+The call object. `400 invalid_id` for an id that is not a UUID; `404` as above. `wait` (an integer `0..=25`, seconds) long-polls exactly as [GET /v1/agent-runs/:id](#get-v1agent-runsid), under the same permits.
+
+### POST /v1/tool-calls/:id/cancel
+
+Empty body. Cancels the call as [POST /v1/agent-runs/:id/cancel](#post-v1agent-runsidcancel) cancels a run: `202` with the object when this call cancelled it, `200` when it had already ended; a tool Job that is running is stopped.
+
+### DELETE /v1/tool-calls/:id
+
+Deletes a call that has ended, with its stored data; `204`. `409 run_not_terminal` for a call that has not ended, `409 conversation_busy` when its slot could not be taken in time. The call's `Idempotency-Key` is burned. `404` as above.
 
 ## Subagents
 

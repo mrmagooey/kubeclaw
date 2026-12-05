@@ -37,6 +37,7 @@
 24.00 guard_hooks 8
 23.00 parallel_tool_calls 2
 21.00 principal_lifecycle 1
+21.00 tool_call_api 1
 20.00 structured_approvals 4
 19.00 tool_scratch 2
 18.00 capability_conformance 2

@@ -153,23 +153,45 @@ impl Drop for WaiterPermit {
 // ---------------------------------------------------------------------------------------------------------------------------------
 // Shared pieces
 
-fn internal(e: impl std::fmt::Display) -> AdminError {
+pub(crate) fn internal(e: impl std::fmt::Display) -> AdminError {
     tracing::error!(error = %format!("{e:#}"), "agent runs API store call failed");
     AdminError::internal()
 }
 
-fn not_found(id: Uuid) -> AdminError {
-    AdminError::not_found(format!("no agent run {id}"))
+/// Which of the two APIs over API-started runs a request came through. A direct tool call (docs/specs/2026-12-05-v2-tool-call-api.md) IS
+/// an API run, of the reserved profile; each API serves only its own kind, so an id of one is a 404 on the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kind {
+    Run,
+    ToolCall,
+}
+
+fn not_found(id: Uuid, kind: Kind) -> AdminError {
+    AdminError::not_found(match kind {
+        Kind::Run => format!("no agent run {id}"),
+        Kind::ToolCall => format!("no tool call {id}"),
+    })
+}
+
+/// The full view of a run for the API it is served on.
+async fn view_of(state: &AdminState, run: &ApiRun, kind: Kind) -> Result<Value, AdminError> {
+    match kind {
+        Kind::Run => run_view(state, run).await,
+        Kind::ToolCall => Ok(super::tool_call_api::full_view(
+            run,
+            &run_result(state, run).await?,
+        )),
+    }
 }
 
 /// The caller: authenticated (the middleware did that) and not the anonymous principal (401). The enabled flag is NOT checked here: with
 /// `KUBECLAW_AGENT_RUN_API=false` only a start is refused, so owners can still read, cancel and delete the runs the switch stranded.
-fn caller(_state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
+pub(crate) fn caller(_state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
     refuse_anonymous(authed.principal)
 }
 
 /// The caller of a start: [`caller`] plus the enabled flag (404 `agent_run_api_disabled` after authentication).
-fn start_caller(state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
+pub(crate) fn start_caller(state: &AdminState, authed: &Authed) -> Result<PrincipalId, AdminError> {
     let principal = caller(state, authed)?;
     if !state.agent_run_api_enabled {
         return Err(AdminError::new(
@@ -189,7 +211,7 @@ pub(crate) fn refuse_anonymous(principal: PrincipalId) -> Result<PrincipalId, Ad
     Ok(principal)
 }
 
-fn parse_id(id: &str) -> Result<Uuid, AdminError> {
+pub(crate) fn parse_id(id: &str) -> Result<Uuid, AdminError> {
     Uuid::parse_str(id).map_err(|_| {
         AdminError::bad_request("invalid_id", "agent run id must be a UUID").with_field("id")
     })
@@ -208,7 +230,7 @@ fn parse_query<T: DeserializeOwned>(uri: &Uri) -> Result<T, AdminError> {
 }
 
 /// `Cache-Control: no-store` on every answer, success or error.
-fn finish(result: Result<Response, AdminError>) -> Response {
+pub(crate) fn finish(result: Result<Response, AdminError>) -> Response {
     let mut response = result.unwrap_or_else(|e| e.into_response());
     response
         .headers_mut()
@@ -216,7 +238,7 @@ fn finish(result: Result<Response, AdminError>) -> Response {
     response
 }
 
-fn json_response(status: StatusCode, body: Value) -> Response {
+pub(crate) fn json_response(status: StatusCode, body: Value) -> Response {
     (status, Json(body)).into_response()
 }
 
@@ -263,7 +285,7 @@ pub(crate) fn field_of(text: &str) -> Option<String> {
     .map(|f| f.to_string())
 }
 
-fn invalid_request(text: &str) -> AdminError {
+pub(crate) fn invalid_request(text: &str) -> AdminError {
     let e = AdminError::bad_request("invalid_request", text);
     match field_of(text) {
         Some(f) => e.with_field(f),
@@ -284,7 +306,7 @@ pub(crate) fn report_text(raw: &str) -> String {
     body.chars().take(RESULT_MAX_CHARS).collect()
 }
 
-fn is_terminal(row: &RunRow) -> bool {
+pub(crate) fn is_terminal(row: &RunRow) -> bool {
     row.status().is_some_and(RunStatus::is_terminal)
 }
 
@@ -330,6 +352,28 @@ async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError>
     let mut v = base_view(run);
     v.insert("approvals".into(), json!(r.approvals));
     v.insert("task".into(), json!(r.task_text));
+    let RunResult {
+        text,
+        source,
+        pending,
+    } = run_result(state, run).await?;
+    v.insert("pending_approval_id".into(), json!(pending));
+    v.insert("result".into(), json!(text));
+    v.insert("result_source".into(), json!(source));
+    Ok(Value::Object(v))
+}
+
+/// What a full view reads beyond the row: the pending approval of a parked run and a finished run's result.
+pub(crate) struct RunResult {
+    /// The task's text, else the preview, else `None`.
+    pub text: Option<String>,
+    /// `task` or `preview`, with `text`.
+    pub source: Option<&'static str>,
+    pub pending: Option<Uuid>,
+}
+
+async fn run_result(state: &AdminState, run: &ApiRun) -> Result<RunResult, AdminError> {
+    let r = &run.row;
     let pending = if r.status() == Some(RunStatus::Waiting) {
         agent_run::pending_approval_id(&state.pool, r.id)
             .await
@@ -337,23 +381,24 @@ async fn run_view(state: &AdminState, run: &ApiRun) -> Result<Value, AdminError>
     } else {
         None
     };
-    v.insert("pending_approval_id".into(), json!(pending));
-    let (mut result, mut source) = (Value::Null, Value::Null);
+    let (mut text, mut source) = (None, None);
     if is_terminal(r) {
         let from_task = task::api_result_text(&state.pool, r.id)
             .await
             .map_err(internal)?
             .map(|t| report_text(&t))
             .filter(|t| !t.is_empty());
-        if let Some(text) = from_task {
-            (result, source) = (json!(text), json!("task"));
+        if let Some(t) = from_task {
+            (text, source) = (Some(t), Some("task"));
         } else if !r.result_preview.is_empty() {
-            (result, source) = (json!(r.result_preview), json!("preview"));
+            (text, source) = (Some(r.result_preview.clone()), Some("preview"));
         }
     }
-    v.insert("result".into(), result);
-    v.insert("result_source".into(), source);
-    Ok(Value::Object(v))
+    Ok(RunResult {
+        text,
+        source,
+        pending,
+    })
 }
 
 /// (pub: the docs test derives the documented keys from it.) The view of a run this very request started: `pending`, no result, no pending approval. Built without any read, so a database failure
@@ -368,11 +413,16 @@ pub fn fresh_view(run: &ApiRun) -> Value {
     Value::Object(v)
 }
 
-async fn load(state: &AdminState, id: Uuid, principal: PrincipalId) -> Result<ApiRun, AdminError> {
-    agent_run::get_api_run(&state.pool, id, principal.0)
+async fn load(
+    state: &AdminState,
+    id: Uuid,
+    principal: PrincipalId,
+    kind: Kind,
+) -> Result<ApiRun, AdminError> {
+    agent_run::get_api_run_of(&state.pool, id, principal.0, Some(kind == Kind::ToolCall))
         .await
         .map_err(internal)?
-        .ok_or_else(|| not_found(id))
+        .ok_or_else(|| not_found(id, kind))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -446,7 +496,7 @@ async fn start(
 }
 
 /// The error body of a refusal. The two 409s are spelled out so the documented conflict table (derived from these call sites) sees them.
-fn refusal_error(refusal: &ApiRefusal) -> AdminError {
+pub(crate) fn refusal_error(refusal: &ApiRefusal) -> AdminError {
     match refusal {
         ApiRefusal::KeyUsed => AdminError::conflict("idempotency_key_used", KEY_USED_TEXT),
         ApiRefusal::RequestInProgress => {
@@ -477,10 +527,15 @@ struct ListQuery {
 }
 
 async fn list_route(State(state): State<Arc<AdminState>>, authed: Authed, uri: Uri) -> Response {
-    finish(list(&state, &authed, &uri).await)
+    finish(list(&state, &authed, &uri, Kind::Run).await)
 }
 
-async fn list(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Response, AdminError> {
+pub(crate) async fn list(
+    state: &AdminState,
+    authed: &Authed,
+    uri: &Uri,
+    kind: Kind,
+) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
     let q: ListQuery = parse_query(uri)?;
     let status = match q.status.as_deref() {
@@ -499,13 +554,23 @@ async fn list(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Response
     }
     .resolve()?;
     let after = parse_ts_id(&page.after)?;
-    let rows = agent_run::list_api_runs(
+    // A tool call has no profile to filter by (its own is fixed), and the reserved profile is not a filter of the runs API.
+    if q.profile.is_some() && kind == Kind::ToolCall
+        || q.profile.as_deref() == Some(agent_run::TOOL_CALL_PROFILE)
+    {
+        return Err(
+            AdminError::bad_request("invalid_query", "profile is not a filter here")
+                .with_field("profile"),
+        );
+    }
+    let rows = agent_run::list_api_runs_of(
         &state.pool,
         principal.0,
         status,
         q.profile.as_deref(),
         after,
         page.limit + 1,
+        kind == Kind::ToolCall,
     )
     .await
     .map_err(internal)?;
@@ -522,7 +587,11 @@ async fn list(state: &AdminState, authed: &Authed, uri: &Uri) -> Result<Response
         .into_iter()
         .map(|row| {
             let deadline_at = deadlines.get(&row.id).copied();
-            list_item(&ApiRun { row, deadline_at })
+            let run = ApiRun { row, deadline_at };
+            match kind {
+                Kind::Run => list_item(&run),
+                Kind::ToolCall => super::tool_call_api::list_item(&run),
+            }
         })
         .collect();
     Ok(json_response(
@@ -549,14 +618,15 @@ async fn get_route(
     Path(id): Path<String>,
     uri: Uri,
 ) -> Response {
-    finish(get(&state, &authed, &id, &uri).await)
+    finish(get(&state, &authed, &id, &uri, Kind::Run).await)
 }
 
-async fn get(
+pub(crate) async fn get(
     state: &AdminState,
     authed: &Authed,
     id: &str,
     uri: &Uri,
+    kind: Kind,
 ) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
     let id = parse_id(id)?;
@@ -572,7 +642,7 @@ async fn get(
                     .with_field("wait")
             })?,
     };
-    let mut run = load(state, id, principal).await?;
+    let mut run = load(state, id, principal, kind).await?;
     if wait > 0 && !is_terminal(&run.row) {
         // The permit is taken only now: a read of a finished run never needs one.
         let Some(_permit) = state.agent_run_waiters.acquire(principal) else {
@@ -589,13 +659,16 @@ async fn get(
                 break;
             }
             tokio::time::sleep(POLL.min(deadline - now)).await;
-            run = load(state, id, principal).await?;
+            run = load(state, id, principal, kind).await?;
             if is_terminal(&run.row) {
                 break;
             }
         }
     }
-    Ok(json_response(StatusCode::OK, run_view(state, &run).await?))
+    Ok(json_response(
+        StatusCode::OK,
+        view_of(state, &run, kind).await?,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -606,13 +679,18 @@ async fn cancel_route(
     authed: Authed,
     Path(id): Path<String>,
 ) -> Response {
-    finish(cancel(&state, &authed, &id).await)
+    finish(cancel(&state, &authed, &id, Kind::Run).await)
 }
 
-async fn cancel(state: &AdminState, authed: &Authed, id: &str) -> Result<Response, AdminError> {
+pub(crate) async fn cancel(
+    state: &AdminState,
+    authed: &Authed,
+    id: &str,
+    kind: Kind,
+) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
     let id = parse_id(id)?;
-    let run = load(state, id, principal).await?;
+    let run = load(state, id, principal, kind).await?;
     let outcome = match run.row.task_id {
         Some(task_id) => task::cancel_task_as(&state.pool, TaskId(task_id), principal, "api")
             .await
@@ -632,8 +710,8 @@ async fn cancel(state: &AdminState, authed: &Authed, id: &str) -> Result<Respons
         CancelTaskOutcome::AlreadyFinished(_) | CancelTaskOutcome::NotFound => StatusCode::OK,
     };
     // The row as it is now: the run's watcher or the agent pass ends it within seconds.
-    let run = load(state, id, principal).await?;
-    Ok(json_response(status, run_view(state, &run).await?))
+    let run = load(state, id, principal, kind).await?;
+    Ok(json_response(status, view_of(state, &run, kind).await?))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -644,13 +722,18 @@ async fn delete_route(
     authed: Authed,
     Path(id): Path<String>,
 ) -> Response {
-    finish(delete(&state, &authed, &id).await)
+    finish(delete(&state, &authed, &id, Kind::Run).await)
 }
 
-async fn delete(state: &AdminState, authed: &Authed, id: &str) -> Result<Response, AdminError> {
+pub(crate) async fn delete(
+    state: &AdminState,
+    authed: &Authed,
+    id: &str,
+    kind: Kind,
+) -> Result<Response, AdminError> {
     let principal = caller(state, authed)?;
     let id = parse_id(id)?;
-    let run = load(state, id, principal).await?;
+    let run = load(state, id, principal, kind).await?;
     if !is_terminal(&run.row) {
         return Err(
             AdminError::conflict("run_not_terminal", "cancel the run first").with_field("id"),
@@ -661,7 +744,7 @@ async fn delete(state: &AdminState, authed: &Authed, id: &str) -> Result<Respons
         .await
         .map_err(internal)?
     else {
-        return Err(not_found(id));
+        return Err(not_found(id, kind));
     };
     let key = SlotKey::new(&instance, &conv_ref);
     let Some(_slot) = acquire_slot(
@@ -701,7 +784,7 @@ async fn delete(state: &AdminState, authed: &Authed, id: &str) -> Result<Respons
             tracing::info!(user = %principal.0, run = %id, "agent run deleted via api");
             Ok(StatusCode::NO_CONTENT.into_response())
         }
-        None => Err(not_found(id)),
+        None => Err(not_found(id, kind)),
     }
 }
 

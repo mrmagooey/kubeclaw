@@ -251,6 +251,13 @@ pub(crate) async fn enforce(State(st): State<EnforceState>, mut req: Request, ne
             Ok(v) => v,
             Err(e) => return e.into_response(),
         };
+    // A tool-call key (a key with a tool scope) authenticates the tool-call routes and nothing else: not the user's other reads, not
+    // the runs API (a run would use tools the scope does not name), not key management.
+    if matches!(credential, Credential::ApiKey { scope_of: Some(_), .. })
+        && !template.starts_with(super::tool_call_api::PATH_PREFIX)
+    {
+        return super::tool_call_api::key_scope_refusal().into_response();
+    }
     if let Some((resource, verb)) = grant {
         if let Err(e) =
             require_admin_grant(st.state.policy.as_ref(), principal, resource, verb).await
@@ -440,6 +447,7 @@ mod tests {
         const ALLOWED: Allowed = &[
             ("mod.rs", ".merge(approval_api::routes())", 1),
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
+            ("mod.rs", ".merge(tool_call_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
             ("mod.rs", ".merge(audit_export::stream_routes())", 1),

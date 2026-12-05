@@ -28,6 +28,7 @@ pub mod access;
 pub use access::RouteSpec;
 mod agent_routes;
 pub mod agent_run_api;
+pub mod tool_call_api;
 mod api_key_routes;
 pub mod activity_api;
 pub mod approval_api;
@@ -737,6 +738,7 @@ fn router_routes() -> AdminRoutes {
         .put("/admin/registration", registration_routes::put_registration_route, Access::admin("admin:registration"))
         .merge(approval_api::routes())
         .merge(agent_run_api::routes())
+        .merge(tool_call_api::routes())
         .merge(activity_api::routes())
         .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
@@ -961,8 +963,9 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Credential {
     Session,
-    /// A `kcak_` key, with its `approvals` flag.
-    ApiKey { approvals: bool },
+    /// A `kcak_` key, with its `approvals` flag. `scope_of` is `Some(key id)` for a tool-call key (a key with a tool scope): such a key
+    /// authenticates only the `/v1/tool-calls` routes (`access::enforce`), and the start handler reads the scope by this id.
+    ApiKey { approvals: bool, scope_of: Option<Uuid> },
 }
 
 /// Authenticates the request, saying which kind of credential it was.
@@ -978,6 +981,7 @@ pub(crate) async fn authenticated_principal_with_kind(
                 PrincipalId(k.user_id),
                 Credential::ApiKey {
                     approvals: k.approvals,
+                    scope_of: k.scoped.then_some(k.key_id),
                 },
             )),
             Ok(None) => Err(AdminError::unauthorized()),

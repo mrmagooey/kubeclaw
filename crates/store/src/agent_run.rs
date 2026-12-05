@@ -940,12 +940,21 @@ impl ApiRun {
 
 /// The principal's API run `id` (a run of another principal, of another channel, or none is `None`), with the task's deadline.
 pub async fn get_api_run(pool: &PgPool, id: Uuid, principal: Uuid) -> anyhow::Result<Option<ApiRun>> {
+    get_api_run_of(pool, id, principal, None).await
+}
+
+/// The profile of a direct tool call (docs/specs/2026-12-05-v2-tool-call-api.md section 4): such a call is an API run of this reserved
+/// profile, which no operator profile may carry and no model run may name.
+pub const TOOL_CALL_PROFILE: &str = "kubeclaw-tool-call";
+
+/// [`get_api_run`] restricted to one kind: `Some(true)` only a direct tool call, `Some(false)` only a model run, `None` either.
+pub async fn get_api_run_of(pool: &PgPool, id: Uuid, principal: Uuid, tool_call: Option<bool>) -> anyhow::Result<Option<ApiRun>> {
     let q = format!(
         "SELECT {}, t.deadline_at AS api_deadline_at FROM agent_run r LEFT JOIN task t ON t.id = r.task_id \
-         WHERE r.id = $1 AND r.channel_instance_id = $2 AND r.principal = $3",
+         WHERE r.id = $1 AND r.channel_instance_id = $2 AND r.principal = $3 AND ($4::boolean IS NULL OR (r.profile = $5) = $4)",
         prefixed("r")
     );
-    let Some(row) = sqlx::query(&q).bind(id).bind(API_INSTANCE).bind(principal).fetch_optional(pool).await? else {
+    let Some(row) = sqlx::query(&q).bind(id).bind(API_INSTANCE).bind(principal).bind(tool_call).bind(TOOL_CALL_PROFILE).fetch_optional(pool).await? else {
         return Ok(None);
     };
     let deadline_at: Option<DateTime<Utc>> = row.try_get("api_deadline_at")?;
@@ -961,6 +970,19 @@ pub async fn list_api_runs(
     after: Option<(DateTime<Utc>, Uuid)>,
     limit: i64,
 ) -> anyhow::Result<Vec<RunRow>> {
+    list_api_runs_of(pool, principal, status, profile, after, limit, false).await
+}
+
+/// [`list_api_runs`] of one kind: `tool_call` true lists only direct tool calls, false only model runs.
+pub async fn list_api_runs_of(
+    pool: &PgPool,
+    principal: Uuid,
+    status: Option<RunStatus>,
+    profile: Option<&str>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+    tool_call: bool,
+) -> anyhow::Result<Vec<RunRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
         "SELECT {COLUMNS} FROM agent_run \
@@ -968,6 +990,7 @@ pub async fn list_api_runs(
            AND ($3::text IS NULL OR status = $3) \
            AND ($4::text IS NULL OR profile = $4) \
            AND ($5::timestamptz IS NULL OR (created_at, id) < ($5, $6)) \
+           AND (profile = $8) = $9 \
          ORDER BY created_at DESC, id DESC LIMIT $7"
     ))
     .bind(API_INSTANCE)
@@ -977,6 +1000,8 @@ pub async fn list_api_runs(
     .bind(after_ts)
     .bind(after_id)
     .bind(limit)
+    .bind(TOOL_CALL_PROFILE)
+    .bind(tool_call)
     .fetch_all(pool)
     .await?)
 }

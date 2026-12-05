@@ -132,7 +132,7 @@ async fn approver(state: &AdminState, headers: &HeaderMap) -> Result<PrincipalId
 
 /// The key-kind and anonymous-principal rules of [`approver`], for a caller the access middleware already authenticated.
 fn approver_for(principal: PrincipalId, credential: Credential) -> Result<PrincipalId, AdminError> {
-    if credential == (Credential::ApiKey { approvals: false }) {
+    if matches!(credential, Credential::ApiKey { approvals: false, .. }) {
         return Err(AdminError::forbidden_because(
             "approvals_key_required",
             "this API key cannot use the approvals API; create one with \"approvals\": true",

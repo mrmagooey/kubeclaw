@@ -514,6 +514,70 @@ pub struct ApiStart {
     pub task: String,
     pub deadline_seconds: Option<u64>,
     pub approvals: bool,
+    /// `Some(tool)` = a direct tool call (`POST /v1/tool-calls`, docs/specs/2026-12-05-v2-tool-call-api.md): `profile` is the reserved
+    /// [`TOOL_CALL_PROFILE`] and `task` is `llm::direct::direct_task(tool, arguments)`. `None` = a model run.
+    pub tool_call: Option<String>,
+}
+
+/// The reserved profile of a direct tool call. No operator profile may carry the name and no model run may name it.
+pub use kubeclaw_store::agent_run::TOOL_CALL_PROFILE;
+/// The refusal text of a direct call whose tool the caller cannot use here (unknown, not granted, not a foreground registry tool, or
+/// approval-gated when the call did not ask for approvals): one text, so the refusal does not tell these apart.
+pub const TOOL_NOT_AVAILABLE: &str = "tool not available";
+
+/// The profile a direct tool call runs under: one tool, two model steps (the call, then the result), answered by
+/// `llm::direct::DirectCallProvider`. Built here, never stored as a profile; the run row keeps it as its snapshot like any other.
+pub fn tool_call_profile(tool: &str) -> AgentProfile {
+    AgentProfile {
+        name: TOOL_CALL_PROFILE.to_string(),
+        description: "A direct tool call".to_string(),
+        system_prompt: String::new(),
+        model: Some(crate::llm::direct::DIRECT_MODEL.to_string()),
+        tools: vec![tool.to_string()],
+        max_iterations: 2,
+        max_output_tokens: None,
+        timeout_seconds: 300,
+        default_deadline_seconds: 300,
+        modes: kubeclaw_store::agent_profile::AgentMode::Background,
+        thinking_budget_tokens: Some(0),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+/// The body of `POST /v1/tool-calls`: a strict object with `tool` (1 to 128 characters), `arguments` (an object, default `{}`),
+/// `deadline_seconds` (optional, as a run's) and `approvals` (optional boolean, default false). The task it becomes goes through the
+/// same `parse_args` as a run's, so the size limit is the task's ([`MAX_TASK_CHARS`] for tool and arguments together).
+pub fn validate_tool_call_start(body: &Value) -> Result<ApiStart, String> {
+    let Some(map) = body.as_object() else {
+        return Err("the request body must be a JSON object".to_string());
+    };
+    if let Some(unknown) = map.keys().find(|k| !["tool", "arguments", "deadline_seconds", "approvals"].contains(&k.as_str())) {
+        return Err(format!("unknown field {unknown}"));
+    }
+    let tool = match map.get("tool") {
+        Some(Value::String(t)) if !t.is_empty() && t.chars().count() <= 128 && !t.chars().any(char::is_control) => t.clone(),
+        _ => return Err("tool must be a string of 1 to 128 characters".to_string()),
+    };
+    let arguments = match map.get("arguments") {
+        None => json!({}),
+        Some(a) if a.is_object() => a.clone(),
+        Some(_) => return Err("arguments must be an object".to_string()),
+    };
+    let mut run = json!({"profile": TOOL_CALL_PROFILE, "task": crate::llm::direct::direct_task(&tool, &arguments)});
+    for key in ["deadline_seconds", "approvals"] {
+        if let Some(v) = map.get(key) {
+            run[key] = v.clone();
+        }
+    }
+    let mut start = validate_api_start(&run).map_err(|text| {
+        if text.starts_with("task must be") {
+            format!("tool and arguments together must be at most {MAX_TASK_CHARS} characters")
+        } else {
+            text
+        }
+    })?;
+    start.tool_call = Some(tool);
+    Ok(start)
 }
 
 /// The external API's body validation: a strict object with `profile`, `task`, `deadline_seconds` (optional) and `approvals` (optional boolean,
@@ -533,7 +597,7 @@ pub fn validate_api_start(body: &Value) -> Result<ApiStart, String> {
     };
     let rest: serde_json::Map<String, Value> = map.iter().filter(|(k, _)| k.as_str() != "approvals").map(|(k, v)| (k.clone(), v.clone())).collect();
     match parse_args(AgentToolMode::Background, &Value::Object(rest)) {
-        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals }),
+        Ok(a) => Ok(ApiStart { profile: a.profile, task: a.task, deadline_seconds: a.deadline_seconds, approvals, tool_call: None }),
         Err((_, result, _, _)) => Err(result["content"][0]["text"].as_str().unwrap_or("invalid arguments").to_string()),
     }
 }
@@ -552,7 +616,8 @@ pub enum AdmitOrigin<'a> {
     /// with `via` `api` (no `tool:kubeclaw/run_agent` check), the run id chosen by the caller (idempotency), no chain-depth check and no
     /// per-turn slot (there is no turn), the per-principal API cap before the `agent_run` quota, `approval_reachable` = `approvals`, no nesting
     /// and no attachments. `ctx` is a synthetic context whose `conversation` is never read.
-    Api { approvals: bool, run_id: Uuid },
+    /// `tool_call`: `Some(tool)` for a direct tool call (the profile is built, not read; `api:tool_calls` was authorized by the caller).
+    Api { approvals: bool, run_id: Uuid, tool_call: Option<&'a str> },
 }
 
 /// A refusal of the shared core. `TurnEnded` is the capability origin's "the turn is not live" (nothing spent); the model origin maps it to
@@ -662,7 +727,7 @@ pub async fn admit_for_api(deps: &TurnDeps, ctx: &TurnContext, start: &ApiStart,
     if let Some(d) = start.deadline_seconds {
         arguments["deadline_seconds"] = json!(d);
     }
-    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id }, "", &arguments).await? {
+    Ok(match admit_core(deps, ctx, None, AdmitOrigin::Api { approvals: start.approvals, run_id, tool_call: start.tool_call.as_deref() }, "", &arguments).await? {
         Ok((admission, _, _)) => ApiAdmit::Admitted(Box::new(admission)),
         Err(CoreRefusal::Refused(_) | CoreRefusal::Denied(_)) => ApiAdmit::NotAvailable,
         Err(CoreRefusal::ApiCapped) => ApiAdmit::TooManyRuns,
@@ -678,6 +743,42 @@ fn turn_limit_reached() -> PreDispatchRefusal {
 
 /// The turn's end receiver is `None` for the API origin (there is no turn).
 type CoreAdmission = (AgentAdmission, Option<tokio::sync::watch::Receiver<()>>, Vec<VisibleTool>);
+
+/// The stored profile a model run names, authorized first: an unknown name and a forbidden one are the same audited deny.
+async fn stored_profile(deps: &TurnDeps, ctx: &TurnContext, name: &str, audit_via: Option<&str>) -> anyhow::Result<Result<AgentProfile, CoreRefusal>> {
+    if !authorize_agent_via(deps.policy.as_ref(), ctx, name, audit_via).await? {
+        return Ok(Err(CoreRefusal::Denied(not_available())));
+    }
+    Ok(agent_profile::get(&deps.pool, name).await?.ok_or_else(|| not_available().into()))
+}
+
+/// The listing of a direct tool call, or `None` when the caller may not use `tool` here. "May use" is exactly what a run of the one-tool
+/// `profile` would be offered (`effective_tools`): granted to the user and under the channel ceiling, a FOREGROUND REGISTRY tool, and not
+/// approval-gated unless the call asked for approvals. (`api:tool_calls` itself was authorized by the start.)
+async fn tool_call_listing(deps: &TurnDeps, ctx: &TurnContext, tool: &str, approvals: bool, profile: &AgentProfile) -> anyhow::Result<Option<Vec<VisibleTool>>> {
+    let listed = list_for(deps, ctx, approvals).await?;
+    let registry = listed.iter().any(|t| t.name == tool && matches!(t.source, ToolSource::Registry(_)));
+    let offered = effective_tools(&listed, deps.jobs.as_ref(), profile, EffectiveRules { approval_reachable: approvals, nest: false });
+    Ok((registry && offered.iter().any(|t| t == tool)).then_some(listed))
+}
+
+/// The tools `ctx` is offered, listed fresh (a listing authorizes and audits every tool).
+async fn list_for(deps: &TurnDeps, ctx: &TurnContext, approval_reachable: bool) -> anyhow::Result<Vec<VisibleTool>> {
+    Ok(crate::turn::tools::visible_tool_list_with_agent_models(
+        &deps.pool,
+        deps.policy.as_ref(),
+        ctx,
+        &deps.builtins,
+        deps.capabilities.as_ref(),
+        deps.keyring.as_ref(),
+        deps.capability_token_ttl,
+        &deps.health,
+        None,
+        Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
+    )
+    .await?
+    .tools)
+}
 
 async fn admit_core(
     deps: &TurnDeps,
@@ -699,13 +800,16 @@ async fn admit_core(
             (*mode, None, None, None)
         }
         AdmitOrigin::Capability { via } => (AgentToolMode::Foreground, Some(via), Some(via), None),
-        AdmitOrigin::Api { approvals, run_id } => (AgentToolMode::Background, None, Some(API_VIA), Some((approvals, run_id))),
+        AdmitOrigin::Api { approvals, run_id, .. } => (AgentToolMode::Background, None, Some(API_VIA), Some((approvals, run_id))),
     };
+    let direct_tool = if let AdmitOrigin::Api { tool_call, .. } = origin { tool_call } else { None };
     let args = match parse_args(mode, arguments) {
         Ok(a) => a,
         Err(r) => return Ok(Err(r.into())),
     };
-    if !valid_agent_profile_name(&args.profile) {
+    // The reserved profile exists only for a direct tool call: nothing else may name it.
+    let reserved = args.profile == TOOL_CALL_PROFILE;
+    if reserved != direct_tool.is_some() || (!reserved && !valid_agent_profile_name(&args.profile)) {
         return Ok(Err(not_available().into()));
     }
     // Authorize BEFORE reading the profile: an unknown name and a forbidden one are the same audited deny. The capability origin also
@@ -715,12 +819,12 @@ async fn admit_core(
             return Ok(Err(CoreRefusal::Denied(not_available())));
         }
     }
-    let agent_ok = authorize_agent_via(deps.policy.as_ref(), ctx, &args.profile, audit_via).await?;
-    if !agent_ok {
-        return Ok(Err(CoreRefusal::Denied(not_available())));
-    }
-    let Some(profile) = agent_profile::get(&deps.pool, &args.profile).await? else {
-        return Ok(Err(not_available().into()));
+    let profile = match direct_tool {
+        Some(tool) => tool_call_profile(tool),
+        None => match stored_profile(deps, ctx, &args.profile, audit_via).await? {
+            Ok(profile) => profile,
+            Err(refused) => return Ok(Err(refused)),
+        },
     };
     let mode_ok = match mode {
         AgentToolMode::Foreground => profile.modes.allows_foreground(),
@@ -730,7 +834,7 @@ async fn admit_core(
         return Ok(Err(not_available().into()));
     }
     let limits = deps.turn_control.agent_run_limits();
-    if !model_allowed(&profile, &deps.model, &limits.allowed_models) {
+    if direct_tool.is_none() && !model_allowed(&profile, &deps.model, &limits.allowed_models) {
         tracing::warn!(profile = %profile.name, model = ?profile.model, "agent profile names a model that is no longer allowed: run refused");
         return Ok(Err(not_available().into()));
     }
@@ -774,6 +878,14 @@ async fn admit_core(
             Err(ResolveError::Db(error)) => return Err(error),
         }
     }
+    // A direct tool call's one tool is decided now, BEFORE the cap and the quota, so a refused call spends nothing.
+    let direct_listed = match (direct_tool, api) {
+        (Some(tool), Some((approvals, _))) => match tool_call_listing(deps, ctx, tool, approvals, &profile).await? {
+            Some(listed) => Some(listed),
+            None => return Ok(Err(refusal(metrics::RefusalKind::Policy, TOOL_NOT_AVAILABLE, failure::FailureCode::NotPermitted).into())),
+        },
+        _ => None,
+    };
     // The per-turn slot (and the quota below) is spent BEFORE the argument guards run, like `tool_invocation` in `admit_tool_call`
     // (D15): a guard that then refuses the call has still been charged, and the row it opened is closed by `abandon`. The slot and the
     // turn's end signal are taken in ONE locked step: a turn that has ended spends nothing.
@@ -825,25 +937,12 @@ async fn admit_core(
         Some((approvals, _)) => approvals,
         None => audit_via.is_none() && user_present(ctx),
     };
-    let listed: Vec<VisibleTool> = match given_visible {
-        Some(_) => Vec::new(),
+    let listed: Vec<VisibleTool> = match (given_visible, direct_listed) {
+        (Some(_), _) => Vec::new(),
+        // A direct tool call listed above, for the same context.
+        (None, Some(listed)) => listed,
         // Fresh for this context, as a background run lists; narrowed by the profile just below.
-        None => {
-            crate::turn::tools::visible_tool_list_with_agent_models(
-                &deps.pool,
-                deps.policy.as_ref(),
-                ctx,
-                &deps.builtins,
-                deps.capabilities.as_ref(),
-                deps.keyring.as_ref(),
-                deps.capability_token_ttl,
-                &deps.health,
-                None,
-                Some(crate::turn::sandbox::SandboxOffer { enabled: deps.turn_control.sandbox_exec(), warm: deps.turn_control.sandbox_warm(), approval_reachable, jobs: deps.jobs.as_ref(), volumes: crate::turn::volume::available(deps) }),
-            )
-            .await?
-            .tools
-        }
+        (None, None) => list_for(deps, ctx, approval_reachable).await?,
     };
     let visible: &[VisibleTool] = given_visible.unwrap_or(&listed);
     // N3: the child may itself nest only when its own depth is below the maximum (so never at the default maximum of 1).
