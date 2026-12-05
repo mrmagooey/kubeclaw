@@ -1045,7 +1045,9 @@ pub(crate) async fn authenticated_principal_with_kind(
     // after it (a fresh login post-enable) is not. `Some((false, _))`
     // (disabled), `Some((true, changed_at))` with a stale `issued_at`, and
     // `None` (the row is gone) all refuse identically -- no distinguishing
-    // detail on the wire.
+    // detail on the wire. The second value is the later of
+    // `status_changed_at` and `password_changed_at`, so a password set ends
+    // earlier sessions the same way (docs/reviews/2026-12-06-rbac-review-triage.md F4).
     let row: Option<(bool, chrono::DateTime<chrono::Utc>)> =
         kubeclaw_store::rbac::user_session_state(&state.pool, principal.0)
             .await

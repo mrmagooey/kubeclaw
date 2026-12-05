@@ -1197,3 +1197,22 @@ async fn impersonating_a_delegate_needs_the_operator_right_of_each_of_its_scopes
         .await;
     assert_eq!(s, 200, "{v}");
 }
+
+/// F4: setting a password ends every session of that user issued before it (a fresh login works); other users keep theirs.
+#[tokio::test]
+async fn a_password_set_ends_the_users_earlier_sessions_only() {
+    let w = world(None).await;
+    let alice = w.login("alice").await;
+    let bob = w.login("bob").await;
+    assert_eq!(w.get("/admin/whoami", &alice).await.0, 200);
+    let new_pw = "another-horse-battery-33";
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/alice/password", &w.root, Some(json!({"password": new_pw})))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(w.get("/admin/whoami", &alice).await.0, 401, "the earlier session is over");
+    assert_eq!(w.get("/admin/whoami", &bob).await.0, 200, "another user's session is untouched");
+    assert_eq!(w.get("/admin/whoami", &w.root).await.0, 200, "the operator's own session is untouched");
+    let fresh = http_login(w.addr, "alice", new_pw).await;
+    assert_eq!(w.get("/admin/whoami", &fresh).await.0, 200);
+}

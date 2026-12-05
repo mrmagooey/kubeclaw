@@ -255,7 +255,8 @@ Read. The user (same fields as the list items), or `404`.
 
 Admin. Body `{"password": "..."}`. Sets the password. `403 escalation_refused` unless the caller dominates the target's
 grants, which for every user-target guard include the operator right of each scope of every in-force access grant the target
-holds as delegate (INSTALL "Delegated access"). `404` for an unknown user.
+holds as delegate (INSTALL "Delegated access"). Ends every login session of the user issued before the change (also
+when callers set their own password); API keys are not revoked. `404` for an unknown user.
 
 ### POST /admin/users/:username/disable
 

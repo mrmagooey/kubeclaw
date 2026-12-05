@@ -196,11 +196,15 @@ pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyh
         return Err(ServicePrincipalRefused("a password").into());
     }
 
-    let res = sqlx::query(r#"UPDATE "user" SET password_hash = $2 WHERE id = $1"#)
-        .bind(id)
-        .bind(&hash)
-        .execute(pool)
-        .await?;
+    // F4 (docs/reviews/2026-12-06-rbac-review-triage.md): the stamp ends every session issued before it (`user_session_state`).
+    // `clock_timestamp()`, as for `status_changed_at`: the session's issue time comes from the same database clock.
+    let res = sqlx::query(
+        r#"UPDATE "user" SET password_hash = $2, password_changed_at = clock_timestamp() WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(&hash)
+    .execute(pool)
+    .await?;
     Ok(res.rows_affected() == 1)
 }
 
@@ -356,15 +360,18 @@ pub async fn user_is_active(
         .await
 }
 
-/// `SELECT status = 'active', status_changed_at FROM "user" WHERE id = $1`: the admin session check.
+/// `(status = 'active', GREATEST(status_changed_at, password_changed_at))` of user `id`: the admin session check. A session issued before
+/// the second value (the last status transition or password set, docs/reviews/2026-12-06-rbac-review-triage.md F4) is refused.
 pub async fn user_session_state(
     db: impl sqlx::PgExecutor<'_>,
     id: uuid::Uuid,
 ) -> Result<Option<(bool, chrono::DateTime<chrono::Utc>)>, sqlx::Error> {
-    sqlx::query_as(r#"SELECT status = 'active', status_changed_at FROM "user" WHERE id = $1"#)
-        .bind(id)
-        .fetch_optional(db)
-        .await
+    sqlx::query_as(
+        r#"SELECT status = 'active', GREATEST(status_changed_at, password_changed_at) FROM "user" WHERE id = $1"#,
+    )
+    .bind(id)
+    .fetch_optional(db)
+    .await
 }
 
 /// `SELECT kind, status, token_epoch FROM "user" WHERE id = $1`: the gateway's service-mode check.
