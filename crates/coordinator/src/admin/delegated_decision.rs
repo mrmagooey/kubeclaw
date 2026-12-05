@@ -6,7 +6,8 @@
 //! unknown id all answer the one 404 of a missing id) -> the tool grant (`403 tool_grant_required`) -> the decision body (`400
 //! invalid_decision`) -> the decision itself, bound to `arguments_sha256` exactly as an owner's (`409 arguments_mismatch`, `409
 //! not_pending`; the first decider wins). An approval that is no longer pending is `409 not_pending` right after the grant check:
-//! the tool grant only matters for what can still be decided.
+//! the tool grant only matters for what can still be decided. Nothing is written before the grant check: the load only reads, and a
+//! stale stored row is closed (as the owner route closes it) only after the grant on its owner was found.
 //!
 //! The decision runs through the owner's own machinery: the registry's `decide_by_id` with the owner as the principal (`IdCheck::Api`:
 //! published, owned, digest), then for a parked request `decide_parked_route` with `Decider::Delegate` (the store re-checks the grant
@@ -74,29 +75,38 @@ fn tool_grant_required() -> AdminError {
 }
 
 /// An approval as the route found it: the view, and whether it can still be decided at all (`pending` AND either held by the
-/// registry or parked; a `pending` row that is neither lost its gate and is read as no longer pending).
+/// registry or parked; a `pending` row that is neither lost its gate and is read as no longer pending). `row` is the stored row when
+/// the registry does not hold the approval: its view is the plain stored one until [`settle`] runs.
 struct Loaded {
     view: ApprovalView,
     decidable: bool,
+    row: Option<approval_request::ApprovalRow>,
 }
 
-/// The approval `id` as the registry or the store holds it, `None` for an unknown id.
+/// The approval `id` as the registry or the store holds it, `None` for an unknown id. Reads only: a stale stored row is closed by
+/// [`settle`], after the grant check (F13, docs/reviews/2026-12-06-rbac-review-triage.md).
 async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError> {
     if let Some((view, _)) = state.turns.approvals().get(id) {
         let decidable = view.state == ApprovalState::Pending;
-        return Ok(Some(Loaded { view, decidable }));
+        return Ok(Some(Loaded { view, decidable, row: None }));
     }
     let row = approval_request::get(&state.pool, id)
         .await
         .map_err(internal)?;
-    Ok(match row {
-        Some(row) => {
-            let view = row_view(state, &row).await;
-            let decidable = view.state == ApprovalState::Pending && view.parked;
-            Some(Loaded { view, decidable })
-        }
-        None => None,
-    })
+    Ok(row.map(|row| {
+        let view = ApprovalView::from(&row);
+        let decidable = view.state == ApprovalState::Pending && view.parked;
+        Loaded { view, decidable, row: Some(row) }
+    }))
+}
+
+/// The view after the grant check: for a stored row, `row_view` (which closes a stale non-parked pending row, as the owner route
+/// does). A parked row and a registry entry are never changed by it, so `decidable` stays as loaded.
+async fn settle(state: &AdminState, mut loaded: Loaded) -> Loaded {
+    if let Some(row) = &loaded.row {
+        loaded.view = row_view(state, row).await;
+    }
+    loaded
 }
 
 /// The state a not-decidable approval answers `409 not_pending` with: as stored, except that a `pending` row past its deadline is `expired`
@@ -164,6 +174,7 @@ pub(crate) async fn decision_route(
     let who = Delegate::new(state.policy.as_ref(), caller);
     let loaded = load(&state, id).await?.ok_or_else(not_found)?;
     let grant = authorize(&state, &who, &loaded).await?;
+    let loaded = settle(&state, loaded).await;
     let decision = parse_decision(&body.decision)?;
     let view = &loaded.view;
     if !loaded.decidable {

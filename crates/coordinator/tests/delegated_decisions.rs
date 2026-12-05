@@ -1137,3 +1137,43 @@ async fn the_stream_shows_decided_by_only_to_the_deciding_delegate() {
     assert!(!theirs.data.to_string().contains("bob"), "{}", theirs.data);
     finish(&d.w, run).await;
 }
+
+/// F13 (docs/reviews/2026-12-06-rbac-review-triage.md): a user with no grant who posts a decision for another user's stale stored row
+/// gets the missing id's 404 and writes nothing (the stale close happens only after the grant check); a delegate with the grant then
+/// sees the row closed as the owner route would.
+#[tokio::test]
+async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let id = Uuid::new_v4();
+    kubeclaw_store::approval_request::insert(
+        &d.w.pool,
+        &kubeclaw_store::approval_request::NewApproval {
+            id,
+            principal: d.w.alice.0,
+            turn_id: "gone".into(),
+            channel_instance: CHAN.into(),
+            conversation_ref: "room".into(),
+            tool: "mail__send".into(),
+            source: json!({"kind": "capability", "capability": "mail"}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: "ef".repeat(32),
+            rationale: None,
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        },
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1")
+        .bind(id)
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(d.decide(&d.dave, id, "approve", &"ef".repeat(32)).await.0, 404);
+    assert_eq!(stored(&d, id).await.0, "pending", "nothing was written for a caller without a grant");
+    // Twin: the delegate holding the grant is told the settled state, and the stale row is closed then.
+    let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
+    assert_eq!((status, body["code"].as_str()), (409, Some("not_pending")), "{body}");
+    assert_eq!(stored(&d, id).await.0, "cancelled");
+}
