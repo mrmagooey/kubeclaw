@@ -528,6 +528,7 @@ pub async fn set_integration_route(
 
 /// F7: the actor must dominate the user's reach, and clearing the flag of a user with in-force grants as delegate needs
 /// `admin admin:access_grants` (the grants become active again).
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 async fn integration_guard(
     state: &AdminState,
     principal: PrincipalId,
