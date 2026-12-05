@@ -16,7 +16,7 @@ const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_insta
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced";
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username";
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -68,6 +68,17 @@ pub struct ApprovalRow {
     pub parked: bool,
     /// Whether the request's channel notice was delivered (`announced_at IS NOT NULL`, docs/specs/2026-11-25-v2-parked-approval-notices.md A7).
     pub announced: bool,
+    /// The delegate that decided the request (resolution `delegate`, migration 0103) and their current username; `None` otherwise, and
+    /// `None` once that user's erase cleared the column.
+    pub decided_by_delegate: Option<Uuid>,
+    pub decided_by_username: Option<String>,
+}
+
+/// The delegate behind a decision (D10): who decided and the grant that allowed it. Stored on the row; the audit principal stays the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DelegateDecision {
+    pub delegate: Uuid,
+    pub grant_id: Uuid,
 }
 
 /// The `authz_audit` row written in the same transaction as a resolution (spec section 5).
@@ -118,8 +129,8 @@ pub async fn insert_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run
     Ok(())
 }
 
-const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL \
-                           WHERE id = $1 AND state = 'pending'";
+const RESOLVE_SQL: &str = "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, \
+                           decided_by_delegate = $4, decided_grant_id = $5 WHERE id = $1 AND state = 'pending'";
 
 /// Writes the audit row and moves the approval out of `pending` in one transaction. Returns `false` (nothing
 /// written, audit included) when the row is not pending, so a lost race leaves exactly one audit row.
@@ -129,6 +140,18 @@ pub async fn resolve_with_audit(
     state: &str,
     resolution: &str,
     audit: &ApprovalAudit<'_>,
+) -> anyhow::Result<bool> {
+    resolve_with_audit_by(pool, id, state, resolution, audit, None).await
+}
+
+/// [`resolve_with_audit`] for a decision a delegate took (D10): the delegate and the grant are stored on the row with the resolution.
+pub async fn resolve_with_audit_by(
+    pool: &PgPool,
+    id: Uuid,
+    state: &str,
+    resolution: &str,
+    audit: &ApprovalAudit<'_>,
+    by: Option<DelegateDecision>,
 ) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     crate::audit::insert_approval_audit_in(
@@ -146,6 +169,8 @@ pub async fn resolve_with_audit(
         .bind(id)
         .bind(state)
         .bind(resolution)
+        .bind(by.map(|d| d.delegate))
+        .bind(by.map(|d| d.grant_id))
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -163,6 +188,8 @@ pub async fn resolve_row(pool: &PgPool, id: Uuid, state: &str, resolution: &str)
         .bind(id)
         .bind(state)
         .bind(resolution)
+        .bind(None::<Uuid>)
+        .bind(None::<Uuid>)
         .execute(pool)
         .await?;
     Ok(r.rows_affected() > 0)
@@ -184,7 +211,7 @@ pub async fn resolve_stale(pool: &PgPool, id: Uuid, older_than: Duration) -> any
 
 pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<ApprovalRow>> {
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id WHERE a.id = $1"#
+        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate WHERE a.id = $1"#
     ))
     .bind(id)
     .fetch_optional(pool)
@@ -202,7 +229,7 @@ pub async fn list_page(
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id
+        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
             WHERE ($1::uuid IS NULL OR a.principal = $1)
               AND ($2::text IS NULL OR a.state = $2)
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
@@ -228,7 +255,7 @@ pub async fn list_page_for(
 ) -> anyhow::Result<Vec<ApprovalRow>> {
     let (after_ts, after_id) = after.unzip();
     Ok(sqlx::query_as(&format!(
-        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id
+        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id LEFT JOIN "user" dd ON dd.id = a.decided_by_delegate
             WHERE a.principal = ANY($1)
               AND ($2::text IS NULL OR a.state = $2)
               AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
@@ -343,11 +370,13 @@ pub enum ParkedDecision {
     Deny,
 }
 
-/// Who decides (P8): the request's own principal, or an operator (who may only deny).
+/// Who decides (P8): the request's own principal, an operator (who may only deny), or a delegate of the owner (approve or deny).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decider {
     Owner(Uuid),
     Operator,
+    /// A delegate holding `approvals_decide` on the owner (D9, D10): the grant is re-checked inside the decision's own statement.
+    Delegate { delegate: Uuid, grant_id: Uuid },
 }
 
 /// The outcome of [`decide_parked`].
@@ -395,7 +424,11 @@ async fn decide_parked_once(
     };
     let caller = match decider {
         Decider::Owner(p) => Some(p),
-        Decider::Operator => None,
+        Decider::Operator | Decider::Delegate { .. } => None,
+    };
+    let by = match decider {
+        Decider::Delegate { delegate, grant_id } => Some(DelegateDecision { delegate, grant_id }),
+        _ => None,
     };
     let operator_deny = decider == Decider::Operator && decision == ParkedDecision::Deny;
     let mut tx = pool.begin().await?;
@@ -410,7 +443,7 @@ async fn decide_parked_once(
     let Some(run) = run else {
         // An orphan (no run): nothing to resume, nothing to decide. The expiry sweep cancels it.
         tx.rollback().await?;
-        return classify_refusal(pool, approval_id, caller, operator_deny, digest).await;
+        return classify_refusal(pool, approval_id, caller, operator_deny, digest, by).await;
     };
     // Lock the run FIRST (task -> agent_run -> approval_request). A missing row means the run is gone; the UPDATE below then moves nothing.
     sqlx::query("SELECT id FROM agent_run WHERE id = $1 FOR UPDATE").bind(run).fetch_optional(&mut *tx).await?;
@@ -419,12 +452,14 @@ async fn decide_parked_once(
     // names the request's principal). If the UPDATE moves nothing, the transaction rolls back and the audit row with it. `principal` never
     // changes on a row, so the head cannot differ from the locked row.
     crate::audit::insert_approval_audit_in(&mut *tx, principal, &tool, audit_reason, Some(&turn_id), via, rationale.as_deref(), Some(run)).await?;
-    let moved: Option<Option<Uuid>> = sqlx::query_scalar(
-        "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL \
+    let moved: Option<Option<Uuid>> = sqlx::query_scalar(&format!(
+        "UPDATE approval_request SET state = $2, resolution = $3, decided_at = now(), channel_code_hash = NULL, \
+                decided_by_delegate = $8, decided_grant_id = $9 \
          WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() AND arguments_sha256 = $4 AND agent_run_id = $7 \
-           AND (($5::uuid IS NOT NULL AND principal = $5) OR $6::bool) \
+           AND (($5::uuid IS NOT NULL AND principal = $5) OR $6::bool OR ($8::uuid IS NOT NULL AND {})) \
          RETURNING agent_run_id",
-    )
+        crate::access_grant::decider_grant_sql("$9", "$8", "approval_request.principal"),
+    ))
     .bind(approval_id)
     .bind(state)
     .bind(resolution)
@@ -432,11 +467,13 @@ async fn decide_parked_once(
     .bind(caller)
     .bind(operator_deny)
     .bind(run)
+    .bind(by.map(|d| d.delegate))
+    .bind(by.map(|d| d.grant_id))
     .fetch_optional(&mut *tx)
     .await?;
     let Some(Some(run)) = moved else {
         tx.rollback().await?;
-        return classify_refusal(pool, approval_id, caller, operator_deny, digest).await;
+        return classify_refusal(pool, approval_id, caller, operator_deny, digest, by).await;
     };
     let resumed = sqlx::query(
         "UPDATE agent_run SET status = 'pending' \
@@ -455,6 +492,7 @@ async fn decide_parked_once(
     let surface = match resolution {
         "channel" => None,
         "admin" => Some(crate::approval_notice::Surface::Operator),
+        "delegate" => Some(crate::approval_notice::Surface::Delegate),
         _ => Some(crate::approval_notice::Surface::ApprovalUi),
     };
     crate::approval_notice::settle_resolved(&mut tx, &[approval_id], surface).await?;
@@ -464,15 +502,25 @@ async fn decide_parked_once(
 
 /// After a rolled-back decision: `Mismatch` only for a request this decider could decide with the right digest, else `NotFound`. Read-only
 /// and informational; a race here changes the error code, never a state.
-async fn classify_refusal(pool: &PgPool, id: Uuid, caller: Option<Uuid>, operator_deny: bool, digest: &str) -> anyhow::Result<DecideOutcome> {
-    let mismatch: bool = sqlx::query_scalar(
+async fn classify_refusal(
+    pool: &PgPool,
+    id: Uuid,
+    caller: Option<Uuid>,
+    operator_deny: bool,
+    digest: &str,
+    by: Option<DelegateDecision>,
+) -> anyhow::Result<DecideOutcome> {
+    let mismatch: bool = sqlx::query_scalar(&format!(
         "SELECT EXISTS (SELECT 1 FROM approval_request WHERE id = $1 AND parked AND state = 'pending' AND expires_at > now() \
-            AND arguments_sha256 <> $2 AND (($3::uuid IS NOT NULL AND principal = $3) OR $4::bool))",
-    )
+            AND arguments_sha256 <> $2 AND (($3::uuid IS NOT NULL AND principal = $3) OR $4::bool OR ($5::uuid IS NOT NULL AND {})))",
+        crate::access_grant::decider_grant_sql("$6", "$5", "approval_request.principal"),
+    ))
     .bind(id)
     .bind(digest)
     .bind(caller)
     .bind(operator_deny)
+    .bind(by.map(|d| d.delegate))
+    .bind(by.map(|d| d.grant_id))
     .fetch_one(pool)
     .await?;
     Ok(if mismatch { DecideOutcome::Mismatch } else { DecideOutcome::NotFound })
@@ -659,8 +707,9 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, NULL::text AS canonical_args \
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
+     LEFT JOIN \"user\" dd ON dd.id = a.decided_by_delegate \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
 
 /// The principal's pending, unexpired parked requests, newest first (P8). `canonical_args` is NULL: the arguments are not read.

@@ -244,6 +244,12 @@ async fn erase_principal_rows_once(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    // Migration 0103: the grant row goes with the erase, so the id of the grant and of the delegate that decided other users' approvals
+    // goes too; those rows keep `resolution = 'delegate'`.
+    sqlx::query("UPDATE approval_request SET decided_by_delegate = NULL, decided_grant_id = NULL WHERE decided_by_delegate = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
     c.access_grants_removed = sqlx::query("DELETE FROM access_grant WHERE delegate_id = $1 OR target_id = $1")
         .bind(user)
         .execute(&mut *tx)

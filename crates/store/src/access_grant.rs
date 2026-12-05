@@ -175,6 +175,25 @@ macro_rules! active_sql {
 /// [`active_sql`] as a value, for the filters.
 const ACTIVE: &str = active_sql!();
 
+/// The SQL predicate "grant `{G}` is active, is held by delegate `{D}`, targets `{OWNER}` and carries `approvals_decide`", for the one
+/// write that records a delegate's decision (docs/specs/2026-12-05-v2-delegated-access.md D9, D10): the grant is re-read INSIDE the
+/// decision's statement, so a revoke that lands between the route's check and the write wins. `{G}`, `{D}` and `{OWNER}` are replaced by
+/// [`decider_grant_sql`].
+const DECIDER_GRANT: &str = concat!(
+    r#"EXISTS (SELECT 1 FROM access_grant g JOIN "user" d ON d.id = g.delegate_id JOIN "user" t ON t.id = g.target_id
+        WHERE g.id = {G} AND g.delegate_id = {D} AND g.target_id = {OWNER} AND 'approvals_decide' = ANY(g.scopes) AND "#,
+    active_sql!(),
+    ")"
+);
+
+/// [`DECIDER_GRANT`] with the grant id and delegate id parameters (`$n`) and the owner column of the table being written.
+pub(crate) fn decider_grant_sql(grant_param: &str, delegate_param: &str, owner_column: &str) -> String {
+    DECIDER_GRANT
+        .replace("{G}", grant_param)
+        .replace("{D}", delegate_param)
+        .replace("{OWNER}", owner_column)
+}
+
 /// Select list and joins shared by every read: `g` grant, `d` delegate, `t` target, `b` grantor; `active` is the rule evaluated.
 const SELECT: &str = concat!(
     r#"SELECT g.id, g.delegate_id, d.username AS delegate_username, d.integration AS delegate_integration,

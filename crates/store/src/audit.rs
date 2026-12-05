@@ -244,6 +244,48 @@ pub async fn insert_audit_with_rationale(
     .await
 }
 
+/// D10 (docs/specs/2026-12-05-v2-delegated-access.md): the FIRST delivery of an approval's arguments to a delegate writes one
+/// `authz_audit` row (principal = the owner, verb `read`, resource `approval:<id>`, via `delegate:<uuid>`, reason naming the grant). Later
+/// calls for the same pair write nothing: the check and the insert run under one advisory lock keyed by the pair, so concurrent reads
+/// write one row, and the answer survives a restart. An error means the row may be missing, and the caller must not deliver.
+pub async fn insert_delegate_argument_read(
+    pool: &PgPool,
+    owner: Uuid,
+    delegate: Uuid,
+    approval_id: Uuid,
+    grant_id: Uuid,
+) -> anyhow::Result<bool> {
+    let (resource, via) = (format!("approval:{approval_id}"), format!("delegate:{delegate}"));
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("delegate_argument_read:{resource}:{via}"))
+        .execute(&mut *tx)
+        .await?;
+    let seen: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authz_audit WHERE resource = $1 AND verb = 'read' AND via = $2 AND principal = $3)",
+    )
+    .bind(&resource)
+    .bind(&via)
+    .bind(owner)
+    .fetch_one(&mut *tx)
+    .await?;
+    if seen {
+        return Ok(false);
+    }
+    insert_audit(
+        &mut *tx,
+        owner,
+        "read",
+        &resource,
+        "allow",
+        &format!("delegate read the arguments of an approval (grant {grant_id})"),
+        Some(&via),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// A failed or throttled `POST /authenticate` (forgejo #2). There is no
 /// verified principal, so `principal` is NULL and the attempted username goes
 /// in `reason` (control characters replaced, cut to 64 chars) beside the
