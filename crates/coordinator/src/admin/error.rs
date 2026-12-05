@@ -28,6 +28,8 @@ pub struct AdminError {
     pub required_verb: Option<String>,
     /// On a `409 not_pending`: the approval's state (docs/specs/2026-11-20-v2-structured-approvals.md section 4.5).
     pub state: Option<String>,
+    /// Seconds for the `Retry-After` header of a 429 or a retryable 503.
+    pub retry_after_secs: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -56,7 +58,14 @@ impl AdminError {
             required_permission: None,
             required_verb: None,
             state: None,
+            retry_after_secs: None,
         }
+    }
+
+    /// Adds the `Retry-After` header (seconds).
+    pub fn with_retry_after(mut self, secs: u32) -> Self {
+        self.retry_after_secs = Some(secs);
+        self
     }
 
     /// Adds the approval `state` the error reports.
@@ -205,7 +214,12 @@ impl AdminError {
             state: self.state.as_deref(),
             current,
         };
-        (self.status, Json(body)).into_response()
+        let retry_after = self.retry_after_secs;
+        let mut resp = (self.status, Json(body)).into_response();
+        if let Some(secs) = retry_after {
+            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(secs));
+        }
+        resp
     }
 }
 
@@ -247,6 +261,19 @@ mod tests {
         assert_eq!(v["required_verb"], "read");
         assert!(v["message"].as_str().unwrap().contains("read admin:roles"));
         assert!(v.get("field").is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_after_is_a_header_and_never_a_body_key() {
+        let resp = AdminError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_streams", "m")
+            .with_retry_after(5)
+            .into_response();
+        assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(v.get("retry_after_secs").is_none() && v.get("retry_after").is_none(), "{v}");
+        let plain = AdminError::not_found("x").into_response();
+        assert!(plain.headers().get("retry-after").is_none());
     }
 
     #[tokio::test]

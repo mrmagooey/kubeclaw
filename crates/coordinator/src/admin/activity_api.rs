@@ -397,13 +397,7 @@ async fn events_route(
     let mut roster_rx = state.turns.activity().subscribe_roster();
     let (principal, mut reader) = reader_for(&state, principal, credential).await?;
     let q: EventsQuery = parse_query(raw)?;
-    let permit = state.activity_streams.acquire(principal).ok_or_else(|| {
-        AdminError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_streams",
-            "too many activity event streams are open",
-        )
-    })?;
+    let permit = state.activity_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("activity"))?;
     let turn = q.turn;
     let start = start_for(&state, &headers, &reader, turn.as_deref());
     let keepalive = state.approval_keepalive;

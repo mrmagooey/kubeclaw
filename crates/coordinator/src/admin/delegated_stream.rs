@@ -32,13 +32,17 @@ pub(crate) fn sse_event(name: &str, data: &Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
-/// 429 for a caller at its stream cap.
+/// Seconds a client is told to wait before it opens another stream at its cap.
+const STREAM_RETRY_AFTER_SECS: u32 = 5;
+
+/// 429 for a caller at its stream cap (convention 10): with `Retry-After`. The one constructor of the owner and delegated streams.
 pub(crate) fn too_many_streams(what: &str) -> AdminError {
     AdminError::new(
         StatusCode::TOO_MANY_REQUESTS,
         "too_many_streams",
         format!("too many {what} event streams are open"),
     )
+    .with_retry_after(STREAM_RETRY_AFTER_SECS)
 }
 
 /// The owners a stream may consider, with their labels: the targets of any active grant of the caller (the cheap pre-filter; the grant

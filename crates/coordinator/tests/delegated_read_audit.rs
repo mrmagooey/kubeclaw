@@ -199,6 +199,48 @@ async fn opening_a_stream_writes_its_rows_once_and_events_and_keepalives_write_n
     }
 }
 
+/// `Retry-After` and status of a stream open attempt, read raw.
+async fn refused(d: &D, token: &str, path: &str) -> (u16, Option<String>, Value) {
+    let r = reqwest::Client::new()
+        .get(format!("http://{}{path}", d.aw.w.addr))
+        .bearer_auth(token)
+        .send()
+        .await
+        .unwrap();
+    let status = r.status().as_u16();
+    let retry = r.headers().get("retry-after").map(|v| v.to_str().unwrap().to_string());
+    (status, retry, r.json().await.unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_refused_stream_is_429_with_retry_after_and_writes_no_audit_row() {
+    let d = D {
+        aw: world_with(None, vec![], |s| {
+            s.with_approval_keepalive(Duration::from_millis(200))
+                .with_approval_stream_caps(10, 1)
+                .with_activity_stream_caps(10, 1)
+        })
+        .await,
+    };
+    let carol = insert_user(&d.aw.w.pool, "carol").await;
+    common::approvals_world::seed_password(&d.aw.w.pool, carol).await;
+    d.grant("alice").await;
+    for path in ["/v1/delegated/approvals/events", "/v1/delegated/activity/events"] {
+        let _open = Sse::open(d.aw.w.addr, &d.aw.bob_token, path).await.unwrap();
+        let before = d.rows().await.len();
+        let (status, retry, v) = refused(&d, &d.aw.bob_token, path).await;
+        assert_eq!((status, v["code"].as_str()), (429, Some("too_many_streams")), "{path}");
+        assert_eq!(retry.as_deref(), Some("5"), "{path}: Retry-After");
+        assert_eq!(d.rows().await.len(), before, "{path}: a refused stream is not a read");
+    }
+    // The owner streams share the constructor: alice holds a stream, her second is refused with the same header.
+    for path in ["/v1/approvals/events", "/v1/activity/events"] {
+        let _open = Sse::open(d.aw.w.addr, &d.aw.w.token, path).await.unwrap();
+        let (status, retry, v) = refused(&d, &d.aw.w.token, path).await;
+        assert_eq!((status, v["code"].as_str(), retry.as_deref()), (429, Some("too_many_streams"), Some("5")), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
     let d = world().await;

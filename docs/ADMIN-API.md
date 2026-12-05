@@ -1296,7 +1296,7 @@ answer `404 {"code":"not_found"}` with identical bodies. A background run has it
 ### GET /v1/activity/events
 
 A server-sent event stream (merged outside the request timeout). `?turn=<turn_id>` limits it to one turn; an invisible or unknown `turn` still opens the stream, with an empty snapshot (no existence
-leak). Errors before the stream opens: `401`, `403 session_required`, `404 activity_disabled`, `400 invalid_query`, `429 too_many_streams` (at most 64 streams per process and 4 per principal, counted
+leak). Errors before the stream opens: `401`, `403 session_required`, `404 activity_disabled`, `400 invalid_query`, `429 too_many_streams` with `Retry-After: 5` (at most 64 streams per process and 4 per principal, counted
 apart from the approvals streams).
 
 1. **Snapshot or replay.** Without `Last-Event-ID` the stream opens with `snapshot {"epoch", "items": [summary...]}`. With a `Last-Event-ID` of the form `<epoch>-<seq>` that has the current epoch and a

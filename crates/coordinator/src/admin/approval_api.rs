@@ -474,13 +474,7 @@ async fn events_route(
     Authed { principal, credential }: Authed,
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
-    let permit = state.approval_streams.acquire(principal).ok_or_else(|| {
-        AdminError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too_many_streams",
-            "too many approval event streams are open",
-        )
-    })?;
+    let permit = state.approval_streams.acquire(principal).ok_or_else(|| super::delegated_stream::too_many_streams("approval"))?;
     // Subscribe before reading the snapshot, so nothing created in between is missed.
     let mut events = state.turns.approvals().subscribe();
     // P8: the snapshot is the registry's entries plus the stored parked rows (the source of truth after a restart).

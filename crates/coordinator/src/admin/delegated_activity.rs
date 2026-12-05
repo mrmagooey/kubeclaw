@@ -307,13 +307,14 @@ async fn events_route(
     // Subscribe before reading anything, so nothing published in between is missed.
     let rx = state.turns.activity().subscribe();
     let targets = targets_for(&state, caller, q.user.as_deref()).await?;
-    // O6: opening the stream is one read; reloads at a keepalive or after a `reset` write nothing.
-    delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
-    let (reader, labels) = reader_from(caller, &targets);
+    // A refused stream (429) is not a read: the permit comes first and the audit row after it.
     let permit = state
         .activity_streams
         .acquire(caller)
         .ok_or_else(|| too_many_streams("activity"))?;
+    // O6: opening the stream is one read; reloads at a keepalive or after a `reset` write nothing.
+    delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
+    let (reader, labels) = reader_from(caller, &targets);
     let start = start_for(&state, &headers, &reader, q.turn.as_deref());
     let mut feed = Feed {
         state: state.clone(),
