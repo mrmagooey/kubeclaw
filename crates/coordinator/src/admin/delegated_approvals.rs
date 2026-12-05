@@ -4,8 +4,8 @@
 //!
 //! - Login session only; every answer comes through `crate::delegation`. An id whose STORED owner is not a target the caller can see for
 //!   the scope answers the same 404 as a missing id; `?user=` unknown or not visible is `delegation::user_not_found`.
-//! - The object is the operator's approval view (tool, reasons, rationale, conversation ref, turn id, agent run with its API key) with
-//!   `arguments_sha256` removed and no `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`. Foreground (registry)
+//! - The object is the operator's approval view (tool, reasons, rationale, conversation ref, turn id, agent run with its API key) built
+//!   field by field (an allow-list, `delegated_json`) without `arguments_sha256` and `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`. Foreground (registry)
 //!   and parked (stored) approvals both appear, as on the owner route. `decided_by` (the delegate that decided) is shown only to that
 //!   delegate themself, `null` to every other delegate; the owner and operator views keep it.
 //! - `can_decide` (D9) is true only for a PENDING approval whose owner the caller holds `approvals_decide` on AND whose tool resource the
@@ -41,7 +41,7 @@ use uuid::Uuid;
 use super::access::{AdminRoutes, Authed};
 use super::approval_api::{
     arguments_value, check_state, internal, merged, not_found, parse_id, pending_page, row_view,
-    to_json, StreamPermit,
+    StreamPermit,
 };
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;
@@ -70,19 +70,41 @@ pub(crate) fn stream_routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/delegated/approvals/events", events_route, DELEGATED)
 }
 
-/// The delegated object: the operator view without `arguments_sha256`, with the owner's label and `can_decide: false`. `decided_by` is
-/// kept only when it is `caller` themself (one delegate never learns who else decided).
+/// The delegated object: the operator view's fields named one by one (an allow-list, F12 docs/reviews/2026-12-06-rbac-review-triage.md),
+/// without `arguments_sha256`, with the owner's label and `can_decide: false`. `decided_by` is kept only when it is `caller` themself
+/// (one delegate never learns who else decided). The destructure is exhaustive on purpose: a field added to `ApprovalView` does not
+/// compile here until it is classified as shown to an `approvals_read` delegate or withheld.
 pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: PrincipalId) -> Value {
-    let mut v = to_json(view);
-    if let Some(o) = v.as_object_mut() {
-        o.remove("arguments_sha256");
-        if !view.decided_by.as_ref().is_some_and(|d| d.id == caller.0) {
-            o.insert("decided_by".into(), Value::Null);
-        }
-    }
-    v["user"] = label.clone();
-    v["can_decide"] = json!(false);
-    v
+    let ApprovalView {
+        id,
+        principal: _,
+        state,
+        resolution,
+        tool,
+        source,
+        reasons,
+        rewritten_by,
+        arguments_sha256: _, // only for a delegate who can decide (`project`)
+        turn_id,
+        channel_instance,
+        conversation_ref,
+        created_at,
+        expires_at,
+        decided_at,
+        rationale,
+        agent_run,
+        parked,
+        announced,
+        decided_by,
+    } = view;
+    let decided_by = decided_by.as_ref().filter(|d| d.id == caller.0);
+    json!({
+        "id": id, "state": state, "resolution": resolution, "tool": tool, "source": source, "reasons": reasons,
+        "rewritten_by": rewritten_by, "turn_id": turn_id, "channel_instance": channel_instance,
+        "conversation_ref": conversation_ref, "created_at": created_at, "expires_at": expires_at, "decided_at": decided_at,
+        "rationale": rationale, "agent_run": agent_run, "parked": parked, "announced": announced, "decided_by": decided_by,
+        "user": label, "can_decide": false,
+    })
 }
 
 /// The call's canonical arguments of a pending approval: the registry entry's, or the parked run's stored call.
@@ -464,6 +486,65 @@ fn stream(
                     yield Ok(Event::default().comment("keepalive"));
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::approval_api::to_json;
+    use crate::turn::approval::{DeciderLabel, Resolution};
+
+    fn view(decided_by: Uuid) -> ApprovalView {
+        let now = chrono::Utc::now();
+        ApprovalView {
+            id: Uuid::new_v4(),
+            principal: PrincipalId(Uuid::new_v4()),
+            state: ApprovalState::Approved,
+            resolution: Some(Resolution::Delegate),
+            tool: "mail__send".into(),
+            source: json!({"kind": "registry"}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: "ab".repeat(32),
+            turn_id: "t".into(),
+            channel_instance: "chan".into(),
+            conversation_ref: "c".into(),
+            created_at: now,
+            expires_at: now,
+            decided_at: Some(now),
+            rationale: None,
+            agent_run: None,
+            parked: false,
+            announced: false,
+            decided_by: Some(DeciderLabel { id: decided_by, username: "dee".into() }),
+        }
+    }
+
+    /// F12: the delegated object carries exactly these keys; a new one must be added here deliberately.
+    #[test]
+    fn the_delegated_object_is_an_allow_list_without_the_digest() {
+        let caller = PrincipalId(Uuid::new_v4());
+        let v = delegated_json(&view(Uuid::new_v4()), &json!({"id": 1}), caller);
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "agent_run", "announced", "can_decide", "channel_instance", "conversation_ref", "created_at", "decided_at",
+                "decided_by", "expires_at", "id", "parked", "rationale", "reasons", "resolution", "rewritten_by", "source", "state",
+                "tool", "turn_id", "user",
+            ]
+        );
+        assert!(v["decided_by"].is_null(), "another delegate's name is hidden");
+        assert!(!v.to_string().contains(&"ab".repeat(32)), "no digest");
+        let own = delegated_json(&view(caller.0), &json!({"id": 1}), caller);
+        assert_eq!(own["decided_by"]["username"], "dee", "the caller's own decision is named");
+        // Every key the operator view has, except the digest, is in the delegated object too (nothing silently dropped).
+        let operator = to_json(&view(caller.0));
+        for k in operator.as_object().unwrap().keys().filter(|k| *k != "arguments_sha256") {
+            assert!(own.get(k).is_some(), "{k}");
         }
     }
 }
