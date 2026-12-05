@@ -124,9 +124,9 @@ pub enum Refusal {
     EmptyReason,
     /// The delegate is an integration user (D11).
     DelegateIsIntegration,
-    /// The delegate does not exist, is not active, or is erased.
+    /// The delegate does not exist, is not active, is erased, or is the anonymous principal or a service principal.
     DelegateUnavailable,
-    /// The target does not exist, is not active, or is erased.
+    /// The target does not exist, is not active, is erased, or is the anonymous principal or a service principal.
     TargetUnavailable,
 }
 
@@ -164,11 +164,14 @@ pub struct ListFilter {
 }
 
 /// The one definition of "active" (aliases: `g` grant, `d` delegate user, `t` target user), as a macro so `concat!` can build the
-/// select list and the filters from the same text.
+/// select list and the filters from the same text. Both sides must be human users other than the anonymous principal (F8,
+/// docs/reviews/2026-12-06-rbac-review-triage.md; the literal is [`crate::ANONYMOUS_PRINCIPAL`], pinned by a unit test).
 macro_rules! active_sql {
     () => {
         "g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
-         AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.erased_at IS NULL"
+         AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.erased_at IS NULL \
+         AND d.kind = 'human' AND t.kind = 'human' \
+         AND d.id <> '00000000-0000-0000-0000-000000000001' AND t.id <> '00000000-0000-0000-0000-000000000001'"
     };
 }
 
@@ -266,15 +269,18 @@ fn check_input(new: &NewGrant) -> Option<Refusal> {
     }
 }
 
-/// Locks and checks delegate and target: both must exist, be active and not erased; the delegate must not be an integration user.
+/// Locks and checks delegate and target: both must exist, be active, not erased, human and not the anonymous principal (F8); the
+/// delegate must not be an integration user.
 async fn check_users(
     tx: &mut sqlx::PgConnection,
     new: &NewGrant,
 ) -> anyhow::Result<Option<Refusal>> {
     let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
-        r#"SELECT id, status = 'active' AND erased_at IS NULL, integration FROM "user" WHERE id = ANY($1) ORDER BY id FOR SHARE"#,
+        r#"SELECT id, status = 'active' AND erased_at IS NULL AND kind = 'human' AND id <> $2, integration
+           FROM "user" WHERE id = ANY($1) ORDER BY id FOR SHARE"#,
     )
     .bind([new.delegate_id, new.target_id].as_slice())
+    .bind(crate::ANONYMOUS_PRINCIPAL)
     .fetch_all(&mut *tx)
     .await?;
     let find = |id| rows.iter().find(|r| r.0 == id);
@@ -478,6 +484,12 @@ mod tests {
         ] {
             assert_eq!(Scope::parse(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn the_active_rule_names_the_anonymous_principal_on_both_sides() {
+        let anon = format!("<> '{}'", crate::ANONYMOUS_PRINCIPAL);
+        assert_eq!(ACTIVE.matches(&anon).count(), 2, "{ACTIVE}");
     }
 
     #[test]
