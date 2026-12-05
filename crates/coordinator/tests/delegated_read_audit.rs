@@ -1,0 +1,289 @@
+//! Programme O6 (docs/specs/2026-12-06-v2-api-consistency.md): every delegated READ writes `authz_audit` rows before it returns data,
+//! one per target the response covers (principal the target, verb `read`, resource `delegated:<surface>`, via `delegate:<uuid>`, the
+//! grant id in the reason). A read whose rows cannot be written fails with no data. alice and carol are targets, bob the delegate.
+
+mod common;
+
+use std::time::Duration;
+
+use common::activity_world::*;
+use common::delegated_http::{self as dh, Sse};
+use common::insert_user;
+use kubeclaw_store::access_grant::Scope;
+use serde_json::Value;
+use uuid::Uuid;
+
+const MARKER: &str = "READ-AUDIT-MARKER-5531";
+const ALL: [Scope; 5] = [
+    Scope::ApprovalsRead,
+    Scope::Activity,
+    Scope::RunsRead,
+    Scope::UsageRead,
+    Scope::AuditRead,
+];
+
+struct D {
+    aw: AW,
+}
+
+async fn world() -> D {
+    let aw = world_with(None, vec![], |s| {
+        s.with_approval_keepalive(Duration::from_millis(200))
+    })
+    .await;
+    let carol = insert_user(&aw.w.pool, "carol").await;
+    common::approvals_world::seed_password(&aw.w.pool, carol).await;
+    D { aw }
+}
+
+type Row = (String, String, String, String, Option<String>, String);
+
+impl D {
+    async fn grant(&self, target: &str) -> Uuid {
+        dh::grant(&self.aw.w.pool, "bob", target, &ALL, "carol").await
+    }
+
+    async fn get(&self, path: &str) -> (u16, Value) {
+        dh::get(self.aw.w.addr, &self.aw.bob_token, path).await
+    }
+
+    /// Every `delegated:*` audit row so far, oldest first: (principal name, verb, resource, verdict, via, reason).
+    async fn rows(&self) -> Vec<Row> {
+        sqlx::query_as(
+            r#"SELECT u.username, a.verb, a.resource, a.verdict, a.via, a.reason FROM authz_audit a JOIN "user" u ON u.id = a.principal
+               WHERE a.resource LIKE 'delegated:%' ORDER BY a.id"#,
+        )
+        .fetch_all(&self.aw.w.pool)
+        .await
+        .unwrap()
+    }
+
+    /// Rows written by `f` alone.
+    async fn written_by<F: std::future::Future>(&self, f: F) -> (F::Output, Vec<Row>) {
+        let before = self.rows().await.len();
+        let out = f.await;
+        (out, self.rows().await.split_off(before))
+    }
+
+    async fn block_reads(&self) {
+        sqlx::query("CREATE FUNCTION refuse_read_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+            .execute(&self.aw.w.pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TRIGGER refuse_read_audit BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.resource LIKE 'delegated:%') EXECUTE FUNCTION refuse_read_audit()")
+            .execute(&self.aw.w.pool)
+            .await
+            .unwrap();
+    }
+}
+
+fn expect(rows: &[Row], who: &str, surface: &str, delegate: Uuid, grant: Uuid) {
+    let row = rows
+        .iter()
+        .find(|r| r.0 == who && r.2 == format!("delegated:{surface}"))
+        .unwrap_or_else(|| panic!("no {surface} row for {who}: {rows:?}"));
+    assert_eq!(row.1, "read");
+    assert_eq!(row.3, "allow");
+    assert_eq!(
+        row.4.as_deref(),
+        Some(format!("delegate:{delegate}").as_str())
+    );
+    assert!(row.5.contains(&grant.to_string()), "{}", row.5);
+}
+
+#[tokio::test]
+async fn each_surface_writes_one_row_for_its_target_before_returning() {
+    let d = world().await;
+    let g = d.grant("alice").await;
+    let bob = dh::uid(&d.aw.w.pool, "bob").await;
+    let (run, approval) = dh::park_run_rows(&d.aw.w.pool, "alice", MARKER).await;
+    let run = run.to_string();
+    let paths = [
+        ("users", "/v1/delegated/users".to_string()),
+        ("usage", "/v1/delegated/usage?user=alice".to_string()),
+        ("approvals", "/v1/delegated/approvals".to_string()),
+        ("approvals", format!("/v1/delegated/approvals/{approval}")),
+        ("activity", "/v1/delegated/activity".to_string()),
+        ("runs", "/v1/delegated/runs".to_string()),
+        ("runs", format!("/v1/delegated/runs/{run}")),
+        ("audit", "/v1/delegated/audit".to_string()),
+    ];
+    for (surface, path) in paths {
+        let ((status, body), rows) = d.written_by(d.get(&path)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        assert_eq!(rows.len(), 1, "{path}: {rows:?}");
+        expect(&rows, "alice", surface, bob, g);
+    }
+    // The audit read returns its own just-written row (written first, then queried): page 1 shows it, and it is the newest.
+    let (_, audit) = d.get("/v1/delegated/audit?resource=delegated:audit").await;
+    let items = audit["items"].as_array().unwrap();
+    assert!(
+        !items.is_empty() && items.iter().all(|i| i["resource"] == "delegated:audit"),
+        "{audit}"
+    );
+}
+
+#[tokio::test]
+async fn a_list_over_several_targets_writes_one_row_per_target_even_without_items() {
+    let d = world().await;
+    let ga = d.grant("alice").await;
+    let gc = d.grant("carol").await;
+    let bob = dh::uid(&d.aw.w.pool, "bob").await;
+    // Only alice has an approval; carol contributes nothing.
+    dh::park_run_rows(&d.aw.w.pool, "alice", MARKER).await;
+    let ((_, list), rows) = d.written_by(d.get("/v1/delegated/approvals")).await;
+    assert_eq!(list["items"].as_array().unwrap().len(), 1);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    expect(&rows, "alice", "approvals", bob, ga);
+    expect(&rows, "carol", "approvals", bob, gc);
+    let (_, rows) = d.written_by(d.get("/v1/delegated/users")).await;
+    assert_eq!(rows.len(), 2, "one per listed target: {rows:?}");
+    // `?user=` narrows the rows to that target.
+    let (_, rows) = d.written_by(d.get("/v1/delegated/runs?user=carol")).await;
+    assert_eq!(rows.len(), 1);
+    expect(&rows, "carol", "runs", bob, gc);
+}
+
+#[tokio::test]
+async fn reads_of_the_callers_own_data_and_refusals_write_no_row() {
+    let d = world().await;
+    d.grant("alice").await;
+    let (_, rows) = d
+        .written_by(async {
+            let own = d.get("/v1/access-grants/mine").await.0;
+            let usage = d.get("/v1/usage").await.0;
+            let unseen = d.get("/v1/delegated/usage?user=carol").await.0;
+            let missing = d
+                .get(&format!("/v1/delegated/runs/{}", Uuid::new_v4()))
+                .await
+                .0;
+            let bad = d.get("/v1/delegated/approvals?state=nonsense").await.0;
+            (own, usage, unseen, missing, bad)
+        })
+        .await;
+    assert!(rows.is_empty(), "{rows:?}");
+    // A user with no grant lists nothing and writes nothing.
+    let dave = dh::get(d.aw.w.addr, &d.aw.w.token, "/v1/delegated/runs").await;
+    assert_eq!(dave.0, 200);
+    assert!(d.rows().await.is_empty());
+}
+
+#[tokio::test]
+async fn opening_a_stream_writes_its_rows_once_and_events_and_keepalives_write_none() {
+    let d = world().await;
+    let ga = d.grant("alice").await;
+    let bob = dh::uid(&d.aw.w.pool, "bob").await;
+    for (surface, path) in [
+        ("approvals", "/v1/delegated/approvals/events"),
+        ("activity", "/v1/delegated/activity/events"),
+    ] {
+        let before = d.rows().await.len();
+        let mut sse = Sse::open(d.aw.w.addr, &d.aw.bob_token, path).await.unwrap();
+        let first = sse.next().await;
+        assert_eq!(first.name, "snapshot");
+        let rows = d.rows().await.split_off(before);
+        assert_eq!(rows.len(), 1, "{path}: {rows:?}");
+        expect(&rows, "alice", surface, bob, ga);
+        // Several keepalives (200 ms each) and, for approvals, a new event: still one row.
+        sse.keepalives(3).await;
+        if surface == "approvals" {
+            dh::park_run_rows(&d.aw.w.pool, "alice", MARKER).await;
+        }
+        let _ = sse.poll_next(Duration::from_millis(300)).await;
+        assert_eq!(
+            d.rows().await.len(),
+            before + 1,
+            "{path}: nothing more after the open"
+        );
+        drop(sse);
+    }
+}
+
+#[tokio::test]
+async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
+    let d = world().await;
+    d.grant("alice").await;
+    let (run, approval) = dh::park_run_rows(&d.aw.w.pool, "alice", MARKER).await;
+    d.block_reads().await;
+    let paths = [
+        "/v1/delegated/users".to_string(),
+        "/v1/delegated/usage?user=alice".to_string(),
+        "/v1/delegated/approvals".to_string(),
+        format!("/v1/delegated/approvals/{approval}"),
+        "/v1/delegated/activity".to_string(),
+        "/v1/delegated/runs".to_string(),
+        format!("/v1/delegated/runs/{run}"),
+        "/v1/delegated/audit".to_string(),
+    ];
+    for path in paths {
+        let (status, body) = d.get(&path).await;
+        assert_eq!(status, 500, "{path}: {body}");
+        let text = body.to_string();
+        assert!(
+            !text.contains("alice") && !text.contains("items"),
+            "{path}: {text}"
+        );
+    }
+    for path in [
+        "/v1/delegated/approvals/events",
+        "/v1/delegated/activity/events",
+    ] {
+        let r = Sse::open(d.aw.w.addr, &d.aw.bob_token, path).await;
+        assert_eq!(r.err().map(|(s, _)| s), Some(500), "{path}");
+    }
+    // Reads of the caller's own data are unaffected by the block.
+    assert_eq!(d.get("/v1/access-grants/mine").await.0, 200);
+}
+
+/// Every `GET /v1/delegated/*` handler calls `delegation::audit_read`: the registrations are read from the source of the
+/// `admin/delegated_*.rs` modules, and each registered handler's body must contain the call.
+#[test]
+fn every_delegated_get_handler_audits_its_read() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
+    let mut checked = Vec::new();
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        if !name.starts_with("delegated_") || !name.ends_with(".rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for part in src.split(".get(\"/v1/delegated/").skip(1) {
+            let (route, rest) = part.split_once('"').unwrap();
+            let handler = rest
+                .trim_start_matches(',')
+                .trim()
+                .split(',')
+                .next()
+                .unwrap()
+                .trim()
+                .to_string();
+            let start = src
+                .find(&format!("fn {handler}("))
+                .unwrap_or_else(|| panic!("{name}: no fn {handler}"));
+            let body = &src[start..];
+            let body = &body[..body.find("\n}\n").expect("end of fn")];
+            assert!(
+                body.contains("audit_read("),
+                "{name}: GET /v1/delegated/{route} (`{handler}`) does not call audit_read"
+            );
+            checked.push(format!("{route}"));
+        }
+    }
+    checked.sort();
+    assert_eq!(
+        checked,
+        [
+            "activity",
+            "activity/events",
+            "approvals",
+            "approvals/:id",
+            "approvals/events",
+            "audit",
+            "runs",
+            "runs/:id",
+            "usage",
+            "users"
+        ]
+    );
+}

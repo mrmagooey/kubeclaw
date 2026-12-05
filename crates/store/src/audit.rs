@@ -336,6 +336,28 @@ pub async fn insert_delegate_argument_read(
     Ok(true)
 }
 
+/// O6: one row per `(target, grant)` for a delegate's read of `resource` (`delegated:<surface>`): principal the target, verb `read`,
+/// verdict `allow`, `via` `delegate:<uuid>`, reason naming the grant. One statement, so the rows of one request are written together
+/// or not at all. No rows for an empty `reads`.
+pub async fn insert_delegated_reads(pool: &PgPool, delegate: Uuid, resource: &str, reads: &[(Uuid, Uuid)]) -> anyhow::Result<()> {
+    if reads.is_empty() {
+        return Ok(());
+    }
+    let (targets, grants): (Vec<Uuid>, Vec<Uuid>) = reads.iter().copied().unzip();
+    sqlx::query(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason, via, created_at) \
+         SELECT t.target, 'read', $1, 'allow', 'delegated read (grant ' || t.grant_id::text || ')', $2, now() \
+         FROM unnest($3::uuid[], $4::uuid[]) AS t(target, grant_id)",
+    )
+    .bind(resource)
+    .bind(format!("delegate:{delegate}"))
+    .bind(&targets)
+    .bind(&grants)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// A failed or throttled `POST /authenticate` (forgejo #2). There is no
 /// verified principal, so `principal` is NULL and the attempted username goes
 /// in `reason` (control characters replaced, cut to 64 chars) beside the

@@ -49,7 +49,7 @@ use super::delegated_stream::{session_check, sse_event, too_many_streams, Candid
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::AdminState;
-use crate::delegation::{self, require_session, Delegate, Subject, Target};
+use crate::delegation::{self, require_session, Delegate, ReadSurface, Subject, Target};
 use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView};
 
 const SCOPE: Scope = Scope::ApprovalsRead;
@@ -238,6 +238,7 @@ async fn list_route(
     let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
         .await?
         .into_targets();
+    delegation::audit_read(&state.pool, caller, ReadSurface::Approvals, &targets).await?;
     let labels = delegation::labels(&targets);
     let principals: Vec<Uuid> = targets.iter().map(|t| t.id).collect();
     if principals.is_empty() {
@@ -319,34 +320,20 @@ async fn get_route(
     let caller = require_session(&authed)?;
     let id = parse_id(&id)?;
     let who = Delegate::new(state.policy.as_ref(), caller);
-    if let Some((view, _canonical)) = state.turns.approvals().get(id) {
-        let grant = visible_owner(&state, caller, view.principal.0).await?;
-        return Ok(Json(
-            project(
-                &state,
-                &who,
-                Some(&grant),
-                &view,
-                &Target::from_grant(&grant).label(),
-            )
-            .await,
-        ));
-    }
-    let row = approval_request::get(&state.pool, id)
-        .await
-        .map_err(internal)?
-        .ok_or_else(not_found)?;
-    let grant = visible_owner(&state, caller, row.principal).await?;
-    let view = row_view(&state, &row).await;
+    let (grant, view) = if let Some((view, _canonical)) = state.turns.approvals().get(id) {
+        (visible_owner(&state, caller, view.principal.0).await?, view)
+    } else {
+        let row = approval_request::get(&state.pool, id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(not_found)?;
+        let grant = visible_owner(&state, caller, row.principal).await?;
+        (grant, row_view(&state, &row).await)
+    };
+    let target = Target::from_grant(&grant);
+    delegation::audit_read(&state.pool, caller, ReadSurface::Approvals, std::slice::from_ref(&target)).await?;
     Ok(Json(
-        project(
-            &state,
-            &who,
-            Some(&grant),
-            &view,
-            &Target::from_grant(&grant).label(),
-        )
-        .await,
+        project(&state, &who, Some(&grant), &view, &target.label()).await,
     ))
 }
 
@@ -438,6 +425,8 @@ async fn events_route(
     let visible = delegation::visible(&state.pool, caller, SCOPE)
         .await
         .map_err(internal)?;
+    // O6: opening the stream is one read; no row per event, keepalive or re-sent snapshot.
+    delegation::audit_read(&state.pool, caller, ReadSurface::Approvals, &visible).await?;
     let principals: Vec<Uuid> = visible.iter().map(|t| t.id).collect();
     let snapshot = if principals.is_empty() {
         Vec::new()

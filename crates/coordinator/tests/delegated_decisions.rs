@@ -795,7 +795,7 @@ async fn when_the_delivery_audit_row_cannot_be_written_nothing_is_delivered() {
     .execute(&d.w.pool)
     .await
     .unwrap();
-    sqlx::query("CREATE TRIGGER refuse_delivery BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'delegate:%') EXECUTE FUNCTION refuse_delivery_audit()")
+    sqlx::query("CREATE TRIGGER refuse_delivery BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'delegate:%' AND NEW.resource LIKE 'approval:%') EXECUTE FUNCTION refuse_delivery_audit()")
         .execute(&d.w.pool)
         .await
         .unwrap();
@@ -1113,7 +1113,7 @@ async fn every_delegate_decision_has_its_delivery_row_and_is_refused_without_it(
         .execute(&d.w.pool)
         .await
         .unwrap();
-    sqlx::query("CREATE TRIGGER refuse_delivery BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'delegate:%') EXECUTE FUNCTION refuse_delivery_audit()")
+    sqlx::query("CREATE TRIGGER refuse_delivery BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'delegate:%' AND NEW.resource LIKE 'approval:%') EXECUTE FUNCTION refuse_delivery_audit()")
         .execute(&d.w.pool)
         .await
         .unwrap();

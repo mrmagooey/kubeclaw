@@ -98,5 +98,5 @@ Open owner decisions (recommended defaults in the triage):
 - **D9 "holds the tool's grant" vs "could make this call" (F6).** Decided 2026-12-06 (O3): the delegate needs every grant the call needed; the gate records the list on the approval.
 - **Grant lifetime and standing (F10).** No default expiry (standing decision). Decided 2026-12-06 (O4): a grant is inactive while its target is
   disabled; it does not depend on the grantor's later rights, but the operator list flags `grantor_qualifies` (filterable).
-- **Delegated reads are not audited.** Only argument delivery and decisions write rows.
+- **Delegated reads are audited** (decided 2026-12-06, O6; amends D6 and D10): every delegated GET writes one `authz_audit` row per covered target (resource `delegated:<surface>`, `via` `delegate:<uuid>`, the grant id in the reason) before it returns data, and fails if it cannot; a stream is one request. Argument delivery and decisions write their rows as before.
 

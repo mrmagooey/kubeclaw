@@ -34,7 +34,7 @@ use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
-use crate::delegation::{self, require_session, Target};
+use crate::delegation::{self, require_session, ReadSurface, Target};
 
 const SCOPE: Scope = Scope::RunsRead;
 
@@ -88,6 +88,7 @@ async fn list_route(
     let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
         .await?
         .into_targets();
+    delegation::audit_read(&state.pool, caller, ReadSurface::Runs, &targets).await?;
     let principals: Vec<Uuid> = targets.iter().map(|t| t.id).collect();
     if principals.is_empty() {
         return Ok(Json(Page {
@@ -130,10 +131,9 @@ async fn get_route(
         .await
         .map_err(internal)?
         .ok_or_else(not_found)?;
-    let label = targets
-        .iter()
-        .find(|t| t.id == run.row.principal)
-        .map_or(Value::Null, Target::label);
+    let owner: Vec<Target> = targets.into_iter().filter(|t| t.id == run.row.principal).collect();
+    delegation::audit_read(&state.pool, caller, ReadSurface::Runs, &owner).await?;
+    let label = owner.first().map_or(Value::Null, Target::label);
     Ok(Json(if is_tool_call(&run) {
         item(&run, &label)
     } else {

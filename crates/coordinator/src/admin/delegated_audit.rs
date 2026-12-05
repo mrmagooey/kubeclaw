@@ -30,7 +30,7 @@ use super::error::AdminError;
 use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
 use super::validation;
 use super::AdminState;
-use crate::delegation::{self, require_session};
+use crate::delegation::{self, require_session, ReadSurface};
 
 const SCOPE: Scope = Scope::AuditRead;
 
@@ -74,6 +74,9 @@ async fn list_route(
             next_cursor: None,
         }));
     }
+    // O6: the row is written FIRST, so the query below already contains it (it sorts first on page 1 and never moves later pages: the
+    // cursor is a keyset on the id, and newer rows have larger ids). An auditor's reads of a target appear in that target's audit.
+    delegation::audit_read(&state.pool, caller, ReadSurface::Audit, &targets).await?;
     let rows = audit::list_authz_audit_for(
         &state.pool,
         &principals,

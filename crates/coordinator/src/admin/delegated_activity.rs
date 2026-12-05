@@ -42,7 +42,7 @@ use super::AdminState;
 use crate::activity::access::{DelegatedReader, Level, Viewer};
 use crate::activity::event::{project, summary_json};
 use crate::activity::{Published, PublishedItem, StoredEvent};
-use crate::delegation::{self, require_session};
+use crate::delegation::{self, require_session, ReadSurface};
 
 const SCOPE: Scope = Scope::Activity;
 
@@ -61,17 +61,30 @@ async fn reader_for(
     caller: PrincipalId,
     user: Option<&str>,
 ) -> Result<(DelegatedReader, Candidates), AdminError> {
-    let targets = delegation::resolve_user(&state.pool, caller, SCOPE, user)
+    let targets = targets_for(state, caller, user).await?;
+    Ok(reader_from(caller, &targets))
+}
+
+/// The targets `?user=` selects for the scope (the 404 of an unknown or invisible name).
+async fn targets_for(
+    state: &AdminState,
+    caller: PrincipalId,
+    user: Option<&str>,
+) -> Result<Vec<delegation::Target>, AdminError> {
+    Ok(delegation::resolve_user(&state.pool, caller, SCOPE, user)
         .await?
-        .into_targets();
-    let labels = Candidates::of(&targets);
-    Ok((
+        .into_targets())
+}
+
+fn reader_from(caller: PrincipalId, targets: &[delegation::Target]) -> (DelegatedReader, Candidates) {
+    let labels = Candidates::of(targets);
+    (
         DelegatedReader {
             principal: caller,
             owners: labels.owners(),
         },
         labels,
-    ))
+    )
 }
 
 fn with_user(mut v: Value, labels: &Candidates, owner: Uuid) -> Value {
@@ -111,7 +124,9 @@ async fn list_route(
                 .with_field("conversation")
         })?),
     };
-    let (reader, labels) = reader_for(&state, caller, q.user.as_deref()).await?;
+    let targets = targets_for(&state, caller, q.user.as_deref()).await?;
+    delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
+    let (reader, labels) = reader_from(caller, &targets);
     let hub = state.turns.activity();
     let items: Vec<Value> = hub
         .visible_summaries(&reader, conversation, None)
@@ -281,7 +296,10 @@ async fn events_route(
     // Subscribe before reading anything, so nothing published in between is missed.
     let rx = state.turns.activity().subscribe();
     let q: EventsQuery = parse_query(raw)?;
-    let (reader, labels) = reader_for(&state, caller, q.user.as_deref()).await?;
+    let targets = targets_for(&state, caller, q.user.as_deref()).await?;
+    // O6: opening the stream is one read; reloads at a keepalive or after a `reset` write nothing.
+    delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
+    let (reader, labels) = reader_from(caller, &targets);
     let permit = state
         .activity_streams
         .acquire(caller)

@@ -16,6 +16,7 @@
 //!   The tool-grant half is a policy lookup and is not atomic with the decision's write on either path (a grant change in between is
 //!   not seen); the grant half is re-checked inside the parked write's UPDATE and, on the foreground path, immediately before the
 //!   in-memory hand-off (see `admin::delegated_decision`).
+//! - [`audit_read`] (O6): the audit rows every `/v1/delegated/*` GET writes before it returns data, one per target the response covers.
 //! - [`record_argument_delivery`] (D10): the audit row of the first delivery of an approval's arguments to a delegate.
 //!
 //! A grant is active under the rule in `kubeclaw_store::access_grant` (not revoked, not expired, delegate enabled and not an integration
@@ -356,6 +357,49 @@ pub async fn record_argument_delivery(
         .await?;
     remember_delivered(key);
     Ok(())
+}
+
+/// The surface of a delegated read, as the audit row's resource names it (`delegated:<surface>`, O6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadSurface {
+    Users,
+    Usage,
+    Approvals,
+    Activity,
+    Runs,
+    Audit,
+}
+
+impl ReadSurface {
+    pub const fn resource(self) -> &'static str {
+        match self {
+            ReadSurface::Users => "delegated:users",
+            ReadSurface::Usage => "delegated:usage",
+            ReadSurface::Approvals => "delegated:approvals",
+            ReadSurface::Activity => "delegated:activity",
+            ReadSurface::Runs => "delegated:runs",
+            ReadSurface::Audit => "delegated:audit",
+        }
+    }
+}
+
+/// O6: the audit rows of one delegated read, written BEFORE any data is returned: one per target whose data the response covers
+/// (principal the target, verb `read`, resource `delegated:<surface>`, verdict allow, `via` `delegate:<uuid>`, reason naming the
+/// grant), in one statement. Every `/v1/delegated/*` GET handler calls this once per request (a stream once, at open); a source
+/// scan in this module's tests pins it. An `Err` is a `500` and the handler returns no data. No targets, no rows.
+pub async fn audit_read(
+    pool: &PgPool,
+    delegate: PrincipalId,
+    surface: ReadSurface,
+    targets: &[Target],
+) -> Result<(), AdminError> {
+    let reads: Vec<(Uuid, Uuid)> = targets.iter().map(|t| (t.id, t.grant_id)).collect();
+    kubeclaw_store::audit::insert_delegated_reads(pool, delegate.0, surface.resource(), &reads)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, surface = surface.resource(), "writing the delegated read audit row failed; nothing is returned");
+            AdminError::internal()
+        })
 }
 
 /// The install-wide operator right a grant of `scope` needs at creation (D7): `(verb, admin resource)`. `approvals_decide` maps to

@@ -26,7 +26,7 @@ use super::error::AdminError;
 use super::pagination::{AdminQuery, Page};
 use super::usage_routes::{report_range, rows_response, ReportRowResponse};
 use super::AdminState;
-use crate::delegation::{self, require_session};
+use crate::delegation::{self, require_session, ReadSurface};
 
 /// A session or an API key; the answer is about the caller only.
 const OWN: Access = Access::Authenticated {
@@ -95,6 +95,7 @@ async fn users_route(
     let all = delegation::targets(&state.pool, caller)
         .await
         .map_err(|e| internal("users", e))?;
+    delegation::audit_read(&state.pool, caller, ReadSurface::Users, &all).await?;
     let items = all.iter().map(delegation::Target::view).collect();
     Ok(Json(Page {
         items,
@@ -184,5 +185,6 @@ async fn delegated_usage_route(
     };
     let target = delegation::resolve_one(&state.pool, caller, Scope::UsageRead, user).await?;
     let range = report_range(q.from.as_deref(), q.to.as_deref())?;
+    delegation::audit_read(&state.pool, caller, ReadSurface::Usage, std::slice::from_ref(&target)).await?;
     usage_of(&state, target.id, range, Some(target.label())).await
 }
