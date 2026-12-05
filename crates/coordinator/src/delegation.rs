@@ -14,6 +14,8 @@
 // `AdminError` is the admin surface's one error type (as in the route modules, which the clippy baseline counts).
 #![allow(clippy::result_large_err)]
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, Utc};
 use kubeclaw_policy::Verb;
 use kubeclaw_store::access_grant::{self, GrantRow, Scope};
@@ -113,6 +115,21 @@ pub enum Selection {
     One(Target),
     /// The parameter was absent: every visible target (possibly none).
     All(Vec<Target>),
+}
+
+impl Selection {
+    /// The selected targets: the one named, or all of them.
+    pub fn into_targets(self) -> Vec<Target> {
+        match self {
+            Selection::One(t) => vec![t],
+            Selection::All(all) => all,
+        }
+    }
+}
+
+/// The `user` label of each target, by id.
+pub fn labels(targets: &[Target]) -> HashMap<Uuid, Value> {
+    targets.iter().map(|t| (t.id, t.label())).collect()
 }
 
 /// The one 404 for a username that is unknown or not visible to the caller for the scope.

@@ -523,6 +523,7 @@ pub async fn set_integration_route(
         // Erased since the lookup, or erased: nothing was written.
         return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
     }
+    // The detail audit row is best effort by design: the flag is already set and a failed insert is only logged.
     let reason = format!("user integration flag set: user={username} integration={}", body.integration);
     if let Err(e) =
         kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "admin:users", "allow", &reason, Some("admin")).await

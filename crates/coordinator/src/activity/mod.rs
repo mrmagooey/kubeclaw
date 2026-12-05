@@ -23,9 +23,7 @@ use tokio::sync::broadcast;
 use tokio::time::Instant;
 use uuid::Uuid;
 
-// `level_for` and `Reader` are used by this module's test submodules through `super::*`.
-#[allow(unused_imports)]
-use self::access::{level_for, Level, Reader, Viewer};
+use self::access::{Level, Viewer};
 pub use self::event::{
     summary_json, ConversationKind, EntryKind, EventBody, Outcome, RefusedBy, RunLabel,
     StoredEvent, ToolFinishedDetail, ToolStartedDetail, TurnSummary,

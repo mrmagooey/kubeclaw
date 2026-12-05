@@ -377,7 +377,7 @@ Login session only; scope `activity`. The activity list of the visible targets (
 
 ### GET /v1/delegated/activity/events
 
-Login session only; scope `activity`. The stream of `GET /v1/activity/events` (`snapshot`, per-entry frames with ids `<epoch>-<seq>`, `Last-Event-ID` replay, `dropped`, `turn.evicted`, `reset`), restricted to entries owned by visible targets, at the status level, each frame with `user`; `?user=` and `?turn=` narrow. The grant is read again before each frame and at each keepalive (which also re-checks the session and sends a fresh `snapshot` when the visible owners changed).
+Login session only; scope `activity`. The stream of `GET /v1/activity/events` (`snapshot`, per-entry frames with ids `<epoch>-<seq>`, `Last-Event-ID` replay, `dropped`, `turn.evicted`, `reset`), restricted to entries owned by visible targets, at the status level, each frame with `user`; `?user=` and `?turn=` narrow. The grant is read again before each frame and at each keepalive (which also re-checks the session and sends a fresh `snapshot` when the visible owners changed). After a lag the stream sends `reset` and a `snapshot` built from the grants as they are then; a failed reload leaves the stream open with nothing visible until a reload succeeds.
 
 ### GET /v1/delegated/runs
 
@@ -385,7 +385,7 @@ Login session only; scope `runs_read`. `?user=<username>` narrows; `limit`/`curs
 
 ### GET /v1/delegated/runs/:id
 
-Login session only; scope `runs_read`. One run of a visible target: for `kind: "agent_run"` the owner's full view (`task`, `result`, `result_source`, `pending_approval_id`, with `kind` and `user`: the task text and the result preview are model or user text and can quote content, accepted in D6); for `kind: "tool_call"` the list item above. `404 not_found` for an unknown, malformed or invisible id (one body).
+Login session only; scope `runs_read`. One run of a visible target: for `kind: "agent_run"` the owner's full view (`task`, `result`, `result_source`, with `kind` and `user`; never `pending_approval_id`: a delegate gets no id that leads to a call's arguments; the task text and the result preview are model or user text and can quote content, accepted in D6); for `kind: "tool_call"` the list item above. `404 not_found` for an unknown, malformed or invisible id (one body).
 
 ## Registration
 

@@ -4,6 +4,8 @@
 use std::time::Duration;
 
 use kubeclaw_store::access_grant::{self, CreateOutcome, NewGrant, Scope};
+use kubeclaw_store::agent_run::{self, NewRun, RunStatus, StartedBy};
+use kubeclaw_store::registry::{self, API_CHANNEL_INSTANCE};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -80,10 +82,120 @@ pub async fn api_key(addr: std::net::SocketAddr, session: &str, username: &str) 
         .to_string()
 }
 
+/// The name of the API key a parked run was started with ([`park_run_rows`]).
+pub const PARKED_KEY_NAME: &str = "ci-bot-key";
+
+/// A run of `owner` parked on an approval, written the way the park transaction leaves it: a `waiting` API run with `parked_call`
+/// (carrying `marker` as its canonical arguments) started by an API key, and the pending parked `approval_request` linked to it.
+/// Returns `(run id, approval id)`.
+pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, Uuid) {
+    registry::ensure_api_channel(pool).await.unwrap();
+    let principal = uid(pool, owner).await;
+    let conv: Uuid = sqlx::query_scalar(
+        "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ($1, $2, $3) RETURNING id",
+    )
+    .bind(API_CHANNEL_INSTANCE)
+    .bind(Uuid::new_v4().to_string())
+    .bind(principal)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let run = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO task (id, source, capability, external_id, external_key, principal, channel_instance_id, \
+            conversation_ref, conversation_id, origin_turn_id, description, status, deadline_at) \
+         VALUES ($1, 'agent', 'general', $2, $2, $3, $4, 'ref', $5, 't1', 'subagent', 'running', now() + interval '1 hour')",
+    )
+    .bind(run)
+    .bind(format!("agent:{run}"))
+    .bind(principal)
+    .bind(API_CHANNEL_INSTANCE)
+    .bind(conv)
+    .execute(pool)
+    .await
+    .unwrap();
+    let new = NewRun {
+        id: Some(run),
+        profile: "general".into(),
+        mode: "background".into(),
+        principal,
+        conversation_id: conv,
+        channel_instance_id: API_CHANNEL_INSTANCE.into(),
+        conversation_ref: "ref".into(),
+        parent_turn_id: "t1".into(),
+        parent_tool_use_id: "tu1".into(),
+        task_id: Some(run),
+        status: RunStatus::Pending,
+        profile_snapshot: json!({"name": "general"}),
+        effective_tools: json!([]),
+        model: None,
+        task_text: "do the thing".into(),
+        chain_depth: 0,
+        attachments: vec![],
+        started_by: StartedBy::Api,
+        started_via: None,
+        approval_reachable: true,
+        run_depth: 0,
+        parent_run_id: None,
+    };
+    agent_run::insert(pool, &new, Uuid::new_v4(), Duration::from_secs(60))
+        .await
+        .unwrap();
+    let approval = Uuid::new_v4();
+    let parked_call = json!({
+        "approval_id": approval.to_string(),
+        "tool": "mail__send",
+        "canonical_args": format!("{{\"to\":\"{marker}\"}}"),
+    });
+    sqlx::query(
+        "UPDATE agent_run SET status = 'waiting', owner_instance = NULL, lease_until = NULL, parked_call = $2, approvals = 1, \
+            api_key_id = $3, api_key_name = $4 WHERE id = $1",
+    )
+    .bind(run)
+    .bind(parked_call)
+    .bind(Uuid::new_v4())
+    .bind(PARKED_KEY_NAME)
+    .execute(pool)
+    .await
+    .unwrap();
+    let req = kubeclaw_store::approval_request::NewApproval {
+        id: approval,
+        principal,
+        turn_id: "t1".into(),
+        channel_instance: API_CHANNEL_INSTANCE.into(),
+        conversation_ref: "ref".into(),
+        tool: "mail__send".into(),
+        source: json!({"kind": "capability"}),
+        reasons: json!([]),
+        rewritten_by: None,
+        arguments_sha256: "ef".repeat(32),
+        rationale: None,
+        expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+    };
+    let mut conn = pool.acquire().await.unwrap();
+    kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true)
+        .await
+        .unwrap();
+    (run, approval)
+}
+
 /// Server-sent events off a response body.
 pub struct Sse {
     resp: reqwest::Response,
     buf: String,
+}
+
+/// What a read of the stream found.
+pub enum Next {
+    Frame(Frame),
+    Timeout,
+    Closed,
+}
+
+enum Raw {
+    Frame(String),
+    Timeout,
+    Closed,
 }
 
 pub struct Frame {
@@ -124,26 +236,31 @@ impl Sse {
         })
     }
 
-    async fn raw(&mut self, wait: Duration) -> Option<String> {
+    async fn raw(&mut self, wait: Duration) -> Raw {
         loop {
             if let Some(at) = self.buf.find("\n\n") {
                 let frame = self.buf[..at].to_string();
                 self.buf.drain(..at + 2);
-                return Some(frame);
+                return Raw::Frame(frame);
             }
             match tokio::time::timeout(wait, self.resp.chunk()).await {
                 Ok(Ok(Some(chunk))) => self.buf.push_str(&String::from_utf8_lossy(&chunk)),
-                _ => return None,
+                Ok(Ok(None)) | Ok(Err(_)) => return Raw::Closed,
+                Err(_) => return Raw::Timeout,
             }
         }
     }
 
-    /// The next non-comment frame within `wait`.
-    pub async fn try_next(&mut self, wait: Duration) -> Option<Frame> {
+    /// The next non-comment frame within `wait`: a frame, a timeout, or the end (or an error) of the stream.
+    pub async fn poll_next(&mut self, wait: Duration) -> Next {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let frame = self.raw(left).await?;
+            let frame = match self.raw(left).await {
+                Raw::Frame(f) => f,
+                Raw::Timeout => return Next::Timeout,
+                Raw::Closed => return Next::Closed,
+            };
             if frame.starts_with(':') {
                 continue;
             }
@@ -154,17 +271,33 @@ impl Sse {
                     .map(|s| s.trim().to_string())
             };
             let data = field("data:").unwrap_or_default();
-            return Some(Frame {
+            return Next::Frame(Frame {
                 name: field("event:").unwrap_or_default(),
                 data: serde_json::from_str(&data).unwrap(),
             });
         }
     }
 
+    /// The next frame, which must arrive: a timeout and a closed stream are different failures.
     pub async fn next(&mut self) -> Frame {
-        self.try_next(Duration::from_secs(30))
-            .await
-            .expect("the stream ended")
+        match self.poll_next(Duration::from_secs(30)).await {
+            Next::Frame(f) => f,
+            Next::Timeout => panic!("no frame within 30 s (the stream is still open)"),
+            Next::Closed => panic!("the stream ended"),
+        }
+    }
+
+    /// Waits for `n` keepalive comments: a keepalive tick that began after this call has reloaded the stream's grants.
+    pub async fn keepalives(&mut self, n: usize) {
+        let mut seen = 0;
+        while seen < n {
+            match self.raw(Duration::from_secs(30)).await {
+                Raw::Frame(f) if f.starts_with(':') => seen += 1,
+                Raw::Frame(_) => {}
+                Raw::Timeout => panic!("no keepalive within 30 s"),
+                Raw::Closed => panic!("the stream ended"),
+            }
+        }
     }
 
     /// Whether the server closed the stream within `wait` (comments and frames are consumed).

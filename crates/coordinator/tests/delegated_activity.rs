@@ -233,17 +233,83 @@ async fn a_delegates_own_entries_are_not_a_delegated_view() {
     );
 }
 
+impl D {
+    async fn principal(&self, name: &str) -> kubeclaw_store::PrincipalId {
+        kubeclaw_store::PrincipalId(dh::uid(&self.aw.w.pool, name).await)
+    }
+}
+
+/// A tool start on `turn`: the one frame a stream shows (or filters) for it.
+fn ping(turn: &kubeclaw_coordinator::activity::ActivityTurn, call: &str) {
+    turn.tap()
+        .tool_started(call, None, "echo__a", None, &json!({}));
+}
+
+/// `filtered` pinged first, then the visible sentinel: the sentinel must be the NEXT frame.
+async fn assert_sentinel_next(
+    sse: &mut Sse,
+    filtered: &kubeclaw_coordinator::activity::ActivityTurn,
+    sentinel: &kubeclaw_coordinator::activity::ActivityTurn,
+    why: &str,
+) {
+    ping(filtered, "filtered");
+    ping(sentinel, "sentinel");
+    let f = sse.next().await;
+    assert_eq!(
+        (f.name.as_str(), f.data["call_id"].as_str()),
+        ("tool.started", Some("sentinel")),
+        "{why}: the filtered frame must not arrive before the sentinel"
+    );
+    assert_eq!(f.data["user"]["username"], "carol", "{why}");
+}
+
+/// alice's entry (the one to filter) and carol's (the sentinel), opened before any stream.
+async fn two_entries(
+    d: &D,
+) -> (
+    kubeclaw_coordinator::activity::ActivityTurn,
+    kubeclaw_coordinator::activity::ActivityTurn,
+) {
+    let alice = open_entry(&d.aw, "ta", d.aw.w.alice, Uuid::new_v4(), true, false);
+    let carol = open_entry(
+        &d.aw,
+        "tc",
+        d.principal("carol").await,
+        Uuid::new_v4(),
+        true,
+        false,
+    );
+    (alice, carol)
+}
+
+async fn open_events(d: &D) -> Sse {
+    let mut sse = d
+        .open(&d.aw.bob_token, "/v1/delegated/activity/events")
+        .await;
+    assert_eq!(sse.next().await.name, "snapshot");
+    sse
+}
+
 #[tokio::test]
 async fn the_stream_delivers_status_frames_with_the_label_and_stops_after_a_revoke() {
     let d = world().await;
     let g = d.grant("bob", "alice", &[Scope::Activity]).await;
+    dh::grant(&d.aw.w.pool, "bob", "carol", &[Scope::Activity], "root").await;
+    let carol = open_entry(
+        &d.aw,
+        "tc",
+        d.principal("carol").await,
+        Uuid::new_v4(),
+        true,
+        false,
+    );
     let mut sse = d
         .open(&d.aw.bob_token, "/v1/delegated/activity/events")
         .await;
     let snap = sse.next().await;
     assert_eq!(
         (snap.name.as_str(), items(&snap.data).len()),
-        ("snapshot", 0)
+        ("snapshot", 1)
     );
 
     let t = open_entry(&d.aw, "t1", d.aw.w.alice, Uuid::new_v4(), true, false);
@@ -278,11 +344,126 @@ async fn the_stream_delivers_status_frames_with_the_label_and_stops_after_a_revo
     );
 
     dh::revoke(&d.aw.w.pool, g, "carol").await;
-    t.tap()
-        .tool_started("c2", None, "echo__a", None, &json!({}));
+    assert_sentinel_next(&mut sse, &t, &carol, "revoked").await;
+}
+
+#[tokio::test]
+async fn the_stream_drops_a_wrong_scope_and_an_other_target_grant() {
+    let d = world().await;
+    dh::grant(&d.aw.w.pool, "bob", "carol", &[Scope::Activity], "root").await;
+    let (alice, carol) = two_entries(&d).await;
+    let mut sse = open_events(&d).await;
+    assert_sentinel_next(&mut sse, &alice, &carol, "other target").await;
+    d.grant("bob", "alice", &[Scope::ApprovalsRead, Scope::RunsRead])
+        .await;
+    let mut sse = open_events(&d).await;
+    assert_sentinel_next(&mut sse, &alice, &carol, "wrong scope").await;
+}
+
+#[tokio::test]
+async fn the_stream_drops_an_expired_grant_and_a_delegate_flagged_integration() {
+    let d = world().await;
+    dh::grant(&d.aw.w.pool, "bob", "carol", &[Scope::Activity], "root").await;
+    let g = d.grant("bob", "alice", &[Scope::Activity]).await;
+    let (alice, carol) = two_entries(&d).await;
+    let mut sse = open_events(&d).await;
+    ping(&alice, "twin");
+    assert_eq!(
+        sse.next().await.data["call_id"],
+        "twin",
+        "the twin: the grant delivers"
+    );
+    dh::expire(&d.aw.w.pool, g).await;
+    assert_sentinel_next(&mut sse, &alice, &carol, "expired").await;
+
+    // An integration delegate has no active grant at all, so no sentinel is visible while the flag is set: the filtered ping is
+    // given time to be consumed (a late consumer would deliver it once the flag is cleared, failing the test), the flag is cleared
+    // and the sentinel must be the next frame.
+    let d = world().await;
+    dh::grant(&d.aw.w.pool, "bob", "carol", &[Scope::Activity], "root").await;
+    d.grant("bob", "alice", &[Scope::Activity]).await;
+    let (alice, carol) = two_entries(&d).await;
+    let mut sse = open_events(&d).await;
     assert!(
-        sse.try_next(Duration::from_millis(800)).await.is_none(),
-        "no frame after the revoke"
+        access_grant::set_integration(&d.aw.w.pool, d.aw.bob.0, true)
+            .await
+            .unwrap()
+    );
+    ping(&alice, "filtered");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        access_grant::set_integration(&d.aw.w.pool, d.aw.bob.0, false)
+            .await
+            .unwrap()
+    );
+    ping(&carol, "sentinel");
+    let f = sse.next().await;
+    assert_eq!(f.data["call_id"], "sentinel", "integration delegate");
+}
+
+#[tokio::test]
+async fn a_grant_created_while_the_stream_is_open_delivers_after_the_next_keepalive() {
+    let d = world_with(vec![], Some(Duration::from_millis(150))).await;
+    dh::grant(&d.aw.w.pool, "bob", "carol", &[Scope::Activity], "root").await;
+    let (alice, _carol) = two_entries(&d).await;
+    let mut sse = open_events(&d).await;
+    d.grant("bob", "alice", &[Scope::Activity]).await;
+    // The next keepalive reloads the visible owners and, as they changed, sends a snapshot that now lists alice's entry.
+    let snap = sse.next().await;
+    assert_eq!(snap.name, "snapshot");
+    let turns: Vec<_> = items(&snap.data)
+        .iter()
+        .map(|i| i["turn_id"].as_str().unwrap().to_string())
+        .collect();
+    assert!(turns.contains(&"ta".to_string()), "{turns:?}");
+    ping(&alice, "live");
+    let f = sse.next().await;
+    assert_eq!(
+        (
+            f.data["call_id"].as_str(),
+            f.data["user"]["username"].as_str()
+        ),
+        (Some("live"), Some("alice"))
+    );
+}
+
+#[tokio::test]
+async fn after_a_broadcast_lag_the_snapshot_is_rebuilt_from_the_grants_as_they_are() {
+    let d = world().await;
+    let g = d.grant("bob", "alice", &[Scope::Activity]).await;
+    let _alice = open_entry(&d.aw, "ta", d.aw.w.alice, Uuid::new_v4(), true, false);
+    let mut sse = d
+        .open(&d.aw.bob_token, "/v1/delegated/activity/events")
+        .await;
+    let snap = sse.next().await;
+    assert_eq!(
+        items(&snap.data).len(),
+        1,
+        "the twin: alice's entry is visible"
+    );
+    dh::revoke(&d.aw.w.pool, g, "carol").await;
+    // Publish more events than the broadcast holds without yielding to the stream task (the server shares this test's
+    // single-threaded runtime), so its receiver lags.
+    let carol = d.principal("carol").await;
+    let floods: Vec<_> = (0..4)
+        .map(|i| open_entry(&d.aw, &format!("f{i}"), carol, Uuid::new_v4(), false, false))
+        .collect();
+    for turn in &floods {
+        for n in 0..400 {
+            ping(turn, &format!("c{n}"));
+        }
+    }
+    let reset = sse.next().await;
+    assert_eq!(
+        (reset.name.as_str(), reset.data["reason"].as_str()),
+        ("reset", Some("lagged"))
+    );
+    let snap = sse.next().await;
+    assert_eq!(snap.name, "snapshot");
+    assert!(
+        items(&snap.data).is_empty(),
+        "the revoked owner's entry must not be in the resync snapshot: {}",
+        snap.data
     );
 }
 

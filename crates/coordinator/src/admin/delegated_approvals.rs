@@ -13,7 +13,7 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::sync::Arc;
 
@@ -40,7 +40,7 @@ use super::delegated_stream::{session_check, sse_event, too_many_streams, Candid
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::AdminState;
-use crate::delegation::{self, require_session, Selection, Target};
+use crate::delegation::{self, require_session, Target};
 use crate::turn::approval::{ApprovalEvent, ApprovalView};
 
 const SCOPE: Scope = Scope::ApprovalsRead;
@@ -67,22 +67,13 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value) -> Value {
     v
 }
 
-fn label_of(targets: &[Target], owner: Uuid) -> Value {
-    targets
-        .iter()
-        .find(|t| t.id == owner)
-        .map_or(Value::Null, Target::label)
-}
-
-fn targets_of(selection: Selection) -> Vec<Target> {
-    match selection {
-        Selection::One(t) => vec![t],
-        Selection::All(all) => all,
-    }
+/// The label of `owner` among `labels`, `null` when it is not a target.
+fn label_of(labels: &HashMap<Uuid, Value>, owner: Uuid) -> &Value {
+    labels.get(&owner).unwrap_or(&Value::Null)
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ListQuery {
+struct ListQuery {
     user: Option<String>,
     state: Option<String>,
 }
@@ -118,8 +109,10 @@ async fn list_route(
     check_state(q.state.as_deref())?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
-    let targets =
-        targets_of(delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref()).await?);
+    let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
+        .await?
+        .into_targets();
+    let labels = delegation::labels(&targets);
     let principals: Vec<Uuid> = targets.iter().map(|t| t.id).collect();
     if principals.is_empty() {
         return Ok(Json(Page {
@@ -131,7 +124,7 @@ async fn list_route(
         let views = pending_views(&state, &principals).await?;
         let page = pending_page(views, after, page.limit);
         return Ok(Json(
-            page.map(|v| delegated_json(&v, &label_of(&targets, v.principal.0))),
+            page.map(|v| delegated_json(&v, label_of(&labels, v.principal.0))),
         ));
     }
     let rows = approval_request::list_page_for(
@@ -148,7 +141,7 @@ async fn list_route(
     for r in &page.items {
         items.push(delegated_json(
             &row_view(&state, r).await,
-            &label_of(&targets, r.principal),
+            label_of(&labels, r.principal),
         ));
     }
     Ok(Json(Page {
@@ -235,16 +228,21 @@ impl Feed {
         ))
     }
 
-    /// Re-checks the session and reloads the candidates; `false` ends the stream.
+    /// Re-checks the session and reloads the candidates; `false` ends the stream. Fails closed: when the session check errors
+    /// transiently or the reload fails, the stream stays open with NO candidates until a reload succeeds.
     async fn on_keepalive(&mut self, headers: &HeaderMap) -> bool {
         match session_check(&self.state, headers).await {
             Ok(_) => {}
             Err(e) if matches!(e.status.as_u16(), 401 | 403) => return false,
-            Err(_) => return true,
+            Err(_) => {
+                self.candidates = Candidates::default();
+                return true;
+            }
         }
-        if let Ok(targets) = delegation::targets(&self.state.pool, self.caller).await {
-            self.candidates = Candidates::of(&targets);
-        }
+        self.candidates = match delegation::targets(&self.state.pool, self.caller).await {
+            Ok(targets) => Candidates::of(&targets),
+            Err(_) => Candidates::default(),
+        };
         true
     }
 }
@@ -275,12 +273,14 @@ async fn events_route(
     } else {
         pending_views(&state, &principals).await?
     };
+    let labels = delegation::labels(&visible);
     let items: Vec<Value> = snapshot
         .iter()
-        .map(|v| delegated_json(v, &label_of(&visible, v.principal.0)))
+        .map(|v| delegated_json(v, label_of(&labels, v.principal.0)))
         .collect();
     let feed = Feed {
         in_snapshot: snapshot.iter().map(|v| v.id).collect(),
+        // Every grant's target is a candidate; the per-event `can(SCOPE)` narrows to the scope.
         candidates: Candidates::of(&all),
         state: state.clone(),
         caller,

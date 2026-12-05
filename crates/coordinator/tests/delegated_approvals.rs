@@ -10,6 +10,7 @@ use common::approvals_world::*;
 use common::delegated_http::{self as dh, Sse};
 use common::insert_user;
 use kubeclaw_coordinator::llm::StreamEvent;
+use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalView};
 use kubeclaw_store::access_grant::{self, Scope};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -361,13 +362,64 @@ async fn the_state_filter_and_the_paging_follow_the_owner_route() {
 }
 
 #[tokio::test]
-async fn a_parked_stored_approval_is_listed_and_read_like_a_live_one() {
+async fn a_parked_stored_approval_is_listed_and_read_like_a_live_one_without_its_arguments() {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
-    let alice = dh::uid(&d.w.pool, "alice").await;
+    let (run, approval) = dh::park_run_rows(&d.w.pool, "alice", MARKER).await;
+    let key_label = |v: &Value| {
+        (
+            v["agent_run"]["id"].clone(),
+            v["agent_run"]["api_key"]["name"].clone(),
+        )
+    };
+    let expected = (json!(run), json!(dh::PARKED_KEY_NAME));
+
+    let (_, pending) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    assert_eq!(items(&pending).len(), 1, "{pending}");
+    let item = &items(&pending)[0];
+    assert_eq!(
+        (item["parked"].clone(), item["user"]["username"].clone()),
+        (json!(true), json!("alice"))
+    );
+    assert_eq!(key_label(item), expected, "{item}");
+    let (status, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{approval}"))
+        .await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(key_label(&one), expected, "{one}");
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    let snap = sse.next().await;
+    assert_eq!(snap.name, "snapshot");
+    assert_eq!(key_label(&snap.data["items"][0]), expected, "{}", snap.data);
+    for (what, body) in [("list", &pending), ("get", &one), ("snapshot", &snap.data)] {
+        assert_no_arguments(body, &"ef".repeat(32));
+        assert!(
+            !body.to_string().contains("canonical_args"),
+            "{what}: {body}"
+        );
+    }
+    // The twin: the owner reads her own parked approval with its arguments.
+    let (_, own) = get(&d.w, &format!("/v1/approvals/{approval}")).await;
+    assert!(
+        own.to_string().contains(MARKER),
+        "the owner route is unchanged: {own}"
+    );
+    assert_eq!(
+        d.get(&d.carol, &format!("/v1/delegated/approvals/{approval}"))
+            .await
+            .0,
+        404
+    );
+}
+
+/// A pending approval of `owner` published on the registry, as a real turn would: the event a stream must deliver, or filter.
+async fn publish(d: &D, owner: &str) -> String {
+    let id = Uuid::new_v4();
     let a = kubeclaw_store::approval_request::NewApproval {
-        id: Uuid::new_v4(),
-        principal: alice,
+        id,
+        principal: dh::uid(&d.w.pool, owner).await,
         turn_id: "t".into(),
         channel_instance: CHAN.into(),
         conversation_ref: "c".into(),
@@ -375,35 +427,115 @@ async fn a_parked_stored_approval_is_listed_and_read_like_a_live_one() {
         source: json!({"kind": "capability"}),
         reasons: json!([]),
         rewritten_by: None,
-        arguments_sha256: "cd".repeat(32),
+        arguments_sha256: "ab".repeat(32),
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
     };
     kubeclaw_store::approval_request::insert(&d.w.pool, &a)
         .await
         .unwrap();
-    sqlx::query("UPDATE approval_request SET parked = true WHERE id = $1")
-        .bind(a.id)
-        .execute(&d.w.pool)
+    let row = kubeclaw_store::approval_request::get(&d.w.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = ApprovalView::from(&row);
+    d.w.deps
+        .turn_control
+        .approvals()
+        .emit(ApprovalEvent::Created(view));
+    id.to_string()
+}
+
+async fn open_events(d: &D, token: &str) -> Sse {
+    let mut sse = Sse::open(d.w.addr, token, "/v1/delegated/approvals/events")
         .await
         .unwrap();
-    let (_, pending) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
-    assert_eq!(items(&pending).len(), 1, "{pending}");
-    assert_eq!(items(&pending)[0]["parked"], true);
-    assert_eq!(items(&pending)[0]["user"]["username"], "alice");
-    let (status, one) = d
-        .get(&d.bob, &format!("/v1/delegated/approvals/{}", a.id))
-        .await;
-    assert_eq!(status, 200);
-    assert!(
-        one.get("arguments").is_none() && one.get("arguments_sha256").is_none(),
-        "{one}"
-    );
+    assert_eq!(sse.next().await.name, "snapshot");
+    sse
+}
+
+/// The filtered event came first, then the sentinel of carol (visible): the sentinel must be the NEXT frame.
+async fn assert_sentinel_next(d: &D, sse: &mut Sse, filtered: &str, why: &str) {
+    let _ = publish(d, filtered).await;
+    let sentinel = publish(d, "carol").await;
+    let f = sse.next().await;
     assert_eq!(
-        d.get(&d.carol, &format!("/v1/delegated/approvals/{}", a.id))
-            .await
-            .0,
-        404
+        (f.name.as_str(), f.data["id"].as_str()),
+        ("approval.created", Some(sentinel.as_str())),
+        "{why}: the filtered event must not arrive before the sentinel"
+    );
+}
+
+#[tokio::test]
+async fn the_stream_drops_a_wrong_scope_and_an_other_target_grant() {
+    let d = world(vec![]).await;
+    d.grant("bob", "carol", &[Scope::ApprovalsRead]).await;
+    // Another target: bob holds no grant on alice at all.
+    let mut sse = open_events(&d, &d.bob).await;
+    assert_sentinel_next(&d, &mut sse, "alice", "other target").await;
+    // Wrong scope: a grant on alice that does not cover approvals_read (alice is a candidate, the per-event check refuses her).
+    d.grant("bob", "alice", &[Scope::Activity, Scope::RunsRead])
+        .await;
+    let mut sse = open_events(&d, &d.bob).await;
+    assert_sentinel_next(&d, &mut sse, "alice", "wrong scope").await;
+}
+
+#[tokio::test]
+async fn the_stream_drops_an_expired_grant_and_a_delegate_flagged_integration() {
+    let d = world(vec![]).await;
+    d.grant("bob", "carol", &[Scope::ApprovalsRead]).await;
+    let g = d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
+    let mut sse = open_events(&d, &d.bob).await;
+    let _ = publish(&d, "alice").await;
+    assert_eq!(
+        sse.next().await.data["user"]["username"],
+        "alice",
+        "the twin: the grant delivers"
+    );
+    dh::expire(&d.w.pool, g).await;
+    assert_sentinel_next(&d, &mut sse, "alice", "expired").await;
+
+    // An integration delegate has no active grant at all, so there is no visible sentinel while the flag is set: the filtered event
+    // is published, given time to be consumed (a late consumer would deliver it once the flag is cleared and fail the test), the flag
+    // is cleared, and the sentinel must be the next frame.
+    let d = world(vec![]).await;
+    d.grant("bob", "carol", &[Scope::ApprovalsRead]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
+    let mut sse = open_events(&d, &d.bob).await;
+    let bob = dh::uid(&d.w.pool, "bob").await;
+    assert!(access_grant::set_integration(&d.w.pool, bob, true)
+        .await
+        .unwrap());
+    let _ = publish(&d, "alice").await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(access_grant::set_integration(&d.w.pool, bob, false)
+        .await
+        .unwrap());
+    let sentinel = publish(&d, "carol").await;
+    let f = sse.next().await;
+    assert_eq!(
+        f.data["id"].as_str(),
+        Some(sentinel.as_str()),
+        "integration delegate"
+    );
+}
+
+#[tokio::test]
+async fn a_grant_created_while_the_stream_is_open_delivers_after_the_next_keepalive() {
+    let d = world_tuned(vec![], Some(Duration::from_millis(150))).await;
+    let mut sse = open_events(&d, &d.bob).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
+    // The second keepalive began after the grant was committed, so its reload saw it.
+    sse.keepalives(2).await;
+    let id = publish(&d, "alice").await;
+    let f = sse.next().await;
+    assert_eq!(
+        (
+            f.name.as_str(),
+            f.data["id"].as_str(),
+            f.data["user"]["username"].as_str()
+        ),
+        ("approval.created", Some(id.as_str()), Some("alice"))
     );
 }
 
@@ -417,6 +549,7 @@ async fn the_stream_delivers_a_visible_owners_events_and_stops_after_a_revoke() 
     ])
     .await;
     let g = d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
+    d.grant("bob", "carol", &[Scope::ApprovalsRead]).await;
     let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
         .await
         .unwrap();
@@ -451,15 +584,21 @@ async fn the_stream_delivers_a_visible_owners_events_and_stops_after_a_revoke() 
 
     dh::revoke(&d.w.pool, g, "alice").await;
     let (run, id, sha) = start(&d.w, "c2").await;
-    assert!(
-        sse.try_next(Duration::from_millis(800)).await.is_none(),
-        "no event after the revoke"
+    let sentinel = publish(&d, "carol").await;
+    let f = sse.next().await;
+    assert_eq!(
+        f.data["id"].as_str(),
+        Some(sentinel.as_str()),
+        "no event of alice after the revoke"
     );
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
     finish(&d.w, run).await;
-    assert!(
-        sse.try_next(Duration::from_millis(500)).await.is_none(),
-        "nor the resolution"
+    let sentinel = publish(&d, "carol").await;
+    let f = sse.next().await;
+    assert_eq!(
+        f.data["id"].as_str(),
+        Some(sentinel.as_str()),
+        "nor her resolution"
     );
 }
 

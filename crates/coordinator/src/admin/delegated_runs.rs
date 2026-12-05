@@ -7,7 +7,7 @@
 //!   owner routes do not show either, are not served (the store queries filter by that instance, as the owner queries do). A target's
 //!   own `/v1/agent-runs` and `/v1/tool-calls` list is one kind each; the delegated list merges them, newest first.
 //! - An agent run is the owner's run view: the list item (no task, no result), and on `GET :id` the full view with the task text and
-//!   result (accepted in D6: model or user text).
+//!   result (accepted in D6: model or user text), without `pending_approval_id` (D6: no id that leads to the arguments).
 //! - A direct tool call (profile `kubeclaw-tool-call`) is shown by tool NAME, status, timestamps, deadline, approvals flag and API key
 //!   only. Its arguments and its result are withheld (D6): nothing is derived from the task's `arguments` or from the result text, and
 //!   the pending approval id of a waiting call is not shown either.
@@ -34,7 +34,7 @@ use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
-use crate::delegation::{self, require_session, Selection, Target};
+use crate::delegation::{self, require_session, Target};
 
 const SCOPE: Scope = Scope::RunsRead;
 
@@ -59,7 +59,7 @@ fn is_tool_call(run: &ApiRun) -> bool {
 }
 
 /// The list item of a run: the owner's list view of its kind (a tool call: tool name, status and times only), plus `kind` and `user`.
-pub(crate) fn item(run: &ApiRun, label: &Value) -> Value {
+fn item(run: &ApiRun, label: &Value) -> Value {
     let (kind, mut v) = if is_tool_call(run) {
         ("tool_call", call_item(run))
     } else {
@@ -71,15 +71,8 @@ pub(crate) fn item(run: &ApiRun, label: &Value) -> Value {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct ListQuery {
+struct ListQuery {
     user: Option<String>,
-}
-
-fn targets_of(selection: Selection) -> Vec<Target> {
-    match selection {
-        Selection::One(t) => vec![t],
-        Selection::All(all) => all,
-    }
 }
 
 /// `GET /v1/delegated/runs[?user=&limit=&cursor=]`: newest first, agent runs and direct tool calls of the visible targets.
@@ -92,8 +85,9 @@ async fn list_route(
     let caller = require_session(&authed)?;
     let page = page.resolve()?;
     let after = parse_ts_id(&page.after)?;
-    let targets =
-        targets_of(delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref()).await?);
+    let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
+        .await?
+        .into_targets();
     let principals: Vec<Uuid> = targets.iter().map(|t| t.id).collect();
     if principals.is_empty() {
         return Ok(Json(Page {
@@ -112,7 +106,7 @@ async fn list_route(
             .map_err(internal)?
             .into_iter()
             .collect();
-    let labels: HashMap<Uuid, Value> = targets.iter().map(|t| (t.id, t.label())).collect();
+    let labels = delegation::labels(&targets);
     Ok(Json(page.map(|row| {
         let label = labels.get(&row.principal).cloned().unwrap_or(Value::Null);
         let deadline_at = deadlines.get(&row.id).copied();
@@ -140,13 +134,11 @@ async fn get_route(
         .iter()
         .find(|t| t.id == run.row.principal)
         .map_or(Value::Null, Target::label);
-    let mut v = if is_tool_call(&run) {
+    Ok(Json(if is_tool_call(&run) {
         item(&run, &label)
     } else {
         full_agent_run(&state, &run, &label).await?
-    };
-    v["user"] = label;
-    Ok(Json(v))
+    }))
 }
 
 async fn full_agent_run(
@@ -155,6 +147,10 @@ async fn full_agent_run(
     label: &Value,
 ) -> Result<Value, AdminError> {
     let mut v = run_view(state, run).await?;
+    // D6: the id of the approval a waiting run is parked on is not shown (it would lead to the arguments elsewhere).
+    if let Some(o) = v.as_object_mut() {
+        o.remove("pending_approval_id");
+    }
     v["kind"] = json!("agent_run");
     v["user"] = label.clone();
     Ok(v)

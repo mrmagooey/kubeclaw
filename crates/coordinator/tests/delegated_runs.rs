@@ -429,3 +429,38 @@ async fn the_list_pages_newest_first_and_the_owner_view_of_a_tool_call_keeps_its
         "unknown query keys are ignored like on the other delegated lists"
     );
 }
+
+#[tokio::test]
+async fn a_waiting_agent_run_shows_no_pending_approval_id_on_list_or_get() {
+    let w = world().await;
+    w.grant("bob", "alice", &[Scope::RunsRead]).await;
+    let (run, approval) = dh::park_run_rows(&w.pool, "alice", ARGS_MARKER).await;
+
+    // The twin: the owner's own view names the approval the run is parked on.
+    let (status, own) = w.get("alice", &format!("/v1/agent-runs/{run}")).await;
+    assert_eq!(status, 200, "{own}");
+    assert_eq!(
+        (own["status"].as_str(), own["pending_approval_id"].as_str()),
+        (Some("waiting"), Some(approval.to_string().as_str()))
+    );
+
+    let (status, list) = w.get("bob", "/v1/delegated/runs").await;
+    assert_eq!(status, 200, "{list}");
+    let listed = items(&list);
+    assert_eq!(ids(&list), sorted(&[run]));
+    assert_eq!(listed[0]["status"], "waiting");
+    let (status, one) = w.get("bob", &format!("/v1/delegated/runs/{run}")).await;
+    assert_eq!(status, 200, "{one}");
+    assert_eq!(
+        (one["status"].as_str(), one["kind"].as_str()),
+        (Some("waiting"), Some("agent_run"))
+    );
+    for (what, v) in [("list", &listed[0]), ("get", &one)] {
+        assert!(v.get("pending_approval_id").is_none(), "{what}: {v}");
+        let text = v.to_string();
+        assert!(
+            !text.contains(&approval.to_string()) && !text.contains(ARGS_MARKER),
+            "{what}: {text}"
+        );
+    }
+}

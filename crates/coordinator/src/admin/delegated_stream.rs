@@ -51,7 +51,7 @@ pub(crate) struct Candidates {
 impl Candidates {
     pub(crate) fn of(targets: &[Target]) -> Candidates {
         Candidates {
-            labels: targets.iter().map(|t| (t.id, t.label())).collect(),
+            labels: delegation::labels(targets),
         }
     }
 

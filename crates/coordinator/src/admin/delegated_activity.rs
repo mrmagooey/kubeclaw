@@ -8,6 +8,10 @@
 //! - `?user=<username>` narrows to one target (unknown or not visible: `delegation::user_not_found`).
 //! - The stream re-reads the grant before EACH frame it would send and at each keepalive (which also re-checks the session, reloads the
 //!   visible owners and sends a fresh `snapshot` when they changed). An owner whose grant is gone is dropped from the reader at once.
+//!   Cost (D13, no cache): each published event of a visible owner costs one grant lookup per open stream.
+//! - Fail closed: a snapshot is never built from the in-memory reader. After a broadcast lag the reader is rebuilt from the database
+//!   first; a failed reload (or a transient session-check error at a keepalive) leaves the stream open with NO visible owner until a
+//!   reload succeeds.
 //! - While the activity hub is disabled these routes answer `404 activity_disabled`, after the session check.
 
 #![allow(clippy::result_large_err)]
@@ -38,7 +42,7 @@ use super::AdminState;
 use crate::activity::access::{DelegatedReader, Level, Viewer};
 use crate::activity::event::{project, summary_json};
 use crate::activity::{Published, PublishedItem, StoredEvent};
-use crate::delegation::{self, require_session, Selection};
+use crate::delegation::{self, require_session};
 
 const SCOPE: Scope = Scope::Activity;
 
@@ -57,10 +61,9 @@ async fn reader_for(
     caller: PrincipalId,
     user: Option<&str>,
 ) -> Result<(DelegatedReader, Candidates), AdminError> {
-    let targets = match delegation::resolve_user(&state.pool, caller, SCOPE, user).await? {
-        Selection::One(t) => vec![t],
-        Selection::All(all) => all,
-    };
+    let targets = delegation::resolve_user(&state.pool, caller, SCOPE, user)
+        .await?
+        .into_targets();
     let labels = Candidates::of(&targets);
     Ok((
         DelegatedReader {
@@ -220,29 +223,44 @@ impl Feed {
         }
     }
 
-    /// Keepalive: the session is re-checked (`None` ends the stream) and the visible owners reloaded; a changed set sends a snapshot.
-    async fn on_keepalive(&mut self, headers: &HeaderMap) -> Option<Vec<Event>> {
-        match session_check(&self.state, headers).await {
-            Ok(_) => {}
-            Err(e) if matches!(e.status.as_u16(), 401 | 403) => return None,
-            Err(_) => return Some(vec![Event::default().comment("keepalive")]),
-        }
-        let mut frames = vec![Event::default().comment("keepalive")];
-        let fresh = reader_for(&self.state, self.reader.principal, self.user.as_deref()).await;
-        let (reader, labels) = match fresh {
-            Ok(r) => r,
-            // The named user is no longer visible: nothing is.
-            Err(e) if e.status.as_u16() == 404 => (
-                DelegatedReader {
-                    principal: self.reader.principal,
-                    owners: Default::default(),
-                },
-                Candidates::default(),
-            ),
-            Err(_) => return Some(frames),
-        };
+    /// Installs a freshly loaded reader (`None`: the load failed, so nothing is visible); whether the visible owners changed.
+    fn replace(&mut self, fresh: Option<(DelegatedReader, Candidates)>) -> bool {
+        let (reader, labels) = fresh.unwrap_or_else(|| {
+            let none = DelegatedReader {
+                principal: self.reader.principal,
+                owners: Default::default(),
+            };
+            (none, Candidates::default())
+        });
         let changed = reader.owners != self.reader.owners;
         (self.reader, self.labels) = (reader, labels);
+        changed
+    }
+
+    /// Rebuilds the reader from the database. Fails closed: an unknown user or any error leaves the stream with no visible owner.
+    async fn reload(&mut self) -> bool {
+        let fresh = reader_for(&self.state, self.reader.principal, self.user.as_deref()).await;
+        self.replace(fresh.ok())
+    }
+
+    /// After a broadcast lag: a `reset`, then a snapshot of a reader rebuilt NOW (the in-memory set may hold a revoked grant).
+    async fn resync(&mut self) -> Vec<Event> {
+        self.reload().await;
+        vec![
+            sse_event("reset", &json!({ "reason": "lagged" })),
+            self.snapshot(),
+        ]
+    }
+
+    /// Keepalive: the session is re-checked (`None` ends the stream) and the visible owners reloaded; a changed set sends a snapshot.
+    /// A transient session-check error keeps the stream open with no visible owner until a reload succeeds.
+    async fn on_keepalive(&mut self, headers: &HeaderMap) -> Option<Vec<Event>> {
+        let changed = match session_check(&self.state, headers).await {
+            Ok(_) => self.reload().await,
+            Err(e) if matches!(e.status.as_u16(), 401 | 403) => return None,
+            Err(_) => self.replace(None),
+        };
+        let mut frames = vec![Event::default().comment("keepalive")];
         if changed {
             frames.push(self.snapshot());
         }
@@ -299,10 +317,7 @@ fn stream(
             tokio::select! {
                 msg = rx.recv() => match msg {
                     Ok(p) => if let Some(frame) = feed.on_published(p).await { yield Ok(frame) },
-                    Err(RecvError::Lagged(_)) => {
-                        yield Ok(sse_event("reset", &json!({ "reason": "lagged" })));
-                        yield Ok(feed.snapshot());
-                    }
+                    Err(RecvError::Lagged(_)) => for frame in feed.resync().await { yield Ok(frame) },
                     Err(RecvError::Closed) => break,
                 },
                 _ = tick.tick() => match feed.on_keepalive(&headers).await {
