@@ -527,3 +527,49 @@ async fn the_stream_never_projects_the_approval_id_and_a_dead_session_closes_it(
     assert!(r.status().is_success());
     assert!(second.closed_within(Duration::from_secs(5)).await);
 }
+
+#[tokio::test]
+async fn the_list_pages_by_keyset_keeps_its_epoch_and_refuses_unknown_and_out_of_range_input() {
+    let d = world().await;
+    d.grant("bob", "alice", &[Scope::Activity]).await;
+    let mut turns: Vec<_> = ["t1", "t2", "t3"]
+        .iter()
+        .map(|t| open_entry(&d.aw, t, d.aw.w.alice, Uuid::new_v4(), true, false))
+        .collect();
+    turns.remove(2).end(kubeclaw_coordinator::activity::Outcome::Completed);
+    let (status, all) = d.get(&d.aw.bob_token, "/v1/delegated/activity/turns").await;
+    assert_eq!(status, 200, "{all}");
+    assert!(all["epoch"].is_string() && all["next_cursor"].is_null(), "{all}");
+    let order: Vec<String> = items(&all).iter().map(|i| i["turn_id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(order.len(), 3);
+    assert_eq!(order.last().map(String::as_str), Some("t3"), "live entries first, the ended one last");
+    let (mut seen, mut cursor) = (Vec::new(), None::<String>);
+    loop {
+        let path = match &cursor {
+            Some(c) => format!("/v1/delegated/activity/turns?limit=1&cursor={c}"),
+            None => "/v1/delegated/activity/turns?limit=1".to_string(),
+        };
+        let (status, page) = d.get(&d.aw.bob_token, &path).await;
+        assert_eq!(status, 200, "{page}");
+        seen.extend(items(&page).iter().map(|i| i["turn_id"].as_str().unwrap().to_string()));
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_string()),
+            None => break,
+        }
+    }
+    assert_eq!(seen, order, "a limit-1 walk reaches every entry once, in the list order");
+    for (q, code, field) in [
+        ("limit=0", "invalid_limit", "limit"),
+        ("limit=501", "invalid_limit", "limit"),
+        ("cursor=nope", "invalid_cursor", "cursor"),
+        ("conversation=x", "invalid_conversation", "conversation"),
+        ("wait=1", "unknown_parameter", "wait"),
+    ] {
+        let (status, v) = d.get(&d.aw.bob_token, &format!("/v1/delegated/activity/turns?{q}")).await;
+        assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some(code), Some(field)), "{q}");
+    }
+    // The old path is gone: the list lives under `/turns`, as the owner's does.
+    assert_eq!(d.get(&d.aw.bob_token, "/v1/delegated/activity").await.0, 404);
+    let (status, v) = d.get(&d.aw.bob_token, "/v1/delegated/activity/events?bogus=1").await;
+    assert_eq!((status, v["code"].as_str()), (400, Some("unknown_parameter")));
+}

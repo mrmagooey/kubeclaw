@@ -33,7 +33,7 @@ use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::escalation::verb_str;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
-use super::strict::{strict_page, AdminPath, StrictJson, StrictPage, StrictQuery};
+use super::strict::{strict_page, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
 use crate::delegation::{operator_right, user_label};
@@ -332,6 +332,7 @@ async fn named_user(state: &AdminState, name: &str, field: &str) -> Result<Uuid,
 async fn create_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
     let scopes = parse_scopes(&body.scopes)?;
@@ -370,40 +371,34 @@ async fn create_route(
 
 /// The error of a store refusal: its own code, one status per code, a message that says what to change, and the field at fault.
 pub(crate) fn refusal_error(r: Refusal) -> AdminError {
-    let (status, field, message) = match r {
-        Refusal::SameUser => (
-            StatusCode::BAD_REQUEST,
-            "target",
-            "the delegate and the target are the same user",
-        ),
-        Refusal::GrantorIsDelegate => (
-            StatusCode::BAD_REQUEST,
+    let bad = |code: &'static str, field: &'static str, message: &'static str| {
+        AdminError::bad_request(code, message).with_field(field)
+    };
+    match r {
+        Refusal::SameUser => bad("same_user", "target", "the delegate and the target are the same user"),
+        Refusal::GrantorIsDelegate => bad(
+            "grantor_is_delegate",
             "delegate",
             "you cannot grant yourself access to another user's data; ask another operator",
         ),
-        Refusal::NoScopes => (
-            StatusCode::BAD_REQUEST,
-            "scopes",
-            "a grant needs at least one scope",
-        ),
-        Refusal::EmptyReason => (StatusCode::BAD_REQUEST, "reason", "a grant needs a reason"),
-        Refusal::DelegateIsIntegration => (
-            StatusCode::BAD_REQUEST,
+        Refusal::NoScopes => bad("no_scopes", "scopes", "a grant needs at least one scope"),
+        Refusal::EmptyReason => bad("empty_reason", "reason", "a grant needs a reason"),
+        Refusal::DelegateIsIntegration => bad(
+            "delegate_is_integration",
             "delegate",
             "an integration user cannot be a delegate",
         ),
-        Refusal::DelegateUnavailable => (
-            StatusCode::CONFLICT,
-            "delegate",
+        Refusal::DelegateUnavailable => AdminError::conflict(
+            "delegate_unavailable",
             "the delegate is disabled, erased or not a person; enable the user or pick another",
-        ),
-        Refusal::TargetUnavailable => (
-            StatusCode::CONFLICT,
-            "target",
+        )
+        .with_field("delegate"),
+        Refusal::TargetUnavailable => AdminError::conflict(
+            "target_unavailable",
             "the target is disabled, erased or not a person; enable the user or pick another",
-        ),
-    };
-    AdminError::new(status, r.code(), message).with_field(field)
+        )
+        .with_field("target"),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -415,6 +410,7 @@ async fn revoke_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     AdminPath(id): AdminPath<Uuid>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let revoked = access_grant::revoke(&state.pool, id, principal.0)
         .await

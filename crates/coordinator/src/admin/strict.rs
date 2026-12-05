@@ -99,7 +99,12 @@ fn query_error(path: &str, msg: &str) -> AdminError {
 fn body_error(path: &str, msg: &str) -> AdminError {
     match classify(msg) {
         Fault::Unknown(n) => {
-            let f = echoable(&join_path(path, &n));
+            // The path of an unknown field already ends in its name (serde_path_to_error records the key it was reading).
+            let f = if path.rsplit('.').next() == Some(n.as_str()) {
+                echoable(path)
+            } else {
+                echoable(&join_path(path, &n))
+            };
             AdminError::bad_request("unknown_field", format!("`{f}` is not a field of this request"))
                 .with_field(f)
         }
@@ -291,6 +296,10 @@ mod tests {
         assert_eq!(shape(e), (400, "unknown_field".into(), Some("aprovals".into())));
         let e = body_error("scope", "unknown field `x`, expected `a`");
         assert_eq!(shape(e).2.as_deref(), Some("scope.x"));
+        let e = body_error("scope.x", "unknown field `x`, expected `a`");
+        assert_eq!(shape(e).2.as_deref(), Some("scope.x"));
+        let e = body_error("zzz", "unknown field `zzz`, expected `a`");
+        assert_eq!(shape(e).2.as_deref(), Some("zzz"));
         let e = body_error(".", "missing field `reason`");
         assert_eq!(shape(e), (400, "missing_field".into(), Some("reason".into())));
         let e = body_error("scopes[0]", "invalid type: integer `3`, expected a string");

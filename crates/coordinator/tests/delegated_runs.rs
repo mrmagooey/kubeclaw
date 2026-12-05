@@ -233,6 +233,12 @@ async fn a_delegate_lists_both_kinds_with_kind_and_label_and_a_tool_call_withhol
     }
     let (_, named) = w.get("bob", "/v1/delegated/runs?user=alice").await;
     assert_eq!(ids(&named), sorted(&[run, call]));
+    // Both kinds are one collection; each item says whether the run has ended (`terminal`) and its instants are in the one format.
+    for item in items(&list).iter().chain(items(&named).iter()) {
+        assert_eq!(item["terminal"], json!(true), "the seeded runs are completed: {item}");
+        let t = item["created_at"].as_str().unwrap();
+        assert!(t.len() == 24 && t.ends_with('Z'), "{t}");
+    }
 
     let (status, one) = w.get("bob", &format!("/v1/delegated/runs/{call}")).await;
     assert_eq!(status, 200, "{one}");

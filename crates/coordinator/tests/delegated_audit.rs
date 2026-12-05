@@ -216,8 +216,42 @@ async fn an_api_key_is_session_required_and_bad_parameters_are_400() {
         (403, Some("session_required"))
     );
     assert_eq!(w.get("bob", URL).await.0, 200, "twin: the session");
-    for q in ["verdict=maybe", "since=yesterday", "cursor=x"] {
-        assert_eq!(w.get("bob", &format!("{URL}&{q}")).await.0, 400, "{q}");
+    // Every parameter error has its own code and names the parameter; none is the generic `bad_request`.
+    for (q, code, field) in [
+        ("verdict=maybe", "invalid_verdict", "verdict"),
+        ("since=yesterday", "invalid_since", "since"),
+        ("until=2026-13-45", "invalid_until", "until"),
+        ("cursor=x", "invalid_cursor", "cursor"),
+        ("limit=0", "invalid_limit", "limit"),
+        ("limit=501", "invalid_limit", "limit"),
+        ("limit=many", "invalid_limit", "limit"),
+        ("state=allow", "unknown_parameter", "state"),
+    ] {
+        let (status, v) = w.get("bob", &format!("{URL}&{q}")).await;
+        assert_eq!(
+            (status, v["code"].as_str(), v["field"].as_str()),
+            (400, Some(code), Some(field)),
+            "{q}: {v}"
+        );
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()), "{q}");
+    }
+    for ok in ["verdict=deny", "since=2026-01-01T00:00:00Z", "limit=500"] {
+        assert_eq!(w.get("bob", &format!("{URL}&{ok}")).await.0, 200, "{ok}");
+    }
+}
+
+#[tokio::test]
+async fn created_at_is_the_one_timestamp_format_and_the_user_is_the_one_reference() {
+    let w = world().await;
+    seed(&w).await;
+    w.grant("bob", "alice", &[Scope::AuditRead]).await;
+    let (_, body) = w.get("bob", URL).await;
+    for item in items(&body) {
+        let t = item["created_at"].as_str().unwrap();
+        assert!(t.len() == 24 && t.ends_with('Z') && &t[19..20] == ".", "{t}");
+        let mut keys: Vec<&str> = item["user"].as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["id", "integration", "username"]);
     }
 }
 

@@ -3,7 +3,7 @@
 // Delegated access, build step 1 (docs/specs/2026-12-05-v2-delegated-access.md) on the real cluster, through the real
 // `kubeclaw-admin access-grant ...` CLI and the admin listener: an operator lets one user read another user's usage, the delegate
 // sees the target in `GET /v1/delegated/users` and reads `GET /v1/delegated/usage?user=`, the target sees the grant in
-// `GET /v1/access-grants/mine`, and a revoke ends the access at the next request (404, the same body as an unknown user).
+// `GET /v1/access-grants`, and a revoke ends the access at the next request (404, the same body as an unknown user).
 //
 // What only a cluster shows: the migration (`access_grant`, `"user".integration`) and the new routes on the deployed coordinator, with
 // real sessions and a real API key (refused 403 `session_required` on the delegated routes).
@@ -207,7 +207,7 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
     );
 
     // 4. The target sees who can see them, and their own usage.
-    let (status, mine) = get(&target, "/v1/access-grants/mine")?;
+    let (status, mine) = get(&target, "/v1/access-grants")?;
     ensure!(
         status == 200
             && mine["items"][0]["delegate"]["username"] == DELEGATE
@@ -228,8 +228,8 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
         None,
     )?)?;
     ensure!(
-        listed["items"][0]["id"] == grant_id.as_str(),
-        "the active list: {listed}"
+        listed[0]["id"] == grant_id.as_str(),
+        "the active list (a JSON array of every page): {listed}"
     );
     op(&admin, &["access-grant", "revoke", &grant_id], None)?;
     let (status, after) = get(&delegate, &format!("/v1/delegated/usage?user={TARGET}"))?;
@@ -242,7 +242,7 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
         users["items"] == json!([]),
         "no targets after the revoke: {users}"
     );
-    let (_, mine) = get(&target, "/v1/access-grants/mine")?;
+    let (_, mine) = get(&target, "/v1/access-grants")?;
     ensure!(
         mine["items"][0]["active"] == false && mine["items"][0]["revoked_at"].is_string(),
         "history is kept: {mine}"
@@ -253,12 +253,18 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
         None,
     )?)?;
     ensure!(
-        listed["items"] == json!([]),
+        listed == json!([]),
         "the default list shows only grants in force: {listed}"
     );
+    // Repeating a revoke succeeds (204); an id that never existed is a 404.
+    op(&admin, &["access-grant", "revoke", &grant_id], None)?;
     ensure!(
-        op_fails(&admin, &["access-grant", "revoke", &grant_id])?.contains("not found"),
-        "a second revoke is a 404"
+        op_fails(
+            &admin,
+            &["access-grant", "revoke", "00000000-0000-0000-0000-000000000000"]
+        )?
+        .contains("no such access grant"),
+        "an unknown grant is a 404"
     );
 
     // 6. An integration user can never be a delegate.
@@ -542,7 +548,7 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
         ],
         None,
     )?;
-    let list_path = format!("/v1/delegated/approvals?state=pending&user={OWNER}");
+    let list_path = format!("/v1/delegated/approvals?status=pending&user={OWNER}");
     let item = |token: &str| -> Result<Value> {
         let (status, list) = call(reqwest::Method::GET, token, &list_path, None)?;
         ensure!(status == 200, "the delegated list: HTTP {status} {list}");

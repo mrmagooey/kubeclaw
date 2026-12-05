@@ -1429,3 +1429,216 @@ async fn grantor_qualifies_follows_the_creators_current_rights_and_filters_but_n
         ["alice"]
     );
 }
+
+// ------------------------------------------------------------------------------------------------ conventions: paging, codes
+
+/// The ids of one list response.
+fn page_ids(v: &Value) -> Vec<String> {
+    v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+impl W {
+    /// Walks `path` (a path with a query, or without) with `limit` rows per page; the page sizes and every id in order.
+    async fn walk(&self, token: &str, path: &str, limit: usize) -> (Vec<usize>, Vec<String>) {
+        let sep = if path.contains('?') { '&' } else { '?' };
+        let (mut sizes, mut ids, mut cursor) = (Vec::new(), Vec::new(), None::<String>);
+        loop {
+            let url = match &cursor {
+                Some(c) => format!("{path}{sep}limit={limit}&cursor={c}"),
+                None => format!("{path}{sep}limit={limit}"),
+            };
+            let (s, v) = self.get(&url, token).await;
+            assert_eq!(s, 200, "{url}: {v}");
+            sizes.push(page_ids(&v).len());
+            ids.extend(page_ids(&v));
+            match v["next_cursor"].as_str() {
+                Some(c) => cursor = Some(c.to_string()),
+                None => return (sizes, ids),
+            }
+            assert!(sizes.len() < 50, "the walk does not end");
+        }
+    }
+}
+
+/// Seven grants over alice, bob, carol and bot, created in this order (newest last); the first two are then revoked.
+async fn seven_grants(w: &W) -> Vec<String> {
+    let pairs = [
+        ("alice", "bob"),
+        ("alice", "carol"),
+        ("bob", "alice"),
+        ("bob", "carol"),
+        ("carol", "alice"),
+        ("carol", "bob"),
+        ("bot", "alice"),
+    ];
+    let mut ids = Vec::new();
+    for (d, t) in pairs {
+        ids.push(w.grant(d, t, &["usage_read"]).await["id"].as_str().unwrap().to_string());
+    }
+    ids
+}
+
+#[tokio::test]
+async fn the_operator_list_pages_by_keyset_and_every_filter_holds_across_pages() {
+    let w = world(None).await;
+    let created = seven_grants(&w).await;
+    for id in &created[..2] {
+        let path = format!("/admin/access-grants/{id}");
+        assert_eq!(w.call(Method::DELETE, &path, &w.root, None).await.0, 204);
+    }
+    let newest_first: Vec<String> = created.iter().rev().cloned().collect();
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants", 3).await;
+    assert_eq!((sizes, ids), (vec![3, 3, 1], newest_first.clone()), "three pages, newest first, every row once");
+    // The last page has no cursor; a page that exactly fits does not promise another.
+    let (_, v) = w.get("/admin/access-grants?limit=7", &w.root).await;
+    assert!(v["next_cursor"].is_null() && page_ids(&v).len() == 7, "{v}");
+    // Filters are applied before the page is cut, so every page but the last is full and no row is skipped.
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants?active=true", 2).await;
+    assert_eq!(sizes, vec![2, 2, 1]);
+    assert_eq!(ids, newest_first[..5].to_vec());
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants?active=false", 1).await;
+    assert_eq!((sizes, ids), (vec![1, 1], newest_first[5..].to_vec()));
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants?delegate=bob", 1).await;
+    assert_eq!((sizes, ids.len()), (vec![1, 1], 2));
+    let (_, ids) = w.walk(&w.root, "/admin/access-grants?target=alice&active=true", 2).await;
+    assert_eq!(ids.len(), 3, "bob, carol and bot onto alice");
+    // Unknown usernames in a filter are 404 naming the field, on any page.
+    let (s, v) = w.get("/admin/access-grants?target=nobody&limit=1", &w.root).await;
+    assert_eq!((s, code(&v), v["field"].as_str()), (404, "not_found", Some("target")));
+}
+
+#[tokio::test]
+async fn there_is_no_silent_cap_a_list_of_more_than_500_rows_is_walked_to_its_end() {
+    let w = world(None).await;
+    let (alice, bob) = (w.uid("alice").await, w.uid("bob").await);
+    sqlx::query(
+        "INSERT INTO access_grant (delegate_id, target_id, scopes, granted_by, reason, created_at, revoked_at, revoked_by) \
+         SELECT $1, $2, '{usage_read}', $3, 'churn', now() - make_interval(secs => i), now(), $3 FROM generate_series(1, 520) AS i",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(w.uid("root").await)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants", 500).await;
+    assert_eq!((sizes, ids.len()), (vec![500, 20], 520));
+    let bob_token = w.login("bob").await;
+    let (sizes, ids) = w.walk(&bob_token, "/v1/access-grants", 500).await;
+    assert_eq!((sizes, ids.len()), (vec![500, 20], 520), "the target's own list is not capped either");
+    let (s, v) = w.get("/admin/access-grants?limit=501", &w.root).await;
+    assert_eq!((s, code(&v), v["field"].as_str()), (400, "invalid_limit", Some("limit")));
+}
+
+#[tokio::test]
+async fn the_target_and_delegate_lists_page_by_keyset_too() {
+    let w = world(None).await;
+    seven_grants(&w).await;
+    let alice = w.login("alice").await;
+    let (sizes, ids) = w.walk(&alice, "/v1/access-grants", 2).await;
+    assert_eq!((sizes, ids.len()), (vec![2, 1], 3), "bob, carol and bot onto alice");
+    let (sizes, _) = w.walk(&w.login("carol").await, "/v1/access-grants", 1).await;
+    assert_eq!(sizes, vec![1, 1], "alice and bob onto carol");
+    // A delegate's targets, by username.
+    let (s, v) = w.get("/v1/delegated/users?limit=1", &w.login("alice").await).await;
+    assert_eq!(s, 200);
+    assert_eq!(v["items"][0]["user"]["username"], "bob");
+    let cursor = v["next_cursor"].as_str().unwrap().to_string();
+    let (_, v) = w.get(&format!("/v1/delegated/users?limit=1&cursor={cursor}"), &w.login("alice").await).await;
+    assert_eq!((v["items"][0]["user"]["username"].clone(), v["next_cursor"].clone()), (json!("carol"), Value::Null));
+}
+
+#[tokio::test]
+async fn the_grantor_qualifies_filter_gives_full_pages_across_pages() {
+    let w = world(None).await;
+    let op = w.operator("op", &[("read", "admin:usage")]).await;
+    // Created in this order: the operator's grants and the superuser's alternate, so a page of the filtered list must skip rows.
+    let pairs = [
+        ("alice", "bob", true),
+        ("alice", "carol", false),
+        ("bob", "alice", true),
+        ("bob", "carol", false),
+        ("carol", "alice", true),
+        ("carol", "bob", false),
+        ("bot", "alice", true),
+    ];
+    for (d, t, by_op) in pairs {
+        let token = if by_op { &op } else { &w.root };
+        assert_eq!(w.grant_as(token, d, t, &["usage_read"]).await.0, 201);
+    }
+    let op_id = w.uid("op").await.to_string();
+    sqlx::query("DELETE FROM role_binding WHERE subject_id = $1")
+        .bind(&op_id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants?grantor_qualifies=false", 3).await;
+    assert_eq!((sizes, ids.len()), (vec![3, 1], 4), "the operator's four grants, pages full although superuser rows lie between");
+    let (sizes, ids) = w.walk(&w.root, "/admin/access-grants?grantor_qualifies=true", 2).await;
+    assert_eq!((sizes, ids.len()), (vec![2, 1], 3));
+    let (_, all) = w.walk(&w.root, "/admin/access-grants", 7).await;
+    assert_eq!(all.len(), 7);
+    let (sizes, _) = w.walk(&w.root, "/admin/access-grants?grantor_qualifies=false&active=true", 1).await;
+    assert_eq!(sizes, vec![1, 1, 1, 1], "combined filters page too");
+    let (_, v) = w.get("/admin/access-grants?grantor_qualifies=false&limit=4", &w.root).await;
+    assert!(v["next_cursor"].is_null(), "a page that holds the last match does not promise another: {v}");
+}
+
+#[tokio::test]
+async fn every_refusal_has_its_own_code_one_status_a_field_and_a_message_that_says_what_to_change() {
+    let w = world(None).await;
+    w.call(Method::PUT, "/admin/users/bot/integration", &w.root, Some(json!({"integration": true}))).await;
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'carol'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let cases = [
+        ("alice", "alice", "same_user", 400, "target"),
+        ("root", "bob", "grantor_is_delegate", 400, "delegate"),
+        ("bot", "bob", "delegate_is_integration", 400, "delegate"),
+        ("carol", "bob", "delegate_unavailable", 409, "delegate"),
+        ("alice", "carol", "target_unavailable", 409, "target"),
+    ];
+    for (delegate, target, want, status, field) in cases {
+        let (s, v) = w.grant_as(&w.root, delegate, target, &["usage_read"]).await;
+        assert_eq!((s, code(&v), v["field"].as_str()), (status, want, Some(field)), "{v}");
+        let message = v["message"].as_str().unwrap();
+        assert!(message.len() > 20 && !message.contains("was refused") && !message.contains(want), "{message}");
+    }
+    let (s, v) = w.grant_as(&w.root, "alice", "bob", &["usage_read"]).await;
+    assert_eq!(s, 201, "the twin without the fault is created: {v}");
+    let (s, v) = w.grant_as(&w.root, "alice", "bob", &["activity"]).await;
+    assert_eq!((s, code(&v)), (409, "grant_exists"));
+    let body = json!({"delegate": "alice", "target": "bob", "scopes": ["usage_read"], "reason": "r", "expires_at": "tomorrow"});
+    let (s, v) = w.call(Method::POST, "/admin/access-grants", &w.root, Some(body)).await;
+    assert_eq!((s, code(&v), v["field"].as_str()), (400, "invalid_body", Some("expires_at")));
+    let (s, v) = w.call(Method::POST, "/admin/access-grants", &w.root, Some(json!({"delegate": "a"}))).await;
+    assert_eq!((s, code(&v)), (400, "missing_field"));
+}
+
+#[tokio::test]
+async fn create_answers_201_with_the_full_operator_object_and_one_user_reference_shape() {
+    let w = world(None).await;
+    let g = w.grant("alice", "bob", &["usage_read"]).await;
+    let mut keys: Vec<&str> = g.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["active", "created_at", "delegate", "expires_at", "granted_by", "grantor_qualifies", "id", "reason", "revoked_at", "scopes", "target"]
+    );
+    for who in ["delegate", "target", "granted_by"] {
+        let mut k: Vec<&str> = g[who].as_object().unwrap().keys().map(String::as_str).collect();
+        k.sort_unstable();
+        assert_eq!(k, ["id", "integration", "username"], "{who}");
+    }
+    assert_eq!(g["grantor_qualifies"], true);
+    assert!(g["created_at"].as_str().unwrap().ends_with('Z') && g["created_at"].as_str().unwrap().len() == 24);
+    // The listing shows the same object.
+    let (_, v) = w.get("/admin/access-grants", &w.root).await;
+    assert_eq!(v["items"][0], g);
+}

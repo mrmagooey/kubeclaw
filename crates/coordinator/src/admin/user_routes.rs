@@ -514,7 +514,7 @@ pub async fn set_integration_route(
     Path(username): Path<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<IntegrationRequest>,
-) -> Result<Json<UserSummary>, AdminError> {
+) -> Result<Json<serde_json::Value>, AdminError> {
     let user = load_user(&state, &username).await?;
     let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;
     integration_guard(&state, principal, id, &username, body.integration).await?;
@@ -526,7 +526,10 @@ pub async fn set_integration_route(
         // Erased since the lookup, or erased: nothing was written.
         return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
     }
-    Ok(Json(load_user(&state, &username).await?))
+    // The user resource, its instants in the one timestamp format (the other user routes follow in a later cycle).
+    let mut v = serde_json::to_value(load_user(&state, &username).await?).map_err(|_| AdminError::internal())?;
+    super::timefmt::canonicalize(&mut v);
+    Ok(Json(v))
 }
 
 /// F7: the actor must dominate the user's reach, and clearing the flag of a user with in-force grants as delegate needs

@@ -28,7 +28,7 @@ approve. "Own data only" is enforced in handlers and store queries, not in the p
 | D11 | **Integration users**: `"user".integration BOOLEAN NOT NULL DEFAULT false`, set by an operator (`admin admin:users`). Effects: the label on delegated objects and in the UI, and an integration user can never be a delegate (grant creation refuses; an existing grant goes inactive when the flag is set). It does not restrict who can be a target. |
 | D12 | Expiry is optional. `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` (unset by default: no maximum). When set, a grant without expiry gets now + max, and a longer one is refused (`400 expiry_too_long`). |
 | D13 | One active grant per (delegate, target) (partial unique index). Changing scopes is revoke plus create; rows are kept as history. Each request reads the grant afresh; SSE streams re-check before each event and at each keepalive. `principal_erase` deletes grants on both sides. |
-| D14 | **Who can see me**: `GET /v1/access-grants/mine` (session or API key of the user) lists the grants in which the caller is the target, active and past: delegate username, scopes, reason, granted at, expires, revoked at, active flag. No consent step and no notification. |
+| D14 | **Who can see me**: `GET /v1/access-grants` (session or API key of the user) lists the grants in which the caller is the target, active and past: delegate username, scopes, reason, created at, expires, revoked at, active flag. No consent step and no notification. |
 | D15 | **Own usage**: `GET /v1/usage` returns the caller's own rollup (by model and day) in the same shape as `/v1/delegated/usage?user=`. No per-call ledger on either. |
 | D16 | No chains: a grant covers the target's own data, never what the target can see through grants. Mutual pairs are allowed. |
 
@@ -36,28 +36,28 @@ approve. "Own data only" is enforced in handlers and store queries, not in the p
 
 Operator (admin listener):
 
-- `GET /admin/access-grants?delegate=&target=&active=` (`read admin:access_grants`)
-- `POST /admin/access-grants` `{delegate, target, scopes, reason, expires_at?}` (D7, D8, D12) -> 201 grant; `409 grant_exists`
-- `DELETE /admin/access-grants/:id` (`admin admin:access_grants`) -> revokes
+- `GET /admin/access-grants?delegate=&target=&active=&grantor_qualifies=&limit=&cursor=` (`read admin:access_grants`; `{items, next_cursor}`, keyset paging)
+- `POST /admin/access-grants` `{delegate, target, scopes, reason, expires_at?}` (D7, D8, D12) -> 201 grant; each refusal has its own code (`409 grant_exists`, `same_user`, `scope_not_held`, ...)
+- `DELETE /admin/access-grants/:id` (`admin admin:access_grants`) -> revokes; `204`, also when already revoked
 - `PUT /admin/users/:username/integration` `{integration: bool}` (`admin admin:users`)
 - CLI: `kubeclaw-admin access-grant create|list|revoke`, `kubeclaw-admin user set-integration`
 
 User:
 
-- `GET /v1/access-grants/mine` (D14), `GET /v1/usage` (D15)
-- `GET /v1/delegated/users` -> the targets the caller holds an active grant on, with scopes and expiry
-- `GET /v1/delegated/usage?user=` (`usage_read`)
-- `GET /v1/delegated/approvals?user=&state=`, `GET /v1/delegated/approvals/:id`, `GET /v1/delegated/approvals/events` (`approvals_read`); each object has `can_decide`, and `arguments` + `arguments_sha256` only when `can_decide`
+- `GET /v1/access-grants` (D14), `GET /v1/usage?from_date=&to_date=` (D15; a report: `by_model`, `by_day`)
+- `GET /v1/delegated/users[?limit=&cursor=]` -> the targets the caller holds an active grant on, with scopes and expiry
+- `GET /v1/delegated/usage?user=&from_date=&to_date=` (`usage_read`)
+- `GET /v1/delegated/approvals?user=&status=&limit=&cursor=`, `GET /v1/delegated/approvals/:id`, `GET /v1/delegated/approvals/events` (`approvals_read`); each object has `can_decide`, and `arguments` + `arguments_sha256` only when `can_decide`
 - `POST /v1/delegated/approvals/:id/decision` (`approvals_decide`, D9)
-- `GET /v1/delegated/activity` (list) and `GET /v1/delegated/activity/events` (`activity`, status level)
-- `GET /v1/delegated/runs?user=`, `GET /v1/delegated/runs/:id` (`runs_read`; agent runs and direct tool calls, `kind` field)
+- `GET /v1/delegated/activity/turns` (list; mirrors the owner's `/v1/activity/turns`) and `GET /v1/delegated/activity/events` (`activity`, status level)
+- `GET /v1/delegated/runs?user=&limit=&cursor=`, `GET /v1/delegated/runs/:id` (`runs_read`; agent runs and direct tool calls in ONE collection, each with `kind` and `terminal`)
 - `GET /v1/delegated/audit?user=&verdict=&resource=&since=&until=&limit=&cursor=` (`audit_read`; the operator audit route's paging: `cursor` is a keyset on the row id, so there is no `before`)
 
 `user=` is a username; omitted on list routes it means all visible targets for that scope.
 
 ## 4. Build order
 
-1. `access_grant`, the integration flag, the helper, operator routes and CLI, `mine`, `delegated/users`, usage (own and delegated).
+1. `access_grant`, the integration flag, the helper, operator routes and CLI, `GET /v1/access-grants`, `delegated/users`, usage (own and delegated).
 2. Delegated reads: approvals (list, get, events), activity, runs.
 3. Deciding (D9, D10).
 4. Audit history.
