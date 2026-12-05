@@ -1002,3 +1002,37 @@ async fn set_result_preview_if_empty_never_overwrites() {
         .unwrap();
     assert_eq!(p, "first");
 }
+
+#[tokio::test]
+async fn api_runs_for_a_set_of_principals_cover_both_kinds_on_the_api_channel_only() {
+    let w = world().await;
+    let carol = insert_user(&w.pool, "carol", None, "active").await;
+    let run = api_run(&w, w.alice, "general").await;
+    let call = api_run(&w, w.bob, agent_run::TOOL_CALL_PROFILE).await;
+    let other = api_run(&w, carol, "general").await;
+    let chat = run_on(&w, "chat", w.alice, "general", StartedBy::Model).await;
+
+    let rows = agent_run::list_api_runs_for(&w.pool, &[w.alice, w.bob], None, 50).await.unwrap();
+    let mut ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
+    ids.sort();
+    let mut want = vec![run, call];
+    want.sort();
+    assert_eq!(ids, want, "both kinds, not carol's, not a chat run");
+    assert!(rows.windows(2).all(|p| (p[0].created_at, p[0].id) > (p[1].created_at, p[1].id)));
+    let page = agent_run::list_api_runs_for(&w.pool, &[w.alice, w.bob], rows.first().map(|r| (r.created_at, r.id)), 50)
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert!(agent_run::list_api_runs_for(&w.pool, &[], None, 50).await.unwrap().is_empty());
+
+    for id in [run, call] {
+        assert!(agent_run::get_api_run_for(&w.pool, id, &[w.alice, w.bob]).await.unwrap().is_some());
+    }
+    assert!(agent_run::get_api_run_for(&w.pool, run, &[w.bob]).await.unwrap().is_none());
+    assert!(agent_run::get_api_run_for(&w.pool, other, &[w.alice, w.bob]).await.unwrap().is_none());
+    assert!(agent_run::get_api_run_for(&w.pool, chat, &[w.alice]).await.unwrap().is_none(), "not on the api channel");
+    let deadlines = agent_run::api_deadlines_for(&w.pool, &[w.alice, w.bob], &[run, call, other]).await.unwrap();
+    let mut got: Vec<Uuid> = deadlines.iter().map(|(i, _)| *i).collect();
+    got.sort();
+    assert_eq!(got, want);
+}

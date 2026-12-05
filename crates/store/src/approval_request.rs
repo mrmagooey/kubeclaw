@@ -217,6 +217,32 @@ pub async fn list_page(
     .await?)
 }
 
+/// [`list_page`] over a SET of principals (`principal = ANY`): the delegated reads' one query for every visible target. An empty set
+/// matches nothing.
+pub async fn list_page_for(
+    pool: &PgPool,
+    principals: &[Uuid],
+    state: Option<&str>,
+    after: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> anyhow::Result<Vec<ApprovalRow>> {
+    let (after_ts, after_id) = after.unzip();
+    Ok(sqlx::query_as(&format!(
+        r#"SELECT {COLUMNS} FROM approval_request a LEFT JOIN "user" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id
+            WHERE a.principal = ANY($1)
+              AND ($2::text IS NULL OR a.state = $2)
+              AND ($3::timestamptz IS NULL OR (a.created_at, a.id) < ($3, $4))
+            ORDER BY a.created_at DESC, a.id DESC LIMIT $5"#
+    ))
+    .bind(principals)
+    .bind(state)
+    .bind(after_ts)
+    .bind(after_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
 /// Startup sweep: sets every `pending` row that is NOT `parked` to `cancelled` / `coordinator_restart`, returning how many. A parked row
 /// (P9) is durable: its run is `waiting` in the database and the decision does not need the registry of the previous process.
 ///
@@ -641,6 +667,14 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
 pub async fn list_parked_pending(pool: &PgPool, principal: Uuid) -> anyhow::Result<Vec<ParkedApproval>> {
     Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND a.principal = $1 ORDER BY a.created_at DESC, a.id DESC"))
         .bind(principal)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// [`list_parked_pending`] over a SET of principals. `canonical_args` is NULL: a delegated read never carries arguments.
+pub async fn list_parked_pending_for(pool: &PgPool, principals: &[Uuid]) -> anyhow::Result<Vec<ParkedApproval>> {
+    Ok(sqlx::query_as(&format!("{PARKED_SELECT} AND a.principal = ANY($1) ORDER BY a.created_at DESC, a.id DESC"))
+        .bind(principals)
         .fetch_all(pool)
         .await?)
 }

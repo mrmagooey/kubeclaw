@@ -303,3 +303,27 @@ async fn the_rationale_is_stored_read_back_and_audited() {
             .unwrap();
     assert_eq!(got.as_deref(), Some("the invoice needs sending"));
 }
+
+#[tokio::test]
+async fn list_page_for_takes_a_set_of_principals() {
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    let (alice, bob, carol) = (user(&pool, "alice").await, user(&pool, "bob").await, user(&pool, "carol").await);
+    let mut ids = Vec::new();
+    for (i, p) in [alice, bob, carol, alice].into_iter().enumerate() {
+        let a = new_approval(p, &format!("t{i}"));
+        ar::insert(&pool, &a).await.unwrap();
+        ids.push((p, a.id));
+    }
+    assert!(ar::resolve_row(&pool, ids[1].1, "denied", "channel").await.unwrap());
+    let both = ar::list_page_for(&pool, &[alice, bob], None, None, 100).await.unwrap();
+    assert_eq!(both.len(), 3);
+    assert!(both.iter().all(|r| r.principal != carol));
+    let keys: Vec<_> = both.iter().map(|r| (r.created_at, r.id)).collect();
+    assert!(keys.windows(2).all(|w| w[0] > w[1]), "newest first");
+    let denied = ar::list_page_for(&pool, &[alice, bob], Some("denied"), None, 100).await.unwrap();
+    assert_eq!(denied.iter().map(|r| r.id).collect::<Vec<_>>(), vec![ids[1].1]);
+    let page = ar::list_page_for(&pool, &[alice, bob], None, Some(keys[0]), 100).await.unwrap();
+    assert_eq!(page.len(), 2, "strictly older than the cursor");
+    assert!(ar::list_page_for(&pool, &[], None, None, 100).await.unwrap().is_empty());
+    assert!(ar::list_parked_pending_for(&pool, &[alice, bob]).await.unwrap().is_empty(), "no parked rows here");
+}
