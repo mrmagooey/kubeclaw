@@ -100,17 +100,29 @@ impl D {
         self.parked_with(
             "mail__send",
             json!({"kind": "capability", "capability": "mail"}),
+            Some(&["capability:mail/send"]),
         )
         .await
     }
 
-    /// A parked approval of alice for `tool` with the stored `source` (a registry tool, an agent start, ...).
-    async fn parked_with(&self, tool: &str, source: Value) -> (Uuid, Uuid) {
+    /// A parked approval of alice for `tool` with the stored `source` (a registry tool, an agent start, ...) and the resources the gate
+    /// recorded for it (`None`: an old row without the record).
+    async fn parked_with(
+        &self,
+        tool: &str,
+        source: Value,
+        required: Option<&[&str]>,
+    ) -> (Uuid, Uuid) {
         let (run, id) = dh::park_run_rows(&self.w.pool, "alice", MARKER).await;
-        sqlx::query("UPDATE approval_request SET source = $2, tool = $3 WHERE id = $1")
+        let required: Option<Vec<String>> =
+            required.map(|r| r.iter().map(|s| s.to_string()).collect());
+        sqlx::query(
+            "UPDATE approval_request SET source = $2, tool = $3, required_resources = $4 WHERE id = $1",
+        )
             .bind(id)
             .bind(source)
             .bind(tool)
+            .bind(required)
             .execute(&self.w.pool)
             .await
             .unwrap();
@@ -183,6 +195,13 @@ async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approv
     let (run, id, sha) = start(&d.w, "c1").await;
     let bob = dh::uid(&d.w.pool, "bob").await;
     let alice = d.w.alice.0;
+    // O3: the real gate recorded what the call needed, on the row.
+    assert_eq!(
+        kubeclaw_store::approval_request::required_resources(&d.w.pool, id)
+            .await
+            .unwrap(),
+        Some(vec!["capability:mail/send".to_string()])
+    );
 
     let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
     let item = &items(&list)[0];
@@ -805,7 +824,11 @@ async fn a_registry_tool_approval_is_decided_with_the_tool_resource_grant() {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
     let (_run, id) = d
-        .parked_with("kubeclaw/web_fetch", json!({"kind": "registry"}))
+        .parked_with(
+            "kubeclaw/web_fetch",
+            json!({"kind": "registry"}),
+            Some(&["tool:kubeclaw/web_fetch"]),
+        )
         .await;
     let sha = "ef".repeat(32);
     let path = format!("/v1/delegated/approvals/{id}");
@@ -833,7 +856,13 @@ async fn an_agent_start_needs_the_tool_and_the_profile_grant() {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
     let source = json!({"kind": "agent", "profile": "researcher"});
-    let (_run, id) = d.parked_with("kubeclaw/run_agent", source).await;
+    let (_run, id) = d
+        .parked_with(
+            "kubeclaw/run_agent",
+            source,
+            Some(&["tool:kubeclaw/run_agent", "agent:researcher"]),
+        )
+        .await;
     let sha = "ef".repeat(32);
     let path = format!("/v1/delegated/approvals/{id}");
     d.tool_grant("bob", "tool:kubeclaw/run_agent").await;
@@ -858,6 +887,7 @@ async fn an_agent_start_needs_the_tool_and_the_profile_grant() {
         .parked_with(
             "kubeclaw/start_agent",
             json!({"kind": "agent", "profile": "researcher"}),
+            Some(&["tool:kubeclaw/start_agent", "agent:researcher"]),
         )
         .await;
     assert_eq!(
@@ -865,10 +895,10 @@ async fn an_agent_start_needs_the_tool_and_the_profile_grant() {
         403,
         "tool:kubeclaw/start_agent is not granted"
     );
-    // An agent start whose profile is not stored fails closed, whatever is granted.
+    // An approval that records no resources (an old row) is not decidable by a delegate, whatever is granted.
     d.tool_grant("bob", "tool:*").await;
     let (_run, id3) = d
-        .parked_with("kubeclaw/run_agent", json!({"kind": "agent"}))
+        .parked_with("kubeclaw/run_agent", json!({"kind": "agent"}), None)
         .await;
     assert_eq!(d.decide(&d.bob, id3, "approve", &sha).await.0, 403);
 }
@@ -1191,4 +1221,92 @@ async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
         "{body}"
     );
     assert_eq!(stored(&d, id).await.0, "cancelled");
+}
+
+// ---- O3: every grant the call needed ----
+
+/// A parked approval of alice whose call needed `required`, and bob holding the decide scope.
+async fn needing(required: &[&str]) -> (D, Uuid, String) {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (_run, id) = d
+        .parked_with(
+            "mail__send",
+            json!({"kind": "capability", "capability": "mail"}),
+            Some(required),
+        )
+        .await;
+    (d, id, "ef".repeat(32))
+}
+
+/// The approval stays read-only and undecidable until bob holds each of `grants` in turn; the last one makes it decidable.
+async fn needs_each(required: &[&str], grants: &[&str]) {
+    let (d, id, sha) = needing(required).await;
+    let path = format!("/v1/delegated/approvals/{id}");
+    for (i, g) in grants.iter().enumerate() {
+        let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (403, Some("tool_grant_required")),
+            "before {g}: {body}"
+        );
+        assert_read_only(&d.get(&d.bob, &path).await.1, &sha);
+        d.tool_grant("bob", g).await;
+        if i + 1 < grants.len() {
+            assert_read_only(&d.get(&d.bob, &path).await.1, &sha);
+        }
+    }
+    let (_, one) = d.get(&d.bob, &path).await;
+    assert_eq!(
+        (one["can_decide"].clone(), one["arguments"].clone()),
+        (json!(true), json!({"to": MARKER}))
+    );
+    assert_eq!(d.decide(&d.bob, id, "approve", &sha).await.0, 200);
+}
+
+#[tokio::test]
+async fn an_approval_that_needed_a_credential_is_decided_only_with_the_credential_grant() {
+    needs_each(
+        &["capability:mail/send", "credential:smtp"],
+        &["capability:mail", "credential:smtp"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_approval_that_needed_a_volume_class_is_decided_only_with_the_volume_grant() {
+    needs_each(
+        &["tool:kubeclaw/web_fetch", "volume:scratch"],
+        &["tool:kubeclaw/web_fetch", "volume:scratch"],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn an_approval_with_no_record_is_not_decidable_by_a_delegate_but_by_its_owner() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    for g in ["tool:*", "capability:*", "credential:*", "volume:*", "agent:*", "sandbox:*"] {
+        d.tool_grant("bob", g).await;
+    }
+    let (_run, id) = d
+        .parked_with(
+            "mail__send",
+            json!({"kind": "capability", "capability": "mail"}),
+            None,
+        )
+        .await;
+    let sha = "ef".repeat(32);
+    assert_read_only(
+        &d.get(&d.bob, &format!("/v1/delegated/approvals/{id}")).await.1,
+        &sha,
+    );
+    let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required"))
+    );
+    assert_eq!(stored(&d, id).await.0, "pending");
+    assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
+    assert_eq!(stored(&d, id).await.0, "approved");
 }

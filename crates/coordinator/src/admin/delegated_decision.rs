@@ -32,7 +32,7 @@ use super::approval_api::{
     decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
     DecisionBody,
 };
-use super::delegated_approvals::{canonical_arguments, delegated_json};
+use super::delegated_approvals::{delegated_json, required_resources};
 use super::{AdminError, AdminJson, AdminState};
 use crate::delegation::{self, Access, Delegate, Subject};
 use crate::turn::approval::{ApprovalState, ApprovalView, DelegateRef, Surface};
@@ -134,16 +134,14 @@ async fn authorize(
     loaded: &Loaded,
 ) -> Result<access_grant::GrantRow, AdminError> {
     let view = &loaded.view;
-    let canonical = if loaded.decidable {
-        canonical_arguments(state, view).await
+    let required = if loaded.decidable {
+        required_resources(state, view.id).await
     } else {
         None
     };
     let subject = Subject {
         owner: view.principal.0,
-        tool: &view.tool,
-        source: &view.source,
-        canonical_args: canonical.as_deref(),
+        required: required.as_deref(),
     };
     let access = if loaded.decidable {
         delegation::decide_access(&state.pool, who, &subject).await

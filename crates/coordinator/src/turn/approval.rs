@@ -743,6 +743,8 @@ struct Entry {
     deadline: Instant,
     view: ApprovalView,
     canonical_args: String,
+    /// O3: the `invoke` resources the call needs; `None` records nothing (not decidable by a delegate). Never serialized.
+    required: Option<Vec<String>>,
     published: bool,
     tx: Option<oneshot::Sender<DecisionMsg>>,
 }
@@ -848,8 +850,21 @@ impl ApprovalRegistry {
         &self,
         key: &SlotKey,
         owner: Owner,
+        view: ApprovalView,
+        canonical_args: String,
+        timeout: Duration,
+    ) -> Result<Registered<'_>, Collision> {
+        self.register_with(key, owner, view, canonical_args, None, timeout)
+    }
+
+    /// [`Self::register`] with the call's required resources (O3).
+    pub fn register_with(
+        &self,
+        key: &SlotKey,
+        owner: Owner,
         mut view: ApprovalView,
         canonical_args: String,
+        required: Option<Vec<String>>,
         timeout: Duration,
     ) -> Result<Registered<'_>, Collision> {
         let mut inner = self.lock();
@@ -874,6 +889,7 @@ impl ApprovalRegistry {
                 deadline,
                 view,
                 canonical_args,
+                required,
                 published: false,
                 tx: Some(tx),
             },
@@ -1011,6 +1027,12 @@ impl ApprovalRegistry {
     pub fn get(&self, id: Uuid) -> Option<(ApprovalView, String)> {
         let inner = self.lock();
         inner.entry(id).filter(|e| e.visible()).map(|e| (e.view.clone(), e.canonical_args.clone()))
+    }
+
+    /// A published, unexpired entry's recorded required resources (O3); `None` for no such entry and for one that records none.
+    pub fn required_of(&self, id: Uuid) -> Option<Vec<String>> {
+        let inner = self.lock();
+        inner.entry(id).filter(|e| e.visible()).and_then(|e| e.required.clone())
     }
 
     /// `principal`'s published, unexpired entries, newest first.

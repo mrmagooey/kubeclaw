@@ -121,6 +121,18 @@ pub(crate) async fn canonical_arguments(state: &AdminState, view: &ApprovalView)
         .flatten()
 }
 
+/// The `invoke` resources the gate recorded for approval `id` (O3): the registry entry's, else the stored row's. `None` when none were
+/// recorded or the lookup failed (not decidable by a delegate: fail closed).
+pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<Vec<String>> {
+    if let Some(r) = state.turns.approvals().required_of(id) {
+        return Some(r);
+    }
+    approval_request::required_resources(&state.pool, id)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The object a delegate is served for `view` (D6, D9, D10): [`delegated_json`], plus `can_decide: true`, `arguments` and
 /// `arguments_sha256` when `delegation::decidable_with` allows it. `grant` is the caller's active grant on the view's owner, as the
 /// caller looked it up (once per request for lists, afresh for a stream event). Every failure on the way (a lookup, the audit row) serves
@@ -139,11 +151,10 @@ pub(crate) async fn project(
     let Some(canonical) = canonical_arguments(state, view).await else {
         return v;
     };
+    let required = required_resources(state, view.id).await;
     let subject = Subject {
         owner: view.principal.0,
-        tool: &view.tool,
-        source: &view.source,
-        canonical_args: Some(&canonical),
+        required: required.as_deref(),
     };
     let grant = match delegation::decidable_with(who, grant.cloned(), true, &subject).await {
         Ok(Some(g)) => g,

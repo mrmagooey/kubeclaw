@@ -7,12 +7,12 @@
 //! - [`require_session`]: the guard every `/v1/delegated/*` handler starts with (D5): a login session, never an API key.
 //! - [`user_label`] and [`Target::view`]: the `{id, username, integration}` label every delegated object carries (D4).
 //! - [`operator_right`]: the install-wide operator right each scope needs at grant creation (D7).
-//! - [`decide_access`], [`decide_access_with`] and [`decidable_with`] (D9): may this delegate decide this approval? The one rule behind `can_decide`, the arguments
-//!   a delegate is shown and the decision route: an active `approvals_decide` grant on the approval's stored owner, AND the delegate's
-//!   own effective grants (user and groups, no channel ceiling) allow `invoke` on EVERY resource [`tool_resources`] names (its tool
-//!   resource, and for an agent start also the profile's `agent:<profile>`), through the policy crate's own matcher. Not the
-//!   `credential:` / `volume:` grants of the current manifest, which the approval does not store; the owner's dispatch still checks
-//!   those (docs/reviews/2026-12-06-rbac-review-triage.md F6). [`Delegate`] holds the caller's effective grants for one request or batch, read at most once.
+//! - [`decide_access`], [`decide_access_with`] and [`decidable_with`] (D9, O3): may this delegate decide this approval? The one rule behind
+//!   `can_decide`, the arguments a delegate is shown and the decision route: an active `approvals_decide` grant on the approval's
+//!   stored owner, AND the delegate's own effective grants (user and groups, no channel ceiling) allow `invoke` on EVERY resource the
+//!   gate recorded on the approval (`approval_request.required_resources`: tool or capability tool, agent profile, sandbox, every
+//!   credential, every volume class), through the policy crate's own matcher. An approval without the record is not decidable
+//!   (fail closed). [`Delegate`] holds the caller's effective grants for one request or batch, read at most once.
 //!   The tool-grant half is a policy lookup and is not atomic with the decision's write on either path (a grant change in between is
 //!   not seen); the grant half is re-checked inside the parked write's UPDATE and, on the foreground path, immediately before the
 //!   in-memory hand-off (see `admin::delegated_decision`).
@@ -214,49 +214,12 @@ pub(crate) fn require_session(authed: &Authed) -> Result<PrincipalId, AdminError
     check_session(authed.principal, &authed.credential)
 }
 
-/// The resources the owner's turn asked `authorize()` for when it gated this call (`invoke <resource>`), rebuilt from what the approval
-/// stores; a delegate needs ALL of them. A registry tool or a built-in is `tool:<qualified name>`; an agent start (`kubeclaw/run_agent`,
-/// `start_agent`) is that AND `agent:<profile>` (`turn/tools.rs` authorizes both); a capability tool is `capability:<c>/<raw tool>` (or
-/// `capability:<c>` for a name outside the safe set, as `capability_tool_resource` decides); `kubeclaw/sandbox_exec` has no `tool:`
-/// resource and is decided by `sandbox:<name>` from the call's arguments (`canonical_args`). `None` when the stored source cannot name
-/// them (a capability without its name, an agent start without its profile, a sandbox call whose arguments are gone): the caller treats
-/// that as not granted (fail closed).
-pub fn tool_resources(
-    tool: &str,
-    source: &Value,
-    canonical_args: Option<&str>,
-) -> Option<Vec<String>> {
-    match source.get("kind")?.as_str()? {
-        "registry" => Some(vec![format!("tool:{tool}")]),
-        "agent" => {
-            let profile = source.get("profile")?.as_str().filter(|p| !p.is_empty())?;
-            Some(vec![format!("tool:{tool}"), format!("agent:{profile}")])
-        }
-        "capability" => {
-            let capability = source.get("capability")?.as_str()?;
-            let raw = tool.strip_prefix(&format!("{capability}__"))?;
-            Some(vec![crate::turn::tools::capability_tool_resource(
-                capability, raw,
-            )])
-        }
-        "sandbox" => {
-            let args: Value = serde_json::from_str(canonical_args?).ok()?;
-            Some(vec![format!(
-                "sandbox:{}",
-                crate::turn::sandbox::named(&args)?
-            )])
-        }
-        _ => None,
-    }
-}
-
 /// The approval a decision is asked about, as the rule needs it. `owner` is the STORED owner.
 pub struct Subject<'a> {
     pub owner: Uuid,
-    pub tool: &'a str,
-    pub source: &'a Value,
-    /// The call's canonical arguments, when known (only a `sandbox` source needs them to name its resource).
-    pub canonical_args: Option<&'a str>,
+    /// The `invoke` resources the owner's call needed, as the gate recorded them (O3, `turn::required`); `None` for an approval that
+    /// records none (written before migration 0106): no delegate can decide it.
+    pub required: Option<&'a [String]>,
 }
 
 /// What [`decide_access`] found.
@@ -314,9 +277,8 @@ pub async fn decide_access_with(
     let Some(grant) = grant else {
         return Ok(Access::NoGrant);
     };
-    let resources = tool_resources(s.tool, s.source, s.canonical_args);
     Ok(
-        if tool_allowed(who.effective().await?, resources.as_deref()) {
+        if tool_allowed(who.effective().await?, s.required) {
             Access::Allowed(Box::new(grant))
         } else {
             Access::NoToolGrant
@@ -490,91 +452,6 @@ mod tests {
         )
     }
 
-    fn rs(v: &Option<Vec<String>>) -> Option<Vec<&str>> {
-        v.as_ref().map(|v| v.iter().map(String::as_str).collect())
-    }
-
-    #[test]
-    fn the_tool_resources_are_what_the_gate_authorized() {
-        let reg = json!({"kind": "registry"});
-        assert_eq!(
-            rs(&tool_resources("kubeclaw/web_fetch", &reg, None)),
-            Some(vec!["tool:kubeclaw/web_fetch"])
-        );
-        assert_eq!(
-            rs(&tool_resources(
-                "kubeclaw/run_agent",
-                &json!({"kind": "agent", "profile": "p"}),
-                None
-            )),
-            Some(vec!["tool:kubeclaw/run_agent", "agent:p"]),
-            "an agent start needs the tool AND the profile"
-        );
-        assert_eq!(
-            tool_resources("kubeclaw/run_agent", &json!({"kind": "agent"}), None),
-            None,
-            "unknown profile: fail closed"
-        );
-        assert_eq!(
-            tool_resources(
-                "kubeclaw/run_agent",
-                &json!({"kind": "agent", "profile": ""}),
-                None
-            ),
-            None
-        );
-        assert_eq!(
-            tool_resources(
-                "kubeclaw/run_agent",
-                &json!({"kind": "agent", "profile": 3}),
-                None
-            ),
-            None
-        );
-        let cap = json!({"kind": "capability", "capability": "mail"});
-        assert_eq!(
-            rs(&tool_resources("mail__send", &cap, None)),
-            Some(vec!["capability:mail/send"])
-        );
-        assert_eq!(
-            rs(&tool_resources("mail__Send Now", &cap, None)),
-            Some(vec!["capability:mail"]),
-            "a raw tool name outside the safe set is decided at capability level"
-        );
-        assert_eq!(
-            tool_resources("mail__send", &json!({"kind": "capability"}), None),
-            None,
-            "no capability name: not granted"
-        );
-        assert_eq!(
-            tool_resources("other__send", &cap, None),
-            None,
-            "the qualified name does not belong to the capability"
-        );
-        let sandbox = json!({"kind": "sandbox"});
-        assert_eq!(
-            rs(&tool_resources(
-                "kubeclaw/sandbox_exec",
-                &sandbox,
-                Some(r#"{"sandbox":"py","cmd":"x"}"#)
-            )),
-            Some(vec!["sandbox:py"])
-        );
-        assert_eq!(
-            tool_resources("kubeclaw/sandbox_exec", &sandbox, None),
-            None
-        );
-        assert_eq!(
-            tool_resources("kubeclaw/sandbox_exec", &sandbox, Some("{}")),
-            None
-        );
-        assert_eq!(
-            tool_resources("x", &json!({"kind": "new_kind"}), None),
-            None
-        );
-        assert_eq!(tool_resources("x", &json!({}), None), None);
-    }
-
     fn res(list: &[&str]) -> Option<Vec<String>> {
         Some(list.iter().map(|s| s.to_string()).collect())
     }
@@ -602,6 +479,42 @@ mod tests {
             !tool_allowed(&all, Some(&[])),
             "no resource named is not granted"
         );
+    }
+
+    #[test]
+    fn a_delegate_needs_every_recorded_resource_one_missing_of_each_kind_fails() {
+        let all = [
+            "tool:mail",
+            "capability:mail/send",
+            "agent:p",
+            "sandbox:py",
+            "credential:smtp",
+            "volume:scratch",
+        ];
+        let required = res(&all);
+        let full: Vec<(Verb, &str)> = all.iter().map(|r| (Verb::Invoke, *r)).collect();
+        assert!(tool_allowed(&grants(&full), required.as_deref()));
+        for missing in all {
+            let held: Vec<(Verb, &str)> = full.iter().copied().filter(|(_, r)| *r != missing).collect();
+            assert!(
+                !tool_allowed(&grants(&held), required.as_deref()),
+                "without {missing}"
+            );
+        }
+        assert!(
+            tool_allowed(
+                &grants(&[(Verb::Invoke, "tool:*"), (Verb::Invoke, "credential:*")]),
+                res(&["tool:mail", "credential:smtp"]).as_deref()
+            ),
+            "wildcards"
+        );
+    }
+
+    #[test]
+    fn an_absent_or_empty_record_fails_closed() {
+        let everything = grants(&[(Verb::Invoke, "tool:*"), (Verb::Invoke, "credential:*")]);
+        assert!(!tool_allowed(&everything, None));
+        assert!(!tool_allowed(&everything, Some(&[])));
     }
 
     #[test]

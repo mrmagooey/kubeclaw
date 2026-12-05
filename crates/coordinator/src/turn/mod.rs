@@ -24,6 +24,7 @@ pub mod notice;
 pub mod presence;
 pub mod rationale;
 pub mod recovery;
+pub mod required;
 pub mod resume;
 pub mod resume_decide;
 pub mod read_message;
@@ -1015,7 +1016,7 @@ async fn approval_gate(
             rationale: rationale.map(str::to_string),
             // Set by the park transaction's caller (now + the approval seconds); the store clamps it to the task deadline.
             expires_at: chrono::Utc::now(),
-            required_resources: None,
+            required_resources: required::required_resources(source, name, agent_profile),
         };
         // Neither a park nor a loser is an outcome of an approval: nothing is counted here (`refused` was counted above, if at all).
         metric.disarm();
@@ -1051,6 +1052,8 @@ async fn approval_gate(
     }
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
+    // O3: every resource this call needs, recorded on the registry entry and the row (never on the view, which clients see).
+    let required = required::required_resources(source, name, agent_profile);
     let mut view = approval::ApprovalView {
         announced: false,
         decided_by: None,
@@ -1079,7 +1082,7 @@ async fn approval_gate(
 
     // Spec 4.3 step 1: register an unpublished entry.
     let Ok(approval::Registered { code, mut rx, guard: _guard, expires_at, deadline }) =
-        registry.register(&slot, owner, view.clone(), canon.clone(), timeout)
+        registry.register_with(&slot, owner, view.clone(), canon.clone(), required.clone(), timeout)
     else {
         return refuse(Refusal::PromptFailed).await;
     };
@@ -1119,7 +1122,7 @@ async fn approval_gate(
         arguments_sha256: view.arguments_sha256.clone(),
         rationale: view.rationale.clone(),
         expires_at,
-        required_resources: None,
+        required_resources: required,
     };
     let approval_row::RowTask { inserted, resolve } =
         approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
@@ -2229,14 +2232,11 @@ async fn dispatch_sandbox(
     // D0 and the named services, only where the Job may carry credentials at all (`network: none` has none).
     let mut grant = crate::jobs::ServiceGrant::default();
     if entry.network != crate::jobs::SandboxNetwork::None {
-        let mut declared: Vec<&String> = entry.credentials.iter().collect();
-        declared.sort();
-        declared.dedup();
         let mut denied: Vec<&str> = Vec::new();
-        for credential_id in declared {
+        for credential_id in required::declared_credentials(&entry.credentials) {
             match authorize_credential(deps.policy.as_ref(), ctx, credential_id).await {
                 Ok(true) => {}
-                Ok(false) => denied.push(credential_id.as_str()),
+                Ok(false) => denied.push(credential_id),
                 Err(e) => {
                     sandbox::record(&entry.name, "refused");
                     return Err(e);
@@ -2391,12 +2391,9 @@ async fn dispatch_external_tool_call(
             // credential is checked (so every decision is audited); any deny
             // fails only this tool call with an isError naming the ids.
             let mut denied_credentials: Vec<&str> = Vec::new();
-            let mut declared: Vec<&String> = manifest.credentials.iter().collect();
-            declared.sort();
-            declared.dedup(); // a duplicated id must not double-audit
-            for credential_id in declared {
+            for credential_id in required::declared_credentials(&manifest.credentials) {
                 if !authorize_credential(deps.policy.as_ref(), ctx, credential_id).await? {
-                    denied_credentials.push(credential_id.as_str());
+                    denied_credentials.push(credential_id);
                 }
             }
             if !denied_credentials.is_empty() {
@@ -3543,10 +3540,8 @@ async fn capability_user_credentials_coded(
             )),
         )
     };
-    let mut declared: Vec<String> = capability.user_credentials.clone();
-    declared.sort();
-    declared.dedup(); // a duplicated name must not double-audit or double-resolve
-                      // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
+    let declared: Vec<String> = required::declared_credentials(&capability.user_credentials).into_iter().map(str::to_string).collect();
+    // 1. D0, as for tool Jobs: every distinct name is checked (so every decision is audited); any deny fails the call.
     let mut denied: Vec<&str> = Vec::new();
     for id in &declared {
         match authorize_credential(deps.policy.as_ref(), ctx, id).await {
