@@ -235,8 +235,47 @@ async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
     assert_eq!(d.get("/v1/access-grants").await.0, 200);
 }
 
+/// The source of a module without its `//` comments (whole-line and trailing), so a mention of `audit_read(` or of a route in a comment
+/// counts for nothing.
+fn without_comments(src: &str) -> String {
+    src.lines()
+        .map(|l| {
+            if l.trim_start().starts_with("//") {
+                ""
+            } else {
+                l.split(" //").next().unwrap_or(l)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+/// `(route, handler)` of every GET registration of the source: `.get("/v1/delegated/..", handler, ..)` and
+/// `.route("/v1/delegated/..", get(handler))`.
+fn get_registrations(src: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for (at, _) in src.match_indices("\"/v1/delegated/") {
+        let before = src[..at].trim_end();
+        let (route, rest) = src[at + 1..].split_once('"').unwrap();
+        let rest = rest.trim_start_matches(',').trim_start();
+        let handler = if before.ends_with(".get(") {
+            rest.split([',', ')']).next()
+        } else if before.ends_with(".route(") {
+            rest.strip_prefix("get(").and_then(|r| r.split(')').next())
+        } else {
+            None
+        };
+        if let Some(h) = handler {
+            found.push((route.to_string(), h.trim().to_string()));
+        }
+    }
+    found
+}
+
 /// Every `GET /v1/delegated/*` handler calls `delegation::audit_read`: the registrations are read from the source of the
-/// `admin/delegated_*.rs` modules, and each registered handler's body must contain the call.
+/// `admin/delegated_*.rs` modules (comments stripped), each registered handler's body must contain the call, and the discovered routes
+/// must be exactly the `GET /v1/delegated/*` entries of `route_table()`, so a route added anywhere cannot go unchecked.
 #[test]
 fn every_delegated_get_handler_audits_its_read() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/admin");
@@ -247,17 +286,8 @@ fn every_delegated_get_handler_audits_its_read() {
         if !name.starts_with("delegated_") || !name.ends_with(".rs") {
             continue;
         }
-        let src = std::fs::read_to_string(&path).unwrap();
-        for part in src.split(".get(\"/v1/delegated/").skip(1) {
-            let (route, rest) = part.split_once('"').unwrap();
-            let handler = rest
-                .trim_start_matches(',')
-                .trim()
-                .split(',')
-                .next()
-                .unwrap()
-                .trim()
-                .to_string();
+        let src = without_comments(&std::fs::read_to_string(&path).unwrap());
+        for (route, handler) in get_registrations(&src) {
             let start = src
                 .find(&format!("fn {handler}("))
                 .unwrap_or_else(|| panic!("{name}: no fn {handler}"));
@@ -265,14 +295,27 @@ fn every_delegated_get_handler_audits_its_read() {
             let body = &body[..body.find("\n}\n").expect("end of fn")];
             assert!(
                 body.contains("audit_read("),
-                "{name}: GET /v1/delegated/{route} (`{handler}`) does not call audit_read"
+                "{name}: GET {route} (`{handler}`) does not call audit_read"
             );
-            checked.push(route.to_string());
+            checked.push(route);
         }
     }
     checked.sort();
+    let table: Vec<String> = {
+        let mut t: Vec<String> = kubeclaw_coordinator::admin::route_table()
+            .into_iter()
+            .filter(|r| r.method == reqwest::Method::GET && r.path.starts_with("/v1/delegated/"))
+            .map(|r| r.path.to_string())
+            .collect();
+        t.sort();
+        t
+    };
     assert_eq!(
-        checked,
+        checked, table,
+        "a GET /v1/delegated route registered where the scan does not look (or by a form it does not read) is unchecked"
+    );
+    assert_eq!(
+        checked.iter().map(|r| r.trim_start_matches("/v1/delegated/")).collect::<Vec<_>>(),
         [
             "activity/events",
             "activity/turns",
