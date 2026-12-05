@@ -41,6 +41,7 @@ fn fixture() -> Fixture {
         arguments_sha256: "ab".repeat(32),
         rationale: None,
         expires_at,
+        required_resources: None,
     };
     let view = ApprovalView {
         announced: false,

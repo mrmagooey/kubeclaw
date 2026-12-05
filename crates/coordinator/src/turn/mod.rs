@@ -1015,6 +1015,7 @@ async fn approval_gate(
             rationale: rationale.map(str::to_string),
             // Set by the park transaction's caller (now + the approval seconds); the store clamps it to the task deadline.
             expires_at: chrono::Utc::now(),
+            required_resources: None,
         };
         // Neither a park nor a loser is an outcome of an approval: nothing is counted here (`refused` was counted above, if at all).
         metric.disarm();
@@ -1118,6 +1119,7 @@ async fn approval_gate(
         arguments_sha256: view.arguments_sha256.clone(),
         rationale: view.rationale.clone(),
         expires_at,
+        required_resources: None,
     };
     let approval_row::RowTask { inserted, resolve } =
         approval_row::spawn_row_task(deps.pool.clone(), row, view.clone(), name.to_string(), deps.turn_control.clone());
@@ -5881,6 +5883,7 @@ mod claims_site_tests {
                 arguments_sha256: "0".repeat(64),
                 rationale: None,
                 expires_at: chrono::Utc::now(),
+                required_resources: None,
             },
             tool_use_id: tool_use_id.into(),
             canonical_args: "{}".into(),
@@ -7027,6 +7030,7 @@ mod parked_call_debug_tests {
                 arguments_sha256: "ab".repeat(32),
                 rationale: None,
                 expires_at: chrono::Utc::now(),
+                required_resources: None,
             },
             tool_use_id: "tu".into(),
             canonical_args: "{\"to\":\"SECRET-ARG\"}".into(),

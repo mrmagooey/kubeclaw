@@ -120,6 +120,7 @@ fn req(w: &World, id: Uuid) -> NewParkedApproval {
         arguments_sha256: DIGEST.into(),
         rationale: Some("because".into()),
         expires_at: Utc::now() + Dur::minutes(30),
+        required_resources: Some(vec!["tool:mail__send".into(), "agent:general".into()]),
     }
 }
 
@@ -270,6 +271,12 @@ async fn park_writes_the_run_the_rows_and_the_request_together() {
     assert_eq!(
         (parked, agent_run_id, st.as_str(), tool.as_str()),
         (true, Some(run), "pending", "mail__send")
+    );
+    // O3: the parked row carries the resources the call needed.
+    let row = kubeclaw_store::approval_request::get(&w.pool, a).await.unwrap().unwrap();
+    assert_eq!(
+        row.required_resources,
+        Some(vec!["tool:mail__send".to_string(), "agent:general".to_string()])
     );
 }
 

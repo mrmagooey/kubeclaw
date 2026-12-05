@@ -36,6 +36,7 @@ async fn seed_denied(w: &W, principal: Uuid, created_ago_secs: i64) -> Uuid {
             arguments_sha256: "0".repeat(64),
             rationale: None,
             expires_at: chrono::Utc::now() + chrono::Duration::minutes(2),
+            required_resources: None,
         },
     )
     .await

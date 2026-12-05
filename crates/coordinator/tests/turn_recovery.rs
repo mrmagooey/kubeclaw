@@ -331,6 +331,7 @@ fn approval(user: Uuid, turn_id: &str, instance: &str, conv_ref: &str) -> NewApp
         arguments_sha256: "ab".repeat(32),
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        required_resources: None,
     }
 }
 

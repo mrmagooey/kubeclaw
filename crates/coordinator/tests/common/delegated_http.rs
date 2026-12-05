@@ -171,6 +171,7 @@ pub async fn park_run_rows(pool: &PgPool, owner: &str, marker: &str) -> (Uuid, U
         arguments_sha256: "ef".repeat(32),
         rationale: None,
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        required_resources: None,
     };
     let mut conn = pool.acquire().await.unwrap();
     kubeclaw_store::approval_request::insert_in(&mut conn, &req, Some(run), true)

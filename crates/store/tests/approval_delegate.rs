@@ -103,6 +103,7 @@ fn request(w: &World, id: Uuid) -> NewParkedApproval {
         arguments_sha256: DIGEST.into(),
         rationale: None,
         expires_at: Utc::now() + Dur::minutes(30),
+        required_resources: None,
     }
 }
 
@@ -346,6 +347,7 @@ async fn a_foreground_resolution_records_the_delegate_and_the_grant() {
             arguments_sha256: DIGEST.into(),
             rationale: None,
             expires_at: Utc::now() + Dur::minutes(5),
+            required_resources: None,
         },
     )
     .await

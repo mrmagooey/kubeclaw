@@ -16,7 +16,7 @@ const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_insta
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username";
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, a.required_resources";
 
 /// A prompt that was just delivered. The row starts `pending`.
 #[derive(Debug, Clone)]
@@ -34,6 +34,8 @@ pub struct NewApproval {
     /// The model's sanitized, UNTRUSTED stated reason (migration 0071). Display and audit only; never hashed.
     pub rationale: Option<String>,
     pub expires_at: DateTime<Utc>,
+    /// The `invoke` resources the call needs (O3, migration 0106); `None` records nothing and makes the request not decidable by a delegate.
+    pub required_resources: Option<Vec<String>>,
 }
 
 /// A stored approval. `username` is the principal's current username (`None` once the user is gone).
@@ -72,6 +74,8 @@ pub struct ApprovalRow {
     /// `None` once that user's erase cleared the column.
     pub decided_by_delegate: Option<Uuid>,
     pub decided_by_username: Option<String>,
+    /// See [`NewApproval::required_resources`]. Never sent to a client.
+    pub required_resources: Option<Vec<String>>,
 }
 
 /// The delegate behind a decision (D10): who decided and the grant that allowed it. Stored on the row; the audit principal stays the owner.
@@ -107,8 +111,8 @@ pub async fn insert(pool: &PgPool, a: &NewApproval) -> anyhow::Result<()> {
 pub async fn insert_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run_id: Option<Uuid>, parked: bool) -> anyhow::Result<()> {
     sqlx::query(
         "INSERT INTO approval_request (id, principal, turn_id, channel_instance, conversation_ref, tool, source, \
-         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+         reasons, rewritten_by, arguments_sha256, rationale, expires_at, agent_run_id, parked, required_resources) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)",
     )
     .bind(a.id)
     .bind(a.principal)
@@ -124,6 +128,7 @@ pub async fn insert_in(conn: &mut sqlx::PgConnection, a: &NewApproval, agent_run
     .bind(a.expires_at)
     .bind(agent_run_id)
     .bind(parked)
+    .bind(&a.required_resources)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -713,7 +718,7 @@ const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
      a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
      r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
-     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, NULL::text AS canonical_args \
+     (a.announced_at IS NOT NULL) AS announced, a.decided_by_delegate, dd.username AS decided_by_username, a.required_resources, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      LEFT JOIN \"user\" dd ON dd.id = a.decided_by_delegate \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";
@@ -732,6 +737,15 @@ pub async fn list_parked_pending_for(pool: &PgPool, principals: &[Uuid]) -> anyh
         .bind(principals)
         .fetch_all(pool)
         .await?)
+}
+
+/// The recorded `invoke` resources of approval `id` (O3): `None` for an unknown id and for a row that records none.
+pub async fn required_resources(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<Vec<String>>> {
+    Ok(sqlx::query_scalar("SELECT required_resources FROM approval_request WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
 }
 
 /// The parked call's arguments (`parked_call->>'canonical_args'`) of a pending parked request, for its principal only.
