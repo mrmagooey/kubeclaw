@@ -9,9 +9,10 @@
 //! - [`operator_right`]: the install-wide operator right each scope needs at grant creation (D7).
 //! - [`decide_access`], [`decide_access_with`] and [`decidable_with`] (D9): may this delegate decide this approval? The one rule behind `can_decide`, the arguments
 //!   a delegate is shown and the decision route: an active `approvals_decide` grant on the approval's stored owner, AND the delegate's
-//!   own effective grants (user and groups, no channel ceiling) allow `invoke` on EVERY resource the owner's turn needed for the call
-//!   ([`tool_resources`]: its tool resource, and for an agent start also the profile's `agent:<profile>`), through the policy crate's
-//!   own matcher. [`Delegate`] holds the caller's effective grants for one request or batch, read at most once.
+//!   own effective grants (user and groups, no channel ceiling) allow `invoke` on EVERY resource [`tool_resources`] names (its tool
+//!   resource, and for an agent start also the profile's `agent:<profile>`), through the policy crate's own matcher. Not the
+//!   `credential:` / `volume:` grants of the current manifest, which the approval does not store; the owner's dispatch still checks
+//!   those (docs/reviews/2026-12-06-rbac-review-triage.md F6). [`Delegate`] holds the caller's effective grants for one request or batch, read at most once.
 //!   The tool-grant half is a policy lookup and is not atomic with the decision's write on either path (a grant change in between is
 //!   not seen); the grant half is re-checked inside the parked write's UPDATE and, on the foreground path, immediately before the
 //!   in-memory hand-off (see `admin::delegated_decision`).

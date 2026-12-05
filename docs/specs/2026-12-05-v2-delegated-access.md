@@ -82,3 +82,22 @@ Playwright for the UI).
 - **Who sees `decided_by`.** The owner and operators always; a delegate only when it is themself. The stored `resolved` notice says "by an approver" with no name (it may sit in a shared conversation and outlives the delegate's erasure).
 - **Delivery row first.** Every delegate decision writes the argument-delivery audit row (once per pair) before deciding; a decision whose row cannot be written is refused.
 - **What an auditor sees of approvers.** A delegate with `audit_read` sees, on the target's audit rows, `via` `delegate:<uuid>` and the grant id in the `reason` of decision and argument-read rows, so an auditor learns WHICH approver decided or read. Intended: it is the audit trail. `approvals_read` views hide `decided_by` of other delegates. `via` `delegate:<uuid>` (a bare id) stays in `authz_audit` after the delegate is erased, as `admin:<uuid>` does today.
+
+## 8. Notes from the RBAC review (2026-12-06)
+
+Triage and dispositions: `docs/reviews/2026-12-06-rbac-review-triage.md`. Changed by fixes: the user-target escalation guards count a
+user's in-force grants as delegate (`delegation::operator_right` per scope), so impersonating a delegate needs the rights that grant
+stands for (F1); the integration route is guarded, its audit row is transactional, and clearing the flag of a user with in-force grants
+as delegate needs `admin admin:access_grants` (F7); the anonymous principal and service principals are never delegate or target (F8);
+"who can see me" lists active grants first (F9); the delegated approval object is an explicit allow-list (F12); the decision route
+writes nothing before its grant check (F13); expiry uses the database clock (N5).
+
+Open owner decisions (recommended defaults in the triage):
+- **D7 vs one operator with two accounts (F2).** `admin:access_grants` + `admin admin:approvals` + `admin:users` + `admin:roles` is, in
+  practice, the right to approve as anyone through a second account. Documented as a caveat; no four-eyes rule.
+- **D9 "holds the tool's grant" vs "could make this call" (F6).** The rule as built checks the tool (and agent profile, capability tool
+  or sandbox) resource only, not the `credential:` and `volume:` grants of the current manifest. The owner's dispatch still checks those.
+- **Grant lifetime and standing (F10).** No default expiry (standing decision); a grant does not depend on the grantor's later rights or
+  on the target being enabled.
+- **Delegated reads are not audited.** Only argument delivery and decisions write rows.
+
