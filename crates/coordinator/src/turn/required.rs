@@ -27,7 +27,9 @@ pub fn declared_credentials(ids: &[String]) -> Vec<&str> {
 }
 
 fn credentials(ids: &[String]) -> impl Iterator<Item = String> + '_ {
-    declared_credentials(ids).into_iter().map(credential_resource)
+    declared_credentials(ids)
+        .into_iter()
+        .map(credential_resource)
 }
 
 /// One order for both lists: sorted and distinct (the dispatch checks iterate `declared_classes`, which keeps declaration order; the
@@ -162,7 +164,10 @@ mod tests {
             required_resources(&src, "kubeclaw/run_agent", Some("general"), false).unwrap(),
             ["tool:kubeclaw/run_agent", "agent:general"]
         );
-        assert_eq!(required_resources(&src, "kubeclaw/run_agent", None, false), None);
+        assert_eq!(
+            required_resources(&src, "kubeclaw/run_agent", None, false),
+            None
+        );
         assert_eq!(
             required_resources(&src, "kubeclaw/run_agent", Some(""), false),
             None

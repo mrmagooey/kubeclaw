@@ -208,7 +208,10 @@ async fn refused(d: &D, token: &str, path: &str) -> (u16, Option<String>, Value)
         .await
         .unwrap();
     let status = r.status().as_u16();
-    let retry = r.headers().get("retry-after").map(|v| v.to_str().unwrap().to_string());
+    let retry = r
+        .headers()
+        .get("retry-after")
+        .map(|v| v.to_str().unwrap().to_string());
     (status, retry, r.json().await.unwrap_or(Value::Null))
 }
 
@@ -225,19 +228,34 @@ async fn a_refused_stream_is_429_with_retry_after_and_writes_no_audit_row() {
     let carol = insert_user(&d.aw.w.pool, "carol").await;
     common::approvals_world::seed_password(&d.aw.w.pool, carol).await;
     d.grant("alice").await;
-    for path in ["/v1/delegated/approvals/events", "/v1/delegated/activity/events"] {
+    for path in [
+        "/v1/delegated/approvals/events",
+        "/v1/delegated/activity/events",
+    ] {
         let _open = Sse::open(d.aw.w.addr, &d.aw.bob_token, path).await.unwrap();
         let before = d.rows().await.len();
         let (status, retry, v) = refused(&d, &d.aw.bob_token, path).await;
-        assert_eq!((status, v["code"].as_str()), (429, Some("too_many_streams")), "{path}");
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (429, Some("too_many_streams")),
+            "{path}"
+        );
         assert_eq!(retry.as_deref(), Some("5"), "{path}: Retry-After");
-        assert_eq!(d.rows().await.len(), before, "{path}: a refused stream is not a read");
+        assert_eq!(
+            d.rows().await.len(),
+            before,
+            "{path}: a refused stream is not a read"
+        );
     }
     // The owner streams share the constructor: alice holds a stream, her second is refused with the same header.
     for path in ["/v1/approvals/events", "/v1/activity/events"] {
         let _open = Sse::open(d.aw.w.addr, &d.aw.w.token, path).await.unwrap();
         let (status, retry, v) = refused(&d, &d.aw.w.token, path).await;
-        assert_eq!((status, v["code"].as_str(), retry.as_deref()), (429, Some("too_many_streams"), Some("5")), "{path}");
+        assert_eq!(
+            (status, v["code"].as_str(), retry.as_deref()),
+            (429, Some("too_many_streams"), Some("5")),
+            "{path}"
+        );
     }
 }
 
@@ -357,7 +375,10 @@ fn every_delegated_get_handler_audits_its_read() {
         "a GET /v1/delegated route registered where the scan does not look (or by a form it does not read) is unchecked"
     );
     assert_eq!(
-        checked.iter().map(|r| r.trim_start_matches("/v1/delegated/")).collect::<Vec<_>>(),
+        checked
+            .iter()
+            .map(|r| r.trim_start_matches("/v1/delegated/"))
+            .collect::<Vec<_>>(),
         [
             "activity/events",
             "activity/turns",

@@ -217,7 +217,10 @@ impl AdminError {
         let retry_after = self.retry_after_secs;
         let mut resp = (self.status, Json(body)).into_response();
         if let Some(secs) = retry_after {
-            resp.headers_mut().insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from(secs));
+            resp.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(secs),
+            );
         }
         resp
     }
@@ -269,9 +272,14 @@ mod tests {
             .with_retry_after(5)
             .into_response();
         assert_eq!(resp.headers().get("retry-after").unwrap(), "5");
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(v.get("retry_after_secs").is_none() && v.get("retry_after").is_none(), "{v}");
+        assert!(
+            v.get("retry_after_secs").is_none() && v.get("retry_after").is_none(),
+            "{v}"
+        );
         let plain = AdminError::not_found("x").into_response();
         assert!(plain.headers().get("retry-after").is_none());
     }

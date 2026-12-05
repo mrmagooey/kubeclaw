@@ -45,7 +45,7 @@ use super::AdminState;
 use crate::activity::access::{DelegatedReader, Level, Viewer};
 use crate::activity::event::{project, summary_json};
 use crate::activity::{Published, PublishedItem, StoredEvent};
-use crate::delegation::{self, Session, ReadSurface};
+use crate::delegation::{self, ReadSurface, Session};
 
 const SCOPE: Scope = Scope::Activity;
 

@@ -404,8 +404,16 @@ async fn an_unknown_query_parameter_is_400_unknown_parameter_on_every_converted_
 async fn an_unknown_body_field_is_400_unknown_field_on_every_converted_body_route() {
     let (w, _turns) = world().await;
     // A converted POST or PUT takes a body, so it must carry a valid one here: the property cannot skip a route by omission.
-    for route in converted().iter().filter(|r| matches!(r.method, "POST" | "PUT")) {
-        assert!(route.body.is_some(), "{} {} has no body in converted()", route.method, route.path);
+    for route in converted()
+        .iter()
+        .filter(|r| matches!(r.method, "POST" | "PUT"))
+    {
+        assert!(
+            route.body.is_some(),
+            "{} {} has no body in converted()",
+            route.method,
+            route.path
+        );
     }
     let mut seen = 0;
     for route in converted().iter().filter(|r| r.body.is_some()) {
@@ -452,7 +460,10 @@ async fn an_unknown_body_field_is_400_unknown_field_on_every_converted_body_rout
     }
     assert_eq!(
         seen,
-        converted().iter().filter(|r| matches!(r.method, "POST" | "PUT")).count(),
+        converted()
+            .iter()
+            .filter(|r| matches!(r.method, "POST" | "PUT"))
+            .count(),
         "every converted body route was exercised"
     );
 }
@@ -472,7 +483,13 @@ async fn a_malformed_id_answers_its_exact_envelope_per_route() {
         } else {
             (404, ("not_found", None))
         };
-        assert_eq!((status, code_of(&v)), want, "{} {}: {v}", route.method, route.path);
+        assert_eq!(
+            (status, code_of(&v)),
+            want,
+            "{} {}: {v}",
+            route.method,
+            route.path
+        );
         seen += 1;
     }
     assert!(seen >= 4, "the id routes were exercised: {seen}");
@@ -501,21 +518,31 @@ async fn authentication_comes_before_input_checks_on_every_converted_route_strea
         }
         for (query, body) in attempts {
             let (status, v) = w.send(&route, &path, &query, body, None).await;
-            assert_eq!((status, code_of(&v).0), (401, "unauthorized"), "{ctx} ?{query}: {v}");
+            assert_eq!(
+                (status, code_of(&v).0),
+                (401, "unauthorized"),
+                "{ctx} ?{query}: {v}"
+            );
         }
         if route.body.is_some() {
             // A body that is not JSON is still a 401 before it is looked at.
-            let resp = w
-                .aw
-                .w
-                .http
-                .request(reqwest::Method::from_bytes(route.method.as_bytes()).unwrap(), format!("{}{path}", w.base))
-                .header("content-type", "application/json")
-                .body("{nope")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(resp.status().as_u16(), 401, "{ctx}: a bad body without a credential");
+            let resp =
+                w.aw.w
+                    .http
+                    .request(
+                        reqwest::Method::from_bytes(route.method.as_bytes()).unwrap(),
+                        format!("{}{path}", w.base),
+                    )
+                    .header("content-type", "application/json")
+                    .body("{nope")
+                    .send()
+                    .await
+                    .unwrap();
+            assert_eq!(
+                resp.status().as_u16(),
+                401,
+                "{ctx}: a bad body without a credential"
+            );
         }
     }
 }
@@ -641,7 +668,11 @@ async fn reports_are_not_collections_and_a_converted_list_has_no_other_collectio
             "{}: {v}",
             route.path
         );
-        assert!(v["user"].is_object(), "{}: a report names its user: {v}", route.path);
+        assert!(
+            v["user"].is_object(),
+            "{}: a report names its user: {v}",
+            route.path
+        );
     }
     // Calendar ranges are `from_date`/`to_date`; the owner route's old names are unknown parameters here.
     let usage = converted()
@@ -657,20 +688,35 @@ async fn reports_are_not_collections_and_a_converted_list_has_no_other_collectio
 #[tokio::test]
 async fn revoked_expired_and_decided_rows_carry_canonical_timestamps() {
     let (w, _turns) = world().await;
-    let list = converted().into_iter().find(|r| r.path == "/admin/access-grants").unwrap();
+    let list = converted()
+        .into_iter()
+        .find(|r| r.path == "/admin/access-grants")
+        .unwrap();
     let (status, v) = w.valid(&list, SOME_ID, "limit=500").await; // `send` applies the timestamp check to the whole body
     assert_eq!(status, 200, "{v}");
     let items = v["items"].as_array().unwrap();
-    assert!(items.iter().any(|i| i["revoked_at"].is_string()), "a revoked grant is listed: {v}");
     assert!(
-        items.iter().any(|i| i["expires_at"].is_string() && i["active"] == false && i["revoked_at"].is_null()),
+        items.iter().any(|i| i["revoked_at"].is_string()),
+        "a revoked grant is listed: {v}"
+    );
+    assert!(
+        items.iter().any(|i| i["expires_at"].is_string()
+            && i["active"] == false
+            && i["revoked_at"].is_null()),
         "an expired grant is listed: {v}"
     );
-    let approvals = converted().into_iter().find(|r| r.path == "/v1/delegated/approvals").unwrap();
+    let approvals = converted()
+        .into_iter()
+        .find(|r| r.path == "/v1/delegated/approvals")
+        .unwrap();
     let (status, v) = w.valid(&approvals, SOME_ID, "status=denied").await;
     assert_eq!(status, 200, "{v}");
     assert!(
-        v["items"].as_array().unwrap().iter().any(|i| i["decided_at"].is_string()),
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["decided_at"].is_string()),
         "a decided approval is listed with its `decided_at`: {v}"
     );
 }
@@ -680,7 +726,10 @@ async fn an_api_key_is_403_session_required_before_any_input_check_on_every_dele
     let (w, _turns) = world().await;
     let key = dh::api_key(w.aw.w.addr, w.token(Who::Bob), "bob").await;
     let mut seen = 0;
-    for route in converted().iter().filter(|r| r.path.starts_with("/v1/delegated/")) {
+    for route in converted()
+        .iter()
+        .filter(|r| r.path.starts_with("/v1/delegated/"))
+    {
         let path = World::path(route.path, "not-a-uuid");
         let mut attempts = vec![(format!("{}&zzz=1", route.query), World::body_of(route))];
         if let Some(mut body) = World::body_of(route) {
@@ -688,7 +737,15 @@ async fn an_api_key_is_403_session_required_before_any_input_check_on_every_dele
             attempts.push((route.query.to_string(), Some(body)));
         }
         for (query, body) in attempts {
-            let (status, v) = w.send(route, &path, query.trim_start_matches('&'), body, Some(&key)).await;
+            let (status, v) = w
+                .send(
+                    route,
+                    &path,
+                    query.trim_start_matches('&'),
+                    body,
+                    Some(&key),
+                )
+                .await;
             assert_eq!(
                 (status, code_of(&v).0),
                 (403, "session_required"),

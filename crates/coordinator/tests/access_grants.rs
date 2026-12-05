@@ -1691,30 +1691,51 @@ async fn the_grantor_qualifies_scan_is_bounded_and_a_walk_of_the_cursor_still_fi
             .execute(&w.pool)
             .await
             .unwrap();
-        assert_eq!(w.grant_as(&op, &format!("d{i}"), "alice", &["usage_read"]).await.0, 201);
+        assert_eq!(
+            w.grant_as(&op, &format!("d{i}"), "alice", &["usage_read"])
+                .await
+                .0,
+            201
+        );
     }
     sqlx::query("DELETE FROM role_binding WHERE subject_id = $1")
         .bind(w.uid("op").await.to_string())
         .execute(&w.pool)
         .await
         .unwrap();
-    let (s, first) = w.get("/admin/access-grants?grantor_qualifies=true&limit=1", &w.root).await;
+    let (s, first) = w
+        .get(
+            "/admin/access-grants?grantor_qualifies=true&limit=1",
+            &w.root,
+        )
+        .await;
     assert_eq!(s, 200, "{first}");
     assert_eq!(
         first["items"].as_array().unwrap().len(),
         0,
         "the scan stops at its cap with a short page: {first}"
     );
-    assert!(first["next_cursor"].is_string(), "and a cursor to continue from: {first}");
+    assert!(
+        first["next_cursor"].is_string(),
+        "and a cursor to continue from: {first}"
+    );
     let (sizes, ids) = w
         .walk(&w.root, "/admin/access-grants?grantor_qualifies=true", 1)
         .await;
-    assert_eq!(ids.len(), 3, "every match is found by following next_cursor: {sizes:?}");
+    assert_eq!(
+        ids.len(),
+        3,
+        "every match is found by following next_cursor: {sizes:?}"
+    );
     assert_eq!(sizes.iter().sum::<usize>(), 3);
     let (_, none) = w
         .walk(&w.root, "/admin/access-grants?grantor_qualifies=false", 20)
         .await;
-    assert_eq!(none.len(), 45, "the other side of the filter loses nothing either");
+    assert_eq!(
+        none.len(),
+        45,
+        "the other side of the filter loses nothing either"
+    );
 }
 
 #[tokio::test]
@@ -1736,20 +1757,41 @@ async fn without_read_admin_users_an_unavailable_user_looks_like_an_unknown_one_
         .await
         .unwrap();
     let op = w.operator("op", &[("read", "admin:usage")]).await; // admin:access_grants, no read admin:users
-    let reader = w.operator("rd", &[("read", "admin:users"), ("read", "admin:usage")]).await;
+    let reader = w
+        .operator("rd", &[("read", "admin:users"), ("read", "admin:usage")])
+        .await;
     for (slot, side) in [("delegate", "alice"), ("target", "bob")] {
         for name in ["nobody", "dis", "pen", "gone"] {
-            let (delegate, target) = if slot == "delegate" { (name, side) } else { (side, name) };
+            let (delegate, target) = if slot == "delegate" {
+                (name, side)
+            } else {
+                (side, name)
+            };
             let (s, v) = w.grant_as(&op, delegate, target, &["usage_read"]).await;
             assert_eq!(
                 (s, code(&v), v["field"].as_str(), v["message"].clone()),
-                (404, "not_found", Some(slot), json!(format!("no user named `{name}`"))),
+                (
+                    404,
+                    "not_found",
+                    Some(slot),
+                    json!(format!("no user named `{name}`"))
+                ),
                 "{slot}={name} without read admin:users"
             );
             // The twin: a caller who can read the user directory is told what is wrong.
             let (s, v) = w.grant_as(&reader, delegate, target, &["usage_read"]).await;
-            let want = if name == "nobody" { (404, "not_found") } else if slot == "delegate" { (409, "delegate_unavailable") } else { (409, "target_unavailable") };
-            assert_eq!((s, code(&v)), want, "{slot}={name} with read admin:users: {v}");
+            let want = if name == "nobody" {
+                (404, "not_found")
+            } else if slot == "delegate" {
+                (409, "delegate_unavailable")
+            } else {
+                (409, "target_unavailable")
+            };
+            assert_eq!(
+                (s, code(&v)),
+                want,
+                "{slot}={name} with read admin:users: {v}"
+            );
         }
     }
 }

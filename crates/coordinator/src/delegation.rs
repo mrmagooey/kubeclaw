@@ -233,7 +233,9 @@ impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Session {
         parts: &mut axum::http::request::Parts,
         state: &S,
     ) -> Result<Self, Self::Rejection> {
-        let authed = <Authed as axum::extract::FromRequestParts<S>>::from_request_parts(parts, state).await?;
+        let authed =
+            <Authed as axum::extract::FromRequestParts<S>>::from_request_parts(parts, state)
+                .await?;
         require_session(&authed).map(Session)
     }
 }

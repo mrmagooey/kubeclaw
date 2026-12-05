@@ -39,7 +39,7 @@ use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
-use crate::delegation::{self, Session, ReadSurface, Target};
+use crate::delegation::{self, ReadSurface, Session, Target};
 
 const SCOPE: Scope = Scope::RunsRead;
 

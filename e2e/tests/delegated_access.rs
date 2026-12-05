@@ -217,7 +217,9 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
     );
     let (status, own_usage) = get(&target, "/v1/usage")?;
     ensure!(
-        status == 200 && own_usage["by_model"][0]["key"] == MODEL && own_usage["user"]["username"] == TARGET,
+        status == 200
+            && own_usage["by_model"][0]["key"] == MODEL
+            && own_usage["user"]["username"] == TARGET,
         "own usage: {status} {own_usage}"
     );
 
@@ -583,11 +585,15 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
         "deciding without the tool grant: HTTP {status} {refused}"
     );
 
-    // 3. The delegate gets `invoke` on the tool (a role bound to the user); now the object carries the arguments and the digest.
+    // 3. The delegate gets `invoke` on everything the call needs, the tool and its credential (a role bound to the user); now the
+    // object carries the arguments and the digest.
     op_file(
         admin,
         &["role", "put", TOOL_ROLE],
-        &json!({"permissions": [{"verb": "invoke", "resource": format!("tool:{GATED}")}]}),
+        &json!({"permissions": [
+            {"verb": "invoke", "resource": format!("tool:{GATED}")},
+            {"verb": "invoke", "resource": "credential:echo-passthrough"},
+        ]}),
     )?;
     op(
         admin,

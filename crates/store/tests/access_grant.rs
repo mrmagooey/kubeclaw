@@ -834,6 +834,9 @@ async fn rows_with_equal_created_at_are_walked_once_each_in_id_order_across_page
                 _ => break,
             }
         }
-        assert_eq!(seen, expected, "mine={mine}: no row skipped or repeated at a boundary");
+        assert_eq!(
+            seen, expected,
+            "mine={mine}: no row skipped or repeated at a boundary"
+        );
     }
 }

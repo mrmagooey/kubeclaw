@@ -248,7 +248,10 @@ where
 /// The name of the route's first path parameter (the only one, for the routes that take a scalar).
 async fn first_param_name<S: Send + Sync>(parts: &mut Parts, state: &S) -> String {
     match axum::extract::RawPathParams::from_request_parts(parts, state).await {
-        Ok(raw) => raw.iter().next().map_or_else(|| "id".to_string(), |(k, _)| k.to_string()),
+        Ok(raw) => raw
+            .iter()
+            .next()
+            .map_or_else(|| "id".to_string(), |(k, _)| k.to_string()),
         Err(_) => "id".to_string(),
     }
 }
@@ -404,7 +407,10 @@ mod tests {
         let de = &mut serde_json::Deserializer::from_slice(br#"{"zzz": 1}"#);
         let e = serde_path_to_error::deserialize::<_, B>(de).unwrap_err();
         // Serde reports the unknown field first for a document that has one; a missing one alone is its own code.
-        assert_eq!(shape(body_error(&e.path().to_string(), &e.inner().to_string())).1, "unknown_field");
+        assert_eq!(
+            shape(body_error(&e.path().to_string(), &e.inner().to_string())).1,
+            "unknown_field"
+        );
         let de = &mut serde_json::Deserializer::from_slice(b"{}");
         let e = serde_path_to_error::deserialize::<_, B>(de).unwrap_err();
         assert_eq!(
@@ -427,20 +433,39 @@ mod tests {
         }
     }
 
-    async fn answer(router: axum::Router, req: axum::http::Request<axum::body::Body>) -> (u16, serde_json::Value) {
+    async fn answer(
+        router: axum::Router,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> (u16, serde_json::Value) {
         use tower::ServiceExt;
         let resp = router.oneshot(req).await.unwrap();
         let status = resp.status().as_u16();
-        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null),
+        )
     }
 
     #[tokio::test]
     async fn a_malformed_path_parameter_names_its_own_key() {
-        let app = axum::Router::new().route("/things/:thing_id", axum::routing::get(|AdminPath(_): AdminPath<uuid::Uuid>| async {}));
-        let req = |p: &str| axum::http::Request::builder().uri(p).body(axum::body::Body::empty()).unwrap();
+        let app = axum::Router::new().route(
+            "/things/:thing_id",
+            axum::routing::get(|AdminPath(_): AdminPath<uuid::Uuid>| async {}),
+        );
+        let req = |p: &str| {
+            axum::http::Request::builder()
+                .uri(p)
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
         let (status, v) = answer(app.clone(), req("/things/nope")).await;
-        assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_thing_id"), Some("thing_id")));
+        assert_eq!(
+            (status, v["code"].as_str(), v["field"].as_str()),
+            (400, Some("invalid_thing_id"), Some("thing_id"))
+        );
         let (status, _) = answer(app, req("/things/00000000-0000-0000-0000-000000000001")).await;
         assert_eq!(status, 200);
     }
@@ -453,7 +478,10 @@ mod tests {
             #[allow(dead_code)]
             name: String,
         }
-        let app = axum::Router::new().route("/b", axum::routing::post(|StrictJson(_): StrictJson<B>| async {}));
+        let app = axum::Router::new().route(
+            "/b",
+            axum::routing::post(|StrictJson(_): StrictJson<B>| async {}),
+        );
         let post = |ct: Option<&str>, body: Vec<u8>| {
             let mut b = axum::http::Request::builder().method("POST").uri("/b");
             if let Some(ct) = ct {
@@ -462,14 +490,28 @@ mod tests {
             b.body(axum::body::Body::from(body)).unwrap()
         };
         let (status, v) = answer(app.clone(), post(Some("text/plain"), b"{}".to_vec())).await;
-        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_content_type")));
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("invalid_content_type"))
+        );
         let (status, v) = answer(app.clone(), post(None, b"{}".to_vec())).await;
-        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_content_type")));
-        let (status, v) = answer(app.clone(), post(Some("application/json"), b"{nope".to_vec())).await;
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (400, Some("invalid_content_type"))
+        );
+        let (status, v) = answer(
+            app.clone(),
+            post(Some("application/json"), b"{nope".to_vec()),
+        )
+        .await;
         assert_eq!((status, v["code"].as_str()), (400, Some("invalid_json")));
         let big = format!(r#"{{"name": "{}"}}"#, "x".repeat(3 << 20)).into_bytes();
         let (status, v) = answer(app, post(Some("application/json"), big)).await;
-        assert_eq!((status, v["code"].as_str()), (413, Some("body_too_large")), "{v}");
+        assert_eq!(
+            (status, v["code"].as_str()),
+            (413, Some("body_too_large")),
+            "{v}"
+        );
         assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
 

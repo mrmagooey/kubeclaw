@@ -34,7 +34,7 @@ use super::pagination::{exactly, invalid_cursor, Page};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
-use crate::delegation::{self, Session, ReadSurface};
+use crate::delegation::{self, ReadSurface, Session};
 
 const SCOPE: Scope = Scope::AuditRead;
 

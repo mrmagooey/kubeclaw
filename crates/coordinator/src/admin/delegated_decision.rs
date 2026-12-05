@@ -71,7 +71,7 @@ async fn pause_for_test(id: Uuid) {
 fn tool_grant_required() -> AdminError {
     AdminError::forbidden_because(
         "tool_grant_required",
-        "deciding this approval needs your own grant to invoke its tool; it is read-only for you",
+        "deciding this approval needs your own grant for everything the call uses (its tool, and any agent profile, credential or volume); it is read-only for you",
     )
 }
 

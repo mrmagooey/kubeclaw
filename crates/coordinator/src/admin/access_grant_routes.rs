@@ -219,17 +219,28 @@ async fn fill(
         let exhausted = (batch.len() as i64) < limit + 1;
         after = batch.last().map(|g| (g.created_at, g.id)).or(after);
         let flags = qualifier.flags(state, &batch).await?;
-        out.extend(batch.into_iter().zip(flags).filter(|(_, q)| want.is_none_or(|w| w == *q)));
+        out.extend(
+            batch
+                .into_iter()
+                .zip(flags)
+                .filter(|(_, q)| want.is_none_or(|w| w == *q)),
+        );
         if out.len() as i64 > limit {
             out.truncate(limit as usize);
             let next = out.last().map(|(g, _)| ts_id_key(g.created_at, g.id));
             return Ok(Filled { rows: out, next });
         }
         if exhausted {
-            return Ok(Filled { rows: out, next: None });
+            return Ok(Filled {
+                rows: out,
+                next: None,
+            });
         }
     }
-    Ok(Filled { rows: out, next: after.map(|(t, id)| ts_id_key(t, id)) })
+    Ok(Filled {
+        rows: out,
+        next: after.map(|(t, id)| ts_id_key(t, id)),
+    })
 }
 
 /// `GET /admin/access-grants?delegate=&target=&active=&grantor_qualifies=&limit=&cursor=`: newest first (keyset on `created_at`, `id`);
@@ -400,14 +411,18 @@ async fn create_route(
         .map_err(|e| internal("create", e))?
     {
         CreateOutcome::Created(g) => {
-            let flags = Qualifier::default().flags(&state, std::slice::from_ref(&*g)).await?;
+            let flags = Qualifier::default()
+                .flags(&state, std::slice::from_ref(&*g))
+                .await?;
             Ok((StatusCode::CREATED, Json(view(&g, flags[0]))))
         }
         CreateOutcome::Exists => Err(AdminError::conflict(
             "grant_exists",
             "an active grant for this delegate and target exists; revoke it first",
         )),
-        CreateOutcome::Refused(r) => Err(refusal_for(&state, principal, &body.delegate, &body.target, r).await?),
+        CreateOutcome::Refused(r) => {
+            Err(refusal_for(&state, principal, &body.delegate, &body.target, r).await?)
+        }
     }
 }
 

@@ -67,9 +67,19 @@ mod tests {
         instants(&mut v, APPROVAL_INSTANTS);
         assert_eq!(v["created_at"], "2026-12-06T09:30:00.123Z");
         // Everything that is not a listed top-level key is byte-identical, whatever it is named.
-        for k in ["note", "started_at", "task", "arguments", "result", "agent_run"] {
+        for k in [
+            "note",
+            "started_at",
+            "task",
+            "arguments",
+            "result",
+            "agent_run",
+        ] {
             assert_eq!(v[k], before[k], "{k}");
         }
-        assert_eq!(serde_json::to_string(&v["arguments"]).unwrap(), serde_json::to_string(&before["arguments"]).unwrap());
+        assert_eq!(
+            serde_json::to_string(&v["arguments"]).unwrap(),
+            serde_json::to_string(&before["arguments"]).unwrap()
+        );
     }
 }

@@ -30,7 +30,7 @@ use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::usage_routes::{report_range_named, rows_response, ReportRowResponse};
 use super::AdminState;
-use crate::delegation::{self, Session, ReadSurface};
+use crate::delegation::{self, ReadSurface, Session};
 
 /// A session or an API key; the answer is about the caller only.
 const OWN: Access = Access::Authenticated {
@@ -166,11 +166,18 @@ async fn own_usage_route(
     StrictQuery(q): StrictQuery<OwnUsageQuery>,
 ) -> Result<Json<UsageResponse>, AdminError> {
     let range = usage_range(&q.from_date, &q.to_date)?;
-    let (username, integration) = kubeclaw_store::rbac::username_and_integration(&state.pool, principal.0)
-        .await
-        .map_err(|e| internal("user lookup", e))?
-        .ok_or_else(AdminError::unauthorized)?;
-    usage_of(&state, principal.0, range, delegation::user_label(principal.0, &username, integration)).await
+    let (username, integration) =
+        kubeclaw_store::rbac::username_and_integration(&state.pool, principal.0)
+            .await
+            .map_err(|e| internal("user lookup", e))?
+            .ok_or_else(AdminError::unauthorized)?;
+    usage_of(
+        &state,
+        principal.0,
+        range,
+        delegation::user_label(principal.0, &username, integration),
+    )
+    .await
 }
 
 /// `GET /v1/delegated/usage?user=<username>[&from_date=&to_date=]` (`usage_read`): the usage of one user the caller holds an active grant
