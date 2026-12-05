@@ -8,7 +8,9 @@
 //! - [`StrictJson`]: an unknown body field is `400 unknown_field`, a missing one `400 missing_field`, a malformed document
 //!   `400 invalid_json`, a wrong type `400 invalid_body`, a missing content type `400 invalid_content_type`; with `field` where one input
 //!   is at fault. The body struct must carry `#[serde(deny_unknown_fields)]`. Messages are fixed text and never echo a value.
-//! - [`AdminPath`]: a path parameter that does not parse (a malformed id) is `400 invalid_<name>` with `field`, as JSON.
+//! - [`AdminPath`]: a path parameter that does not parse (a malformed id) is `400 invalid_<name>` with `field` (the route's actual
+//!   parameter name), as JSON.
+//! - An oversized body is `413 body_too_large` (the default 2 MiB extractor limit), a non-JSON content type `400 invalid_content_type`.
 //!
 //! Routes of a later cycle take these three in place of `AdminQuery`, `AdminJson` and `Path`.
 
@@ -219,8 +221,16 @@ where
         }
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
-            .map_err(|_| {
-                AdminError::bad_request("invalid_body", "the request body could not be read")
+            .map_err(|e| {
+                if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+                    AdminError::new(
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                        "body_too_large",
+                        "the request body is larger than this route accepts",
+                    )
+                } else {
+                    AdminError::bad_request("invalid_body", "the request body could not be read")
+                }
             })?;
         let de = &mut serde_json::Deserializer::from_slice(&bytes);
         serde_path_to_error::deserialize(de)
@@ -232,6 +242,14 @@ where
                     body_error(&e.path().to_string(), &e.inner().to_string())
                 }
             })
+    }
+}
+
+/// The name of the route's first path parameter (the only one, for the routes that take a scalar).
+async fn first_param_name<S: Send + Sync>(parts: &mut Parts, state: &S) -> String {
+    match axum::extract::RawPathParams::from_request_parts(parts, state).await {
+        Ok(raw) => raw.iter().next().map_or_else(|| "id".to_string(), |(k, _)| k.to_string()),
+        Err(_) => "id".to_string(),
     }
 }
 
@@ -252,9 +270,15 @@ where
         match axum::extract::Path::<T>::from_request_parts(parts, state).await {
             Ok(axum::extract::Path(v)) => Ok(AdminPath(v)),
             Err(PathRejection::FailedToDeserializePathParams(e)) => {
-                let key = match e.kind() {
-                    ErrorKind::ParseErrorAtKey { key, .. } => key.clone(),
-                    _ => "id".to_string(),
+                let named = match e.kind() {
+                    ErrorKind::ParseErrorAtKey { key, .. }
+                    | ErrorKind::InvalidUtf8InPathParam { key } => Some(key.clone()),
+                    _ => None,
+                };
+                // A single scalar parameter fails without its key: the route's own parameter name is the one at fault.
+                let key = match named {
+                    Some(k) => k,
+                    None => first_param_name(parts, state).await,
                 };
                 let f = echoable(&key);
                 Err(AdminError::bad_request(
@@ -360,6 +384,93 @@ mod tests {
             shape(e),
             (400, "invalid_body".into(), Some("scopes[0]".into()))
         );
+    }
+
+    /// The classification reads serde's own messages, so these use the REAL errors: a serde upgrade that rewords them fails here.
+    #[test]
+    fn real_serde_errors_are_classified() {
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct B {
+            #[allow(dead_code)]
+            name: String,
+        }
+        let de = &mut serde_json::Deserializer::from_slice(br#"{"name": "x", "zzz": 1}"#);
+        let e = serde_path_to_error::deserialize::<_, B>(de).unwrap_err();
+        assert_eq!(
+            shape(body_error(&e.path().to_string(), &e.inner().to_string())),
+            (400, "unknown_field".into(), Some("zzz".into()))
+        );
+        let de = &mut serde_json::Deserializer::from_slice(br#"{"zzz": 1}"#);
+        let e = serde_path_to_error::deserialize::<_, B>(de).unwrap_err();
+        // Serde reports the unknown field first for a document that has one; a missing one alone is its own code.
+        assert_eq!(shape(body_error(&e.path().to_string(), &e.inner().to_string())).1, "unknown_field");
+        let de = &mut serde_json::Deserializer::from_slice(b"{}");
+        let e = serde_path_to_error::deserialize::<_, B>(de).unwrap_err();
+        assert_eq!(
+            shape(body_error(&e.path().to_string(), &e.inner().to_string())),
+            (400, "missing_field".into(), Some("name".into()))
+        );
+        let de = &mut serde_json::Deserializer::from_slice(br#"{"name": 3}"#);
+        let e = serde_path_to_error::deserialize::<_, B>(de).unwrap_err();
+        assert_eq!(
+            shape(body_error(&e.path().to_string(), &e.inner().to_string())),
+            (400, "invalid_body".into(), Some("name".into()))
+        );
+        // The query side, with the real urlencoded errors.
+        for (raw, want) in [
+            ("user=a&zzz=1", ("unknown_parameter", "zzz")),
+            ("limit=1&limit=2", ("duplicate_parameter", "limit")),
+        ] {
+            let e = parse(raw).unwrap_err();
+            assert_eq!(shape(e), (400, want.0.into(), Some(want.1.into())), "{raw}");
+        }
+    }
+
+    async fn answer(router: axum::Router, req: axum::http::Request<axum::body::Body>) -> (u16, serde_json::Value) {
+        use tower::ServiceExt;
+        let resp = router.oneshot(req).await.unwrap();
+        let status = resp.status().as_u16();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    #[tokio::test]
+    async fn a_malformed_path_parameter_names_its_own_key() {
+        let app = axum::Router::new().route("/things/:thing_id", axum::routing::get(|AdminPath(_): AdminPath<uuid::Uuid>| async {}));
+        let req = |p: &str| axum::http::Request::builder().uri(p).body(axum::body::Body::empty()).unwrap();
+        let (status, v) = answer(app.clone(), req("/things/nope")).await;
+        assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some("invalid_thing_id"), Some("thing_id")));
+        let (status, _) = answer(app, req("/things/00000000-0000-0000-0000-000000000001")).await;
+        assert_eq!(status, 200);
+    }
+
+    #[tokio::test]
+    async fn the_body_extractor_answers_content_type_size_and_syntax_with_the_envelope() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct B {
+            #[allow(dead_code)]
+            name: String,
+        }
+        let app = axum::Router::new().route("/b", axum::routing::post(|StrictJson(_): StrictJson<B>| async {}));
+        let post = |ct: Option<&str>, body: Vec<u8>| {
+            let mut b = axum::http::Request::builder().method("POST").uri("/b");
+            if let Some(ct) = ct {
+                b = b.header("content-type", ct);
+            }
+            b.body(axum::body::Body::from(body)).unwrap()
+        };
+        let (status, v) = answer(app.clone(), post(Some("text/plain"), b"{}".to_vec())).await;
+        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_content_type")));
+        let (status, v) = answer(app.clone(), post(None, b"{}".to_vec())).await;
+        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_content_type")));
+        let (status, v) = answer(app.clone(), post(Some("application/json"), b"{nope".to_vec())).await;
+        assert_eq!((status, v["code"].as_str()), (400, Some("invalid_json")));
+        let big = format!(r#"{{"name": "{}"}}"#, "x".repeat(3 << 20)).into_bytes();
+        let (status, v) = answer(app, post(Some("application/json"), big)).await;
+        assert_eq!((status, v["code"].as_str()), (413, Some("body_too_large")), "{v}");
+        assert!(v["message"].as_str().is_some_and(|m| !m.is_empty()));
     }
 
     #[test]
