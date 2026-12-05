@@ -510,7 +510,7 @@ async fn create_and_revoke_are_audited_without_the_key() {
     )
     .await;
     let reasons: Vec<String> = sqlx::query_scalar(
-        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'admin:api_keys' ORDER BY created_at, id",
+        "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'admin:users' AND reason LIKE '% api key %' ORDER BY created_at, id",
     )
     .bind(alice)
     .fetch_all(&e.pool)

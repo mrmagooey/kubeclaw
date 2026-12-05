@@ -1781,7 +1781,7 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
   every session of that user issued before it, but does NOT revoke their keys. For an account believed compromised:
   `user disable`, `api-key list` and `api-key revoke` each key, `user set-password`, then `user enable`.
 * `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
-  (`resource` `admin:api_keys`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
+  (`resource` `admin:users`, reason `create api key ...` / `revoke api key ...`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
   not audited.
 * A key cannot create keys: `POST .../api-keys` authenticated by an API key is 403 `api_key_cannot_mint` (for any user,
   including its own owner), so a leaked key cannot make itself persistent. Listing and revoking with a key are allowed;

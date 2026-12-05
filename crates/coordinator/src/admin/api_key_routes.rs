@@ -73,13 +73,14 @@ async fn authorize(
     }
 }
 
-/// One audit row per mutation (`verb = 'admin'`); never the key.
+/// One audit row per mutation (`verb = 'admin'`); never the key. Resource `admin:users`, the canonical resource behind these routes
+/// (N1, docs/reviews/2026-12-06-rbac-review-triage.md; it was the non-canonical label `admin:api_keys`).
 async fn audit(state: &AdminState, admin: PrincipalId, reason: &str) {
     if let Err(e) = kubeclaw_store::audit::insert_audit(
         &state.pool,
         admin.0,
         "admin",
-        "admin:api_keys",
+        "admin:users",
         "allow",
         reason,
         Some("admin"),
