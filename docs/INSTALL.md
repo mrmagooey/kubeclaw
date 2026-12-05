@@ -1778,8 +1778,10 @@ curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admi
 * A key is refused (401 `unauthorized`, the same body as any bad token) when unknown, revoked, expired, or when its owner is
   disabled. Unlike a session, it works again if the owner is re-enabled and the key has not been revoked. Revoke keys
   of a departing user; deleting the user also deletes their keys. Setting a user's password (`user set-password`) ends
-  every session of that user issued before it, but does NOT revoke their keys. For an account believed compromised:
-  `user disable`, `api-key list` and `api-key revoke` each key, `user set-password`, then `user enable`.
+  every session of that user issued before it, but does NOT revoke their keys: they are revoked with
+  `kubeclaw-admin api-key revoke-all --username <name>` (`DELETE /admin/users/:username/api-keys`, `admin admin:users`, the
+  escalation guard of creating a key for that user; one audit row naming the user and the number of keys; repeatable). For an
+  account believed compromised: `user disable`, `api-key revoke-all`, `user set-password`, then `user enable`.
 * `last_used_at` is updated at most once a minute per key. Key creation and revocation write `authz_audit` rows
   (`resource` `admin:users`, reason `create api key ...` / `revoke api key ...`). Failed bearer attempts are not throttled (a 256-bit key cannot be guessed) and are
   not audited.

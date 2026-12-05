@@ -227,6 +227,22 @@ pub async fn revoke(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Result<bo
     Ok(r.rows_affected() > 0)
 }
 
+/// Revokes every unrevoked key of `user_id` in one transaction (O2) and, when `actor` is `Some`, writes the detail audit row
+/// (`user:<username>`, the number of keys revoked) in the same transaction. Returns the number revoked; revoking a user with none is `0`.
+pub async fn revoke_all_as(pool: &PgPool, user_id: Uuid, username: &str, actor: Option<Uuid>) -> anyhow::Result<u64> {
+    let mut tx = pool.begin().await?;
+    let n = sqlx::query("UPDATE admin_api_key SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    if let Some(actor) = actor {
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("user:{username}"), &format!("revoked {n} api keys of {username:?}")).await?;
+    }
+    tx.commit().await?;
+    Ok(n)
+}
+
 /// What a valid key authenticates as: its owning user and whether it carries the `approvals` flag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyAuth {

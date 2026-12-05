@@ -1619,6 +1619,14 @@ enum ApiKeyAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Revoke EVERY key of a user in one step (idempotent). Requires admin:users and the same escalation guard as creating a key for
+    /// that user. Use it after a password reset: a reset ends sessions, not keys.
+    RevokeAll {
+        #[arg(long)]
+        username: String,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -5239,6 +5247,22 @@ async fn run() -> anyhow::Result<()> {
                 }
                 println!("revoked {id}");
             }
+            ApiKeyAction::RevokeAll {
+                username,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .delete(admin_url(&cli.url, &["users", &username, "api-keys"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("revoked every API key of {username}");
+            }
         },
         Command::Schedule(ScheduleArgs { action }) => match action {
             ScheduleAction::List {
@@ -6602,6 +6626,19 @@ mod tests {
             "t",
         ])
         .is_err());
+    }
+
+    #[test]
+    fn api_key_revoke_all_parses_and_needs_a_username() {
+        let cli = Cli::try_parse_from([
+            "kubeclaw-admin", "--url", "http://x", "api-key", "revoke-all", "--username", "alice", "--token", "t",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::ApiKey(ApiKeyArgs { action: ApiKeyAction::RevokeAll { .. } })
+        ));
+        assert!(Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "api-key", "revoke-all", "--token", "t"]).is_err());
     }
 
     #[test]

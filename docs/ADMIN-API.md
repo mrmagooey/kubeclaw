@@ -520,6 +520,10 @@ Read. One key row, or `404 api_key_not_found` (also for a key id that belongs to
 Admin (or the owner). Revokes the key: `revoked_at` is set and the row stays for audit. `204`; idempotent for an
 existing key; `404 api_key_not_found` otherwise. Creation and revocation are audited without the key.
 
+### DELETE /admin/users/:username/api-keys
+
+Admin on `admin:users` (not available to the key's owner as self-service; the owner revokes keys one by one). Revokes every unrevoked API key of the user in one transaction: `204`, also when the user has no live key, so repeating it is `204`. `404 user_not_found` for an unknown user. The escalation guard of creating a key for another user applies (the caller must hold every grant the user holds and the operator right of every scope of the user's delegated grants, else `403 escalation_refused`); revoking one's own keys skips it. Writes one detail `authz_audit` row in the same transaction (verb `admin`, resource `user:<username>`, reason `revoked <n> api keys of "<username>"`), next to the access check's own row. Login sessions are not touched (a password reset ends them).
+
 ## Identities
 
 Grant `admin:users`. An identity links a `(provider, subject)` pair, such as a chat-channel sender, to a user.

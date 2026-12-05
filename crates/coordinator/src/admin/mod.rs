@@ -756,6 +756,7 @@ fn router_routes() -> AdminRoutes {
         .put("/admin/users/:username/integration", user_routes::set_integration_route, Access::admin("admin:users"))
         .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, SELF_OR_ADMIN_KEYS)
         .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, SELF_OR_ADMIN_KEYS)
+        .delete("/admin/users/:username/api-keys", api_key_routes::revoke_all_api_keys_route, Access::admin("admin:users"))
         .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, SELF_OR_ADMIN_KEYS)
         .delete("/admin/users/:username/api-keys/:id", api_key_routes::revoke_api_key_route, SELF_OR_ADMIN_KEYS)
         .get("/admin/registration", registration_routes::get_registration_route, Access::read("admin:registration"))
