@@ -424,26 +424,41 @@ async fn decision_route(
     let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
     let decision = parse_decision(&body.decision)?;
+    let decider = Decider::Owner(principal.0);
+    let (status, view) = decide_and_await(&state, id, principal, decision, &body.arguments_sha256, decider, Surface::Api).await?;
+    Ok((status, Json(to_json(&view))).into_response())
+}
+
+/// The shared tail of the owner's and the delegate's decision routes: hands the decision to the registry (`IdCheck::Api` as the stored
+/// `owner`: published, owned, digest), falls back to the parked path when the registry does not know the id (P8; `decider` and `surface`
+/// say who decided), and awaits the gate's acknowledgement. The first thing it does is `decide_by_id` (no await before it), so a check
+/// made just before calling it is the last thing before the in-memory hand-off.
+#[allow(clippy::result_large_err)]
+pub(crate) async fn decide_and_await(
+    state: &AdminState,
+    id: Uuid,
+    owner: PrincipalId,
+    decision: Decision,
+    digest: &str,
+    decider: Decider,
+    surface: Surface,
+) -> Result<(StatusCode, ApprovalView), AdminError> {
     let (ack, acked) = tokio::sync::oneshot::channel();
     let decided = state.turns.approvals().decide_by_id(
         id,
-        IdCheck::Api {
-            principal,
-            arguments_sha256: &body.arguments_sha256,
-        },
+        IdCheck::Api { principal: owner, arguments_sha256: digest },
         decision,
         false,
-        Surface::Api,
+        surface.clone(),
         Some(ack),
     );
     // P8: the registry did not know the id; a parked request is decided in the store instead (200, 404 or 409 from that transaction).
     if matches!(decided, Err(DecideError::NotFound)) {
-        if let Some(view) = decide_parked_route(&state, id, decision, Decider::Owner(principal.0), &body.arguments_sha256, Surface::Api).await? {
-            return Ok((StatusCode::OK, Json(to_json(&view))).into_response());
+        if let Some(view) = decide_parked_route(state, id, decision, decider, digest, surface).await? {
+            return Ok((StatusCode::OK, view));
         }
     }
-    let (status, view) = await_decision(&state, id, Some(principal.0), decided, acked).await?;
-    Ok((status, Json(to_json(&view))).into_response())
+    await_decision(state, id, Some(owner.0), decided, acked).await
 }
 
 fn sse_event(name: &str, data: &Value) -> Event {

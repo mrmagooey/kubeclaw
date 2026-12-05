@@ -6,12 +6,15 @@
 //!   the scope answers the same 404 as a missing id; `?user=` unknown or not visible is `delegation::user_not_found`.
 //! - The object is the operator's approval view (tool, reasons, rationale, conversation ref, turn id, agent run with its API key) with
 //!   `arguments_sha256` removed and no `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`. Foreground (registry)
-//!   and parked (stored) approvals both appear, as on the owner route.
+//!   and parked (stored) approvals both appear, as on the owner route. `decided_by` (the delegate that decided) is shown only to that
+//!   delegate themself, `null` to every other delegate; the owner and operator views keep it.
 //! - `can_decide` (D9) is true only for a PENDING approval whose owner the caller holds `approvals_decide` on AND whose tool resource the
 //!   caller's own grants cover (`delegation::decidable`, the rule the decision route uses too); then, and only then, the object also
 //!   carries `arguments` and `arguments_sha256` exactly as the owner's `/v1/approvals/:id` shows them, after the first-delivery audit
 //!   row of that (delegate, approval) pair is written (D10; if it cannot be written nothing is delivered and `can_decide` stays false).
-//!   The rule is evaluated per delivery, so a frame after a revoke carries neither.
+//!   The rule is evaluated per delivery, so a frame after a revoke carries neither. A list, a snapshot and a single read load the
+//!   caller's active grants once and read the caller's effective grants at most once (`delegation::Delegate`); a stream EVENT
+//!   re-reads the grant and the effective grants afresh.
 //! - The stream delivers `approval.created` and `approval.resolved` of visible owners. The grant is re-read before EACH event and at each
 //!   keepalive (the keepalive also re-checks the session and reloads the candidate owners); an owner that is no longer visible gets
 //!   nothing. A grant created while the stream is open starts delivering at the next keepalive.
@@ -27,7 +30,7 @@ use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use kubeclaw_store::access_grant::Scope;
+use kubeclaw_store::access_grant::{self, GrantRow, Scope};
 use kubeclaw_store::approval_request::{self, ParkedApproval};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
@@ -37,16 +40,16 @@ use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
 use super::approval_api::{
-    arguments_value, check_state, internal, merged, not_found, parse_id, pending_page, row_view, to_json,
-    StreamPermit,
+    arguments_value, check_state, internal, merged, not_found, parse_id, pending_page, row_view,
+    to_json, StreamPermit,
 };
 use super::delegated_api::DELEGATED;
+use super::delegated_decision;
 use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::AdminState;
-use super::delegated_decision;
-use crate::delegation::{self, require_session, Subject, Target};
+use crate::delegation::{self, require_session, Delegate, Subject, Target};
 use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView};
 
 const SCOPE: Scope = Scope::ApprovalsRead;
@@ -55,7 +58,11 @@ pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/delegated/approvals", list_route, DELEGATED)
         .get("/v1/delegated/approvals/:id", get_route, DELEGATED)
-        .post("/v1/delegated/approvals/:id/decision", delegated_decision::decision_route, DELEGATED)
+        .post(
+            "/v1/delegated/approvals/:id/decision",
+            delegated_decision::decision_route,
+            DELEGATED,
+        )
 }
 
 /// The event stream route, merged outside the request timeout.
@@ -63,11 +70,15 @@ pub(crate) fn stream_routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/delegated/approvals/events", events_route, DELEGATED)
 }
 
-/// The delegated object: the operator view without `arguments_sha256`, with the owner's label and `can_decide: false`.
-pub(crate) fn delegated_json(view: &ApprovalView, label: &Value) -> Value {
+/// The delegated object: the operator view without `arguments_sha256`, with the owner's label and `can_decide: false`. `decided_by` is
+/// kept only when it is `caller` themself (one delegate never learns who else decided).
+pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: PrincipalId) -> Value {
     let mut v = to_json(view);
     if let Some(o) = v.as_object_mut() {
         o.remove("arguments_sha256");
+        if !view.decided_by.as_ref().is_some_and(|d| d.id == caller.0) {
+            o.insert("decided_by".into(), Value::Null);
+        }
     }
     v["user"] = label.clone();
     v["can_decide"] = json!(false);
@@ -82,22 +93,37 @@ pub(crate) async fn canonical_arguments(state: &AdminState, view: &ApprovalView)
     if !view.parked {
         return None;
     }
-    approval_request::parked_arguments(&state.pool, view.id, view.principal.0).await.ok().flatten()
+    approval_request::parked_arguments(&state.pool, view.id, view.principal.0)
+        .await
+        .ok()
+        .flatten()
 }
 
 /// The object a delegate is served for `view` (D6, D9, D10): [`delegated_json`], plus `can_decide: true`, `arguments` and
-/// `arguments_sha256` when `delegation::decidable` allows it. Every failure on the way (a lookup, the audit row) serves the read-only
-/// object: arguments are delivered only when everything that licenses them is in hand.
-pub(crate) async fn project(state: &AdminState, caller: PrincipalId, view: &ApprovalView, label: &Value) -> Value {
-    let mut v = delegated_json(view, label);
+/// `arguments_sha256` when `delegation::decidable_with` allows it. `grant` is the caller's active grant on the view's owner, as the
+/// caller looked it up (once per request for lists, afresh for a stream event). Every failure on the way (a lookup, the audit row) serves
+/// the read-only object: arguments are delivered only when everything that licenses them is in hand.
+pub(crate) async fn project(
+    state: &AdminState,
+    who: &Delegate<'_>,
+    grant: Option<&GrantRow>,
+    view: &ApprovalView,
+    label: &Value,
+) -> Value {
+    let mut v = delegated_json(view, label, who.id);
     if view.state != ApprovalState::Pending {
         return v;
     }
     let Some(canonical) = canonical_arguments(state, view).await else {
         return v;
     };
-    let subject = Subject { owner: view.principal.0, tool: &view.tool, source: &view.source, canonical_args: Some(&canonical) };
-    let grant = match delegation::decidable(&state.pool, state.policy.as_ref(), caller, true, &subject).await {
+    let subject = Subject {
+        owner: view.principal.0,
+        tool: &view.tool,
+        source: &view.source,
+        canonical_args: Some(&canonical),
+    };
+    let grant = match delegation::decidable_with(who, grant.cloned(), true, &subject).await {
         Ok(Some(g)) => g,
         Ok(None) => return v,
         Err(e) => {
@@ -105,7 +131,15 @@ pub(crate) async fn project(state: &AdminState, caller: PrincipalId, view: &Appr
             return v;
         }
     };
-    if let Err(e) = delegation::record_argument_delivery(&state.pool, view.principal.0, caller, view.id, grant.id).await {
+    if let Err(e) = delegation::record_argument_delivery(
+        &state.pool,
+        view.principal.0,
+        who.id,
+        view.id,
+        grant.id,
+    )
+    .await
+    {
         tracing::error!(error = %e, approval = %view.id, "writing the argument delivery audit row failed; the arguments are not delivered");
         return v;
     }
@@ -113,6 +147,17 @@ pub(crate) async fn project(state: &AdminState, caller: PrincipalId, view: &Appr
     v["arguments"] = arguments_value(canonical);
     v["arguments_sha256"] = json!(view.arguments_sha256);
     v
+}
+
+/// The caller's active grants by target, loaded once for a list or a snapshot.
+async fn active_grants(
+    state: &AdminState,
+    caller: PrincipalId,
+) -> Result<HashMap<Uuid, GrantRow>, AdminError> {
+    let grants = access_grant::active_for_delegate(&state.pool, caller.0)
+        .await
+        .map_err(internal)?;
+    Ok(grants.into_iter().map(|g| (g.target_id, g)).collect())
 }
 
 /// The label of `owner` among `labels`, `null` when it is not a target.
@@ -168,14 +213,28 @@ async fn list_route(
             next_cursor: None,
         }));
     }
+    let who = Delegate::new(state.policy.as_ref(), caller);
+    let grants = active_grants(&state, caller).await?;
     if q.state.as_deref() == Some("pending") {
         let views = pending_views(&state, &principals).await?;
         let page = pending_page(views, after, page.limit);
         let mut items = Vec::with_capacity(page.items.len());
         for v in &page.items {
-            items.push(project(&state, caller, v, label_of(&labels, v.principal.0)).await);
+            items.push(
+                project(
+                    &state,
+                    &who,
+                    grants.get(&v.principal.0),
+                    v,
+                    label_of(&labels, v.principal.0),
+                )
+                .await,
+            );
         }
-        return Ok(Json(Page { items, next_cursor: page.next_cursor }));
+        return Ok(Json(Page {
+            items,
+            next_cursor: page.next_cursor,
+        }));
     }
     let rows = approval_request::list_page_for(
         &state.pool,
@@ -190,7 +249,14 @@ async fn list_route(
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
         items.push(
-            project(&state, caller, &row_view(&state, r).await, label_of(&labels, r.principal)).await,
+            project(
+                &state,
+                &who,
+                grants.get(&r.principal),
+                &row_view(&state, r).await,
+                label_of(&labels, r.principal),
+            )
+            .await,
         );
     }
     Ok(Json(Page {
@@ -204,14 +270,11 @@ async fn visible_owner(
     state: &AdminState,
     caller: PrincipalId,
     owner: Uuid,
-) -> Result<Target, AdminError> {
-    match delegation::can(&state.pool, caller, SCOPE, owner)
+) -> Result<GrantRow, AdminError> {
+    delegation::can(&state.pool, caller, SCOPE, owner)
         .await
         .map_err(internal)?
-    {
-        Some(g) => Ok(Target::from_grant(&g)),
-        None => Err(not_found()),
-    }
+        .ok_or_else(not_found)
 }
 
 /// `GET /v1/delegated/approvals/:id`: the object when its stored owner is visible; its arguments only when `project` allows (D9).
@@ -222,16 +285,36 @@ async fn get_route(
 ) -> Result<Json<Value>, AdminError> {
     let caller = require_session(&authed)?;
     let id = parse_id(&id)?;
+    let who = Delegate::new(state.policy.as_ref(), caller);
     if let Some((view, _canonical)) = state.turns.approvals().get(id) {
-        let target = visible_owner(&state, caller, view.principal.0).await?;
-        return Ok(Json(project(&state, caller, &view, &target.label()).await));
+        let grant = visible_owner(&state, caller, view.principal.0).await?;
+        return Ok(Json(
+            project(
+                &state,
+                &who,
+                Some(&grant),
+                &view,
+                &Target::from_grant(&grant).label(),
+            )
+            .await,
+        ));
     }
     let row = approval_request::get(&state.pool, id)
         .await
         .map_err(internal)?
         .ok_or_else(not_found)?;
-    let target = visible_owner(&state, caller, row.principal).await?;
-    Ok(Json(project(&state, caller, &row_view(&state, &row).await, &target.label()).await))
+    let grant = visible_owner(&state, caller, row.principal).await?;
+    let view = row_view(&state, &row).await;
+    Ok(Json(
+        project(
+            &state,
+            &who,
+            Some(&grant),
+            &view,
+            &Target::from_grant(&grant).label(),
+        )
+        .await,
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -268,7 +351,19 @@ impl Feed {
             self.candidates.labels.remove(&owner);
             return None;
         };
-        Some(sse_event(name, &project(&self.state, self.caller, &view, &Target::from_grant(&grant).label()).await))
+        // Fresh per event: the grant above and the caller's effective grants (a new `Delegate`) are read now, not at snapshot time.
+        let who = Delegate::new(self.state.policy.as_ref(), self.caller);
+        Some(sse_event(
+            name,
+            &project(
+                &self.state,
+                &who,
+                Some(&grant),
+                &view,
+                &Target::from_grant(&grant).label(),
+            )
+            .await,
+        ))
     }
 
     /// Re-checks the session and reloads the candidates; `false` ends the stream. Fails closed: when the session check errors
@@ -317,9 +412,20 @@ async fn events_route(
         pending_views(&state, &principals).await?
     };
     let labels = delegation::labels(&visible);
+    let who = Delegate::new(state.policy.as_ref(), caller);
+    let grants = active_grants(&state, caller).await?;
     let mut items: Vec<Value> = Vec::with_capacity(snapshot.len());
     for v in &snapshot {
-        items.push(project(&state, caller, v, label_of(&labels, v.principal.0)).await);
+        items.push(
+            project(
+                &state,
+                &who,
+                grants.get(&v.principal.0),
+                v,
+                label_of(&labels, v.principal.0),
+            )
+            .await,
+        );
     }
     let feed = Feed {
         in_snapshot: snapshot.iter().map(|v| v.id).collect(),

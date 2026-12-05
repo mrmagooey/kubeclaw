@@ -230,7 +230,8 @@ async fn write_resolution(
             tokio::time::sleep(d).await;
         }
     }
-    let committed = write(pool, view, qualified_tool, state, resolution, audit_reason, &via, by).await;
+    let w = Write { state, resolution, audit_reason, via: &via, by };
+    let committed = write(pool, view, qualified_tool, &w).await;
     // The task announces what it wrote, so a gate dropped after the commit still produces the event and the ack.
     let mut announced = intended;
     if state == ApprovalState::Approved && !committed {
@@ -244,18 +245,19 @@ async fn write_resolution(
     let _ = done.send(committed);
 }
 
-/// The transactional write with its fallbacks; `true` when the transaction committed with `state`.
-#[allow(clippy::too_many_arguments)]
-async fn write(
-    pool: &PgPool,
-    view: &ApprovalView,
-    qualified_tool: &str,
+/// What [`write`] records: the resolution, its audit facts and the delegate behind it.
+#[derive(Clone, Copy)]
+struct Write<'a> {
     state: ApprovalState,
     resolution: Resolution,
-    audit_reason: &str,
-    via: &str,
+    audit_reason: &'a str,
+    via: &'a str,
     by: Option<approval_request::DelegateDecision>,
-) -> bool {
+}
+
+/// The transactional write with its fallbacks; `true` when the transaction committed with `state`.
+async fn write(pool: &PgPool, view: &ApprovalView, qualified_tool: &str, w: &Write<'_>) -> bool {
+    let Write { state, resolution, audit_reason, via, by } = *w;
     let (state_s, resolution_s) = (state.as_str(), resolution.as_str());
     let audit = ApprovalAudit {
         principal: view.principal.0,
@@ -281,7 +283,7 @@ async fn write(
         if let Err(e) = approval_request::resolve_row(pool, view.id, "cancelled", "record_failed").await {
             tracing::error!(approval_id = %view.id, error = %e, "marking the approval record_failed failed");
         }
-    } else if let Err(e) = approval_request::resolve_row(pool, view.id, state_s, resolution_s).await {
+    } else if let Err(e) = approval_request::resolve_row_by(pool, view.id, state_s, resolution_s, by).await {
         tracing::error!(approval_id = %view.id, state = state_s, error = %e, "row-only approval update failed");
     }
     false

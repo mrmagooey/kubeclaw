@@ -376,10 +376,10 @@ async fn the_stream_drops_an_expired_grant_and_a_delegate_flagged_integration() 
     dh::expire(&d.aw.w.pool, g).await;
     assert_sentinel_next(&mut sse, &alice, &carol, "expired").await;
 
-    // An integration delegate has no active grant at all, so no sentinel is visible while the flag is set: the filtered ping is
-    // given time to be consumed (a late consumer would deliver it once the flag is cleared, failing the test), the flag is cleared
-    // and the sentinel must be the next frame.
-    let d = world().await;
+    // An integration delegate has no active grant at all. The stream runs with a short keepalive and is synchronised on it, never on
+    // the clock: a keepalive reloads the visible owners, and once a SECOND keepalive has been seen, every event published before the
+    // first one has been consumed (an event still queued is the only ready branch of the stream's loop after the first keepalive).
+    let d = world_with(vec![], Some(Duration::from_millis(150))).await;
     dh::grant(&d.aw.w.pool, "bob", "carol", &[Scope::Activity], "root").await;
     d.grant("bob", "alice", &[Scope::Activity]).await;
     let (alice, carol) = two_entries(&d).await;
@@ -389,15 +389,23 @@ async fn the_stream_drops_an_expired_grant_and_a_delegate_flagged_integration() 
             .await
             .unwrap()
     );
+    sse.keepalives(2).await;
     ping(&alice, "filtered");
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    sse.keepalives(2).await;
     assert!(
         access_grant::set_integration(&d.aw.w.pool, d.aw.bob.0, false)
             .await
             .unwrap()
     );
+    sse.keepalives(2).await;
     ping(&carol, "sentinel");
-    let f = sse.next().await;
+    let f = loop {
+        let f = sse.next().await;
+        // The reload that restores the grants may send a snapshot first; an event frame must be the sentinel.
+        if f.name != "snapshot" {
+            break f;
+        }
+    };
     assert_eq!(f.data["call_id"], "sentinel", "integration delegate");
 }
 

@@ -628,3 +628,29 @@ async fn set_integration_flips_the_flag_and_reports_unknown_users() {
             .target_integration
     );
 }
+
+#[tokio::test]
+async fn decider_grant_holds_only_for_the_live_decide_grant_of_that_pair() {
+    let w = world().await;
+    let mut new = grant(&w, w.alice, w.bob);
+    new.scopes = vec![Scope::ApprovalsDecide];
+    let g = created(&w, new).await;
+    let holds = |grant: Uuid, d: Uuid, o: Uuid| {
+        let pool = w.pool.clone();
+        async move { ag::decider_grant_holds(&pool, grant, d, o).await.unwrap() }
+    };
+    assert!(holds(g.id, w.alice, w.bob).await);
+    assert!(!holds(g.id, w.bob, w.alice).await, "another delegate");
+    assert!(!holds(g.id, w.alice, w.op).await, "another target");
+    assert!(!holds(Uuid::new_v4(), w.alice, w.bob).await, "another grant id");
+    expire(&w, g.id).await;
+    assert!(!holds(g.id, w.alice, w.bob).await, "expired");
+    let g2 = created(&w, grant(&w, w.alice, w.op)).await;
+    assert!(!holds(g2.id, w.alice, w.op).await, "approvals_read alone does not decide");
+    let mut again = grant(&w, w.alice, w.bob);
+    again.scopes = vec![Scope::ApprovalsDecide];
+    let g3 = created(&w, again).await;
+    assert!(holds(g3.id, w.alice, w.bob).await);
+    ag::revoke(&w.pool, g3.id, w.op).await.unwrap();
+    assert!(!holds(g3.id, w.alice, w.bob).await, "revoked");
+}

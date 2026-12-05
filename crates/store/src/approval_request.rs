@@ -184,12 +184,18 @@ pub async fn resolve_with_audit_by(
 
 /// The same conditional update without an audit row. Returns whether a pending row was resolved.
 pub async fn resolve_row(pool: &PgPool, id: Uuid, state: &str, resolution: &str) -> anyhow::Result<bool> {
+    resolve_row_by(pool, id, state, resolution, None).await
+}
+
+/// [`resolve_row`] keeping the delegate and grant of a delegate's decision (the fallback of a failed audited write must not turn a
+/// `delegate` resolution into one with no named decider).
+pub async fn resolve_row_by(pool: &PgPool, id: Uuid, state: &str, resolution: &str, by: Option<DelegateDecision>) -> anyhow::Result<bool> {
     let r = sqlx::query(RESOLVE_SQL)
         .bind(id)
         .bind(state)
         .bind(resolution)
-        .bind(None::<Uuid>)
-        .bind(None::<Uuid>)
+        .bind(by.map(|d| d.delegate))
+        .bind(by.map(|d| d.grant_id))
         .execute(pool)
         .await?;
     Ok(r.rows_affected() > 0)

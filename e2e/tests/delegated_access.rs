@@ -10,6 +10,13 @@
 //
 // Requires a cluster built from this branch (migration 0102). The usage rows are inserted directly (no model request is made) and
 // removed again; the users stay (users are never deleted), their grants are swept before and after.
+//
+// The second test (migration 0103, cycle 3) decides: a target's direct tool call (`POST /v1/tool-calls`, as tool_call_api.rs) parks on
+// an approval, an operator grants a delegate `approvals_decide`, the delegate (who holds `invoke` on the tool) sees the arguments on
+// `/v1/delegated/approvals`, approves with the digest, the call completes, and the owner sees resolution `delegate` and `decided_by`.
+// As tool_call_api.rs it gives the system channel `kubeclaw-api` a ceiling role and puts it back afterwards (restore guard); the gated
+// tool is `tool-http-get` under a name only this file uses. Needs `KUBECLAW_AGENT_RUN_API=true` in the e2e overlay and
+// `--test-threads=1`.
 mod support;
 
 use std::time::Duration;
@@ -276,5 +283,381 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
         "an integration delegate is refused: {refused}"
     );
     op(&admin, &["user", "set-integration", DELEGATE, "off"], None)?;
+    Ok(())
+}
+
+// ---- deciding (cycle 3) ----
+
+const OWNER: &str = "delegated-owner";
+const OWNER_PW: &str = "delegated-owner-password-1";
+const SEED_INSTANCE: &str = "delegdec-seed";
+const API_INSTANCE: &str = "kubeclaw-api";
+const CEILING_ROLE: &str = "delegdec-api-caller";
+const TOOL_ROLE: &str = "delegdec-tool-holder";
+const GATED: &str = "delegdec_gated";
+const BUDGET: Duration = Duration::from_secs(120);
+
+fn op_file(admin: &AdminSession, args: &[&str], body: &Value) -> Result<String> {
+    let path = std::env::temp_dir().join(format!("{}.json", unique("delegdec-e2e")));
+    std::fs::write(&path, body.to_string())?;
+    let mut full = args.to_vec();
+    full.extend(["--file", path.to_str().unwrap()]);
+    let out = op(admin, &full, None);
+    let _ = std::fs::remove_file(&path);
+    out
+}
+
+fn api_instance_body(original: &Value, ceiling_role: Option<&str>) -> Value {
+    let mut body = json!({"id": API_INSTANCE, "type": "api", "config": original["config"].clone()});
+    for key in ["system_prompt", "conversation_retention_days"] {
+        if !original[key].is_null() {
+            body[key] = original[key].clone();
+        }
+    }
+    if let Some(role) = ceiling_role {
+        body["ceiling_role"] = json!(role);
+    }
+    body
+}
+
+fn sweep_decide() {
+    let users = format!("(SELECT id FROM \"user\" WHERE username IN ('{DELEGATE}', '{OWNER}'))");
+    for sql in [
+        format!("UPDATE tool_manifest SET requires_approval = false WHERE name = '{GATED}'"),
+        format!("DELETE FROM access_grant WHERE delegate_id IN {users} OR target_id IN {users}"),
+        format!(
+            "DELETE FROM conversation WHERE channel_instance_id = '{API_INSTANCE}' AND owner_principal IN (SELECT id FROM \"user\" WHERE username = '{OWNER}')"
+        ),
+        format!("DELETE FROM task WHERE source = 'agent' AND principal IN (SELECT id FROM \"user\" WHERE username = '{OWNER}')"),
+        format!("DELETE FROM admin_api_key WHERE user_id IN {users}"),
+    ] {
+        if let Err(e) = psql_scalar(&sql) {
+            eprintln!("delegated_access cleanup failed ({sql}): {e:#}");
+        }
+    }
+}
+
+/// Puts `kubeclaw-api` back as it was, removes this test's roles and bindings and sweeps its rows (also on a failed assertion).
+struct DecideGuard {
+    admin: AdminSession,
+    original: Value,
+}
+
+impl Drop for DecideGuard {
+    fn drop(&mut self) {
+        let restore = api_instance_body(
+            &self.original,
+            self.original["ceiling_role"]
+                .as_str()
+                .filter(|r| *r != CEILING_ROLE),
+        );
+        if let Err(e) = op_file(&self.admin, &["channel-instance", "put"], &restore) {
+            eprintln!("delegated_access cleanup: restoring {API_INSTANCE} failed: {e:#}");
+        }
+        let _ = op(
+            &self.admin,
+            &[
+                "binding",
+                "delete",
+                "--role",
+                TOOL_ROLE,
+                "--subject-kind",
+                "user",
+                "--subject",
+                DELEGATE,
+            ],
+            None,
+        );
+        for role in [CEILING_ROLE, TOOL_ROLE] {
+            let _ = op(&self.admin, &["role", "delete", role], None);
+        }
+        sweep_decide();
+    }
+}
+
+#[test]
+fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees_who_decided(
+) -> Result<()> {
+    ensure_control_plane()?;
+    let _ring = shared_ring();
+    sweep_decide();
+    let admin = admin_session(ADMIN, ADMIN_PW)?;
+    let original: Value = serde_json::from_str(&op(&admin, &["channel-instance", "get", API_INSTANCE], None).with_context(|| {
+        format!("the system channel {API_INSTANCE} does not exist: the cluster needs KUBECLAW_AGENT_RUN_API=true (cluster-refresh.sh)")
+    })?)?;
+    let guard = DecideGuard { admin, original };
+    let admin = &guard.admin;
+
+    // ---- the owner, the gated tool, the API channel's ceiling ----
+    let gated = format!("{GATED}:tool-http-get:e2e:echo-passthrough");
+    seed_e2e_fixture_with_capability_and(
+        SEED_INSTANCE,
+        OWNER,
+        &["api:tool_calls"],
+        &[],
+        &["--register-tool", &gated, "--grant-tool", GATED],
+    )?;
+    psql_scalar(&format!(
+        "UPDATE tool_manifest SET requires_approval = true WHERE name = '{GATED}'"
+    ))?;
+    op_file(
+        admin,
+        &["role", "put", CEILING_ROLE],
+        &json!({"permissions": [
+            {"verb": "invoke", "resource": "api:tool_calls"},
+            {"verb": "invoke", "resource": format!("tool:{GATED}")},
+            {"verb": "invoke", "resource": "credential:echo-passthrough"},
+        ]}),
+    )?;
+    op(
+        admin,
+        &[
+            "binding",
+            "create",
+            "--role",
+            CEILING_ROLE,
+            "--subject-kind",
+            "channel_instance",
+            "--subject",
+            API_INSTANCE,
+        ],
+        None,
+    )?;
+    op_file(
+        admin,
+        &["channel-instance", "put"],
+        &api_instance_body(&guard.original, Some(CEILING_ROLE)),
+    )?;
+    ensure_user(admin, DELEGATE)?;
+    op(
+        admin,
+        &["user", "set-password", "--username", OWNER],
+        Some(&format!("{OWNER_PW}\n")),
+    )?;
+    let owner_token =
+        admin_login_waiting_out_throttle(&admin.binary, &admin.addr, OWNER, OWNER_PW)?;
+    let delegate_token =
+        admin_login_waiting_out_throttle(&admin.binary, &admin.addr, DELEGATE, PW)?;
+
+    // ---- keys: the program's tool-call key, and the owner's approvals key (to read the owner's own view at the end) ----
+    let mint = |extra: &[&str], token: &str| -> Result<String> {
+        let name = unique("delegdec-key");
+        let mut args = vec![
+            "api-key",
+            "create",
+            "--username",
+            OWNER,
+            "--name",
+            name.as_str(),
+        ];
+        args.extend_from_slice(extra);
+        args.extend(["--token", token]);
+        let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;
+        ensure!(
+            ok && out.trim().starts_with("kcak_"),
+            "api-key create {extra:?}: {err}"
+        );
+        Ok(out.trim().to_string())
+    };
+    let call_key = mint(&["--tool", GATED], &admin.token)?;
+    let owner_key = mint(&["--approvals"], &owner_token)?;
+    let view = |args: &[&str]| -> Result<Value> {
+        let mut full = args.to_vec();
+        full.extend(["--api-key", &call_key]);
+        let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &full, None)?;
+        ensure!(ok, "kubeclaw-admin {args:?} failed: {err}");
+        serde_json::from_str(&out).with_context(|| format!("not JSON: {out}"))
+    };
+    let wait_status = |id: &str, want: &[&str]| -> Result<Value> {
+        let last = std::cell::RefCell::new(String::new());
+        wait_until(
+            &format!("tool call {id} to be {want:?}"),
+            BUDGET,
+            Duration::from_millis(500),
+            || {
+                let v = view(&["tool-call", "get", id])?;
+                *last.borrow_mut() = v.to_string();
+                Ok(want
+                    .contains(&v["status"].as_str().unwrap_or(""))
+                    .then_some(v))
+            },
+            || last.borrow().clone(),
+        )
+    };
+    let http = reqwest::blocking::Client::new();
+    let call = |method: reqwest::Method,
+                token: &str,
+                path: &str,
+                body: Option<Value>|
+     -> Result<(u16, Value)> {
+        let mut req = http
+            .request(method, format!("{}{path}", admin.addr))
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(40));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req
+            .send()
+            .with_context(|| format!("admin listener {path}"))?;
+        let status = resp.status().as_u16();
+        Ok((status, resp.json().unwrap_or(Value::Null)))
+    };
+
+    // 1. The owner's program asks for the gated tool with approvals: the call parks on an approval.
+    let started = view(&[
+        "tool-call",
+        "start",
+        "--tool",
+        GATED,
+        "--arguments",
+        r#"{"path":"/get?m=delegdec-1"}"#,
+        "--approvals",
+    ])?;
+    let call_id = started["id"].as_str().context("call id")?.to_string();
+    let parked = wait_status(&call_id, &["waiting"])?;
+    let approval = parked["pending_approval_id"]
+        .as_str()
+        .context("pending_approval_id")?
+        .to_string();
+
+    // 2. The operator grants `approvals_decide`. Without the delegate's own `invoke` on the tool the approval is read-only.
+    op(
+        admin,
+        &[
+            "access-grant",
+            "create",
+            "--delegate",
+            DELEGATE,
+            "--target",
+            OWNER,
+            "--scope",
+            "approvals_decide",
+            "--reason",
+            "e2e",
+            "--ttl-hours",
+            "1",
+        ],
+        None,
+    )?;
+    let list_path = format!("/v1/delegated/approvals?state=pending&user={OWNER}");
+    let item = |token: &str| -> Result<Value> {
+        let (status, list) = call(reqwest::Method::GET, token, &list_path, None)?;
+        ensure!(status == 200, "the delegated list: HTTP {status} {list}");
+        list["items"]
+            .as_array()
+            .and_then(|a| a.iter().find(|i| i["id"] == approval.as_str()))
+            .cloned()
+            .with_context(|| {
+                format!("the approval {approval} is not on the delegate's list: {list}")
+            })
+    };
+    let readonly = item(&delegate_token)?;
+    ensure!(
+        readonly["can_decide"] == false
+            && readonly.get("arguments").is_none()
+            && readonly["user"]["username"] == OWNER,
+        "without the tool grant the approval is read-only: {readonly}"
+    );
+    let decision_path = format!("/v1/delegated/approvals/{approval}/decision");
+    let (status, refused) = call(
+        reqwest::Method::POST,
+        &delegate_token,
+        &decision_path,
+        Some(json!({"decision": "approve", "arguments_sha256": "00".repeat(32)})),
+    )?;
+    ensure!(
+        status == 403 && refused["code"] == "tool_grant_required",
+        "deciding without the tool grant: HTTP {status} {refused}"
+    );
+
+    // 3. The delegate gets `invoke` on the tool (a role bound to the user); now the object carries the arguments and the digest.
+    op_file(
+        admin,
+        &["role", "put", TOOL_ROLE],
+        &json!({"permissions": [{"verb": "invoke", "resource": format!("tool:{GATED}")}]}),
+    )?;
+    op(
+        admin,
+        &[
+            "binding",
+            "create",
+            "--role",
+            TOOL_ROLE,
+            "--subject-kind",
+            "user",
+            "--subject",
+            DELEGATE,
+        ],
+        None,
+    )?;
+    let decidable = item(&delegate_token)?;
+    ensure!(
+        decidable["can_decide"] == true
+            && decidable["arguments"]["path"] == "/get?m=delegdec-1"
+            && decidable["arguments_sha256"].is_string()
+            && decidable.get("decided_by").map_or(true, |d| d.is_null()),
+        "with the tool grant the delegate sees the arguments: {decidable}"
+    );
+
+    // 4. Approve with the digest: the call runs and completes, and no Job ran before the decision.
+    let (status, decided) = call(
+        reqwest::Method::POST,
+        &delegate_token,
+        &decision_path,
+        Some(json!({"decision": "approve", "arguments_sha256": decidable["arguments_sha256"]})),
+    )?;
+    ensure!(
+        status == 200
+            && decided["state"] == "approved"
+            && decided["resolution"] == "delegate"
+            && decided["decided_by"]["username"] == DELEGATE
+            && decided["can_decide"] == false
+            && decided.get("arguments").is_none(),
+        "the delegated decision: HTTP {status} {decided}"
+    );
+    let done = wait_status(&call_id, &["completed"])?;
+    ensure!(
+        done["is_error"] == false
+            && done["result"]
+                .as_str()
+                .is_some_and(|r| r.contains("delegdec-1")),
+        "the approved call ran: {done}"
+    );
+
+    // 5. The owner's own view: who decided, and the audit row of the decision names the delegate.
+    let (status, own) = call(
+        reqwest::Method::GET,
+        &owner_key,
+        &format!("/v1/approvals/{approval}"),
+        None,
+    )?;
+    ensure!(
+        status == 200
+            && own["state"] == "approved"
+            && own["resolution"] == "delegate"
+            && own["decided_by"]["username"] == DELEGATE,
+        "the owner's view: HTTP {status} {own}"
+    );
+    let delegate_id = psql_scalar(&format!(
+        "SELECT id FROM \"user\" WHERE username = '{DELEGATE}'"
+    ))?;
+    ensure!(
+        psql_scalar(&format!(
+            "SELECT count(*) FROM authz_audit WHERE via = 'delegate:{delegate_id}' AND resource LIKE 'approval:%'"
+        ))? != "0",
+        "the decision and the argument delivery are audited as the delegate's"
+    );
+    // The first decider won: a second decision is a 409.
+    let (status, again) = call(
+        reqwest::Method::POST,
+        &delegate_token,
+        &decision_path,
+        Some(json!({"decision": "deny", "arguments_sha256": decidable["arguments_sha256"]})),
+    )?;
+    ensure!(
+        status == 409 && again["code"] == "not_pending",
+        "a second decision: HTTP {status} {again}"
+    );
     Ok(())
 }

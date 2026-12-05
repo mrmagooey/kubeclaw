@@ -97,10 +97,20 @@ impl D {
 
     /// A parked approval of alice whose source names its capability (the stored form a real park writes).
     async fn parked(&self) -> (Uuid, Uuid) {
+        self.parked_with(
+            "mail__send",
+            json!({"kind": "capability", "capability": "mail"}),
+        )
+        .await
+    }
+
+    /// A parked approval of alice for `tool` with the stored `source` (a registry tool, an agent start, ...).
+    async fn parked_with(&self, tool: &str, source: Value) -> (Uuid, Uuid) {
         let (run, id) = dh::park_run_rows(&self.w.pool, "alice", MARKER).await;
-        sqlx::query("UPDATE approval_request SET source = $2 WHERE id = $1")
+        sqlx::query("UPDATE approval_request SET source = $2, tool = $3 WHERE id = $1")
             .bind(id)
-            .bind(json!({"kind": "capability", "capability": "mail"}))
+            .bind(source)
+            .bind(tool)
             .execute(&self.w.pool)
             .await
             .unwrap();
@@ -786,4 +796,306 @@ async fn when_the_delivery_audit_row_cannot_be_written_nothing_is_delivered() {
     assert_eq!(delivery_audit(&d, id).await.len(), 1);
     assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
     finish(&d.w, run).await;
+}
+
+// ---- more sources and states ----
+
+#[tokio::test]
+async fn a_registry_tool_approval_is_decided_with_the_tool_resource_grant() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (_run, id) = d
+        .parked_with("kubeclaw/web_fetch", json!({"kind": "registry"}))
+        .await;
+    let sha = "ef".repeat(32);
+    let path = format!("/v1/delegated/approvals/{id}");
+    // A capability-level grant is another kind of resource.
+    d.tool_grant("bob", "capability:*").await;
+    assert_read_only(&d.get(&d.bob, &path).await.1, &sha);
+    assert_eq!(d.decide(&d.bob, id, "approve", &sha).await.0, 403);
+    d.tool_grant("bob", "tool:kubeclaw/web_fetch").await;
+    let (_, one) = d.get(&d.bob, &path).await;
+    assert_eq!(
+        (one["can_decide"].clone(), one["arguments"].clone()),
+        (json!(true), json!({"to": MARKER}))
+    );
+    let (status, done) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(
+        (status, done["resolution"].as_str()),
+        (200, Some("delegate")),
+        "{done}"
+    );
+    assert_eq!(stored(&d, id).await.0, "approved");
+}
+
+#[tokio::test]
+async fn an_agent_start_needs_the_tool_and_the_profile_grant() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let source = json!({"kind": "agent", "profile": "researcher"});
+    let (_run, id) = d.parked_with("kubeclaw/run_agent", source).await;
+    let sha = "ef".repeat(32);
+    let path = format!("/v1/delegated/approvals/{id}");
+    d.tool_grant("bob", "tool:kubeclaw/run_agent").await;
+    assert_read_only(&d.get(&d.bob, &path).await.1, &sha);
+    let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required")),
+        "the profile grant is missing: {body}"
+    );
+    d.tool_grant("bob", "agent:other").await;
+    assert_eq!(
+        d.decide(&d.bob, id, "approve", &sha).await.0,
+        403,
+        "another profile"
+    );
+    d.tool_grant("bob", "agent:researcher").await;
+    assert_eq!(d.get(&d.bob, &path).await.1["can_decide"], true);
+    assert_eq!(d.decide(&d.bob, id, "approve", &sha).await.0, 200);
+    // A profile grant without the tool grant does not do either.
+    let (_run, id2) = d
+        .parked_with(
+            "kubeclaw/start_agent",
+            json!({"kind": "agent", "profile": "researcher"}),
+        )
+        .await;
+    assert_eq!(
+        d.decide(&d.bob, id2, "approve", &sha).await.0,
+        403,
+        "tool:kubeclaw/start_agent is not granted"
+    );
+    // An agent start whose profile is not stored fails closed, whatever is granted.
+    d.tool_grant("bob", "tool:*").await;
+    let (_run, id3) = d
+        .parked_with("kubeclaw/run_agent", json!({"kind": "agent"}))
+        .await;
+    assert_eq!(d.decide(&d.bob, id3, "approve", &sha).await.0, 403);
+}
+
+#[tokio::test]
+async fn the_tool_grant_can_arrive_through_a_group_binding() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (_run, id) = d.parked().await;
+    let sha = "ef".repeat(32);
+    let bob = dh::uid(&d.w.pool, "bob").await;
+    kubeclaw_test_support::fixtures::add_member(&d.w.pool, bob, "mailers", "local").await;
+    assert_eq!(
+        d.decide(&d.bob, id, "approve", &sha).await.0,
+        403,
+        "member of a group with no grant"
+    );
+    let gid: Uuid = sqlx::query_scalar(r#"SELECT id FROM "group" WHERE name = 'mailers'"#)
+        .fetch_one(&d.w.pool)
+        .await
+        .unwrap();
+    grant_role(
+        &d.w.pool,
+        "group",
+        &gid.to_string(),
+        "invoke",
+        "capability:mail",
+    )
+    .await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(one["can_decide"], true, "{one}");
+    assert_eq!(d.decide(&d.bob, id, "approve", &sha).await.0, 200);
+}
+
+#[tokio::test]
+async fn an_expired_parked_request_answers_as_the_owner_route_does() {
+    let (d, _g) = decider_world(vec![]).await;
+    let sha = "ef".repeat(32);
+    let (_r1, a) = d.parked().await;
+    let (_r2, b) = d.parked().await;
+    for id in [a, b] {
+        sqlx::query(
+            "UPDATE approval_request SET expires_at = now() - interval '1 minute' WHERE id = $1",
+        )
+        .bind(id)
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    }
+    let (owner_status, owner_body) = decide(&d.w, a, "approve", &sha).await;
+    let (status, body) = d.decide(&d.bob, b, "approve", &sha).await;
+    assert_eq!(
+        (
+            owner_status,
+            owner_body["code"].as_str(),
+            owner_body["state"].as_str()
+        ),
+        (409, Some("not_pending"), Some("expired")),
+        "{owner_body}"
+    );
+    assert_eq!(
+        (status, body["code"].as_str(), body["state"].as_str()),
+        (owner_status, Some("not_pending"), Some("expired")),
+        "{body}"
+    );
+    assert_eq!(stored(&d, b).await.0, "pending", "nothing was decided");
+}
+
+#[tokio::test]
+async fn a_pending_row_without_a_gate_is_not_pending_not_a_tool_grant_refusal() {
+    let d = world(vec![]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    // No tool grant at all, and a sandbox source (whose resource needs the arguments, which a gone gate no longer has).
+    let id = Uuid::new_v4();
+    kubeclaw_store::approval_request::insert(
+        &d.w.pool,
+        &kubeclaw_store::approval_request::NewApproval {
+            id,
+            principal: d.w.alice.0,
+            turn_id: "gone".into(),
+            channel_instance: CHAN.into(),
+            conversation_ref: "room".into(),
+            tool: "kubeclaw/sandbox_exec".into(),
+            source: json!({"kind": "sandbox"}),
+            reasons: json!([]),
+            rewritten_by: None,
+            arguments_sha256: "ef".repeat(32),
+            rationale: None,
+            expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
+        },
+    )
+    .await
+    .unwrap();
+    let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
+    assert_eq!(
+        (status, body["code"].as_str(), body["state"].as_str()),
+        (409, Some("not_pending"), Some("pending")),
+        "{body}"
+    );
+    // A user with no grant still gets the missing id's 404.
+    assert_eq!(
+        d.decide(&d.dave, id, "approve", &"ef".repeat(32)).await.0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn a_revoke_between_the_checks_and_the_hand_off_wins_on_the_foreground_path() {
+    let (d, g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let (reached, go) = (
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    kubeclaw_coordinator::admin::delegated_decision::set_test_pause_before_recheck(Some((
+        id,
+        reached.clone(),
+        go.clone(),
+    )));
+    let request = {
+        let (w_addr, token, sha) = (d.w.addr, d.bob.clone(), sha.clone());
+        tokio::spawn(async move {
+            let r = reqwest::Client::new()
+                .post(format!(
+                    "http://{w_addr}/v1/delegated/approvals/{id}/decision"
+                ))
+                .bearer_auth(token)
+                .json(&json!({"decision": "approve", "arguments_sha256": sha}))
+                .send()
+                .await
+                .unwrap();
+            (
+                r.status().as_u16(),
+                r.json::<Value>().await.unwrap_or(Value::Null),
+            )
+        })
+    };
+    tokio::time::timeout(HANG, reached.notified())
+        .await
+        .expect("the decision never reached the re-check");
+    dh::revoke(&d.w.pool, g, "alice").await;
+    go.notify_one();
+    let (status, body) = request.await.unwrap();
+    kubeclaw_coordinator::admin::delegated_decision::set_test_pause_before_recheck(None);
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("not_found")),
+        "{body}"
+    );
+    assert!(
+        d.w.deps.turn_control.approvals().get(id).is_some(),
+        "still pending: nothing was handed to the gate"
+    );
+    assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+    assert_eq!(
+        settled_rows(&d.w.pool).await,
+        vec![("denied".to_string(), Some("api".to_string()))]
+    );
+}
+
+#[tokio::test]
+async fn another_delegate_never_learns_who_decided() {
+    let (d, _g) = decider_world(vec![]).await;
+    d.grant("carol", "alice", &[Scope::ApprovalsRead]).await;
+    let (_run, id) = d.parked().await;
+    let sha = "ef".repeat(32);
+    let (status, done) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        done["decided_by"]["username"], "bob",
+        "the deciding delegate sees themself"
+    );
+    let path = format!("/v1/delegated/approvals/{id}");
+    let (_, bobs) = d.get(&d.bob, &path).await;
+    assert_eq!(bobs["decided_by"]["username"], "bob");
+    let (_, one) = d.get(&d.carol, &path).await;
+    assert_eq!(
+        (one["resolution"].as_str(), one["decided_by"].clone()),
+        (Some("delegate"), Value::Null),
+        "{one}"
+    );
+    let (_, list) = d
+        .get(&d.carol, "/v1/delegated/approvals?state=approved")
+        .await;
+    assert_eq!(items(&list)[0]["decided_by"], Value::Null);
+    assert!(
+        !list.to_string().contains("bob"),
+        "no trace of the deciding delegate: {list}"
+    );
+    let (_, own) = get(&d.w, &path.replace("/delegated", "")).await;
+    assert_eq!(
+        own["decided_by"]["username"], "bob",
+        "the owner sees who decided"
+    );
+}
+
+#[tokio::test]
+async fn every_delegate_decision_has_its_delivery_row_and_is_refused_without_it() {
+    let (d, _g) = decider_world(vec![]).await;
+    let sha = "ef".repeat(32);
+    let (_r1, a) = d.parked().await;
+    assert!(delivery_audit(&d, a).await.is_empty());
+    // Decided without ever reading the object: the decision itself writes the row.
+    assert_eq!(d.decide(&d.bob, a, "deny", &sha).await.0, 200);
+    assert_eq!(delivery_audit(&d, a).await.len(), 1);
+    let (_r2, b) = d.parked().await;
+    sqlx::query("CREATE FUNCTION refuse_delivery_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_delivery BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'delegate:%') EXECUTE FUNCTION refuse_delivery_audit()")
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    let (status, body) = d.decide(&d.bob, b, "approve", &sha).await;
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(
+        stored(&d, b).await.0,
+        "pending",
+        "no decision without the delivery row"
+    );
+    sqlx::query("DROP TRIGGER refuse_delivery ON authz_audit")
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    assert_eq!(d.decide(&d.bob, b, "approve", &sha).await.0, 200);
 }

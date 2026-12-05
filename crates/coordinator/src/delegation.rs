@@ -7,10 +7,14 @@
 //! - [`require_session`]: the guard every `/v1/delegated/*` handler starts with (D5): a login session, never an API key.
 //! - [`user_label`] and [`Target::view`]: the `{id, username, integration}` label every delegated object carries (D4).
 //! - [`operator_right`]: the install-wide operator right each scope needs at grant creation (D7).
-//! - [`decide_access`] and [`decidable`] (D9): may this delegate decide this approval? The one rule behind `can_decide`, the arguments
+//! - [`decide_access`], [`decide_access_with`] and [`decidable_with`] (D9): may this delegate decide this approval? The one rule behind `can_decide`, the arguments
 //!   a delegate is shown and the decision route: an active `approvals_decide` grant on the approval's stored owner, AND the delegate's
-//!   own effective grants (user and groups, no channel ceiling) allow `invoke` on the resource the gate authorized for the call
-//!   ([`tool_resource`]), through the policy crate's own matcher.
+//!   own effective grants (user and groups, no channel ceiling) allow `invoke` on EVERY resource the owner's turn needed for the call
+//!   ([`tool_resources`]: its tool resource, and for an agent start also the profile's `agent:<profile>`), through the policy crate's
+//!   own matcher. [`Delegate`] holds the caller's effective grants for one request or batch, read at most once.
+//!   The tool-grant half is a policy lookup and is not atomic with the decision's write on either path (a grant change in between is
+//!   not seen); the grant half is re-checked inside the parked write's UPDATE and, on the foreground path, immediately before the
+//!   in-memory hand-off (see `admin::delegated_decision`).
 //! - [`record_argument_delivery`] (D10): the audit row of the first delivery of an approval's arguments to a delegate.
 //!
 //! A grant is active under the rule in `kubeclaw_store::access_grant` (not revoked, not expired, delegate enabled and not an integration
@@ -209,22 +213,37 @@ pub(crate) fn require_session(authed: &Authed) -> Result<PrincipalId, AdminError
     check_session(authed.principal, &authed.credential)
 }
 
-/// The resource the turn asked `authorize()` for when it gated this call (`invoke <resource>`), rebuilt from what the approval stores:
-/// a registry tool, a built-in or an agent call is `tool:<qualified name>`; a capability tool is `capability:<c>/<raw tool>` (or
+/// The resources the owner's turn asked `authorize()` for when it gated this call (`invoke <resource>`), rebuilt from what the approval
+/// stores; a delegate needs ALL of them. A registry tool or a built-in is `tool:<qualified name>`; an agent start (`kubeclaw/run_agent`,
+/// `start_agent`) is that AND `agent:<profile>` (`turn/tools.rs` authorizes both); a capability tool is `capability:<c>/<raw tool>` (or
 /// `capability:<c>` for a name outside the safe set, as `capability_tool_resource` decides); `kubeclaw/sandbox_exec` has no `tool:`
 /// resource and is decided by `sandbox:<name>` from the call's arguments (`canonical_args`). `None` when the stored source cannot name
-/// it (a capability without its name, a sandbox call whose arguments are gone): the caller treats that as not granted.
-pub fn tool_resource(tool: &str, source: &Value, canonical_args: Option<&str>) -> Option<String> {
+/// them (a capability without its name, an agent start without its profile, a sandbox call whose arguments are gone): the caller treats
+/// that as not granted (fail closed).
+pub fn tool_resources(
+    tool: &str,
+    source: &Value,
+    canonical_args: Option<&str>,
+) -> Option<Vec<String>> {
     match source.get("kind")?.as_str()? {
-        "registry" | "agent" => Some(format!("tool:{tool}")),
+        "registry" => Some(vec![format!("tool:{tool}")]),
+        "agent" => {
+            let profile = source.get("profile")?.as_str().filter(|p| !p.is_empty())?;
+            Some(vec![format!("tool:{tool}"), format!("agent:{profile}")])
+        }
         "capability" => {
             let capability = source.get("capability")?.as_str()?;
             let raw = tool.strip_prefix(&format!("{capability}__"))?;
-            Some(crate::turn::tools::capability_tool_resource(capability, raw))
+            Some(vec![crate::turn::tools::capability_tool_resource(
+                capability, raw,
+            )])
         }
         "sandbox" => {
             let args: Value = serde_json::from_str(canonical_args?).ok()?;
-            Some(format!("sandbox:{}", crate::turn::sandbox::named(&args)?))
+            Some(vec![format!(
+                "sandbox:{}",
+                crate::turn::sandbox::named(&args)?
+            )])
         }
         _ => None,
     }
@@ -240,75 +259,116 @@ pub struct Subject<'a> {
 }
 
 /// What [`decide_access`] found.
-#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// No active `approvals_decide` grant on the owner (or the caller is the owner): the one 404.
     NoGrant,
-    /// The grant exists but the caller's own grants do not cover `invoke` on the tool resource: `403 tool_grant_required`.
+    /// The grant exists but the caller's own grants do not cover `invoke` on the tool resources: `403 tool_grant_required`.
     NoToolGrant,
-    Allowed(GrantRow),
+    Allowed(Box<GrantRow>),
 }
 
-/// Pure part of the tool check: `invoke` on `resource` through the policy crate's matcher (wildcards and the capability hierarchy).
-pub fn tool_allowed(grants: &kubeclaw_policy::PermissionSet, resource: Option<&str>) -> bool {
-    resource.is_some_and(|r| grants.allows(Verb::Invoke, r))
+/// Pure part of the tool check: `invoke` on every one of `resources` through the policy crate's matcher (wildcards and the capability
+/// hierarchy). `None` (the resources could not be named) and an empty list are not granted.
+pub fn tool_allowed(grants: &kubeclaw_policy::PermissionSet, resources: Option<&[String]>) -> bool {
+    resources.is_some_and(|rs| !rs.is_empty() && rs.iter().all(|r| grants.allows(Verb::Invoke, r)))
 }
 
-/// D9: the grant check on the approval's stored owner, then the tool grant. The caller's effective grants are read only once a grant
-/// exists, with no channel ceiling (the decision is taken on the admin listener, as an owner's API decision is). A caller that IS the
-/// owner never passes (a grant cannot name its own holder; the guard stays).
-pub async fn decide_access(
-    pool: &PgPool,
-    policy: &dyn PolicyEngine,
-    caller: PrincipalId,
+/// The caller of a delegated request, with their effective grants (user and groups, no channel ceiling: the decision is taken on the
+/// admin listener, as an owner's API decision is) read AT MOST ONCE, and only when a decide grant makes them matter. One per request, or
+/// per snapshot or stream event; never shared across requests.
+pub struct Delegate<'a> {
+    policy: &'a dyn PolicyEngine,
+    pub id: PrincipalId,
+    effective: tokio::sync::OnceCell<kubeclaw_policy::PermissionSet>,
+}
+
+impl<'a> Delegate<'a> {
+    pub fn new(policy: &'a dyn PolicyEngine, id: PrincipalId) -> Self {
+        Delegate {
+            policy,
+            id,
+            effective: tokio::sync::OnceCell::new(),
+        }
+    }
+
+    async fn effective(&self) -> anyhow::Result<&kubeclaw_policy::PermissionSet> {
+        self.effective
+            .get_or_try_init(|| self.policy.effective_grants(self.id))
+            .await
+    }
+}
+
+/// D9 with the grant already in hand (`grant` is the caller's active grant on the owner, from [`can`] or a list loaded once): the
+/// `approvals_decide` scope, then the tool grant. A caller that IS the owner never passes (a grant cannot name its own holder; the
+/// guard stays).
+pub async fn decide_access_with(
+    who: &Delegate<'_>,
+    grant: Option<GrantRow>,
     s: &Subject<'_>,
 ) -> anyhow::Result<Access> {
-    if caller.0 == s.owner {
-        return Ok(Access::NoGrant);
-    }
-    let Some(grant) = can(pool, caller, Scope::ApprovalsDecide, s.owner).await? else {
+    let grant = grant.filter(|g| {
+        who.id.0 != s.owner && g.target_id == s.owner && g.covers(Scope::ApprovalsDecide)
+    });
+    let Some(grant) = grant else {
         return Ok(Access::NoGrant);
     };
-    let grants = policy.effective_grants(caller).await?;
-    let resource = tool_resource(s.tool, s.source, s.canonical_args);
-    Ok(if tool_allowed(&grants, resource.as_deref()) {
-        Access::Allowed(grant)
-    } else {
-        Access::NoToolGrant
-    })
+    let resources = tool_resources(s.tool, s.source, s.canonical_args);
+    Ok(
+        if tool_allowed(who.effective().await?, resources.as_deref()) {
+            Access::Allowed(Box::new(grant))
+        } else {
+            Access::NoToolGrant
+        },
+    )
 }
 
-/// `can_decide`: the grant when `pending` and [`decide_access`] allows, else `None`. The read path and the decision path both call
-/// [`decide_access`]; this adds only the state rule.
-pub async fn decidable(
+/// D9: the grant check on the approval's stored owner (read now), then the tool grant ([`decide_access_with`]).
+pub async fn decide_access(
     pool: &PgPool,
-    policy: &dyn PolicyEngine,
-    caller: PrincipalId,
+    who: &Delegate<'_>,
+    s: &Subject<'_>,
+) -> anyhow::Result<Access> {
+    if who.id.0 == s.owner {
+        return Ok(Access::NoGrant);
+    }
+    let grant = can(pool, who.id, Scope::ApprovalsDecide, s.owner).await?;
+    decide_access_with(who, grant, s).await
+}
+
+/// `can_decide` with the grant in hand: the grant when `pending` and [`decide_access_with`] allows, else `None`. The read path and the
+/// decision path both end in the same rule; this adds only the state rule.
+pub async fn decidable_with(
+    who: &Delegate<'_>,
+    grant: Option<GrantRow>,
     pending: bool,
     s: &Subject<'_>,
 ) -> anyhow::Result<Option<GrantRow>> {
     if !pending {
         return Ok(None);
     }
-    Ok(match decide_access(pool, policy, caller, s).await? {
-        Access::Allowed(g) => Some(g),
+    Ok(match decide_access_with(who, grant, s).await? {
+        Access::Allowed(g) => Some(*g),
         _ => None,
     })
 }
 
-/// Pairs (delegate, approval) whose delivery audit row is known to exist: a cache over the durable check, never the source of truth.
-static DELIVERED: std::sync::Mutex<Option<std::collections::HashSet<(Uuid, Uuid)>>> = std::sync::Mutex::new(None);
+/// Pairs (delegate, approval) whose delivery audit row is known to exist. A cache over the durable check, never the source of truth:
+/// a hit only skips the store's own once-per-pair check, a miss always runs it, so the FIRST delivery is never skipped. Bounded
+/// (cleared at [`DELIVERED_CAP`]); losing it (a restart) costs one query per pair.
+static DELIVERED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(Uuid, Uuid)>>> =
+    std::sync::LazyLock::new(Default::default);
 const DELIVERED_CAP: usize = 8192;
 
 fn delivered(key: (Uuid, Uuid)) -> bool {
-    let guard = DELIVERED.lock().unwrap_or_else(|e| e.into_inner());
-    guard.as_ref().is_some_and(|s| s.contains(&key))
+    DELIVERED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(&key)
 }
 
 fn remember_delivered(key: (Uuid, Uuid)) {
-    let mut guard = DELIVERED.lock().unwrap_or_else(|e| e.into_inner());
-    let set = guard.get_or_insert_with(Default::default);
+    let mut set = DELIVERED.lock().unwrap_or_else(|e| e.into_inner());
     if set.len() >= DELIVERED_CAP {
         set.clear();
     }
@@ -329,7 +389,8 @@ pub async fn record_argument_delivery(
     if delivered(key) {
         return Ok(());
     }
-    kubeclaw_store::audit::insert_delegate_argument_read(pool, owner, delegate.0, approval, grant).await?;
+    kubeclaw_store::audit::insert_delegate_argument_read(pool, owner, delegate.0, approval, grant)
+        .await?;
     remember_delivered(key);
     Ok(())
 }
@@ -420,49 +481,169 @@ mod tests {
     fn grants(list: &[(Verb, &str)]) -> kubeclaw_policy::PermissionSet {
         kubeclaw_policy::PermissionSet(
             list.iter()
-                .map(|(verb, r)| kubeclaw_policy::Grant { verb: *verb, resource: kubeclaw_policy::ResourceRef((*r).into()) })
+                .map(|(verb, r)| kubeclaw_policy::Grant {
+                    verb: *verb,
+                    resource: kubeclaw_policy::ResourceRef((*r).into()),
+                })
                 .collect(),
         )
     }
 
+    fn rs(v: &Option<Vec<String>>) -> Option<Vec<&str>> {
+        v.as_ref().map(|v| v.iter().map(String::as_str).collect())
+    }
+
     #[test]
-    fn the_tool_resource_is_what_the_gate_authorized() {
+    fn the_tool_resources_are_what_the_gate_authorized() {
         let reg = json!({"kind": "registry"});
-        assert_eq!(tool_resource("kubeclaw/web_fetch", &reg, None).as_deref(), Some("tool:kubeclaw/web_fetch"));
-        assert_eq!(tool_resource("kubeclaw/run_agent", &json!({"kind": "agent", "profile": "p"}), None).as_deref(), Some("tool:kubeclaw/run_agent"));
-        let cap = json!({"kind": "capability", "capability": "mail"});
-        assert_eq!(tool_resource("mail__send", &cap, None).as_deref(), Some("capability:mail/send"));
         assert_eq!(
-            tool_resource("mail__Send Now", &cap, None).as_deref(),
-            Some("capability:mail"),
+            rs(&tool_resources("kubeclaw/web_fetch", &reg, None)),
+            Some(vec!["tool:kubeclaw/web_fetch"])
+        );
+        assert_eq!(
+            rs(&tool_resources(
+                "kubeclaw/run_agent",
+                &json!({"kind": "agent", "profile": "p"}),
+                None
+            )),
+            Some(vec!["tool:kubeclaw/run_agent", "agent:p"]),
+            "an agent start needs the tool AND the profile"
+        );
+        assert_eq!(
+            tool_resources("kubeclaw/run_agent", &json!({"kind": "agent"}), None),
+            None,
+            "unknown profile: fail closed"
+        );
+        assert_eq!(
+            tool_resources(
+                "kubeclaw/run_agent",
+                &json!({"kind": "agent", "profile": ""}),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            tool_resources(
+                "kubeclaw/run_agent",
+                &json!({"kind": "agent", "profile": 3}),
+                None
+            ),
+            None
+        );
+        let cap = json!({"kind": "capability", "capability": "mail"});
+        assert_eq!(
+            rs(&tool_resources("mail__send", &cap, None)),
+            Some(vec!["capability:mail/send"])
+        );
+        assert_eq!(
+            rs(&tool_resources("mail__Send Now", &cap, None)),
+            Some(vec!["capability:mail"]),
             "a raw tool name outside the safe set is decided at capability level"
         );
-        assert_eq!(tool_resource("mail__send", &json!({"kind": "capability"}), None), None, "no capability name: not granted");
-        assert_eq!(tool_resource("other__send", &cap, None), None, "the qualified name does not belong to the capability");
+        assert_eq!(
+            tool_resources("mail__send", &json!({"kind": "capability"}), None),
+            None,
+            "no capability name: not granted"
+        );
+        assert_eq!(
+            tool_resources("other__send", &cap, None),
+            None,
+            "the qualified name does not belong to the capability"
+        );
         let sandbox = json!({"kind": "sandbox"});
         assert_eq!(
-            tool_resource("kubeclaw/sandbox_exec", &sandbox, Some(r#"{"sandbox":"py","cmd":"x"}"#)).as_deref(),
-            Some("sandbox:py")
+            rs(&tool_resources(
+                "kubeclaw/sandbox_exec",
+                &sandbox,
+                Some(r#"{"sandbox":"py","cmd":"x"}"#)
+            )),
+            Some(vec!["sandbox:py"])
         );
-        assert_eq!(tool_resource("kubeclaw/sandbox_exec", &sandbox, None), None);
-        assert_eq!(tool_resource("kubeclaw/sandbox_exec", &sandbox, Some("{}")), None);
-        assert_eq!(tool_resource("x", &json!({"kind": "new_kind"}), None), None);
-        assert_eq!(tool_resource("x", &json!({}), None), None);
+        assert_eq!(
+            tool_resources("kubeclaw/sandbox_exec", &sandbox, None),
+            None
+        );
+        assert_eq!(
+            tool_resources("kubeclaw/sandbox_exec", &sandbox, Some("{}")),
+            None
+        );
+        assert_eq!(
+            tool_resources("x", &json!({"kind": "new_kind"}), None),
+            None
+        );
+        assert_eq!(tool_resources("x", &json!({}), None), None);
+    }
+
+    fn res(list: &[&str]) -> Option<Vec<String>> {
+        Some(list.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn an_agent_start_needs_both_the_tool_and_the_profile_grant() {
+        let both = res(&["tool:kubeclaw/run_agent", "agent:p"]);
+        let tool_only = grants(&[(Verb::Invoke, "tool:kubeclaw/run_agent")]);
+        let agent_only = grants(&[(Verb::Invoke, "agent:p")]);
+        let all = grants(&[(Verb::Invoke, "tool:*"), (Verb::Invoke, "agent:p")]);
+        assert!(
+            !tool_allowed(&tool_only, both.as_deref()),
+            "the profile grant is missing"
+        );
+        assert!(
+            !tool_allowed(&agent_only, both.as_deref()),
+            "the tool grant is missing"
+        );
+        assert!(tool_allowed(&all, both.as_deref()));
+        assert!(!tool_allowed(
+            &grants(&[(Verb::Invoke, "tool:*"), (Verb::Invoke, "agent:other")]),
+            both.as_deref()
+        ));
+        assert!(
+            !tool_allowed(&all, Some(&[])),
+            "no resource named is not granted"
+        );
     }
 
     #[test]
     fn the_tool_grant_uses_the_policy_matcher_wildcards_and_hierarchy_included() {
-        let cap = Some("capability:mail/send");
+        let cap = res(&["capability:mail/send"]);
+        let cap = cap.as_deref();
         assert!(!tool_allowed(&grants(&[]), cap));
-        assert!(!tool_allowed(&grants(&[(Verb::Invoke, "capability:mail/send")]), None), "no resource, no grant");
-        assert!(tool_allowed(&grants(&[(Verb::Invoke, "capability:mail/send")]), cap), "exact");
-        assert!(tool_allowed(&grants(&[(Verb::Invoke, "capability:mail")]), cap), "capability level covers its tools");
-        assert!(tool_allowed(&grants(&[(Verb::Invoke, "capability:*")]), cap), "wildcard");
-        assert!(!tool_allowed(&grants(&[(Verb::Invoke, "capability:mail/read")]), cap), "another tool");
-        assert!(!tool_allowed(&grants(&[(Verb::Invoke, "tool:*")]), cap), "kinds never cross");
-        assert!(!tool_allowed(&grants(&[(Verb::Read, "capability:mail")]), cap), "verbs are independent");
-        assert!(!tool_allowed(&grants(&[(Verb::Admin, "capability:mail")]), cap), "admin does not imply invoke");
-        assert!(tool_allowed(&grants(&[(Verb::Invoke, "tool:*")]), Some("tool:kubeclaw/web_fetch")));
+        assert!(
+            !tool_allowed(&grants(&[(Verb::Invoke, "capability:mail/send")]), None),
+            "no resource, no grant"
+        );
+        assert!(
+            tool_allowed(&grants(&[(Verb::Invoke, "capability:mail/send")]), cap),
+            "exact"
+        );
+        assert!(
+            tool_allowed(&grants(&[(Verb::Invoke, "capability:mail")]), cap),
+            "capability level covers its tools"
+        );
+        assert!(
+            tool_allowed(&grants(&[(Verb::Invoke, "capability:*")]), cap),
+            "wildcard"
+        );
+        assert!(
+            !tool_allowed(&grants(&[(Verb::Invoke, "capability:mail/read")]), cap),
+            "another tool"
+        );
+        assert!(
+            !tool_allowed(&grants(&[(Verb::Invoke, "tool:*")]), cap),
+            "kinds never cross"
+        );
+        assert!(
+            !tool_allowed(&grants(&[(Verb::Read, "capability:mail")]), cap),
+            "verbs are independent"
+        );
+        assert!(
+            !tool_allowed(&grants(&[(Verb::Admin, "capability:mail")]), cap),
+            "admin does not imply invoke"
+        );
+        assert!(tool_allowed(
+            &grants(&[(Verb::Invoke, "tool:*")]),
+            res(&["tool:kubeclaw/web_fetch"]).as_deref()
+        ));
     }
 
     #[test]

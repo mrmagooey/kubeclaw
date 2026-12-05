@@ -387,7 +387,7 @@ async fn a_foreground_resolution_records_the_delegate_and_the_grant() {
 }
 
 #[tokio::test]
-async fn the_resolved_notice_names_the_delegate() {
+async fn the_resolved_notice_never_names_the_delegate() {
     let w = world().await;
     let g = grant(&w, &[Scope::ApprovalsDecide]).await;
     let (_run, a) = parked(&w).await;
@@ -406,8 +406,9 @@ async fn the_resolved_notice_names_the_delegate() {
     .unwrap();
     assert_eq!(
         text,
-        "kubeclaw: The request to call `mail__send` was denied (by approver bob)."
+        "kubeclaw: The request to call `mail__send` was denied (by an approver)."
     );
+    assert!(!text.contains("bob"), "no username in a stored notice");
 }
 
 #[tokio::test]
@@ -421,7 +422,7 @@ async fn erasing_the_delegate_clears_the_columns_and_keeps_the_resolution() {
         .execute(&w.pool)
         .await
         .unwrap();
-    kubeclaw_store::principal_erase::erase_principal_rows(
+    let counts = kubeclaw_store::principal_erase::erase_principal_rows(
         &w.pool,
         w.bob,
         kubeclaw_store::PrincipalId(w.op),
@@ -429,6 +430,7 @@ async fn erasing_the_delegate_clears_the_columns_and_keeps_the_resolution() {
     )
     .await
     .unwrap();
+    assert_eq!(counts.delegate_decisions_cleared, 1);
     assert_eq!(
         stored(&w, a).await,
         ("approved".into(), Some("delegate".into()), None, None)
@@ -487,4 +489,38 @@ async fn the_argument_delivery_audit_writes_one_row_per_pair_even_concurrently()
         (w.alice, "read", "allow")
     );
     assert!(reason.contains(&g.to_string()));
+}
+
+#[tokio::test]
+async fn the_row_only_fallback_keeps_the_delegate_and_the_grant() {
+    let w = world().await;
+    let g = grant(&w, &[Scope::ApprovalsDecide]).await;
+    let id = Uuid::new_v4();
+    let mut req = request(&w, id);
+    req.source = json!({"kind": "registry"});
+    ar::insert(&w.pool, &req).await.unwrap();
+    let by = DelegateDecision {
+        delegate: w.bob,
+        grant_id: g,
+    };
+    assert!(
+        ar::resolve_row_by(&w.pool, id, "denied", "delegate", Some(by))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        stored(&w, id).await,
+        (
+            "denied".into(),
+            Some("delegate".into()),
+            Some(w.bob),
+            Some(g)
+        )
+    );
+    assert!(
+        !ar::resolve_row_by(&w.pool, id, "approved", "delegate", Some(by))
+            .await
+            .unwrap(),
+        "not pending any more"
+    );
 }

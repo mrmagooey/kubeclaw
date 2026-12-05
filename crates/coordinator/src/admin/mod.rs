@@ -35,7 +35,7 @@ mod access_grant_routes;
 mod delegated_activity;
 mod delegated_api;
 mod delegated_approvals;
-mod delegated_decision;
+pub mod delegated_decision;
 mod delegated_runs;
 mod delegated_stream;
 pub mod approval_api;

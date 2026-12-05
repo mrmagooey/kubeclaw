@@ -18,9 +18,9 @@
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use kubeclaw_store::access_grant;
 use kubeclaw_store::approval_request::{self, Decider};
 use kubeclaw_store::PrincipalId;
 use serde_json::Value;
@@ -28,15 +28,43 @@ use uuid::Uuid;
 
 use super::access::Authed;
 use super::approval_api::{
-    await_decision, decide_parked_route, internal, not_found, not_pending, parse_decision,
-    parse_id, row_view, DecisionBody,
+    decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
+    DecisionBody,
 };
 use super::delegated_approvals::{canonical_arguments, delegated_json};
 use super::{AdminError, AdminJson, AdminState};
-use crate::delegation::{self, Access, Subject, Target};
-use crate::turn::approval::{
-    ApprovalState, ApprovalView, DecideError, DelegateRef, IdCheck, Surface,
-};
+use crate::delegation::{self, Access, Delegate, Subject};
+use crate::turn::approval::{ApprovalState, ApprovalView, DelegateRef, Surface};
+
+/// Test hook: parks the decision of this approval id just before the grant re-check (`reached` is notified, then `go` awaited), so a
+/// test can revoke the grant in exactly that window. `None` clears it.
+#[cfg(any(test, feature = "test-hooks"))]
+pub type PauseHook = (Uuid, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+
+#[cfg(any(test, feature = "test-hooks"))]
+static TEST_PAUSE: std::sync::Mutex<Option<PauseHook>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn set_test_pause_before_recheck(hook: Option<PauseHook>) {
+    *TEST_PAUSE.lock().unwrap() = hook;
+}
+
+async fn pause_for_test(id: Uuid) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        let hook = TEST_PAUSE
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|(h, ..)| *h == id);
+        if let Some((_, reached, go)) = hook {
+            reached.notify_one();
+            go.notified().await;
+        }
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    let _ = id;
+}
 
 fn tool_grant_required() -> AdminError {
     AdminError::forbidden_because(
@@ -45,28 +73,50 @@ fn tool_grant_required() -> AdminError {
     )
 }
 
+/// An approval as the route found it: the view, and whether it can still be decided at all (`pending` AND either held by the
+/// registry or parked; a `pending` row that is neither lost its gate and is read as no longer pending).
+struct Loaded {
+    view: ApprovalView,
+    decidable: bool,
+}
+
 /// The approval `id` as the registry or the store holds it, `None` for an unknown id.
-async fn load(state: &AdminState, id: Uuid) -> Result<Option<ApprovalView>, AdminError> {
+async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError> {
     if let Some((view, _)) = state.turns.approvals().get(id) {
-        return Ok(Some(view));
+        let decidable = view.state == ApprovalState::Pending;
+        return Ok(Some(Loaded { view, decidable }));
     }
     let row = approval_request::get(&state.pool, id)
         .await
         .map_err(internal)?;
-    match row {
-        Some(row) => Ok(Some(row_view(state, &row).await)),
-        None => Ok(None),
+    Ok(match row {
+        Some(row) => {
+            let view = row_view(state, &row).await;
+            let decidable = view.state == ApprovalState::Pending && view.parked;
+            Some(Loaded { view, decidable })
+        }
+        None => None,
+    })
+}
+
+/// The state a not-decidable approval answers `409 not_pending` with: as stored, except that a `pending` row past its deadline is `expired`
+/// (the owner route's answer for the same case).
+fn settled_state(view: &ApprovalView) -> ApprovalState {
+    if view.state == ApprovalState::Pending && view.expires_at <= chrono::Utc::now() {
+        ApprovalState::Expired
+    } else {
+        view.state
     }
 }
 
 /// The grant behind the decision, or the refusal: the checks of the module comment up to the body.
 async fn authorize(
     state: &AdminState,
-    caller: PrincipalId,
-    view: &ApprovalView,
-) -> Result<kubeclaw_store::access_grant::GrantRow, AdminError> {
-    let pending = view.state == ApprovalState::Pending;
-    let canonical = if pending {
+    who: &Delegate<'_>,
+    loaded: &Loaded,
+) -> Result<access_grant::GrantRow, AdminError> {
+    let view = &loaded.view;
+    let canonical = if loaded.decidable {
         canonical_arguments(state, view).await
     } else {
         None
@@ -77,19 +127,19 @@ async fn authorize(
         source: &view.source,
         canonical_args: canonical.as_deref(),
     };
-    let access = if pending {
-        delegation::decide_access(&state.pool, state.policy.as_ref(), caller, &subject).await
+    let access = if loaded.decidable {
+        delegation::decide_access(&state.pool, who, &subject).await
     } else {
         // Nothing left to decide: only the grant matters, for who may be told the state.
         match delegation::can(
             &state.pool,
-            caller,
-            kubeclaw_store::access_grant::Scope::ApprovalsDecide,
+            who.id,
+            access_grant::Scope::ApprovalsDecide,
             view.principal.0,
         )
         .await
         {
-            Ok(Some(g)) if caller.0 != view.principal.0 => Ok(Access::Allowed(g)),
+            Ok(Some(g)) if who.id.0 != view.principal.0 => Ok(Access::Allowed(Box::new(g))),
             Ok(_) => Ok(Access::NoGrant),
             Err(e) => Err(e),
         }
@@ -97,7 +147,7 @@ async fn authorize(
     match access.map_err(internal)? {
         Access::NoGrant => Err(not_found()),
         Access::NoToolGrant => Err(tool_grant_required()),
-        Access::Allowed(g) => Ok(g),
+        Access::Allowed(g) => Ok(*g),
     }
 }
 
@@ -111,52 +161,45 @@ pub(crate) async fn decision_route(
 ) -> Result<Response, AdminError> {
     let caller = delegation::require_session(&authed)?;
     let id = parse_id(&id)?;
-    let view = load(&state, id).await?.ok_or_else(not_found)?;
-    let grant = authorize(&state, caller, &view).await?;
+    let who = Delegate::new(state.policy.as_ref(), caller);
+    let loaded = load(&state, id).await?.ok_or_else(not_found)?;
+    let grant = authorize(&state, &who, &loaded).await?;
     let decision = parse_decision(&body.decision)?;
-    if view.state != ApprovalState::Pending {
-        return Err(not_pending(view.state));
+    let view = &loaded.view;
+    if !loaded.decidable {
+        return Err(not_pending(settled_state(view)));
     }
-    let label = Target::from_grant(&grant).label();
+    let owner = view.principal;
+    delegation::record_argument_delivery(&state.pool, owner.0, caller, id, grant.id)
+        .await
+        .map_err(internal)?;
     let by = DelegateRef {
         id: caller,
         username: grant.delegate_username.clone(),
         grant_id: grant.id,
     };
-    let surface = Surface::Delegate(by);
-    let owner = view.principal;
-    let (ack, acked) = tokio::sync::oneshot::channel();
-    let decided = state.turns.approvals().decide_by_id(
-        id,
-        IdCheck::Api {
-            principal: owner,
-            arguments_sha256: &body.arguments_sha256,
-        },
-        decision,
-        false,
-        surface.clone(),
-        Some(ack),
-    );
-    if matches!(decided, Err(DecideError::NotFound)) {
-        let decider = Decider::Delegate {
-            delegate: caller.0,
-            grant_id: grant.id,
-        };
-        if let Some(v) = decide_parked_route(
-            &state,
-            id,
-            decision,
-            decider,
-            &body.arguments_sha256,
-            surface,
-        )
-        .await?
-        {
-            log_decision(caller, id, "recorded");
-            return Ok((StatusCode::OK, Json(delegated_json(&v, &label))).into_response());
-        }
+    let decider = Decider::Delegate {
+        delegate: caller.0,
+        grant_id: grant.id,
+    };
+    pause_for_test(id).await;
+    // The LAST statement before the in-memory hand-off (`decide_and_await` starts with `decide_by_id`, no await before it).
+    if !access_grant::decider_grant_holds(&state.pool, grant.id, caller.0, owner.0)
+        .await
+        .map_err(internal)?
+    {
+        return Err(not_found());
     }
-    let result = await_decision(&state, id, Some(owner.0), decided, acked).await;
+    let result = decide_and_await(
+        &state,
+        id,
+        owner,
+        decision,
+        &body.arguments_sha256,
+        decider,
+        Surface::Delegate(by),
+    )
+    .await;
     log_decision(
         caller,
         id,
@@ -167,7 +210,8 @@ pub(crate) async fn decision_route(
         },
     );
     let (status, v) = result?;
-    Ok((status, Json::<Value>(delegated_json(&v, &label))).into_response())
+    let label = delegation::Target::from_grant(&grant).label();
+    Ok((status, Json::<Value>(delegated_json(&v, &label, caller))).into_response())
 }
 
 fn log_decision(delegate: PrincipalId, id: Uuid, outcome: &str) {

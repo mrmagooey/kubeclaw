@@ -48,7 +48,8 @@ pub enum Surface {
     /// store never uses this; it exists so the template is complete for the renderer.
     Conversation,
     Operator,
-    /// A delegate of the owner decided (docs/specs/2026-12-05-v2-delegated-access.md D10); the stored text names the delegate's username.
+    /// A delegate of the owner decided (docs/specs/2026-12-05-v2-delegated-access.md D10); the stored text never names the delegate (the notice may sit in a shared conversation and outlives the
+    /// delegate's erasure); the owner learns who decided from `decided_by` on the approval object.
     Delegate,
     Expiry,
     TaskEnded,
@@ -179,14 +180,12 @@ pub(crate) async fn settle_resolved(
         "INSERT INTO approval_notice (approval_id, kind, principal, channel_instance, conversation_ref, text) \
          SELECT id, 'resolved', principal, channel_instance, conversation_ref, \
                 'kubeclaw: The request to call `' || tool || '` was ' || state || ' (' || \
-                CASE WHEN $3 THEN 'by approver ' || COALESCE((SELECT username FROM \"user\" WHERE id = approval_request.decided_by_delegate), 'unknown') \
-                     ELSE $2 END || ').' \
+                $2 || ').' \
          FROM approval_request WHERE id = ANY($1) AND announced_at IS NOT NULL \
          ON CONFLICT (approval_id, kind) DO NOTHING",
     )
     .bind(ids)
     .bind(surface.phrase())
-    .bind(surface == Surface::Delegate)
     .execute(&mut *conn)
     .await
     .context("approval_notice: insert resolved notices")?;

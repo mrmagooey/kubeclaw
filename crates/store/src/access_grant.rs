@@ -398,6 +398,14 @@ pub async fn active_grant(
         .await?)
 }
 
+/// Whether grant `grant_id` is, right now, an active grant of `delegate_id` on `owner_id` carrying `approvals_decide`: the same
+/// predicate ([`decider_grant_sql`]) the decision's own UPDATE re-reads. The foreground decision route calls it as the last step before
+/// the in-memory hand-off (docs/specs/2026-12-05-v2-delegated-access.md D9); a revoke after it and before the hand-off still wins the race.
+pub async fn decider_grant_holds(pool: &PgPool, grant_id: Uuid, delegate_id: Uuid, owner_id: Uuid) -> anyhow::Result<bool> {
+    let sql = format!("SELECT {}", decider_grant_sql("$1", "$2", "$3"));
+    Ok(sqlx::query_scalar(&sql).bind(grant_id).bind(delegate_id).bind(owner_id).fetch_one(pool).await?)
+}
+
 /// Sets the integration flag of user `user_id` (D11). False when no such user or the user is erased (nothing written). A flagged user's existing grants as a delegate stop
 /// being active at once (the active rule reads the flag); the rows stay.
 pub async fn set_integration(
