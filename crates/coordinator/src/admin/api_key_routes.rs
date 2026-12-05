@@ -389,7 +389,7 @@ pub async fn revoke_all_api_keys_route(
     if user_id != caller.0 {
         escalation_guard(&state, caller, user_id, &username, "revoke_all_api_keys").await?;
     }
-    api_key::revoke_all_as(&state.pool, user_id, &username, Some(caller.0))
+    api_key::revoke_all_as(&state.pool, user_id, &username, caller.0)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, "revoking a user's API keys failed");
