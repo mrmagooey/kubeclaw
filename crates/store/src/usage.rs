@@ -544,6 +544,8 @@ pub struct ReportFilters {
     pub channel_instance: Option<String>,
     pub model: Option<String>,
     pub source: Option<String>,
+    /// Exactly this principal id (never a username match): the own-usage and delegated-usage reports.
+    pub principal: Option<uuid::Uuid>,
 }
 
 /// One report row. `key` is a username (the principal id as text when the user row is gone, e.g. an erased account; the anonymous
@@ -608,6 +610,7 @@ pub async fn report(
              AND ($5::text IS NULL OR d.channel_key = $5)
              AND ($6::text IS NULL OR d.model = $6)
              AND ($7::text IS NULL OR d.source = $7)
+             AND ($8::uuid IS NULL OR d.principal = $8)
            GROUP BY 1 ORDER BY {order}"#
     );
     Ok(sqlx::query_as(&sql)
@@ -618,6 +621,7 @@ pub async fn report(
         .bind(&filters.channel_instance)
         .bind(&filters.model)
         .bind(&filters.source)
+        .bind(filters.principal)
         .fetch_all(pool)
         .await?)
 }

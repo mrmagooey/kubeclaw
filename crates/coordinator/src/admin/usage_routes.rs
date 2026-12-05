@@ -369,6 +369,50 @@ fn parse_date(field: &str, s: &str) -> Result<NaiveDate, AdminError> {
     })
 }
 
+/// The inclusive UTC date range of a report: `from` defaults to the first of this month, `to` to today; at most `MAX_REPORT_DAYS`.
+pub(crate) fn report_range(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(NaiveDate, NaiveDate), AdminError> {
+    let today = Utc::now().date_naive();
+    let from = match from {
+        Some(s) => parse_date("from", s)?,
+        None => today.with_day(1).expect("first of the month"),
+    };
+    let to = match to {
+        Some(s) => parse_date("to", s)?,
+        None => today,
+    };
+    if from > to {
+        return Err(bad("invalid_range", "`from` is after `to`", "from"));
+    }
+    if (to - from).num_days() + 1 > MAX_REPORT_DAYS {
+        return Err(bad(
+            "range_too_long",
+            format!("the date range spans more than {MAX_REPORT_DAYS} days"),
+            "to",
+        ));
+    }
+    Ok((from, to))
+}
+
+/// The wire rows of a report (costs as decimal strings).
+pub(crate) fn rows_response(rows: Vec<store::ReportRow>) -> Vec<ReportRowResponse> {
+    rows.into_iter()
+        .map(|r| ReportRowResponse {
+            key: r.key,
+            tokens: r.tokens,
+            input_tokens: r.input_tokens,
+            cache_creation_tokens: r.cache_creation_tokens,
+            cache_read_tokens: r.cache_read_tokens,
+            output_tokens: r.output_tokens,
+            cost_usd: format_usd(r.cost_microusd),
+            calls: r.calls,
+            unpriced_calls: r.unpriced_calls,
+        })
+        .collect()
+}
+
 fn parse_source_filter(s: Option<&str>) -> Result<(), AdminError> {
     match s {
         Some(v) if Source::parse(v).is_none() => Err(bad(
@@ -386,25 +430,7 @@ pub async fn report_route(
     _: Authed,
     AdminQuery(q): AdminQuery<ReportQuery>,
 ) -> Result<Json<ReportResponse>, AdminError> {
-    let today = Utc::now().date_naive();
-    let from = match &q.from {
-        Some(s) => parse_date("from", s)?,
-        None => today.with_day(1).expect("first of the month"),
-    };
-    let to = match &q.to {
-        Some(s) => parse_date("to", s)?,
-        None => today,
-    };
-    if from > to {
-        return Err(bad("invalid_range", "`from` is after `to`", "from"));
-    }
-    if (to - from).num_days() + 1 > MAX_REPORT_DAYS {
-        return Err(bad(
-            "range_too_long",
-            format!("the date range spans more than {MAX_REPORT_DAYS} days"),
-            "to",
-        ));
-    }
+    let (from, to) = report_range(q.from.as_deref(), q.to.as_deref())?;
     let group_by = match q.group_by.as_deref() {
         None => GroupBy::User,
         Some(s) => GroupBy::parse(s).ok_or_else(|| {
@@ -424,6 +450,7 @@ pub async fn report_route(
         channel_instance: q.channel_instance,
         model: q.model,
         source: q.source,
+        principal: None,
     };
     let rows = store::report(&state.pool, from, to, group_by, &filters)
         .await
@@ -439,20 +466,7 @@ pub async fn report_route(
             GroupBy::Day => "day",
             GroupBy::Source => "source",
         },
-        rows: rows
-            .into_iter()
-            .map(|r| ReportRowResponse {
-                key: r.key,
-                tokens: r.tokens,
-                input_tokens: r.input_tokens,
-                cache_creation_tokens: r.cache_creation_tokens,
-                cache_read_tokens: r.cache_read_tokens,
-                output_tokens: r.output_tokens,
-                cost_usd: format_usd(r.cost_microusd),
-                calls: r.calls,
-                unpriced_calls: r.unpriced_calls,
-            })
-            .collect(),
+        rows: rows_response(rows),
     }))
 }
 

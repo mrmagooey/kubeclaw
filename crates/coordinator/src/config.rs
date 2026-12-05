@@ -169,6 +169,9 @@ pub struct CoordinatorConfig {
     pub agent_run_api: bool,
     /// `KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL` (default 5, `1..=20`): non-terminal API runs per user.
     pub agent_run_api_max_per_principal: u32,
+    /// `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` (unset = no maximum, docs/specs/2026-12-05-v2-delegated-access.md D12): the longest life of a
+    /// delegated-access grant; a grant created without an expiry gets now + this.
+    pub access_grant_max_ttl_secs: Option<u64>,
     /// `KUBECLAW_MODEL_CONTEXT_WINDOWS` (default empty, D5): per-model context windows, `model=tokens` comma list. A model without an entry
     /// uses `KUBECLAW_CONTEXT_WINDOW_TOKENS`. Check with `validate_model_windows` once `KUBECLAW_MAX_OUTPUT_TOKENS` is known.
     pub model_windows: std::collections::HashMap<String, u32>,
@@ -349,6 +352,7 @@ impl std::fmt::Debug for CoordinatorConfig {
             .field("agent_max_run_depth", &self.agent_max_run_depth)
             .field("agent_run_api", &self.agent_run_api)
             .field("agent_run_api_max_per_principal", &self.agent_run_api_max_per_principal)
+            .field("access_grant_max_ttl_secs", &self.access_grant_max_ttl_secs)
             .field("model_windows", &self.model_windows)
             .field("llm", &self.llm)
             .field("tool_rationale", &self.tool_rationale)
@@ -723,8 +727,8 @@ impl CoordinatorConfig {
         let agent_max_chain_depth = parse_agent_max_chain_depth(lookup("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
         let agent_max_run_depth = parse_agent_max_run_depth(lookup("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?;
         let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", lookup("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
-        let agent_run_api_max_per_principal =
-            parse_agent_run_api_max_per_principal(lookup("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL").as_deref())?;
+        let agent_run_api_max_per_principal = parse_agent_run_api_max_per_principal(lookup("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL").as_deref())?;
+        let access_grant_max_ttl_secs = parse_access_grant_max_ttl(lookup("KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS").as_deref())?;
         let model_windows = parse_model_windows(lookup("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| lookup(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| var(k).ok())?;
@@ -781,7 +785,7 @@ impl CoordinatorConfig {
             agent_max_chain_depth,
             agent_max_run_depth,
             agent_run_api,
-            agent_run_api_max_per_principal,
+            agent_run_api_max_per_principal, access_grant_max_ttl_secs,
             model_windows,
             llm: crate::llm::routing_config::LlmRouting::from_lookup(lookup)?,
             oidc_issuer,
@@ -1286,6 +1290,16 @@ pub fn parse_agent_run_api_max_per_principal(raw: Option<&std::ffi::OsStr>) -> a
     Ok(u32::try_from(n)?)
 }
 
+/// Parses `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS`: unset or empty = no maximum; otherwise ASCII digits within `60..=u32::MAX`.
+pub fn parse_access_grant_max_ttl(raw: Option<&std::ffi::OsStr>) -> anyhow::Result<Option<u64>> {
+    const VAR: &str = "KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS";
+    match raw {
+        None => Ok(None),
+        Some(r) if r.is_empty() => Ok(None),
+        Some(r) => parse_bounded_seconds(VAR, Some(r), 0, 60, u64::from(u32::MAX)).map(Some),
+    }
+}
+
 /// Parses `KUBECLAW_MODEL_CONTEXT_WINDOWS`: unset or EMPTY (deliberately, so an empty chart value means "none") = no entries; otherwise a comma list of `model=tokens`. A model name is
 /// non-empty, has no whitespace or control character and no `=`; tokens are ASCII digits, at least `MIN_CONTEXT_WINDOW_TOKENS`, within
 /// `u32`. An empty entry (`a=64000,`), a repeated model or anything else is a startup error naming the variable.
@@ -1522,6 +1536,7 @@ mod tests {
         "KUBECLAW_TASK_EVENT_TICK_SECS",
         "KUBECLAW_CAPABILITY_PROBE_INTERVAL_SECS",
         "KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS",
+        "KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS",
         "KUBECLAW_GRPC_BIND",
         "KUBECLAW_DATABASE_URL",
         "KUBECLAW_BLOB_BIND",
@@ -1856,6 +1871,7 @@ mod tests {
             agent_max_run_depth: crate::turn::control::DEFAULT_AGENT_MAX_RUN_DEPTH,
             agent_run_api: false,
             agent_run_api_max_per_principal: crate::turn::control::DEFAULT_AGENT_RUN_API_MAX_PER_PRINCIPAL,
+            access_grant_max_ttl_secs: None,
             model_windows: Default::default(),
             llm: Default::default(),
             oidc_issuer: None,
@@ -2493,6 +2509,19 @@ mod tests {
         for bad in ["2", "-1", "x", "", " 1", "1.5", "01x"] {
             let e = parse_agent_max_run_depth(os(bad)).unwrap_err().to_string();
             assert!(e.contains("KUBECLAW_AGENT_MAX_RUN_DEPTH"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn access_grant_max_ttl_is_optional_and_refuses_garbage() {
+        let os = |s: &'static str| Some(std::ffi::OsStr::new(s));
+        assert_eq!(parse_access_grant_max_ttl(None).unwrap(), None);
+        assert_eq!(parse_access_grant_max_ttl(os("")).unwrap(), None);
+        assert_eq!(parse_access_grant_max_ttl(os("60")).unwrap(), Some(60));
+        assert_eq!(parse_access_grant_max_ttl(os("86400")).unwrap(), Some(86_400));
+        for bad in ["0", "59", "-1", "+3", "1.5", " 60", "x", "4294967296"] {
+            let e = parse_access_grant_max_ttl(os(bad)).unwrap_err().to_string();
+            assert!(e.contains("KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS"), "{bad:?}: {e}");
         }
     }
 
