@@ -272,3 +272,10 @@ reference/channel-matrix/* journeys_interfaces
 reference/channel-webhook/* journeys_interfaces
 e2e/manifests/dex.yaml journeys_interfaces
 e2e/manifests/channel-*.yaml journeys_interfaces
+# openclaw_client.rs is #[ignore]d (it needs OpenClaw from npm, e2e/openclaw/README.md): the gate compiles it and runs nothing.
+e2e/openclaw/* openclaw_client
+# tool_call_api.rs: direct tool calls (POST /v1/tool-calls) and tool-call API keys.
+crates/coordinator/src/admin/* tool_call_api
+crates/coordinator/src/turn/agent/* tool_call_api
+crates/coordinator/src/llm/* tool_call_api
+crates/store/src/* tool_call_api

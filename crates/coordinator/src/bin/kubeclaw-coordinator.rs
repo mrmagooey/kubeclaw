@@ -472,6 +472,8 @@ async fn build_externals(
         &broker_bare_base_url,
         keyring,
     )?;
+    // Direct tool calls (`POST /v1/tool-calls`) are runs whose "model" is answered in process; every other model goes to the router.
+    let llm = kubeclaw_coordinator::llm::direct::DirectCallProvider::wrap(llm);
 
     Ok(Externals {
         jobs,

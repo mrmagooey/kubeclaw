@@ -42,6 +42,8 @@ pub const API_RUN_NAMESPACE: Uuid = Uuid::from_u128(0x6b1f_0c52_8a3e_5d47_9e21_4
 
 /// The resource every start authorizes first (`invoke api:agent_runs`, channel `kubeclaw-api`, `via` `api`).
 pub const API_RUNS_RESOURCE: &str = "api:agent_runs";
+/// The resource a direct tool call (`POST /v1/tool-calls`) needs, for the user and in the API channel's ceiling.
+pub const API_TOOL_CALLS_RESOURCE: &str = "api:tool_calls";
 
 /// The text of the 403 for a start the user or the channel's ceiling does not allow.
 pub const NOT_PERMITTED_TEXT: &str = "this account may not start agent runs through the API";
@@ -203,13 +205,17 @@ pub fn api_context(principal: PrincipalId, run_id: Uuid) -> TurnContext {
 }
 
 /// Step 2: `invoke api:agent_runs` under the channel `kubeclaw-api` with `via` `api` (audited allow or deny).
-async fn authorize_start(deps: &TurnDeps, principal: PrincipalId) -> anyhow::Result<bool> {
+async fn authorize_start(
+    deps: &TurnDeps,
+    principal: PrincipalId,
+    resource: &str,
+) -> anyhow::Result<bool> {
     let decision = deps
         .policy
         .authorize(&AuthzRequest {
             principal,
             verb: Verb::Invoke,
-            resource: ResourceRef(API_RUNS_RESOURCE.to_string()),
+            resource: ResourceRef(resource.to_string()),
             channel: Some(ChannelInstanceId(API_CHANNEL_INSTANCE.to_string())),
             via: Some(API_VIA.to_string()),
             rationale: None,
@@ -258,7 +264,13 @@ impl TurnAgentLauncher {
         let ctx = api_context(principal, run_id);
 
         // 2. May this user start API runs at all (user grant AND the channel's ceiling)?
-        if !authorize_start(deps, principal).await? {
+        // A direct tool call is its own permission (`api:tool_calls`): being allowed to start agent runs does not include it, nor the reverse.
+        let resource = if start.tool_call.is_some() {
+            API_TOOL_CALLS_RESOURCE
+        } else {
+            API_RUNS_RESOURCE
+        };
+        if !authorize_start(deps, principal, resource).await? {
             return Ok(Refused(ApiRefusal::NotPermitted));
         }
 

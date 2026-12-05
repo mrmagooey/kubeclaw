@@ -100,6 +100,8 @@ pub(crate) struct KeyView {
     last_used_at: Option<DateTime<Utc>>,
     revoked_at: Option<DateTime<Utc>>,
     approvals: bool,
+    /// The tool scope of a tool-call key (`null` for an ordinary key).
+    tools: Option<Vec<String>>,
 }
 
 impl From<ApiKeyRow> for KeyView {
@@ -113,6 +115,7 @@ impl From<ApiKeyRow> for KeyView {
             last_used_at: r.last_used_at,
             revoked_at: r.revoked_at,
             approvals: r.approvals,
+            tools: r.tool_scope,
         }
     }
 }
@@ -124,6 +127,28 @@ pub(crate) struct CreateRequest {
     /// Lets the key read and decide the user's approvals (`/v1/approvals*`); only the key's own user may set it.
     #[serde(default)]
     approvals: bool,
+    /// Makes the key a tool-call key (docs/specs/2026-12-05-v2-tool-call-api.md section 5): it authenticates only `/v1/tool-calls`,
+    /// and only starts for these tools (1 to 64 names). Never with `approvals`.
+    tools: Option<Vec<String>>,
+}
+
+/// The tool scope of a create request, validated: 1 to 64 distinct names of 1 to 128 characters with no control character. `Err` is the
+/// text of the `400 invalid_tools`.
+fn validated_scope(tools: &[String]) -> Result<Vec<String>, &'static str> {
+    if tools.is_empty() || tools.len() > api_key::MAX_TOOL_SCOPE {
+        return Err("tools must name 1 to 64 tools");
+    }
+    let mut out: Vec<String> = Vec::with_capacity(tools.len());
+    for t in tools {
+        if t.is_empty() || t.chars().count() > 128 || t.chars().any(char::is_control) {
+            return Err("each tool must be a name of 1 to 128 characters");
+        }
+        if out.contains(t) {
+            return Err("tools must not name a tool twice");
+        }
+        out.push(t.clone());
+    }
+    Ok(out)
 }
 
 #[derive(Serialize)]
@@ -136,6 +161,7 @@ pub(crate) struct CreateResponse {
     created_at: DateTime<Utc>,
     expires_at: Option<DateTime<Utc>>,
     approvals: bool,
+    tools: Option<Vec<String>>,
 }
 
 pub async fn create_api_key_route(
@@ -160,6 +186,20 @@ pub async fn create_api_key_route(
             "an approvals key can only be created by its own user",
         ));
     }
+    // A key that could call a gated tool and also approve the call would defeat the approval.
+    if body.approvals && body.tools.is_some() {
+        return Err(AdminError::bad_request(
+            "invalid_tools",
+            "a key cannot carry both approvals and tools",
+        )
+        .with_field("tools"));
+    }
+    let scope = body
+        .tools
+        .as_deref()
+        .map(validated_scope)
+        .transpose()
+        .map_err(|text| AdminError::bad_request("invalid_tools", text).with_field("tools"))?;
     let status: Option<String> = kubeclaw_store::rbac::user_status_by_id(&state.pool, t.user_id)
         .await
         .map_err(|_| AdminError::internal())?;
@@ -213,7 +253,11 @@ pub async fn create_api_key_route(
             ));
         }
     }
-    match api_key::create_with_approvals(&state.pool, t.user_id, name, body.expires_in_secs, body.approvals).await {
+    let created = match &scope {
+        Some(scope) => api_key::create_scoped(&state.pool, t.user_id, name, body.expires_in_secs, scope).await,
+        None => api_key::create_with_approvals(&state.pool, t.user_id, name, body.expires_in_secs, body.approvals).await,
+    };
+    match created {
         Ok(CreateOutcome::Created { row, plaintext }) => {
             audit(
                 &state,
@@ -223,7 +267,13 @@ pub async fn create_api_key_route(
                     row.id,
                     username,
                     row.name,
-                    if row.approvals { " approvals=true" } else { "" }
+                    if row.approvals {
+                        " approvals=true".to_string()
+                    } else if let Some(scope) = &row.tool_scope {
+                        format!(" tools={scope:?}")
+                    } else {
+                        String::new()
+                    }
                 ),
             )
             .await;
@@ -237,6 +287,7 @@ pub async fn create_api_key_route(
                     created_at: row.created_at,
                     expires_at: row.expires_at,
                     approvals: row.approvals,
+                    tools: row.tool_scope,
                 }),
             ))
         }

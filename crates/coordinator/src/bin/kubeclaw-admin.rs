@@ -136,6 +136,10 @@ enum Command {
     /// enabled with KUBECLAW_AGENT_RUN_API). Needs no admin grant: an ordinary user runs it with their own `--token` or `--api-key`.
     /// Each command prints the JSON view of the run.
     Run(RunArgs),
+    /// Run ONE tool call directly (no model), and list, read, cancel and delete your OWN calls (`/v1/tool-calls`; enabled with the runs
+    /// API, KUBECLAW_AGENT_RUN_API). Needs `invoke api:tool_calls` and the tool's own grant, for you and in the API channel's ceiling.
+    /// A tool-call key (`api-key create --tool`) can use only these commands. Each command prints the JSON view of the call.
+    ToolCall(ToolCallArgs),
     /// Create, list, delete a local group, or manage its membership (S3-T2).
     /// Requires admin:groups. Both `add-member` and `remove-member` are
     /// escalation-guarded (A9's group analogue): the actor must dominate
@@ -955,6 +959,92 @@ enum RunAction {
 }
 
 #[derive(Args)]
+struct ToolCallArgs {
+    #[command(subcommand)]
+    action: ToolCallAction,
+}
+
+#[derive(Subcommand)]
+enum ToolCallAction {
+    /// Start a call (`POST /v1/tool-calls`) and print its view (status `pending`). With `--wait N` the start view goes to stderr and
+    /// the view after waiting up to N seconds for the call to end is printed instead.
+    Start {
+        /// The tool's name, as registered.
+        #[arg(long)]
+        tool: String,
+        /// The arguments, a JSON object (default `{}`).
+        #[arg(long, default_value = "{}")]
+        arguments: String,
+        /// The call's deadline in seconds (30 to 86400; 300 when absent).
+        #[arg(long)]
+        deadline_seconds: Option<u64>,
+        /// Let a tool that needs approval park the call for a decision on `/v1/approvals` (otherwise such a tool is not available).
+        #[arg(long)]
+        approvals: bool,
+        /// Make the start idempotent: the same key returns the same call (1 to 128 visible ASCII characters).
+        #[arg(long)]
+        idempotency_key: Option<String>,
+        /// Wait up to this many seconds (0 to 25) for the call to end.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List your calls, newest first (`--limit` pages; `--cursor` continues).
+    List {
+        #[arg(long)]
+        status: Option<String>,
+        #[arg(long)]
+        cursor: Option<String>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Show one call; `--wait N` long-polls up to N seconds (0 to 25) for it to end.
+    Get {
+        id: uuid::Uuid,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(0..=25))]
+        wait: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a call (`POST /v1/tool-calls/:id/cancel`); idempotent.
+    Cancel {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Delete a finished call and its stored data (`DELETE /v1/tool-calls/:id`).
+    Delete {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+/// The `POST /v1/tool-calls` body: `deadline_seconds` and `approvals` only when given. `arguments` must be a JSON object.
+fn tool_call_start_body(tool: &str, arguments: &str, deadline_seconds: Option<u64>, approvals: bool) -> anyhow::Result<serde_json::Value> {
+    let arguments: serde_json::Value = serde_json::from_str(arguments).context("--arguments is not JSON")?;
+    anyhow::ensure!(arguments.is_object(), "--arguments must be a JSON object");
+    let mut body = serde_json::json!({"tool": tool, "arguments": arguments});
+    if let Some(d) = deadline_seconds {
+        body["deadline_seconds"] = serde_json::json!(d);
+    }
+    if approvals {
+        body["approvals"] = serde_json::json!(true);
+    }
+    Ok(body)
+}
+
+/// `{base}/v1/tool-calls/{id}[?wait=N]` (`wait` 0 is left out: the same as absent).
+fn tool_call_get_url(base: &str, id: &uuid::Uuid, wait: u64) -> anyhow::Result<reqwest::Url> {
+    let mut url = v1_url(base, &["tool-calls", &id.to_string()])?;
+    if wait > 0 {
+        url.query_pairs_mut().append_pair("wait", &wait.to_string());
+    }
+    Ok(url)
+}
+
+#[derive(Args)]
 struct QuotaArgs {
     #[command(subcommand)]
     action: QuotaAction,
@@ -1434,8 +1524,12 @@ enum ApiKeyAction {
         #[arg(long)]
         expires_in_secs: Option<u64>,
         /// Let the key use the approvals API (`/v1/approvals*`). Only the key's own user may set this.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "tool")]
         approvals: bool,
+        /// Make the key a tool-call key: it works only on `/v1/tool-calls`, and only starts calls of the tools named here
+        /// (repeat the flag, 1 to 64 tools). The user's grants and the API channel's ceiling still apply.
+        #[arg(long)]
+        tool: Vec<String>,
         #[command(flatten)]
         token: TokenArg,
     },
@@ -3166,6 +3260,152 @@ async fn main() {
     }
 }
 
+/// The `run` commands (`/v1/agent-runs`): each prints the JSON view of the run.
+async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: RunAction) -> anyhow::Result<()> {
+    match action {
+        RunAction::Start {
+            profile,
+            task,
+            task_file,
+            deadline_seconds,
+            approvals,
+            idempotency_key,
+            wait,
+            token: TokenArg { token },
+        } => {
+            let task = run_task_text(task, task_file)?;
+            let body = run_start_body(&profile, &task, deadline_seconds, approvals);
+            let (_, mut view) = run_request(
+                client,
+                reqwest::Method::POST,
+                v1_url(base, &["agent-runs"])?,
+                &token,
+                Some(&body),
+                idempotency_key.as_deref(),
+            )
+            .await?;
+            if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
+                // The run exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting, so a failed wait does not
+                // lose it.
+                eprintln!("{}", render_manifest_json(&view));
+                view = run_get_retrying(client, run_get_url(base, &id, wait)?, &token, None)
+                    .await
+                    .with_context(|| format!("waiting for run {id} (it was started; use `run get {id}`)"))?;
+            }
+            println!("{}", render_manifest_json(&view));
+        }
+        RunAction::List {
+            status,
+            profile,
+            cursor,
+            token: TokenArg { token },
+        } => {
+            let mut url = v1_url(base, &["agent-runs"])?;
+            {
+                let mut q = url.query_pairs_mut();
+                for (k, v) in [("status", &status), ("profile", &profile), ("cursor", &cursor)] {
+                    if let Some(v) = v {
+                        q.append_pair(k, v);
+                    }
+                }
+                if let Some(limit) = limit {
+                    q.append_pair("limit", &limit.to_string());
+                }
+            }
+            let (_, page) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&page));
+        }
+        RunAction::Get { id, wait, token: TokenArg { token } } => {
+            let url = run_get_url(base, &id, wait.unwrap_or(0))?;
+            let (_, view) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&view));
+        }
+        RunAction::Wait { id, timeout, token: TokenArg { token } } => {
+            let started = std::time::Instant::now();
+            let deadline = timeout.map(|t| started + std::time::Duration::from_secs(t));
+            let view = loop {
+                let remaining = timeout.map(|t| t.saturating_sub(started.elapsed().as_secs()));
+                let Some(step) = run_wait_step(remaining) else {
+                    // Out of time: the run as it is now.
+                    let url = run_get_url(base, &id, 0)?;
+                    break run_get_retrying(client, url, &token, deadline).await?;
+                };
+                let url = run_get_url(base, &id, step)?;
+                let view = run_get_retrying(client, url, &token, deadline).await?;
+                if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
+                    break view;
+                }
+            };
+            println!("{}", render_manifest_json(&view));
+            if view["status"].as_str() != Some("completed") {
+                std::process::exit(1);
+            }
+        }
+        RunAction::Cancel { id, token: TokenArg { token } } => {
+            let url = v1_url(base, &["agent-runs", &id.to_string(), "cancel"])?;
+            let (_, view) = run_request(client, reqwest::Method::POST, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&view));
+        }
+        RunAction::Delete { id, token: TokenArg { token } } => {
+            let url = v1_url(base, &["agent-runs", &id.to_string()])?;
+            run_request(client, reqwest::Method::DELETE, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
+        }
+    }
+    Ok(())
+}
+
+/// The `tool-call` commands (`/v1/tool-calls`): each prints the JSON view of the call.
+async fn tool_call_command(client: &reqwest::Client, base: &str, limit: Option<u32>, action: ToolCallAction) -> anyhow::Result<()> {
+    match action {
+        ToolCallAction::Start { tool, arguments, deadline_seconds, approvals, idempotency_key, wait, token: TokenArg { token } } => {
+            let body = tool_call_start_body(&tool, &arguments, deadline_seconds, approvals)?;
+            let (_, mut view) =
+                run_request(client, reqwest::Method::POST, v1_url(base, &["tool-calls"])?, &token, Some(&body), idempotency_key.as_deref()).await?;
+            if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
+                // The call exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting.
+                eprintln!("{}", render_manifest_json(&view));
+                view = run_get_retrying(client, tool_call_get_url(base, &id, wait)?, &token, None)
+                    .await
+                    .with_context(|| format!("waiting for tool call {id} (it was started; use `tool-call get {id}`)"))?;
+            }
+            println!("{}", render_manifest_json(&view));
+        }
+        ToolCallAction::List { status, cursor, token: TokenArg { token } } => {
+            let mut url = v1_url(base, &["tool-calls"])?;
+            {
+                let mut q = url.query_pairs_mut();
+                for (k, v) in [("status", &status), ("cursor", &cursor)] {
+                    if let Some(v) = v {
+                        q.append_pair(k, v);
+                    }
+                }
+                if let Some(limit) = limit {
+                    q.append_pair("limit", &limit.to_string());
+                }
+            }
+            let (_, page) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&page));
+        }
+        ToolCallAction::Get { id, wait, token: TokenArg { token } } => {
+            let url = tool_call_get_url(base, &id, wait.unwrap_or(0))?;
+            let (_, view) = run_request(client, reqwest::Method::GET, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&view));
+        }
+        ToolCallAction::Cancel { id, token: TokenArg { token } } => {
+            let url = v1_url(base, &["tool-calls", &id.to_string(), "cancel"])?;
+            let (_, view) = run_request(client, reqwest::Method::POST, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&view));
+        }
+        ToolCallAction::Delete { id, token: TokenArg { token } } => {
+            let url = v1_url(base, &["tool-calls", &id.to_string()])?;
+            run_request(client, reqwest::Method::DELETE, url, &token, None, None).await?;
+            println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
+        }
+    }
+    Ok(())
+}
+
 async fn run() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let mut builder = reqwest::Client::builder().timeout(REQUEST_TIMEOUT);
@@ -4255,96 +4495,8 @@ async fn run() -> anyhow::Result<()> {
                 .await?;
             }
         },
-        Command::Run(RunArgs { action }) => match action {
-            RunAction::Start {
-                profile,
-                task,
-                task_file,
-                deadline_seconds,
-                approvals,
-                idempotency_key,
-                wait,
-                token: TokenArg { token },
-            } => {
-                let task = run_task_text(task, task_file)?;
-                let body = run_start_body(&profile, &task, deadline_seconds, approvals);
-                let (_, mut view) = run_request(
-                    &client,
-                    reqwest::Method::POST,
-                    v1_url(&cli.url, &["agent-runs"])?,
-                    &token,
-                    Some(&body),
-                    idempotency_key.as_deref(),
-                )
-                .await?;
-                if let (Some(wait), Some(id)) = (wait.filter(|w| *w > 0), view["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok())) {
-                    // The run exists now: show its id (stderr, so stdout stays the one final view) BEFORE waiting, so a failed wait does not
-                    // lose it.
-                    eprintln!("{}", render_manifest_json(&view));
-                    view = run_get_retrying(&client, run_get_url(&cli.url, &id, wait)?, &token, None)
-                        .await
-                        .with_context(|| format!("waiting for run {id} (it was started; use `run get {id}`)"))?;
-                }
-                println!("{}", render_manifest_json(&view));
-            }
-            RunAction::List {
-                status,
-                profile,
-                cursor,
-                token: TokenArg { token },
-            } => {
-                let mut url = v1_url(&cli.url, &["agent-runs"])?;
-                {
-                    let mut q = url.query_pairs_mut();
-                    for (k, v) in [("status", &status), ("profile", &profile), ("cursor", &cursor)] {
-                        if let Some(v) = v {
-                            q.append_pair(k, v);
-                        }
-                    }
-                    if let Some(limit) = cli.limit {
-                        q.append_pair("limit", &limit.to_string());
-                    }
-                }
-                let (_, page) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
-                println!("{}", render_manifest_json(&page));
-            }
-            RunAction::Get { id, wait, token: TokenArg { token } } => {
-                let url = run_get_url(&cli.url, &id, wait.unwrap_or(0))?;
-                let (_, view) = run_request(&client, reqwest::Method::GET, url, &token, None, None).await?;
-                println!("{}", render_manifest_json(&view));
-            }
-            RunAction::Wait { id, timeout, token: TokenArg { token } } => {
-                let started = std::time::Instant::now();
-                let deadline = timeout.map(|t| started + std::time::Duration::from_secs(t));
-                let view = loop {
-                    let remaining = timeout.map(|t| t.saturating_sub(started.elapsed().as_secs()));
-                    let Some(step) = run_wait_step(remaining) else {
-                        // Out of time: the run as it is now.
-                        let url = run_get_url(&cli.url, &id, 0)?;
-                        break run_get_retrying(&client, url, &token, deadline).await?;
-                    };
-                    let url = run_get_url(&cli.url, &id, step)?;
-                    let view = run_get_retrying(&client, url, &token, deadline).await?;
-                    if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
-                        break view;
-                    }
-                };
-                println!("{}", render_manifest_json(&view));
-                if view["status"].as_str() != Some("completed") {
-                    std::process::exit(1);
-                }
-            }
-            RunAction::Cancel { id, token: TokenArg { token } } => {
-                let url = v1_url(&cli.url, &["agent-runs", &id.to_string(), "cancel"])?;
-                let (_, view) = run_request(&client, reqwest::Method::POST, url, &token, None, None).await?;
-                println!("{}", render_manifest_json(&view));
-            }
-            RunAction::Delete { id, token: TokenArg { token } } => {
-                let url = v1_url(&cli.url, &["agent-runs", &id.to_string()])?;
-                run_request(&client, reqwest::Method::DELETE, url, &token, None, None).await?;
-                println!("{}", render_manifest_json(&serde_json::json!({"id": id, "deleted": true})));
-            }
-        },
+        Command::Run(RunArgs { action }) => run_command(&client, &cli.url, cli.limit, action).await?,
+        Command::ToolCall(ToolCallArgs { action }) => tool_call_command(&client, &cli.url, cli.limit, action).await?,
         Command::Quota(QuotaArgs { action }) => match action {
             QuotaAction::Set {
                 subject,
@@ -4957,12 +5109,17 @@ async fn run() -> anyhow::Result<()> {
                 name,
                 expires_in_secs,
                 approvals,
+                tool,
                 token: TokenArg { token },
             } => {
+                let mut body = api_key_create_body(&name, expires_in_secs, approvals);
+                if !tool.is_empty() {
+                    body["tools"] = serde_json::json!(tool);
+                }
                 let resp = client
                     .post(admin_url(&cli.url, &["users", &username, "api-keys"])?)
                     .bearer_auth(&token)
-                    .json(&api_key_create_body(&name, expires_in_secs, approvals))
+                    .json(&body)
                     .send()
                     .await?;
                 let status = resp.status();
@@ -7558,6 +7715,71 @@ mod tests {
         let cli = Cli::try_parse_from(["kubeclaw-admin", "--url", "http://x", "run", "get", ID, "--api-key", "kcak_abc"]).unwrap();
         let Command::Run(RunArgs { action: RunAction::Get { token, .. } }) = cli.command else { panic!("not run get") };
         assert_eq!(token.token, "kcak_abc");
+    }
+
+    // ---- `tool-call` (direct tool calls) and tool-call keys ----
+
+    fn parse_tool_call(args: &[&str]) -> ToolCallAction {
+        let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "tool-call"];
+        argv.extend_from_slice(args);
+        argv.extend_from_slice(&["--token", "t"]);
+        match Cli::try_parse_from(argv).expect("parses").command {
+            Command::ToolCall(ToolCallArgs { action }) => action,
+            _ => panic!("not the tool-call command"),
+        }
+    }
+
+    #[test]
+    fn tool_call_commands_parse() {
+        let ToolCallAction::Start { tool, arguments, deadline_seconds, approvals, idempotency_key, wait, .. } = parse_tool_call(&[
+            "start", "--tool", "http_get", "--arguments", r#"{"path":"/get"}"#, "--deadline-seconds", "60", "--approvals", "--idempotency-key", "k", "--wait", "25",
+        ]) else {
+            panic!("not start");
+        };
+        assert_eq!((tool.as_str(), arguments.as_str(), deadline_seconds, approvals), ("http_get", r#"{"path":"/get"}"#, Some(60), true));
+        assert_eq!((idempotency_key.as_deref(), wait), (Some("k"), Some(25)));
+        let ToolCallAction::Start { arguments, approvals, wait, .. } = parse_tool_call(&["start", "--tool", "t"]) else { panic!("not start") };
+        assert_eq!((arguments.as_str(), approvals, wait), ("{}", false, None));
+        assert!(matches!(parse_tool_call(&["list", "--status", "waiting"]), ToolCallAction::List { status: Some(s), .. } if s == "waiting"));
+        assert!(matches!(parse_tool_call(&["get", ID, "--wait", "5"]), ToolCallAction::Get { wait: Some(5), .. }));
+        assert!(matches!(parse_tool_call(&["cancel", ID]), ToolCallAction::Cancel { .. }));
+        assert!(matches!(parse_tool_call(&["delete", ID]), ToolCallAction::Delete { .. }));
+        let bad = |extra: &[&str]| {
+            let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "tool-call", "start", "--token", "t"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv).is_err()
+        };
+        assert!(bad(&[]), "no tool");
+        assert!(bad(&["--tool", "t", "--wait", "26"]), "wait over 25");
+    }
+
+    #[test]
+    fn tool_call_start_body_takes_an_object_and_omits_absent_options() {
+        assert_eq!(tool_call_start_body("t", "{}", None, false).unwrap(), serde_json::json!({"tool": "t", "arguments": {}}));
+        assert_eq!(
+            tool_call_start_body("t", r#"{"a":1}"#, Some(90), true).unwrap(),
+            serde_json::json!({"tool": "t", "arguments": {"a": 1}, "deadline_seconds": 90, "approvals": true})
+        );
+        for not_an_object in ["[1]", "\"x\"", "not json"] {
+            assert!(tool_call_start_body("t", not_an_object, None, false).is_err(), "{not_an_object}");
+        }
+        assert_eq!(tool_call_get_url("http://x", &ID.parse().unwrap(), 0).unwrap().as_str(), format!("http://x/v1/tool-calls/{ID}"));
+        assert_eq!(tool_call_get_url("http://x", &ID.parse().unwrap(), 7).unwrap().as_str(), format!("http://x/v1/tool-calls/{ID}?wait=7"));
+    }
+
+    #[test]
+    fn api_key_create_takes_repeated_tools_and_never_with_approvals() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["kubeclaw-admin", "--url", "http://x", "api-key", "create", "--username", "u", "--name", "n", "--token", "t"];
+            argv.extend_from_slice(extra);
+            Cli::try_parse_from(argv)
+        };
+        let Command::ApiKey(ApiKeyArgs { action: ApiKeyAction::Create { tool, approvals, .. } }) = parse(&["--tool", "a", "--tool", "b"]).unwrap().command else {
+            panic!("not api-key create");
+        };
+        assert_eq!((tool, approvals), (vec!["a".to_string(), "b".to_string()], false));
+        assert!(parse(&["--tool", "a", "--approvals"]).is_err(), "a scope and approvals conflict");
+        assert!(parse(&[]).is_ok());
     }
 
     #[test]

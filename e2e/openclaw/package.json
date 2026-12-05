@@ -1,0 +1,11 @@
+{
+  "name": "kubeclaw-e2e-openclaw",
+  "private": true,
+  "version": "0.0.0",
+  "description": "OpenClaw, pinned, for e2e/tests/openclaw_client.rs (OpenClaw as a client of the KubeClaw agent-run API)",
+  "type": "module",
+  "dependencies": {
+    "openclaw": "2026.12.2",
+    "typebox": "1.1.38"
+  }
+}

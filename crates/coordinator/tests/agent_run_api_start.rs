@@ -285,6 +285,7 @@ fn req(principal: PrincipalId, key: Option<&str>, task: &str, approvals: bool) -
             task: task.into(),
             deadline_seconds: None,
             approvals,
+            tool_call: None,
         },
     }
 }
@@ -1745,6 +1746,7 @@ async fn admission_never_reads_the_conversation_of_its_context() {
         task: "t".into(),
         deadline_seconds: None,
         approvals: true,
+        tool_call: None,
     };
     let mut effective = Vec::new();
     // A nil placeholder (what the starter uses), an unrelated random id and the id of a REAL other conversation admit identically.

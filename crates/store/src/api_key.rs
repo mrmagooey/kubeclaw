@@ -90,9 +90,14 @@ pub struct ApiKeyRow {
     pub last_used_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub approvals: bool,
+    /// `Some` = a tool-call key: it authenticates only `/v1/tool-calls`, for these tools (migration 0100). `None` = an ordinary key.
+    pub tool_scope: Option<Vec<String>>,
 }
 
-const COLUMNS: &str = "id, name, prefix, created_at, expires_at, last_used_at, revoked_at, approvals";
+const COLUMNS: &str = "id, name, prefix, created_at, expires_at, last_used_at, revoked_at, approvals, tool_scope";
+
+/// The most tool names a key's scope may carry (the column's CHECK).
+pub const MAX_TOOL_SCOPE: usize = 64;
 
 /// Outcome of `create`.
 pub enum CreateOutcome {
@@ -109,6 +114,21 @@ pub async fn create(
     create_with_approvals(pool, user_id, name, expires_in_secs, false).await
 }
 
+/// As `create`, with a tool scope (1 to [`MAX_TOOL_SCOPE`] names; never with `approvals`, which the column's CHECK refuses too).
+pub async fn create_scoped(
+    pool: &PgPool,
+    user_id: Uuid,
+    name: &str,
+    expires_in_secs: Option<u64>,
+    tool_scope: &[String],
+) -> anyhow::Result<CreateOutcome> {
+    anyhow::ensure!(
+        !tool_scope.is_empty() && tool_scope.len() <= MAX_TOOL_SCOPE,
+        "a tool scope carries 1 to {MAX_TOOL_SCOPE} names"
+    );
+    create_inner(pool, user_id, name, expires_in_secs, false, Some(tool_scope)).await
+}
+
 /// As `create`, with the `approvals` flag (spec section 4.7) stored on the key.
 pub async fn create_with_approvals(
     pool: &PgPool,
@@ -117,11 +137,22 @@ pub async fn create_with_approvals(
     expires_in_secs: Option<u64>,
     approvals: bool,
 ) -> anyhow::Result<CreateOutcome> {
+    create_inner(pool, user_id, name, expires_in_secs, approvals, None).await
+}
+
+async fn create_inner(
+    pool: &PgPool,
+    user_id: Uuid,
+    name: &str,
+    expires_in_secs: Option<u64>,
+    approvals: bool,
+    tool_scope: Option<&[String]>,
+) -> anyhow::Result<CreateOutcome> {
     let key = generate();
     let secs = expires_in_secs.map(|s| s as f64);
     let res: Result<ApiKeyRow, sqlx::Error> = sqlx::query_as(&format!(
-        "INSERT INTO admin_api_key (user_id, name, key_hash, prefix, expires_at, approvals) \
-         VALUES ($1, $2, $3, $4, CASE WHEN $5::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $5::float8) END, $6) \
+        "INSERT INTO admin_api_key (user_id, name, key_hash, prefix, expires_at, approvals, tool_scope) \
+         VALUES ($1, $2, $3, $4, CASE WHEN $5::float8 IS NULL THEN NULL ELSE now() + make_interval(secs => $5::float8) END, $6, $7) \
          RETURNING {COLUMNS}"
     ))
     .bind(user_id)
@@ -130,6 +161,7 @@ pub async fn create_with_approvals(
     .bind(&key.prefix)
     .bind(secs)
     .bind(approvals)
+    .bind(tool_scope)
     .fetch_one(pool)
     .await;
     match res {
@@ -200,6 +232,19 @@ pub async fn revoke(pool: &PgPool, user_id: Uuid, id: Uuid) -> anyhow::Result<bo
 pub struct KeyAuth {
     pub user_id: Uuid,
     pub approvals: bool,
+    /// The key's own id.
+    pub key_id: Uuid,
+    /// Whether the key carries a tool scope (a tool-call key); the names are read with [`tool_scope`].
+    pub scoped: bool,
+}
+
+/// The tool scope of a key: `None` for an ordinary key or an unknown id.
+pub async fn tool_scope(pool: &PgPool, key_id: Uuid) -> anyhow::Result<Option<Vec<String>>> {
+    Ok(sqlx::query_scalar("SELECT tool_scope FROM admin_api_key WHERE id = $1")
+        .bind(key_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten())
 }
 
 /// Resolves a presented `kcak_` key to its owning user. `None` for an unknown, revoked or expired key or a
@@ -225,10 +270,11 @@ pub async fn authenticate_key(pool: &PgPool, presented: &str) -> anyhow::Result<
         bool,
         bool,
         DateTime<Utc>,
+        bool,
     )> = sqlx::query_as(
         r#"SELECT k.id, k.user_id, k.key_hash, k.expires_at, k.revoked_at, u.status = 'active', k.approvals,
                   (k.last_used_at IS NULL OR k.last_used_at < now() - make_interval(secs => $2::float8)),
-                  now()
+                  now(), k.tool_scope IS NOT NULL
              FROM admin_api_key k JOIN "user" u ON u.id = k.user_id
             WHERE k.key_hash = $1"#,
     )
@@ -236,7 +282,7 @@ pub async fn authenticate_key(pool: &PgPool, presented: &str) -> anyhow::Result<
     .bind(LAST_USED_GRANULARITY_SECS as f64)
     .fetch_optional(pool)
     .await?;
-    let Some((id, user_id, stored, expires_at, revoked_at, active, approvals, needs_touch, now)) = row else {
+    let Some((id, user_id, stored, expires_at, revoked_at, active, approvals, needs_touch, now, scoped)) = row else {
         return Ok(None);
     };
     if !hashes_equal(&stored, &hash) || !active || !is_usable(revoked_at, expires_at, now) {
@@ -252,7 +298,7 @@ pub async fn authenticate_key(pool: &PgPool, presented: &str) -> anyhow::Result<
             tracing::warn!(error = %e, "updating admin api key last_used_at failed");
         }
     }
-    Ok(Some(KeyAuth { user_id, approvals }))
+    Ok(Some(KeyAuth { user_id, approvals, key_id: id, scoped }))
 }
 
 #[cfg(test)]
