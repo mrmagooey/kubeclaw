@@ -27,8 +27,12 @@ use kubeclaw_coordinator::turn::control::{ManagedVolumes, TurnControl};
 use kubeclaw_coordinator::turn::required::required_resources;
 use kubeclaw_coordinator::turn::sandbox::SANDBOX_EXEC_TOOL;
 use kubeclaw_coordinator::turn::tools::{AgentToolMode, ToolSource};
-use kubeclaw_coordinator::{run_turn, CallResult, FakeCapability, OutboundSink, RouteOutcome, TurnDeps};
-use kubeclaw_policy::{AuthzRequest, Decision as Verdict, PermissionSet, PolicyEngine, SqlPolicyEngine, Verb};
+use kubeclaw_coordinator::{
+    run_turn, CallResult, FakeCapability, OutboundSink, RouteOutcome, TurnDeps,
+};
+use kubeclaw_policy::{
+    AuthzRequest, Decision as Verdict, PermissionSet, PolicyEngine, SqlPolicyEngine, Verb,
+};
 use kubeclaw_store::sandbox::SandboxManifest;
 use kubeclaw_store::volume::{self as vol, VolumeClass, VolumeDecl};
 use kubeclaw_store::PrincipalId;
@@ -37,7 +41,8 @@ use sqlx::PgPool;
 
 const CHAN: &str = "chan-1";
 const HANG: Duration = Duration::from_secs(30);
-const IMAGE: &str = "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000";
+const IMAGE: &str =
+    "registry.example/box@sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// The real engine, remembering every `invoke` resource it was asked about.
 struct Recording {
@@ -74,7 +79,10 @@ impl Recording {
 /// The resources asked more often in `call` than in `baseline`: what the call itself authorized (the listing of the second model round
 /// is the same in both runs, which is why the baseline makes an unknown call too).
 fn beyond(baseline: &Asked, call: &Asked) -> BTreeSet<String> {
-    call.iter().filter(|(r, n)| **n > baseline.get(*r).copied().unwrap_or(0)).map(|(r, _)| r.clone()).collect()
+    call.iter()
+        .filter(|(r, n)| **n > baseline.get(*r).copied().unwrap_or(0))
+        .map(|(r, _)| r.clone())
+        .collect()
 }
 
 struct Sink;
@@ -88,10 +96,22 @@ impl OutboundSink for Sink {
     async fn send_chunk(&self, _t: &str, _d: &str) -> anyhow::Result<()> {
         Ok(())
     }
-    async fn send_end(&self, _t: &str, _text: &str, _e: Option<String>, _r: kubeclaw_coordinator::turn::OutboundRich) -> anyhow::Result<RouteOutcome> {
+    async fn send_end(
+        &self,
+        _t: &str,
+        _text: &str,
+        _e: Option<String>,
+        _r: kubeclaw_coordinator::turn::OutboundRich,
+    ) -> anyhow::Result<RouteOutcome> {
         Ok(RouteOutcome::Delivered)
     }
-    async fn send_ephemeral_reply(&self, _running: &str, _fresh: &str, _conv: &str, _text: &str) -> RouteOutcome {
+    async fn send_ephemeral_reply(
+        &self,
+        _running: &str,
+        _fresh: &str,
+        _conv: &str,
+        _text: &str,
+    ) -> RouteOutcome {
         RouteOutcome::Delivered
     }
 }
@@ -106,13 +126,23 @@ struct W {
 
 fn call_turn(name: &str, args: Value) -> Vec<StreamEvent> {
     vec![
-        StreamEvent::ToolCall { id: "c1".into(), name: name.into(), arguments: args },
-        StreamEvent::End { stop_reason: "tool_use".into() },
+        StreamEvent::ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: args,
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
     ]
 }
 
 /// One scripted model for the baseline run (`done`) and one for the call run (the call, then `done`, and a spare answer for a subagent).
-async fn world(setup: impl AsyncFnOnce(&PgPool, PrincipalId), call: Option<(&str, Value)>, run_replies: usize) -> W {
+async fn world(
+    setup: impl AsyncFnOnce(&PgPool, PrincipalId),
+    call: Option<(&str, Value)>,
+    run_replies: usize,
+) -> W {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let alice = insert_user(&pool, "alice").await;
     insert_channel(&pool, CHAN).await;
@@ -126,13 +156,25 @@ async fn world(setup: impl AsyncFnOnce(&PgPool, PrincipalId), call: Option<(&str
     let llm = Arc::new(FakeLlm::scripted(script));
     let mut canned = HashMap::new();
     for t in ["reg", "sandbox-box"] {
-        canned.insert(t.to_string(), JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false})));
+        canned.insert(
+            t.to_string(),
+            JobResult::Ok(json!({"content": [{"type": "text", "text": "ok"}], "isError": false})),
+        );
     }
     let cap = FakeCapability::new(
         vec![tool("lookup")],
-        HashMap::from([("lookup".to_string(), CallResult { content: json!([{"type": "text", "text": "ok"}]), is_error: false })]),
+        HashMap::from([(
+            "lookup".to_string(),
+            CallResult {
+                content: json!([{"type": "text", "text": "ok"}]),
+                is_error: false,
+            },
+        )]),
     );
-    let rec = Arc::new(Recording { inner: SqlPolicyEngine::new(pool.clone()), asked: Mutex::new(vec![]) });
+    let rec = Arc::new(Recording {
+        inner: SqlPolicyEngine::new(pool.clone()),
+        asked: Mutex::new(vec![]),
+    });
     let mut d = rich_deps(pool.clone(), llm, Arc::new(cap), Arc::new(Sink));
     d.jobs = Arc::new(FakeJobRunner::new(canned));
     d.policy = rec.clone();
@@ -140,13 +182,34 @@ async fn world(setup: impl AsyncFnOnce(&PgPool, PrincipalId), call: Option<(&str
         TurnControl::default()
             .with_sandbox_exec(true)
             .with_approval_timeout(Duration::from_secs(60))
-            .with_volumes(ManagedVolumes { enabled: true, caps: kubeclaw_store::volume::Caps { per_principal: 10, principal_mib: 1_000_000, total: 100 } }),
+            .with_volumes(ManagedVolumes {
+                enabled: true,
+                caps: kubeclaw_store::volume::Caps {
+                    per_principal: 10,
+                    principal_mib: 1_000_000,
+                    total: 100,
+                },
+            }),
     );
-    W { pool, _g: g, alice, rec, deps: Arc::new(d) }
+    W {
+        pool,
+        _g: g,
+        alice,
+        rec,
+        deps: Arc::new(d),
+    }
 }
 
 async fn put_class(pool: &PgPool, name: &str) {
-    let c = VolumeClass { name: name.into(), scope: "principal".into(), size_mib: Some(128), storage_class: None, idle_days: Some(30), claim: None, description: String::new() };
+    let c = VolumeClass {
+        name: name.into(),
+        scope: "principal".into(),
+        size_mib: Some(128),
+        storage_class: None,
+        idle_days: Some(30),
+        claim: None,
+        description: String::new(),
+    };
     vol::put_class(pool, &c).await.unwrap();
 }
 
@@ -163,7 +226,11 @@ async fn run_conv(w: &W, conv: &str) -> tokio::task::JoinHandle<anyhow::Result<R
 }
 
 async fn finish(h: tokio::task::JoinHandle<anyhow::Result<RouteOutcome>>) {
-    tokio::time::timeout(HANG, h).await.expect("turn hung").unwrap().expect("run_turn");
+    tokio::time::timeout(HANG, h)
+        .await
+        .expect("turn hung")
+        .unwrap()
+        .expect("run_turn");
 }
 
 /// The baseline run, then the call run approved through the registry. Returns `(baseline, asked beyond it, recorded list)`.
@@ -182,18 +249,39 @@ async fn gated(w: &W) -> (Asked, Asked, BTreeSet<String>) {
     })
     .await
     .expect("the call was never gated");
-    let recorded = approvals.required_of(view.id).expect("the gate recorded no resources");
+    let recorded = approvals
+        .required_of(view.id)
+        .expect("the gate recorded no resources");
     approvals
-        .decide_by_id(view.id, IdCheck::Api { principal: w.alice, arguments_sha256: &view.arguments_sha256 }, Decision::Approve, false, Surface::Api, None)
+        .decide_by_id(
+            view.id,
+            IdCheck::Api {
+                principal: w.alice,
+                arguments_sha256: &view.arguments_sha256,
+            },
+            Decision::Approve,
+            false,
+            Surface::Api,
+            None,
+        )
         .expect("approve");
     finish(h).await;
     (baseline, w.rec.take(), recorded.into_iter().collect())
 }
 
 /// What the call asked beyond the baseline equals what the gate recorded.
-fn assert_same(kind: &str, primary: &str, baseline: &Asked, asked: &Asked, recorded: &BTreeSet<String>) {
+fn assert_same(
+    kind: &str,
+    primary: &str,
+    baseline: &Asked,
+    asked: &Asked,
+    recorded: &BTreeSet<String>,
+) {
     let call = beyond(baseline, asked);
-    assert!(call.contains(primary), "{kind}: the primary resource {primary} was not asked by the call: {asked:?}");
+    assert!(
+        call.contains(primary),
+        "{kind}: the primary resource {primary} was not asked by the call: {asked:?}"
+    );
     assert_eq!(&call, recorded, "{kind}: the recorded list drifted from the authorizations the call made (asked {asked:?}, baseline {baseline:?})");
 }
 
@@ -239,12 +327,28 @@ async fn a_capability_tool_records_what_its_dispatch_authorizes() {
     )
     .await;
     let (baseline, asked, recorded) = gated(&w).await;
-    assert_same("capability tool", "capability:mail/lookup", &baseline, &asked, &recorded);
-    assert!(recorded.contains("credential:github") && recorded.contains("credential:jira"), "{recorded:?}");
+    assert_same(
+        "capability tool",
+        "capability:mail/lookup",
+        &baseline,
+        &asked,
+        &recorded,
+    );
+    assert!(
+        recorded.contains("credential:github") && recorded.contains("credential:jira"),
+        "{recorded:?}"
+    );
 }
 
 async fn sandbox_world(network: &str, credentials: &[&str], classes: &[&str]) -> W {
-    let (network, credentials, classes) = (network.to_string(), credentials.iter().map(|s| s.to_string()).collect::<Vec<_>>(), classes.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    let (network, credentials, classes) = (
+        network.to_string(),
+        credentials
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        classes.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+    );
     world(
         async |pool, alice| {
             for c in &classes {
@@ -287,16 +391,45 @@ async fn sandbox_world(network: &str, credentials: &[&str], classes: &[&str]) ->
 async fn a_sandbox_with_the_network_off_records_its_volumes_and_no_credentials() {
     let w = sandbox_world("none", &[], &["vs_b", "vs_a"]).await;
     let (baseline, asked, recorded) = gated(&w).await;
-    assert_eq!(recorded, ["sandbox:box", "volume:vs_a", "volume:vs_b"].map(String::from).into_iter().collect());
-    assert_same("sandbox, network none", "sandbox:box", &baseline, &asked, &recorded);
+    assert_eq!(
+        recorded,
+        ["sandbox:box", "volume:vs_a", "volume:vs_b"]
+            .map(String::from)
+            .into_iter()
+            .collect()
+    );
+    assert_same(
+        "sandbox, network none",
+        "sandbox:box",
+        &baseline,
+        &asked,
+        &recorded,
+    );
 }
 
 #[tokio::test]
 async fn a_sandbox_with_the_network_on_records_its_credentials_and_volumes() {
     let w = sandbox_world("broker", &["smtp", "api"], &["vs_c"]).await;
     let (baseline, asked, recorded) = gated(&w).await;
-    assert_eq!(recorded, ["sandbox:box", "credential:api", "credential:smtp", "volume:vs_c"].map(String::from).into_iter().collect());
-    assert_same("sandbox, network on", "sandbox:box", &baseline, &asked, &recorded);
+    assert_eq!(
+        recorded,
+        [
+            "sandbox:box",
+            "credential:api",
+            "credential:smtp",
+            "volume:vs_c"
+        ]
+        .map(String::from)
+        .into_iter()
+        .collect()
+    );
+    assert_same(
+        "sandbox, network on",
+        "sandbox:box",
+        &baseline,
+        &asked,
+        &recorded,
+    );
 }
 
 /// An agent start is not gated without a guard asking, so the gate's list is the function over the source the gate sees; the turn's
@@ -304,29 +437,73 @@ async fn a_sandbox_with_the_network_on_records_its_credentials_and_volumes() {
 async fn agent_asked(tool_name: &str, with_attachment: bool) -> (Asked, Asked) {
     let (pool, g) = kubeclaw_test_support::fresh_db().await;
     let t = task_world(&pool, json!({"tasks": true}), true).await;
-    for r in ["tool:kubeclaw/start_agent", "tool:kubeclaw/run_agent", "tool:kubeclaw/read_attachment", "agent:general"] {
+    for r in [
+        "tool:kubeclaw/start_agent",
+        "tool:kubeclaw/run_agent",
+        "tool:kubeclaw/read_attachment",
+        "agent:general",
+    ] {
         grant_both(&pool, &t.principal, CHAN, r).await;
     }
     if with_attachment {
         let sha = "a".repeat(64);
-        kubeclaw_store::attachment::insert_blob(&pool, CHAN, &sha, "text/plain", 2, b"hi").await.unwrap();
+        kubeclaw_store::attachment::insert_blob(&pool, CHAN, &sha, "text/plain", 2, b"hi")
+            .await
+            .unwrap();
         let blocks = json!([{"type": "kubeclaw_attachment", "sha256": sha, "mime": "text/plain", "size": 2, "name": "a.txt"}]);
-        let conv = kubeclaw_store::conversation::load_or_create_conversation(&pool, CHAN, "c1").await.unwrap();
-        kubeclaw_store::conversation::append_user_message_with_attachments(&pool, conv, &blocks, CHAN, &[sha], None).await.unwrap();
+        let conv = kubeclaw_store::conversation::load_or_create_conversation(&pool, CHAN, "c1")
+            .await
+            .unwrap();
+        kubeclaw_store::conversation::append_user_message_with_attachments(
+            &pool,
+            conv,
+            &blocks,
+            CHAN,
+            &[sha],
+            None,
+        )
+        .await
+        .unwrap();
     }
     let args = if with_attachment {
         json!({"profile": "general", "task": "go", "attachments": [format!("att_{}", "a".repeat(12))]})
     } else {
         json!({"profile": "general", "task": "go"})
     };
-    let llm = Arc::new(FakeLlm::scripted(vec![call_turn("nop", json!({})), done(), call_turn(tool_name, args), done(), done(), done()]));
-    let rec = Arc::new(Recording { inner: SqlPolicyEngine::new(pool.clone()), asked: Mutex::new(vec![]) });
-    let mut d = rich_deps(pool.clone(), llm, Arc::new(FakeCapability::new(vec![], HashMap::<String, CallResult>::new())), Arc::new(Sink));
+    let llm = Arc::new(FakeLlm::scripted(vec![
+        call_turn("nop", json!({})),
+        done(),
+        call_turn(tool_name, args),
+        done(),
+        done(),
+        done(),
+    ]));
+    let rec = Arc::new(Recording {
+        inner: SqlPolicyEngine::new(pool.clone()),
+        asked: Mutex::new(vec![]),
+    });
+    let mut d = rich_deps(
+        pool.clone(),
+        llm,
+        Arc::new(FakeCapability::new(
+            vec![],
+            HashMap::<String, CallResult>::new(),
+        )),
+        Arc::new(Sink),
+    );
     d.jobs = Arc::new(FakeJobRunner::new(HashMap::new()));
-    d.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(Default::default()));
+    d.background = Arc::new(kubeclaw_coordinator::task::background::BackgroundJobs::new(
+        Default::default(),
+    ));
     d.turn_control = Arc::new(TurnControl::new(Duration::from_secs(60)));
     d.policy = rec.clone();
-    let w = W { pool, _g: g, alice: t.principal, rec, deps: Arc::new(d) };
+    let w = W {
+        pool,
+        _g: g,
+        alice: t.principal,
+        rec,
+        deps: Arc::new(d),
+    };
     finish(run_conv(&w, "c0").await).await;
     let baseline = w.rec.take();
     finish(run_conv(&w, "c1").await).await;
@@ -336,12 +513,26 @@ async fn agent_asked(tool_name: &str, with_attachment: bool) -> (Asked, Asked) {
 /// The subagent's own tool listing asks about tools of its own; only the resources of the START are compared.
 async fn agent_kind(tool_name: &str, mode: AgentToolMode, with_attachment: bool) {
     let (baseline, asked) = agent_asked(tool_name, with_attachment).await;
-    let recorded = required_resources(&ToolSource::Agent { mode }, tool_name, Some("general"), with_attachment).unwrap();
+    let recorded = required_resources(
+        &ToolSource::Agent { mode },
+        tool_name,
+        Some("general"),
+        with_attachment,
+    )
+    .unwrap();
     let start: BTreeSet<String> = beyond(&baseline, &asked)
         .into_iter()
-        .filter(|r| r.starts_with("agent:") || r == "tool:kubeclaw/read_attachment" || r == &format!("tool:{tool_name}"))
+        .filter(|r| {
+            r.starts_with("agent:")
+                || r == "tool:kubeclaw/read_attachment"
+                || r == &format!("tool:{tool_name}")
+        })
         .collect();
-    assert_eq!(start, recorded.into_iter().collect::<BTreeSet<_>>(), "{tool_name} attachments={with_attachment}: asked {asked:?}");
+    assert_eq!(
+        start,
+        recorded.into_iter().collect::<BTreeSet<_>>(),
+        "{tool_name} attachments={with_attachment}: asked {asked:?}"
+    );
 }
 
 #[tokio::test]
