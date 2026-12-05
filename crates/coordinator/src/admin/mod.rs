@@ -31,6 +31,8 @@ pub mod agent_run_api;
 pub mod tool_call_api;
 mod api_key_routes;
 pub mod activity_api;
+mod access_grant_routes;
+mod delegated_api;
 pub mod approval_api;
 mod approval_routes;
 pub mod audit_export;
@@ -406,6 +408,8 @@ pub struct AdminState {
     pub usage: Arc<crate::usage::UsageSettings>,
     /// Longest TTL `POST /admin/channel-tokens` accepts (`KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS`).
     pub channel_token_max_ttl_secs: u64,
+    /// Longest life of a delegated-access grant (`KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS`); `None` = no maximum (D12).
+    pub access_grant_max_ttl_secs: Option<u64>,
     /// Which install-wide channel verifiers this coordinator has wired (#61). A channel-instance PUT whose manifest needs
     /// a verifier that is absent is refused. A required argument of `new`: there is no default to forget.
     pub channel_verifiers: channel_instance_routes::ChannelVerifiers,
@@ -478,6 +482,7 @@ impl AdminState {
             admin_oidc_audience: None,
             usage: Default::default(),
             channel_token_max_ttl_secs: crate::config::DEFAULT_CHANNEL_TOKEN_MAX_TTL_SECS,
+            access_grant_max_ttl_secs: None,
             channel_verifiers,
             approval_streams: approval_api::ApprovalStreams::default(),
             activity_streams: activity_api::ActivityStreams::default(),
@@ -567,6 +572,12 @@ impl AdminState {
     /// The configured admin OIDC audience (see the field's doc).
     pub fn with_admin_oidc_audience(mut self, audience: Option<String>) -> Self {
         self.admin_oidc_audience = audience;
+        self
+    }
+
+    /// Sets the longest life of a delegated-access grant (`main` passes `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS`).
+    pub fn with_access_grant_max_ttl_secs(mut self, secs: Option<u64>) -> Self {
+        self.access_grant_max_ttl_secs = secs;
         self
     }
 
@@ -730,6 +741,7 @@ fn router_routes() -> AdminRoutes {
         .post("/admin/users/:username/erase", user_routes::erase_user_route, Access::admin("admin:users"))
         .post("/admin/users/:username/enable", user_routes::enable_user_route, Access::admin("admin:users"))
         .post("/admin/users/:username/approve", user_routes::approve_user_route, Access::admin("admin:users"))
+        .put("/admin/users/:username/integration", user_routes::set_integration_route, Access::admin("admin:users"))
         .get("/admin/users/:username/api-keys", api_key_routes::list_api_keys_route, SELF_OR_ADMIN_KEYS)
         .post("/admin/users/:username/api-keys", api_key_routes::create_api_key_route, SELF_OR_ADMIN_KEYS)
         .get("/admin/users/:username/api-keys/:id", api_key_routes::get_api_key_route, SELF_OR_ADMIN_KEYS)
@@ -740,6 +752,8 @@ fn router_routes() -> AdminRoutes {
         .merge(agent_run_api::routes())
         .merge(tool_call_api::routes())
         .merge(activity_api::routes())
+        .merge(access_grant_routes::routes())
+        .merge(delegated_api::routes())
         .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
         .post("/admin/identities", link_identity_route, Access::admin("admin:users"))

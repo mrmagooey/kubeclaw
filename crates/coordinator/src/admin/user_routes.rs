@@ -479,7 +479,7 @@ pub async fn erase_user_route(
         native_identity_scrubbed = c.native_identity_scrubbed, schedules_removed = c.schedules_removed,
         tasks_scrubbed = c.tasks_scrubbed, role_bindings_removed = c.role_bindings_removed,
         task_groups_removed = c.task_groups_removed, conversation_members_removed = c.conversation_members_removed,
-        rationale_scrubbed = c.rationale_scrubbed,
+        rationale_scrubbed = c.rationale_scrubbed, access_grants_removed = c.access_grants_removed,
         "admin user erase"
     );
     Ok(Json(serde_json::json!({
@@ -492,7 +492,37 @@ pub async fn erase_user_route(
         "role_bindings_removed": c.role_bindings_removed,
         "conversation_members_removed": c.conversation_members_removed,
         "rationale_scrubbed": c.rationale_scrubbed,
+        "access_grants_removed": c.access_grants_removed,
         // Managed volumes (V10): rows marked `erasing`, whose PVCs the sweep confirms gone; never counted as "erased something".
         "volumes_pending": c.volumes_pending.len(),
     })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IntegrationRequest {
+    integration: bool,
+}
+
+/// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): flags or unflags an integration user. A flagged
+/// user can never be a delegate and its existing grants as a delegate stop being active at once; who may be a target is unchanged.
+/// 404 for an unknown user. Writes one detail audit row naming the user and the new value.
+pub async fn set_integration_route(
+    State(state): State<Arc<AdminState>>,
+    Authed { principal, .. }: Authed,
+    Path(username): Path<String>,
+    AdminJson(body): AdminJson<IntegrationRequest>,
+) -> Result<Json<UserSummary>, AdminError> {
+    let user = load_user(&state, &username).await?;
+    let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;
+    kubeclaw_store::access_grant::set_integration(&state.pool, id, body.integration)
+        .await
+        .map_err(|_| AdminError::internal())?;
+    let reason = format!("user integration flag set: user={username} integration={}", body.integration);
+    if let Err(e) =
+        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "admin:users", "allow", &reason, Some("admin")).await
+    {
+        tracing::error!(error = %e, "writing a user integration audit row failed");
+    }
+    Ok(Json(load_user(&state, &username).await?))
 }

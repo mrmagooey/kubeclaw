@@ -449,6 +449,8 @@ mod tests {
             ("mod.rs", ".merge(agent_run_api::routes())", 1),
             ("mod.rs", ".merge(tool_call_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::routes())", 1),
+            ("mod.rs", ".merge(access_grant_routes::routes())", 1),
+            ("mod.rs", ".merge(delegated_api::routes())", 1),
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
             ("mod.rs", ".merge(audit_export::stream_routes())", 1),
             ("mod.rs", ".merge(streams)", 1),

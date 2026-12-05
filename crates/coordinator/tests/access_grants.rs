@@ -1,0 +1,1052 @@
+//! Delegated access, cycle 1 (docs/specs/2026-12-05-v2-delegated-access.md): the operator routes `/admin/access-grants` and
+//! `PUT /admin/users/:username/integration`, `GET /v1/access-grants/mine`, `GET /v1/delegated/users`, and the own and delegated usage
+//! reads, against a real admin listener on Postgres. Every refusal test has an accepted twin that differs only in the property tested.
+
+mod common;
+
+use common::{grant_role, http_login, spawn_admin_server_tuned};
+use kubeclaw_store::usage::{self, Row, Source};
+use reqwest::Method;
+use serde_json::{json, Value};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+const PW: &str = "correct-horse-battery-22";
+
+struct W {
+    addr: std::net::SocketAddr,
+    http: reqwest::Client,
+    pool: PgPool,
+    root: String,
+    _guard: kubeclaw_test_support::Guard,
+}
+
+async fn add_user(pool: &PgPool, name: &str) -> Uuid {
+    use argon2::password_hash::rand_core::OsRng;
+    use argon2::password_hash::{PasswordHasher, SaltString};
+    let hash = argon2::Argon2::default()
+        .hash_password(PW.as_bytes(), &SaltString::generate(&mut OsRng))
+        .unwrap()
+        .to_string();
+    sqlx::query_scalar(r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2) RETURNING id"#)
+        .bind(name)
+        .bind(hash)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// A server whose grants may last at most `max_ttl` seconds (`None`: no maximum), with the superuser `root`, the plain users
+/// `alice`, `bob`, `carol` and the user `bot`.
+async fn world(max_ttl: Option<u64>) -> W {
+    let (pool, guard) = kubeclaw_test_support::fresh_db().await;
+    let root = add_user(&pool, "root").await;
+    grant_role(&pool, "user", &root.to_string(), "admin", "admin:*").await;
+    for n in ["alice", "bob", "carol", "bot"] {
+        add_user(&pool, n).await;
+    }
+    let turns = std::sync::Arc::new(kubeclaw_coordinator::turn::control::TurnControl::default());
+    let addr = spawn_admin_server_tuned(pool.clone(), turns, |s| {
+        s.with_access_grant_max_ttl_secs(max_ttl)
+    })
+    .await;
+    W {
+        addr,
+        http: reqwest::Client::new(),
+        pool,
+        root: http_login(addr, "root", PW).await,
+        _guard: guard,
+    }
+}
+
+impl W {
+    async fn login(&self, name: &str) -> String {
+        http_login(self.addr, name, PW).await
+    }
+
+    async fn call(&self, m: Method, path: &str, token: &str, body: Option<Value>) -> (u16, Value) {
+        let mut r = self
+            .http
+            .request(m, format!("http://{}{path}", self.addr))
+            .bearer_auth(token);
+        if let Some(b) = body {
+            r = r.json(&b);
+        }
+        let resp = r.send().await.unwrap();
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap();
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    async fn get(&self, path: &str, token: &str) -> (u16, Value) {
+        self.call(Method::GET, path, token, None).await
+    }
+
+    /// An operator holding `admin admin:access_grants` plus the given `(verb, resource)` rights.
+    async fn operator(&self, name: &str, rights: &[(&str, &str)]) -> String {
+        let id = add_user(&self.pool, name).await.to_string();
+        grant_role(&self.pool, "user", &id, "admin", "admin:access_grants").await;
+        for (verb, resource) in rights {
+            grant_role(&self.pool, "user", &id, verb, resource).await;
+        }
+        self.login(name).await
+    }
+
+    async fn grant_as(
+        &self,
+        token: &str,
+        delegate: &str,
+        target: &str,
+        scopes: &[&str],
+    ) -> (u16, Value) {
+        let body = json!({"delegate": delegate, "target": target, "scopes": scopes, "reason": "team lead"});
+        self.call(Method::POST, "/admin/access-grants", token, Some(body))
+            .await
+    }
+
+    async fn grant(&self, delegate: &str, target: &str, scopes: &[&str]) -> Value {
+        let (status, v) = self.grant_as(&self.root, delegate, target, scopes).await;
+        assert_eq!(status, 201, "{v}");
+        v
+    }
+
+    async fn uid(&self, name: &str) -> Uuid {
+        sqlx::query_scalar(r#"SELECT id FROM "user" WHERE username = $1"#)
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn spend(&self, user: &str, model: &str, output_tokens: i64) {
+        let row = Row {
+            principal: self.uid(user).await,
+            channel_instance_id: None,
+            conversation_id: None,
+            turn_id: None,
+            agent_run_id: None,
+            source: Source::Turn,
+            via: None,
+            model: model.into(),
+            input_tokens: 10,
+            cache_creation_tokens: 0,
+            cache_read_tokens: 0,
+            output_tokens,
+            cost_microusd: Some(1_500_000),
+        };
+        usage::record(&self.pool, &row).await.unwrap();
+    }
+
+    /// The detail audit rows of `operator` on `admin:access_grants`.
+    async fn detail_rows(&self, operator: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT reason FROM authz_audit WHERE principal = $1 AND resource = 'admin:access_grants' AND reason LIKE 'access grant %' ORDER BY id",
+        )
+        .bind(self.uid(operator).await)
+        .fetch_all(&self.pool)
+        .await
+        .unwrap()
+    }
+
+    async fn api_key(&self, token: &str, user: &str, extra: Value) -> String {
+        let mut body = json!({"name": Uuid::new_v4().to_string()});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let (s, v) = self
+            .call(
+                Method::POST,
+                &format!("/admin/users/{user}/api-keys"),
+                token,
+                Some(body),
+            )
+            .await;
+        assert_eq!(s, 201, "{v}");
+        v["key"].as_str().unwrap().to_string()
+    }
+}
+
+fn code(v: &Value) -> &str {
+    v["code"].as_str().unwrap_or_default()
+}
+
+// ------------------------------------------------------------------------------------------------ create
+
+#[tokio::test]
+async fn a_superuser_creates_a_grant_and_one_detail_audit_row_names_it() {
+    let w = world(None).await;
+    let exp = (chrono::Utc::now() + chrono::Duration::days(7)).to_rfc3339();
+    let body = json!({"delegate": "alice", "target": "bob", "scopes": ["usage_read", "activity"], "reason": "covers bob", "expires_at": exp});
+    let (s, g) = w
+        .call(Method::POST, "/admin/access-grants", &w.root, Some(body))
+        .await;
+    assert_eq!(s, 201, "{g}");
+    assert_eq!(g["delegate"]["username"], "alice");
+    assert_eq!(g["target"]["username"], "bob");
+    assert_eq!(g["target"]["integration"], false);
+    assert_eq!(g["scopes"], json!(["activity", "usage_read"]));
+    assert_eq!(g["reason"], "covers bob");
+    assert_eq!(g["granted_by"]["username"], "root");
+    assert_eq!(g["active"], true);
+    assert!(g["expires_at"].is_string() && g["revoked_at"].is_null());
+    let rows = w.detail_rows("root").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let id = g["id"].as_str().unwrap();
+    for part in [
+        id,
+        "delegate=alice",
+        "target=bob",
+        "scopes=activity,usage_read",
+        "created",
+    ] {
+        assert!(rows[0].contains(part), "{part}: {}", rows[0]);
+    }
+    assert!(
+        !rows[0].contains("covers bob"),
+        "free text stays out of the audit row"
+    );
+}
+
+#[tokio::test]
+async fn every_scope_can_be_granted_by_a_superuser() {
+    let w = world(None).await;
+    let all = [
+        "approvals_read",
+        "approvals_decide",
+        "activity",
+        "runs_read",
+        "usage_read",
+        "audit_read",
+    ];
+    let g = w.grant("alice", "bob", &all).await;
+    assert_eq!(g["scopes"].as_array().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn refusals_each_have_a_stable_code_and_write_nothing() {
+    let w = world(None).await;
+    let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    let past = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
+    let b = |d: &str, t: &str, scopes: Value, reason: &str| json!({"delegate": d, "target": t, "scopes": scopes, "reason": reason});
+    let cases: Vec<(&str, Value, u16, &str)> = vec![
+        (
+            "unknown scope",
+            b("alice", "bob", json!(["usage_read", "everything"]), "r"),
+            400,
+            "unknown_scope",
+        ),
+        (
+            "no scopes",
+            b("alice", "bob", json!([]), "r"),
+            400,
+            "no_scopes",
+        ),
+        (
+            "empty reason",
+            b("alice", "bob", json!(["usage_read"]), "  "),
+            400,
+            "empty_reason",
+        ),
+        (
+            "same user",
+            b("alice", "alice", json!(["usage_read"]), "r"),
+            400,
+            "same_user",
+        ),
+        (
+            "grantor is delegate",
+            b("root", "bob", json!(["usage_read"]), "r"),
+            400,
+            "grantor_is_delegate",
+        ),
+        (
+            "unknown delegate",
+            b("nobody", "bob", json!(["usage_read"]), "r"),
+            404,
+            "not_found",
+        ),
+        (
+            "unknown target",
+            b("alice", "nobody", json!(["usage_read"]), "r"),
+            404,
+            "not_found",
+        ),
+        (
+            "past expiry",
+            {
+                let mut v = b("alice", "bob", json!(["usage_read"]), "r");
+                v["expires_at"] = json!(past);
+                v
+            },
+            400,
+            "expiry_in_past",
+        ),
+        (
+            "unknown field",
+            {
+                let mut v = b("alice", "bob", json!(["usage_read"]), "r");
+                v["extra"] = json!(1);
+                v
+            },
+            400,
+            "bad_request",
+        ),
+    ];
+    for (label, body, status, want) in cases {
+        let (s, v) = w
+            .call(Method::POST, "/admin/access-grants", &w.root, Some(body))
+            .await;
+        assert_eq!(s, status, "{label}: {v}");
+        if want != "bad_request" {
+            assert_eq!(code(&v), want, "{label}: {v}");
+        }
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM access_grant")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "no refusal wrote a row");
+    assert!(w.detail_rows("root").await.is_empty());
+    // Twin: the same body with a valid expiry is accepted.
+    let mut ok = b("alice", "bob", json!(["usage_read"]), "r");
+    ok["expires_at"] = json!(future);
+    assert_eq!(
+        w.call(Method::POST, "/admin/access-grants", &w.root, Some(ok))
+            .await
+            .0,
+        201
+    );
+}
+
+#[tokio::test]
+async fn an_integration_delegate_is_refused_and_a_second_grant_for_the_pair_is_a_conflict() {
+    let w = world(None).await;
+    let (s, _) = w
+        .call(
+            Method::PUT,
+            "/admin/users/bot/integration",
+            &w.root,
+            Some(json!({"integration": true})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (s, v) = w.grant_as(&w.root, "bot", "bob", &["usage_read"]).await;
+    assert_eq!((s, code(&v)), (400, "delegate_is_integration"), "{v}");
+    // Twin: an integration user can be a target.
+    let g = w.grant("alice", "bot", &["usage_read"]).await;
+    assert_eq!(g["target"]["integration"], true);
+    let (s, v) = w.grant_as(&w.root, "alice", "bot", &["activity"]).await;
+    assert_eq!((s, code(&v)), (409, "grant_exists"), "{v}");
+}
+
+#[tokio::test]
+async fn an_operator_needs_the_install_wide_equivalent_of_every_scope() {
+    let w = world(None).await;
+    let op = w
+        .operator(
+            "op",
+            &[("read", "admin:usage"), ("read", "admin:approvals")],
+        )
+        .await;
+    // Held: usage_read needs read admin:usage; approvals_read needs read admin:approvals.
+    assert_eq!(
+        w.grant_as(&op, "alice", "bob", &["usage_read", "approvals_read"])
+            .await
+            .0,
+        201
+    );
+    // Missing, one case per scope: the first missing scope is named, with the right the operator lacks.
+    let missing = [
+        ("approvals_decide", "admin:approvals", "admin"),
+        ("activity", "admin:turns", "read"),
+        ("runs_read", "admin:agent_runs", "read"),
+        ("audit_read", "admin:audit", "read"),
+    ];
+    for (scope, resource, verb) in missing {
+        let (s, v) = w
+            .grant_as(&op, "alice", "carol", &["usage_read", scope])
+            .await;
+        assert_eq!((s, code(&v)), (403, "scope_not_held"), "{scope}: {v}");
+        assert!(v["message"].as_str().unwrap().contains(scope), "{v}");
+        assert_eq!(
+            (
+                v["required_permission"].as_str(),
+                v["required_verb"].as_str()
+            ),
+            (Some(resource), Some(verb)),
+            "{v}"
+        );
+    }
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM access_grant WHERE target_id = (SELECT id FROM \"user\" WHERE username = 'carol')")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0);
+    // The scope check precedes the user lookup: an unknown user does not turn a missing right into a 404.
+    let (s, v) = w.grant_as(&op, "nobody", "carol", &["audit_read"]).await;
+    assert_eq!((s, code(&v)), (403, "scope_not_held"), "{v}");
+    // approvals_decide needs the admin verb, not read.
+    let admin_op = w.operator("op2", &[("admin", "admin:approvals")]).await;
+    assert_eq!(
+        w.grant_as(&admin_op, "alice", "carol", &["approvals_decide"])
+            .await
+            .0,
+        201
+    );
+}
+
+#[tokio::test]
+async fn without_admin_access_grants_every_route_is_forbidden_and_a_reader_may_only_list() {
+    let w = world(None).await;
+    let plain = w.login("alice").await;
+    assert_eq!(
+        w.grant_as(&plain, "alice", "bob", &["usage_read"]).await.0,
+        403
+    );
+    assert_eq!(w.get("/admin/access-grants", &plain).await.0, 403);
+    let id = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        w.call(
+            Method::DELETE,
+            &format!("/admin/access-grants/{id}"),
+            &plain,
+            None
+        )
+        .await
+        .0,
+        403
+    );
+    let reader_id = add_user(&w.pool, "reader").await.to_string();
+    grant_role(&w.pool, "user", &reader_id, "read", "admin:access_grants").await;
+    let reader = w.login("reader").await;
+    assert_eq!(w.get("/admin/access-grants", &reader).await.0, 200);
+    assert_eq!(
+        w.grant_as(&reader, "alice", "carol", &["usage_read"])
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        w.call(
+            Method::DELETE,
+            &format!("/admin/access-grants/{id}"),
+            &reader,
+            None
+        )
+        .await
+        .0,
+        403
+    );
+}
+
+#[tokio::test]
+async fn the_maximum_ttl_fills_in_a_missing_expiry_and_refuses_a_longer_one() {
+    let w = world(Some(3600)).await;
+    let near = chrono::Utc::now() + chrono::Duration::seconds(3600);
+    let g = w.grant("alice", "bob", &["usage_read"]).await;
+    let exp: chrono::DateTime<chrono::Utc> = g["expires_at"].as_str().unwrap().parse().unwrap();
+    assert!((exp - near).num_seconds().abs() < 30, "{exp} vs {near}");
+    let long = (chrono::Utc::now() + chrono::Duration::days(2)).to_rfc3339();
+    let body = json!({"delegate": "alice", "target": "carol", "scopes": ["usage_read"], "reason": "r", "expires_at": long});
+    let (s, v) = w
+        .call(Method::POST, "/admin/access-grants", &w.root, Some(body))
+        .await;
+    assert_eq!((s, code(&v)), (400, "expiry_too_long"), "{v}");
+    // Twin: inside the maximum.
+    let short = (chrono::Utc::now() + chrono::Duration::minutes(10)).to_rfc3339();
+    let body = json!({"delegate": "alice", "target": "carol", "scopes": ["usage_read"], "reason": "r", "expires_at": short});
+    assert_eq!(
+        w.call(Method::POST, "/admin/access-grants", &w.root, Some(body))
+            .await
+            .0,
+        201
+    );
+    // No maximum: a missing expiry stays open.
+    let open = world(None).await;
+    assert!(open.grant("alice", "bob", &["usage_read"]).await["expires_at"].is_null());
+}
+
+// ------------------------------------------------------------------------------------------------ list and revoke
+
+#[tokio::test]
+async fn list_filters_by_delegate_target_and_active() {
+    let w = world(None).await;
+    let ab = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    w.grant("alice", "carol", &["activity"]).await;
+    w.grant("carol", "bob", &["runs_read"]).await;
+    let ids = |v: &Value| v["items"].as_array().unwrap().len();
+    let list = |q: &'static str| {
+        let w = &w;
+        async move { w.get(&format!("/admin/access-grants{q}"), &w.root).await }
+    };
+    assert_eq!(ids(&list("").await.1), 3);
+    assert_eq!(ids(&list("?delegate=alice").await.1), 2);
+    assert_eq!(ids(&list("?target=bob").await.1), 2);
+    assert_eq!(ids(&list("?delegate=alice&target=bob").await.1), 1);
+    assert_eq!(
+        (
+            list("?delegate=nobody").await.0,
+            list("?target=nobody").await.0
+        ),
+        (404, 404)
+    );
+    assert_eq!(list("?active=maybe").await.0, 400);
+    // Revoke one: it leaves active=true and enters active=false.
+    assert_eq!(
+        w.call(
+            Method::DELETE,
+            &format!("/admin/access-grants/{ab}"),
+            &w.root,
+            None
+        )
+        .await
+        .0,
+        204
+    );
+    assert_eq!(ids(&list("?active=true").await.1), 2);
+    let inactive = list("?active=false").await.1;
+    assert_eq!(ids(&inactive), 1);
+    assert_eq!(inactive["items"][0]["id"], ab.as_str());
+    assert_eq!(inactive["items"][0]["active"], false);
+    assert!(inactive["items"][0]["revoked_at"].is_string());
+    assert_eq!(ids(&list("").await.1), 3, "history is kept");
+}
+
+#[tokio::test]
+async fn revoke_answers_204_once_then_404_and_audits_the_revoke() {
+    let w = world(None).await;
+    let id = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let path = format!("/admin/access-grants/{id}");
+    assert_eq!(w.call(Method::DELETE, &path, &w.root, None).await.0, 204);
+    let rows = w.detail_rows("root").await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(
+        rows[1].contains("revoked") && rows[1].contains(&id),
+        "{}",
+        rows[1]
+    );
+    for p in [
+        path.as_str(),
+        "/admin/access-grants/00000000-0000-0000-0000-000000000000",
+        "/admin/access-grants/not-a-uuid",
+    ] {
+        let (s, v) = w.call(Method::DELETE, p, &w.root, None).await;
+        assert_eq!((s, code(&v)), (404, "not_found"), "{p}");
+    }
+    assert_eq!(
+        w.detail_rows("root").await.len(),
+        2,
+        "a refused revoke writes no detail row"
+    );
+    // After the revoke the pair can be granted again.
+    w.grant("alice", "bob", &["activity"]).await;
+}
+
+// ------------------------------------------------------------------------------------------------ user reads
+
+#[tokio::test]
+async fn mine_lists_active_and_past_grants_with_the_delegate_and_never_the_grantor() {
+    let w = world(None).await;
+    let first = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    w.call(
+        Method::DELETE,
+        &format!("/admin/access-grants/{first}"),
+        &w.root,
+        None,
+    )
+    .await;
+    let second = w.grant("carol", "bob", &["activity", "usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let bob = w.login("bob").await;
+    let (s, v) = w.get("/v1/access-grants/mine", &bob).await;
+    assert_eq!(s, 200, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let by = |id: &str| items.iter().find(|i| i["id"] == id).unwrap();
+    assert_eq!(
+        (
+            by(&second)["active"].clone(),
+            by(&second)["delegate"]["username"].clone()
+        ),
+        (json!(true), json!("carol"))
+    );
+    assert_eq!(by(&second)["delegate"]["integration"], false);
+    assert_eq!(by(&second)["scopes"], json!(["activity", "usage_read"]));
+    assert_eq!(by(&first)["active"], false);
+    assert!(by(&first)["revoked_at"].is_string() && by(&first)["granted_at"].is_string());
+    for i in items {
+        assert!(
+            i.get("granted_by").is_none() && i["delegate"].get("id").is_none(),
+            "{i}"
+        );
+        assert!(i["reason"].is_string() && i.get("expires_at").is_some());
+    }
+    // The delegate is not the target: carol sees nothing of this kind about alice's view.
+    assert_eq!(
+        w.get("/v1/access-grants/mine", &w.login("carol").await)
+            .await
+            .1["items"],
+        json!([])
+    );
+    // An API key of the target may read it (D14).
+    let key = w.api_key(&bob, "bob", json!({})).await;
+    assert_eq!(w.get("/v1/access-grants/mine", &key).await.0, 200);
+    assert_eq!(w.get("/v1/access-grants/mine", "").await.0, 401);
+}
+
+#[tokio::test]
+async fn mine_marks_an_expired_grant_inactive() {
+    let w = world(None).await;
+    let id = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    sqlx::query(
+        "UPDATE access_grant SET expires_at = now() - interval '1 minute' WHERE id = $1::uuid",
+    )
+    .bind(&id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let v = w
+        .get("/v1/access-grants/mine", &w.login("bob").await)
+        .await
+        .1;
+    assert_eq!(
+        (
+            v["items"][0]["active"].clone(),
+            v["items"].as_array().unwrap().len()
+        ),
+        (json!(false), 1)
+    );
+}
+
+#[tokio::test]
+async fn delegated_users_lists_the_targets_of_active_grants_and_needs_a_session() {
+    let w = world(None).await;
+    let g = w
+        .grant("alice", "bob", &["usage_read", "approvals_decide"])
+        .await;
+    w.grant("alice", "carol", &["activity"]).await;
+    w.grant("bob", "carol", &["usage_read"]).await;
+    let alice = w.login("alice").await;
+    let (s, v) = w.get("/v1/delegated/users", &alice).await;
+    assert_eq!(s, 200, "{v}");
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .map(|i| i["user"]["username"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["bob", "carol"]
+    );
+    assert_eq!(
+        items[0]["scopes"],
+        json!(["approvals_decide", "usage_read"])
+    );
+    assert_eq!(items[0]["grant_id"], g["id"]);
+    assert_eq!(items[0]["user"]["integration"], false);
+    assert!(items[0]["user"]["id"].is_string() && items[0].get("expires_at").is_some());
+    // A user with no grants sees an empty list, not an error.
+    assert_eq!(
+        w.get("/v1/delegated/users", &w.login("carol").await)
+            .await
+            .1["items"],
+        json!([])
+    );
+    // An API key is refused, with or without a tool scope.
+    let key = w.api_key(&alice, "alice", json!({})).await;
+    let (s, v) = w.get("/v1/delegated/users", &key).await;
+    assert_eq!((s, code(&v)), (403, "session_required"), "{v}");
+    let scoped = w
+        .api_key(&alice, "alice", json!({"tools": ["plain"]}))
+        .await;
+    let (s, v) = w.get("/v1/delegated/users", &scoped).await;
+    assert_eq!((s, code(&v)), (403, "key_scope"), "{v}");
+}
+
+#[tokio::test]
+async fn delegated_users_drops_revoked_expired_and_integration_delegates() {
+    let w = world(None).await;
+    let revoked = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    w.grant("alice", "carol", &["usage_read"]).await;
+    w.grant("bot", "bob", &["usage_read"]).await;
+    let alice = w.login("alice").await;
+    let names = |v: &Value| {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["user"]["username"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        names(&w.get("/v1/delegated/users", &alice).await.1),
+        ["bob", "carol"]
+    );
+    w.call(
+        Method::DELETE,
+        &format!("/admin/access-grants/{revoked}"),
+        &w.root,
+        None,
+    )
+    .await;
+    assert_eq!(
+        names(&w.get("/v1/delegated/users", &alice).await.1),
+        ["carol"]
+    );
+    sqlx::query("UPDATE access_grant SET expires_at = now() - interval '1 second' WHERE target_id = (SELECT id FROM \"user\" WHERE username = 'carol')")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(names(&w.get("/v1/delegated/users", &alice).await.1).is_empty());
+    // alice turned integration: all her grants go inactive at once.
+    w.grant("alice", "bob", &["usage_read"]).await;
+    assert_eq!(
+        names(&w.get("/v1/delegated/users", &alice).await.1),
+        ["bob"]
+    );
+    w.call(
+        Method::PUT,
+        "/admin/users/alice/integration",
+        &w.root,
+        Some(json!({"integration": true})),
+    )
+    .await;
+    assert!(names(&w.get("/v1/delegated/users", &alice).await.1).is_empty());
+}
+
+// ------------------------------------------------------------------------------------------------ usage
+
+#[tokio::test]
+async fn own_usage_is_the_callers_rollup_by_model_and_day_for_a_session_or_a_key() {
+    let w = world(None).await;
+    w.spend("bob", "m1", 100).await;
+    w.spend("bob", "m1", 50).await;
+    w.spend("bob", "m2", 7).await;
+    w.spend("carol", "m1", 999).await;
+    let bob = w.login("bob").await;
+    let (s, v) = w.get("/v1/usage", &bob).await;
+    assert_eq!(s, 200, "{v}");
+    assert!(v.get("user").is_none());
+    let models = v["by_model"].as_array().unwrap();
+    assert_eq!(
+        models
+            .iter()
+            .map(|r| r["key"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["m1", "m2"]
+    );
+    assert_eq!(
+        (
+            models[0]["calls"].clone(),
+            models[0]["output_tokens"].clone(),
+            models[0]["cost_usd"].clone()
+        ),
+        (json!(2), json!(150), json!("3.00"))
+    );
+    let days = v["by_day"].as_array().unwrap();
+    assert_eq!((days.len(), days[0]["calls"].clone()), (1, json!(3)));
+    assert_eq!(
+        days[0]["key"],
+        chrono::Utc::now().date_naive().to_string().as_str()
+    );
+    let key = w.api_key(&bob, "bob", json!({})).await;
+    assert_eq!(w.get("/v1/usage", &key).await.1["by_day"][0]["calls"], 3);
+    // The range: a window that excludes today is empty; a bad one is a 400.
+    let (s, v) = w.get("/v1/usage?from=2020-01-01&to=2020-01-31", &bob).await;
+    assert_eq!(
+        (s, v["by_model"].clone(), v["from"].clone()),
+        (200, json!([]), json!("2020-01-01"))
+    );
+    for q in [
+        "from=garbage",
+        "from=2026-02-01&to=2026-01-01",
+        "from=2020-01-01&to=2022-01-01",
+        "user=alice",
+        "days=3",
+    ] {
+        assert_eq!(w.get(&format!("/v1/usage?{q}"), &bob).await.0, 400, "{q}");
+    }
+    let scoped = w.api_key(&bob, "bob", json!({"tools": ["plain"]})).await;
+    assert_eq!(w.get("/v1/usage", &scoped).await.1["code"], "key_scope");
+}
+
+#[tokio::test]
+async fn delegated_usage_needs_a_usage_read_grant_on_that_user_and_labels_the_user() {
+    let w = world(None).await;
+    w.spend("bob", "m1", 100).await;
+    w.spend("carol", "m1", 5).await;
+    w.grant("alice", "bob", &["usage_read"]).await;
+    let alice = w.login("alice").await;
+    let (s, v) = w.get("/v1/delegated/usage?user=bob", &alice).await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["user"]["username"], "bob");
+    assert_eq!(
+        (
+            v["user"]["integration"].clone(),
+            v["user"]["id"].is_string()
+        ),
+        (json!(false), true)
+    );
+    assert_eq!(
+        v["by_model"][0]["output_tokens"], 100,
+        "bob's usage, not carol's"
+    );
+    assert_eq!(v["by_day"][0]["calls"], 1);
+    assert_eq!(
+        w.get(
+            "/v1/delegated/usage?user=bob&from=2020-01-01&to=2020-01-02",
+            &alice
+        )
+        .await
+        .1["by_model"],
+        json!([])
+    );
+    assert_eq!(
+        w.get("/v1/delegated/usage?user=bob&from=nope", &alice)
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        w.get("/v1/delegated/usage", &alice).await.1["code"],
+        "user_required"
+    );
+    // approvals_decide alone does not cover usage; usage_read does not cover another target.
+    assert_eq!(w.get("/v1/delegated/usage?user=carol", &alice).await.0, 404);
+}
+
+#[tokio::test]
+async fn a_user_that_is_unknown_or_not_visible_answers_the_same_404_body() {
+    let w = world(None).await;
+    w.spend("bob", "m1", 100).await;
+    w.grant("alice", "carol", &["activity"]).await; // wrong scope for usage
+    let alice = w.login("alice").await;
+    let unknown = w.get("/v1/delegated/usage?user=nobody", &alice).await;
+    assert_eq!(unknown.0, 404);
+    for user in ["bob", "carol", "alice", "root"] {
+        let r = w
+            .get(&format!("/v1/delegated/usage?user={user}"), &alice)
+            .await;
+        assert_eq!(
+            r, unknown,
+            "{user}: no grant or the wrong scope is indistinguishable from an unknown name"
+        );
+    }
+    // Twin: the right scope on carol opens carol.
+    w.grant("bob", "carol", &["usage_read"]).await;
+    assert_eq!(
+        w.get("/v1/delegated/usage?user=carol", &w.login("bob").await)
+            .await
+            .0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn delegated_usage_stops_when_the_grant_is_revoked_expired_or_its_delegate_becomes_an_integration(
+) {
+    let w = world(None).await;
+    w.spend("bob", "m1", 1).await;
+    let id = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let alice = w.login("alice").await;
+    let read = || w.get("/v1/delegated/usage?user=bob", &alice);
+    assert_eq!(read().await.0, 200);
+    // Expired.
+    sqlx::query(
+        "UPDATE access_grant SET expires_at = now() - interval '1 second' WHERE id = $1::uuid",
+    )
+    .bind(&id)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(read().await.0, 404);
+    // A new grant works again (the expired row is replaced); then revoked.
+    let id2 = w.grant("alice", "bob", &["usage_read"]).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(read().await.0, 200);
+    w.call(
+        Method::DELETE,
+        &format!("/admin/access-grants/{id2}"),
+        &w.root,
+        None,
+    )
+    .await;
+    assert_eq!(read().await.0, 404);
+    // Delegate turned integration, then back.
+    w.grant("alice", "bob", &["usage_read"]).await;
+    assert_eq!(read().await.0, 200);
+    w.call(
+        Method::PUT,
+        "/admin/users/alice/integration",
+        &w.root,
+        Some(json!({"integration": true})),
+    )
+    .await;
+    assert_eq!(read().await.0, 404);
+    w.call(
+        Method::PUT,
+        "/admin/users/alice/integration",
+        &w.root,
+        Some(json!({"integration": false})),
+    )
+    .await;
+    assert_eq!(
+        read().await.0,
+        200,
+        "the grant row was kept; clearing the flag restores it"
+    );
+    // A disabled delegate loses access too: its session ends, and the grant shows inactive to the target.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'alice'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(read().await.0, 401);
+    assert_eq!(
+        w.get("/v1/access-grants/mine", &w.login("bob").await)
+            .await
+            .1["items"][0]["active"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn delegated_usage_refuses_an_api_key_even_of_the_delegate() {
+    let w = world(None).await;
+    w.grant("alice", "bob", &["usage_read"]).await;
+    let alice = w.login("alice").await;
+    let key = w.api_key(&alice, "alice", json!({})).await;
+    let (s, v) = w.get("/v1/delegated/usage?user=bob", &key).await;
+    assert_eq!((s, code(&v)), (403, "session_required"), "{v}");
+    // The refusal does not depend on the grant: a user without one gets the same 403 from a key.
+    let bob_key = w.api_key(&w.login("bob").await, "bob", json!({})).await;
+    assert_eq!(
+        w.get("/v1/delegated/usage?user=alice", &bob_key).await.1["code"],
+        "session_required"
+    );
+    assert_eq!(w.get("/v1/delegated/usage?user=bob", "").await.0, 401);
+}
+
+// ------------------------------------------------------------------------------------------------ integration and erase
+
+#[tokio::test]
+async fn the_integration_route_sets_the_flag_audits_it_and_needs_admin_users() {
+    let w = world(None).await;
+    let (s, v) = w
+        .call(
+            Method::PUT,
+            "/admin/users/bot/integration",
+            &w.root,
+            Some(json!({"integration": true})),
+        )
+        .await;
+    assert_eq!(
+        (s, v["integration"].clone(), v["username"].clone()),
+        (200, json!(true), json!("bot"))
+    );
+    assert_eq!(
+        w.get("/admin/users/bot", &w.root).await.1["integration"],
+        true
+    );
+    assert_eq!(
+        w.get("/admin/users/bob", &w.root).await.1["integration"],
+        false
+    );
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM authz_audit WHERE resource = 'admin:users' AND reason = 'user integration flag set: user=bot integration=true'",
+    )
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1);
+    let (s, v) = w
+        .call(
+            Method::PUT,
+            "/admin/users/bot/integration",
+            &w.root,
+            Some(json!({"integration": false})),
+        )
+        .await;
+    assert_eq!((s, v["integration"].clone()), (200, json!(false)));
+    assert_eq!(
+        w.call(
+            Method::PUT,
+            "/admin/users/nobody/integration",
+            &w.root,
+            Some(json!({"integration": true}))
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        w.call(
+            Method::PUT,
+            "/admin/users/bot/integration",
+            &w.root,
+            Some(json!({}))
+        )
+        .await
+        .0,
+        400
+    );
+    let alice = w.login("alice").await;
+    assert_eq!(
+        w.call(
+            Method::PUT,
+            "/admin/users/bot/integration",
+            &alice,
+            Some(json!({"integration": true}))
+        )
+        .await
+        .0,
+        403
+    );
+}
+
+#[tokio::test]
+async fn erasing_a_user_reports_and_removes_the_grants_on_both_sides() {
+    let w = world(None).await;
+    w.grant("alice", "bob", &["usage_read"]).await;
+    w.grant("bob", "carol", &["usage_read"]).await;
+    w.grant("carol", "alice", &["usage_read"]).await;
+    assert_eq!(
+        w.call(Method::POST, "/admin/users/bob/disable", &w.root, None)
+            .await
+            .0,
+        200
+    );
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/bob/erase", &w.root, None)
+        .await;
+    assert_eq!(s, 200, "{v}");
+    assert_eq!(v["access_grants_removed"], 2, "{v}");
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM access_grant")
+        .fetch_one(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}

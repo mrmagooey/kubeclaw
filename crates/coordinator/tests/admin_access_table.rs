@@ -114,6 +114,12 @@ fn the_table_has_no_duplicates_and_includes_the_v1_routes() {
         ("GET", "/v1/activity/turns"),
         ("GET", "/v1/activity/turns/:turn_id"),
         ("GET", "/v1/activity/events"),
+        ("GET", "/v1/access-grants/mine"),
+        ("GET", "/v1/delegated/users"),
+        ("GET", "/admin/access-grants"),
+        ("POST", "/admin/access-grants"),
+        ("DELETE", "/admin/access-grants/:id"),
+        ("PUT", "/admin/users/:username/integration"),
     ] {
         assert!(seen.contains(&(m.to_string(), p)), "table lacks {m} {p}");
     }
@@ -262,6 +268,10 @@ const HANDLER_ENFORCED: &[Route] = &[
     ("GET", "/v1/activity/turns"),
     ("GET", "/v1/activity/turns/:turn_id"),
     ("GET", "/v1/activity/events"),
+    ("GET", "/v1/access-grants/mine"),
+    ("GET", "/v1/usage"),
+    ("GET", "/v1/delegated/users"),
+    ("GET", "/v1/delegated/usage"),
 ];
 
 /// Any valid credential and nothing else.
