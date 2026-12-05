@@ -673,3 +673,30 @@ async fn revoked_expired_and_decided_rows_carry_canonical_timestamps() {
         "a decided approval is listed with its `decided_at`: {v}"
     );
 }
+
+#[tokio::test]
+async fn an_api_key_is_403_session_required_before_any_input_check_on_every_delegated_route() {
+    let (w, _turns) = world().await;
+    let key = dh::api_key(w.aw.w.addr, w.token(Who::Bob), "bob").await;
+    let mut seen = 0;
+    for route in converted().iter().filter(|r| r.path.starts_with("/v1/delegated/")) {
+        let path = World::path(route.path, "not-a-uuid");
+        let mut attempts = vec![(format!("{}&zzz=1", route.query), World::body_of(route))];
+        if let Some(mut body) = World::body_of(route) {
+            body["zzz"] = json!(1);
+            attempts.push((route.query.to_string(), Some(body)));
+        }
+        for (query, body) in attempts {
+            let (status, v) = w.send(route, &path, query.trim_start_matches('&'), body, Some(&key)).await;
+            assert_eq!(
+                (status, code_of(&v).0),
+                (403, "session_required"),
+                "{} {} ?{query}: {v}",
+                route.method,
+                route.path
+            );
+        }
+        seen += 1;
+    }
+    assert!(seen >= 10, "every delegated route was exercised: {seen}");
+}

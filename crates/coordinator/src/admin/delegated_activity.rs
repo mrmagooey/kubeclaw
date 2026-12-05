@@ -34,7 +34,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use super::access::{AdminRoutes, Authed};
+use super::access::AdminRoutes;
 use super::activity_api::{ensure_enabled, start_for, Start};
 use super::delegated_api::DELEGATED;
 use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
@@ -45,7 +45,7 @@ use super::AdminState;
 use crate::activity::access::{DelegatedReader, Level, Viewer};
 use crate::activity::event::{project, summary_json};
 use crate::activity::{Published, PublishedItem, StoredEvent};
-use crate::delegation::{self, require_session, ReadSurface};
+use crate::delegation::{self, Session, ReadSurface};
 
 const SCOPE: Scope = Scope::Activity;
 
@@ -121,10 +121,9 @@ fn order_key(s: &crate::activity::event::TurnSummary) -> Vec<String> {
 /// `GET /v1/delegated/activity/turns[?user=&conversation=&limit=&cursor=]`: the visible targets' entries, live first, then newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Value>, AdminError> {
-    let caller = require_session(&authed)?;
     ensure_enabled(&state)?;
     let page = q.page().resolve()?;
     let conversation = match q.conversation.as_deref() {
@@ -301,10 +300,9 @@ impl Feed {
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<EventsQuery>,
 ) -> Result<Response, AdminError> {
-    let caller = require_session(&authed)?;
     ensure_enabled(&state)?;
     // Subscribe before reading anything, so nothing published in between is missed.
     let rx = state.turns.activity().subscribe();

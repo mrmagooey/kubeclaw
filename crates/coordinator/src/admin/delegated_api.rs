@@ -5,7 +5,7 @@
 //! - `GET /v1/delegated/users` and `GET /v1/delegated/usage?user=` (login session only, D5): the targets the caller holds an active
 //!   grant on, and the `usage_read` view of one of them.
 //!
-//! Every `/v1/delegated/*` handler starts with [`crate::delegation::require_session`] and asks [`crate::delegation`] what the caller
+//! Every `/v1/delegated/*` handler takes [`crate::delegation::Session`] (the session guard, first among the extractors) and asks [`crate::delegation`] what the caller
 //! may see; none reads `access_grant`. A tool-call key (key scope) never reaches these routes: the access middleware refuses it
 //! outside `/v1/tool-calls`. Usage is the daily rollup by model and by day, no per-call ledger. Converted to the API conventions
 //! (docs/specs/2026-12-06-v2-api-consistency.md section 3): strict query, `{items, next_cursor}` lists with keyset paging, the usage
@@ -30,7 +30,7 @@ use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::usage_routes::{report_range_named, rows_response, ReportRowResponse};
 use super::AdminState;
-use crate::delegation::{self, require_session, ReadSurface};
+use crate::delegation::{self, Session, ReadSurface};
 
 /// A session or an API key; the answer is about the caller only.
 const OWN: Access = Access::Authenticated {
@@ -89,10 +89,9 @@ async fn mine_route(
 /// ordered by username (keyset on username and grant id).
 async fn users_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<PageParams>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let caller = require_session(&authed)?;
     let page = q.page().resolve()?;
     let all = delegation::targets(&state.pool, caller)
         .await
@@ -176,10 +175,9 @@ async fn own_usage_route(
 /// same 404.
 async fn delegated_usage_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<DelegatedUsageQuery>,
 ) -> Result<Json<UsageResponse>, AdminError> {
-    let caller = require_session(&authed)?;
     let target = delegation::resolve_one(&state.pool, caller, Scope::UsageRead, &q.user).await?;
     let range = usage_range(&q.from_date, &q.to_date)?;
     delegation::audit_read(

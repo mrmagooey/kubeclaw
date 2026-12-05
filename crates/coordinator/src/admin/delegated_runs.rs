@@ -30,7 +30,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::access::{AdminRoutes, Authed};
+use super::access::AdminRoutes;
 use super::agent_run_api::{is_terminal, list_item as run_item, run_view};
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
@@ -39,7 +39,7 @@ use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
-use crate::delegation::{self, require_session, ReadSurface, Target};
+use crate::delegation::{self, Session, ReadSurface, Target};
 
 const SCOPE: Scope = Scope::RunsRead;
 
@@ -89,10 +89,9 @@ strict_page!(ListQuery);
 /// `GET /v1/delegated/runs[?user=&limit=&cursor=]`: newest first, agent runs and direct tool calls of the visible targets.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let caller = require_session(&authed)?;
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
@@ -128,11 +127,10 @@ async fn list_route(
 /// `GET /v1/delegated/runs/:id`: the run when its owner is a visible target.
 async fn get_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     Path(id): Path<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
-    let caller = require_session(&authed)?;
     let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
     let targets = delegation::visible(&state.pool, caller, SCOPE)
         .await

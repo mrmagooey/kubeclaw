@@ -41,7 +41,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
-use super::access::{AdminRoutes, Authed};
+use super::access::AdminRoutes;
 use super::approval_api::{
     arguments_value, internal, merged, not_found, parse_id, pending_page, row_view, StreamPermit,
 };
@@ -53,7 +53,7 @@ use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
-use crate::delegation::{self, require_session, Delegate, ReadSurface, Subject, Target};
+use crate::delegation::{self, Session, Delegate, ReadSurface, Subject, Target};
 use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView};
 
 const SCOPE: Scope = Scope::ApprovalsRead;
@@ -255,10 +255,9 @@ async fn pending_views(
 /// `GET /v1/delegated/approvals[?user=&status=&limit=&cursor=]`: newest first, of one visible target or of all of them.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let caller = require_session(&authed)?;
     check_status(q.status.as_deref())?;
     let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
@@ -341,11 +340,10 @@ async fn visible_owner(
 /// `GET /v1/delegated/approvals/:id`: the object when its stored owner is visible; its arguments only when `project` allows (D9).
 async fn get_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     Path(id): Path<String>,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
-    let caller = require_session(&authed)?;
     let id = parse_id(&id)?;
     let who = Delegate::new(state.policy.as_ref(), caller);
     let (grant, view) = if let Some((view, _canonical)) = state.turns.approvals().get(id) {
@@ -444,10 +442,9 @@ impl Feed {
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Response, AdminError> {
-    let caller = require_session(&authed)?;
     let permit = state
         .approval_streams
         .acquire(caller)

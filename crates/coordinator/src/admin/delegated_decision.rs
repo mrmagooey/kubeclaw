@@ -1,7 +1,9 @@
 //! `POST /v1/delegated/approvals/:id/decision` (docs/specs/2026-12-05-v2-delegated-access.md D9, D10): a delegate approves or denies a
 //! pending approval of a user who granted them `approvals_decide`, foreground (registry) or parked (stored).
 //!
-//! The order of the checks is the contract: login session (`403 session_required`) -> load the approval by id (registry, else the
+//! The order of the checks is the contract: login session (`403 session_required`; the [`Session`] extractor, first, so an API key never
+//! gets a 400) -> the strict query and body (`400 unknown_parameter`, `invalid_content_type`, `invalid_json`, `unknown_field`,
+//! `missing_field`, `invalid_body`) -> load the approval by id (registry, else the
 //! stored row) -> the grant on its STORED owner ([`delegation::decide_access`]; no grant, wrong scope, the caller being the owner and an
 //! unknown id all answer the one 404 of a missing id) -> the tool grant (`403 tool_grant_required`) -> the decision body (`400
 //! invalid_decision`) -> the decision itself, bound to `arguments_sha256` exactly as an owner's (`409 arguments_mismatch`, `409
@@ -27,14 +29,13 @@ use kubeclaw_store::PrincipalId;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::access::Authed;
 use super::approval_api::{
     decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
 use super::strict::{NoParams, StrictJson, StrictQuery};
 use super::{AdminError, AdminState};
-use crate::delegation::{self, Access, Delegate, Subject};
+use crate::delegation::{self, Access, Delegate, Session, Subject};
 use crate::turn::approval::{ApprovalState, ApprovalView, DelegateRef, Surface};
 
 /// Test hook: parks the decision of this approval id just before the grant re-check (`reached` is notified, then `go` awaited), so a
@@ -179,12 +180,11 @@ pub(crate) struct DecisionBody {
 /// recorded approval (the delegated object), `202` when the gate has not acknowledged within the ack wait.
 pub(crate) async fn decision_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     Path(id): Path<String>,
     StrictQuery(_): StrictQuery<NoParams>,
     StrictJson(body): StrictJson<DecisionBody>,
 ) -> Result<Response, AdminError> {
-    let caller = delegation::require_session(&authed)?;
     let id = parse_id(&id)?;
     let who = Delegate::new(state.policy.as_ref(), caller);
     let loaded = load(&state, id).await?.ok_or_else(not_found)?;

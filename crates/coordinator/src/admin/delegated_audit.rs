@@ -26,7 +26,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use uuid::Uuid;
 
-use super::access::{AdminRoutes, Authed};
+use super::access::AdminRoutes;
 use super::audit_routes::AuditRowResponse;
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
@@ -34,7 +34,7 @@ use super::pagination::{exactly, invalid_cursor, Page};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
-use crate::delegation::{self, require_session, ReadSurface};
+use crate::delegation::{self, Session, ReadSurface};
 
 const SCOPE: Scope = Scope::AuditRead;
 
@@ -87,10 +87,9 @@ fn instant(
 /// `GET /v1/delegated/audit[?user=&verdict=&resource=&since=&until=&limit=&cursor=]`.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
-    authed: Authed,
+    Session(caller): Session,
     StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let caller = require_session(&authed)?;
     check_verdict(q.verdict.as_deref())?;
     let page = q.page().resolve()?;
     let before_id = exactly::<1>(&page.after)?

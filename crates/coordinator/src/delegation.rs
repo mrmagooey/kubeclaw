@@ -220,6 +220,24 @@ pub(crate) fn require_session(authed: &Authed) -> Result<PrincipalId, AdminError
     check_session(authed.principal, &authed.credential)
 }
 
+/// [`require_session`] as an extractor: listed BEFORE the strict query, path and body extractors, it makes an API-key caller's
+/// `403 session_required` (and the anonymous caller's 401) win over any 400 those would answer, so a caller never learns what it got wrong
+/// on a route it may not use. Carries the caller's principal.
+pub(crate) struct Session(pub PrincipalId);
+
+#[axum::async_trait]
+impl<S: Send + Sync> axum::extract::FromRequestParts<S> for Session {
+    type Rejection = AdminError;
+
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        let authed = <Authed as axum::extract::FromRequestParts<S>>::from_request_parts(parts, state).await?;
+        require_session(&authed).map(Session)
+    }
+}
+
 /// The approval a decision is asked about, as the rule needs it. `owner` is the STORED owner.
 pub struct Subject<'a> {
     pub owner: Uuid,
