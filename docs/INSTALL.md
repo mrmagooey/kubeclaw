@@ -3435,6 +3435,7 @@ row says otherwise. The long-form sections linked from a row hold the semantics.
 | `KUBECLAW_ADMIN_OIDC_ISSUER` | `KUBECLAW_OIDC_ISSUER` | `iss` an admin ID token must carry. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_OIDC_ISSUER` set, startup aborts. | all |
 | `KUBECLAW_ADMIN_OIDC_JWKS_URL` | `KUBECLAW_BROKER_OIDC_JWKS_URL` | Broker-fronted JWKS URL for admin ID tokens. With `KUBECLAW_ADMIN_OIDC_AUDIENCE` set and neither this nor `KUBECLAW_BROKER_OIDC_JWKS_URL` set, startup aborts. | all |
 | `KUBECLAW_CHANNEL_TOKEN_MAX_TTL_SECS` | `86400` | Longest lifetime of a channel tunnel/broker token, for both `POST /admin/channel-tokens` and renewal on `POST /v1/channel-token`. Digits only, `60..=4294967295`; anything else aborts startup. | all |
+| `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` | unset | Delegated access: the longest life of a grant. Unset: no maximum. Set (digits only, `60..=4294967295`): a grant created without `expires_at` expires after this many seconds and a longer `expires_at` is `400 expiry_too_long`; anything else aborts startup. Only affects grants created afterwards. See "Delegated access". | all |
 | `KUBECLAW_LISTENER_TLS_CERT_FILE` | unset | PEM certificate chain served on the gRPC (9000), blob (9001) and admin (9002) listeners. Set together with `KUBECLAW_LISTENER_TLS_KEY_FILE` or not at all (one alone aborts startup). Unset: plaintext. See "Network exposure and listener TLS". | all |
 | `KUBECLAW_LISTENER_TLS_KEY_FILE` | unset | PEM private key matching `KUBECLAW_LISTENER_TLS_CERT_FILE`. Both or neither. | all |
 | `KUBECLAW_BROKER_VERIFY_BASE_URL` | unset | The broker's bare origin, used for `signed_webhook` verification (`/verify/{entry_id}`). Unset: a manifest declaring `signed_webhook` is refused. | all |
@@ -3557,6 +3558,7 @@ described, with the grant it needs (`kubeclaw-admin <group> --help` lists the ve
 | `registry`, `capability`, `channel-token`, `channel-instance` | `admin:tools`, `admin:capabilities`, `admin:channels`, `admin:channel_tokens`, `admin:channel_instances` | step 12 |
 | `quota` | `admin:quota` | "Operating quota buckets" |
 | `usage` | `admin:usage` | "Usage accounting and budgets" |
+| `access-grant` (and `user set-integration`, which needs `admin:users`) | `admin:access_grants` | "Delegated access" |
 | `schedule`, `turn`, `task`, `approval`, `conversation`, `audit` | `admin:schedules`, `admin:turns`, `admin:tasks`, `admin:approvals`, `admin:conversations`, `admin:audit` | "Operating schedules", "Operating turn control", "Operating approvals", "Operating background tasks", "Retention" |
 | `agent-profile`, `agent-run` | `admin:agent_profiles`, `admin:agent_runs` | "Operating subagents" |
 | `run` | none (a start needs `invoke api:agent_runs` and `invoke agent:<profile>`; your own runs only) | "Operating subagents" |
@@ -4878,6 +4880,36 @@ coordinator's memory.
 - **One replica.** The buffers are per process: with more than one coordinator replica a user sees only the turns of the replica their request reaches, and a restart (or rollout) empties them; a streaming
   client gets `reset` with `epoch` and a fresh snapshot after a restart.
 
+## Delegated access
+
+A **grant** lets one named user (the delegate) see, and with `approvals_decide` decide, another named user's (the target's) data, so a team lead, an integration's owner or an auditor needs no operator role. Operators create grants; nothing else changes: roles, bindings and the policy engine are untouched, and an empty grant table changes no behaviour. Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. This release carries the grants, the integration flag, the "who can see me" view and usage (own and delegated); the delegated approvals, activity, runs and audit views follow.
+
+```bash
+kubeclaw-admin access-grant create --delegate alice --target bob --scope usage_read --scope activity --reason "covers bob while he is out" --ttl-hours 168
+kubeclaw-admin access-grant list --target bob          # in force now; --all adds revoked and expired ones
+kubeclaw-admin access-grant revoke <grant-id>
+kubeclaw-admin user set-integration build-bot on       # flag an integration (bot) user; `off` clears it
+```
+
+- **Permission.** `admin:access_grants`: `read` lists, `admin` creates and revokes (`admin:*` covers it). Creating also needs, in the creating operator's own grants, the install-wide right each requested scope stands for (else `403 scope_not_held`, naming the scope):
+
+  | Scope | The delegate may | Operator right needed to grant it |
+  |---|---|---|
+  | `approvals_read` | read the target's approvals (no arguments) | `read admin:approvals` |
+  | `approvals_decide` | decide the target's pending approvals (implies `approvals_read`) | `admin admin:approvals` |
+  | `activity` | see the target's activity at status level | `read admin:turns` |
+  | `runs_read` | read the target's runs | `read admin:agent_runs` |
+  | `usage_read` | read the target's usage rollup (`GET /v1/delegated/usage?user=`) | `read admin:usage` |
+  | `audit_read` | read the target's authorization audit rows | `read admin:audit` |
+
+  The `approvals_decide` mapping is deliberate: no operator can approve or see arguments, so the strongest approvals right stands in.
+- **Rules.** One active grant per (delegate, target): change scopes by revoking and creating again; rows are kept as history. The operator may not be the delegate, delegate and target differ, a delegate cannot be an integration user, and groups are neither delegates nor targets. A grant covers the target's own data only, never what the target sees through grants of their own. Delegated routes accept a login session only (never an API key), and every request reads the grants afresh, so a revoke, an expiry, disabling the delegate or flagging the delegate as an integration user takes effect on the next request.
+- **Expiry.** A grant may carry `--expires <RFC 3339>` or `--ttl-hours N`. `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` (unset by default: no maximum) bounds it: a grant without an expiry then expires after that many seconds and a longer one is refused (`expiry_too_long`).
+- **Integration users.** `user set-integration <username> on|off` (`admin:users`) marks a user as an integration (a bot or service account). The flag labels the user in delegated views and makes the user ineligible as a delegate; an existing grant of a flagged delegate goes inactive at once and returns when the flag is cleared. Any user, flagged or not, can be a target.
+- **What the target sees.** `GET /v1/access-grants/mine` lists, for the signed-in user (session or API key), who can see their data: delegate, scopes, reason, when granted, expiry, revocation and whether the grant is in force. There is no consent step and no notification; tell people.
+- **Audit.** Each create and revoke writes an `authz_audit` row (verb `admin`, resource `admin:access_grants`) naming the grant id, delegate, target and scopes, next to the access check's own row. `user set-integration` writes one on `admin:users`. Erasing a user deletes the grants on both sides (`access_grants_removed` in the erase answer).
+- **Accepted risk.** Two operators can grant each other access (the grantor may not be the delegate of the same grant, but nothing stops a mirrored pair). The audit rows and the per-scope operator rights bound it: an operator can only hand out reads they hold themselves.
+
 ## Operating subagents
 
 Spec: `docs/specs/2026-11-21-v2-subagents.md`. The model can run a subagent, a model-and-tool loop the coordinator runs for it with a narrowed tool set and a private transcript, through `kubeclaw/run_agent` (foreground: the report is the tool result) and `kubeclaw/start_agent` (background: a task with source `agent`, delivered by the follow-up path and joinable with `kubeclaw/join_tasks`). The author-facing description is capability author guide section 5p; the routes are in `docs/ADMIN-API.md`, "Subagents". Requires migrations `0072_agent.sql` and `0073_agent_hardening.sql` (the latter adds `chain_depth` to `task` and `agent_run`; roll every coordinator before the tools are used) (tables `agent_profile` and `agent_run`, `authz_audit.agent_run_id`, the `agent_run` quota kind, the `agent` task source); roll every coordinator before granting the tools, because an older one does not know the table or the source.
@@ -5684,6 +5716,7 @@ Creating or updating a role with a `read` or `admin` grant on an `admin:<x>` tha
 
 | Resource | Covers |
 |---|---|
+| `admin:access_grants` | delegated-access grants: list (`read`), create and revoke (`admin`) (`access-grant list`, `create`, `revoke`); creating also needs the operator right of every scope, see "Delegated access" |
 | `admin:agent_profiles` | subagent profiles: put, get, list, delete (`agent-profile put`, `get`, `list`, `delete`) |
 | `admin:agent_runs` | listing and showing subagent runs (`agent-run list`, `get`) |
 | `admin:approvals` | listing tool-call approvals across users and denying a pending one (`approval list`, `get`, `deny`); there is no admin approve |

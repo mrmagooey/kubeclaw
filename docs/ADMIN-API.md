@@ -31,10 +31,10 @@ Log in with `POST /authenticate`, then send the returned token on every request 
 Each admin route has one of three access kinds (Public, Authenticated, Grant), declared in the access table and enforced before the handler runs:
 
 - **Public**: `POST /authenticate` only (and `GET /healthz`, which sits outside the admin checks). No credential.
-- **Authenticated**: any valid credential, no grant. `POST /admin/logout` and `GET /admin/whoami` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. The API-key routes under `/admin/users/:username/api-keys` allow the key's owner, or a caller holding `admin:users` (`read` for `GET`, `admin` otherwise); the `/v1/approvals*` routes (see [User approvals](#user-approvals)) show a user only their own approvals; the `/v1/activity*` routes (see [Activity](#activity)) show a user only their own activity.
+- **Authenticated**: any valid credential, no grant. `POST /admin/logout` and `GET /admin/whoami` need nothing more. The handler-enforced routes add a rule the handler applies itself, after the credential is checked. The API-key routes under `/admin/users/:username/api-keys` allow the key's owner, or a caller holding `admin:users` (`read` for `GET`, `admin` otherwise); the `/v1/approvals*` routes (see [User approvals](#user-approvals)) show a user only their own approvals; the `/v1/activity*` routes (see [Activity](#activity)) show a user only their own activity; `GET /v1/access-grants/mine` and `GET /v1/usage` (see [Delegated access](#delegated-access)) show a user only their own data, and the `/v1/delegated/*` routes need a login session and show only what the caller's active grants cover.
 - **Grant**: every other route needs one `admin:<resource>` grant, stated in its section or in the intro of its group. `GET` routes need
 the `read` verb on it; everything that changes state needs `admin`. A holder of `admin` on a resource also has `read`.
-`admin:*` covers every resource. The canonical resources are `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
+`admin:*` covers every resource. The canonical resources are `admin:access_grants`, `admin:agent_profiles`, `admin:agent_runs`, `admin:approvals`, `admin:audit`, `admin:capabilities`,
 `admin:channel_instances`, `admin:channel_tokens`, `admin:channels`, `admin:conversations`, `admin:groups`, `admin:quota`, `admin:registration`, `admin:roles`,
 `admin:sandboxes`, `admin:schedules`, `admin:secrets`, `admin:services`, `admin:tasks`, `admin:tool_output_rules`, `admin:tools`, `admin:turns`, `admin:usage`, `admin:users` and `admin:volumes`
 (underscores, not hyphens). A role created with any other `admin:<x>` grant is refused with a `400`.
@@ -69,9 +69,9 @@ parentheses, and starts a `404` with `not found: `.
 
 | Status | Typical `code` | Meaning |
 | --- | --- | --- |
-| 400 | `bad_request`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured`, `invalid_idempotency_key`, `invalid_request`, `invalid_status` | the request is malformed or names something that does not exist |
+| 400 | `bad_request`, `unknown_scope`, `no_scopes`, `expiry_in_past`, `expiry_too_long`, `user_required`, `invalid_rule`, `invalid_body`, `invalid_json`, `invalid_limit`, `invalid_cursor`, `invalid_query`, `invalid_ttl`, `invalid_principal`, `unknown_workload`, `invalid_name`, `invalid_external_ref`, `invalid_kind`, `invalid_id`, `invalid_after_id`, `verifier_not_configured`, `invalid_idempotency_key`, `invalid_request`, `invalid_status` | the request is malformed or names something that does not exist |
 | 401 | `unauthorized` | missing, unknown, expired or revoked credentials (one message for every cause); `POST /authenticate` answers a credentials failure with a `401` and no body |
-| 403 | `forbidden`, `escalation_refused`, `api_not_permitted`, `agent_not_available`, `tool_not_available`, `key_scope` | the caller lacks the grant, or the change would exceed the caller's own grants; `key_scope`: a tool-call key used outside `/v1/tool-calls` or for a tool it does not name |
+| 403 | `forbidden`, `scope_not_held`, `session_required`, `escalation_refused`, `api_not_permitted`, `agent_not_available`, `tool_not_available`, `key_scope` | the caller lacks the grant, or the change would exceed the caller's own grants; `key_scope`: a tool-call key used outside `/v1/tool-calls` or for a tool it does not name |
 | 404 | `not_found`, `agent_run_api_disabled` | no such resource; `POST /v1/agent-runs` (a start only) while `KUBECLAW_AGENT_RUN_API` is off (after authentication) |
 | 409 | `conflict` and the specific codes in [409 conflict codes](#409-conflict-codes) | the request conflicts with current state |
 | 422 | `owner_not_allowed`, `erase_not_allowed` | the target is syntactically fine but may not be used: see [Conversations](#conversations) and [POST /admin/users/:username/erase](#post-adminusersusernameerase) |
@@ -80,7 +80,7 @@ parentheses, and starts a `404` with `not found: `.
 | 503 | `agent_run_api_unavailable`, `start_busy`, `kubernetes_unavailable` | `GET /admin/volumes/orphans` and `POST /admin/volumes/orphans/release`: the PVC listing failed (a release never goes ahead on a failed listing); `POST /v1/agent-runs`: the `kubeclaw-api` instance is missing (`agent_run_api_unavailable`), or every start slot of the process stayed taken by other users' starts for the whole 10-second budget (`start_busy`, with `Retry-After: 2`; retry) |
 | other 5xx | `internal_error`, `unavailable`, `bad_gateway` | server side; the cause is in the coordinator log, never in the body |
 
-A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`); every other body silently ignores fields it does not know.
+A body that is not valid JSON, lacks `Content-Type: application/json`, or has a mistyped or missing required field is a `400`. Unknown fields are rejected (`400`) only on the secret and service bodies (`POST /admin/secrets`, `PUT /admin/secrets/:name`, `POST /admin/services`) and on the bodies of `POST /admin/access-grants` and `PUT /admin/users/:username/integration`; every other body silently ignores fields it does not know.
 Every request has a 30 second whole-request timeout.
 
 ### 409 conflict codes
@@ -137,6 +137,7 @@ Every `409` the admin listener can answer, by `code`. A handler that has no spec
 | `reserved_channel` | `PUT /admin/registry/channels/api`, `DELETE /admin/registry/channels/api`, `PUT /admin/channel-instances/:id`, `POST /admin/channel-instances/kubeclaw-api/credential`, `POST /admin/channel-tokens` | the channel type `api` and the instance `kubeclaw-api` belong to the agent runs API: the type cannot be written or deleted, no other instance of type `api` can exist and `kubeclaw-api` cannot be created by hand or given another type (editing the existing instance with `"type": "api"` is allowed), and no credential or channel token can be issued for them |
 | `idempotency_key_used` | `POST /v1/agent-runs`, `POST /v1/tool-calls` | the key's run no longer exists (deleted, erased, retention), or another start of the same key won the race for it; use a new key |
 | `request_in_progress` | `POST /v1/agent-runs`, `POST /v1/tool-calls` | another start of the same user was still running after 10 seconds, so this start waited out its budget behind it (the message names no `Idempotency-Key`), or a concurrent start with the same `Idempotency-Key` has not made its run visible yet; retry |
+| `grant_exists` | `POST /admin/access-grants` | an active grant for the delegate and target exists (revoke it first; scopes change by revoke plus create) |
 | `run_not_terminal` | `DELETE /v1/agent-runs/:id`, `DELETE /v1/tool-calls/:id` | the run or tool call has not ended; cancel it first |
 
 ### Pagination
@@ -287,8 +288,10 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 ```json
 {"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
  "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2, "volumes_pending": 0,
- "conversation_members_removed": 3, "rationale_scrubbed": 4}
+ "conversation_members_removed": 3, "rationale_scrubbed": 4, "access_grants_removed": 1}
 ```
+
+`access_grants_removed` is the number of delegated-access grants the erase deleted, on either side (the user as delegate or as target; see [Delegated access](#delegated-access)).
 
 `conversation_members_removed` is the number of conversation roster rows of the user that the erase deleted (INSTALL "Operating activity"); the rows are removed at once and an open stream of the erased user ends within one keepalive (15 s). `rationale_scrubbed` is the number of the user's `authz_audit` and `approval_request` rows whose model-written tool-call rationale (free text that can paraphrase the user) this erase set to `NULL`; only rows that had one count, so a re-run reports 0. The audit facts (who, what, when) stay. The user's own erased conversations scrub their own rows first (their counts are in each conversation's audit row), and `kubeclaw-admin` prints the key in its summary. `volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
 
@@ -300,6 +303,61 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 | 409 | `conversation_busy` | an owned conversation's turn slot could not be taken in time; nothing is lost, re-run the erase |
 | 403 | `escalation_refused` | the target holds grants the caller does not (as for every user change) |
 | 422 | `erase_not_allowed` | the target is the anonymous principal or a service principal |
+
+### PUT /admin/users/:username/integration
+
+Admin on `admin:users`. Body `{"integration": true|false}` (other fields are refused with `400`). Flags or unflags an integration user (a bot or service account that is a user row). The flag is the label `integration` on the user in delegated views, and an integration user can never be a delegate: a grant naming one is refused at creation, and a flagged user's existing grants as a delegate stop being active at once (the rows stay, and clearing the flag restores them). It does not restrict who can be a target. Returns the user (`integration` is also a field of every user object). `404` for an unknown user. Writes one `authz_audit` row (verb `admin`, resource `admin:users`, reason `user integration flag set: user=<name> integration=<bool>`).
+
+## Delegated access
+
+Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. A **grant** lets a named delegate user see, and with `approvals_decide` decide, a named target user's data. Only operators create grants. The operator routes use the grant `admin:access_grants` (`read` for the list, `admin` for create and revoke). The user routes below are `Authenticated` routes whose handler scopes the answer. Delegated routes live under `/v1/delegated/*`, accept a **login session only** (an API key, of any kind, is `403 session_required`; the anonymous principal is `401`) and show only what the caller's active grants cover. A tool-call key (`403 key_scope`) is refused on all of these routes.
+
+A grant is **active** when it is not revoked, not expired, its delegate is enabled, not erased and not an integration user, and its target is not erased. Every request reads the grants afresh. Scopes: `approvals_read`, `approvals_decide` (implies `approvals_read`), `activity`, `runs_read`, `usage_read`, `audit_read`. Only `usage_read` has a delegated route in this release; the others are granted and listed but their routes follow in later releases.
+
+A delegated object carries `user`: `{"id", "username", "integration"}`. A `?user=<username>` parameter names a target by username; an unknown name and a name the caller cannot see answer the same `404 not_found` (field `user`).
+
+### GET /admin/access-grants
+
+Read on `admin:access_grants`. Query: `delegate=<username>`, `target=<username>` (an unknown username is `404`), `active=true|false` (only grants in force now, or only the others: revoked, expired, or of a user who no longer qualifies; absent: all). Answers `{"items": [...], "next_cursor": null}`: the newest 500 grants, newest first (no paging). Each item: `id`, `delegate` and `target` (`{id, username, integration}`), `scopes`, `reason`, `granted_by` (`{id, username}`), `created_at`, `expires_at`, `revoked_at` (`null` when not set) and `active`.
+
+### POST /admin/access-grants
+
+Admin on `admin:access_grants`. Body `{"delegate": "<username>", "target": "<username>", "scopes": ["usage_read"], "reason": "...", "expires_at": "<RFC 3339>"}` (`expires_at` optional; other fields are refused). `201` with the grant (as in the list). The caller must also hold, in their own effective grants, the install-wide operator right of every requested scope, else `403 scope_not_held` (the message names the scope; `required_permission` and `required_verb` name the right; a superuser holds them all):
+
+| Scope | Operator right needed |
+| --- | --- |
+| `approvals_read` | `read admin:approvals` |
+| `approvals_decide` | `admin admin:approvals` |
+| `activity` | `read admin:turns` |
+| `runs_read` | `read admin:agent_runs` |
+| `usage_read` | `read admin:usage` |
+| `audit_read` | `read admin:audit` |
+
+Order: body shape and scope names (`400 unknown_scope`, `no_scopes`), the operator rights (`403 scope_not_held`), the expiry, the users (`404 not_found`, field `delegate` or `target`), then the store's own refusals, all `400` with the refusal as `code`: `same_user`, `grantor_is_delegate` (the caller may not be the delegate), `empty_reason`, `delegate_is_integration`, `delegate_unavailable` and `target_unavailable` (the user does not exist, is not active or is erased). `409 grant_exists` when the pair already has an active grant: change scopes by revoking and creating again. An expired, unrevoked grant of the pair is revoked by the create.
+
+Expiry: `expires_at` must be in the future (`400 expiry_in_past`). With `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` set on the coordinator, a grant without `expires_at` gets now plus that many seconds and a later one is `400 expiry_too_long`; unset (the default), a grant without `expires_at` never expires.
+
+Audit: besides the access check's own allow row, one `authz_audit` row (verb `admin`, resource `admin:access_grants`, verdict `allow`, via `admin`) names the grant id, delegate, target and scopes, with reason `access grant created: id=<uuid> delegate=<name> target=<name> scopes=<a,b>`. The free-text `reason` of the grant stays out of it.
+
+### DELETE /admin/access-grants/:id
+
+Admin on `admin:access_grants`. Revokes the grant (the row stays as history): `204`. `404 not_found` for an unknown, malformed or already revoked id. Writes one `authz_audit` row as for create, with reason `access grant revoked: id=<uuid> delegate=<name> target=<name> scopes=<a,b>`.
+
+### GET /v1/access-grants/mine
+
+Session or API key (a tool-call key is refused). Who can see me: every grant, active and past, in which the caller is the target, newest first (at most 500), as `{"items": [...], "next_cursor": null}`. Each item: `id`, `delegate` (`{username, integration}`), `scopes`, `reason`, `granted_at`, `expires_at`, `revoked_at` and `active` (in force now, by the rule above). The grantor is not shown. There is no consent step and no notification.
+
+### GET /v1/usage
+
+Session or API key. The caller's own usage from the daily rollup, with the date range of `GET /admin/usage` (`from`, `to` as UTC `YYYY-MM-DD`, default the first of this month to today, at most 400 days; `400 invalid_date`, `invalid_range`, `range_too_long`; any other parameter is `400 invalid_query`). Answers `{"from", "to", "by_model": [...], "by_day": [...]}`; each row has `key` (the model, or the day), `tokens`, `input_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `output_tokens`, `cost_usd`, `calls` and `unpriced_calls`, as in `GET /admin/usage`. There is no per-call ledger.
+
+### GET /v1/delegated/users
+
+Login session only. The users the caller may act for: `{"items": [...], "next_cursor": null}`, one item per active grant, ordered by username: `user` (`{id, username, integration}`), `grant_id`, `scopes` (as granted) and `expires_at`. Empty for a caller without grants.
+
+### GET /v1/delegated/usage
+
+Login session only; scope `usage_read`. `?user=<username>` is required (`400 user_required`); the answer is `GET /v1/usage` for that user plus `user` (`{id, username, integration}`). The date parameters are those of `GET /v1/usage`. `404 not_found` for a user that is unknown or not visible with this scope (no grant, a grant without `usage_read`, expired, revoked, a delegate turned integration user: all alike).
 
 ## Registration
 

@@ -188,6 +188,61 @@ enum Command {
     Conversation(ConversationArgs),
     /// Preview what conversation retention would erase. Requires `read admin:conversations`.
     Retention(RetentionArgs),
+    /// Delegated access (docs/specs/2026-12-05-v2-delegated-access.md): `create` lets a user see, and for `approvals_decide` decide, another
+    /// user's data; `list` and `revoke` manage the grants. Requires admin:access_grants (admin for `create` and `revoke`), and for
+    /// `create` the install-wide operator right of every scope (usage_read needs read admin:usage, and so on; see INSTALL.md).
+    AccessGrant(AccessGrantArgs),
+}
+
+#[derive(Args)]
+struct AccessGrantArgs {
+    #[command(subcommand)]
+    action: AccessGrantAction,
+}
+
+#[derive(Subcommand)]
+enum AccessGrantAction {
+    /// Create a grant (prints its JSON). Scopes: approvals_read, approvals_decide, activity, runs_read, usage_read, audit_read.
+    /// Without --expires or --ttl-hours the grant never expires, unless the coordinator sets KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS.
+    Create {
+        /// The user who gets access (not an integration user, not yourself).
+        #[arg(long)]
+        delegate: String,
+        /// The user whose data becomes visible.
+        #[arg(long)]
+        target: String,
+        /// A scope; repeat the flag for several.
+        #[arg(long, required = true)]
+        scope: Vec<String>,
+        /// Why the grant exists (shown to the target).
+        #[arg(long)]
+        reason: String,
+        /// Expiry as an RFC 3339 timestamp.
+        #[arg(long, conflicts_with = "ttl_hours")]
+        expires: Option<String>,
+        /// Expiry as hours from now.
+        #[arg(long)]
+        ttl_hours: Option<u64>,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// List grants, newest first (JSON). By default only grants in force now; `--all` includes revoked, expired and inactive ones.
+    List {
+        #[arg(long)]
+        delegate: Option<String>,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Revoke a grant by id (the row stays as history). An unknown or already revoked id is an error.
+    Revoke {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
 }
 
 #[derive(Args)]
@@ -566,6 +621,21 @@ enum UserAction {
         #[command(flatten)]
         token: TokenArg,
     },
+    /// Flag (`on`) or unflag (`off`) an integration user (delegated access D11): an integration user is labelled so in delegated views
+    /// and can never be a delegate. Requires admin:users.
+    SetIntegration {
+        username: String,
+        #[arg(value_enum)]
+        state: OnOff,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum OnOff {
+    On,
+    Off,
 }
 
 #[derive(Args)]
@@ -4031,6 +4101,9 @@ async fn run() -> anyhow::Result<()> {
                     anyhow::bail!(rbac_error_message(status, &body));
                 }
             }
+            UserAction::SetIntegration { username, state, token: TokenArg { token } } => {
+                set_integration(&client, &cli.url, &username, matches!(state, OnOff::On), &token).await?
+            }
             UserAction::Erase {
                 username,
                 token: TokenArg { token },
@@ -5487,6 +5560,7 @@ async fn run() -> anyhow::Result<()> {
             ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, true, &token).await?,
             ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, false, &token).await?,
         },
+        Command::AccessGrant(args) => access_grant_command(&client, &cli.url, args).await?,
         Command::Retention(RetentionArgs { action }) => match action {
             RetentionAction::Conversations { days, channel_instance, token: TokenArg { token } } => {
                 let days = days.map(|d| d.to_string());
@@ -5500,6 +5574,78 @@ async fn run() -> anyhow::Result<()> {
         },
     }
 
+    Ok(())
+}
+
+/// The `POST /admin/access-grants` body. `expires` is validated as RFC 3339 here (failing before the request); `ttl_hours` counts from `now`.
+fn access_grant_create_body(
+    delegate: &str,
+    target: &str,
+    scopes: &[String],
+    reason: &str,
+    expires: Option<&str>,
+    ttl_hours: Option<u64>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> anyhow::Result<serde_json::Value> {
+    let mut body = serde_json::json!({ "delegate": delegate, "target": target, "scopes": scopes, "reason": reason });
+    let at = match (expires, ttl_hours) {
+        (Some(e), _) => Some(chrono::DateTime::parse_from_rfc3339(e).with_context(|| format!("--expires {e:?} is not an RFC 3339 timestamp"))?.with_timezone(&chrono::Utc)),
+        (None, Some(h)) => {
+            let hours = i64::try_from(h).ok().and_then(chrono::Duration::try_hours);
+            Some(hours.and_then(|d| now.checked_add_signed(d)).context("--ttl-hours is too large")?)
+        }
+        (None, None) => None,
+    };
+    if let Some(at) = at {
+        body["expires_at"] = serde_json::json!(at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+    }
+    Ok(body)
+}
+
+/// `access-grant create|list|revoke` (`/admin/access-grants`).
+async fn access_grant_command(client: &reqwest::Client, base: &str, args: AccessGrantArgs) -> anyhow::Result<()> {
+    match args.action {
+        AccessGrantAction::Create { delegate, target, scope, reason, expires, ttl_hours, token: TokenArg { token } } => {
+            let body = access_grant_create_body(&delegate, &target, &scope, &reason, expires.as_deref(), ttl_hours, chrono::Utc::now())?;
+            let resp = client.post(admin_url(base, &["access-grants"])?).bearer_auth(&token).json(&body).send().await?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                anyhow::bail!(rbac_error_message(status, &text));
+            }
+            println!("{}", render_manifest_json(&serde_json::from_str(&text)?));
+        }
+        AccessGrantAction::List { delegate, target, all, token: TokenArg { token } } => {
+            let active = (!all).then(|| "true".to_string());
+            let url = with_query(admin_url(base, &["access-grants"])?, &[("delegate", &delegate), ("target", &target), ("active", &active)]);
+            println!("{}", render_manifest_json(&get_json(client, url, &token).await?));
+        }
+        AccessGrantAction::Revoke { id, token: TokenArg { token } } => {
+            let resp = client.delete(admin_url(base, &["access-grants", &id.to_string()])?).bearer_auth(&token).send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                anyhow::bail!(rbac_error_message(status, &resp.text().await.unwrap_or_default()));
+            }
+            println!("revoked access grant {id}");
+        }
+    }
+    Ok(())
+}
+
+/// `user set-integration`: `PUT /admin/users/:username/integration`; prints the user.
+async fn set_integration(client: &reqwest::Client, base: &str, username: &str, on: bool, token: &str) -> anyhow::Result<()> {
+    let resp = client
+        .put(admin_url(base, &["users", username, "integration"])?)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "integration": on }))
+        .send()
+        .await?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        anyhow::bail!(rbac_error_message(status, &text));
+    }
+    println!("{}", render_manifest_json(&serde_json::from_str(&text)?));
     Ok(())
 }
 
@@ -7865,5 +8011,39 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert!(run_task_text(None, Some("/nonexistent/kc-task".into())).is_err());
         assert!(run_task_text(None, None).is_err());
+    }
+
+    #[test]
+    fn access_grant_create_parses_scopes_and_builds_the_body() {
+        let cli = parse(&["access-grant", "create", "--delegate", "a", "--target", "b", "--scope", "usage_read", "--scope", "activity", "--reason", "r", "--ttl-hours", "2"]).unwrap();
+        let Command::AccessGrant(AccessGrantArgs { action: AccessGrantAction::Create { scope, ttl_hours, expires, .. } }) = cli.command else { panic!() };
+        assert_eq!((scope.clone(), ttl_hours, expires), (vec!["usage_read".to_string(), "activity".to_string()], Some(2), None));
+        let now: chrono::DateTime<chrono::Utc> = "2026-12-05T10:00:00Z".parse().unwrap();
+        let b = access_grant_create_body("a", "b", &scope, "r", None, Some(2), now).unwrap();
+        assert_eq!(b, serde_json::json!({"delegate": "a", "target": "b", "scopes": ["usage_read", "activity"], "reason": "r", "expires_at": "2026-12-05T12:00:00Z"}));
+        let b = access_grant_create_body("a", "b", &scope, "r", Some("2027-01-01T00:00:00+01:00"), None, now).unwrap();
+        assert_eq!(b["expires_at"], "2026-12-31T23:00:00Z");
+        assert!(access_grant_create_body("a", "b", &scope, "r", None, None, now).unwrap().get("expires_at").is_none());
+        assert!(access_grant_create_body("a", "b", &scope, "r", Some("tomorrow"), None, now).is_err());
+        assert!(access_grant_create_body("a", "b", &scope, "r", None, Some(u64::MAX), now).is_err());
+    }
+
+    #[test]
+    fn access_grant_flags_are_required_and_expiry_forms_conflict() {
+        assert!(parse(&["access-grant", "create", "--delegate", "a", "--target", "b", "--reason", "r"]).is_err(), "a scope is required");
+        assert!(parse(&["access-grant", "create", "--delegate", "a", "--target", "b", "--scope", "x", "--reason", "r", "--expires", "2027-01-01T00:00:00Z", "--ttl-hours", "1"]).is_err());
+        assert!(matches!(parse(&["access-grant", "list", "--all", "--delegate", "a"]).unwrap().command, Command::AccessGrant(AccessGrantArgs { action: AccessGrantAction::List { all: true, .. } })));
+        assert!(parse(&["access-grant", "revoke", "not-a-uuid"]).is_err());
+        assert!(parse(&["access-grant", "revoke", "00000000-0000-0000-0000-000000000000"]).is_ok());
+    }
+
+    #[test]
+    fn user_set_integration_takes_on_or_off() {
+        for (arg, want) in [("on", true), ("off", false)] {
+            let cli = parse(&["user", "set-integration", "bot", arg]).unwrap();
+            let Command::User(UserArgs { action: UserAction::SetIntegration { username, state, .. } }) = cli.command else { panic!() };
+            assert_eq!((username.as_str(), matches!(state, OnOff::On)), ("bot", want));
+        }
+        assert!(parse(&["user", "set-integration", "bot", "maybe"]).is_err());
     }
 }
