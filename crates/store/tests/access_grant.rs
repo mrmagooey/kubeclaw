@@ -642,11 +642,17 @@ async fn decider_grant_holds_only_for_the_live_decide_grant_of_that_pair() {
     assert!(holds(g.id, w.alice, w.bob).await);
     assert!(!holds(g.id, w.bob, w.alice).await, "another delegate");
     assert!(!holds(g.id, w.alice, w.op).await, "another target");
-    assert!(!holds(Uuid::new_v4(), w.alice, w.bob).await, "another grant id");
+    assert!(
+        !holds(Uuid::new_v4(), w.alice, w.bob).await,
+        "another grant id"
+    );
     expire(&w, g.id).await;
     assert!(!holds(g.id, w.alice, w.bob).await, "expired");
     let g2 = created(&w, grant(&w, w.alice, w.op)).await;
-    assert!(!holds(g2.id, w.alice, w.op).await, "approvals_read alone does not decide");
+    assert!(
+        !holds(g2.id, w.alice, w.op).await,
+        "approvals_read alone does not decide"
+    );
     let mut again = grant(&w, w.alice, w.bob);
     again.scopes = vec![Scope::ApprovalsDecide];
     let g3 = created(&w, again).await;

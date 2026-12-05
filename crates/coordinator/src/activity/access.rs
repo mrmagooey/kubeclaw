@@ -203,13 +203,22 @@ mod tests {
         let owner = PrincipalId(Uuid::from_u128(1));
         let meta = |detail, members| test_meta("t", owner, Uuid::from_u128(77), detail, members);
         // a delegate of the owner: status, even when the instance allows detail
-        assert_eq!(delegated_level(&delegate(5, &[1]), &meta(true, false)), Some(Level::Status));
-        assert_eq!(delegated_level(&delegate(5, &[1]), &meta(false, true)), Some(Level::Status));
+        assert_eq!(
+            delegated_level(&delegate(5, &[1]), &meta(true, false)),
+            Some(Level::Status)
+        );
+        assert_eq!(
+            delegated_level(&delegate(5, &[1]), &meta(false, true)),
+            Some(Level::Status)
+        );
         // not a delegate of the owner (another target, none)
         assert_eq!(delegated_level(&delegate(5, &[2]), &meta(true, true)), None);
         assert_eq!(delegated_level(&delegate(5, &[]), &meta(true, true)), None);
         // the caller's own entries are not a delegated view
-        assert_eq!(delegated_level(&delegate(1, &[1]), &meta(true, false)), None);
+        assert_eq!(
+            delegated_level(&delegate(1, &[1]), &meta(true, false)),
+            None
+        );
     }
 
     #[test]
@@ -220,7 +229,10 @@ mod tests {
         assert!(!d.owns(&m));
         // even a delegate that is also an operator reads at status through this viewer: the viewer has no admin notion.
         assert_eq!(d.level_of(&m), Some(Level::Status));
-        assert!(reader(1, false, &[]).owns(&m), "the Reader impl keeps the owner rule");
+        assert!(
+            reader(1, false, &[]).owns(&m),
+            "the Reader impl keeps the owner rule"
+        );
     }
 
     #[tokio::test]

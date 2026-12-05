@@ -190,7 +190,11 @@ const DECIDER_GRANT: &str = concat!(
 );
 
 /// [`DECIDER_GRANT`] with the grant id and delegate id parameters (`$n`) and the owner column of the table being written.
-pub(crate) fn decider_grant_sql(grant_param: &str, delegate_param: &str, owner_column: &str) -> String {
+pub(crate) fn decider_grant_sql(
+    grant_param: &str,
+    delegate_param: &str,
+    owner_column: &str,
+) -> String {
     DECIDER_GRANT
         .replace("{G}", grant_param)
         .replace("{D}", delegate_param)
@@ -408,9 +412,19 @@ pub async fn active_grant(
 /// Whether grant `grant_id` is, right now, an active grant of `delegate_id` on `owner_id` carrying `approvals_decide`: the same
 /// predicate ([`decider_grant_sql`]) the decision's own UPDATE re-reads. The foreground decision route calls it as the last step before
 /// the in-memory hand-off (docs/specs/2026-12-05-v2-delegated-access.md D9); a revoke after it and before the hand-off still wins the race.
-pub async fn decider_grant_holds(pool: &PgPool, grant_id: Uuid, delegate_id: Uuid, owner_id: Uuid) -> anyhow::Result<bool> {
+pub async fn decider_grant_holds(
+    pool: &PgPool,
+    grant_id: Uuid,
+    delegate_id: Uuid,
+    owner_id: Uuid,
+) -> anyhow::Result<bool> {
     let sql = format!("SELECT {}", decider_grant_sql("$1", "$2", "$3"));
-    Ok(sqlx::query_scalar(&sql).bind(grant_id).bind(delegate_id).bind(owner_id).fetch_one(pool).await?)
+    Ok(sqlx::query_scalar(&sql)
+        .bind(grant_id)
+        .bind(delegate_id)
+        .bind(owner_id)
+        .fetch_one(pool)
+        .await?)
 }
 
 /// The scopes of every grant `user_id` holds as delegate that is IN FORCE (not revoked, not expired, target not erased), whatever the
