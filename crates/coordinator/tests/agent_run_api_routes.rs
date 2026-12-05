@@ -525,6 +525,7 @@ async fn a_start_runs_to_completion_and_the_get_serves_the_report() {
         "output_tokens",
         "approvals",
         "approval_reachable",
+        "api_key",
         "pending_approval_id",
         "task",
         "is_error",
@@ -826,6 +827,7 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
             "deadline_at",
             "iterations",
             "approval_reachable",
+            "api_key",
             "is_error",
         ] {
             assert!(item.get(kept).is_some(), "an item has `{kept}`: {item}");

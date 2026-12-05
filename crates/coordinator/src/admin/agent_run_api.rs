@@ -310,6 +310,22 @@ pub(crate) fn is_terminal(row: &RunRow) -> bool {
     row.status().is_some_and(RunStatus::is_terminal)
 }
 
+/// `{id, name}` of the API key that started the run, or `null` (a session start, or a run from before the key was recorded).
+pub(crate) fn api_key_of(run: &ApiRun) -> Value {
+    match (&run.row.api_key_id, &run.row.api_key_name) {
+        (Some(id), Some(name)) => json!({"id": id, "name": name}),
+        _ => Value::Null,
+    }
+}
+
+/// The id of the API key that authenticated the request; `None` for a session.
+pub(crate) fn key_id_of(authed: &Authed) -> Option<Uuid> {
+    match authed.credential {
+        super::Credential::ApiKey { key_id, .. } => Some(key_id),
+        super::Credential::Session => None,
+    }
+}
+
 /// The fields of the run view common to a list item and a full view.
 fn base_view(run: &ApiRun) -> serde_json::Map<String, Value> {
     let r = &run.row;
@@ -335,6 +351,7 @@ fn base_view(run: &ApiRun) -> serde_json::Map<String, Value> {
         "output_tokens": r.output_tokens,
         "approval_reachable": r.approval_reachable,
         "is_error": is_error,
+        "api_key": api_key_of(run),
     }) else {
         unreachable!("a json object literal")
     };
@@ -467,6 +484,7 @@ async fn start(
             principal,
             idempotency_key: key,
             start,
+            api_key: key_id_of(authed),
         })
         .await
     {

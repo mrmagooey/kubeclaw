@@ -476,6 +476,7 @@ fn approval_view(turn_id: &str, run: Option<Uuid>) -> ApprovalView {
             id,
             profile: "p".into(),
             mode: "background".into(),
+            api_key: None,
         }),
         parked: run.is_some(),
         announced: false,

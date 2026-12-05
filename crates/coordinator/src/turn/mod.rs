@@ -1069,7 +1069,7 @@ async fn approval_gate(
         decided_at: None,
         rationale: rationale.map(str::to_string),
         // P12: the label of a request raised inside a run; a foreground one is never parked.
-        agent_run: run.zip(ctx.agent_run()).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string() }),
+        agent_run: run.zip(ctx.agent_run()).map(|(g, id)| approval::AgentRunLabel { id, profile: g.profile.to_string(), mode: g.mode.to_string(), api_key: None }),
         parked: false,
     };
     let id = view.id;

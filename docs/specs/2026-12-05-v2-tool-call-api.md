@@ -57,3 +57,20 @@ service token. API keys are also all-or-nothing: a key is its whole user.
 2. A spent usage budget refuses a direct call although it spends no tokens (the run path checks the budget before a model call).
 3. The admin listener now starts Jobs for any holder of `api:tool_calls`: exposure of 9002 and key handling matter more
    (INSTALL, "Direct tool calls").
+
+## 7. Which key made the request (added 2026-12-05)
+
+A key was resolved to its user at authentication and then forgotten: a run, a tool call, its approval and its audit rows named the
+user and `via` `api`, never the key. A user with several keys (or several clients) could not tell them apart.
+
+| # | Decision |
+|---|---|
+| K1 | `agent_run.api_key_id UUID` and `api_key_name TEXT` (migration 0101): the key that started an API run or a direct tool call, both set or both NULL. NULL for a session start and for every non-API run. |
+| K2 | The name is a **snapshot** taken at the start and there is no foreign key: the attribution outlives a revoked key and a deleted user's keys. The key itself is never stored or shown. |
+| K3 | Written by the start, under the principal's start lock, right after the run row (`turn::agent::api::record_api_key`). Best effort: a failed write is logged and the run goes on unattributed (it is governed the same either way). |
+| K4 | Shown as `api_key: {id, name} | null` on the run object (`/v1/agent-runs`), the tool-call object (`/v1/tool-calls`), their list items and the operator's `GET /admin/agent-runs`. |
+| K5 | Shown on the approval of a parked run or call as `agent_run.api_key` (absent when there is none), from the approval's join of its run: on `/v1/approvals`, `/v1/approvals/:id` and the operator's approval views. |
+| K6 | Audit rows are unchanged (`via` stays `api`): they carry `agent_run_id`, which leads to the run and its key. |
+
+Not built: a key filter on the lists; the key on the live `approval.created` event of a foreground request (API runs park, and a
+parked request's views are read from its row, so they carry it).

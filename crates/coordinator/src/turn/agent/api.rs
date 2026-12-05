@@ -77,6 +77,8 @@ pub struct ApiStartRequest {
     pub principal: PrincipalId,
     pub idempotency_key: Option<String>,
     pub start: ApiStart,
+    /// The id of the API key that authenticated the request (`None` for a session): recorded on the run it starts.
+    pub api_key: Option<Uuid>,
 }
 
 /// A start that did not produce a run. The route maps `status` (an HTTP status), `code` and `text` to the error body; no refusal wrote
@@ -225,6 +227,25 @@ async fn authorize_start(
     Ok(matches!(decision, Decision::Allow))
 }
 
+/// Records which API key started `run` (id and the key's name as it is now) on the row and on the view being returned. Best effort:
+/// the run exists and is governed all the same, so a failed write is logged and the run goes on without the attribution.
+async fn record_api_key(deps: &TurnDeps, run: &mut ApiRun, principal: PrincipalId, key: Uuid) {
+    let name = match kubeclaw_store::api_key::get(&deps.pool, principal.0, key).await {
+        Ok(Some(row)) => row.name,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(?error, run = %run.row.id, "could not read the API key that started a run");
+            return;
+        }
+    };
+    match agent_run::set_api_key(&deps.pool, run.row.id, key, &name).await {
+        Ok(()) => (run.row.api_key_id, run.row.api_key_name) = (Some(key), Some(name)),
+        Err(error) => {
+            tracing::warn!(?error, run = %run.row.id, "could not record the API key that started a run")
+        }
+    }
+}
+
 /// A started conversation the failure paths may have to remove: only one THIS request created (an `Existing` one belongs to the winner of
 /// a race, or to an earlier attempt that a retry now completes).
 async fn drop_created_conversation(deps: &TurnDeps, conversation: Uuid, created: bool) {
@@ -244,6 +265,7 @@ impl TurnAgentLauncher {
             principal,
             idempotency_key,
             start,
+            api_key,
         } = req;
         use ApiStartOutcome::Refused;
 
@@ -293,9 +315,13 @@ impl TurnAgentLauncher {
             }
             Err(agent_run::StartLockTimeout::Busy) => return Ok(Refused(ApiRefusal::StartBusy)),
         };
-        let outcome = self
+        let mut outcome = self
             .start_locked(principal, idempotency_key.is_some(), &start, run_id, &ctx)
             .await;
+        // Still under the start lock, so a replay of the same key cannot read the run before its key is on it.
+        if let (Ok(ApiStartOutcome::Started(run)), Some(key)) = (&mut outcome, api_key) {
+            record_api_key(deps, run, principal, key).await;
+        }
         lock.unlock().await;
         outcome
     }

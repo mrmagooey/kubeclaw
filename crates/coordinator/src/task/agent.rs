@@ -992,6 +992,8 @@ mod tests {
             approval_reachable: false,
             run_depth: 0,
             parent_run_id: None,
+            api_key_id: None,
+            api_key_name: None,
         }
     }
 
