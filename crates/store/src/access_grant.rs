@@ -466,7 +466,9 @@ pub async fn decider_grant_holds(
 
 /// The scopes of every grant `user_id` holds as delegate that is IN FORCE (not revoked, not expired, target not erased), whatever the
 /// delegate's own status or integration flag: what logging in as, enabling or un-flagging that user makes usable. The admin escalation
-/// guard counts them as part of the user's reach (docs/reviews/2026-12-06-rbac-review-triage.md F1).
+/// guard counts them as part of the user's reach (docs/reviews/2026-12-06-rbac-review-triage.md F1). This is DELIBERATELY wider than the
+/// `active` rule (`ACTIVE`, which also needs an enabled, non-integration delegate and an enabled target): a grant that is dormant
+/// today is live again when the delegate is enabled or un-flagged or the target is re-enabled, and the guard must count it before that.
 pub async fn in_force_scopes_as_delegate(
     pool: &PgPool,
     user_id: Uuid,

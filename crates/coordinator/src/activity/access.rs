@@ -74,7 +74,7 @@ impl Viewer for Reader {
     }
 }
 
-/// A delegate reading through `/v1/delegated/activity` (docs/specs/2026-12-05-v2-delegated-access.md D4, D6): it sees the entries owned
+/// A delegate reading through `/v1/delegated/activity/turns` and `/v1/delegated/activity/events` (docs/specs/2026-12-05-v2-delegated-access.md D4, D6): it sees the entries owned
 /// by the targets of its `activity` grants, at the status level only. The caller's own entries, roster and operator rights do not count
 /// here: on these routes the caller acts as a delegate.
 #[derive(Debug, Clone)]
