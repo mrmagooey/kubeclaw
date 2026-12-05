@@ -278,13 +278,11 @@ pub async fn decide_access_with(
     let Some(grant) = grant else {
         return Ok(Access::NoGrant);
     };
-    Ok(
-        if tool_allowed(who.effective().await?, s.required) {
-            Access::Allowed(Box::new(grant))
-        } else {
-            Access::NoToolGrant
-        },
-    )
+    Ok(if tool_allowed(who.effective().await?, s.required) {
+        Access::Allowed(Box::new(grant))
+    } else {
+        Access::NoToolGrant
+    })
 }
 
 /// D9: the grant check on the approval's stored owner (read now), then the tool grant ([`decide_access_with`]).
@@ -539,7 +537,11 @@ mod tests {
         let full: Vec<(Verb, &str)> = all.iter().map(|r| (Verb::Invoke, *r)).collect();
         assert!(tool_allowed(&grants(&full), required.as_deref()));
         for missing in all {
-            let held: Vec<(Verb, &str)> = full.iter().copied().filter(|(_, r)| *r != missing).collect();
+            let held: Vec<(Verb, &str)> = full
+                .iter()
+                .copied()
+                .filter(|(_, r)| *r != missing)
+                .collect();
             assert!(
                 !tool_allowed(&grants(&held), required.as_deref()),
                 "without {missing}"

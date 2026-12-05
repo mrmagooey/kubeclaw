@@ -185,6 +185,12 @@ async fn delegated_usage_route(
     };
     let target = delegation::resolve_one(&state.pool, caller, Scope::UsageRead, user).await?;
     let range = report_range(q.from.as_deref(), q.to.as_deref())?;
-    delegation::audit_read(&state.pool, caller, ReadSurface::Usage, std::slice::from_ref(&target)).await?;
+    delegation::audit_read(
+        &state.pool,
+        caller,
+        ReadSurface::Usage,
+        std::slice::from_ref(&target),
+    )
+    .await?;
     usage_of(&state, target.id, range, Some(target.label())).await
 }

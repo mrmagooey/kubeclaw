@@ -131,7 +131,10 @@ async fn get_route(
         .await
         .map_err(internal)?
         .ok_or_else(not_found)?;
-    let owner: Vec<Target> = targets.into_iter().filter(|t| t.id == run.row.principal).collect();
+    let owner: Vec<Target> = targets
+        .into_iter()
+        .filter(|t| t.id == run.row.principal)
+        .collect();
     delegation::audit_read(&state.pool, caller, ReadSurface::Runs, &owner).await?;
     let label = owner.first().map_or(Value::Null, Target::label);
     Ok(Json(if is_tool_call(&run) {

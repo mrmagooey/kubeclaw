@@ -331,7 +331,13 @@ async fn get_route(
         (grant, row_view(&state, &row).await)
     };
     let target = Target::from_grant(&grant);
-    delegation::audit_read(&state.pool, caller, ReadSurface::Approvals, std::slice::from_ref(&target)).await?;
+    delegation::audit_read(
+        &state.pool,
+        caller,
+        ReadSurface::Approvals,
+        std::slice::from_ref(&target),
+    )
+    .await?;
     Ok(Json(
         project(&state, &who, Some(&grant), &view, &target.label()).await,
     ))

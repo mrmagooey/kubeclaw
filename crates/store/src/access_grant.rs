@@ -384,11 +384,16 @@ pub async fn list_for_target(pool: &PgPool, target_id: Uuid) -> anyhow::Result<V
 }
 
 /// Which of `ids` are enabled, not-erased users (the operator list's `grantor_qualifies` needs the creator to be one; O4).
-pub async fn enabled_users(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<std::collections::HashSet<Uuid>> {
-    let rows: Vec<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE id = ANY($1) AND status = 'active' AND erased_at IS NULL"#)
-        .bind(ids)
-        .fetch_all(pool)
-        .await?;
+pub async fn enabled_users(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashSet<Uuid>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(
+        r#"SELECT id FROM "user" WHERE id = ANY($1) AND status = 'active' AND erased_at IS NULL"#,
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
     Ok(rows.into_iter().collect())
 }
 

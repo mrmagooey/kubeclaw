@@ -76,7 +76,10 @@ async fn targets_for(
         .into_targets())
 }
 
-fn reader_from(caller: PrincipalId, targets: &[delegation::Target]) -> (DelegatedReader, Candidates) {
+fn reader_from(
+    caller: PrincipalId,
+    targets: &[delegation::Target],
+) -> (DelegatedReader, Candidates) {
     let labels = Candidates::of(targets);
     (
         DelegatedReader {

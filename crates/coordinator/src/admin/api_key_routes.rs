@@ -93,6 +93,7 @@ async fn audit(state: &AdminState, admin: PrincipalId, reason: &str) {
 
 /// The escalation guard of every route that acts on another user's keys: the actor must dominate the user's grants and delegated reach
 /// (`escalation::user_reach`); a refusal is logged and audited as `action`.
+#[allow(clippy::result_large_err)] // AdminError is the admin surface's one error type
 async fn escalation_guard(
     state: &AdminState,
     actor: PrincipalId,
@@ -371,6 +372,7 @@ pub async fn revoke_api_key_route(
 /// `DELETE /admin/users/:username/api-keys` (O2): revokes every unrevoked key of the user in one transaction. `admin admin:users` (the
 /// route's access class) and, for another user, the same escalation guard as creating a key for them. `204`, also when there was
 /// nothing to revoke. One detail audit row (user and count) in the same transaction.
+#[allow(clippy::result_large_err)]
 pub async fn revoke_all_api_keys_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,

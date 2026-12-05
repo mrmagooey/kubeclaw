@@ -267,7 +267,7 @@ fn every_delegated_get_handler_audits_its_read() {
                 body.contains("audit_read("),
                 "{name}: GET /v1/delegated/{route} (`{handler}`) does not call audit_read"
             );
-            checked.push(format!("{route}"));
+            checked.push(route.to_string());
         }
     }
     checked.sort();

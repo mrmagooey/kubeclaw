@@ -1286,7 +1286,14 @@ async fn an_approval_that_needed_a_volume_class_is_decided_only_with_the_volume_
 async fn an_approval_with_no_record_is_not_decidable_by_a_delegate_but_by_its_owner() {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
-    for g in ["tool:*", "capability:*", "credential:*", "volume:*", "agent:*", "sandbox:*"] {
+    for g in [
+        "tool:*",
+        "capability:*",
+        "credential:*",
+        "volume:*",
+        "agent:*",
+        "sandbox:*",
+    ] {
         d.tool_grant("bob", g).await;
     }
     let (_run, id) = d
@@ -1298,7 +1305,9 @@ async fn an_approval_with_no_record_is_not_decidable_by_a_delegate_but_by_its_ow
         .await;
     let sha = "ef".repeat(32);
     assert_read_only(
-        &d.get(&d.bob, &format!("/v1/delegated/approvals/{id}")).await.1,
+        &d.get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+            .await
+            .1,
         &sha,
     );
     let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;

@@ -657,8 +657,12 @@ async fn revoke_all_stops_every_key_of_the_user_is_repeatable_guarded_and_audite
     let (_, carol1) = e.mint(&carol_s, "carol", "c1").await;
     let (_, erin1) = e.mint(&erin_s, "erin", "e1").await;
     // One key already revoked: it is not counted again.
-    e.status(Method::DELETE, &format!("/admin/users/bob/api-keys/{revoked_id}"), &bob_s)
-        .await;
+    e.status(
+        Method::DELETE,
+        &format!("/admin/users/bob/api-keys/{revoked_id}"),
+        &bob_s,
+    )
+    .await;
     let whoami = |key: &str| {
         let (e, key) = (&e, key.to_string());
         async move { e.status(Method::GET, "/admin/whoami", &key).await }
@@ -666,31 +670,47 @@ async fn revoke_all_stops_every_key_of_the_user_is_repeatable_guarded_and_audite
     assert_eq!((whoami(&bob1).await, whoami(&carol1).await), (200, 200));
 
     assert_eq!(
-        e.status(Method::DELETE, "/admin/users/bob/api-keys", &alice_s).await,
+        e.status(Method::DELETE, "/admin/users/bob/api-keys", &alice_s)
+            .await,
         204
     );
     assert_eq!((whoami(&bob1).await, whoami(&bob2).await), (401, 401));
-    assert_eq!(whoami(&carol1).await, 200, "another user's keys are untouched");
+    assert_eq!(
+        whoami(&carol1).await,
+        200,
+        "another user's keys are untouched"
+    );
     let listed: Value = e
         .call(Method::GET, "/admin/users/bob/api-keys", &alice_s, None)
         .await
         .json()
         .await
         .unwrap();
-    assert!(listed["items"].as_array().unwrap().iter().all(|k| k["revoked_at"].is_string()));
+    assert!(listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|k| k["revoked_at"].is_string()));
     // Repeating is 204; the keys keep their first revocation time.
     assert_eq!(
-        e.status(Method::DELETE, "/admin/users/bob/api-keys", &alice_s).await,
+        e.status(Method::DELETE, "/admin/users/bob/api-keys", &alice_s)
+            .await,
         204
     );
     // An unknown user is 404; a caller without admin:users is 403 first (also for their own keys).
     assert_eq!(
-        e.status(Method::DELETE, "/admin/users/ghost/api-keys", &alice_s).await,
+        e.status(Method::DELETE, "/admin/users/ghost/api-keys", &alice_s)
+            .await,
         404
     );
     for (user, bearer) in [("carol", &carol_s), ("ghost", &carol_s)] {
         assert_eq!(
-            e.status(Method::DELETE, &format!("/admin/users/{user}/api-keys"), bearer).await,
+            e.status(
+                Method::DELETE,
+                &format!("/admin/users/{user}/api-keys"),
+                bearer
+            )
+            .await,
             403
         );
     }
@@ -700,7 +720,10 @@ async fn revoke_all_stops_every_key_of_the_user_is_repeatable_guarded_and_audite
         .call(Method::DELETE, "/admin/users/erin/api-keys", &alice_s, None)
         .await;
     assert_eq!(refused.status(), 403);
-    assert_eq!(refused.json::<Value>().await.unwrap()["code"], "escalation_refused");
+    assert_eq!(
+        refused.json::<Value>().await.unwrap()["code"],
+        "escalation_refused"
+    );
     assert_eq!(whoami(&erin1).await, 200, "a refused call revokes nothing");
     // Audit: one detail row per call naming the user and how many keys went (1 live key, then 0).
     let rows: Vec<String> = sqlx::query_scalar(
@@ -710,7 +733,13 @@ async fn revoke_all_stops_every_key_of_the_user_is_repeatable_guarded_and_audite
     .fetch_all(&e.pool)
     .await
     .unwrap();
-    assert_eq!(rows, ["revoked 1 api keys of \"bob\"", "revoked 0 api keys of \"bob\""]);
+    assert_eq!(
+        rows,
+        [
+            "revoked 1 api keys of \"bob\"",
+            "revoked 0 api keys of \"bob\""
+        ]
+    );
 }
 
 #[tokio::test]
@@ -722,7 +751,15 @@ async fn revoke_all_by_an_api_key_of_an_admin_works_and_revoking_ones_own_keys_s
     let s = e.login("alice", "pw").await;
     let (_, k1) = e.mint(&s, "alice", "a1").await;
     let (_, k2) = e.mint(&s, "alice", "a2").await;
-    assert_eq!(e.status(Method::DELETE, "/admin/users/alice/api-keys", &k1).await, 204);
+    assert_eq!(
+        e.status(Method::DELETE, "/admin/users/alice/api-keys", &k1)
+            .await,
+        204
+    );
     assert_eq!(e.status(Method::GET, "/admin/whoami", &k2).await, 401);
-    assert_eq!(e.status(Method::GET, "/admin/whoami", &s).await, 200, "the session stays");
+    assert_eq!(
+        e.status(Method::GET, "/admin/whoami", &s).await,
+        200,
+        "the session stays"
+    );
 }

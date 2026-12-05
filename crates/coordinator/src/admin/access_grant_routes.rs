@@ -113,7 +113,10 @@ async fn grantor_flags(state: &AdminState, grants: &[GrantRow]) -> Result<Vec<bo
     }
     Ok(grants
         .iter()
-        .map(|g| held.get(&g.granted_by).is_some_and(|set| grantor_holds(set, &g.scope_set())))
+        .map(|g| {
+            held.get(&g.granted_by)
+                .is_some_and(|set| grantor_holds(set, &g.scope_set()))
+        })
         .collect())
 }
 

@@ -1351,7 +1351,11 @@ async fn a_grant_is_inactive_while_its_target_is_disabled_and_returns_when_it_is
         .execute(&w.pool)
         .await
         .unwrap();
-    assert_eq!(seen().await, (404, 404, 0), "a disabled target is not visible");
+    assert_eq!(
+        seen().await,
+        (404, 404, 0),
+        "a disabled target is not visible"
+    );
     let listed = w.get("/admin/access-grants?active=false", &w.root).await.1;
     assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
     sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE username = 'bob'"#)
@@ -1365,7 +1369,10 @@ async fn a_grant_is_inactive_while_its_target_is_disabled_and_returns_when_it_is
 async fn grantor_qualifies_follows_the_creators_current_rights_and_filters_but_never_deactivates() {
     let w = world(None).await;
     let op = w.operator("op", &[("read", "admin:usage")]).await;
-    assert_eq!(w.grant_as(&op, "alice", "bob", &["usage_read"]).await.0, 201);
+    assert_eq!(
+        w.grant_as(&op, "alice", "bob", &["usage_read"]).await.0,
+        201
+    );
     w.grant("carol", "bob", &["usage_read"]).await; // created by the superuser
     w.spend("bob", "m1", 1).await;
     let flags = || async {
@@ -1409,5 +1416,8 @@ async fn grantor_qualifies_follows_the_creators_current_rights_and_filters_but_n
     };
     assert_eq!(only("?grantor_qualifies=false").await, ["alice"]);
     assert_eq!(only("?grantor_qualifies=true").await, ["carol"]);
-    assert_eq!(only("?grantor_qualifies=false&active=true").await, ["alice"]);
+    assert_eq!(
+        only("?grantor_qualifies=false&active=true").await,
+        ["alice"]
+    );
 }
