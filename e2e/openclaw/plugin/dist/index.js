@@ -1,0 +1,126 @@
+// OpenClaw tool plugin: KubeClaw as the governed execution backend.
+//
+// OpenClaw keeps its own agent loop and model. When its model wants something executed, it calls `kubeclaw_run`; the tool starts
+// a KubeClaw agent run (`POST /v1/agent-runs`, API key as bearer) and follows it (`GET /v1/agent-runs/:id?wait=`) to a terminal
+// status. What may run is decided in KubeClaw: the key's user and the API channel's ceiling role grant the tools, an
+// approval-gated tool parks the run until its owner decides, every call is a Job behind the broker and is audited.
+//
+// Hand-written ESM (no build step): `openclaw plugins build --entry ./dist/index.js` regenerates openclaw.plugin.json from it.
+//
+// Environment (read at call time, never logged):
+//   KUBECLAW_URL       base URL of the coordinator's admin listener, e.g. http://127.0.0.1:9002
+//   KUBECLAW_API_KEY   a `kcak_...` key of a user granted `api:agent_runs` and the profile
+import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
+import { Type } from "typebox";
+
+const TERMINAL = new Set(["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"]);
+
+function backend() {
+  const url = process.env.KUBECLAW_URL;
+  const key = process.env.KUBECLAW_API_KEY;
+  if (!url || !key) throw new Error("KUBECLAW_URL and KUBECLAW_API_KEY must be set for the kubeclaw-runs plugin");
+  return { url: url.replace(/\/+$/, ""), key };
+}
+
+async function call(method, path, { body, idempotencyKey, signal } = {}) {
+  const { url, key } = backend();
+  const headers = { authorization: `Bearer ${key}` };
+  if (body !== undefined) headers["content-type"] = "application/json";
+  if (idempotencyKey) headers["idempotency-key"] = idempotencyKey;
+  const res = await fetch(`${url}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body), signal });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    /* a non-JSON error body is reported as text below */
+  }
+  if (!res.ok) {
+    const code = json?.code ?? "";
+    const message = json?.message ?? json?.error ?? text.slice(0, 200);
+    throw new Error(`KubeClaw refused ${method} ${path}: HTTP ${res.status} ${code} ${message}`.trim());
+  }
+  return json;
+}
+
+// What the model is given back: the run's outcome, never the key or the URL.
+function view(run) {
+  return {
+    id: run.id,
+    status: run.status,
+    is_error: run.is_error === true,
+    result: typeof run.result === "string" ? run.result : "",
+    pending_approval_id: run.pending_approval_id ?? "",
+  };
+}
+
+async function follow(id, { waitForApproval, signal }) {
+  for (;;) {
+    signal?.throwIfAborted();
+    const run = await call("GET", `/v1/agent-runs/${id}?wait=20`, { signal });
+    if (TERMINAL.has(run.status)) return view(run);
+    if (run.status === "waiting" && !waitForApproval) return view(run);
+  }
+}
+
+const RunView = Type.Object(
+  {
+    id: Type.String(),
+    status: Type.String(),
+    is_error: Type.Boolean(),
+    result: Type.String(),
+    pending_approval_id: Type.String(),
+  },
+  { additionalProperties: false },
+);
+
+export default defineToolPlugin({
+  id: "kubeclaw-runs",
+  name: "KubeClaw Runs",
+  description: "Hand governed tool execution to a KubeClaw agent run.",
+  tools: (tool) => [
+    tool({
+      name: "kubeclaw_run",
+      label: "KubeClaw run",
+      description:
+        "Run a task in KubeClaw, the governed execution backend, and wait for its result. KubeClaw decides which tools the task may use and may hold it for a human approval.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        task: Type.String({ description: "What the run should do." }),
+        profile: Type.Optional(Type.String({ description: "KubeClaw agent profile. Default: general." })),
+        approvals: Type.Optional(
+          Type.Boolean({ description: "Let approval-gated tools park the run for its owner's decision instead of being unavailable." }),
+        ),
+        wait_for_approval: Type.Optional(
+          Type.Boolean({ description: "Keep waiting while the run is parked on an approval (default true). False returns at once with status waiting." }),
+        ),
+        deadline_seconds: Type.Optional(Type.Integer({ minimum: 30, maximum: 86400 })),
+      }),
+      outputSchema: RunView,
+      async execute({ task, profile, approvals, wait_for_approval, deadline_seconds }, _config, context) {
+        const signal = context?.signal;
+        const body = { profile: profile ?? "general", task };
+        if (approvals) body.approvals = true;
+        if (deadline_seconds) body.deadline_seconds = deadline_seconds;
+        const started = await call("POST", "/v1/agent-runs", { body, idempotencyKey: crypto.randomUUID(), signal });
+        return follow(started.id, { waitForApproval: wait_for_approval !== false, signal });
+      },
+    }),
+    tool({
+      name: "kubeclaw_run_status",
+      label: "KubeClaw run status",
+      description: "Look at a KubeClaw run started earlier, optionally waiting for it to finish.",
+      workspaceAccess: false,
+      parameters: Type.Object({
+        id: Type.String({ description: "The run id." }),
+        wait: Type.Optional(Type.Boolean({ description: "Wait until the run ends (default false)." })),
+      }),
+      outputSchema: RunView,
+      async execute({ id, wait }, _config, context) {
+        if (!/^[0-9a-f-]{36}$/.test(id)) throw new Error("not a run id");
+        if (wait) return follow(id, { waitForApproval: true, signal: context?.signal });
+        return view(await call("GET", `/v1/agent-runs/${id}`, { signal: context?.signal }));
+      },
+    }),
+  ],
+});

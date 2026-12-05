@@ -272,3 +272,5 @@ reference/channel-matrix/* journeys_interfaces
 reference/channel-webhook/* journeys_interfaces
 e2e/manifests/dex.yaml journeys_interfaces
 e2e/manifests/channel-*.yaml journeys_interfaces
+# openclaw_client.rs is #[ignore]d (it needs OpenClaw from npm, e2e/openclaw/README.md): the gate compiles it and runs nothing.
+e2e/openclaw/* openclaw_client
