@@ -316,7 +316,7 @@ async fn revoke_is_once_and_a_new_grant_is_allowed_after() {
     let again = created(&w, grant(&w, w.alice, w.bob)).await;
     assert_ne!(again.id, row.id);
     // History is kept: both rows list for the target, newest first.
-    let mine: Vec<Uuid> = ag::list_for_target(&w.pool, w.bob)
+    let mine: Vec<Uuid> = ag::list_for_target(&w.pool, w.bob, None, 1000)
         .await
         .unwrap()
         .into_iter()
@@ -439,14 +439,14 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
     let c = created(&w, grant(&w, carol, w.bob)).await;
     ag::revoke(&w.pool, a.id, w.op).await.unwrap();
     let ids = |rows: Vec<GrantRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    let all = ids(ag::list(&w.pool, ListFilter::default()).await.unwrap());
+    let all = ids(ag::list_page(&w.pool, ListFilter::default(), None, 1000).await.unwrap());
     assert_eq!(all, vec![c.id, b.id, a.id]);
     let by_delegate = ListFilter {
         delegate: Some(w.alice),
         ..Default::default()
     };
     assert_eq!(
-        ids(ag::list(&w.pool, by_delegate).await.unwrap()),
+        ids(ag::list_page(&w.pool, by_delegate, None, 1000).await.unwrap()),
         vec![b.id, a.id]
     );
     let by_target = ListFilter {
@@ -454,7 +454,7 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
         ..Default::default()
     };
     assert_eq!(
-        ids(ag::list(&w.pool, by_target).await.unwrap()),
+        ids(ag::list_page(&w.pool, by_target, None, 1000).await.unwrap()),
         vec![c.id, a.id]
     );
     let active = ListFilter {
@@ -462,15 +462,15 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
         ..Default::default()
     };
     assert_eq!(
-        ids(ag::list(&w.pool, active).await.unwrap()),
+        ids(ag::list_page(&w.pool, active, None, 1000).await.unwrap()),
         vec![c.id, b.id]
     );
     let inactive = ListFilter {
         active: Some(false),
         ..Default::default()
     };
-    assert_eq!(ids(ag::list(&w.pool, inactive).await.unwrap()), vec![a.id]);
-    let flags: Vec<bool> = ag::list_for_target(&w.pool, w.bob)
+    assert_eq!(ids(ag::list_page(&w.pool, inactive, None, 1000).await.unwrap()), vec![a.id]);
+    let flags: Vec<bool> = ag::list_for_target(&w.pool, w.bob, None, 1000)
         .await
         .unwrap()
         .iter()
@@ -478,10 +478,10 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
         .collect();
     assert_eq!(flags, vec![true, false]);
     assert_eq!(
-        ids(ag::list_for_target(&w.pool, w.bob).await.unwrap()),
+        ids(ag::list_for_target(&w.pool, w.bob, None, 1000).await.unwrap()),
         vec![c.id, a.id]
     );
-    assert!(ag::list_for_target(&w.pool, w.alice)
+    assert!(ag::list_for_target(&w.pool, w.alice, None, 1000)
         .await
         .unwrap()
         .is_empty());
@@ -727,16 +727,20 @@ async fn anonymous_and_service_principals_are_refused_and_never_active() {
     assert_eq!(visible_to(&w, w.alice).await, vec!["bob".to_string()]);
 }
 
-/// F9 (docs/reviews/2026-12-06-rbac-review-triage.md): "who can see me" lists active grants first, so the row cap only ever drops
-/// history: an old active grant behind 500 newer revoked rows is still listed.
+fn ids(rows: Vec<GrantRow>) -> Vec<Uuid> {
+    rows.into_iter().map(|r| r.id).collect()
+}
+
+/// Keyset paging of both grant lists: pages of 3 over 8 rows (one older active grant behind seven newer revoked ones) walk every row
+/// once, newest first, with no silent cap; `active` is applied in the query, so a filtered page is still full.
 #[tokio::test]
-async fn the_target_view_lists_active_grants_before_any_history() {
+async fn both_grant_lists_walk_every_row_by_keyset_without_a_cap() {
     let w = world().await;
     let active = created(&w, grant(&w, w.alice, w.bob)).await;
     sqlx::query(
         "INSERT INTO access_grant (delegate_id, target_id, scopes, granted_by, reason, created_at, revoked_at, revoked_by) \
          SELECT $1, $2, '{usage_read}', $3, 'churn', now() + make_interval(secs => i), now() + make_interval(secs => i), $3 \
-         FROM generate_series(1, 500) AS i",
+         FROM generate_series(1, 7) AS i",
     )
     .bind(w.op)
     .bind(w.bob)
@@ -744,16 +748,30 @@ async fn the_target_view_lists_active_grants_before_any_history() {
     .execute(&w.pool)
     .await
     .unwrap();
-    let mine = ag::list_for_target(&w.pool, w.bob).await.unwrap();
-    assert_eq!(mine.len() as i64, ag::LIST_LIMIT);
-    assert_eq!(
-        (mine[0].id, mine[0].active),
-        (active.id, true),
-        "the active grant comes first"
-    );
-    assert!(mine[1..].iter().all(|r| !r.active));
-    assert!(
-        mine[1].created_at > mine[2].created_at,
-        "history stays newest first"
-    );
+    let everything = ag::list_for_target(&w.pool, w.bob, None, 1000).await.unwrap();
+    assert_eq!(everything.len(), 8);
+    assert_eq!(everything.last().unwrap().id, active.id, "newest first: the old active grant is last");
+    for mine in [true, false] {
+        let mut seen: Vec<Uuid> = Vec::new();
+        let mut after = None;
+        loop {
+            let page = if mine {
+                ag::list_for_target(&w.pool, w.bob, after, 3).await.unwrap()
+            } else {
+                ag::list_page(&w.pool, ListFilter::default(), after, 3).await.unwrap()
+            };
+            seen.extend(page.iter().map(|r| r.id));
+            match page.last() {
+                Some(l) if page.len() == 3 => after = Some((l.created_at, l.id)),
+                _ => break,
+            }
+        }
+        assert_eq!(seen, ids(everything.clone()), "mine={mine}");
+    }
+    let only_active = ListFilter {
+        active: Some(true),
+        ..Default::default()
+    };
+    let page = ag::list_page(&w.pool, only_active, None, 3).await.unwrap();
+    assert_eq!(ids(page), vec![active.id], "the filter applies before the limit");
 }

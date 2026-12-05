@@ -226,7 +226,7 @@ enum AccessGrantAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// List grants, newest first (JSON). By default only grants in force now; `--all` includes revoked, expired and inactive ones.
+    /// List grants, newest first (a JSON array of every page; the global `--limit` caps the rows). By default only grants in force now; `--all` includes revoked, expired and inactive ones.
     List {
         #[arg(long)]
         delegate: Option<String>,
@@ -237,7 +237,7 @@ enum AccessGrantAction {
         #[command(flatten)]
         token: TokenArg,
     },
-    /// Revoke a grant by id (the row stays as history). An unknown or already revoked id is an error.
+    /// Revoke a grant by id (the row stays as history). Revoking an already revoked grant succeeds; an id that never existed is an error.
     Revoke {
         id: uuid::Uuid,
         #[command(flatten)]
@@ -5584,7 +5584,7 @@ async fn run() -> anyhow::Result<()> {
             ConversationAction::Hold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, true, &token).await?,
             ConversationAction::Unhold { id, token: TokenArg { token } } => set_hold(&client, &cli.url, &id, false, &token).await?,
         },
-        Command::AccessGrant(args) => access_grant_command(&client, &cli.url, args).await?,
+        Command::AccessGrant(args) => access_grant_command(&client, &cli.url, cli.limit, args).await?,
         Command::Retention(RetentionArgs { action }) => match action {
             RetentionAction::Conversations { days, channel_instance, token: TokenArg { token } } => {
                 let days = days.map(|d| d.to_string());
@@ -5627,7 +5627,7 @@ fn access_grant_create_body(
 }
 
 /// `access-grant create|list|revoke` (`/admin/access-grants`).
-async fn access_grant_command(client: &reqwest::Client, base: &str, args: AccessGrantArgs) -> anyhow::Result<()> {
+async fn access_grant_command(client: &reqwest::Client, base: &str, limit: Option<u32>, args: AccessGrantArgs) -> anyhow::Result<()> {
     match args.action {
         AccessGrantAction::Create { delegate, target, scope, reason, expires, ttl_hours, token: TokenArg { token } } => {
             let body = access_grant_create_body(&delegate, &target, &scope, &reason, expires.as_deref(), ttl_hours, chrono::Utc::now())?;
@@ -5642,7 +5642,9 @@ async fn access_grant_command(client: &reqwest::Client, base: &str, args: Access
         AccessGrantAction::List { delegate, target, all, token: TokenArg { token } } => {
             let active = (!all).then(|| "true".to_string());
             let url = with_query(admin_url(base, &["access-grants"])?, &[("delegate", &delegate), ("target", &target), ("active", &active)]);
-            println!("{}", render_manifest_json(&get_json(client, url, &token).await?));
+            // Every page is fetched unless the global `--limit` caps the rows, as for the other list commands.
+            let all = list_all(client, url, &token, limit, rbac_error_message).await?;
+            println!("{}", render_manifest_json(&all));
         }
         AccessGrantAction::Revoke { id, token: TokenArg { token } } => {
             let resp = client.delete(admin_url(base, &["access-grants", &id.to_string()])?).bearer_auth(&token).send().await?;

@@ -1,5 +1,8 @@
 //! Operator routes of delegated access (docs/specs/2026-12-05-v2-delegated-access.md section 3, D7, D8, D12):
-//! `GET|POST /admin/access-grants` and `DELETE /admin/access-grants/:id`.
+//! `GET|POST /admin/access-grants` and `DELETE /admin/access-grants/:id`, brought to the API conventions (docs/specs/2026-12-06-v2-api-consistency.md
+//! section 3): strict query and body, the `{items, next_cursor}` list with keyset paging, one user reference, `created_at`, one
+//! timestamp format, a specific code and message per refusal, `204` for a revoke of an already revoked grant (`404` only for an id that
+//! never existed, `400 invalid_id` for one that is not a UUID).
 //!
 //! A create needs `admin admin:access_grants` (the route's access class) AND, per requested scope, the install-wide operator right of
 //! [`crate::delegation::operator_right`] in the caller's own effective grants (a superuser holds them all). The check runs before any
@@ -15,12 +18,12 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use kubeclaw_policy::PermissionSet;
-use kubeclaw_store::access_grant::{self, CreateOutcome, GrantRow, ListFilter, NewGrant, Scope};
+use kubeclaw_store::access_grant::{self, CreateOutcome, GrantRow, ListFilter, NewGrant, Refusal, Scope};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -29,8 +32,10 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::escalation::verb_str;
-use super::pagination::{AdminQuery, Page};
-use super::{AdminJson, AdminState};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::strict::{strict_page, AdminPath, StrictJson, StrictPage, StrictQuery};
+use super::timefmt;
+use super::AdminState;
 use crate::delegation::{operator_right, user_label};
 
 const RESOURCE: &str = "admin:access_grants";
@@ -55,20 +60,42 @@ fn internal(what: &str, e: impl std::fmt::Display) -> AdminError {
     AdminError::internal()
 }
 
-/// The operator view of a grant; `active` (from the store) is whether it gives the delegate access now (the store's active rule).
-pub(crate) fn view(g: &GrantRow) -> Value {
-    json!({
+/// The grant as every route that shows one renders its common keys (`active` is whether it gives the delegate access now, the store's
+/// rule). The operator view adds `grantor_qualifies` ([`view`]); the target's own view ([`own_view`]) omits `target`, `granted_by` and
+/// `grantor_qualifies`, and renames nothing.
+fn base(g: &GrantRow) -> serde_json::Map<String, Value> {
+    let Value::Object(m) = json!({
         "id": g.id,
         "delegate": user_label(g.delegate_id, &g.delegate_username, g.delegate_integration),
         "target": user_label(g.target_id, &g.target_username, g.target_integration),
         "scopes": g.scopes,
         "reason": g.reason,
-        "granted_by": {"id": g.granted_by, "username": g.granted_by_username},
-        "created_at": g.created_at,
-        "expires_at": g.expires_at,
-        "revoked_at": g.revoked_at,
+        "granted_by": user_label(g.granted_by, &g.granted_by_username, g.granted_by_integration),
+        "created_at": timefmt::rfc3339(g.created_at),
+        "expires_at": timefmt::value(g.expires_at),
+        "revoked_at": timefmt::value(g.revoked_at),
         "active": g.active,
-    })
+    }) else {
+        unreachable!("an object literal")
+    };
+    m
+}
+
+/// The operator view of a grant; `grantor_qualifies` is O4 (the creator is enabled and still holds the rights to create it).
+pub(crate) fn view(g: &GrantRow, grantor_qualifies: bool) -> Value {
+    let mut m = base(g);
+    m.insert("grantor_qualifies".into(), json!(grantor_qualifies));
+    Value::Object(m)
+}
+
+/// The view of a grant its target gets (`GET /v1/access-grants`): the operator view without `target`, `granted_by` and
+/// `grantor_qualifies`.
+pub(crate) fn own_view(g: &GrantRow) -> Value {
+    let mut m = base(g);
+    for k in ["target", "granted_by"] {
+        m.remove(k);
+    }
+    Value::Object(m)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -81,7 +108,10 @@ pub(crate) struct ListQuery {
     target: Option<String>,
     active: Option<bool>,
     grantor_qualifies: Option<bool>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListQuery);
 
 /// O4 (pure): whether a creator holding `held` could still create a grant of `scopes`: `admin admin:access_grants` and the operator
 /// right of every scope (D7). A superuser's set covers them all.
@@ -134,40 +164,54 @@ async fn user_filter(
     }
 }
 
-/// `GET /admin/access-grants?delegate=&target=&active=&grantor_qualifies=`: newest first, at most 500; `active=true` only grants in force now,
-/// `active=false` only the others (revoked, expired, or of a user who no longer qualifies); absent: all. Each item carries
-/// `grantor_qualifies` (O4: the creator is enabled and still holds the rights to create it; the grant stays active either way), also a filter.
+/// Reads grants after `after` until `limit + 1` of them pass the `grantor_qualifies` filter or the data ends (the flag is computed per
+/// row at read time, so it cannot be applied in SQL): every page is full unless it is the last, whatever the filter.
+async fn fill(
+    state: &AdminState,
+    filter: ListFilter,
+    mut after: Option<access_grant::After>,
+    limit: i64,
+    want: Option<bool>,
+) -> Result<Vec<(GrantRow, bool)>, AdminError> {
+    let mut out: Vec<(GrantRow, bool)> = Vec::new();
+    loop {
+        let batch = access_grant::list_page(&state.pool, filter, after, limit + 1)
+            .await
+            .map_err(|e| internal("list", e))?;
+        let exhausted = (batch.len() as i64) < limit + 1;
+        after = batch.last().map(|g| (g.created_at, g.id));
+        let flags = grantor_flags(state, &batch).await?;
+        out.extend(
+            batch
+                .into_iter()
+                .zip(flags)
+                .filter(|(_, q)| want.is_none_or(|w| w == *q)),
+        );
+        if exhausted || out.len() as i64 > limit {
+            return Ok(out);
+        }
+    }
+}
+
+/// `GET /admin/access-grants?delegate=&target=&active=&grantor_qualifies=&limit=&cursor=`: newest first (keyset on `created_at`, `id`);
+/// `active=true` only grants in force now, `active=false` only the others (revoked, expired, or of a user who no longer qualifies);
+/// absent: all. Each item carries `grantor_qualifies` (O4: the creator is enabled and still holds the rights to create it; the grant
+/// stays active either way), also a filter. An unknown username in `delegate` or `target` is `404` with that field.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
-    AdminQuery(q): AdminQuery<ListQuery>,
+    StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let delegate = user_filter(&state, q.delegate.as_deref(), "delegate").await?;
-    let target = user_filter(&state, q.target.as_deref(), "target").await?;
+    let page = q.page().resolve()?;
+    let after = parse_ts_id(&page.after)?;
     let filter = ListFilter {
-        delegate,
-        target,
+        delegate: user_filter(&state, q.delegate.as_deref(), "delegate").await?,
+        target: user_filter(&state, q.target.as_deref(), "target").await?,
         active: q.active,
     };
-    let grants = access_grant::list(&state.pool, filter)
-        .await
-        .map_err(|e| internal("list", e))?;
-    let flags = grantor_flags(&state, &grants).await?;
-    let want = q.grantor_qualifies;
-    let items = grants
-        .iter()
-        .zip(flags)
-        .filter(|(_, q)| want.is_none_or(|w| w == *q))
-        .map(|(g, q)| {
-            let mut v = view(g);
-            v["grantor_qualifies"] = json!(q);
-            v
-        })
-        .collect();
-    Ok(Json(Page {
-        items,
-        next_cursor: None,
-    }))
+    let rows = fill(&state, filter, after, page.limit, q.grantor_qualifies).await?;
+    let page = Page::from_probe(rows, page.limit, |(g, _)| ts_id_key(g.created_at, g.id));
+    Ok(Json(page.map(|(g, q)| view(&g, q))))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -288,7 +332,7 @@ async fn named_user(state: &AdminState, name: &str, field: &str) -> Result<Uuid,
 async fn create_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    AdminJson(body): AdminJson<CreateRequest>,
+    StrictJson(body): StrictJson<CreateRequest>,
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
     let scopes = parse_scopes(&body.scopes)?;
     require_operator_rights(&state, principal, &scopes).await?;
@@ -312,33 +356,77 @@ async fn create_route(
         .await
         .map_err(|e| internal("create", e))?
     {
-        CreateOutcome::Created(g) => Ok((StatusCode::CREATED, Json(view(&g)))),
+        CreateOutcome::Created(g) => {
+            let flags = grantor_flags(&state, std::slice::from_ref(&*g)).await?;
+            Ok((StatusCode::CREATED, Json(view(&g, flags[0]))))
+        }
         CreateOutcome::Exists => Err(AdminError::conflict(
             "grant_exists",
             "an active grant for this delegate and target exists; revoke it first",
         )),
-        CreateOutcome::Refused(r) => Err(AdminError::bad_request(
-            r.code(),
-            format!("the grant was refused: {}", r.code()),
-        )),
+        CreateOutcome::Refused(r) => Err(refusal_error(r)),
     }
+}
+
+/// The error of a store refusal: its own code, one status per code, a message that says what to change, and the field at fault.
+pub(crate) fn refusal_error(r: Refusal) -> AdminError {
+    let (status, field, message) = match r {
+        Refusal::SameUser => (
+            StatusCode::BAD_REQUEST,
+            "target",
+            "the delegate and the target are the same user",
+        ),
+        Refusal::GrantorIsDelegate => (
+            StatusCode::BAD_REQUEST,
+            "delegate",
+            "you cannot grant yourself access to another user's data; ask another operator",
+        ),
+        Refusal::NoScopes => (
+            StatusCode::BAD_REQUEST,
+            "scopes",
+            "a grant needs at least one scope",
+        ),
+        Refusal::EmptyReason => (StatusCode::BAD_REQUEST, "reason", "a grant needs a reason"),
+        Refusal::DelegateIsIntegration => (
+            StatusCode::BAD_REQUEST,
+            "delegate",
+            "an integration user cannot be a delegate",
+        ),
+        Refusal::DelegateUnavailable => (
+            StatusCode::CONFLICT,
+            "delegate",
+            "the delegate is disabled, erased or not a person; enable the user or pick another",
+        ),
+        Refusal::TargetUnavailable => (
+            StatusCode::CONFLICT,
+            "target",
+            "the target is disabled, erased or not a person; enable the user or pick another",
+        ),
+    };
+    AdminError::new(status, r.code(), message).with_field(field)
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // DELETE /admin/access-grants/:id
 
-/// `DELETE /admin/access-grants/:id`: revokes the grant (the row stays as history). 404 for an unknown or already revoked id.
+/// `DELETE /admin/access-grants/:id`: revokes the grant (the row stays as history). `204`, also when it was already revoked (repeating a
+/// delete is `204`); `404` for an id that never existed, `400 invalid_id` for one that is not a UUID.
 async fn revoke_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
-    Path(id): Path<String>,
+    AdminPath(id): AdminPath<Uuid>,
 ) -> Result<StatusCode, AdminError> {
-    let not_found = || AdminError::not_found("no such active access grant");
-    let id: Uuid = id.parse().map_err(|_| not_found())?;
-    access_grant::revoke(&state.pool, id, principal.0)
+    let revoked = access_grant::revoke(&state.pool, id, principal.0)
         .await
-        .map_err(|e| internal("revoke", e))?
-        .ok_or_else(not_found)?;
+        .map_err(|e| internal("revoke", e))?;
+    if revoked.is_none() {
+        let exists = access_grant::get(&state.pool, id)
+            .await
+            .map_err(|e| internal("lookup", e))?;
+        if exists.is_none() {
+            return Err(AdminError::not_found("no such access grant").with_field("id"));
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 

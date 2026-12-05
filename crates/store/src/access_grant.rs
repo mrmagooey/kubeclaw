@@ -10,9 +10,6 @@ use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-/// Upper bound on the rows of [`list`] and [`list_for_target`].
-pub const LIST_LIMIT: i64 = 500;
-
 /// What a grant lets the delegate do with the target's data (D2). The stored and wire form is [`Scope::as_str`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Scope {
@@ -73,6 +70,7 @@ pub struct GrantRow {
     pub scopes: Vec<String>,
     pub granted_by: Uuid,
     pub granted_by_username: String,
+    pub granted_by_integration: bool,
     pub reason: String,
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
@@ -205,7 +203,7 @@ pub(crate) fn decider_grant_sql(
 const SELECT: &str = concat!(
     r#"SELECT g.id, g.delegate_id, d.username AS delegate_username, d.integration AS delegate_integration,
         g.target_id, t.username AS target_username, t.integration AS target_integration, g.scopes,
-        g.granted_by, b.username AS granted_by_username, g.reason, g.created_at, g.expires_at, g.revoked_at,
+        g.granted_by, b.username AS granted_by_username, b.integration AS granted_by_integration, g.reason, g.created_at, g.expires_at, g.revoked_at,
         ("#,
     active_sql!(),
     r#") AS active
@@ -359,28 +357,53 @@ pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<GrantRow>> {
         .await?)
 }
 
-/// The operator listing: newest first, at most [`LIST_LIMIT`] rows.
-pub async fn list(pool: &PgPool, filter: ListFilter) -> anyhow::Result<Vec<GrantRow>> {
+/// A keyset position in the grant lists: the last row returned, in `created_at DESC, id DESC` order.
+pub type After = (DateTime<Utc>, Uuid);
+
+/// One page of the operator listing: newest first (`created_at`, then `id`, both descending), the rows strictly after `after`, at most
+/// `limit` of them. The filters, `active` included, apply in the query, so a page is never short because of them.
+pub async fn list_page(
+    pool: &PgPool,
+    filter: ListFilter,
+    after: Option<After>,
+    limit: i64,
+) -> anyhow::Result<Vec<GrantRow>> {
     let sql = format!(
         "{SELECT} WHERE ($1::uuid IS NULL OR g.delegate_id = $1) AND ($2::uuid IS NULL OR g.target_id = $2) \
-         AND ($3::bool IS NULL OR $3 = ({ACTIVE})) ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
+         AND ($3::bool IS NULL OR $3 = ({ACTIVE})) \
+         AND ($4::timestamptz IS NULL OR (g.created_at, g.id) < ($4, $5)) \
+         ORDER BY g.created_at DESC, g.id DESC LIMIT $6"
     );
     Ok(sqlx::query_as(&sql)
         .bind(filter.delegate)
         .bind(filter.target)
         .bind(filter.active)
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1))
+        .bind(limit)
         .fetch_all(pool)
         .await?)
 }
 
-/// Every grant (active and past) in which `target_id` is the target, active ones first, then newest first, at most [`LIST_LIMIT`]: the
-/// "who can see me" view (D14). Active first (F9, docs/reviews/2026-12-06-rbac-review-triage.md) so the cap only ever drops history.
-/// Rows are not filtered by the delegate's state; each carries the `active` flag.
-pub async fn list_for_target(pool: &PgPool, target_id: Uuid) -> anyhow::Result<Vec<GrantRow>> {
+/// One page of the grants (active and past) in which `target_id` is the target, newest first like [`list_page`]: the "who can see me"
+/// view (D14). Rows are not filtered by the delegate's state; each carries the `active` flag.
+pub async fn list_for_target(
+    pool: &PgPool,
+    target_id: Uuid,
+    after: Option<After>,
+    limit: i64,
+) -> anyhow::Result<Vec<GrantRow>> {
     let sql = format!(
-        "{SELECT} WHERE g.target_id = $1 ORDER BY ({ACTIVE}) DESC, g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
+        "{SELECT} WHERE g.target_id = $1 AND ($2::timestamptz IS NULL OR (g.created_at, g.id) < ($2, $3)) \
+         ORDER BY g.created_at DESC, g.id DESC LIMIT $4"
     );
-    Ok(sqlx::query_as(&sql).bind(target_id).fetch_all(pool).await?)
+    Ok(sqlx::query_as(&sql)
+        .bind(target_id)
+        .bind(after.map(|a| a.0))
+        .bind(after.map(|a| a.1))
+        .bind(limit)
+        .fetch_all(pool)
+        .await?)
 }
 
 /// Which of `ids` are enabled, not-erased users (the operator list's `grantor_qualifies` needs the creator to be one; O4).

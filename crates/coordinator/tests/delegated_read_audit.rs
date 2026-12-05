@@ -103,7 +103,7 @@ async fn each_surface_writes_one_row_for_its_target_before_returning() {
         ("usage", "/v1/delegated/usage?user=alice".to_string()),
         ("approvals", "/v1/delegated/approvals".to_string()),
         ("approvals", format!("/v1/delegated/approvals/{approval}")),
-        ("activity", "/v1/delegated/activity".to_string()),
+        ("activity", "/v1/delegated/activity/turns".to_string()),
         ("runs", "/v1/delegated/runs".to_string()),
         ("runs", format!("/v1/delegated/runs/{run}")),
         ("audit", "/v1/delegated/audit".to_string()),
@@ -150,14 +150,14 @@ async fn reads_of_the_callers_own_data_and_refusals_write_no_row() {
     d.grant("alice").await;
     let (_, rows) = d
         .written_by(async {
-            let own = d.get("/v1/access-grants/mine").await.0;
+            let own = d.get("/v1/access-grants").await.0;
             let usage = d.get("/v1/usage").await.0;
             let unseen = d.get("/v1/delegated/usage?user=carol").await.0;
             let missing = d
                 .get(&format!("/v1/delegated/runs/{}", Uuid::new_v4()))
                 .await
                 .0;
-            let bad = d.get("/v1/delegated/approvals?state=nonsense").await.0;
+            let bad = d.get("/v1/delegated/approvals?status=nonsense").await.0;
             (own, usage, unseen, missing, bad)
         })
         .await;
@@ -210,7 +210,7 @@ async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
         "/v1/delegated/usage?user=alice".to_string(),
         "/v1/delegated/approvals".to_string(),
         format!("/v1/delegated/approvals/{approval}"),
-        "/v1/delegated/activity".to_string(),
+        "/v1/delegated/activity/turns".to_string(),
         "/v1/delegated/runs".to_string(),
         format!("/v1/delegated/runs/{run}"),
         "/v1/delegated/audit".to_string(),
@@ -232,7 +232,7 @@ async fn when_the_row_cannot_be_written_the_read_fails_and_returns_no_data() {
         assert_eq!(r.err().map(|(s, _)| s), Some(500), "{path}");
     }
     // Reads of the caller's own data are unaffected by the block.
-    assert_eq!(d.get("/v1/access-grants/mine").await.0, 200);
+    assert_eq!(d.get("/v1/access-grants").await.0, 200);
 }
 
 /// Every `GET /v1/delegated/*` handler calls `delegation::audit_read`: the registrations are read from the source of the
@@ -274,8 +274,8 @@ fn every_delegated_get_handler_audits_its_read() {
     assert_eq!(
         checked,
         [
-            "activity",
             "activity/events",
+            "activity/turns",
             "approvals",
             "approvals/:id",
             "approvals/events",

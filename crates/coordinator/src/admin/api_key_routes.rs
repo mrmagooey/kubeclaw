@@ -20,6 +20,7 @@ use super::error::AdminError;
 use super::escalation;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::access::Authed;
+use super::strict::{NoParams, StrictQuery};
 use super::{require_admin_grant, AdminJson, AdminState, Credential};
 
 const GRANT: &str = "admin:users";
@@ -377,12 +378,13 @@ pub async fn revoke_all_api_keys_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal: caller, .. }: Authed,
     Path(username): Path<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<StatusCode, AdminError> {
     let target = kubeclaw_store::rbac::user_id_kind_by_username(&state.pool, &username)
         .await
         .map_err(|_| AdminError::internal())?;
     let Some((user_id, _)) = target else {
-        return Err(AdminError::new(StatusCode::NOT_FOUND, "user_not_found", "no such user"));
+        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
     };
     if user_id != caller.0 {
         escalation_guard(&state, caller, user_id, &username, "revoke_all_api_keys").await?;

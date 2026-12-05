@@ -4,6 +4,9 @@
 //!
 //! - Login session only; every answer comes through `crate::delegation`. An id whose STORED owner is not a target the caller can see for
 //!   the scope answers the same 404 as a missing id; `?user=` unknown or not visible is `delegation::user_not_found`.
+//! - Converted to the API conventions (docs/specs/2026-12-06-v2-api-consistency.md section 3): strict query (`unknown_parameter`), the
+//!   lifecycle filter is `status` (the owner route follows in cycle D; the object's own key stays `state`, as the owner's), timestamps in
+//!   the one format, `decided_by` as the user reference `{id, username, integration}`.
 //! - The object is the operator's approval view (tool, reasons, rationale, conversation ref, turn id, agent run with its API key) built
 //!   field by field (an allow-list, `delegated_json`) without `arguments_sha256` and `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`. Foreground (registry)
 //!   and parked (stored) approvals both appear, as on the owner route. `decided_by` (the delegate that decided) is shown only to that
@@ -40,14 +43,16 @@ use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
 use super::approval_api::{
-    arguments_value, check_state, internal, merged, not_found, parse_id, pending_page, row_view,
+    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view,
     StreamPermit,
 };
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;
 use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
+use super::timefmt;
 use super::AdminState;
 use crate::delegation::{self, require_session, Delegate, ReadSurface, Subject, Target};
 use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView};
@@ -97,14 +102,20 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
         announced,
         decided_by,
     } = view;
-    let decided_by = decided_by.as_ref().filter(|d| d.id == caller.0);
-    json!({
+    // The only decider shown is the caller, who holds an active grant as a delegate and so is not an integration user (the active rule).
+    let decided_by = decided_by
+        .as_ref()
+        .filter(|d| d.id == caller.0)
+        .map(|d| delegation::user_label(d.id, &d.username, false));
+    let mut v = json!({
         "id": id, "state": state, "resolution": resolution, "tool": tool, "source": source, "reasons": reasons,
         "rewritten_by": rewritten_by, "turn_id": turn_id, "channel_instance": channel_instance,
         "conversation_ref": conversation_ref, "created_at": created_at, "expires_at": expires_at, "decided_at": decided_at,
         "rationale": rationale, "agent_run": agent_run, "parked": parked, "announced": announced, "decided_by": decided_by,
         "user": label, "can_decide": false,
-    })
+    });
+    timefmt::canonicalize(&mut v);
+    v
 }
 
 /// The call's canonical arguments of a pending approval: the registry entry's, or the parked run's stored call.
@@ -199,9 +210,27 @@ fn label_of(labels: &HashMap<Uuid, Value>, owner: Uuid) -> &Value {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListQuery {
     user: Option<String>,
-    state: Option<String>,
+    status: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
+}
+strict_page!(ListQuery);
+
+const STATUSES: [&str; 5] = ["pending", "approved", "denied", "expired", "cancelled"];
+
+/// Refuses a `status` filter that is not one of the five lifecycle values.
+fn check_status(status: Option<&str>) -> Result<(), AdminError> {
+    match status {
+        Some(s) if !STATUSES.contains(&s) => Err(AdminError::bad_request(
+            "invalid_status",
+            "status must be one of pending, approved, denied, expired, cancelled",
+        )
+        .with_field("status")),
+        _ => Ok(()),
+    }
 }
 
 /// The pending approvals of `principals`: registry entries and stored parked rows, as the owner list reads them.
@@ -224,16 +253,15 @@ async fn pending_views(
     ))
 }
 
-/// `GET /v1/delegated/approvals[?user=&state=&limit=&cursor=]`: newest first, of one visible target or of all of them.
+/// `GET /v1/delegated/approvals[?user=&status=&limit=&cursor=]`: newest first, of one visible target or of all of them.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    AdminQuery(q): AdminQuery<ListQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
     let caller = require_session(&authed)?;
-    check_state(q.state.as_deref())?;
-    let page = page.resolve()?;
+    check_status(q.status.as_deref())?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
         .await?
@@ -249,7 +277,7 @@ async fn list_route(
     }
     let who = Delegate::new(state.policy.as_ref(), caller);
     let grants = active_grants(&state, caller).await?;
-    if q.state.as_deref() == Some("pending") {
+    if q.status.as_deref() == Some("pending") {
         let views = pending_views(&state, &principals).await?;
         let page = pending_page(views, after, page.limit);
         let mut items = Vec::with_capacity(page.items.len());
@@ -273,7 +301,7 @@ async fn list_route(
     let rows = approval_request::list_page_for(
         &state.pool,
         &principals,
-        q.state.as_deref(),
+        q.status.as_deref(),
         after,
         page.limit + 1,
     )
@@ -316,6 +344,7 @@ async fn get_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     Path(id): Path<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let caller = require_session(&authed)?;
     let id = parse_id(&id)?;
@@ -417,6 +446,7 @@ async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     authed: Authed,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Response, AdminError> {
     let caller = require_session(&authed)?;
     let permit = state

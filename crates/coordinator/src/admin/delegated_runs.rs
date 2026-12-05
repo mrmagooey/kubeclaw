@@ -11,6 +11,9 @@
 //! - A direct tool call (profile `kubeclaw-tool-call`) is shown by tool NAME, status, timestamps, deadline, approvals flag and API key
 //!   only. Its arguments and its result are withheld (D6): nothing is derived from the task's `arguments` or from the result text, and
 //!   the pending approval id of a waiting call is not shown either.
+//! - One collection, deliberately: the owner has two (`/v1/agent-runs` and `/v1/tool-calls`), the delegate reads both kinds through
+//!   `/v1/delegated/runs` and tells them apart by `kind` on each item. Every item (and the single read) carries `kind`, `terminal`
+//!   (whether the run has ended), the owner's `user` reference and timestamps in the one format. Strict query; `limit`/`cursor` page.
 //! - No `wait=` long-poll, no cancel, no delete. An id of a non-visible user, an unknown id, a malformed id, a wrong scope and an
 //!   inactive grant all answer the one 404; `?user=` unknown or not visible is `delegation::user_not_found`.
 
@@ -28,10 +31,12 @@ use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
-use super::agent_run_api::{list_item as run_item, run_view};
+use super::agent_run_api::{is_terminal, list_item as run_item, run_view};
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
-use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
+use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::strict::{strict_page, NoParams, StrictPage, StrictQuery};
+use super::timefmt;
 use super::tool_call_api::list_item as call_item;
 use super::AdminState;
 use crate::delegation::{self, require_session, ReadSurface, Target};
@@ -66,24 +71,29 @@ fn item(run: &ApiRun, label: &Value) -> Value {
         ("agent_run", run_item(run))
     };
     v["kind"] = json!(kind);
+    v["terminal"] = json!(is_terminal(&run.row));
     v["user"] = label.clone();
+    timefmt::canonicalize(&mut v);
     v
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ListQuery {
     user: Option<String>,
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
+strict_page!(ListQuery);
 
 /// `GET /v1/delegated/runs[?user=&limit=&cursor=]`: newest first, agent runs and direct tool calls of the visible targets.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    AdminQuery(q): AdminQuery<ListQuery>,
-    AdminQuery(page): AdminQuery<PageQuery>,
+    StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Page<Value>>, AdminError> {
     let caller = require_session(&authed)?;
-    let page = page.resolve()?;
+    let page = q.page().resolve()?;
     let after = parse_ts_id(&page.after)?;
     let targets = delegation::resolve_user(&state.pool, caller, SCOPE, q.user.as_deref())
         .await?
@@ -120,6 +130,7 @@ async fn get_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     Path(id): Path<String>,
+    StrictQuery(_): StrictQuery<NoParams>,
 ) -> Result<Json<Value>, AdminError> {
     let caller = require_session(&authed)?;
     let id = Uuid::parse_str(&id).map_err(|_| not_found())?;
@@ -155,7 +166,9 @@ async fn full_agent_run(
         o.remove("pending_approval_id");
     }
     v["kind"] = json!("agent_run");
+    v["terminal"] = json!(is_terminal(&run.row));
     v["user"] = label.clone();
+    timefmt::canonicalize(&mut v);
     Ok(v)
 }
 

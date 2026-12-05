@@ -1,5 +1,8 @@
-//! Delegated reads of live activity (docs/specs/2026-12-05-v2-delegated-access.md D4, D6, D13): `GET /v1/delegated/activity` and the
-//! `GET /v1/delegated/activity/events` stream, scope `activity`.
+//! Delegated reads of live activity (docs/specs/2026-12-05-v2-delegated-access.md D4, D6, D13): `GET /v1/delegated/activity/turns` (the
+//! mirror of the owner's `GET /v1/activity/turns`; the delegate side has no single-turn read) and the `GET /v1/delegated/activity/events`
+//! stream, scope `activity`. Strict query; the list answers `{epoch, items, next_cursor}` with `limit` 1..500 (default 100) and a keyset
+//! `cursor` over the live-first, newest-first order (a snapshot of a live set: an entry that ends between two pages can repeat or be
+//! missed).
 //!
 //! - Login session only. The reader is a [`DelegatedReader`]: entries OWNED by a target the caller holds an `activity` grant on, always
 //!   at `Level::Status` (never detail, whatever the instance allows, and even when the caller is also an operator: here the caller acts as
@@ -19,7 +22,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use axum::extract::{RawQuery, State};
+use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
@@ -32,12 +35,12 @@ use tokio::sync::broadcast::error::RecvError;
 use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
-use super::activity_api::{
-    ensure_enabled, parse_query, start_for, Start, DEFAULT_LIMIT, MAX_LIMIT,
-};
+use super::activity_api::{ensure_enabled, start_for, Start};
 use super::delegated_api::DELEGATED;
 use super::delegated_stream::{session_check, sse_event, too_many_streams, Candidates};
 use super::error::AdminError;
+use super::pagination::Page;
+use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::AdminState;
 use crate::activity::access::{DelegatedReader, Level, Viewer};
 use crate::activity::event::{project, summary_json};
@@ -47,7 +50,7 @@ use crate::delegation::{self, require_session, ReadSurface};
 const SCOPE: Scope = Scope::Activity;
 
 pub(crate) fn routes() -> AdminRoutes {
-    AdminRoutes::new().get("/v1/delegated/activity", list_route, DELEGATED)
+    AdminRoutes::new().get("/v1/delegated/activity/turns", list_route, DELEGATED)
 }
 
 /// The event stream route, merged outside the request timeout.
@@ -100,26 +103,30 @@ fn with_user(mut v: Value, labels: &Candidates, owner: Uuid) -> Value {
 struct ListQuery {
     user: Option<String>,
     limit: Option<u32>,
+    cursor: Option<String>,
     conversation: Option<String>,
 }
+strict_page!(ListQuery);
 
-fn invalid_limit() -> AdminError {
-    AdminError::bad_request("invalid_limit", "limit must be between 1 and 100").with_field("limit")
+/// The keyset position of an entry in the list order (live first, then newest `started_at` first, then `turn_id`): strings that sort in
+/// that order.
+fn order_key(s: &crate::activity::event::TurnSummary) -> Vec<String> {
+    vec![
+        u8::from(s.ended).to_string(),
+        format!("{:020}", i64::MAX - s.started_at.timestamp_micros().max(0)),
+        s.turn_id.clone(),
+    ]
 }
 
-/// `GET /v1/delegated/activity[?user=&limit=&conversation=]`: the visible targets' entries, live first, then newest first.
+/// `GET /v1/delegated/activity/turns[?user=&conversation=&limit=&cursor=]`: the visible targets' entries, live first, then newest first.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
-    RawQuery(raw): RawQuery,
+    StrictQuery(q): StrictQuery<ListQuery>,
 ) -> Result<Json<Value>, AdminError> {
     let caller = require_session(&authed)?;
     ensure_enabled(&state)?;
-    let q: ListQuery = parse_query(raw)?;
-    let limit = q.limit.unwrap_or(DEFAULT_LIMIT);
-    if !(1..=MAX_LIMIT).contains(&limit) {
-        return Err(invalid_limit());
-    }
+    let page = q.page().resolve()?;
     let conversation = match q.conversation.as_deref() {
         None => None,
         Some(c) => Some(Uuid::parse_str(c).map_err(|_| {
@@ -131,13 +138,14 @@ async fn list_route(
     delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;
     let (reader, labels) = reader_from(caller, &targets);
     let hub = state.turns.activity();
-    let items: Vec<Value> = hub
-        .visible_summaries(&reader, conversation, None)
+    let all = hub.visible_summaries(&reader, conversation, None);
+    let page = Page::from_all(all, &page, order_key);
+    let items: Vec<Value> = page
+        .items
         .iter()
-        .take(limit as usize)
         .map(|s| with_user(summary_json(s), &labels, s.owner_id))
         .collect();
-    Ok(Json(json!({ "epoch": hub.epoch(), "items": items })))
+    Ok(Json(json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor })))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -292,13 +300,12 @@ async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
     authed: Authed,
-    RawQuery(raw): RawQuery,
+    StrictQuery(q): StrictQuery<EventsQuery>,
 ) -> Result<Response, AdminError> {
     let caller = require_session(&authed)?;
     ensure_enabled(&state)?;
     // Subscribe before reading anything, so nothing published in between is missed.
     let rx = state.turns.activity().subscribe();
-    let q: EventsQuery = parse_query(raw)?;
     let targets = targets_for(&state, caller, q.user.as_deref()).await?;
     // O6: opening the stream is one read; reloads at a keepalive or after a `reset` write nothing.
     delegation::audit_read(&state.pool, caller, ReadSurface::Activity, &targets).await?;

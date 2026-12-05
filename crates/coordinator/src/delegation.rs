@@ -73,7 +73,7 @@ impl Target {
             "user": self.label(),
             "grant_id": self.grant_id,
             "scopes": self.scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-            "expires_at": self.expires_at,
+            "expires_at": crate::admin::timefmt::value(self.expires_at),
         })
     }
 }
@@ -100,10 +100,15 @@ pub async fn visible(
     Ok(all)
 }
 
-/// Every grant in which `target` is the target, active and past, active first then newest first, each with its `active` flag:
-/// `GET /v1/access-grants/mine`.
-pub async fn watchers(pool: &PgPool, target: PrincipalId) -> anyhow::Result<Vec<GrantRow>> {
-    access_grant::list_for_target(pool, target.0).await
+/// One page (newest first, `limit` rows after the keyset position `after`) of the grants in which `target` is the target, active and
+/// past, each with its `active` flag: `GET /v1/access-grants`.
+pub async fn watchers(
+    pool: &PgPool,
+    target: PrincipalId,
+    after: Option<access_grant::After>,
+    limit: i64,
+) -> anyhow::Result<Vec<GrantRow>> {
+    access_grant::list_for_target(pool, target.0, after, limit).await
 }
 
 /// The active grant of `caller` on `owner` when it covers `scope`; `None` otherwise (no grant, expired, revoked, wrong scope,

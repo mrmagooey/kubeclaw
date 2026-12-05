@@ -30,10 +30,10 @@ use uuid::Uuid;
 use super::access::Authed;
 use super::approval_api::{
     decide_and_await, internal, not_found, not_pending, parse_decision, parse_id, row_view,
-    DecisionBody,
 };
 use super::delegated_approvals::{delegated_json, required_resources};
-use super::{AdminError, AdminJson, AdminState};
+use super::strict::{NoParams, StrictJson, StrictQuery};
+use super::{AdminError, AdminState};
 use crate::delegation::{self, Access, Delegate, Subject};
 use crate::turn::approval::{ApprovalState, ApprovalView, DelegateRef, Surface};
 
@@ -167,13 +167,22 @@ async fn authorize(
     }
 }
 
+/// The decision body, strict (an unknown field is `400 unknown_field`).
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DecisionBody {
+    decision: String,
+    arguments_sha256: String,
+}
+
 /// `POST /v1/delegated/approvals/:id/decision`: `{decision: approve|deny, arguments_sha256}` as on the owner route. `200` with the
 /// recorded approval (the delegated object), `202` when the gate has not acknowledged within the ack wait.
 pub(crate) async fn decision_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
     Path(id): Path<String>,
-    AdminJson(body): AdminJson<DecisionBody>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<DecisionBody>,
 ) -> Result<Response, AdminError> {
     let caller = delegation::require_session(&authed)?;
     let id = parse_id(&id)?;

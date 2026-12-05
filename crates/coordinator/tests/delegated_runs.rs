@@ -423,10 +423,11 @@ async fn the_list_pages_newest_first_and_the_owner_view_of_a_tool_call_keeps_its
         (status, own["arguments"]["path"].as_str()),
         (200, Some(ARGS_MARKER))
     );
+    let (status, bad) = w.get("bob", "/v1/delegated/runs?wait=5").await;
     assert_eq!(
-        w.get("bob", "/v1/delegated/runs?wait=5").await.0,
-        200,
-        "unknown query keys are ignored like on the other delegated lists"
+        (status, bad["code"].as_str(), bad["field"].as_str()),
+        (400, Some("unknown_parameter"), Some("wait")),
+        "unknown query parameters are refused, naming the parameter"
     );
 }
 

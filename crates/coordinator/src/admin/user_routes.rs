@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::error::AdminError;
 use super::escalation;
 use super::access::Authed;
+use super::strict::{NoParams, StrictJson, StrictQuery};
 use super::{AdminJson, AdminState};
 
 fn no_body(status: StatusCode) -> AdminError {
@@ -500,7 +501,8 @@ pub(crate) struct IntegrationRequest {
     integration: bool,
 }
 
-/// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): flags or unflags an integration user. A flagged
+/// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): a field update of the user, shaped as a named
+/// sub-resource, answering `200` with the user resource; strict query and body. Flags or unflags an integration user. A flagged
 /// user can never be a delegate and its existing grants as a delegate stop being active at once; who may be a target is unchanged.
 /// 404 for an unknown or erased user. F7 (docs/reviews/2026-12-06-rbac-review-triage.md): the user-target escalation guard applies
 /// (`escalation::user_reach`), clearing the flag of a user who holds in-force grants as delegate (it revives them) also needs
@@ -510,7 +512,8 @@ pub async fn set_integration_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     Path(username): Path<String>,
-    AdminJson(body): AdminJson<IntegrationRequest>,
+    StrictQuery(_): StrictQuery<NoParams>,
+    StrictJson(body): StrictJson<IntegrationRequest>,
 ) -> Result<Json<UserSummary>, AdminError> {
     let user = load_user(&state, &username).await?;
     let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;

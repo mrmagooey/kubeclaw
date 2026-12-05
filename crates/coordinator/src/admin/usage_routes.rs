@@ -374,26 +374,40 @@ pub(crate) fn report_range(
     from: Option<&str>,
     to: Option<&str>,
 ) -> Result<(NaiveDate, NaiveDate), AdminError> {
+    report_range_named(from, to, ("from", "to"))
+}
+
+/// [`report_range`] with the parameter names the route uses in its errors (`from_date`/`to_date` on the routes converted to the API
+/// conventions).
+pub(crate) fn report_range_named(
+    from: Option<&str>,
+    to: Option<&str>,
+    names: (&str, &str),
+) -> Result<(NaiveDate, NaiveDate), AdminError> {
     let today = Utc::now().date_naive();
-    let from = match from {
-        Some(s) => parse_date("from", s)?,
+    let from_day = match from {
+        Some(s) => parse_date(names.0, s)?,
         None => today.with_day(1).expect("first of the month"),
     };
-    let to = match to {
-        Some(s) => parse_date("to", s)?,
+    let to_day = match to {
+        Some(s) => parse_date(names.1, s)?,
         None => today,
     };
-    if from > to {
-        return Err(bad("invalid_range", "`from` is after `to`", "from"));
+    if from_day > to_day {
+        return Err(bad(
+            "invalid_range",
+            format!("`{}` is after `{}`", names.0, names.1),
+            names.0,
+        ));
     }
-    if (to - from).num_days() + 1 > MAX_REPORT_DAYS {
+    if (to_day - from_day).num_days() + 1 > MAX_REPORT_DAYS {
         return Err(bad(
             "range_too_long",
             format!("the date range spans more than {MAX_REPORT_DAYS} days"),
-            "to",
+            names.1,
         ));
     }
-    Ok((from, to))
+    Ok((from_day, to_day))
 }
 
 /// The wire rows of a report (costs as decimal strings).

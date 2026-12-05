@@ -1,0 +1,309 @@
+//! Strict input for the admin REST surface (docs/specs/2026-12-06-v2-api-consistency.md conventions 4 and 5): the extractors that turn
+//! every rejection into the JSON error body, and that refuse what they do not know.
+//!
+//! - [`StrictQuery`]: an unknown query parameter is `400 unknown_parameter`, a repeated one `400 duplicate_parameter`, a missing
+//!   required one `400 missing_parameter`, an unparsable one `400 invalid_<name>`; all with `field`. The target struct must carry
+//!   `#[serde(deny_unknown_fields)]`; paging parameters are plain `limit` and `cursor` fields of that struct (flatten does not combine
+//!   with `deny_unknown_fields`), handed to [`PageQuery`] by [`StrictPage::page`].
+//! - [`StrictJson`]: an unknown body field is `400 unknown_field`, a missing one `400 missing_field`, a malformed document
+//!   `400 invalid_json`, a wrong type `400 invalid_body`, a missing content type `400 invalid_content_type`; with `field` where one input
+//!   is at fault. The body struct must carry `#[serde(deny_unknown_fields)]`. Messages are fixed text and never echo a value.
+//! - [`AdminPath`]: a path parameter that does not parse (a malformed id) is `400 invalid_<name>` with `field`, as JSON.
+//!
+//! Routes of a later cycle take these three in place of `AdminQuery`, `AdminJson` and `Path`.
+
+use axum::extract::{FromRequest, FromRequestParts, Request};
+use axum::http::request::Parts;
+use axum::http::{header, HeaderMap};
+use serde::de::DeserializeOwned;
+
+use super::error::AdminError;
+use super::pagination::PageQuery;
+
+/// A name fit to echo in an error: the parameter or field name the caller sent, never a value.
+fn echoable(name: &str) -> String {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+    if ok {
+        name.to_string()
+    } else {
+        "(invalid name)".to_string()
+    }
+}
+
+/// The name in the first backtick pair of a serde message (`unknown field `x`, expected ...`).
+fn quoted(msg: &str) -> Option<&str> {
+    msg.split_once('`')?.1.split_once('`').map(|(name, _)| name)
+}
+
+/// `a.b` + `c` -> `a.b.c`; the root path (`.`) contributes nothing.
+fn join_path(path: &str, name: &str) -> String {
+    if path.is_empty() || path == "." {
+        name.to_string()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+/// Which input a serde error message is about.
+#[derive(Debug, PartialEq, Eq)]
+enum Fault {
+    Unknown(String),
+    Missing(String),
+    Duplicate(String),
+    Invalid,
+}
+
+fn classify(msg: &str) -> Fault {
+    let name = || quoted(msg).map(str::to_string).unwrap_or_default();
+    if msg.starts_with("unknown field") {
+        Fault::Unknown(name())
+    } else if msg.starts_with("missing field") {
+        Fault::Missing(name())
+    } else if msg.starts_with("duplicate field") {
+        Fault::Duplicate(name())
+    } else {
+        Fault::Invalid
+    }
+}
+
+/// The 400 for a query string that does not deserialize into the route's parameters.
+fn query_error(path: &str, msg: &str) -> AdminError {
+    match classify(msg) {
+        Fault::Unknown(n) => AdminError::bad_request(
+            "unknown_parameter",
+            format!("`{}` is not a parameter of this route", echoable(&n)),
+        )
+        .with_field(echoable(&n)),
+        Fault::Missing(n) => AdminError::bad_request(
+            "missing_parameter",
+            format!("the parameter `{}` is required", echoable(&n)),
+        )
+        .with_field(echoable(&n)),
+        Fault::Duplicate(n) => AdminError::bad_request(
+            "duplicate_parameter",
+            format!("the parameter `{}` was given more than once", echoable(&n)),
+        )
+        .with_field(echoable(&n)),
+        Fault::Invalid if path != "." && !path.is_empty() => {
+            let f = echoable(path);
+            AdminError::bad_request(format!("invalid_{f}"), format!("the parameter `{f}` has an invalid value"))
+                .with_field(f)
+        }
+        Fault::Invalid => AdminError::bad_request("invalid_query", "the query string is not valid"),
+    }
+}
+
+/// The 400 for a JSON document that is well formed but does not match the route's body.
+fn body_error(path: &str, msg: &str) -> AdminError {
+    match classify(msg) {
+        Fault::Unknown(n) => {
+            let f = echoable(&join_path(path, &n));
+            AdminError::bad_request("unknown_field", format!("`{f}` is not a field of this request"))
+                .with_field(f)
+        }
+        Fault::Missing(n) => {
+            let f = echoable(&join_path(path, &n));
+            AdminError::bad_request("missing_field", format!("the field `{f}` is required")).with_field(f)
+        }
+        Fault::Duplicate(n) => {
+            let f = echoable(&join_path(path, &n));
+            AdminError::bad_request("invalid_body", format!("the field `{f}` appears more than once")).with_field(f)
+        }
+        Fault::Invalid if path != "." && !path.is_empty() => {
+            let f = echoable(path);
+            AdminError::bad_request("invalid_body", format!("the field `{f}` has an invalid value")).with_field(f)
+        }
+        Fault::Invalid => AdminError::bad_request("invalid_body", "the request body does not match the expected shape"),
+    }
+}
+
+/// A query string parsed strictly into `T` (see the module comment).
+pub(crate) struct StrictQuery<T>(pub T);
+
+#[axum::async_trait]
+impl<S, T> FromRequestParts<S> for StrictQuery<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = AdminError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let raw = parts.uri.query().unwrap_or("");
+        let de = serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.as_bytes()));
+        serde_path_to_error::deserialize(de)
+            .map(StrictQuery)
+            .map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
+    }
+}
+
+/// The query of a route that takes no parameters: any parameter is `400 unknown_parameter`.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoParams {}
+
+/// A route's own query struct that carries `limit` and `cursor`.
+pub(crate) trait StrictPage {
+    fn page(&self) -> PageQuery;
+}
+
+/// Implements [`StrictPage`] for a query struct with `limit: Option<u32>` and `cursor: Option<String>` fields.
+macro_rules! strict_page {
+    ($t:ty) => {
+        impl $crate::admin::strict::StrictPage for $t {
+            fn page(&self) -> $crate::admin::pagination::PageQuery {
+                $crate::admin::pagination::PageQuery {
+                    limit: self.limit,
+                    cursor: self.cursor.clone(),
+                }
+            }
+        }
+    };
+}
+pub(crate) use strict_page;
+
+/// Whether the headers announce a JSON body (`application/json` or any `+json` type).
+fn is_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .map(|m| m.trim().to_ascii_lowercase())
+        .is_some_and(|m| m == "application/json" || m.ends_with("+json"))
+}
+
+/// A JSON body parsed strictly into `T` (see the module comment).
+pub(crate) struct StrictJson<T>(pub T);
+
+#[axum::async_trait]
+impl<S, T> FromRequest<S> for StrictJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = AdminError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        if !is_json(req.headers()) {
+            return Err(AdminError::bad_request(
+                "invalid_content_type",
+                "the request needs a `Content-Type: application/json` header",
+            ));
+        }
+        let bytes = axum::body::Bytes::from_request(req, state)
+            .await
+            .map_err(|_| AdminError::bad_request("invalid_body", "the request body could not be read"))?;
+        let de = &mut serde_json::Deserializer::from_slice(&bytes);
+        serde_path_to_error::deserialize(de).map(StrictJson).map_err(|e| {
+            if e.inner().is_syntax() || e.inner().is_eof() {
+                AdminError::bad_request("invalid_json", "the request body is not valid JSON")
+            } else {
+                body_error(&e.path().to_string(), &e.inner().to_string())
+            }
+        })
+    }
+}
+
+/// A path parameter parsed into `T` (a UUID, usually); a value that does not parse is `400 invalid_<name>` as JSON.
+pub(crate) struct AdminPath<T>(pub T);
+
+#[axum::async_trait]
+impl<S, T> FromRequestParts<S> for AdminPath<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned + Send,
+{
+    type Rejection = AdminError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        use axum::extract::path::ErrorKind;
+        use axum::extract::rejection::PathRejection;
+        match axum::extract::Path::<T>::from_request_parts(parts, state).await {
+            Ok(axum::extract::Path(v)) => Ok(AdminPath(v)),
+            Err(PathRejection::FailedToDeserializePathParams(e)) => {
+                let key = match e.kind() {
+                    ErrorKind::ParseErrorAtKey { key, .. } => key.clone(),
+                    _ => "id".to_string(),
+                };
+                let f = echoable(&key);
+                Err(AdminError::bad_request(format!("invalid_{f}"), format!("`{f}` is not a valid value")).with_field(f))
+            }
+            Err(_) => Err(AdminError::internal()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::Deserialize;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Q {
+        user: Option<String>,
+        limit: Option<u32>,
+        active: Option<bool>,
+    }
+
+    fn parse(raw: &str) -> Result<Q, AdminError> {
+        let de = serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.as_bytes()));
+        serde_path_to_error::deserialize(de).map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
+    }
+
+    fn shape(e: AdminError) -> (u16, String, Option<String>) {
+        (e.status.as_u16(), e.code, e.field)
+    }
+
+    #[test]
+    fn a_known_query_parses() {
+        let q = parse("user=ann&limit=5&active=true").unwrap();
+        assert_eq!((q.user.as_deref(), q.limit, q.active), (Some("ann"), Some(5), Some(true)));
+        assert!(parse("").is_ok());
+    }
+
+    #[test]
+    fn an_unknown_parameter_names_itself() {
+        let e = parse("user=ann&staus=pending").unwrap_err();
+        assert_eq!(shape(e), (400, "unknown_parameter".into(), Some("staus".into())));
+    }
+
+    #[test]
+    fn a_bad_value_is_invalid_with_the_parameter_name_and_never_echoes_it() {
+        let e = parse("limit=lots").unwrap_err();
+        assert!(!e.message.contains("lots"));
+        assert_eq!(shape(e), (400, "invalid_limit".into(), Some("limit".into())));
+        let e = parse("active=maybe").unwrap_err();
+        assert_eq!(shape(e), (400, "invalid_active".into(), Some("active".into())));
+    }
+
+    #[test]
+    fn a_repeated_parameter_is_refused() {
+        let e = parse("user=a&user=b").unwrap_err();
+        assert_eq!(shape(e), (400, "duplicate_parameter".into(), Some("user".into())));
+    }
+
+    #[test]
+    fn body_faults_are_told_apart() {
+        let e = body_error(".", "unknown field `aprovals`, expected one of `name`, `approvals`");
+        assert_eq!(shape(e), (400, "unknown_field".into(), Some("aprovals".into())));
+        let e = body_error("scope", "unknown field `x`, expected `a`");
+        assert_eq!(shape(e).2.as_deref(), Some("scope.x"));
+        let e = body_error(".", "missing field `reason`");
+        assert_eq!(shape(e), (400, "missing_field".into(), Some("reason".into())));
+        let e = body_error("scopes[0]", "invalid type: integer `3`, expected a string");
+        assert_eq!(shape(e), (400, "invalid_body".into(), Some("scopes[0]".into())));
+    }
+
+    #[test]
+    fn only_json_content_types_pass() {
+        let mut h = HeaderMap::new();
+        assert!(!is_json(&h));
+        h.insert(header::CONTENT_TYPE, "application/json; charset=utf-8".parse().unwrap());
+        assert!(is_json(&h));
+        h.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
+        assert!(!is_json(&h));
+    }
+}

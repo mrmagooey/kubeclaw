@@ -70,7 +70,7 @@ async fn a_delegate_sees_the_targets_entries_at_status_only_with_the_label() {
     let t = open_entry(&d.aw, "t1", d.aw.w.alice, Uuid::new_v4(), true, false);
     tool_pair(&t, "c1", json!({"x": ARGS_MARKER}));
 
-    let (status, v) = d.get(&d.aw.bob_token, "/v1/delegated/activity").await;
+    let (status, v) = d.get(&d.aw.bob_token, "/v1/delegated/activity/turns").await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["epoch"], d.aw.hub.epoch());
     let got = items(&v);
@@ -86,11 +86,11 @@ async fn a_delegate_sees_the_targets_entries_at_status_only_with_the_label() {
     assert_eq!(items(&own)[0]["level"], "detail");
     // `?user=` narrows.
     let (_, one) = d
-        .get(&d.aw.bob_token, "/v1/delegated/activity?user=alice")
+        .get(&d.aw.bob_token, "/v1/delegated/activity/turns?user=alice")
         .await;
     assert_eq!(items(&one).len(), 1);
     let (status, bad) = d
-        .get(&d.aw.bob_token, "/v1/delegated/activity?user=carol")
+        .get(&d.aw.bob_token, "/v1/delegated/activity/turns?user=carol")
         .await;
     assert_eq!(
         (status, bad["code"].as_str(), bad["field"].as_str()),
@@ -107,11 +107,11 @@ async fn an_operator_who_is_also_a_delegate_still_reads_at_status() {
     let _t = open_entry(&d.aw, "t1", d.aw.w.alice, Uuid::new_v4(), true, false);
     let (_, op) = d.get(&d.aw.admin_token, "/v1/activity/turns").await;
     assert_eq!(items(&op)[0]["level"], "detail", "as an operator");
-    let (_, dg) = d.get(&d.aw.admin_token, "/v1/delegated/activity").await;
+    let (_, dg) = d.get(&d.aw.admin_token, "/v1/delegated/activity/turns").await;
     assert_eq!(items(&dg)[0]["level"], "status", "as a delegate");
     // Without the grant the operator right does not leak into the delegated route.
     let (_, none) = d
-        .get(&d.aw.admin_token.clone(), "/v1/delegated/activity?user=bob")
+        .get(&d.aw.admin_token.clone(), "/v1/delegated/activity/turns?user=bob")
         .await;
     assert_eq!(none["code"], "not_found");
 }
@@ -128,9 +128,9 @@ async fn without_an_active_covering_grant_nothing_is_visible() {
         ("other target", &d.carol),
         ("no grant", &d.dave),
     ] {
-        let (status, v) = d.get(token, "/v1/delegated/activity").await;
+        let (status, v) = d.get(token, "/v1/delegated/activity/turns").await;
         assert_eq!((status, items(&v).len()), (200, 0), "{who}");
-        let (status, v) = d.get(token, "/v1/delegated/activity?user=alice").await;
+        let (status, v) = d.get(token, "/v1/delegated/activity/turns?user=alice").await;
         assert_eq!(
             (status, v["code"].as_str()),
             (404, Some("not_found")),
@@ -140,7 +140,7 @@ async fn without_an_active_covering_grant_nothing_is_visible() {
     // The twin: the covering scope shows the entry.
     d.grant("dave", "alice", &[Scope::Activity]).await;
     assert_eq!(
-        items(&d.get(&d.dave, "/v1/delegated/activity").await.1).len(),
+        items(&d.get(&d.dave, "/v1/delegated/activity/turns").await.1).len(),
         1
     );
 }
@@ -152,7 +152,7 @@ async fn expired_revoked_and_integration_delegates_see_nothing() {
     let seen = |d: &D| {
         let token = d.aw.bob_token.clone();
         let addr = d.aw.w.addr;
-        async move { dh::get(addr, &token, "/v1/delegated/activity").await }
+        async move { dh::get(addr, &token, "/v1/delegated/activity/turns").await }
     };
     let g = d.grant("bob", "alice", &[Scope::Activity]).await;
     assert_eq!(items(&seen(&d).await.1).len(), 1);
@@ -179,7 +179,7 @@ async fn an_api_key_is_session_required_and_a_disabled_hub_is_404() {
     let d = world().await;
     d.grant("bob", "alice", &[Scope::Activity]).await;
     let key = dh::api_key(d.aw.w.addr, &d.aw.bob_token, "bob").await;
-    let (status, v) = d.get(&key, "/v1/delegated/activity").await;
+    let (status, v) = d.get(&key, "/v1/delegated/activity/turns").await;
     assert_eq!(
         (status, v["code"].as_str()),
         (403, Some("session_required"))
@@ -193,7 +193,7 @@ async fn an_api_key_is_session_required_and_a_disabled_hub_is_404() {
         (403, Some("session_required"))
     );
     assert_eq!(
-        d.get(&d.aw.bob_token, "/v1/delegated/activity").await.0,
+        d.get(&d.aw.bob_token, "/v1/delegated/activity/turns").await.0,
         200
     );
 
@@ -205,7 +205,7 @@ async fn an_api_key_is_session_required_and_a_disabled_hub_is_404() {
     );
     let off = common::activity_world::world_with(Some(hub), vec![], |s| s).await;
     dh::grant(&off.w.pool, "bob", "alice", &[Scope::Activity], "root").await;
-    let (status, v) = dh::get(off.w.addr, &off.bob_token, "/v1/delegated/activity").await;
+    let (status, v) = dh::get(off.w.addr, &off.bob_token, "/v1/delegated/activity/turns").await;
     assert_eq!(
         (status, v["code"].as_str()),
         (404, Some("activity_disabled"))
@@ -218,7 +218,7 @@ async fn a_delegates_own_entries_are_not_a_delegated_view() {
     d.grant("bob", "alice", &[Scope::Activity]).await;
     let _mine = open_entry(&d.aw, "bobs", d.aw.bob, Uuid::new_v4(), true, false);
     let _hers = open_entry(&d.aw, "alices", d.aw.w.alice, Uuid::new_v4(), true, false);
-    let (_, v) = d.get(&d.aw.bob_token, "/v1/delegated/activity").await;
+    let (_, v) = d.get(&d.aw.bob_token, "/v1/delegated/activity/turns").await;
     assert_eq!(
         items(&v)
             .iter()

@@ -95,7 +95,7 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
     d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
     let (run, id, sha) = start(&d.w, "c1").await;
 
-    let (status, list) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    let (status, list) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
     assert_eq!(status, 200, "{list}");
     let got = items(&list);
     assert_eq!(got.len(), 1);
@@ -126,7 +126,7 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
 
     // `?user=` narrows; the all-targets list is the same.
     let (_, named) = d
-        .get(&d.bob, "/v1/delegated/approvals?user=alice&state=pending")
+        .get(&d.bob, "/v1/delegated/approvals?user=alice&status=pending")
         .await;
     assert_eq!(items(&named).len(), 1);
     let (_, all) = d.get(&d.bob, "/v1/delegated/approvals").await;
@@ -135,11 +135,11 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
     // The owner decides; the delegate then sees it resolved in the stored list, still without arguments.
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
     finish(&d.w, run).await;
-    let (_, resolved) = d.get(&d.bob, "/v1/delegated/approvals?state=denied").await;
+    let (_, resolved) = d.get(&d.bob, "/v1/delegated/approvals?status=denied").await;
     assert_eq!(items(&resolved).len(), 1);
     assert_eq!(items(&resolved)[0]["user"]["username"], "alice");
     assert_no_arguments(&resolved, &sha);
-    let (_, gone) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    let (_, gone) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
     assert!(items(&gone).is_empty());
 }
 
@@ -193,7 +193,7 @@ async fn without_an_active_covering_grant_everything_is_the_missing_id_404() {
         );
         let (status, list) = d.get(token, "/v1/delegated/approvals").await;
         assert_eq!((status, items(&list).len()), (200, 0), "{who}");
-        let (_, pending) = d.get(token, "/v1/delegated/approvals?state=pending").await;
+        let (_, pending) = d.get(token, "/v1/delegated/approvals?status=pending").await;
         assert!(items(&pending).is_empty(), "{who}");
         let (status, body) = d.get(token, "/v1/delegated/approvals?user=alice").await;
         assert_eq!(
@@ -240,7 +240,7 @@ async fn an_expired_a_revoked_and_an_integration_delegates_grant_read_nothing() 
     dh::expire(&d.w.pool, g).await;
     assert_eq!(d.get(&d.bob, &path).await, missing, "expired");
     assert!(items(
-        &d.get(&d.bob, "/v1/delegated/approvals?state=pending")
+        &d.get(&d.bob, "/v1/delegated/approvals?status=pending")
             .await
             .1
     )
@@ -345,8 +345,17 @@ async fn the_state_filter_and_the_paging_follow_the_owner_route() {
             .await
             .unwrap();
     }
-    let (status, bad) = d.get(&d.bob, "/v1/delegated/approvals?state=bogus").await;
-    assert_eq!((status, bad["code"].as_str()), (400, Some("invalid_state")));
+    let (status, bad) = d.get(&d.bob, "/v1/delegated/approvals?status=bogus").await;
+    assert_eq!(
+        (status, bad["code"].as_str(), bad["field"].as_str()),
+        (400, Some("invalid_status"), Some("status"))
+    );
+    // The owner's name for the filter is not accepted here: strict input, with the parameter named.
+    let (status, bad) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    assert_eq!(
+        (status, bad["code"].as_str(), bad["field"].as_str()),
+        (400, Some("unknown_parameter"), Some("state"))
+    );
     let (_, first) = d.get(&d.bob, "/v1/delegated/approvals?limit=2").await;
     assert_eq!(items(&first).len(), 2);
     let cursor = first["next_cursor"].as_str().unwrap();
@@ -375,7 +384,7 @@ async fn a_parked_stored_approval_is_listed_and_read_like_a_live_one_without_its
     };
     let expected = (json!(run), json!(dh::PARKED_KEY_NAME));
 
-    let (_, pending) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    let (_, pending) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
     assert_eq!(items(&pending).len(), 1, "{pending}");
     let item = &items(&pending)[0];
     assert_eq!(

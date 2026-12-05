@@ -1,5 +1,5 @@
 //! Delegated access, cycle 1 (docs/specs/2026-12-05-v2-delegated-access.md): the operator routes `/admin/access-grants` and
-//! `PUT /admin/users/:username/integration`, `GET /v1/access-grants/mine`, `GET /v1/delegated/users`, and the own and delegated usage
+//! `PUT /admin/users/:username/integration`, `GET /v1/access-grants`, `GET /v1/delegated/users`, and the own and delegated usage
 //! reads, against a real admin listener on Postgres. Every refusal test has an accepted twin that differs only in the property tested.
 
 mod common;
@@ -289,7 +289,7 @@ async fn refusals_each_have_a_stable_code_and_write_nothing() {
                 v
             },
             400,
-            "bad_request",
+            "unknown_field",
         ),
     ];
     for (label, body, status, want) in cases {
@@ -297,9 +297,7 @@ async fn refusals_each_have_a_stable_code_and_write_nothing() {
             .call(Method::POST, "/admin/access-grants", &w.root, Some(body))
             .await;
         assert_eq!(s, status, "{label}: {v}");
-        if want != "bad_request" {
-            assert_eq!(code(&v), want, "{label}: {v}");
-        }
+        assert_eq!(code(&v), want, "{label}: {v}");
     }
     let n: i64 = sqlx::query_scalar("SELECT count(*) FROM access_grant")
         .fetch_one(&w.pool)
@@ -519,7 +517,7 @@ async fn list_filters_by_delegate_target_and_active() {
 }
 
 #[tokio::test]
-async fn revoke_answers_204_once_then_404_and_audits_the_revoke() {
+async fn revoke_answers_204_every_time_for_a_known_grant_and_audits_the_revoke_once() {
     let w = world(None).await;
     let id = w.grant("alice", "bob", &["usage_read"]).await["id"]
         .as_str()
@@ -534,18 +532,25 @@ async fn revoke_answers_204_once_then_404_and_audits_the_revoke() {
         "{}",
         rows[1]
     );
-    for p in [
-        path.as_str(),
-        "/admin/access-grants/00000000-0000-0000-0000-000000000000",
-        "/admin/access-grants/not-a-uuid",
-    ] {
-        let (s, v) = w.call(Method::DELETE, p, &w.root, None).await;
-        assert_eq!((s, code(&v)), (404, "not_found"), "{p}");
-    }
+    // Repeating a delete is 204 and writes no second detail row; only an id that never existed is 404.
+    assert_eq!(w.call(Method::DELETE, &path, &w.root, None).await.0, 204);
+    let (s, v) = w
+        .call(
+            Method::DELETE,
+            "/admin/access-grants/00000000-0000-0000-0000-000000000000",
+            &w.root,
+            None,
+        )
+        .await;
+    assert_eq!((s, code(&v), v["field"].as_str()), (404, "not_found", Some("id")));
+    let (s, v) = w
+        .call(Method::DELETE, "/admin/access-grants/not-a-uuid", &w.root, None)
+        .await;
+    assert_eq!((s, code(&v), v["field"].as_str()), (400, "invalid_id", Some("id")));
     assert_eq!(
         w.detail_rows("root").await.len(),
         2,
-        "a refused revoke writes no detail row"
+        "a repeated or refused revoke writes no detail row"
     );
     // After the revoke the pair can be granted again.
     w.grant("alice", "bob", &["activity"]).await;
@@ -572,7 +577,7 @@ async fn mine_lists_active_and_past_grants_with_the_delegate_and_never_the_grant
         .unwrap()
         .to_string();
     let bob = w.login("bob").await;
-    let (s, v) = w.get("/v1/access-grants/mine", &bob).await;
+    let (s, v) = w.get("/v1/access-grants", &bob).await;
     assert_eq!(s, 200, "{v}");
     let items = v["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
@@ -587,25 +592,28 @@ async fn mine_lists_active_and_past_grants_with_the_delegate_and_never_the_grant
     assert_eq!(by(&second)["delegate"]["integration"], false);
     assert_eq!(by(&second)["scopes"], json!(["activity", "usage_read"]));
     assert_eq!(by(&first)["active"], false);
-    assert!(by(&first)["revoked_at"].is_string() && by(&first)["granted_at"].is_string());
+    assert!(by(&first)["revoked_at"].is_string() && by(&first)["created_at"].is_string());
+    // The target's view is the operator's grant object minus `target`, `granted_by` and `grantor_qualifies`: keys are omitted, never renamed.
     for i in items {
-        assert!(
-            i.get("granted_by").is_none() && i["delegate"].get("id").is_none(),
-            "{i}"
+        let mut keys: Vec<&str> = i.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["active", "created_at", "delegate", "expires_at", "id", "reason", "revoked_at", "scopes"]
         );
-        assert!(i["reason"].is_string() && i.get("expires_at").is_some());
+        assert!(i["delegate"]["id"].is_string() && i["delegate"]["integration"].is_boolean());
     }
     // The delegate is not the target: carol sees nothing of this kind about alice's view.
     assert_eq!(
-        w.get("/v1/access-grants/mine", &w.login("carol").await)
+        w.get("/v1/access-grants", &w.login("carol").await)
             .await
             .1["items"],
         json!([])
     );
     // An API key of the target may read it (D14).
     let key = w.api_key(&bob, "bob", json!({})).await;
-    assert_eq!(w.get("/v1/access-grants/mine", &key).await.0, 200);
-    assert_eq!(w.get("/v1/access-grants/mine", "").await.0, 401);
+    assert_eq!(w.get("/v1/access-grants", &key).await.0, 200);
+    assert_eq!(w.get("/v1/access-grants", "").await.0, 401);
 }
 
 #[tokio::test]
@@ -623,7 +631,7 @@ async fn mine_marks_an_expired_grant_inactive() {
     .await
     .unwrap();
     let v = w
-        .get("/v1/access-grants/mine", &w.login("bob").await)
+        .get("/v1/access-grants", &w.login("bob").await)
         .await
         .1;
     assert_eq!(
@@ -771,15 +779,15 @@ async fn own_usage_is_the_callers_rollup_by_model_and_day_for_a_session_or_a_key
     let key = w.api_key(&bob, "bob", json!({})).await;
     assert_eq!(w.get("/v1/usage", &key).await.1["by_day"][0]["calls"], 3);
     // The range: a window that excludes today is empty; a bad one is a 400.
-    let (s, v) = w.get("/v1/usage?from=2020-01-01&to=2020-01-31", &bob).await;
+    let (s, v) = w.get("/v1/usage?from_date=2020-01-01&to_date=2020-01-31", &bob).await;
     assert_eq!(
-        (s, v["by_model"].clone(), v["from"].clone()),
+        (s, v["by_model"].clone(), v["from_date"].clone()),
         (200, json!([]), json!("2020-01-01"))
     );
     for q in [
-        "from=garbage",
-        "from=2026-02-01&to=2026-01-01",
-        "from=2020-01-01&to=2022-01-01",
+        "from_date=garbage",
+        "from_date=2026-02-01&to_date=2026-01-01",
+        "from_date=2020-01-01&to_date=2022-01-01",
         "user=alice",
         "days=3",
     ] {
@@ -813,7 +821,7 @@ async fn delegated_usage_needs_a_usage_read_grant_on_that_user_and_labels_the_us
     assert_eq!(v["by_day"][0]["calls"], 1);
     assert_eq!(
         w.get(
-            "/v1/delegated/usage?user=bob&from=2020-01-01&to=2020-01-02",
+            "/v1/delegated/usage?user=bob&from_date=2020-01-01&to_date=2020-01-02",
             &alice
         )
         .await
@@ -821,14 +829,14 @@ async fn delegated_usage_needs_a_usage_read_grant_on_that_user_and_labels_the_us
         json!([])
     );
     assert_eq!(
-        w.get("/v1/delegated/usage?user=bob&from=nope", &alice)
+        w.get("/v1/delegated/usage?user=bob&from_date=nope", &alice)
             .await
             .0,
         400
     );
     assert_eq!(
         w.get("/v1/delegated/usage", &alice).await.1["code"],
-        "user_required"
+        "missing_parameter"
     );
     // approvals_decide alone does not cover usage; usage_read does not cover another target.
     assert_eq!(w.get("/v1/delegated/usage?user=carol", &alice).await.0, 404);
@@ -926,7 +934,7 @@ async fn delegated_usage_stops_when_the_grant_is_revoked_expired_or_its_delegate
         .unwrap();
     assert_eq!(read().await.0, 401);
     assert_eq!(
-        w.get("/v1/access-grants/mine", &w.login("bob").await)
+        w.get("/v1/access-grants", &w.login("bob").await)
             .await
             .1["items"][0]["active"],
         false
@@ -1088,7 +1096,7 @@ async fn mine_shows_a_grant_inactive_once_its_delegate_is_flagged_integration() 
     let bob = w.login("bob").await;
     let active = |v: &Value| v["items"][0]["active"].clone();
     assert_eq!(
-        active(&w.get("/v1/access-grants/mine", &bob).await.1),
+        active(&w.get("/v1/access-grants", &bob).await.1),
         json!(true)
     );
     let (s, _) = w
@@ -1100,7 +1108,7 @@ async fn mine_shows_a_grant_inactive_once_its_delegate_is_flagged_integration() 
         )
         .await;
     assert_eq!(s, 200);
-    let (_, v) = w.get("/v1/access-grants/mine", &bob).await;
+    let (_, v) = w.get("/v1/access-grants", &bob).await;
     assert_eq!(
         (active(&v), v["items"].as_array().unwrap().len()),
         (json!(false), 1)
@@ -1141,7 +1149,7 @@ async fn a_tool_scoped_api_key_is_refused_on_the_delegated_and_mine_routes() {
     let scoped = w
         .api_key(&alice, "alice", json!({"tools": ["plain"]}))
         .await;
-    for path in ["/v1/delegated/users", "/v1/access-grants/mine"] {
+    for path in ["/v1/delegated/users", "/v1/access-grants"] {
         let (s, v) = w.get(path, &scoped).await;
         assert_eq!((s, code(&v)), (403, "key_scope"), "{path}: {v}");
         // Twin: the session of the same user passes.
