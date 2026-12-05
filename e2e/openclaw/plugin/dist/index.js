@@ -9,7 +9,9 @@
 //
 // Environment (read at call time, never logged):
 //   KUBECLAW_URL       base URL of the coordinator's admin listener, e.g. http://127.0.0.1:9002
-//   KUBECLAW_API_KEY   a `kcak_...` key of a user granted `api:agent_runs` and the profile
+//   KUBECLAW_API_KEY   a `kcak_...` key of a user granted `api:agent_runs` and the profile, or
+//   KUBECLAW_API_KEY_FILE   a file holding that key (a mounted Secret; preferred in a pod: nothing in the environment)
+import { readFileSync } from "node:fs";
 import { defineToolPlugin } from "openclaw/plugin-sdk/tool-plugin";
 import { Type } from "typebox";
 
@@ -17,8 +19,9 @@ const TERMINAL = new Set(["completed", "max_iterations", "context_exhausted", "t
 
 function backend() {
   const url = process.env.KUBECLAW_URL;
-  const key = process.env.KUBECLAW_API_KEY;
-  if (!url || !key) throw new Error("KUBECLAW_URL and KUBECLAW_API_KEY must be set for the kubeclaw-runs plugin");
+  const file = process.env.KUBECLAW_API_KEY_FILE;
+  const key = process.env.KUBECLAW_API_KEY || (file ? readFileSync(file, "utf8").trim() : "");
+  if (!url || !key) throw new Error("KUBECLAW_URL and KUBECLAW_API_KEY (or KUBECLAW_API_KEY_FILE) must be set for the kubeclaw-runs plugin");
   return { url: url.replace(/\/+$/, ""), key };
 }
 

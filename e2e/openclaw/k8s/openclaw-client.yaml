@@ -1,0 +1,170 @@
+# OpenClaw confined to KubeClaw (README.md, "Confined pod"). Applied by e2e/tests/openclaw_client.rs, which replaces
+# __NAMESPACE__, __COORDINATOR_IP__ and __BROKER_IP__ (the Services' ClusterIPs: neither pod has DNS) and creates the Secrets
+# `openclaw-client` (`api-key`: OpenClaw's KubeClaw API key) and `openclaw-model` (`model-token`: a broker capability token
+# for the catalog entry `chat`).
+#
+# Two pods, because a NetworkPolicy is per pod and the broker serves its uncredentialed (passthrough) catalog entries to any
+# pod that can reach it, with no token: a pod that may reach the broker for its model may reach those upstreams too.
+#
+#   openclaw-client   OpenClaw. May reach: the coordinator's API listener (9002), i.e. the agent-run API, and the model pod.
+#                     Nothing else: no broker, no DNS, no Kubernetes API, no other pod, nothing outside the cluster; nothing
+#                     may connect to it.
+#   openclaw-model    OpenClaw's model endpoint (model-shim.mjs). May reach: the broker (8443), where its token names the
+#                     catalog entry of the model. Reachable only from openclaw-client.
+#
+# This is enforced by the CNI, not by OpenClaw's own configuration.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openclaw-client
+  namespace: __NAMESPACE__
+spec:
+  podSelector:
+    matchLabels:
+      app: openclaw-client
+  policyTypes: ["Ingress", "Egress"]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: coordinator
+      ports:
+        - { port: 9002, protocol: TCP }
+    - to:
+        - podSelector:
+            matchLabels:
+              app: openclaw-model
+      ports:
+        - { port: 18080, protocol: TCP }
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: openclaw-model
+  namespace: __NAMESPACE__
+spec:
+  podSelector:
+    matchLabels:
+      app: openclaw-model
+  policyTypes: ["Ingress", "Egress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: openclaw-client
+      ports:
+        - { port: 18080, protocol: TCP }
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app: broker
+      ports:
+        - { port: 8443, protocol: TCP }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: openclaw-model
+  namespace: __NAMESPACE__
+spec:
+  selector:
+    app: openclaw-model
+  ports:
+    - { port: 18080, targetPort: 18080, protocol: TCP }
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: openclaw-model
+  namespace: __NAMESPACE__
+  labels:
+    app: openclaw-model
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 2
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: model
+      image: kubeclaw-e2e-openclaw:e2e
+      imagePullPolicy: Never
+      command: ["node", "/opt/openclaw/model-shim.mjs", "18080", "http://__BROKER_IP__:8443/chat"]
+      env:
+        - { name: MODEL_SHIM_BIND, value: "0.0.0.0" }
+        - { name: MODEL_SHIM_TOKEN_FILE, value: /var/run/model/model-token }
+      ports:
+        - { containerPort: 18080 }
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: ["ALL"] }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { memory: 256Mi }
+      volumeMounts:
+        - { name: model-token, mountPath: /var/run/model, readOnly: true }
+  volumes:
+    - name: model-token
+      secret:
+        secretName: openclaw-model
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: openclaw-client
+  namespace: __NAMESPACE__
+  labels:
+    app: openclaw-client
+    # The coordinator's ingress policy admits its API listener (9002) only from pods carrying this label.
+    kubeclaw.io/admin-client: "true"
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 2
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    runAsGroup: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    # OpenClaw. It idles; the test runs each turn with `kubectl exec ... openclaw agent exec`.
+    - name: openclaw
+      image: kubeclaw-e2e-openclaw:e2e
+      imagePullPolicy: Never
+      command: ["sleep", "infinity"]
+      env:
+        - { name: HOME, value: /home/openclaw }
+        - { name: OPENCLAW_CONFIG_PATH, value: /home/openclaw/openclaw.json }
+        - { name: NO_COLOR, value: "1" }
+        - { name: KUBECLAW_URL, value: "http://__COORDINATOR_IP__:9002" }
+        - { name: KUBECLAW_API_KEY_FILE, value: /var/run/kubeclaw/api-key }
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: { drop: ["ALL"] }
+      resources:
+        requests: { cpu: 100m, memory: 512Mi }
+        limits: { memory: 2Gi }
+      volumeMounts:
+        # /home/openclaw itself is created by the test, owned by the user with mode 0700: OpenClaw refuses a HOME that others
+        # can write, and cannot chmod a mount point it does not own.
+        - { name: home, mountPath: /home }
+        - { name: tmp, mountPath: /tmp }
+        - { name: api-key, mountPath: /var/run/kubeclaw, readOnly: true }
+  volumes:
+    - name: home
+      emptyDir: {}
+    - name: tmp
+      emptyDir: {}
+    - name: api-key
+      secret:
+        secretName: openclaw-client
