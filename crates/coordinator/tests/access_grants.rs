@@ -1326,3 +1326,88 @@ async fn the_integration_flag_is_escalation_guarded_and_reviving_grants_needs_ad
         assert_eq!(s, 200, "{v}");
     }
 }
+
+// ------------------------------------------------------------------------------------------------ O4: standing
+
+#[tokio::test]
+async fn a_grant_is_inactive_while_its_target_is_disabled_and_returns_when_it_is_enabled() {
+    let w = world(None).await;
+    w.spend("bob", "m1", 1).await;
+    w.grant("alice", "bob", &["usage_read", "approvals_read"])
+        .await;
+    let alice = w.login("alice").await;
+    let seen = || async {
+        (
+            w.get("/v1/delegated/usage?user=bob", &alice).await.0,
+            w.get("/v1/delegated/approvals?user=bob", &alice).await.0,
+            w.get("/v1/delegated/users", &alice).await.1["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+        )
+    };
+    assert_eq!(seen().await, (200, 200, 1));
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE username = 'bob'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(seen().await, (404, 404, 0), "a disabled target is not visible");
+    let listed = w.get("/admin/access-grants?active=false", &w.root).await.1;
+    assert_eq!(listed["items"].as_array().unwrap().len(), 1, "{listed}");
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE username = 'bob'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(seen().await, (200, 200, 1), "enabling restores the grant");
+}
+
+#[tokio::test]
+async fn grantor_qualifies_follows_the_creators_current_rights_and_filters_but_never_deactivates() {
+    let w = world(None).await;
+    let op = w.operator("op", &[("read", "admin:usage")]).await;
+    assert_eq!(w.grant_as(&op, "alice", "bob", &["usage_read"]).await.0, 201);
+    w.grant("carol", "bob", &["usage_read"]).await; // created by the superuser
+    w.spend("bob", "m1", 1).await;
+    let flags = || async {
+        let v = w.get("/admin/access-grants", &w.root).await.1;
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| {
+                (
+                    i["delegate"]["username"].as_str().unwrap().to_string(),
+                    i["grantor_qualifies"].as_bool().unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let both = |a, c| [("alice".to_string(), a), ("carol".to_string(), c)].into();
+    assert_eq!(flags().await, both(true, true));
+    // The operator loses the usage right: the flag drops, the grant keeps working.
+    let op_id = w.uid("op").await.to_string();
+    sqlx::query("DELETE FROM role_binding WHERE subject_id = $1")
+        .bind(&op_id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(flags().await, both(false, true));
+    let alice = w.login("alice").await;
+    assert_eq!(w.get("/v1/delegated/usage?user=bob", &alice).await.0, 200);
+    let only = |q: &'static str| {
+        let w = &w;
+        async move {
+            let v = w.get(&format!("/admin/access-grants{q}"), &w.root).await;
+            assert_eq!(v.0, 200, "{q}: {}", v.1);
+            v.1["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i["delegate"]["username"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(only("?grantor_qualifies=false").await, ["alice"]);
+    assert_eq!(only("?grantor_qualifies=true").await, ["carol"]);
+    assert_eq!(only("?grantor_qualifies=false&active=true").await, ["alice"]);
+}

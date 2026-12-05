@@ -390,6 +390,24 @@ async fn the_active_rule_has_one_answer_for_each_inactive_cause() {
         .unwrap();
     assert_eq!(visible_to(&w, w.alice).await, vec!["bob"]);
 
+    // Target disabled (O4), then re-enabled: the grant stands again.
+    sqlx::query(r#"UPDATE "user" SET status = 'disabled' WHERE id = $1"#)
+        .bind(w.bob)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(visible_to(&w, w.alice).await.is_empty());
+    assert!(ag::active_grant(&w.pool, w.alice, w.bob)
+        .await
+        .unwrap()
+        .is_none());
+    sqlx::query(r#"UPDATE "user" SET status = 'active' WHERE id = $1"#)
+        .bind(w.bob)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(visible_to(&w, w.alice).await, vec!["bob"]);
+
     // Target erased.
     sqlx::query(r#"UPDATE "user" SET erased_at = now() WHERE id = $1"#)
         .bind(w.bob)

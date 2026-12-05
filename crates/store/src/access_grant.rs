@@ -2,7 +2,7 @@
 //! delegate user see, and for `approvals_decide` decide, a named target user's data. This module is the only code that reads the table.
 //!
 //! Every "what may this delegate see" question goes through [`active_for_delegate`] or [`active_grant`]; both build on one SQL
-//! fragment ([`ACTIVE`]), the only place the "active" rule is written. A grant is active when it is not revoked, not expired, the
+//! fragment ([`ACTIVE`]), the only place the "active" rule is written. A grant is active when it is not revoked, not expired, its target is enabled, the
 //! delegate is enabled, not erased and not an integration user, and the target is not erased. A grant never changes state by itself
 //! beyond that: expiry is a comparison with `now()` at read time, so there is no sweep.
 
@@ -164,12 +164,12 @@ pub struct ListFilter {
 }
 
 /// The one definition of "active" (aliases: `g` grant, `d` delegate user, `t` target user), as a macro so `concat!` can build the
-/// select list and the filters from the same text. Both sides must be human users other than the anonymous principal (F8,
+/// select list and the filters from the same text. A disabled target makes the grant inactive until it is enabled again (O4). Both sides must be human users other than the anonymous principal (F8,
 /// docs/reviews/2026-12-06-rbac-review-triage.md; the literal is [`crate::ANONYMOUS_PRINCIPAL`], pinned by a unit test).
 macro_rules! active_sql {
     () => {
         "g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
-         AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.erased_at IS NULL \
+         AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.status = 'active' AND t.erased_at IS NULL \
          AND d.kind = 'human' AND t.kind = 'human' \
          AND d.id <> '00000000-0000-0000-0000-000000000001' AND t.id <> '00000000-0000-0000-0000-000000000001'"
     };
@@ -381,6 +381,15 @@ pub async fn list_for_target(pool: &PgPool, target_id: Uuid) -> anyhow::Result<V
         "{SELECT} WHERE g.target_id = $1 ORDER BY ({ACTIVE}) DESC, g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
     );
     Ok(sqlx::query_as(&sql).bind(target_id).fetch_all(pool).await?)
+}
+
+/// Which of `ids` are enabled, not-erased users (the operator list's `grantor_qualifies` needs the creator to be one; O4).
+pub async fn enabled_users(pool: &PgPool, ids: &[Uuid]) -> anyhow::Result<std::collections::HashSet<Uuid>> {
+    let rows: Vec<Uuid> = sqlx::query_scalar(r#"SELECT id FROM "user" WHERE id = ANY($1) AND status = 'active' AND erased_at IS NULL"#)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows.into_iter().collect())
 }
 
 /// Everything `delegate_id` may see right now: its active grants, newest first. Evaluated against the database clock on every call.

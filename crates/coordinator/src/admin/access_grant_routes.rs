@@ -80,6 +80,41 @@ pub(crate) struct ListQuery {
     delegate: Option<String>,
     target: Option<String>,
     active: Option<bool>,
+    grantor_qualifies: Option<bool>,
+}
+
+/// O4 (pure): whether a creator holding `held` could still create a grant of `scopes`: `admin admin:access_grants` and the operator
+/// right of every scope (D7). A superuser's set covers them all.
+pub(crate) fn grantor_holds(held: &PermissionSet, scopes: &[Scope]) -> bool {
+    held.allows(kubeclaw_policy::Verb::Admin, RESOURCE)
+        && scopes.iter().all(|s| {
+            let (verb, resource) = operator_right(*s);
+            held.allows(verb, resource)
+        })
+}
+
+/// `grantor_qualifies` of each grant, read now: the creator is an enabled user who still holds the rights to create it. One policy
+/// lookup per distinct creator.
+async fn grantor_flags(state: &AdminState, grants: &[GrantRow]) -> Result<Vec<bool>, AdminError> {
+    let mut ids: Vec<Uuid> = grants.iter().map(|g| g.granted_by).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    let enabled = access_grant::enabled_users(&state.pool, &ids)
+        .await
+        .map_err(|e| internal("grantor lookup", e))?;
+    let mut held: std::collections::HashMap<Uuid, PermissionSet> = std::collections::HashMap::new();
+    for id in ids.iter().filter(|i| enabled.contains(i)) {
+        let set = state
+            .policy
+            .effective_grants(PrincipalId(*id))
+            .await
+            .map_err(|e| internal("grant lookup", e))?;
+        held.insert(*id, set);
+    }
+    Ok(grants
+        .iter()
+        .map(|g| held.get(&g.granted_by).is_some_and(|set| grantor_holds(set, &g.scope_set())))
+        .collect())
 }
 
 /// The user id of an optional username filter; an unknown name is a 404 naming `field`.
@@ -96,8 +131,9 @@ async fn user_filter(
     }
 }
 
-/// `GET /admin/access-grants?delegate=&target=&active=`: newest first, at most 500; `active=true` only grants in force now,
-/// `active=false` only the others (revoked, expired, or of a user who no longer qualifies); absent: all.
+/// `GET /admin/access-grants?delegate=&target=&active=&grantor_qualifies=`: newest first, at most 500; `active=true` only grants in force now,
+/// `active=false` only the others (revoked, expired, or of a user who no longer qualifies); absent: all. Each item carries
+/// `grantor_qualifies` (O4: the creator is enabled and still holds the rights to create it; the grant stays active either way), also a filter.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
@@ -110,11 +146,20 @@ async fn list_route(
         target,
         active: q.active,
     };
-    let items = access_grant::list(&state.pool, filter)
+    let grants = access_grant::list(&state.pool, filter)
         .await
-        .map_err(|e| internal("list", e))?
+        .map_err(|e| internal("list", e))?;
+    let flags = grantor_flags(&state, &grants).await?;
+    let want = q.grantor_qualifies;
+    let items = grants
         .iter()
-        .map(view)
+        .zip(flags)
+        .filter(|(_, q)| want.is_none_or(|w| w == *q))
+        .map(|(g, q)| {
+            let mut v = view(g);
+            v["grantor_qualifies"] = json!(q);
+            v
+        })
         .collect();
     Ok(Json(Page {
         items,
