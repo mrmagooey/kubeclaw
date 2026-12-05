@@ -1760,6 +1760,7 @@ Migration `0042` adds the `admin_api_key` table.
 kubeclaw-admin api-key create --username ci-bot --name nightly [--expires-in-secs 7776000]   # key printed ONCE, on stdout
 kubeclaw-admin api-key list   --username ci-bot                                               # metadata only
 kubeclaw-admin api-key revoke --username ci-bot --id <uuid>
+kubeclaw-admin api-key revoke-all --username ci-bot                                               # every key of the user (incident)
 
 export KUBECLAW_ADMIN_API_KEY=kcak_...        # or --api-key; works on every kubeclaw-admin command
 curl -H "Authorization: Bearer $KUBECLAW_ADMIN_API_KEY" $KUBECLAW_ADMIN_URL/admin/roles
