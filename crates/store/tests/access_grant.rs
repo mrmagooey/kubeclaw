@@ -661,15 +661,30 @@ async fn decider_grant_holds_only_for_the_live_decide_grant_of_that_pair() {
 async fn anonymous_and_service_principals_are_refused_and_never_active() {
     let w = world().await;
     let anon = kubeclaw_store::ANONYMOUS_PRINCIPAL;
-    let svc = kubeclaw_store::identity::create_service_principal(&w.pool, "mail").await.unwrap().id;
+    let svc = kubeclaw_store::identity::create_service_principal(&w.pool, "mail")
+        .await
+        .unwrap()
+        .id;
     let refused = |new: NewGrant| {
         let pool = w.pool.clone();
         async move { ag::create(&pool, &new).await.unwrap() }
     };
-    assert_eq!(refused(grant(&w, w.alice, anon)).await, CreateOutcome::Refused(Refusal::TargetUnavailable));
-    assert_eq!(refused(grant(&w, w.alice, svc)).await, CreateOutcome::Refused(Refusal::TargetUnavailable));
-    assert_eq!(refused(grant(&w, anon, w.bob)).await, CreateOutcome::Refused(Refusal::DelegateUnavailable));
-    assert_eq!(refused(grant(&w, svc, w.bob)).await, CreateOutcome::Refused(Refusal::DelegateUnavailable));
+    assert_eq!(
+        refused(grant(&w, w.alice, anon)).await,
+        CreateOutcome::Refused(Refusal::TargetUnavailable)
+    );
+    assert_eq!(
+        refused(grant(&w, w.alice, svc)).await,
+        CreateOutcome::Refused(Refusal::TargetUnavailable)
+    );
+    assert_eq!(
+        refused(grant(&w, anon, w.bob)).await,
+        CreateOutcome::Refused(Refusal::DelegateUnavailable)
+    );
+    assert_eq!(
+        refused(grant(&w, svc, w.bob)).await,
+        CreateOutcome::Refused(Refusal::DelegateUnavailable)
+    );
     // Twin: two human users are accepted.
     created(&w, grant(&w, w.alice, w.bob)).await;
     for (delegate, target) in [(w.alice, anon), (svc, w.bob)] {
@@ -680,7 +695,10 @@ async fn anonymous_and_service_principals_are_refused_and_never_active() {
             .execute(&w.pool)
             .await
             .unwrap();
-        assert!(ag::active_grant(&w.pool, delegate, target).await.unwrap().is_none());
+        assert!(ag::active_grant(&w.pool, delegate, target)
+            .await
+            .unwrap()
+            .is_none());
     }
     assert_eq!(visible_to(&w, w.alice).await, vec!["bob".to_string()]);
 }
@@ -704,7 +722,14 @@ async fn the_target_view_lists_active_grants_before_any_history() {
     .unwrap();
     let mine = ag::list_for_target(&w.pool, w.bob).await.unwrap();
     assert_eq!(mine.len() as i64, ag::LIST_LIMIT);
-    assert_eq!((mine[0].id, mine[0].active), (active.id, true), "the active grant comes first");
+    assert_eq!(
+        (mine[0].id, mine[0].active),
+        (active.id, true),
+        "the active grant comes first"
+    );
     assert!(mine[1..].iter().all(|r| !r.active));
-    assert!(mine[1].created_at > mine[2].created_at, "history stays newest first");
+    assert!(
+        mine[1].created_at > mine[2].created_at,
+        "history stays newest first"
+    );
 }

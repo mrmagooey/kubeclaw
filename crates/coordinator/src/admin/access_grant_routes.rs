@@ -176,7 +176,15 @@ async fn require_operator_rights(
                 missing_grant: format!("{} {resource}", verb_str(verb)),
             };
             let action = format!("create_grant scope={}", s.as_str());
-            super::escalation::log_refusal(&state.pool, caller, "admin", "access_grants", &action, &missing).await;
+            super::escalation::log_refusal(
+                &state.pool,
+                caller,
+                "admin",
+                "access_grants",
+                &action,
+                &missing,
+            )
+            .await;
             let mut e = AdminError::forbidden(resource, verb);
             e.code = "scope_not_held".into();
             e.message = format!(
@@ -237,7 +245,9 @@ async fn create_route(
     let scopes = parse_scopes(&body.scopes)?;
     require_operator_rights(&state, principal, &scopes).await?;
     // N5 (docs/reviews/2026-12-06-rbac-review-triage.md): the database clock, the one every later expiry comparison uses.
-    let now = kubeclaw_store::db::now(&state.pool).await.map_err(|e| internal("clock", e))?;
+    let now = kubeclaw_store::db::now(&state.pool)
+        .await
+        .map_err(|e| internal("clock", e))?;
     let expires_at = effective_expiry(body.expires_at, state.access_grant_max_ttl_secs, now)
         .map_err(|c| expiry_error(c, state.access_grant_max_ttl_secs))?;
     let delegate_id = named_user(&state, &body.delegate, "delegate").await?;

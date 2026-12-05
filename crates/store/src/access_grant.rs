@@ -416,7 +416,10 @@ pub async fn decider_grant_holds(pool: &PgPool, grant_id: Uuid, delegate_id: Uui
 /// The scopes of every grant `user_id` holds as delegate that is IN FORCE (not revoked, not expired, target not erased), whatever the
 /// delegate's own status or integration flag: what logging in as, enabling or un-flagging that user makes usable. The admin escalation
 /// guard counts them as part of the user's reach (docs/reviews/2026-12-06-rbac-review-triage.md F1).
-pub async fn in_force_scopes_as_delegate(pool: &PgPool, user_id: Uuid) -> anyhow::Result<Vec<Scope>> {
+pub async fn in_force_scopes_as_delegate(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> anyhow::Result<Vec<Scope>> {
     let names: Vec<String> = sqlx::query_scalar(
         r#"SELECT DISTINCT s FROM access_grant g JOIN "user" t ON t.id = g.target_id, unnest(g.scopes) AS s
            WHERE g.delegate_id = $1 AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now())
@@ -460,7 +463,16 @@ pub async fn set_integration_as(
             &format!("user integration flag set: user={username} integration={integration}"),
             1024,
         );
-        crate::audit::insert_audit(&mut *tx, operator, "admin", "admin:users", "allow", &reason, Some("admin")).await?;
+        crate::audit::insert_audit(
+            &mut *tx,
+            operator,
+            "admin",
+            "admin:users",
+            "allow",
+            &reason,
+            Some("admin"),
+        )
+        .await?;
     }
     tx.commit().await?;
     Ok(updated)

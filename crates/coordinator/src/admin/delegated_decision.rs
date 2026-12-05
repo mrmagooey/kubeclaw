@@ -88,7 +88,11 @@ struct Loaded {
 async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError> {
     if let Some((view, _)) = state.turns.approvals().get(id) {
         let decidable = view.state == ApprovalState::Pending;
-        return Ok(Some(Loaded { view, decidable, row: None }));
+        return Ok(Some(Loaded {
+            view,
+            decidable,
+            row: None,
+        }));
     }
     let row = approval_request::get(&state.pool, id)
         .await
@@ -96,7 +100,11 @@ async fn load(state: &AdminState, id: Uuid) -> Result<Option<Loaded>, AdminError
     Ok(row.map(|row| {
         let view = ApprovalView::from(&row);
         let decidable = view.state == ApprovalState::Pending && view.parked;
-        Loaded { view, decidable, row: Some(row) }
+        Loaded {
+            view,
+            decidable,
+            row: Some(row),
+        }
     }))
 }
 

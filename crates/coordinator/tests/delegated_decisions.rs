@@ -1165,15 +1165,28 @@ async fn a_decision_without_a_grant_writes_nothing_before_its_404() {
     )
     .await
     .unwrap();
-    sqlx::query("UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1")
-        .bind(id)
-        .execute(&d.w.pool)
-        .await
-        .unwrap();
-    assert_eq!(d.decide(&d.dave, id, "approve", &"ef".repeat(32)).await.0, 404);
-    assert_eq!(stored(&d, id).await.0, "pending", "nothing was written for a caller without a grant");
+    sqlx::query(
+        "UPDATE approval_request SET expires_at = now() - interval '60 seconds' WHERE id = $1",
+    )
+    .bind(id)
+    .execute(&d.w.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        d.decide(&d.dave, id, "approve", &"ef".repeat(32)).await.0,
+        404
+    );
+    assert_eq!(
+        stored(&d, id).await.0,
+        "pending",
+        "nothing was written for a caller without a grant"
+    );
     // Twin: the delegate holding the grant is told the settled state, and the stale row is closed then.
     let (status, body) = d.decide(&d.bob, id, "approve", &"ef".repeat(32)).await;
-    assert_eq!((status, body["code"].as_str()), (409, Some("not_pending")), "{body}");
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("not_pending")),
+        "{body}"
+    );
     assert_eq!(stored(&d, id).await.0, "cancelled");
 }

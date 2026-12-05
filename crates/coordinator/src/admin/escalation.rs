@@ -92,7 +92,9 @@ pub(crate) async fn user_reach(
     target: kubeclaw_store::PrincipalId,
 ) -> anyhow::Result<PermissionSet> {
     let mut reach = state.policy.effective_grants(target).await?;
-    for scope in kubeclaw_store::access_grant::in_force_scopes_as_delegate(&state.pool, target.0).await? {
+    for scope in
+        kubeclaw_store::access_grant::in_force_scopes_as_delegate(&state.pool, target.0).await?
+    {
         let (verb, resource) = crate::delegation::operator_right(scope);
         reach.0.push(Grant {
             verb,
@@ -160,9 +162,14 @@ pub(crate) async fn log_refusal(
         missing_grant = %err.missing_grant,
         "admin escalation guard refused"
     );
-    let reason = format!("escalation refused: action={action} missing={}", err.missing_grant);
+    let reason = format!(
+        "escalation refused: action={action} missing={}",
+        err.missing_grant
+    );
     let resource = format!("{kind}:{target}");
-    if let Err(e) = kubeclaw_store::audit::insert_admin_refusal(pool, actor.0, &resource, &reason).await {
+    if let Err(e) =
+        kubeclaw_store::audit::insert_admin_refusal(pool, actor.0, &resource, &reason).await
+    {
         tracing::error!(error = %e, "writing an escalation refusal audit row failed");
     }
 }

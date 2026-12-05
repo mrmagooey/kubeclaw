@@ -1163,35 +1163,81 @@ async fn users_admin(w: &W, name: &str, rights: &[(&str, &str)]) -> String {
 #[tokio::test]
 async fn impersonating_a_delegate_needs_the_operator_right_of_each_of_its_scopes() {
     let w = world(None).await;
-    let g = w.grant("alice", "bob", &["approvals_decide", "audit_read"]).await;
+    let g = w
+        .grant("alice", "bob", &["approvals_decide", "audit_read"])
+        .await;
     let otto = users_admin(&w, "otto", &[]).await;
     let pw = json!({"password": "another-horse-battery-33"});
     let (s, v) = w
-        .call(Method::POST, "/admin/users/alice/password", &otto, Some(pw.clone()))
+        .call(
+            Method::POST,
+            "/admin/users/alice/password",
+            &otto,
+            Some(pw.clone()),
+        )
         .await;
     assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
     assert!(v["message"].as_str().unwrap().contains("admin:"), "{v}");
     let (s, v) = w
-        .call(Method::POST, "/admin/users/alice/api-keys", &otto, Some(json!({"name": "k"})))
+        .call(
+            Method::POST,
+            "/admin/users/alice/api-keys",
+            &otto,
+            Some(json!({"name": "k"})),
+        )
         .await;
     assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
     let link = json!({"provider": "channel:irc", "subject": "alice-nick", "username": "alice"});
-    let (s, v) = w.call(Method::POST, "/admin/identities", &otto, Some(link)).await;
+    let (s, v) = w
+        .call(Method::POST, "/admin/identities", &otto, Some(link))
+        .await;
     assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
     // Enable revives dormant grants: guarded the same way.
-    assert_eq!(w.call(Method::POST, "/admin/users/alice/disable", &w.root, None).await.0, 200);
-    let (s, v) = w.call(Method::POST, "/admin/users/alice/enable", &otto, None).await;
+    assert_eq!(
+        w.call(Method::POST, "/admin/users/alice/disable", &w.root, None)
+            .await
+            .0,
+        200
+    );
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/alice/enable", &otto, None)
+        .await;
     assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
     // Twin: an operator holding both operator rights passes.
-    let olga = users_admin(&w, "olga", &[("admin", "admin:approvals"), ("read", "admin:audit")]).await;
-    assert_eq!(w.call(Method::POST, "/admin/users/alice/enable", &olga, None).await.0, 200);
+    let olga = users_admin(
+        &w,
+        "olga",
+        &[("admin", "admin:approvals"), ("read", "admin:audit")],
+    )
+    .await;
+    assert_eq!(
+        w.call(Method::POST, "/admin/users/alice/enable", &olga, None)
+            .await
+            .0,
+        200
+    );
     let (s, v) = w
-        .call(Method::POST, "/admin/users/alice/password", &olga, Some(pw.clone()))
+        .call(
+            Method::POST,
+            "/admin/users/alice/password",
+            &olga,
+            Some(pw.clone()),
+        )
         .await;
     assert_eq!(s, 200, "{v}");
     // Twin: once the grant is revoked, the narrow operator passes too.
     let id = g["id"].as_str().unwrap();
-    assert_eq!(w.call(Method::DELETE, &format!("/admin/access-grants/{id}"), &w.root, None).await.0, 204);
+    assert_eq!(
+        w.call(
+            Method::DELETE,
+            &format!("/admin/access-grants/{id}"),
+            &w.root,
+            None
+        )
+        .await
+        .0,
+        204
+    );
     let (s, v) = w
         .call(Method::POST, "/admin/users/alice/password", &otto, Some(pw))
         .await;
@@ -1207,12 +1253,29 @@ async fn a_password_set_ends_the_users_earlier_sessions_only() {
     assert_eq!(w.get("/admin/whoami", &alice).await.0, 200);
     let new_pw = "another-horse-battery-33";
     let (s, v) = w
-        .call(Method::POST, "/admin/users/alice/password", &w.root, Some(json!({"password": new_pw})))
+        .call(
+            Method::POST,
+            "/admin/users/alice/password",
+            &w.root,
+            Some(json!({"password": new_pw})),
+        )
         .await;
     assert_eq!(s, 200, "{v}");
-    assert_eq!(w.get("/admin/whoami", &alice).await.0, 401, "the earlier session is over");
-    assert_eq!(w.get("/admin/whoami", &bob).await.0, 200, "another user's session is untouched");
-    assert_eq!(w.get("/admin/whoami", &w.root).await.0, 200, "the operator's own session is untouched");
+    assert_eq!(
+        w.get("/admin/whoami", &alice).await.0,
+        401,
+        "the earlier session is over"
+    );
+    assert_eq!(
+        w.get("/admin/whoami", &bob).await.0,
+        200,
+        "another user's session is untouched"
+    );
+    assert_eq!(
+        w.get("/admin/whoami", &w.root).await.0,
+        200,
+        "the operator's own session is untouched"
+    );
     let fresh = http_login(w.addr, "alice", new_pw).await;
     assert_eq!(w.get("/admin/whoami", &fresh).await.0, 200);
 }
@@ -1220,7 +1283,8 @@ async fn a_password_set_ends_the_users_earlier_sessions_only() {
 /// F7: the integration flag is guarded like a password reset, and clearing it on a user with in-force grants as delegate (which
 /// revives them) also needs `admin admin:access_grants`.
 #[tokio::test]
-async fn the_integration_flag_is_escalation_guarded_and_reviving_grants_needs_admin_access_grants() {
+async fn the_integration_flag_is_escalation_guarded_and_reviving_grants_needs_admin_access_grants()
+{
     let w = world(None).await;
     w.grant("alice", "bob", &["approvals_decide"]).await;
     let otto = users_admin(&w, "otto", &[]).await;
@@ -1233,12 +1297,29 @@ async fn the_integration_flag_is_escalation_guarded_and_reviving_grants_needs_ad
     assert_eq!(s, 200, "{v}");
     let (s, v) = w.call(Method::PUT, path, &olga, put(false)).await;
     assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
-    assert!(v["message"].as_str().unwrap().contains("admin:access_grants"), "{v}");
-    assert_eq!(w.get("/admin/users/alice", &w.root).await.1["integration"], true, "unchanged");
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("admin:access_grants"),
+        "{v}"
+    );
+    assert_eq!(
+        w.get("/admin/users/alice", &w.root).await.1["integration"],
+        true,
+        "unchanged"
+    );
     // Twins: a superuser clears it; a user with no grants as delegate is flagged and cleared by the narrow operator.
     assert_eq!(w.call(Method::PUT, path, &w.root, put(false)).await.0, 200);
     for flag in [true, false] {
-        let (s, v) = w.call(Method::PUT, "/admin/users/carol/integration", &otto, put(flag)).await;
+        let (s, v) = w
+            .call(
+                Method::PUT,
+                "/admin/users/carol/integration",
+                &otto,
+                put(flag),
+            )
+            .await;
         assert_eq!(s, 200, "{v}");
     }
 }

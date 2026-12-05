@@ -240,16 +240,40 @@ async fn a_role_put_needs_dominance_over_the_old_set_as_well_as_the_new() {
     grant_role(&w.pool, "user", &ned.to_string(), "invoke", "tool:x").await;
     let token = http_login(w.addr, "ned", PW).await;
     let deploy = json!({"permissions": [{"verb": "invoke", "resource": "tool:deploy"}]});
-    w.ok(Method::PUT, "/admin/roles/platform-ops", Some(deploy)).await;
+    w.ok(Method::PUT, "/admin/roles/platform-ops", Some(deploy))
+        .await;
     let small = json!({"permissions": [{"verb": "invoke", "resource": "tool:x"}]});
     w.ok(Method::PUT, "/admin/roles/small", Some(small)).await;
     let empty = json!({"permissions": []});
 
-    let (s, v) = w.call(Method::PUT, "/admin/roles/platform-ops", &token, Some(empty.clone())).await;
-    assert_eq!((s, v["code"].as_str()), (403, Some("escalation_refused")), "{v}");
-    assert!(v["message"].as_str().unwrap().contains("invoke tool:deploy"), "{v}");
-    let (_, role) = w.call(Method::GET, "/admin/roles/platform-ops", &w.root, None).await;
-    assert_eq!(role["permissions"], json!([{"verb": "invoke", "resource": "tool:deploy"}]), "unchanged");
+    let (s, v) = w
+        .call(
+            Method::PUT,
+            "/admin/roles/platform-ops",
+            &token,
+            Some(empty.clone()),
+        )
+        .await;
+    assert_eq!(
+        (s, v["code"].as_str()),
+        (403, Some("escalation_refused")),
+        "{v}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("invoke tool:deploy"),
+        "{v}"
+    );
+    let (_, role) = w
+        .call(Method::GET, "/admin/roles/platform-ops", &w.root, None)
+        .await;
+    assert_eq!(
+        role["permissions"],
+        json!([{"verb": "invoke", "resource": "tool:deploy"}]),
+        "unchanged"
+    );
     let denied: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM authz_audit WHERE principal = $1 AND verdict = 'deny' AND resource = 'role:platform-ops'",
     )
@@ -259,7 +283,15 @@ async fn a_role_put_needs_dominance_over_the_old_set_as_well_as_the_new() {
     .unwrap();
     assert_eq!(denied, 1);
     // Twins: a role whose current set the actor dominates can be emptied, and a superuser empties any role.
-    let (s, v) = w.call(Method::PUT, "/admin/roles/small", &token, Some(empty.clone())).await;
+    let (s, v) = w
+        .call(
+            Method::PUT,
+            "/admin/roles/small",
+            &token,
+            Some(empty.clone()),
+        )
+        .await;
     assert_eq!(s, 200, "{v}");
-    w.ok(Method::PUT, "/admin/roles/platform-ops", Some(empty)).await;
+    w.ok(Method::PUT, "/admin/roles/platform-ops", Some(empty))
+        .await;
 }

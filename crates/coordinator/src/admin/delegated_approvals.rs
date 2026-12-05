@@ -492,8 +492,8 @@ fn stream(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::approval_api::to_json;
+    use super::*;
     use crate::turn::approval::{DeciderLabel, Resolution};
 
     fn view(decided_by: Uuid) -> ApprovalView {
@@ -518,7 +518,10 @@ mod tests {
             agent_run: None,
             parked: false,
             announced: false,
-            decided_by: Some(DeciderLabel { id: decided_by, username: "dee".into() }),
+            decided_by: Some(DeciderLabel {
+                id: decided_by,
+                username: "dee".into(),
+            }),
         }
     }
 
@@ -532,18 +535,46 @@ mod tests {
         assert_eq!(
             keys,
             [
-                "agent_run", "announced", "can_decide", "channel_instance", "conversation_ref", "created_at", "decided_at",
-                "decided_by", "expires_at", "id", "parked", "rationale", "reasons", "resolution", "rewritten_by", "source", "state",
-                "tool", "turn_id", "user",
+                "agent_run",
+                "announced",
+                "can_decide",
+                "channel_instance",
+                "conversation_ref",
+                "created_at",
+                "decided_at",
+                "decided_by",
+                "expires_at",
+                "id",
+                "parked",
+                "rationale",
+                "reasons",
+                "resolution",
+                "rewritten_by",
+                "source",
+                "state",
+                "tool",
+                "turn_id",
+                "user",
             ]
         );
-        assert!(v["decided_by"].is_null(), "another delegate's name is hidden");
+        assert!(
+            v["decided_by"].is_null(),
+            "another delegate's name is hidden"
+        );
         assert!(!v.to_string().contains(&"ab".repeat(32)), "no digest");
         let own = delegated_json(&view(caller.0), &json!({"id": 1}), caller);
-        assert_eq!(own["decided_by"]["username"], "dee", "the caller's own decision is named");
+        assert_eq!(
+            own["decided_by"]["username"], "dee",
+            "the caller's own decision is named"
+        );
         // Every key the operator view has, except the digest, is in the delegated object too (nothing silently dropped).
         let operator = to_json(&view(caller.0));
-        for k in operator.as_object().unwrap().keys().filter(|k| *k != "arguments_sha256") {
+        for k in operator
+            .as_object()
+            .unwrap()
+            .keys()
+            .filter(|k| *k != "arguments_sha256")
+        {
             assert!(own.get(k).is_some(), "{k}");
         }
     }
