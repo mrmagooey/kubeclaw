@@ -72,7 +72,21 @@ pub struct Frame {
 
 impl Sse {
     pub async fn open(addr: std::net::SocketAddr, token: &str, path: &str) -> Result<Sse, (u16, Value)> {
-        let resp = reqwest::Client::new().get(format!("http://{addr}{path}")).bearer_auth(token).send().await.unwrap();
+        Sse::open_from(addr, token, path, None).await
+    }
+
+    /// [`Sse::open`] with a `Last-Event-ID`.
+    pub async fn open_from(
+        addr: std::net::SocketAddr,
+        token: &str,
+        path: &str,
+        last_event_id: Option<&str>,
+    ) -> Result<Sse, (u16, Value)> {
+        let mut req = reqwest::Client::new().get(format!("http://{addr}{path}")).bearer_auth(token);
+        if let Some(id) = last_event_id {
+            req = req.header("Last-Event-ID", id);
+        }
+        let resp = req.send().await.unwrap();
         if resp.status() != 200 {
             let status = resp.status().as_u16();
             return Err((status, resp.json().await.unwrap_or(Value::Null)));
