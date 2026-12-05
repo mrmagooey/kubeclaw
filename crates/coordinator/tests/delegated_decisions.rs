@@ -203,7 +203,9 @@ async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approv
         Some(vec!["capability:mail/send".to_string()])
     );
 
-    let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+    let (_, list) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=pending")
+        .await;
     let item = &items(&list)[0];
     assert_eq!(item["can_decide"], true, "{item}");
     assert_eq!(item["arguments"], json!({"to": MARKER, "body": "b"}));
@@ -371,7 +373,9 @@ async fn without_the_tool_grant_the_approval_is_read_only_and_the_decision_is_40
     let d = world(vec![marker_batch("c1"), common::done()]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
     let (run, id, sha) = start(&d.w, "c1").await;
-    let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+    let (_, list) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=pending")
+        .await;
     assert_read_only(&items(&list)[0], &sha);
     let (_, one) = d
         .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
@@ -626,7 +630,9 @@ async fn a_delegate_approves_and_denies_parked_requests_through_the_store() {
     for (decision, want) in [("approve", "approved"), ("deny", "denied")] {
         let (run, id) = d.parked().await;
         let sha = "ef".repeat(32);
-        let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+        let (_, list) = d
+            .get(&d.bob, "/v1/delegated/approvals?status=pending")
+            .await;
         let item = items(&list)
             .into_iter()
             .find(|i| i["id"] == json!(id))
@@ -803,7 +809,9 @@ async fn when_the_delivery_audit_row_cannot_be_written_nothing_is_delivered() {
     let (status, one) = d.get(&d.bob, &path).await;
     assert_eq!(status, 200);
     assert_read_only(&one, &sha);
-    let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+    let (_, list) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=pending")
+        .await;
     assert_read_only(&items(&list)[0], &sha);
     sqlx::query("DROP TRIGGER refuse_delivery ON authz_audit")
         .execute(&d.w.pool)

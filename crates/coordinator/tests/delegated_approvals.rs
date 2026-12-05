@@ -95,7 +95,9 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
     d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
     let (run, id, sha) = start(&d.w, "c1").await;
 
-    let (status, list) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+    let (status, list) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=pending")
+        .await;
     assert_eq!(status, 200, "{list}");
     let got = items(&list);
     assert_eq!(got.len(), 1);
@@ -139,7 +141,9 @@ async fn a_delegate_with_approvals_read_sees_the_pending_approval_with_the_owner
     assert_eq!(items(&resolved).len(), 1);
     assert_eq!(items(&resolved)[0]["user"]["username"], "alice");
     assert_no_arguments(&resolved, &sha);
-    let (_, gone) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+    let (_, gone) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=pending")
+        .await;
     assert!(items(&gone).is_empty());
 }
 
@@ -384,7 +388,9 @@ async fn a_parked_stored_approval_is_listed_and_read_like_a_live_one_without_its
     };
     let expected = (json!(run), json!(dh::PARKED_KEY_NAME));
 
-    let (_, pending) = d.get(&d.bob, "/v1/delegated/approvals?status=pending").await;
+    let (_, pending) = d
+        .get(&d.bob, "/v1/delegated/approvals?status=pending")
+        .await;
     assert_eq!(items(&pending).len(), 1, "{pending}");
     let item = &items(&pending)[0];
     assert_eq!(

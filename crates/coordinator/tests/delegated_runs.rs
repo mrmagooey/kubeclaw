@@ -235,7 +235,11 @@ async fn a_delegate_lists_both_kinds_with_kind_and_label_and_a_tool_call_withhol
     assert_eq!(ids(&named), sorted(&[run, call]));
     // Both kinds are one collection; each item says whether the run has ended (`terminal`) and its instants are in the one format.
     for item in items(&list).iter().chain(items(&named).iter()) {
-        assert_eq!(item["terminal"], json!(true), "the seeded runs are completed: {item}");
+        assert_eq!(
+            item["terminal"],
+            json!(true),
+            "the seeded runs are completed: {item}"
+        );
         let t = item["created_at"].as_str().unwrap();
         assert!(t.len() == 24 && t.ends_with('Z'), "{t}");
     }

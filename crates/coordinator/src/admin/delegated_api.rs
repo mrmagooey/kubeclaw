@@ -24,8 +24,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use super::access::{Access, AdminRoutes, Authed};
-use super::error::AdminError;
 use super::access_grant_routes::own_view;
+use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, StrictPage, StrictQuery};
 use super::usage_routes::{report_range_named, rows_response, ReportRowResponse};
@@ -97,7 +97,9 @@ async fn users_route(
     let all = delegation::targets(&state.pool, caller)
         .await
         .map_err(|e| internal("users", e))?;
-    let page = Page::from_all(all, &page, |t| vec![t.username.clone(), t.grant_id.to_string()]);
+    let page = Page::from_all(all, &page, |t| {
+        vec![t.username.clone(), t.grant_id.to_string()]
+    });
     delegation::audit_read(&state.pool, caller, ReadSurface::Users, &page.items).await?;
     Ok(Json(page.map(|t| t.view())))
 }

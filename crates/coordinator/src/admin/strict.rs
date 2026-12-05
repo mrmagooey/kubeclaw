@@ -24,7 +24,9 @@ use super::pagination::PageQuery;
 fn echoable(name: &str) -> String {
     let ok = !name.is_empty()
         && name.len() <= 64
-        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']'));
     if ok {
         name.to_string()
     } else {
@@ -88,8 +90,11 @@ fn query_error(path: &str, msg: &str) -> AdminError {
         .with_field(echoable(&n)),
         Fault::Invalid if path != "." && !path.is_empty() => {
             let f = echoable(path);
-            AdminError::bad_request(format!("invalid_{f}"), format!("the parameter `{f}` has an invalid value"))
-                .with_field(f)
+            AdminError::bad_request(
+                format!("invalid_{f}"),
+                format!("the parameter `{f}` has an invalid value"),
+            )
+            .with_field(f)
         }
         Fault::Invalid => AdminError::bad_request("invalid_query", "the query string is not valid"),
     }
@@ -105,22 +110,37 @@ fn body_error(path: &str, msg: &str) -> AdminError {
             } else {
                 echoable(&join_path(path, &n))
             };
-            AdminError::bad_request("unknown_field", format!("`{f}` is not a field of this request"))
-                .with_field(f)
+            AdminError::bad_request(
+                "unknown_field",
+                format!("`{f}` is not a field of this request"),
+            )
+            .with_field(f)
         }
         Fault::Missing(n) => {
             let f = echoable(&join_path(path, &n));
-            AdminError::bad_request("missing_field", format!("the field `{f}` is required")).with_field(f)
+            AdminError::bad_request("missing_field", format!("the field `{f}` is required"))
+                .with_field(f)
         }
         Fault::Duplicate(n) => {
             let f = echoable(&join_path(path, &n));
-            AdminError::bad_request("invalid_body", format!("the field `{f}` appears more than once")).with_field(f)
+            AdminError::bad_request(
+                "invalid_body",
+                format!("the field `{f}` appears more than once"),
+            )
+            .with_field(f)
         }
         Fault::Invalid if path != "." && !path.is_empty() => {
             let f = echoable(path);
-            AdminError::bad_request("invalid_body", format!("the field `{f}` has an invalid value")).with_field(f)
+            AdminError::bad_request(
+                "invalid_body",
+                format!("the field `{f}` has an invalid value"),
+            )
+            .with_field(f)
         }
-        Fault::Invalid => AdminError::bad_request("invalid_body", "the request body does not match the expected shape"),
+        Fault::Invalid => AdminError::bad_request(
+            "invalid_body",
+            "the request body does not match the expected shape",
+        ),
     }
 }
 
@@ -199,15 +219,19 @@ where
         }
         let bytes = axum::body::Bytes::from_request(req, state)
             .await
-            .map_err(|_| AdminError::bad_request("invalid_body", "the request body could not be read"))?;
+            .map_err(|_| {
+                AdminError::bad_request("invalid_body", "the request body could not be read")
+            })?;
         let de = &mut serde_json::Deserializer::from_slice(&bytes);
-        serde_path_to_error::deserialize(de).map(StrictJson).map_err(|e| {
-            if e.inner().is_syntax() || e.inner().is_eof() {
-                AdminError::bad_request("invalid_json", "the request body is not valid JSON")
-            } else {
-                body_error(&e.path().to_string(), &e.inner().to_string())
-            }
-        })
+        serde_path_to_error::deserialize(de)
+            .map(StrictJson)
+            .map_err(|e| {
+                if e.inner().is_syntax() || e.inner().is_eof() {
+                    AdminError::bad_request("invalid_json", "the request body is not valid JSON")
+                } else {
+                    body_error(&e.path().to_string(), &e.inner().to_string())
+                }
+            })
     }
 }
 
@@ -233,7 +257,11 @@ where
                     _ => "id".to_string(),
                 };
                 let f = echoable(&key);
-                Err(AdminError::bad_request(format!("invalid_{f}"), format!("`{f}` is not a valid value")).with_field(f))
+                Err(AdminError::bad_request(
+                    format!("invalid_{f}"),
+                    format!("`{f}` is not a valid value"),
+                )
+                .with_field(f))
             }
             Err(_) => Err(AdminError::internal()),
         }
@@ -255,7 +283,8 @@ mod tests {
 
     fn parse(raw: &str) -> Result<Q, AdminError> {
         let de = serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.as_bytes()));
-        serde_path_to_error::deserialize(de).map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
+        serde_path_to_error::deserialize(de)
+            .map_err(|e| query_error(&e.path().to_string(), &e.inner().to_string()))
     }
 
     fn shape(e: AdminError) -> (u16, String, Option<String>) {
@@ -265,35 +294,56 @@ mod tests {
     #[test]
     fn a_known_query_parses() {
         let q = parse("user=ann&limit=5&active=true").unwrap();
-        assert_eq!((q.user.as_deref(), q.limit, q.active), (Some("ann"), Some(5), Some(true)));
+        assert_eq!(
+            (q.user.as_deref(), q.limit, q.active),
+            (Some("ann"), Some(5), Some(true))
+        );
         assert!(parse("").is_ok());
     }
 
     #[test]
     fn an_unknown_parameter_names_itself() {
         let e = parse("user=ann&staus=pending").unwrap_err();
-        assert_eq!(shape(e), (400, "unknown_parameter".into(), Some("staus".into())));
+        assert_eq!(
+            shape(e),
+            (400, "unknown_parameter".into(), Some("staus".into()))
+        );
     }
 
     #[test]
     fn a_bad_value_is_invalid_with_the_parameter_name_and_never_echoes_it() {
         let e = parse("limit=lots").unwrap_err();
         assert!(!e.message.contains("lots"));
-        assert_eq!(shape(e), (400, "invalid_limit".into(), Some("limit".into())));
+        assert_eq!(
+            shape(e),
+            (400, "invalid_limit".into(), Some("limit".into()))
+        );
         let e = parse("active=maybe").unwrap_err();
-        assert_eq!(shape(e), (400, "invalid_active".into(), Some("active".into())));
+        assert_eq!(
+            shape(e),
+            (400, "invalid_active".into(), Some("active".into()))
+        );
     }
 
     #[test]
     fn a_repeated_parameter_is_refused() {
         let e = parse("user=a&user=b").unwrap_err();
-        assert_eq!(shape(e), (400, "duplicate_parameter".into(), Some("user".into())));
+        assert_eq!(
+            shape(e),
+            (400, "duplicate_parameter".into(), Some("user".into()))
+        );
     }
 
     #[test]
     fn body_faults_are_told_apart() {
-        let e = body_error(".", "unknown field `aprovals`, expected one of `name`, `approvals`");
-        assert_eq!(shape(e), (400, "unknown_field".into(), Some("aprovals".into())));
+        let e = body_error(
+            ".",
+            "unknown field `aprovals`, expected one of `name`, `approvals`",
+        );
+        assert_eq!(
+            shape(e),
+            (400, "unknown_field".into(), Some("aprovals".into()))
+        );
         let e = body_error("scope", "unknown field `x`, expected `a`");
         assert_eq!(shape(e).2.as_deref(), Some("scope.x"));
         let e = body_error("scope.x", "unknown field `x`, expected `a`");
@@ -301,16 +351,25 @@ mod tests {
         let e = body_error("zzz", "unknown field `zzz`, expected `a`");
         assert_eq!(shape(e).2.as_deref(), Some("zzz"));
         let e = body_error(".", "missing field `reason`");
-        assert_eq!(shape(e), (400, "missing_field".into(), Some("reason".into())));
+        assert_eq!(
+            shape(e),
+            (400, "missing_field".into(), Some("reason".into()))
+        );
         let e = body_error("scopes[0]", "invalid type: integer `3`, expected a string");
-        assert_eq!(shape(e), (400, "invalid_body".into(), Some("scopes[0]".into())));
+        assert_eq!(
+            shape(e),
+            (400, "invalid_body".into(), Some("scopes[0]".into()))
+        );
     }
 
     #[test]
     fn only_json_content_types_pass() {
         let mut h = HeaderMap::new();
         assert!(!is_json(&h));
-        h.insert(header::CONTENT_TYPE, "application/json; charset=utf-8".parse().unwrap());
+        h.insert(
+            header::CONTENT_TYPE,
+            "application/json; charset=utf-8".parse().unwrap(),
+        );
         assert!(is_json(&h));
         h.insert(header::CONTENT_TYPE, "text/plain".parse().unwrap());
         assert!(!is_json(&h));

@@ -248,8 +248,16 @@ async fn created_at_is_the_one_timestamp_format_and_the_user_is_the_one_referenc
     let (_, body) = w.get("bob", URL).await;
     for item in items(&body) {
         let t = item["created_at"].as_str().unwrap();
-        assert!(t.len() == 24 && t.ends_with('Z') && &t[19..20] == ".", "{t}");
-        let mut keys: Vec<&str> = item["user"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert!(
+            t.len() == 24 && t.ends_with('Z') && &t[19..20] == ".",
+            "{t}"
+        );
+        let mut keys: Vec<&str> = item["user"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         assert_eq!(keys, ["id", "integration", "username"]);
     }

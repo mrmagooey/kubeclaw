@@ -43,8 +43,7 @@ use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
 use super::approval_api::{
-    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view,
-    StreamPermit,
+    arguments_value, internal, merged, not_found, parse_id, pending_page, row_view, StreamPermit,
 };
 use super::delegated_api::DELEGATED;
 use super::delegated_decision;

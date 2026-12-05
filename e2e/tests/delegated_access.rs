@@ -261,7 +261,11 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
     ensure!(
         op_fails(
             &admin,
-            &["access-grant", "revoke", "00000000-0000-0000-0000-000000000000"]
+            &[
+                "access-grant",
+                "revoke",
+                "00000000-0000-0000-0000-000000000000"
+            ]
         )?
         .contains("no such access grant"),
         "an unknown grant is a 404"
@@ -669,7 +673,9 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
                 .as_array()
                 .is_some_and(|rows| !rows.is_empty()
                     && rows.iter().all(|r| r["user"]["username"] == OWNER)
-                    && rows.iter().any(|r| r["via"] == format!("delegate:{delegate_id}"))),
+                    && rows
+                        .iter()
+                        .any(|r| r["via"] == format!("delegate:{delegate_id}"))),
         "the delegated audit: HTTP {status} {audit}"
     );
     // The first decider won: a second decision is a 409.

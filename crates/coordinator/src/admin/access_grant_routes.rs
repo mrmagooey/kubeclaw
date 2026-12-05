@@ -23,7 +23,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use kubeclaw_policy::PermissionSet;
-use kubeclaw_store::access_grant::{self, CreateOutcome, GrantRow, ListFilter, NewGrant, Refusal, Scope};
+use kubeclaw_store::access_grant::{
+    self, CreateOutcome, GrantRow, ListFilter, NewGrant, Refusal, Scope,
+};
 use kubeclaw_store::PrincipalId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -375,7 +377,11 @@ pub(crate) fn refusal_error(r: Refusal) -> AdminError {
         AdminError::bad_request(code, message).with_field(field)
     };
     match r {
-        Refusal::SameUser => bad("same_user", "target", "the delegate and the target are the same user"),
+        Refusal::SameUser => bad(
+            "same_user",
+            "target",
+            "the delegate and the target are the same user",
+        ),
         Refusal::GrantorIsDelegate => bad(
             "grantor_is_delegate",
             "delegate",

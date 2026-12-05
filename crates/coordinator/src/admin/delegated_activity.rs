@@ -145,7 +145,9 @@ async fn list_route(
         .iter()
         .map(|s| with_user(summary_json(s), &labels, s.owner_id))
         .collect();
-    Ok(Json(json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor })))
+    Ok(Json(
+        json!({ "epoch": hub.epoch(), "items": items, "next_cursor": page.next_cursor }),
+    ))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------

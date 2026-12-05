@@ -107,11 +107,16 @@ async fn an_operator_who_is_also_a_delegate_still_reads_at_status() {
     let _t = open_entry(&d.aw, "t1", d.aw.w.alice, Uuid::new_v4(), true, false);
     let (_, op) = d.get(&d.aw.admin_token, "/v1/activity/turns").await;
     assert_eq!(items(&op)[0]["level"], "detail", "as an operator");
-    let (_, dg) = d.get(&d.aw.admin_token, "/v1/delegated/activity/turns").await;
+    let (_, dg) = d
+        .get(&d.aw.admin_token, "/v1/delegated/activity/turns")
+        .await;
     assert_eq!(items(&dg)[0]["level"], "status", "as a delegate");
     // Without the grant the operator right does not leak into the delegated route.
     let (_, none) = d
-        .get(&d.aw.admin_token.clone(), "/v1/delegated/activity/turns?user=bob")
+        .get(
+            &d.aw.admin_token.clone(),
+            "/v1/delegated/activity/turns?user=bob",
+        )
         .await;
     assert_eq!(none["code"], "not_found");
 }
@@ -130,7 +135,9 @@ async fn without_an_active_covering_grant_nothing_is_visible() {
     ] {
         let (status, v) = d.get(token, "/v1/delegated/activity/turns").await;
         assert_eq!((status, items(&v).len()), (200, 0), "{who}");
-        let (status, v) = d.get(token, "/v1/delegated/activity/turns?user=alice").await;
+        let (status, v) = d
+            .get(token, "/v1/delegated/activity/turns?user=alice")
+            .await;
         assert_eq!(
             (status, v["code"].as_str()),
             (404, Some("not_found")),
@@ -193,7 +200,9 @@ async fn an_api_key_is_session_required_and_a_disabled_hub_is_404() {
         (403, Some("session_required"))
     );
     assert_eq!(
-        d.get(&d.aw.bob_token, "/v1/delegated/activity/turns").await.0,
+        d.get(&d.aw.bob_token, "/v1/delegated/activity/turns")
+            .await
+            .0,
         200
     );
 
@@ -536,13 +545,25 @@ async fn the_list_pages_by_keyset_keeps_its_epoch_and_refuses_unknown_and_out_of
         .iter()
         .map(|t| open_entry(&d.aw, t, d.aw.w.alice, Uuid::new_v4(), true, false))
         .collect();
-    turns.remove(2).end(kubeclaw_coordinator::activity::Outcome::Completed);
+    turns
+        .remove(2)
+        .end(kubeclaw_coordinator::activity::Outcome::Completed);
     let (status, all) = d.get(&d.aw.bob_token, "/v1/delegated/activity/turns").await;
     assert_eq!(status, 200, "{all}");
-    assert!(all["epoch"].is_string() && all["next_cursor"].is_null(), "{all}");
-    let order: Vec<String> = items(&all).iter().map(|i| i["turn_id"].as_str().unwrap().to_string()).collect();
+    assert!(
+        all["epoch"].is_string() && all["next_cursor"].is_null(),
+        "{all}"
+    );
+    let order: Vec<String> = items(&all)
+        .iter()
+        .map(|i| i["turn_id"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(order.len(), 3);
-    assert_eq!(order.last().map(String::as_str), Some("t3"), "live entries first, the ended one last");
+    assert_eq!(
+        order.last().map(String::as_str),
+        Some("t3"),
+        "live entries first, the ended one last"
+    );
     let (mut seen, mut cursor) = (Vec::new(), None::<String>);
     loop {
         let path = match &cursor {
@@ -551,13 +572,20 @@ async fn the_list_pages_by_keyset_keeps_its_epoch_and_refuses_unknown_and_out_of
         };
         let (status, page) = d.get(&d.aw.bob_token, &path).await;
         assert_eq!(status, 200, "{page}");
-        seen.extend(items(&page).iter().map(|i| i["turn_id"].as_str().unwrap().to_string()));
+        seen.extend(
+            items(&page)
+                .iter()
+                .map(|i| i["turn_id"].as_str().unwrap().to_string()),
+        );
         match page["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => break,
         }
     }
-    assert_eq!(seen, order, "a limit-1 walk reaches every entry once, in the list order");
+    assert_eq!(
+        seen, order,
+        "a limit-1 walk reaches every entry once, in the list order"
+    );
     for (q, code, field) in [
         ("limit=0", "invalid_limit", "limit"),
         ("limit=501", "invalid_limit", "limit"),
@@ -565,11 +593,28 @@ async fn the_list_pages_by_keyset_keeps_its_epoch_and_refuses_unknown_and_out_of
         ("conversation=x", "invalid_conversation", "conversation"),
         ("wait=1", "unknown_parameter", "wait"),
     ] {
-        let (status, v) = d.get(&d.aw.bob_token, &format!("/v1/delegated/activity/turns?{q}")).await;
-        assert_eq!((status, v["code"].as_str(), v["field"].as_str()), (400, Some(code), Some(field)), "{q}");
+        let (status, v) = d
+            .get(
+                &d.aw.bob_token,
+                &format!("/v1/delegated/activity/turns?{q}"),
+            )
+            .await;
+        assert_eq!(
+            (status, v["code"].as_str(), v["field"].as_str()),
+            (400, Some(code), Some(field)),
+            "{q}"
+        );
     }
     // The old path is gone: the list lives under `/turns`, as the owner's does.
-    assert_eq!(d.get(&d.aw.bob_token, "/v1/delegated/activity").await.0, 404);
-    let (status, v) = d.get(&d.aw.bob_token, "/v1/delegated/activity/events?bogus=1").await;
-    assert_eq!((status, v["code"].as_str()), (400, Some("unknown_parameter")));
+    assert_eq!(
+        d.get(&d.aw.bob_token, "/v1/delegated/activity").await.0,
+        404
+    );
+    let (status, v) = d
+        .get(&d.aw.bob_token, "/v1/delegated/activity/events?bogus=1")
+        .await;
+    assert_eq!(
+        (status, v["code"].as_str()),
+        (400, Some("unknown_parameter"))
+    );
 }

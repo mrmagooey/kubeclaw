@@ -439,14 +439,18 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
     let c = created(&w, grant(&w, carol, w.bob)).await;
     ag::revoke(&w.pool, a.id, w.op).await.unwrap();
     let ids = |rows: Vec<GrantRow>| rows.into_iter().map(|r| r.id).collect::<Vec<_>>();
-    let all = ids(ag::list_page(&w.pool, ListFilter::default(), None, 1000).await.unwrap());
+    let all = ids(ag::list_page(&w.pool, ListFilter::default(), None, 1000)
+        .await
+        .unwrap());
     assert_eq!(all, vec![c.id, b.id, a.id]);
     let by_delegate = ListFilter {
         delegate: Some(w.alice),
         ..Default::default()
     };
     assert_eq!(
-        ids(ag::list_page(&w.pool, by_delegate, None, 1000).await.unwrap()),
+        ids(ag::list_page(&w.pool, by_delegate, None, 1000)
+            .await
+            .unwrap()),
         vec![b.id, a.id]
     );
     let by_target = ListFilter {
@@ -469,7 +473,10 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
         active: Some(false),
         ..Default::default()
     };
-    assert_eq!(ids(ag::list_page(&w.pool, inactive, None, 1000).await.unwrap()), vec![a.id]);
+    assert_eq!(
+        ids(ag::list_page(&w.pool, inactive, None, 1000).await.unwrap()),
+        vec![a.id]
+    );
     let flags: Vec<bool> = ag::list_for_target(&w.pool, w.bob, None, 1000)
         .await
         .unwrap()
@@ -478,7 +485,9 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
         .collect();
     assert_eq!(flags, vec![true, false]);
     assert_eq!(
-        ids(ag::list_for_target(&w.pool, w.bob, None, 1000).await.unwrap()),
+        ids(ag::list_for_target(&w.pool, w.bob, None, 1000)
+            .await
+            .unwrap()),
         vec![c.id, a.id]
     );
     assert!(ag::list_for_target(&w.pool, w.alice, None, 1000)
@@ -748,9 +757,15 @@ async fn both_grant_lists_walk_every_row_by_keyset_without_a_cap() {
     .execute(&w.pool)
     .await
     .unwrap();
-    let everything = ag::list_for_target(&w.pool, w.bob, None, 1000).await.unwrap();
+    let everything = ag::list_for_target(&w.pool, w.bob, None, 1000)
+        .await
+        .unwrap();
     assert_eq!(everything.len(), 8);
-    assert_eq!(everything.last().unwrap().id, active.id, "newest first: the old active grant is last");
+    assert_eq!(
+        everything.last().unwrap().id,
+        active.id,
+        "newest first: the old active grant is last"
+    );
     for mine in [true, false] {
         let mut seen: Vec<Uuid> = Vec::new();
         let mut after = None;
@@ -758,7 +773,9 @@ async fn both_grant_lists_walk_every_row_by_keyset_without_a_cap() {
             let page = if mine {
                 ag::list_for_target(&w.pool, w.bob, after, 3).await.unwrap()
             } else {
-                ag::list_page(&w.pool, ListFilter::default(), after, 3).await.unwrap()
+                ag::list_page(&w.pool, ListFilter::default(), after, 3)
+                    .await
+                    .unwrap()
             };
             seen.extend(page.iter().map(|r| r.id));
             match page.last() {
@@ -773,5 +790,9 @@ async fn both_grant_lists_walk_every_row_by_keyset_without_a_cap() {
         ..Default::default()
     };
     let page = ag::list_page(&w.pool, only_active, None, 3).await.unwrap();
-    assert_eq!(ids(page), vec![active.id], "the filter applies before the limit");
+    assert_eq!(
+        ids(page),
+        vec![active.id],
+        "the filter applies before the limit"
+    );
 }
