@@ -287,6 +287,7 @@ fn req(principal: PrincipalId, key: Option<&str>, task: &str, approvals: bool) -
             approvals,
             tool_call: None,
         },
+        api_key: None,
     }
 }
 

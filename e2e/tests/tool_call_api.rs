@@ -280,6 +280,22 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         model_requests()? == asked_before,
         "a direct tool call sent a request to the model provider"
     );
+    // The call names the key that made it (id and name, never the key), so one user's clients can be told apart.
+    ensure!(
+        done["api_key"]["name"]
+            .as_str()
+            .is_some_and(|n| n.starts_with("toolcall-key-"))
+            && done["api_key"]["id"].is_string(),
+        "the call names its key: {done}"
+    );
+    ensure!(
+        !done.to_string().contains("kcak_"),
+        "a view never carries a key: {done}"
+    );
+    let narrow_key_id = done["api_key"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     let id = done["id"].as_str().context("call id")?.to_string();
     let row = psql_scalar(&format!(
         "SELECT profile || '/' || started_by || '/' || tool_calls || '/' || principal::text FROM agent_run WHERE id = '{id}'"
@@ -438,6 +454,16 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
             && pending["state"] == "pending"
             && pending["arguments"].to_string().contains("tc-approved-5"),
         "the parked request as its owner sees it: HTTP {status} {pending}"
+    );
+    // The person deciding sees which key asked: the wide key, not the narrow one.
+    let asked_by = pending["agent_run"]["api_key"]["id"]
+        .as_str()
+        .unwrap_or_default();
+    ensure!(
+        !asked_by.is_empty()
+            && Some(asked_by) == parked["api_key"]["id"].as_str()
+            && asked_by != narrow_key_id,
+        "the approval names the key that asked: {pending}"
     );
     let (status, decided) = approvals_api(
         &owner_key,

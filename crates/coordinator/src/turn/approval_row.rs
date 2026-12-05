@@ -58,7 +58,7 @@ pub async fn announce_erased_approvals(pool: &PgPool, turns: &TurnControl, cance
         match approval_request::get(pool, *id).await {
             Ok(Some(row)) => {
                 let mut view = ApprovalView::from(&row);
-                view.agent_run = Some(super::approval::AgentRunLabel { id: row.agent_run_id.unwrap_or(*id), profile: profile.clone(), mode: mode.clone() });
+                view.agent_run = Some(super::approval::AgentRunLabel { id: row.agent_run_id.unwrap_or(*id), profile: profile.clone(), mode: mode.clone(), api_key: None });
                 let m: &'static str = if mode == "foreground" { "foreground" } else { "background" };
                 super::agent::run_metrics::record_approval(profile, m, "cancelled");
                 turns.approvals().emit(ApprovalEvent::Resolved(view));

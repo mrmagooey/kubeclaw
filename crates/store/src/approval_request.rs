@@ -14,7 +14,8 @@ const PRUNE_BATCH_SIZE: i64 = 5000;
 
 const COLUMNS: &str = "a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
-     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked, \
+     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
+     r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
      (a.announced_at IS NOT NULL) AS announced";
 
 /// A prompt that was just delivered. The row starts `pending`.
@@ -60,6 +61,9 @@ pub struct ApprovalRow {
     /// The run's profile and mode, from the joined `agent_run` row (`None` with the run).
     pub agent_profile: Option<String>,
     pub agent_mode: Option<String>,
+    /// The API key that started that run, when one did (`agent_run.api_key_id` / `api_key_name`, migration 0101).
+    pub agent_api_key_id: Option<Uuid>,
+    pub agent_api_key_name: Option<String>,
     /// Whether the request is a parked background run's (durable, not registry-backed).
     pub parked: bool,
     /// Whether the request's channel notice was delivered (`announced_at IS NOT NULL`, docs/specs/2026-11-25-v2-parked-approval-notices.md A7).
@@ -627,7 +631,8 @@ impl std::fmt::Debug for ParkedApproval {
 
 const PARKED_SELECT: &str = "SELECT a.id, a.principal, u.username, a.turn_id, a.channel_instance, a.conversation_ref, a.tool, \
      a.source, a.reasons, a.rewritten_by, a.arguments_sha256, a.state, a.resolution, a.created_at, a.expires_at, \
-     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, a.parked, \
+     a.decided_at, a.rationale, a.agent_run_id, r.profile AS agent_profile, r.mode AS agent_mode, \
+     r.api_key_id AS agent_api_key_id, r.api_key_name AS agent_api_key_name, a.parked, \
      (a.announced_at IS NOT NULL) AS announced, NULL::text AS canonical_args \
      FROM approval_request a LEFT JOIN \"user\" u ON u.id = a.principal LEFT JOIN agent_run r ON r.id = a.agent_run_id \
      WHERE a.parked AND a.state = 'pending' AND a.expires_at > now()";

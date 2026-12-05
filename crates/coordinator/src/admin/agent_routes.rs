@@ -68,6 +68,7 @@ fn run_summary(r: &RunRow) -> Value {
         "ended_at": r.ended_at,
         "started_by": r.started_by,
         "started_via": r.started_via,
+        "api_key": r.api_key_id.zip(r.api_key_name.as_ref()).map(|(id, name)| json!({"id": id, "name": name})),
     })
 }
 

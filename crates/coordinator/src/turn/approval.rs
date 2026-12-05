@@ -466,6 +466,16 @@ pub struct AgentRunLabel {
     pub profile: String,
     /// `foreground` or `background`.
     pub mode: String,
+    /// The API key that started the run (an API run or a direct tool call started with a key); absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<ApiKeyLabel>,
+}
+
+/// An API key as it is named to its own user and to operators: the id and the name, never the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApiKeyLabel {
+    pub id: Uuid,
+    pub name: String,
 }
 
 impl From<&ApprovalRow> for ApprovalView {
@@ -490,7 +500,12 @@ impl From<&ApprovalRow> for ApprovalView {
             rationale: r.rationale.clone(),
             // P12: the label comes from the row's LEFT JOIN of its run (`None` for a turn's own call or an erased run).
             agent_run: match (r.agent_run_id, &r.agent_profile, &r.agent_mode) {
-                (Some(id), Some(profile), Some(mode)) => Some(AgentRunLabel { id, profile: profile.clone(), mode: mode.clone() }),
+                (Some(id), Some(profile), Some(mode)) => Some(AgentRunLabel {
+                    id,
+                    profile: profile.clone(),
+                    mode: mode.clone(),
+                    api_key: r.agent_api_key_id.zip(r.agent_api_key_name.clone()).map(|(id, name)| ApiKeyLabel { id, name }),
+                }),
                 _ => None,
             },
             parked: r.parked,

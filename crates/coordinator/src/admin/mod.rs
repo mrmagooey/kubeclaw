@@ -965,7 +965,8 @@ pub(crate) enum Credential {
     Session,
     /// A `kcak_` key, with its `approvals` flag. `scope_of` is `Some(key id)` for a tool-call key (a key with a tool scope): such a key
     /// authenticates only the `/v1/tool-calls` routes (`access::enforce`), and the start handler reads the scope by this id.
-    ApiKey { approvals: bool, scope_of: Option<Uuid> },
+    /// `key_id` is the key's own id (recorded on the runs and tool calls it starts).
+    ApiKey { approvals: bool, key_id: Uuid, scope_of: Option<Uuid> },
 }
 
 /// Authenticates the request, saying which kind of credential it was.
@@ -981,6 +982,7 @@ pub(crate) async fn authenticated_principal_with_kind(
                 PrincipalId(k.user_id),
                 Credential::ApiKey {
                     approvals: k.approvals,
+                    key_id: k.key_id,
                     scope_of: k.scoped.then_some(k.key_id),
                 },
             )),

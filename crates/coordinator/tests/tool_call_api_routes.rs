@@ -1105,3 +1105,157 @@ async fn a_scope_is_validated_and_never_combined_with_approvals() {
         r.body
     );
 }
+
+// ------------------------------------------------------------------------------------------------ which key made the request
+
+#[tokio::test]
+async fn the_key_that_started_a_call_or_a_run_is_named_on_it_and_on_its_approval() {
+    let _s = SERIAL.lock().await;
+    let w = world(vec![text("report")]).await;
+    let (key_a, id_a) = ann_key(&w, json!({"name": "ci-pipeline"})).await;
+    let (key_b, id_b) = ann_key(&w, json!({"name": "only-gated", "tools": ["reg_gated"]})).await;
+    let label = |id: &str, name: &str| json!({"id": id, "name": name});
+
+    // A call started with a key names that key, at once (the 202) and on every later read; never the key itself.
+    let started = call(&w, &key_a, json!({"tool": "plain"}), None).await;
+    assert_eq!(started.status, 202, "{}", started.body);
+    assert_eq!(
+        started.body["api_key"],
+        label(&id_a, "ci-pipeline"),
+        "{}",
+        started.body
+    );
+    let call_a: Uuid = started.body["id"].as_str().unwrap().parse().unwrap();
+    // A call started with the user's session names none.
+    let by_session = ann_calls(&w, json!({"tool": "plain"})).await;
+    execute(&w.deps).await;
+    let tok = w.ann_token.clone();
+    assert_eq!(
+        get_call(&w, &tok, call_a).await.body["api_key"],
+        label(&id_a, "ci-pipeline")
+    );
+    assert_eq!(
+        get_call(&w, &tok, by_session).await.body["api_key"],
+        Value::Null
+    );
+    let listed = send(&w, Some(&tok), Method::GET, "/v1/tool-calls", None, &[]).await;
+    let of = |id: Uuid| {
+        listed.body["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id.to_string())
+            .unwrap()["api_key"]
+            .clone()
+    };
+    assert_eq!(
+        (of(call_a), of(by_session)),
+        (label(&id_a, "ci-pipeline"), Value::Null),
+        "{}",
+        listed.body
+    );
+    assert!(
+        !listed.body.to_string().contains("kcak_"),
+        "a view never carries a key"
+    );
+
+    // An agent run started with a key names it too, for its owner and for the operator's listing.
+    let run = post_start(&w, &key_a, start_body("t"), None).await;
+    assert_eq!(
+        (run.status, run.body["api_key"].clone()),
+        (202, label(&id_a, "ci-pipeline")),
+        "{}",
+        run.body
+    );
+    let run_id = run.body["id"].as_str().unwrap().to_string();
+    let (kid, kname): (Option<Uuid>, Option<String>) =
+        sqlx::query_as("SELECT api_key_id, api_key_name FROM agent_run WHERE id = $1::uuid")
+            .bind(&run_id)
+            .fetch_one(&w.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        (kid.map(|k| k.to_string()), kname.as_deref()),
+        (Some(id_a.clone()), Some("ci-pipeline"))
+    );
+
+    // A parked call's approval says which key asked: the person deciding sees it on /v1/approvals.
+    let parked_id = {
+        let r = call(
+            &w,
+            &key_b,
+            json!({"tool": "reg_gated", "approvals": true}),
+            None,
+        )
+        .await;
+        assert_eq!(
+            (r.status, r.body["api_key"].clone()),
+            (202, label(&id_b, "only-gated")),
+            "{}",
+            r.body
+        );
+        r.body["id"].as_str().unwrap().parse::<Uuid>().unwrap()
+    };
+    tokio::time::timeout(WAIT, agent_pass(&w.deps))
+        .await
+        .expect("the agent pass must not hang");
+    let approval = tokio::time::timeout(WAIT, async {
+        loop {
+            let r = get_call(&w, &tok, parked_id).await;
+            if let Some(id) = r.body["pending_approval_id"].as_str() {
+                return id.to_string();
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .expect("the call never parked");
+    let item = send(
+        &w,
+        Some(&tok),
+        Method::GET,
+        &format!("/v1/approvals/{approval}"),
+        None,
+        &[],
+    )
+    .await;
+    assert_eq!(item.status, 200, "{}", item.body);
+    assert_eq!(
+        item.body["agent_run"]["api_key"],
+        label(&id_b, "only-gated"),
+        "{}",
+        item.body
+    );
+    let page = send(&w, Some(&tok), Method::GET, "/v1/approvals", None, &[]).await;
+    assert_eq!(
+        page.body["items"][0]["agent_run"]["api_key"],
+        label(&id_b, "only-gated"),
+        "{}",
+        page.body
+    );
+
+    // The name is a snapshot: revoking the key does not take the attribution away.
+    let del = send(
+        &w,
+        Some(&tok),
+        Method::DELETE,
+        &format!("/admin/users/ann/api-keys/{id_a}"),
+        None,
+        &[],
+    )
+    .await;
+    assert!(del.status == 204 || del.status == 200, "{}", del.body);
+    assert_eq!(
+        get_call(&w, &tok, call_a).await.body["api_key"],
+        label(&id_a, "ci-pipeline")
+    );
+    let _ = send(
+        &w,
+        Some(&tok),
+        Method::POST,
+        &format!("/v1/tool-calls/{parked_id}/cancel"),
+        None,
+        &[],
+    )
+    .await;
+}

@@ -86,6 +86,7 @@ pub fn list_item(run: &ApiRun) -> Value {
         "ended_at": r.ended_at,
         "deadline_at": run.deadline_at,
         "approvals": r.approval_reachable,
+        "api_key": runs::api_key_of(run),
     })
 }
 
@@ -191,6 +192,7 @@ async fn start(
             principal,
             idempotency_key: key,
             start,
+            api_key: runs::key_id_of(authed),
         })
         .await
     {
