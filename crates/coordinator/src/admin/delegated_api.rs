@@ -34,7 +34,7 @@ const OWN: Access = Access::Authenticated {
 };
 
 /// A login session only; the answer is scoped by the caller's active grants (`crate::delegation`).
-const DELEGATED: Access = Access::Authenticated {
+pub(crate) const DELEGATED: Access = Access::Authenticated {
     handler_enforced: Some("session only; targets of the caller's active grants"),
 };
 

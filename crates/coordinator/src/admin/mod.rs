@@ -32,7 +32,11 @@ pub mod tool_call_api;
 mod api_key_routes;
 pub mod activity_api;
 mod access_grant_routes;
+mod delegated_activity;
 mod delegated_api;
+mod delegated_approvals;
+mod delegated_runs;
+mod delegated_stream;
 pub mod approval_api;
 mod approval_routes;
 pub mod audit_export;
@@ -688,6 +692,8 @@ impl AdminState {
 fn stream_routes() -> AdminRoutes {
     approval_api::stream_routes()
         .merge(activity_api::stream_routes())
+        .merge(delegated_approvals::stream_routes())
+        .merge(delegated_activity::stream_routes())
         .merge(audit_export::stream_routes())
 }
 
@@ -754,6 +760,9 @@ fn router_routes() -> AdminRoutes {
         .merge(activity_api::routes())
         .merge(access_grant_routes::routes())
         .merge(delegated_api::routes())
+        .merge(delegated_approvals::routes())
+        .merge(delegated_activity::routes())
+        .merge(delegated_runs::routes())
         .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
         .post("/admin/identities", link_identity_route, Access::admin("admin:users"))

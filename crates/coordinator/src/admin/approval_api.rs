@@ -89,7 +89,7 @@ impl ApprovalStreams {
     }
 
     /// A permit for one more stream, or `None` at either cap.
-    fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
+    pub(crate) fn acquire(&self, principal: PrincipalId) -> Option<StreamPermit> {
         let mut open = self.inner.open.lock().unwrap_or_else(|e| e.into_inner());
         let mine = open.1.get(&principal.0).copied().unwrap_or(0);
         if open.0 >= self.inner.global_cap || mine >= self.inner.per_principal_cap {
@@ -105,7 +105,7 @@ impl ApprovalStreams {
 }
 
 /// Held by a stream for its whole life; dropping it frees the slot.
-struct StreamPermit {
+pub(crate) struct StreamPermit {
     inner: Arc<StreamsInner>,
     principal: Uuid,
 }
