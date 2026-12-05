@@ -641,6 +641,7 @@ async fn reports_are_not_collections_and_a_converted_list_has_no_other_collectio
             "{}: {v}",
             route.path
         );
+        assert!(v["user"].is_object(), "{}: a report names its user: {v}", route.path);
     }
     // Calendar ranges are `from_date`/`to_date`; the owner route's old names are unknown parameters here.
     let usage = converted()

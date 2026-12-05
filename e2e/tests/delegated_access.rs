@@ -217,7 +217,7 @@ fn a_delegate_reads_the_targets_usage_until_the_grant_is_revoked() -> Result<()>
     );
     let (status, own_usage) = get(&target, "/v1/usage")?;
     ensure!(
-        status == 200 && own_usage["by_model"][0]["key"] == MODEL,
+        status == 200 && own_usage["by_model"][0]["key"] == MODEL && own_usage["user"]["username"] == TARGET,
         "own usage: {status} {own_usage}"
     );
 

@@ -123,9 +123,8 @@ pub(crate) struct DelegatedUsageQuery {
 
 #[derive(Serialize)]
 pub(crate) struct UsageResponse {
-    /// The label of the user the rollup is about (delegated reads only).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<Value>,
+    /// The reference `{id, username, integration}` of the user the rollup is about: the caller's own on `/v1/usage`.
+    user: Value,
     from_date: String,
     to_date: String,
     by_model: Vec<ReportRowResponse>,
@@ -137,7 +136,7 @@ async fn usage_of(
     state: &AdminState,
     principal: Uuid,
     range: (chrono::NaiveDate, chrono::NaiveDate),
-    user: Option<Value>,
+    user: Value,
 ) -> Result<Json<UsageResponse>, AdminError> {
     let filters = ReportFilters {
         principal: Some(principal),
@@ -160,14 +159,18 @@ async fn usage_of(
 }
 
 /// `GET /v1/usage[?from_date=&to_date=]`: the caller's own usage (UTC `YYYY-MM-DD`, both inclusive, default this month). A report, not a
-/// collection: `{from_date, to_date, by_model, by_day}`.
+/// collection: `{user, from_date, to_date, by_model, by_day}`, `user` being the caller's own reference (as in the delegated report).
 async fn own_usage_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
     StrictQuery(q): StrictQuery<OwnUsageQuery>,
 ) -> Result<Json<UsageResponse>, AdminError> {
     let range = usage_range(&q.from_date, &q.to_date)?;
-    usage_of(&state, principal.0, range, None).await
+    let (username, integration) = kubeclaw_store::rbac::username_and_integration(&state.pool, principal.0)
+        .await
+        .map_err(|e| internal("user lookup", e))?
+        .ok_or_else(AdminError::unauthorized)?;
+    usage_of(&state, principal.0, range, delegation::user_label(principal.0, &username, integration)).await
 }
 
 /// `GET /v1/delegated/usage?user=<username>[&from_date=&to_date=]` (`usage_read`): the usage of one user the caller holds an active grant
@@ -187,7 +190,7 @@ async fn delegated_usage_route(
         std::slice::from_ref(&target),
     )
     .await?;
-    usage_of(&state, target.id, range, Some(target.label())).await
+    usage_of(&state, target.id, range, target.label()).await
 }
 
 fn usage_range(

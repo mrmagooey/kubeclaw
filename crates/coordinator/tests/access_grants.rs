@@ -768,7 +768,11 @@ async fn own_usage_is_the_callers_rollup_by_model_and_day_for_a_session_or_a_key
     let bob = w.login("bob").await;
     let (s, v) = w.get("/v1/usage", &bob).await;
     assert_eq!(s, 200, "{v}");
-    assert!(v.get("user").is_none());
+    assert_eq!(
+        v["user"],
+        json!({"id": w.uid("bob").await, "username": "bob", "integration": false}),
+        "the own report names its user like the delegated one"
+    );
     let models = v["by_model"].as_array().unwrap();
     assert_eq!(
         models

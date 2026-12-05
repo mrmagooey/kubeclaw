@@ -464,6 +464,17 @@ pub async fn user_row_by_username(
     .await
 }
 
+/// `(username, integration)` of the user `id`: what a user reference (`{id, username, integration}`) needs; `None` for no such user.
+pub async fn username_and_integration(
+    db: impl sqlx::PgExecutor<'_>,
+    id: uuid::Uuid,
+) -> Result<Option<(String, bool)>, sqlx::Error> {
+    sqlx::query_as(r#"SELECT username, integration FROM "user" WHERE id = $1"#)
+        .bind(id)
+        .fetch_optional(db)
+        .await
+}
+
 /// The admin user list: keyset on `username` (`after`, exclusive), optional exact `status`, optional `created_at >
 /// created_after` (`created_at > $4` is NULL for pre-upgrade rows, which excludes them), at most `limit` rows.
 pub async fn list_users_page(

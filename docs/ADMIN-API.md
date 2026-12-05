@@ -383,7 +383,7 @@ Session or API key (a tool-call key is refused). Who can see me: every grant, ac
 
 ### GET /v1/usage
 
-Session or API key. The caller's own usage from the daily rollup. A report: `{"from_date", "to_date", "by_model": [...], "by_day": [...]}`, no `items`. Query: `from_date`, `to_date` as UTC `YYYY-MM-DD`, both inclusive, default the first of this month to today, at most 400 days (`400 invalid_date`, `invalid_range`, `range_too_long`, each with the parameter as `field`; any other parameter is `400 unknown_parameter`; the owner-style `from` and `to` are not accepted). Each row has `key` (the model, or the day), `tokens`, `input_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `output_tokens`, `cost_usd`, `calls` and `unpriced_calls`, as in `GET /admin/usage`. There is no per-call ledger.
+Session or API key. The caller's own usage from the daily rollup. A report: `{"user", "from_date", "to_date", "by_model": [...], "by_day": [...]}`, no `items`; `user` is the caller's own reference (`{id, username, integration}`), the shape `GET /v1/delegated/usage` answers. Query: `from_date`, `to_date` as UTC `YYYY-MM-DD`, both inclusive, default the first of this month to today, at most 400 days (`400 invalid_date`, `invalid_range`, `range_too_long`, each with the parameter as `field`; any other parameter is `400 unknown_parameter`; the owner-style `from` and `to` are not accepted). Each row has `key` (the model, or the day), `tokens`, `input_tokens`, `cache_creation_tokens`, `cache_read_tokens`, `output_tokens`, `cost_usd`, `calls` and `unpriced_calls`, as in `GET /admin/usage`. There is no per-call ledger.
 
 ### GET /v1/delegated/users
 
@@ -391,7 +391,7 @@ Login session only. The users the caller may act for: `{"items": [...], "next_cu
 
 ### GET /v1/delegated/usage
 
-Login session only; scope `usage_read`. `?user=<username>` is required (`400 missing_parameter`, field `user`); the answer is the report of `GET /v1/usage` for that user plus `user` (a user reference). The date parameters are those of `GET /v1/usage`. `404 not_found` for a user that is unknown or not visible with this scope (no grant, a grant without `usage_read`, expired, revoked, a delegate turned integration user: all alike).
+Login session only; scope `usage_read`. `?user=<username>` is required (`400 missing_parameter`, field `user`); the answer is the report of `GET /v1/usage` for that user, `user` being that user's reference. The date parameters are those of `GET /v1/usage`. `404 not_found` for a user that is unknown or not visible with this scope (no grant, a grant without `usage_read`, expired, revoked, a delegate turned integration user: all alike).
 
 ### GET /v1/delegated/approvals
 
