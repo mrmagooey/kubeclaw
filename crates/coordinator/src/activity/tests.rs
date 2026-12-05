@@ -481,6 +481,7 @@ fn approval_view(turn_id: &str, run: Option<Uuid>) -> ApprovalView {
         }),
         parked: run.is_some(),
         announced: false,
+        decided_by: None,
     }
 }
 

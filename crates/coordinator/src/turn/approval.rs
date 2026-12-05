@@ -422,6 +422,7 @@ wire_enum! {
         Channel => "channel",
         Api => "api",
         Admin => "admin",
+        Delegate => "delegate",
         Timeout => "timeout",
         TurnCancelled => "turn_cancelled",
         RecordFailed => "record_failed",
@@ -457,6 +458,16 @@ pub struct ApprovalView {
     /// A7 (docs/specs/2026-11-25-v2-parked-approval-notices.md): whether the request's channel notice was delivered. Always `false` for a
     /// foreground request. The code is never part of a view.
     pub announced: bool,
+    /// D10 (docs/specs/2026-12-05-v2-delegated-access.md): the delegate that decided the request (resolution `delegate`), `null`
+    /// otherwise.
+    pub decided_by: Option<DeciderLabel>,
+}
+
+/// The delegate behind a `delegate` resolution as it is named in a view: `{id, username}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeciderLabel {
+    pub id: Uuid,
+    pub username: String,
 }
 
 /// P12: where an in-run approval request comes from.
@@ -510,6 +521,7 @@ impl From<&ApprovalRow> for ApprovalView {
             },
             parked: r.parked,
             announced: r.announced,
+            decided_by: r.decided_by_delegate.zip(r.decided_by_username.clone()).map(|(id, username)| DeciderLabel { id, username }),
         }
     }
 }
@@ -629,6 +641,28 @@ pub enum Surface {
     Channel,
     Api,
     Admin(PrincipalId),
+    /// A delegate of the owner (D10): who decided and the grant that allowed it.
+    Delegate(DelegateRef),
+}
+
+/// The delegate of a [`Surface::Delegate`] decision.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegateRef {
+    pub id: PrincipalId,
+    pub username: String,
+    pub grant_id: Uuid,
+}
+
+impl DelegateRef {
+    /// The label a resolved view carries.
+    pub fn label(&self) -> DeciderLabel {
+        DeciderLabel { id: self.id.0, username: self.username.clone() }
+    }
+
+    /// What the stored row records.
+    pub fn decision(&self) -> kubeclaw_store::approval_request::DelegateDecision {
+        kubeclaw_store::approval_request::DelegateDecision { delegate: self.id.0, grant_id: self.grant_id }
+    }
 }
 
 impl Surface {
@@ -638,6 +672,15 @@ impl Surface {
             Surface::Channel => format!("channel:{channel_instance}"),
             Surface::Api => "api".to_string(),
             Surface::Admin(p) => format!("admin:{}", p.0),
+            Surface::Delegate(d) => format!("delegate:{}", d.id.0),
+        }
+    }
+
+    /// The delegate behind this surface, if it is one.
+    pub fn delegate(&self) -> Option<&DelegateRef> {
+        match self {
+            Surface::Delegate(d) => Some(d),
+            _ => None,
         }
     }
 
@@ -646,6 +689,7 @@ impl Surface {
             Surface::Channel => Resolution::Channel,
             Surface::Api => Resolution::Api,
             Surface::Admin(_) => Resolution::Admin,
+            Surface::Delegate(_) => Resolution::Delegate,
         }
     }
 }
@@ -1013,6 +1057,8 @@ pub enum Refusal {
     ArgsTooLarge,
     PromptFailed,
     OperatorDenied,
+    /// D10: the owner's designated approver (a delegate) declined. The model is not told who.
+    DelegateDenied,
     /// P6: a background run that cannot park (not persisting or not resumable, or the anonymous principal).
     CannotWait,
     /// P11: a run that already asked `MAX_RUN_APPROVALS` times.
@@ -1030,6 +1076,7 @@ impl Refusal {
             Refusal::ArgsTooLarge => "args_too_large",
             Refusal::PromptFailed => "prompt_failed",
             Refusal::OperatorDenied => "operator_denied",
+            Refusal::DelegateDenied => "delegate_denied",
             Refusal::CannotWait => "cannot_wait",
             Refusal::TooManyApprovals => "too_many_approvals",
             Refusal::Inconsistent => "inconsistent_record",
@@ -1044,6 +1091,7 @@ impl Refusal {
             Refusal::ArgsTooLarge => "This tool call needs approval but its arguments are too large to review.",
             Refusal::PromptFailed => "The approval request could not be delivered to the user, so the tool call was not run.",
             Refusal::OperatorDenied => "An operator declined this tool call.",
+            Refusal::DelegateDenied => "The user's designated approver declined this tool call.",
             Refusal::CannotWait => "This tool needs approval, but this run cannot wait for one.",
             Refusal::TooManyApprovals => "This run has asked for approval too many times.",
             Refusal::Inconsistent => "The approval record for this tool call could not be verified, so the tool call was not run.",
@@ -1057,6 +1105,7 @@ impl Refusal {
     pub fn of_decided(state: &str, resolution: Option<&str>) -> Refusal {
         match (state, resolution) {
             ("denied", Some("admin")) => Refusal::OperatorDenied,
+            ("denied", Some("delegate")) => Refusal::DelegateDenied,
             ("denied", _) => Refusal::Declined,
             _ => Refusal::Expired,
         }
@@ -1135,6 +1184,7 @@ mod tests {
     fn view(id: u128, principal: u128) -> ApprovalView {
         ApprovalView {
             announced: false,
+            decided_by: None,
             id: Uuid::from_u128(id),
             principal: PrincipalId(Uuid::from_u128(principal)),
             state: ApprovalState::Pending,
@@ -1998,6 +2048,7 @@ mod tests {
             (Resolution::Channel, "channel"),
             (Resolution::Api, "api"),
             (Resolution::Admin, "admin"),
+            (Resolution::Delegate, "delegate"),
             (Resolution::Timeout, "timeout"),
             (Resolution::TurnCancelled, "turn_cancelled"),
             (Resolution::RecordFailed, "record_failed"),
@@ -2154,6 +2205,27 @@ mod tests {
                 serde_json::json!([{"kind": "guard_ask", "guard": "g"}])
             );
         }
+    }
+
+    #[test]
+    fn a_delegate_surface_records_delegate_via_and_resolution() {
+        let d = DelegateRef { id: PrincipalId(Uuid::from_u128(7)), username: "bob".into(), grant_id: Uuid::from_u128(8) };
+        let s = Surface::Delegate(d.clone());
+        assert_eq!(s.via("kc-web"), format!("delegate:{}", Uuid::from_u128(7)));
+        assert_eq!(s.resolution(), Resolution::Delegate);
+        assert_eq!(s.delegate(), Some(&d));
+        assert_eq!(Surface::Api.delegate(), None);
+        assert_eq!(d.label(), DeciderLabel { id: Uuid::from_u128(7), username: "bob".into() });
+        assert_eq!(d.decision().grant_id, Uuid::from_u128(8));
+    }
+
+    #[test]
+    fn delegate_denied_names_an_approver_to_the_model_but_not_who() {
+        assert_eq!(Refusal::DelegateDenied.reason(), "delegate_denied");
+        assert_eq!(Refusal::DelegateDenied.text(), "The user's designated approver declined this tool call.");
+        assert_eq!(Refusal::of_decided("denied", Some("delegate")), Refusal::DelegateDenied);
+        assert_eq!(Refusal::of_decided("denied", Some("admin")), Refusal::OperatorDenied);
+        assert_eq!(Refusal::of_decided("denied", Some("api")), Refusal::Declined);
     }
 
     #[test]

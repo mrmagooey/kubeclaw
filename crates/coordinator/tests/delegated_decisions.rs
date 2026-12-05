@@ -1,0 +1,789 @@
+//! Delegated access, cycle 3 (docs/specs/2026-12-05-v2-delegated-access.md D9, D10): `can_decide`, the arguments a deciding delegate is
+//! shown, and `POST /v1/delegated/approvals/:id/decision`, for a foreground (registry) approval of alice's real gated turn and for a
+//! parked (stored) one. bob is the delegate, carol another user, dave a user with no grant, op an operator who is no delegate.
+
+mod common;
+
+use std::time::Duration;
+
+use common::approvals_world::*;
+use common::delegated_http::{self as dh, Sse};
+use common::{grant_role, insert_user, result_text};
+use kubeclaw_coordinator::llm::StreamEvent;
+use kubeclaw_store::access_grant::{self, Scope};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+const MARKER: &str = "SECRET-ARG-MARKER-7742";
+const DENIED_TEXT: &str = "The user's designated approver declined this tool call.";
+
+fn marker_batch(id: &str) -> Vec<StreamEvent> {
+    vec![
+        StreamEvent::ToolCall {
+            id: id.into(),
+            name: "mail__send".into(),
+            arguments: json!({"to": MARKER, "body": "b"}),
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ]
+}
+
+struct D {
+    w: W,
+    bob: String,
+    carol: String,
+    dave: String,
+    op: String,
+}
+
+async fn add(w: &W, name: &str) -> String {
+    let p = insert_user(&w.pool, name).await;
+    seed_password(&w.pool, p).await;
+    common::http_login(w.addr, name, PASSWORD).await
+}
+
+async fn world(script: Vec<Vec<StreamEvent>>) -> D {
+    let w = world_with(script, Duration::from_secs(60), |s| {
+        s.with_approval_keepalive(Duration::from_millis(300))
+    })
+    .await;
+    let (bob, carol, dave) = (
+        add(&w, "bob").await,
+        add(&w, "carol").await,
+        add(&w, "dave").await,
+    );
+    let op = admin_with(&w, "op", "admin").await;
+    D {
+        w,
+        bob,
+        carol,
+        dave,
+        op,
+    }
+}
+
+impl D {
+    async fn grant(&self, delegate: &str, target: &str, scopes: &[Scope]) -> Uuid {
+        dh::grant(&self.w.pool, delegate, target, scopes, "alice").await
+    }
+
+    /// bob's own `invoke` on the tool resource (the capability level covers `capability:mail/send`).
+    async fn tool_grant(&self, user: &str, resource: &str) {
+        let id = dh::uid(&self.w.pool, user).await;
+        grant_role(&self.w.pool, "user", &id.to_string(), "invoke", resource).await;
+    }
+
+    async fn get(&self, token: &str, path: &str) -> (u16, Value) {
+        dh::get(self.w.addr, token, path).await
+    }
+
+    async fn decide(
+        &self,
+        token: &str,
+        id: impl std::fmt::Display,
+        decision: &str,
+        sha: &str,
+    ) -> (u16, Value) {
+        decide_as_delegate(
+            &self.w,
+            token,
+            &id.to_string(),
+            json!({"decision": decision, "arguments_sha256": sha}),
+        )
+        .await
+    }
+
+    /// A parked approval of alice whose source names its capability (the stored form a real park writes).
+    async fn parked(&self) -> (Uuid, Uuid) {
+        let (run, id) = dh::park_run_rows(&self.w.pool, "alice", MARKER).await;
+        sqlx::query("UPDATE approval_request SET source = $2 WHERE id = $1")
+            .bind(id)
+            .bind(json!({"kind": "capability", "capability": "mail"}))
+            .execute(&self.w.pool)
+            .await
+            .unwrap();
+        (run, id)
+    }
+}
+
+async fn decide_as_delegate(w: &W, token: &str, id: &str, body: Value) -> (u16, Value) {
+    let r = w
+        .http
+        .post(url(w, &format!("/v1/delegated/approvals/{id}/decision")))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status().as_u16(), r.json().await.unwrap_or(Value::Null))
+}
+
+fn items(v: &Value) -> Vec<Value> {
+    v["items"].as_array().unwrap().clone()
+}
+
+/// Rows of the decision itself (`approval:<tool>`), `(principal, reason, via)`.
+async fn decision_audit(d: &D) -> Vec<(Uuid, String, Option<String>)> {
+    sqlx::query_as("SELECT principal, reason, via FROM authz_audit WHERE resource = 'approval:mail__send' ORDER BY id")
+        .fetch_all(&d.w.pool)
+        .await
+        .unwrap()
+}
+
+/// Rows of the first argument delivery of approval `id`, `(principal, verb, verdict, via, reason)`.
+async fn delivery_audit(d: &D, id: Uuid) -> Vec<(Uuid, String, String, Option<String>, String)> {
+    sqlx::query_as("SELECT principal, verb, verdict, via, reason FROM authz_audit WHERE resource = $1 ORDER BY id")
+        .bind(format!("approval:{id}"))
+        .fetch_all(&d.w.pool)
+        .await
+        .unwrap()
+}
+
+async fn stored(d: &D, id: Uuid) -> (String, Option<String>, Option<Uuid>, Option<Uuid>) {
+    sqlx::query_as("SELECT state, resolution, decided_by_delegate, decided_grant_id FROM approval_request WHERE id = $1")
+        .bind(id)
+        .fetch_one(&d.w.pool)
+        .await
+        .unwrap()
+}
+
+fn assert_read_only(v: &Value, sha: &str) {
+    assert_eq!(v["can_decide"], false, "{v}");
+    let text = v.to_string();
+    for needle in [MARKER, sha, "\"arguments\"", "arguments_sha256"] {
+        assert!(!text.contains(needle), "{needle} leaked: {text}");
+    }
+}
+
+async fn decider_world(script: Vec<Vec<StreamEvent>>) -> (D, Uuid) {
+    let d = world(script).await;
+    let g = d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    d.tool_grant("bob", "capability:mail").await;
+    (d, g)
+}
+
+// ---- foreground ----
+
+#[tokio::test]
+async fn a_delegate_with_decide_and_the_tool_grant_sees_the_arguments_and_approves_a_foreground_call(
+) {
+    let (d, g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let bob = dh::uid(&d.w.pool, "bob").await;
+    let alice = d.w.alice.0;
+
+    let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    let item = &items(&list)[0];
+    assert_eq!(item["can_decide"], true, "{item}");
+    assert_eq!(item["arguments"], json!({"to": MARKER, "body": "b"}));
+    assert_eq!(item["arguments_sha256"], json!(sha));
+    assert_eq!(item["user"]["username"], "alice");
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(
+        (one["can_decide"].clone(), one["arguments"].clone()),
+        (json!(true), json!({"to": MARKER, "body": "b"}))
+    );
+    // Several more reads, a snapshot among them: still ONE delivery row.
+    let _ = d.get(&d.bob, "/v1/delegated/approvals").await;
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    let snap = sse.next().await;
+    assert_eq!(
+        snap.data["items"][0]["arguments_sha256"],
+        json!(sha),
+        "the snapshot is projected like the list"
+    );
+    let rows = delivery_audit(&d, id).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(
+        (
+            rows[0].0,
+            rows[0].1.as_str(),
+            rows[0].2.as_str(),
+            rows[0].3.clone()
+        ),
+        (alice, "read", "allow", Some(format!("delegate:{bob}")))
+    );
+    assert!(
+        rows[0].4.contains(&g.to_string()),
+        "the reason names the grant: {}",
+        rows[0].4
+    );
+    // The twin: the owner's own reads write no delivery row.
+    assert_eq!(get(&d.w, &format!("/v1/approvals/{id}")).await.0, 200);
+    assert_eq!(delivery_audit(&d, id).await.len(), 1);
+
+    let (status, done) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(status, 200, "{done}");
+    assert_eq!(
+        (done["state"].as_str(), done["resolution"].as_str()),
+        (Some("approved"), Some("delegate"))
+    );
+    assert_eq!(
+        (
+            done["decided_by"]["username"].as_str(),
+            done["user"]["username"].as_str()
+        ),
+        (Some("bob"), Some("alice"))
+    );
+    assert_read_only(&done, &sha);
+    finish(&d.w, run).await;
+    assert_eq!(
+        sends(&d.w),
+        1,
+        "the call ran exactly as after an owner approve"
+    );
+    assert_eq!(
+        decision_audit(&d).await,
+        vec![(alice, "approved".into(), Some(format!("delegate:{bob}")))]
+    );
+    assert_eq!(
+        settled_rows(&d.w.pool).await,
+        vec![("approved".to_string(), Some("delegate".to_string()))]
+    );
+    assert_eq!(
+        stored(&d, id).await,
+        (
+            "approved".into(),
+            Some("delegate".into()),
+            Some(bob),
+            Some(g)
+        )
+    );
+
+    // The owner and an operator see who decided; neither sees arguments after the fact.
+    let (_, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
+    assert_eq!(
+        (
+            own["resolution"].as_str(),
+            own["decided_by"]["username"].as_str()
+        ),
+        (Some("delegate"), Some("bob"))
+    );
+    assert_eq!(own["decided_by"]["id"], json!(bob));
+    let (_, admin) = get_as(&d.w, &d.op, &format!("/admin/approvals/{id}")).await;
+    assert_eq!(
+        (
+            admin["resolution"].as_str(),
+            admin["decided_by"]["username"].as_str()
+        ),
+        (Some("delegate"), Some("bob"))
+    );
+    assert!(admin.get("arguments").is_none());
+    // The state after the fact is not decidable and carries no arguments.
+    let (_, after) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_read_only(&after, &sha);
+}
+
+#[tokio::test]
+async fn a_delegate_denies_a_foreground_call_and_the_model_hears_the_designated_approver() {
+    let two = vec![
+        StreamEvent::ToolCall {
+            id: "c1".into(),
+            name: "mail__send".into(),
+            arguments: json!({"to": MARKER}),
+        },
+        StreamEvent::ToolCall {
+            id: "c2".into(),
+            name: "mail__send".into(),
+            arguments: json!({"to": MARKER}),
+        },
+        StreamEvent::End {
+            stop_reason: "tool_use".into(),
+        },
+    ];
+    let (d, g) = decider_world(vec![two, common::done()]).await;
+    let (run, id, _sha) = start(&d.w, "c1").await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    let sha = one["arguments_sha256"].as_str().unwrap().to_string();
+    let (status, done) = d.decide(&d.bob, id, "deny", &sha).await;
+    assert_eq!(
+        (status, done["state"].as_str(), done["resolution"].as_str()),
+        (200, Some("denied"), Some("delegate")),
+        "{done}"
+    );
+    finish(&d.w, run).await;
+    assert_eq!(sends(&d.w), 0);
+    let requests = d.w.llm.requests();
+    assert_eq!(result_text(&requests[1], "c1"), DENIED_TEXT);
+    assert!(!DENIED_TEXT.contains("bob"), "the model is not told who");
+    assert_eq!(
+        result_text(&requests[1], "c2"),
+        DENIED_TEXT,
+        "the repeat gets the same text"
+    );
+    let bob = dh::uid(&d.w.pool, "bob").await;
+    let audit = decision_audit(&d).await;
+    assert_eq!(
+        (audit[0].0, audit[0].1.as_str(), audit[0].2.clone()),
+        (
+            d.w.alice.0,
+            "delegate_denied",
+            Some(format!("delegate:{bob}"))
+        )
+    );
+    assert_eq!(
+        stored(&d, id).await,
+        ("denied".into(), Some("delegate".into()), Some(bob), Some(g))
+    );
+}
+
+#[tokio::test]
+async fn without_the_tool_grant_the_approval_is_read_only_and_the_decision_is_403() {
+    let d = world(vec![marker_batch("c1"), common::done()]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    assert_read_only(&items(&list)[0], &sha);
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_read_only(&one, &sha);
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    assert_read_only(&items(&sse.next().await.data)[0], &sha);
+    assert!(
+        delivery_audit(&d, id).await.is_empty(),
+        "nothing was delivered, so nothing is audited"
+    );
+
+    let (status, body) = d.decide_as(&d.bob, id, &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required")),
+        "{body}"
+    );
+    assert!(
+        d.w.deps.turn_control.approvals().get(id).is_some(),
+        "still pending"
+    );
+
+    // Another tool is not this tool: `capability:mail/read` does not cover `capability:mail/send`.
+    d.tool_grant("bob", "capability:mail/read").await;
+    assert_eq!(d.decide_as(&d.bob, id, &sha).await.0, 403);
+    // The twin: the matching grant (the capability level) lets the very same request through.
+    d.tool_grant("bob", "capability:mail").await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(one["can_decide"], true);
+    assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
+impl D {
+    async fn decide_as(&self, token: &str, id: Uuid, sha: &str) -> (u16, Value) {
+        self.decide(token, id, "approve", sha).await
+    }
+}
+
+#[tokio::test]
+async fn a_wildcard_tool_grant_decides_too_and_a_grant_of_another_kind_does_not() {
+    let d = world(vec![marker_batch("c1"), common::done()]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    d.tool_grant("bob", "tool:*").await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(
+        one["can_decide"], false,
+        "tool:* never crosses into capability:"
+    );
+    d.tool_grant("bob", "capability:*").await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_eq!(one["can_decide"], true);
+    assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
+#[tokio::test]
+async fn a_read_only_delegate_gets_the_missing_id_404_and_no_arguments() {
+    let d = world(vec![marker_batch("c1"), common::done()]).await;
+    d.grant("bob", "alice", &[Scope::ApprovalsRead]).await;
+    d.tool_grant("bob", "capability:mail").await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_read_only(&one, &sha);
+    let missing = d.decide(&d.bob, Uuid::new_v4(), "approve", &sha).await;
+    assert_eq!(missing.0, 404);
+    assert_eq!(
+        d.decide(&d.bob, id, "approve", &sha).await,
+        missing,
+        "wrong scope: the same 404 body as a missing id"
+    );
+    assert_eq!(
+        d.decide(&d.dave, id, "approve", &sha).await,
+        missing,
+        "no grant at all"
+    );
+    // A grant on another target does not reach alice.
+    d.grant("bob", "carol", &[Scope::ApprovalsDecide]).await;
+    assert_eq!(d.decide(&d.bob, id, "approve", &sha).await, missing);
+    assert!(delivery_audit(&d, id).await.is_empty());
+    assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
+#[tokio::test]
+async fn an_expired_a_revoked_and_an_integration_delegate_cannot_decide_and_an_api_key_is_session_required(
+) {
+    let d = world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    d.tool_grant("bob", "capability:mail").await;
+    let missing = d.decide(&d.bob, Uuid::new_v4(), "approve", &sha).await;
+    let g = d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    dh::expire(&d.w.pool, g).await;
+    assert_eq!(
+        d.decide(&d.bob, id, "approve", &sha).await,
+        missing,
+        "expired"
+    );
+    let g = d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    dh::revoke(&d.w.pool, g, "alice").await;
+    assert_eq!(
+        d.decide(&d.bob, id, "approve", &sha).await,
+        missing,
+        "revoked"
+    );
+    d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let key = dh::api_key(d.w.addr, &d.bob, "bob").await;
+    let (status, body) = d.decide(&key, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("session_required"))
+    );
+    // The owner's own key stays the owner's route; on the delegated route it is refused too.
+    let (_, own_key) = mint_key(&d.w, "k", true).await;
+    assert_eq!(d.decide(&own_key, id, "approve", &sha).await.0, 403);
+    assert!(
+        access_grant::set_integration(&d.w.pool, dh::uid(&d.w.pool, "bob").await, true)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        d.decide(&d.bob, id, "approve", &sha).await,
+        missing,
+        "delegate flagged integration"
+    );
+    assert_eq!(stored(&d, id).await.0, "pending");
+    assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
+#[tokio::test]
+async fn the_decision_is_bound_to_the_digest_and_validated_after_the_grant_checks() {
+    let (d, _g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let wrong = "00".repeat(32);
+    let (status, body) = d.decide(&d.bob, id, "approve", &wrong).await;
+    let owner = decide(&d.w, id, "approve", &wrong).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("arguments_mismatch")),
+        "{body}"
+    );
+    assert_eq!(
+        (owner.0, owner.1["code"].as_str()),
+        (409, Some("arguments_mismatch")),
+        "the owner route says the same"
+    );
+    let (status, body) = d.decide(&d.bob, id, "maybe", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str(), body["field"].as_str()),
+        (400, Some("invalid_decision"), Some("decision"))
+    );
+    // A user with no grant gets the 404 even for a bad decision: validation cannot probe ids.
+    assert_eq!(d.decide(&d.dave, id, "maybe", &sha).await.0, 404);
+    assert!(d.w.deps.turn_control.approvals().get(id).is_some());
+    assert_eq!(d.decide(&d.bob, id, "approve", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
+#[tokio::test]
+async fn the_first_decider_wins_in_both_orders() {
+    let (d, _g) = decider_world(vec![
+        marker_batch("c1"),
+        common::done(),
+        marker_batch("c2"),
+        common::done(),
+    ])
+    .await;
+    // The owner first: the delegate is told the state.
+    let (run, id, sha) = start(&d.w, "c1").await;
+    assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
+    let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str(), body["state"].as_str()),
+        (409, Some("not_pending"), Some("approved")),
+        "{body}"
+    );
+    finish(&d.w, run).await;
+    // The delegate first: the owner is refused.
+    let (run, id, sha) = start(&d.w, "c2").await;
+    assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
+    let (status, body) = decide(&d.w, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str(), body["state"].as_str()),
+        (409, Some("not_pending"), Some("denied")),
+        "{body}"
+    );
+    finish(&d.w, run).await;
+    assert_eq!(sends(&d.w), 1);
+    assert_eq!(
+        settled_rows(&d.w.pool).await,
+        vec![
+            ("approved".to_string(), Some("api".to_string())),
+            ("denied".to_string(), Some("delegate".to_string()))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_operator_who_is_no_delegate_can_only_deny_through_the_operator_route_and_sees_no_arguments(
+) {
+    let d = world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let (_, view) = get_as(&d.w, &d.op, &format!("/admin/approvals/{id}")).await;
+    assert!(
+        !view.to_string().contains(MARKER) && view.get("arguments").is_none(),
+        "{view}"
+    );
+    let (status, body) = d.decide(&d.op, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (404, Some("not_found")),
+        "an operator grant is not a delegation"
+    );
+    assert_eq!(
+        d.get(&d.op, "/v1/delegated/approvals").await.1["items"],
+        json!([])
+    );
+    let r =
+        d.w.http
+            .post(url(&d.w, &format!("/admin/approvals/{id}/deny")))
+            .bearer_auth(&d.op)
+            .send()
+            .await
+            .unwrap();
+    assert_eq!(r.status(), 200);
+    finish(&d.w, run).await;
+    assert_eq!(
+        settled_rows(&d.w.pool).await,
+        vec![("denied".to_string(), Some("admin".to_string()))]
+    );
+}
+
+// ---- parked ----
+
+#[tokio::test]
+async fn a_delegate_approves_and_denies_parked_requests_through_the_store() {
+    let (d, g) = decider_world(vec![]).await;
+    let bob = dh::uid(&d.w.pool, "bob").await;
+    for (decision, want) in [("approve", "approved"), ("deny", "denied")] {
+        let (run, id) = d.parked().await;
+        let sha = "ef".repeat(32);
+        let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+        let item = items(&list)
+            .into_iter()
+            .find(|i| i["id"] == json!(id))
+            .unwrap();
+        assert_eq!(
+            (item["can_decide"].clone(), item["arguments"].clone()),
+            (json!(true), json!({"to": MARKER})),
+            "{item}"
+        );
+        assert_eq!(item["arguments_sha256"], json!(sha));
+        let (_, one) = d
+            .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+            .await;
+        assert_eq!(one["arguments"], json!({"to": MARKER}));
+        assert_eq!(
+            delivery_audit(&d, id).await.len(),
+            1,
+            "one delivery row after the list and the get"
+        );
+
+        let (status, done) = d.decide(&d.bob, id, decision, &sha).await;
+        assert_eq!(
+            (status, done["state"].as_str(), done["resolution"].as_str()),
+            (200, Some(want), Some("delegate")),
+            "{done}"
+        );
+        assert_eq!(done["decided_by"]["username"], "bob");
+        assert_read_only(&done, &sha);
+        assert_eq!(
+            stored(&d, id).await,
+            (want.into(), Some("delegate".into()), Some(bob), Some(g))
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM agent_run WHERE id = $1")
+            .bind(run)
+            .fetch_one(&d.w.pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            status, "pending",
+            "the run resumes exactly as after an owner decision"
+        );
+        let (_, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
+        assert_eq!(
+            (
+                own["resolution"].as_str(),
+                own["decided_by"]["username"].as_str()
+            ),
+            (Some("delegate"), Some("bob"))
+        );
+        assert_eq!(
+            d.decide(&d.bob, id, decision, &sha).await.1["code"],
+            "not_pending"
+        );
+    }
+    let audit = decision_audit(&d).await;
+    assert_eq!(audit.len(), 2);
+    for (principal, _, via) in &audit {
+        assert_eq!(
+            (*principal, via.clone()),
+            (d.w.alice.0, Some(format!("delegate:{bob}")))
+        );
+    }
+}
+
+#[tokio::test]
+async fn parked_requests_follow_the_same_checks() {
+    let d = world(vec![]).await;
+    let (_run, id) = d.parked().await;
+    let sha = "ef".repeat(32);
+    let g = d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
+    let (_, one) = d
+        .get(&d.bob, &format!("/v1/delegated/approvals/{id}"))
+        .await;
+    assert_read_only(&one, &sha);
+    let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("tool_grant_required"))
+    );
+    d.tool_grant("bob", "capability:mail").await;
+    let (status, body) = d.decide(&d.bob, id, "approve", &"00".repeat(32)).await;
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (409, Some("arguments_mismatch")),
+        "{body}"
+    );
+    assert_eq!(stored(&d, id).await.0, "pending");
+    // Wrong scope and no grant: the missing id's 404.
+    let missing = d.decide(&d.bob, Uuid::new_v4(), "approve", &sha).await;
+    assert_eq!(d.decide(&d.dave, id, "approve", &sha).await, missing);
+    assert_eq!(d.decide(&d.carol, id, "approve", &sha).await, missing);
+    // The owner first, then the delegate: 409.
+    assert_eq!(decide(&d.w, id, "approve", &sha).await.0, 200);
+    let (status, body) = d.decide(&d.bob, id, "approve", &sha).await;
+    assert_eq!(
+        (status, body["code"].as_str(), body["state"].as_str()),
+        (409, Some("not_pending"), Some("approved"))
+    );
+    // A revoked grant: the decision of a request raised later is the 404.
+    let (_run2, id2) = d.parked().await;
+    dh::revoke(&d.w.pool, g, "alice").await;
+    assert_eq!(d.decide(&d.bob, id2, "approve", &sha).await, missing);
+}
+
+// ---- stream and the audit ----
+
+#[tokio::test]
+async fn the_stream_carries_the_arguments_per_delivery_and_stops_when_the_tool_grant_goes() {
+    let (d, _g) = decider_world(vec![
+        marker_batch("c1"),
+        common::done(),
+        marker_batch("c2"),
+        common::done(),
+    ])
+    .await;
+    let mut sse = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    assert_eq!(sse.next().await.name, "snapshot");
+    let (run, id, sha) = start(&d.w, "c1").await;
+    let created = sse.next().await;
+    assert_eq!(created.name, "approval.created");
+    assert_eq!(
+        (
+            created.data["can_decide"].clone(),
+            created.data["arguments_sha256"].clone()
+        ),
+        (json!(true), json!(sha))
+    );
+    assert_eq!(
+        created.data["arguments"],
+        json!({"to": MARKER, "body": "b"})
+    );
+    assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
+    let resolved = sse.next().await;
+    assert_eq!(
+        (resolved.name.as_str(), resolved.data["resolution"].as_str()),
+        ("approval.resolved", Some("delegate"))
+    );
+    assert_read_only(&resolved.data, &sha);
+    finish(&d.w, run).await;
+    assert_eq!(delivery_audit(&d, id).await.len(), 1);
+
+    // The tool grant goes: the next frame is read-only (the rule is evaluated per delivery).
+    sqlx::query("DELETE FROM role_binding WHERE subject_id = $1")
+        .bind(dh::uid(&d.w.pool, "bob").await.to_string())
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    let (run, id, sha) = start(&d.w, "c2").await;
+    let created = sse.next().await;
+    assert_eq!(created.data["id"], json!(id));
+    assert_read_only(&created.data, &sha);
+    assert!(delivery_audit(&d, id).await.is_empty());
+    assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}
+
+#[tokio::test]
+async fn when_the_delivery_audit_row_cannot_be_written_nothing_is_delivered() {
+    let (d, _g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    let (run, id, sha) = start(&d.w, "c1").await;
+    sqlx::query(
+        "CREATE FUNCTION refuse_delivery_audit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
+    )
+    .execute(&d.w.pool)
+    .await
+    .unwrap();
+    sqlx::query("CREATE TRIGGER refuse_delivery BEFORE INSERT ON authz_audit FOR EACH ROW WHEN (NEW.verb = 'read' AND NEW.via LIKE 'delegate:%') EXECUTE FUNCTION refuse_delivery_audit()")
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    let path = format!("/v1/delegated/approvals/{id}");
+    let (status, one) = d.get(&d.bob, &path).await;
+    assert_eq!(status, 200);
+    assert_read_only(&one, &sha);
+    let (_, list) = d.get(&d.bob, "/v1/delegated/approvals?state=pending").await;
+    assert_read_only(&items(&list)[0], &sha);
+    sqlx::query("DROP TRIGGER refuse_delivery ON authz_audit")
+        .execute(&d.w.pool)
+        .await
+        .unwrap();
+    let (_, one) = d.get(&d.bob, &path).await;
+    assert_eq!(one["can_decide"], true, "the next read retries the row");
+    assert_eq!(one["arguments"], json!({"to": MARKER, "body": "b"}));
+    assert_eq!(delivery_audit(&d, id).await.len(), 1);
+    assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
+    finish(&d.w, run).await;
+}

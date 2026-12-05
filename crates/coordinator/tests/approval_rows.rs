@@ -62,6 +62,7 @@ fn fixture() -> Fixture {
         decided_at: None,
         agent_run: None,
         parked: false,
+        decided_by: None,
     };
     Fixture { new, view }
 }
@@ -80,6 +81,7 @@ fn resolution(
             resolution,
             audit_reason,
             via: via.to_string(),
+            by: None,
             view: ApprovalView { state, resolution: Some(resolution), decided_at: Some(Utc::now()), ..base.clone() },
             ack: None,
             done,

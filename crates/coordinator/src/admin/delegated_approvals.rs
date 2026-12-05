@@ -5,8 +5,13 @@
 //! - Login session only; every answer comes through `crate::delegation`. An id whose STORED owner is not a target the caller can see for
 //!   the scope answers the same 404 as a missing id; `?user=` unknown or not visible is `delegation::user_not_found`.
 //! - The object is the operator's approval view (tool, reasons, rationale, conversation ref, turn id, agent run with its API key) with
-//!   `arguments_sha256` removed and never any `arguments`, plus `user` (`{id, username, integration}`) and `can_decide: false` (cycle 3
-//!   computes it). Foreground (registry) and parked (stored) approvals both appear, as on the owner route.
+//!   `arguments_sha256` removed and no `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`. Foreground (registry)
+//!   and parked (stored) approvals both appear, as on the owner route.
+//! - `can_decide` (D9) is true only for a PENDING approval whose owner the caller holds `approvals_decide` on AND whose tool resource the
+//!   caller's own grants cover (`delegation::decidable`, the rule the decision route uses too); then, and only then, the object also
+//!   carries `arguments` and `arguments_sha256` exactly as the owner's `/v1/approvals/:id` shows them, after the first-delivery audit
+//!   row of that (delegate, approval) pair is written (D10; if it cannot be written nothing is delivered and `can_decide` stays false).
+//!   The rule is evaluated per delivery, so a frame after a revoke carries neither.
 //! - The stream delivers `approval.created` and `approval.resolved` of visible owners. The grant is re-read before EACH event and at each
 //!   keepalive (the keepalive also re-checks the session and reloads the candidate owners); an owner that is no longer visible gets
 //!   nothing. A grant created while the stream is open starts delivering at the next keepalive.
@@ -32,7 +37,7 @@ use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
 use super::approval_api::{
-    check_state, internal, merged, not_found, parse_id, pending_page, row_view, to_json,
+    arguments_value, check_state, internal, merged, not_found, parse_id, pending_page, row_view, to_json,
     StreamPermit,
 };
 use super::delegated_api::DELEGATED;
@@ -40,8 +45,9 @@ use super::delegated_stream::{session_check, sse_event, too_many_streams, Candid
 use super::error::AdminError;
 use super::pagination::{parse_ts_id, ts_id_key, AdminQuery, Page, PageQuery};
 use super::AdminState;
-use crate::delegation::{self, require_session, Target};
-use crate::turn::approval::{ApprovalEvent, ApprovalView};
+use super::delegated_decision;
+use crate::delegation::{self, require_session, Subject, Target};
+use crate::turn::approval::{ApprovalEvent, ApprovalState, ApprovalView};
 
 const SCOPE: Scope = Scope::ApprovalsRead;
 
@@ -49,6 +55,7 @@ pub(crate) fn routes() -> AdminRoutes {
     AdminRoutes::new()
         .get("/v1/delegated/approvals", list_route, DELEGATED)
         .get("/v1/delegated/approvals/:id", get_route, DELEGATED)
+        .post("/v1/delegated/approvals/:id/decision", delegated_decision::decision_route, DELEGATED)
 }
 
 /// The event stream route, merged outside the request timeout.
@@ -56,7 +63,7 @@ pub(crate) fn stream_routes() -> AdminRoutes {
     AdminRoutes::new().get("/v1/delegated/approvals/events", events_route, DELEGATED)
 }
 
-/// The delegated object: the operator view without `arguments_sha256`, with the owner's label and `can_decide`.
+/// The delegated object: the operator view without `arguments_sha256`, with the owner's label and `can_decide: false`.
 pub(crate) fn delegated_json(view: &ApprovalView, label: &Value) -> Value {
     let mut v = to_json(view);
     if let Some(o) = v.as_object_mut() {
@@ -64,6 +71,47 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value) -> Value {
     }
     v["user"] = label.clone();
     v["can_decide"] = json!(false);
+    v
+}
+
+/// The call's canonical arguments of a pending approval: the registry entry's, or the parked run's stored call.
+pub(crate) async fn canonical_arguments(state: &AdminState, view: &ApprovalView) -> Option<String> {
+    if let Some((_, canonical)) = state.turns.approvals().get(view.id) {
+        return Some(canonical);
+    }
+    if !view.parked {
+        return None;
+    }
+    approval_request::parked_arguments(&state.pool, view.id, view.principal.0).await.ok().flatten()
+}
+
+/// The object a delegate is served for `view` (D6, D9, D10): [`delegated_json`], plus `can_decide: true`, `arguments` and
+/// `arguments_sha256` when `delegation::decidable` allows it. Every failure on the way (a lookup, the audit row) serves the read-only
+/// object: arguments are delivered only when everything that licenses them is in hand.
+pub(crate) async fn project(state: &AdminState, caller: PrincipalId, view: &ApprovalView, label: &Value) -> Value {
+    let mut v = delegated_json(view, label);
+    if view.state != ApprovalState::Pending {
+        return v;
+    }
+    let Some(canonical) = canonical_arguments(state, view).await else {
+        return v;
+    };
+    let subject = Subject { owner: view.principal.0, tool: &view.tool, source: &view.source, canonical_args: Some(&canonical) };
+    let grant = match delegation::decidable(&state.pool, state.policy.as_ref(), caller, true, &subject).await {
+        Ok(Some(g)) => g,
+        Ok(None) => return v,
+        Err(e) => {
+            tracing::error!(error = %e, approval = %view.id, "deciding what a delegate may do with an approval failed");
+            return v;
+        }
+    };
+    if let Err(e) = delegation::record_argument_delivery(&state.pool, view.principal.0, caller, view.id, grant.id).await {
+        tracing::error!(error = %e, approval = %view.id, "writing the argument delivery audit row failed; the arguments are not delivered");
+        return v;
+    }
+    v["can_decide"] = json!(true);
+    v["arguments"] = arguments_value(canonical);
+    v["arguments_sha256"] = json!(view.arguments_sha256);
     v
 }
 
@@ -123,9 +171,11 @@ async fn list_route(
     if q.state.as_deref() == Some("pending") {
         let views = pending_views(&state, &principals).await?;
         let page = pending_page(views, after, page.limit);
-        return Ok(Json(
-            page.map(|v| delegated_json(&v, label_of(&labels, v.principal.0))),
-        ));
+        let mut items = Vec::with_capacity(page.items.len());
+        for v in &page.items {
+            items.push(project(&state, caller, v, label_of(&labels, v.principal.0)).await);
+        }
+        return Ok(Json(Page { items, next_cursor: page.next_cursor }));
     }
     let rows = approval_request::list_page_for(
         &state.pool,
@@ -139,10 +189,9 @@ async fn list_route(
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
     let mut items = Vec::with_capacity(page.items.len());
     for r in &page.items {
-        items.push(delegated_json(
-            &row_view(&state, r).await,
-            label_of(&labels, r.principal),
-        ));
+        items.push(
+            project(&state, caller, &row_view(&state, r).await, label_of(&labels, r.principal)).await,
+        );
     }
     Ok(Json(Page {
         items,
@@ -165,7 +214,7 @@ async fn visible_owner(
     }
 }
 
-/// `GET /v1/delegated/approvals/:id`: the object when its stored owner is visible, never its arguments.
+/// `GET /v1/delegated/approvals/:id`: the object when its stored owner is visible; its arguments only when `project` allows (D9).
 async fn get_route(
     State(state): State<Arc<AdminState>>,
     authed: Authed,
@@ -175,17 +224,14 @@ async fn get_route(
     let id = parse_id(&id)?;
     if let Some((view, _canonical)) = state.turns.approvals().get(id) {
         let target = visible_owner(&state, caller, view.principal.0).await?;
-        return Ok(Json(delegated_json(&view, &target.label())));
+        return Ok(Json(project(&state, caller, &view, &target.label()).await));
     }
     let row = approval_request::get(&state.pool, id)
         .await
         .map_err(internal)?
         .ok_or_else(not_found)?;
     let target = visible_owner(&state, caller, row.principal).await?;
-    Ok(Json(delegated_json(
-        &row_view(&state, &row).await,
-        &target.label(),
-    )))
+    Ok(Json(project(&state, caller, &row_view(&state, &row).await, &target.label()).await))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -222,10 +268,7 @@ impl Feed {
             self.candidates.labels.remove(&owner);
             return None;
         };
-        Some(sse_event(
-            name,
-            &delegated_json(&view, &Target::from_grant(&grant).label()),
-        ))
+        Some(sse_event(name, &project(&self.state, self.caller, &view, &Target::from_grant(&grant).label()).await))
     }
 
     /// Re-checks the session and reloads the candidates; `false` ends the stream. Fails closed: when the session check errors
@@ -248,7 +291,7 @@ impl Feed {
 }
 
 /// `GET /v1/delegated/approvals/events`: a `snapshot` of the visible pending approvals, then `approval.created` and `approval.resolved`
-/// of visible owners, none with arguments. Ends when the session fails, and on broadcast lag after a `reset`.
+/// of visible owners, with arguments only where `project` allows them (`can_decide`). Ends when the session fails, and on broadcast lag after a `reset`.
 async fn events_route(
     State(state): State<Arc<AdminState>>,
     headers: HeaderMap,
@@ -274,10 +317,10 @@ async fn events_route(
         pending_views(&state, &principals).await?
     };
     let labels = delegation::labels(&visible);
-    let items: Vec<Value> = snapshot
-        .iter()
-        .map(|v| delegated_json(v, label_of(&labels, v.principal.0)))
-        .collect();
+    let mut items: Vec<Value> = Vec::with_capacity(snapshot.len());
+    for v in &snapshot {
+        items.push(project(&state, caller, v, label_of(&labels, v.principal.0)).await);
+    }
     let feed = Feed {
         in_snapshot: snapshot.iter().map(|v| v.id).collect(),
         // Every grant's target is a candidate; the per-event `can(SCOPE)` narrows to the scope.

@@ -711,6 +711,7 @@ async fn registry_matches_and_ui_hints_are_not_counted_by_the_limiter() {
             agent_run: None,
             parked: false,
             announced: false,
+            decided_by: None,
         };
         h.deps.turn_control.approvals().register(&key, Owner::new(alice, ALICE), view, "{}".into(), HOUR).expect("the slot is free")
     };

@@ -1052,6 +1052,7 @@ async fn approval_gate(
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
     let mut view = approval::ApprovalView {
         announced: false,
+        decided_by: None,
         id: uuid::Uuid::new_v4(),
         principal: ctx.principal,
         state: approval::ApprovalState::Pending,
@@ -1168,6 +1169,7 @@ async fn approval_gate(
 
     // Step 6: send the resolution to the row task and await its result. The task announces `Resolved` and answers the ack
     // itself, so a turn dropped from here on cannot lose either.
+    let delegate = msg.as_ref().and_then(|m| m.surface.delegate().cloned());
     let (outcome, ack) = match msg {
         Some(mut m) => (outcome_of(Some(&m), &ctx.channel_instance), m.ack.take()),
         None => (outcome_of(None, &ctx.channel_instance), None),
@@ -1182,6 +1184,7 @@ async fn approval_gate(
     resolved_view.state = outcome.state;
     resolved_view.resolution = Some(outcome.resolution);
     resolved_view.decided_at = Some(chrono::Utc::now());
+    resolved_view.decided_by = delegate.as_ref().map(approval::DelegateRef::label);
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     let sent = resolve
         .send(approval_row::RowResolution {
@@ -1189,6 +1192,7 @@ async fn approval_gate(
             resolution: outcome.resolution,
             audit_reason: outcome.audit_reason,
             via: outcome.via,
+            by: delegate.as_ref().map(approval::DelegateRef::decision),
             view: resolved_view.clone(),
             ack,
             done: done_tx,
@@ -1250,13 +1254,11 @@ fn outcome_of(msg: Option<&approval::DecisionMsg>, channel_instance: &str) -> Ou
         (Decision::Approve, _) => {
             Outcome { state: ApprovalState::Approved, resolution: m.surface.resolution(), audit_reason: "approved", via, refusal: None }
         }
-        (Decision::Deny, false) => Outcome {
-            state: ApprovalState::Denied,
-            resolution: m.surface.resolution(),
-            audit_reason: Refusal::Declined.reason(),
-            via,
-            refusal: Some(Refusal::Declined),
-        },
+        (Decision::Deny, false) => {
+            // D10: the owner's designated approver refused; the model is told so, without a name.
+            let r = if m.surface.delegate().is_some() { Refusal::DelegateDenied } else { Refusal::Declined };
+            Outcome { state: ApprovalState::Denied, resolution: m.surface.resolution(), audit_reason: r.reason(), via, refusal: Some(r) }
+        }
         (Decision::Deny, true) => Outcome {
             state: ApprovalState::Denied,
             resolution: Resolution::Admin,
@@ -6828,6 +6830,20 @@ mod tests {
 
     fn msg(decision: approval::Decision, operator: bool, surface: approval::Surface) -> approval::DecisionMsg {
         approval::DecisionMsg { decision, operator, surface, ack: None }
+    }
+
+    #[test]
+    fn a_delegates_decision_is_recorded_as_delegate_and_denies_as_the_designated_approver() {
+        use approval::{ApprovalState as S, Decision as D, DelegateRef, Refusal as R, Resolution as Res, Surface};
+        let by = DelegateRef { id: kubeclaw_store::PrincipalId(uuid::Uuid::from_u128(3)), username: "bob".into(), grant_id: uuid::Uuid::from_u128(4) };
+        let via = format!("delegate:{}", uuid::Uuid::from_u128(3));
+        let ok = outcome_of(Some(&msg(D::Approve, false, Surface::Delegate(by.clone()))), "chan-1");
+        assert_eq!((ok.state, ok.resolution, ok.audit_reason, ok.refusal, ok.via.as_str()), (S::Approved, Res::Delegate, "approved", None, via.as_str()));
+        let no = outcome_of(Some(&msg(D::Deny, false, Surface::Delegate(by))), "chan-1");
+        assert_eq!(
+            (no.state, no.resolution, no.audit_reason, no.refusal, no.via.as_str()),
+            (S::Denied, Res::Delegate, "delegate_denied", Some(R::DelegateDenied), via.as_str())
+        );
     }
 
     #[test]

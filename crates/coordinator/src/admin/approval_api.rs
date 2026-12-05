@@ -162,6 +162,12 @@ pub(crate) fn to_json(view: &ApprovalView) -> Value {
     serde_json::to_value(view).unwrap_or(Value::Null)
 }
 
+/// The `arguments` of an approval object: the canonical string is the digested JSON text; a value that somehow is not JSON is returned
+/// as the string. The owner's view and a deciding delegate's view share it.
+pub(crate) fn arguments_value(canonical: String) -> Value {
+    serde_json::from_str(&canonical).unwrap_or(Value::String(canonical))
+}
+
 /// P8: the caller's stored pending parked requests (unexpired), as approval objects, beside the registry's.
 pub(crate) async fn parked_views(state: &AdminState, principal: PrincipalId) -> Result<Vec<ApprovalView>, AdminError> {
     let rows = approval_request::list_parked_pending(&state.pool, principal.0).await.map_err(internal)?;
@@ -368,8 +374,7 @@ async fn get_route(
     if let Some((view, canonical)) = state.turns.approvals().get(id) {
         if view.principal == principal {
             let mut v = to_json(&view);
-            // The canonical string is the digested JSON text; a value that somehow is not JSON is returned as the string.
-            v["arguments"] = serde_json::from_str(&canonical).unwrap_or(Value::String(canonical));
+            v["arguments"] = arguments_value(canonical);
             return Ok(Json(v));
         }
     }
@@ -380,7 +385,7 @@ async fn get_route(
             // P8: a pending, unexpired PARKED request shows its call's arguments to its owner, exactly as a registry entry does.
             if row.parked && row.state == "pending" && row.expires_at > chrono::Utc::now() {
                 if let Some(args) = approval_request::parked_arguments(&state.pool, id, principal.0).await.map_err(internal)? {
-                    v["arguments"] = serde_json::from_str(&args).unwrap_or(Value::String(args));
+                    v["arguments"] = arguments_value(args);
                 }
             }
             Ok(Json(v))
@@ -391,12 +396,21 @@ async fn get_route(
 
 #[derive(Deserialize)]
 pub(crate) struct DecisionBody {
-    decision: String,
-    arguments_sha256: String,
+    pub(crate) decision: String,
+    pub(crate) arguments_sha256: String,
 }
 
 pub(crate) fn not_pending(state: ApprovalState) -> AdminError {
     AdminError::conflict("not_pending", "the approval is no longer pending").with_state(state.as_str())
+}
+
+/// The `decision` of a decision body: `approve` or `deny`, else `400 invalid_decision`.
+pub(crate) fn parse_decision(decision: &str) -> Result<Decision, AdminError> {
+    match decision {
+        "approve" => Ok(Decision::Approve),
+        "deny" => Ok(Decision::Deny),
+        _ => Err(AdminError::bad_request("invalid_decision", "decision must be \"approve\" or \"deny\"").with_field("decision")),
+    }
 }
 
 /// `POST /v1/approvals/:id/decision`: approve or deny a pending approval, bound to its arguments digest.
@@ -408,16 +422,7 @@ async fn decision_route(
 ) -> Result<Response, AdminError> {
     let principal = approver_for(principal, credential)?;
     let id = parse_id(&id)?;
-    let decision = match body.decision.as_str() {
-        "approve" => Decision::Approve,
-        "deny" => Decision::Deny,
-        _ => {
-            return Err(
-                AdminError::bad_request("invalid_decision", "decision must be \"approve\" or \"deny\"")
-                    .with_field("decision"),
-            )
-        }
-    };
+    let decision = parse_decision(&body.decision)?;
     let (ack, acked) = tokio::sync::oneshot::channel();
     let decided = state.turns.approvals().decide_by_id(
         id,

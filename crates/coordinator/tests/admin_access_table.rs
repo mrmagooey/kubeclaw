@@ -119,6 +119,8 @@ fn the_table_has_no_duplicates_and_includes_the_v1_routes() {
         ("GET", "/v1/delegated/approvals"),
         ("GET", "/v1/delegated/approvals/:id"),
         ("GET", "/v1/delegated/approvals/events"),
+    ("POST", "/v1/delegated/approvals/:id/decision"),
+        ("POST", "/v1/delegated/approvals/:id/decision"),
         ("GET", "/v1/delegated/activity"),
         ("GET", "/v1/delegated/activity/events"),
         ("GET", "/v1/delegated/runs"),

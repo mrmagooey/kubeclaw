@@ -89,6 +89,8 @@ pub struct RowResolution {
     pub resolution: Resolution,
     pub audit_reason: &'static str,
     pub via: String,
+    /// The delegate behind the decision (D10), stored with the resolution.
+    pub by: Option<kubeclaw_store::approval_request::DelegateDecision>,
     /// The resolved view the gate intends (state, resolution and `decided_at` set). The task announces it after the write, or
     /// the cancelled / `record_failed` form of it when an approval did not commit.
     pub view: ApprovalView,
@@ -215,7 +217,7 @@ async fn write_resolution(
     approving: &AtomicBool,
     turn_control: &TurnControl,
 ) {
-    let RowResolution { state, resolution, audit_reason, via, view: intended, ack, done } = r;
+    let RowResolution { state, resolution, audit_reason, via, by, view: intended, ack, done } = r;
     approving.store(state == ApprovalState::Approved, Ordering::SeqCst);
     #[cfg(any(test, feature = "test-hooks"))]
     if *TEST_RESOLVE_PANIC.lock().unwrap() == Some(view.id) {
@@ -228,7 +230,7 @@ async fn write_resolution(
             tokio::time::sleep(d).await;
         }
     }
-    let committed = write(pool, view, qualified_tool, state, resolution, audit_reason, &via).await;
+    let committed = write(pool, view, qualified_tool, state, resolution, audit_reason, &via, by).await;
     // The task announces what it wrote, so a gate dropped after the commit still produces the event and the ack.
     let mut announced = intended;
     if state == ApprovalState::Approved && !committed {
@@ -243,6 +245,7 @@ async fn write_resolution(
 }
 
 /// The transactional write with its fallbacks; `true` when the transaction committed with `state`.
+#[allow(clippy::too_many_arguments)]
 async fn write(
     pool: &PgPool,
     view: &ApprovalView,
@@ -251,6 +254,7 @@ async fn write(
     resolution: Resolution,
     audit_reason: &str,
     via: &str,
+    by: Option<approval_request::DelegateDecision>,
 ) -> bool {
     let (state_s, resolution_s) = (state.as_str(), resolution.as_str());
     let audit = ApprovalAudit {
@@ -262,7 +266,7 @@ async fn write(
         rationale: view.rationale.as_deref(),
         agent_run: view.agent_run.as_ref().map(|a| a.id),
     };
-    match approval_request::resolve_with_audit(pool, view.id, state_s, resolution_s, &audit).await {
+    match approval_request::resolve_with_audit_by(pool, view.id, state_s, resolution_s, &audit, by).await {
         Ok(true) => return true,
         Ok(false) => {
             // The row left `pending` by another path (the startup sweep, or a cancel). It is already closed, so there is
