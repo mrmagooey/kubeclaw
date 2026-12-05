@@ -502,7 +502,9 @@ pub(crate) struct IntegrationRequest {
 
 /// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): flags or unflags an integration user. A flagged
 /// user can never be a delegate and its existing grants as a delegate stop being active at once; who may be a target is unchanged.
-/// 404 for an unknown or erased user. Writes one detail audit row naming the user and the new value.
+/// 404 for an unknown or erased user. F7 (docs/reviews/2026-12-06-rbac-review-triage.md): the user-target escalation guard applies
+/// (`escalation::user_reach`), clearing the flag of a user who holds in-force grants as delegate (it revives them) also needs
+/// `admin admin:access_grants`, and the detail audit row is written in the transaction of the change.
 #[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub async fn set_integration_route(
     State(state): State<Arc<AdminState>>,
@@ -512,19 +514,44 @@ pub async fn set_integration_route(
 ) -> Result<Json<UserSummary>, AdminError> {
     let user = load_user(&state, &username).await?;
     let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;
-    let updated = kubeclaw_store::access_grant::set_integration(&state.pool, id, body.integration)
-        .await
-        .map_err(|_| AdminError::internal())?;
+    integration_guard(&state, principal, id, &username, body.integration).await?;
+    let updated =
+        kubeclaw_store::access_grant::set_integration_as(&state.pool, id, body.integration, Some((principal.0, &username)))
+            .await
+            .map_err(|_| AdminError::internal())?;
     if !updated {
         // Erased since the lookup, or erased: nothing was written.
         return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
     }
-    // The detail audit row is best effort by design: the flag is already set and a failed insert is only logged.
-    let reason = format!("user integration flag set: user={username} integration={}", body.integration);
-    if let Err(e) =
-        kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "admin:users", "allow", &reason, Some("admin")).await
-    {
-        tracing::error!(error = %e, "writing a user integration audit row failed");
-    }
     Ok(Json(load_user(&state, &username).await?))
+}
+
+/// F7: the actor must dominate the user's reach, and clearing the flag of a user with in-force grants as delegate needs
+/// `admin admin:access_grants` (the grants become active again).
+async fn integration_guard(
+    state: &AdminState,
+    principal: PrincipalId,
+    target: uuid::Uuid,
+    username: &str,
+    integration: bool,
+) -> Result<(), AdminError> {
+    let internal = |_| AdminError::internal();
+    let actor_grants = state.policy.effective_grants(principal).await.map_err(internal)?;
+    let target_grants = escalation::user_reach(state, PrincipalId(target)).await.map_err(internal)?;
+    let mut refusal = escalation::not_dominated(&actor_grants, &target_grants);
+    if refusal.is_none() && !integration && !actor_grants.allows(kubeclaw_policy::Verb::Admin, "admin:access_grants") {
+        let dormant = kubeclaw_store::access_grant::in_force_scopes_as_delegate(&state.pool, target)
+            .await
+            .map_err(internal)?;
+        if !dormant.is_empty() {
+            refusal = Some(escalation::NotDominated { missing_grant: "admin admin:access_grants".to_string() });
+        }
+    }
+    match refusal {
+        None => Ok(()),
+        Some(err) => {
+            escalation::log_refusal(&state.pool, principal, "user", username, "set_integration", &err).await;
+            Err(AdminError::forbidden_because("escalation_refused", err.to_string()))
+        }
+    }
 }

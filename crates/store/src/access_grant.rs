@@ -428,13 +428,35 @@ pub async fn set_integration(
     user_id: Uuid,
     integration: bool,
 ) -> anyhow::Result<bool> {
+    set_integration_as(pool, user_id, integration, None).await
+}
+
+/// `set_integration` that, when `actor` is `Some((operator, username))`, writes the detail audit row (verb `admin`, resource
+/// `admin:users`, reason `user integration flag set: user=<name> integration=<bool>`, via `admin`) in the same transaction, so the flag
+/// never changes without it (docs/reviews/2026-12-06-rbac-review-triage.md F7).
+pub async fn set_integration_as(
+    pool: &PgPool,
+    user_id: Uuid,
+    integration: bool,
+    actor: Option<(Uuid, &str)>,
+) -> anyhow::Result<bool> {
+    let mut tx = pool.begin().await?;
     let done =
         sqlx::query(r#"UPDATE "user" SET integration = $2 WHERE id = $1 AND erased_at IS NULL"#)
             .bind(user_id)
             .bind(integration)
-            .execute(pool)
+            .execute(&mut *tx)
             .await?;
-    Ok(done.rows_affected() == 1)
+    let updated = done.rows_affected() == 1;
+    if let (Some((operator, username)), true) = (actor, updated) {
+        let reason = crate::audit::scrub_audit_text(
+            &format!("user integration flag set: user={username} integration={integration}"),
+            1024,
+        );
+        crate::audit::insert_audit(&mut *tx, operator, "admin", "admin:users", "allow", &reason, Some("admin")).await?;
+    }
+    tx.commit().await?;
+    Ok(updated)
 }
 
 #[cfg(test)]
