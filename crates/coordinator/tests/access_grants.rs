@@ -1718,6 +1718,43 @@ async fn the_grantor_qualifies_scan_is_bounded_and_a_walk_of_the_cursor_still_fi
 }
 
 #[tokio::test]
+async fn without_read_admin_users_an_unavailable_user_looks_like_an_unknown_one_on_create() {
+    let w = world(None).await;
+    for (name, status) in [("dis", "disabled"), ("pen", "pending")] {
+        add_user(&w.pool, name).await;
+        sqlx::query(r#"UPDATE "user" SET status = $2 WHERE username = $1"#)
+            .bind(name)
+            .bind(status)
+            .execute(&w.pool)
+            .await
+            .unwrap();
+    }
+    let erased = add_user(&w.pool, "gone").await;
+    sqlx::query(r#"UPDATE "user" SET erased_at = now() WHERE id = $1"#)
+        .bind(erased)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let op = w.operator("op", &[("read", "admin:usage")]).await; // admin:access_grants, no read admin:users
+    let reader = w.operator("rd", &[("read", "admin:users"), ("read", "admin:usage")]).await;
+    for (slot, side) in [("delegate", "alice"), ("target", "bob")] {
+        for name in ["nobody", "dis", "pen", "gone"] {
+            let (delegate, target) = if slot == "delegate" { (name, side) } else { (side, name) };
+            let (s, v) = w.grant_as(&op, delegate, target, &["usage_read"]).await;
+            assert_eq!(
+                (s, code(&v), v["field"].as_str(), v["message"].clone()),
+                (404, "not_found", Some(slot), json!(format!("no user named `{name}`"))),
+                "{slot}={name} without read admin:users"
+            );
+            // The twin: a caller who can read the user directory is told what is wrong.
+            let (s, v) = w.grant_as(&reader, delegate, target, &["usage_read"]).await;
+            let want = if name == "nobody" { (404, "not_found") } else if slot == "delegate" { (409, "delegate_unavailable") } else { (409, "target_unavailable") };
+            assert_eq!((s, code(&v)), want, "{slot}={name} with read admin:users: {v}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn every_refusal_has_its_own_code_one_status_a_field_and_a_message_that_says_what_to_change()
 {
     let w = world(None).await;

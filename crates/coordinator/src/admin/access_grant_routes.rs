@@ -186,7 +186,7 @@ async fn user_filter(
     let Some(name) = name else { return Ok(None) };
     match kubeclaw_store::rbac::user_id_by_username(&state.pool, name).await {
         Ok(Some(id)) => Ok(Some(id)),
-        Ok(None) => Err(AdminError::not_found(format!("no user named `{name}`")).with_field(field)),
+        Ok(None) => Err(not_found_user(name, field)),
         Err(e) => Err(internal("user lookup", e)),
     }
 }
@@ -407,8 +407,39 @@ async fn create_route(
             "grant_exists",
             "an active grant for this delegate and target exists; revoke it first",
         )),
-        CreateOutcome::Refused(r) => Err(refusal_error(r)),
+        CreateOutcome::Refused(r) => Err(refusal_for(&state, principal, &body.delegate, &body.target, r).await?),
     }
+}
+
+/// [`refusal_error`] for a caller of the create route. Whether a username exists is the user directory's to tell (`read admin:users`):
+/// a caller without it gets the same `404 not_found` (with the field) for a user that is unavailable (disabled, pending, erased) as for
+/// one that does not exist, so the create route is no oracle for either. A caller who holds it keeps the precise `409 *_unavailable`.
+async fn refusal_for(
+    state: &AdminState,
+    caller: PrincipalId,
+    delegate: &str,
+    target: &str,
+    r: Refusal,
+) -> Result<AdminError, AdminError> {
+    let (name, field) = match r {
+        Refusal::DelegateUnavailable => (delegate, "delegate"),
+        Refusal::TargetUnavailable => (target, "target"),
+        other => return Ok(refusal_error(other)),
+    };
+    let held = state
+        .policy
+        .effective_grants(caller)
+        .await
+        .map_err(|e| internal("grant lookup", e))?;
+    if held.allows(kubeclaw_policy::Verb::Read, "admin:users") {
+        return Ok(refusal_error(r));
+    }
+    Ok(not_found_user(name, field))
+}
+
+/// The one answer for a username the caller may not tell apart: no such user.
+fn not_found_user(name: &str, field: &str) -> AdminError {
+    AdminError::not_found(format!("no user named `{name}`")).with_field(field)
 }
 
 /// The error of a store refusal: its own code, one status per code, a message that says what to change, and the field at fault.

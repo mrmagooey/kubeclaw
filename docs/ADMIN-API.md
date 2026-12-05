@@ -370,6 +370,8 @@ Order: body shape and scope names (`400 unknown_scope`, `no_scopes`, both with f
 
 An expired, unrevoked grant of the pair is revoked by the create.
 
+`delegate_unavailable` and `target_unavailable` are told only to a caller who also holds `read admin:users`. A caller without it gets the same `404 not_found` (with `field` `delegate` or `target`) for an unavailable user as for an unknown username, so the route does not reveal which usernames exist.
+
 Expiry: `expires_at` must be in the future (`400 expiry_in_past`). With `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` set on the coordinator, a grant without `expires_at` gets now plus that many seconds and a later one is `400 expiry_too_long`; unset (the default), a grant without `expires_at` never expires.
 
 Audit: besides the access check's own allow row, one `authz_audit` row (verb `admin`, resource `admin:access_grants`, verdict `allow`, via `admin`) names the grant id, delegate, target and scopes, with reason `access grant created: id=<uuid> delegate=<name> target=<name> scopes=<a,b>`. The free-text `reason` of the grant stays out of it.
