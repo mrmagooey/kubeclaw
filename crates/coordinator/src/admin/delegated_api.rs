@@ -11,12 +11,11 @@
 
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::Json;
-use kubeclaw_store::access_grant::{self, ListFilter, Scope};
+use kubeclaw_store::access_grant::Scope;
 use kubeclaw_store::usage::{self as store, GroupBy, ReportFilters};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,7 +26,7 @@ use super::error::AdminError;
 use super::pagination::{AdminQuery, Page};
 use super::usage_routes::{report_range, rows_response, ReportRowResponse};
 use super::AdminState;
-use crate::delegation::{self, require_session, Selection};
+use crate::delegation::{self, require_session};
 
 /// A session or an API key; the answer is about the caller only.
 const OWN: Access = Access::Authenticated {
@@ -60,20 +59,9 @@ async fn mine_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
 ) -> Result<Json<Page<Value>>, AdminError> {
-    let rows = access_grant::list_for_target(&state.pool, principal.0)
+    let rows = delegation::watchers(&state.pool, principal)
         .await
         .map_err(|e| internal("mine", e))?;
-    let filter = ListFilter {
-        target: Some(principal.0),
-        active_only: true,
-        ..Default::default()
-    };
-    let active: HashSet<Uuid> = access_grant::list(&state.pool, filter)
-        .await
-        .map_err(|e| internal("mine", e))?
-        .into_iter()
-        .map(|g| g.id)
-        .collect();
     let items = rows
         .iter()
         .map(|g| {
@@ -85,7 +73,7 @@ async fn mine_route(
                 "granted_at": g.created_at,
                 "expires_at": g.expires_at,
                 "revoked_at": g.revoked_at,
-                "active": active.contains(&g.id),
+                "active": g.active,
             })
         })
         .collect();
@@ -104,13 +92,10 @@ async fn users_route(
     authed: Authed,
 ) -> Result<Json<Page<Value>>, AdminError> {
     let caller = require_session(&authed)?;
-    let all = access_grant::active_for_delegate(&state.pool, caller.0)
+    let all = delegation::targets(&state.pool, caller)
         .await
         .map_err(|e| internal("users", e))?;
-    let items = all
-        .iter()
-        .map(|g| delegation::Target::from_grant(g).view())
-        .collect();
+    let items = all.iter().map(delegation::Target::view).collect();
     Ok(Json(Page {
         items,
         next_cursor: None,
@@ -197,11 +182,7 @@ async fn delegated_usage_route(
                 .with_field("user"),
         );
     };
-    let Selection::One(target) =
-        delegation::resolve_user(&state.pool, caller, Scope::UsageRead, Some(user)).await?
-    else {
-        return Err(delegation::user_not_found());
-    };
+    let target = delegation::resolve_one(&state.pool, caller, Scope::UsageRead, user).await?;
     let range = report_range(q.from.as_deref(), q.to.as_deref())?;
     usage_of(&state, target.id, range, Some(target.label())).await
 }

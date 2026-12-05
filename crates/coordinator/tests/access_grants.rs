@@ -1050,3 +1050,97 @@ async fn erasing_a_user_reports_and_removes_the_grants_on_both_sides() {
         .unwrap();
     assert_eq!(left, 1);
 }
+
+// ------------------------------------------------------------------------------------------------ review follow-ups
+
+#[tokio::test]
+async fn a_grant_on_another_target_or_of_another_scope_opens_nothing_and_looks_like_an_unknown_user(
+) {
+    let w = world(None).await;
+    w.spend("bob", "m1", 100).await;
+    add_user(&w.pool, "dave").await;
+    w.spend("dave", "m1", 100).await;
+    let unknown = w
+        .get("/v1/delegated/usage?user=nobody", &w.login("carol").await)
+        .await;
+    assert_eq!(unknown.0, 404);
+    // (a) carol holds usage_read on dave only: bob is another target.
+    w.grant("carol", "dave", &["usage_read"]).await;
+    let carol = w.login("carol").await;
+    assert_eq!(w.get("/v1/delegated/usage?user=bob", &carol).await, unknown);
+    assert_eq!(w.get("/v1/delegated/usage?user=dave", &carol).await.0, 200);
+    // (b) alice holds an activity-only grant on bob: not usage_read.
+    w.grant("alice", "bob", &["activity"]).await;
+    let alice = w.login("alice").await;
+    assert_eq!(w.get("/v1/delegated/usage?user=bob", &alice).await, unknown);
+    let (_, users) = w.get("/v1/delegated/users", &alice).await;
+    assert_eq!(users["items"].as_array().unwrap().len(), 1, "{users}");
+}
+
+#[tokio::test]
+async fn mine_shows_a_grant_inactive_once_its_delegate_is_flagged_integration() {
+    let w = world(None).await;
+    w.grant("alice", "bob", &["usage_read"]).await;
+    let bob = w.login("bob").await;
+    let active = |v: &Value| v["items"][0]["active"].clone();
+    assert_eq!(
+        active(&w.get("/v1/access-grants/mine", &bob).await.1),
+        json!(true)
+    );
+    let (s, _) = w
+        .call(
+            Method::PUT,
+            "/admin/users/alice/integration",
+            &w.root,
+            Some(json!({"integration": true})),
+        )
+        .await;
+    assert_eq!(s, 200);
+    let (_, v) = w.get("/v1/access-grants/mine", &bob).await;
+    assert_eq!(
+        (active(&v), v["items"].as_array().unwrap().len()),
+        (json!(false), 1)
+    );
+}
+
+#[tokio::test]
+async fn an_erased_target_drops_out_of_the_delegates_view_and_the_integration_route_answers_404() {
+    let w = world(None).await;
+    w.spend("bob", "m1", 100).await;
+    w.grant("alice", "bob", &["usage_read"]).await;
+    let alice = w.login("alice").await;
+    assert_eq!(w.get("/v1/delegated/usage?user=bob", &alice).await.0, 200);
+    // The grant row stays (as if an erase had not removed it): the active rule alone must hide the target.
+    sqlx::query(r#"UPDATE "user" SET erased_at = now() WHERE username = 'bob'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (_, users) = w.get("/v1/delegated/users", &alice).await;
+    assert!(users["items"].as_array().unwrap().is_empty(), "{users}");
+    assert_eq!(w.get("/v1/delegated/usage?user=bob", &alice).await.0, 404);
+    let (s, v) = w
+        .call(
+            Method::PUT,
+            "/admin/users/bob/integration",
+            &w.root,
+            Some(json!({"integration": true})),
+        )
+        .await;
+    assert_eq!((s, code(&v)), (404, "not_found"), "{v}");
+}
+
+#[tokio::test]
+async fn a_tool_scoped_api_key_is_refused_on_the_delegated_and_mine_routes() {
+    let w = world(None).await;
+    w.grant("alice", "bob", &["usage_read"]).await;
+    let alice = w.login("alice").await;
+    let scoped = w
+        .api_key(&alice, "alice", json!({"tools": ["plain"]}))
+        .await;
+    for path in ["/v1/delegated/users", "/v1/access-grants/mine"] {
+        let (s, v) = w.get(path, &scoped).await;
+        assert_eq!((s, code(&v)), (403, "key_scope"), "{path}: {v}");
+        // Twin: the session of the same user passes.
+        assert_eq!(w.get(path, &alice).await.0, 200, "{path}");
+    }
+}

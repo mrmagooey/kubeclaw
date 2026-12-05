@@ -548,6 +548,15 @@ impl CoordinatorConfig {
         out
     }
 
+    /// The namespace the admin API reports and acts in: `KUBECLAW_NAMESPACE`, or the default when unset.
+    pub fn admin_namespace(&self) -> String {
+        if self.namespace.is_empty() {
+            crate::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
+        } else {
+            self.namespace.clone()
+        }
+    }
+
     /// Every catalog entry id the coordinator itself spends a credential of: `anthropic` first, the LLM provider entries, then the gateway
     /// chat and embeddings upstreams; deduplicated. The admin registration warning ("bypasses accounting") reads it.
     pub fn llm_credential_ids(&self) -> Vec<String> {
@@ -727,8 +736,7 @@ impl CoordinatorConfig {
         let agent_max_chain_depth = parse_agent_max_chain_depth(lookup("KUBECLAW_AGENT_MAX_CHAIN_DEPTH").as_deref())?;
         let agent_max_run_depth = parse_agent_max_run_depth(lookup("KUBECLAW_AGENT_MAX_RUN_DEPTH").as_deref())?;
         let agent_run_api = parse_true_false("KUBECLAW_AGENT_RUN_API", lookup("KUBECLAW_AGENT_RUN_API").as_deref(), false)?;
-        let agent_run_api_max_per_principal = parse_agent_run_api_max_per_principal(lookup("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL").as_deref())?;
-        let access_grant_max_ttl_secs = parse_access_grant_max_ttl(lookup("KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS").as_deref())?;
+        let (agent_run_api_max_per_principal, access_grant_max_ttl_secs) = parse_api_limits(lookup)?;
         let model_windows = parse_model_windows(lookup("KUBECLAW_MODEL_CONTEXT_WINDOWS").as_deref())?;
         let background = BackgroundConfig::from_lookup(|k| lookup(k))?;
         let listener_tls = ListenerTlsFiles::from_lookup(|k| var(k).ok())?;
@@ -785,7 +793,8 @@ impl CoordinatorConfig {
             agent_max_chain_depth,
             agent_max_run_depth,
             agent_run_api,
-            agent_run_api_max_per_principal, access_grant_max_ttl_secs,
+            agent_run_api_max_per_principal,
+            access_grant_max_ttl_secs,
             model_windows,
             llm: crate::llm::routing_config::LlmRouting::from_lookup(lookup)?,
             oidc_issuer,
@@ -1288,6 +1297,14 @@ pub fn parse_agent_run_api_max_per_principal(raw: Option<&std::ffi::OsStr>) -> a
         crate::turn::control::MAX_AGENT_RUN_API_MAX_PER_PRINCIPAL as u64,
     )?;
     Ok(u32::try_from(n)?)
+}
+
+/// The per-user limits of the user-facing APIs: `(KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL, KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS)`.
+fn parse_api_limits(lookup: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> anyhow::Result<(u32, Option<u64>)> {
+    Ok((
+        parse_agent_run_api_max_per_principal(lookup("KUBECLAW_AGENT_RUN_API_MAX_PER_PRINCIPAL").as_deref())?,
+        parse_access_grant_max_ttl(lookup("KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS").as_deref())?,
+    ))
 }
 
 /// Parses `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS`: unset or empty = no maximum; otherwise ASCII digits within `60..=u32::MAX`.

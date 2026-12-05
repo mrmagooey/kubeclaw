@@ -506,7 +506,7 @@ pub(crate) struct IntegrationRequest {
 
 /// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): flags or unflags an integration user. A flagged
 /// user can never be a delegate and its existing grants as a delegate stop being active at once; who may be a target is unchanged.
-/// 404 for an unknown user. Writes one detail audit row naming the user and the new value.
+/// 404 for an unknown or erased user. Writes one detail audit row naming the user and the new value.
 #[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub async fn set_integration_route(
     State(state): State<Arc<AdminState>>,
@@ -516,9 +516,13 @@ pub async fn set_integration_route(
 ) -> Result<Json<UserSummary>, AdminError> {
     let user = load_user(&state, &username).await?;
     let id = uuid::Uuid::parse_str(&user.user_id).map_err(|_| AdminError::internal())?;
-    kubeclaw_store::access_grant::set_integration(&state.pool, id, body.integration)
+    let updated = kubeclaw_store::access_grant::set_integration(&state.pool, id, body.integration)
         .await
         .map_err(|_| AdminError::internal())?;
+    if !updated {
+        // Erased since the lookup, or erased: nothing was written.
+        return Err(AdminError::not_found(format!("no user named `{username}`")).with_field("username"));
+    }
     let reason = format!("user integration flag set: user={username} integration={}", body.integration);
     if let Err(e) =
         kubeclaw_store::audit::insert_audit(&state.pool, principal.0, "admin", "admin:users", "allow", &reason, Some("admin")).await

@@ -697,12 +697,9 @@ pub async fn build_wiring(base: Base, externals: Externals) -> anyhow::Result<Wi
         .with_tool_shm_max_mib(config.background.shm_max_mib)
         .with_egress_profiles(egress_profiles.clone())
         .with_llm_credential_ids(audio.extend(config.llm_credential_ids()))
-        .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs).with_access_grant_max_ttl_secs(config.access_grant_max_ttl_secs)
-        .with_kubeclaw_namespace(if config.namespace.is_empty() {
-            crate::admin::DEFAULT_KUBECLAW_NAMESPACE.to_string()
-        } else {
-            config.namespace.clone()
-        })
+        .with_channel_token_max_ttl_secs(config.channel_token_max_ttl_secs)
+        .with_access_grant_max_ttl_secs(config.access_grant_max_ttl_secs)
+        .with_kubeclaw_namespace(config.admin_namespace())
         .with_health(health.clone())
         .with_secrets(secret_writer.clone(), secrets_cfg.clone())
         .with_admin_oidc_audience(config.admin_oidc.as_ref().map(|c| c.audience.clone()))

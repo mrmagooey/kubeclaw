@@ -77,6 +77,8 @@ pub struct GrantRow {
     pub created_at: DateTime<Utc>,
     pub expires_at: Option<DateTime<Utc>>,
     pub revoked_at: Option<DateTime<Utc>>,
+    /// The [`ACTIVE`] rule evaluated by the database at read time (the grant gives the delegate access now).
+    pub active: bool,
 }
 
 impl GrantRow {
@@ -144,35 +146,48 @@ impl Refusal {
 }
 
 /// Result of [`create`].
-#[allow(clippy::large_enum_variant)] // returned once per request; boxing would only burden callers
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateOutcome {
-    Created(GrantRow),
+    Created(Box<GrantRow>),
     /// An unrevoked, unexpired grant for the pair exists (D13: change scopes by revoke plus create).
     Exists,
     Refused(Refusal),
 }
 
-/// Filter of [`list`]. `active_only` applies the same rule as [`active_for_delegate`].
+/// Filter of [`list`]. `active` applies the same rule as [`active_for_delegate`]: `Some(true)` only active grants, `Some(false)` only
+/// the others, `None` all. It is applied in the query, before the limit.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ListFilter {
     pub delegate: Option<Uuid>,
     pub target: Option<Uuid>,
-    pub active_only: bool,
+    pub active: Option<bool>,
 }
 
-/// The one definition of "active" (aliases: `g` grant, `d` delegate user, `t` target user). Used by every query that decides visibility.
-const ACTIVE: &str = "g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
-    AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.erased_at IS NULL";
+/// The one definition of "active" (aliases: `g` grant, `d` delegate user, `t` target user), as a macro so `concat!` can build the
+/// select list and the filters from the same text.
+macro_rules! active_sql {
+    () => {
+        "g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
+         AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.erased_at IS NULL"
+    };
+}
 
-/// Select list and joins shared by every read: `g` grant, `d` delegate, `t` target, `b` grantor.
-const SELECT: &str = r#"SELECT g.id, g.delegate_id, d.username AS delegate_username, d.integration AS delegate_integration,
+/// [`active_sql`] as a value, for the filters.
+const ACTIVE: &str = active_sql!();
+
+/// Select list and joins shared by every read: `g` grant, `d` delegate, `t` target, `b` grantor; `active` is the rule evaluated.
+const SELECT: &str = concat!(
+    r#"SELECT g.id, g.delegate_id, d.username AS delegate_username, d.integration AS delegate_integration,
         g.target_id, t.username AS target_username, t.integration AS target_integration, g.scopes,
-        g.granted_by, b.username AS granted_by_username, g.reason, g.created_at, g.expires_at, g.revoked_at
+        g.granted_by, b.username AS granted_by_username, g.reason, g.created_at, g.expires_at, g.revoked_at,
+        ("#,
+    active_sql!(),
+    r#") AS active
     FROM access_grant g
     JOIN "user" d ON d.id = g.delegate_id
     JOIN "user" t ON t.id = g.target_id
-    JOIN "user" b ON b.id = g.granted_by"#;
+    JOIN "user" b ON b.id = g.granted_by"#
+);
 
 /// Creates a grant. In one transaction: validates both users (locked `FOR SHARE`), revokes an EXPIRED unrevoked grant of the pair (so
 /// it does not block the new one; `revoked_by` is the grantor), then inserts. An unexpired unrevoked grant of the pair gives
@@ -213,8 +228,9 @@ pub async fn create(pool: &PgPool, new: &NewGrant) -> anyhow::Result<CreateOutco
         return Ok(CreateOutcome::Exists);
     };
     let row = fetch_one(&mut tx, id).await?;
+    audit_row(&mut tx, new.granted_by, &describe("created", &row)).await?;
     tx.commit().await?;
-    Ok(CreateOutcome::Created(row))
+    Ok(CreateOutcome::Created(Box::new(row)))
 }
 
 fn check_input(new: &NewGrant) -> Option<Refusal> {
@@ -259,14 +275,51 @@ async fn fetch_one(tx: &mut sqlx::PgConnection, id: Uuid) -> anyhow::Result<Gran
         .await?)
 }
 
-/// Revokes grant `id` (kept as history). False when the id is unknown or the grant is already revoked.
-pub async fn revoke(pool: &PgPool, id: Uuid, revoked_by: Uuid) -> anyhow::Result<bool> {
-    let done = sqlx::query("UPDATE access_grant SET revoked_at = now(), revoked_by = $2 WHERE id = $1 AND revoked_at IS NULL")
-        .bind(id)
-        .bind(revoked_by)
-        .execute(pool)
-        .await?;
-    Ok(done.rows_affected() == 1)
+/// Revokes grant `id` (kept as history) and returns it as revoked; `None` when the id is unknown or the grant is already revoked.
+/// The detail audit row is written in the same transaction.
+pub async fn revoke(pool: &PgPool, id: Uuid, revoked_by: Uuid) -> anyhow::Result<Option<GrantRow>> {
+    let mut tx = pool.begin().await?;
+    let done: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE access_grant SET revoked_at = now(), revoked_by = $2 WHERE id = $1 AND revoked_at IS NULL RETURNING id",
+    )
+    .bind(id)
+    .bind(revoked_by)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = done else { return Ok(None) };
+    let row = fetch_one(&mut tx, id).await?;
+    audit_row(&mut tx, revoked_by, &describe("revoked", &row)).await?;
+    tx.commit().await?;
+    Ok(Some(row))
+}
+
+/// The detail `authz_audit` row of a create or revoke (D8): the operator, resource `admin:access_grants`, naming grant, delegate,
+/// target and scopes. Written in the transaction of the change, so a grant never exists or ends without it.
+async fn audit_row(
+    tx: &mut sqlx::PgConnection,
+    operator: Uuid,
+    reason: &str,
+) -> anyhow::Result<()> {
+    crate::audit::insert_audit(
+        &mut *tx,
+        operator,
+        "admin",
+        "admin:access_grants",
+        "allow",
+        reason,
+        Some("admin"),
+    )
+    .await
+}
+
+fn describe(verb: &str, g: &GrantRow) -> String {
+    format!(
+        "access grant {verb}: id={} delegate={} target={} scopes={}",
+        g.id,
+        g.delegate_username,
+        g.target_username,
+        g.scopes.join(",")
+    )
 }
 
 /// One grant by id, active or not (operator view).
@@ -281,19 +334,18 @@ pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<GrantRow>> {
 pub async fn list(pool: &PgPool, filter: ListFilter) -> anyhow::Result<Vec<GrantRow>> {
     let sql = format!(
         "{SELECT} WHERE ($1::uuid IS NULL OR g.delegate_id = $1) AND ($2::uuid IS NULL OR g.target_id = $2) \
-         AND (NOT $3 OR ({ACTIVE})) ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
+         AND ($3::bool IS NULL OR $3 = ({ACTIVE})) ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
     );
     Ok(sqlx::query_as(&sql)
         .bind(filter.delegate)
         .bind(filter.target)
-        .bind(filter.active_only)
+        .bind(filter.active)
         .fetch_all(pool)
         .await?)
 }
 
 /// Every grant (active and past) in which `target_id` is the target, newest first, at most [`LIST_LIMIT`]: the "who can see me" view
-/// (D14). Rows are not filtered by the delegate's state; callers show `revoked_at` and `expires_at` and may compute the active flag
-/// with [`GrantRow::in_force`].
+/// (D14). Rows are not filtered by the delegate's state; each carries the `active` flag.
 pub async fn list_for_target(pool: &PgPool, target_id: Uuid) -> anyhow::Result<Vec<GrantRow>> {
     let sql = format!(
         "{SELECT} WHERE g.target_id = $1 ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
@@ -327,18 +379,19 @@ pub async fn active_grant(
         .await?)
 }
 
-/// Sets the integration flag of user `user_id` (D11). False when no such user. A flagged user's existing grants as a delegate stop
+/// Sets the integration flag of user `user_id` (D11). False when no such user or the user is erased (nothing written). A flagged user's existing grants as a delegate stop
 /// being active at once (the active rule reads the flag); the rows stay.
 pub async fn set_integration(
     pool: &PgPool,
     user_id: Uuid,
     integration: bool,
 ) -> anyhow::Result<bool> {
-    let done = sqlx::query(r#"UPDATE "user" SET integration = $2 WHERE id = $1"#)
-        .bind(user_id)
-        .bind(integration)
-        .execute(pool)
-        .await?;
+    let done =
+        sqlx::query(r#"UPDATE "user" SET integration = $2 WHERE id = $1 AND erased_at IS NULL"#)
+            .bind(user_id)
+            .bind(integration)
+            .execute(pool)
+            .await?;
     Ok(done.rows_affected() == 1)
 }
 

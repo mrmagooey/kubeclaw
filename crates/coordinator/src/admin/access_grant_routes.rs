@@ -9,10 +9,10 @@
 //!
 //! Every create and revoke writes one detail `authz_audit` row (verb `admin`, resource `admin:access_grants`, verdict allow) naming the
 //! grant id, delegate, target and scopes, next to the coarse allow row the access middleware's route authorization already writes.
+//! The detail row is written by the store in the transaction of the change (D8).
 
 #![allow(clippy::result_large_err)]
 
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
@@ -55,8 +55,8 @@ fn internal(what: &str, e: impl std::fmt::Display) -> AdminError {
     AdminError::internal()
 }
 
-/// The operator view of a grant; `active` is whether it gives the delegate access now (the store's active rule).
-pub(crate) fn view(g: &GrantRow, active: bool) -> Value {
+/// The operator view of a grant; `active` (from the store) is whether it gives the delegate access now (the store's active rule).
+pub(crate) fn view(g: &GrantRow) -> Value {
     json!({
         "id": g.id,
         "delegate": user_label(g.delegate_id, &g.delegate_username, g.delegate_integration),
@@ -67,7 +67,7 @@ pub(crate) fn view(g: &GrantRow, active: bool) -> Value {
         "created_at": g.created_at,
         "expires_at": g.expires_at,
         "revoked_at": g.revoked_at,
-        "active": active,
+        "active": g.active,
     })
 }
 
@@ -108,27 +108,13 @@ async fn list_route(
     let filter = ListFilter {
         delegate,
         target,
-        active_only: false,
+        active: q.active,
     };
-    let all = access_grant::list(&state.pool, filter)
+    let items = access_grant::list(&state.pool, filter)
         .await
-        .map_err(|e| internal("list", e))?;
-    let active: HashSet<Uuid> = access_grant::list(
-        &state.pool,
-        ListFilter {
-            active_only: true,
-            ..filter
-        },
-    )
-    .await
-    .map_err(|e| internal("list", e))?
-    .into_iter()
-    .map(|g| g.id)
-    .collect();
-    let items = all
+        .map_err(|e| internal("list", e))?
         .iter()
-        .filter(|g| q.active.is_none_or(|want| want == active.contains(&g.id)))
-        .map(|g| view(g, active.contains(&g.id)))
+        .map(view)
         .collect();
     Ok(Json(Page {
         items,
@@ -236,33 +222,6 @@ async fn named_user(state: &AdminState, name: &str, field: &str) -> Result<Uuid,
         .ok_or_else(AdminError::internal)
 }
 
-/// One detail audit row, best effort (a failed insert is logged and never undoes the write).
-async fn audit(state: &AdminState, operator: PrincipalId, reason: &str) {
-    if let Err(e) = kubeclaw_store::audit::insert_audit(
-        &state.pool,
-        operator.0,
-        "admin",
-        RESOURCE,
-        "allow",
-        reason,
-        Some("admin"),
-    )
-    .await
-    {
-        tracing::error!(error = %e, "writing an access grant audit row failed");
-    }
-}
-
-fn describe(verb: &str, g: &GrantRow) -> String {
-    format!(
-        "access grant {verb}: id={} delegate={} target={} scopes={}",
-        g.id,
-        g.delegate_username,
-        g.target_username,
-        g.scopes.join(",")
-    )
-}
-
 /// `POST /admin/access-grants`: creates a grant and answers 201 with its view.
 async fn create_route(
     State(state): State<Arc<AdminState>>,
@@ -287,10 +246,7 @@ async fn create_route(
         .await
         .map_err(|e| internal("create", e))?
     {
-        CreateOutcome::Created(g) => {
-            audit(&state, principal, &describe("created", &g)).await;
-            Ok((StatusCode::CREATED, Json(view(&g, true))))
-        }
+        CreateOutcome::Created(g) => Ok((StatusCode::CREATED, Json(view(&g)))),
         CreateOutcome::Exists => Err(AdminError::conflict(
             "grant_exists",
             "an active grant for this delegate and target exists; revoke it first",
@@ -313,17 +269,10 @@ async fn revoke_route(
 ) -> Result<StatusCode, AdminError> {
     let not_found = || AdminError::not_found("no such active access grant");
     let id: Uuid = id.parse().map_err(|_| not_found())?;
-    let grant = access_grant::get(&state.pool, id)
-        .await
-        .map_err(|e| internal("get", e))?
-        .ok_or_else(not_found)?;
-    if !access_grant::revoke(&state.pool, id, principal.0)
+    access_grant::revoke(&state.pool, id, principal.0)
         .await
         .map_err(|e| internal("revoke", e))?
-    {
-        return Err(not_found());
-    }
-    audit(&state, principal, &describe("revoked", &grant)).await;
+        .ok_or_else(not_found)?;
     Ok(StatusCode::NO_CONTENT)
 }
 

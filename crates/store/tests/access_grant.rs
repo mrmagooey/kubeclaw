@@ -44,9 +44,29 @@ fn grant(w: &World, delegate: Uuid, target: Uuid) -> NewGrant {
 
 async fn created(w: &World, new: NewGrant) -> GrantRow {
     match ag::create(&w.pool, &new).await.unwrap() {
-        CreateOutcome::Created(r) => r,
+        CreateOutcome::Created(r) => *r,
         other => panic!("expected Created, got {other:?}"),
     }
+}
+
+/// Moves a grant's expiry into the past (no wall-clock waiting).
+async fn expire(w: &World, id: Uuid) {
+    sqlx::query("UPDATE access_grant SET expires_at = now() - interval '1 second' WHERE id = $1")
+        .bind(id)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+}
+
+async fn unrevoked(w: &World) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM access_grant WHERE delegate_id = $1 AND target_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(w.alice)
+    .bind(w.bob)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap()
 }
 
 async fn visible_to(w: &World, delegate: Uuid) -> Vec<String> {
@@ -183,7 +203,7 @@ async fn create_refuses_bad_input_and_unavailable_users() {
 async fn an_expired_grant_does_not_block_a_new_one_and_is_revoked() {
     let w = world().await;
     let mut old = grant(&w, w.alice, w.bob);
-    old.expires_at = Some(chrono::Utc::now() + chrono::Duration::milliseconds(300));
+    old.expires_at = Some(chrono::Utc::now() + chrono::Duration::hours(1));
     let old = created(&w, old).await;
     assert_eq!(
         ag::create(&w.pool, &grant(&w, w.alice, w.bob))
@@ -191,7 +211,7 @@ async fn an_expired_grant_does_not_block_a_new_one_and_is_revoked() {
             .unwrap(),
         CreateOutcome::Exists
     );
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    expire(&w, old.id).await;
     assert!(ag::active_grant(&w.pool, w.alice, w.bob)
         .await
         .unwrap()
@@ -219,13 +239,77 @@ async fn an_expired_grant_does_not_block_a_new_one_and_is_revoked() {
 }
 
 #[tokio::test]
+async fn two_concurrent_creates_for_one_pair_make_one_grant() {
+    let w = world().await;
+    let (a, b) = (grant(&w, w.alice, w.bob), grant(&w, w.alice, w.bob));
+    let (ra, rb) = tokio::join!(ag::create(&w.pool, &a), ag::create(&w.pool, &b));
+    assert_race_outcome(ra.unwrap(), rb.unwrap());
+    assert_eq!(unrevoked(&w).await, 1);
+}
+
+#[tokio::test]
+async fn two_concurrent_creates_over_an_expired_grant_make_one_grant() {
+    let w = world().await;
+    let old = created(&w, grant(&w, w.alice, w.bob)).await;
+    expire(&w, old.id).await;
+    let (a, b) = (grant(&w, w.alice, w.bob), grant(&w, w.alice, w.bob));
+    let (ra, rb) = tokio::join!(ag::create(&w.pool, &a), ag::create(&w.pool, &b));
+    assert_race_outcome(ra.unwrap(), rb.unwrap());
+    assert_eq!(unrevoked(&w).await, 1);
+    assert!(ag::get(&w.pool, old.id)
+        .await
+        .unwrap()
+        .unwrap()
+        .revoked_at
+        .is_some());
+}
+
+fn assert_race_outcome(a: CreateOutcome, b: CreateOutcome) {
+    let created = |o: &CreateOutcome| matches!(o, CreateOutcome::Created(_));
+    assert_eq!(
+        (created(&a), created(&b)),
+        (!created(&b), !created(&a)),
+        "exactly one create wins"
+    );
+    assert!(
+        [&a, &b].iter().any(|o| **o == CreateOutcome::Exists),
+        "the loser sees Exists: {a:?} / {b:?}"
+    );
+}
+
+#[tokio::test]
+async fn create_and_revoke_write_their_audit_row_in_the_same_transaction() {
+    let w = world().await;
+    let audit_rows = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM authz_audit WHERE principal = $1 AND resource = 'admin:access_grants' AND reason LIKE 'access grant %'",
+        )
+        .bind(w.op)
+        .fetch_one(&w.pool)
+        .await
+        .unwrap()
+    };
+    let row = created(&w, grant(&w, w.alice, w.bob)).await;
+    assert_eq!(audit_rows().await, 1);
+    ag::revoke(&w.pool, row.id, w.op).await.unwrap().unwrap();
+    assert_eq!(audit_rows().await, 2);
+    assert!(ag::revoke(&w.pool, row.id, w.op).await.unwrap().is_none());
+    assert_eq!(audit_rows().await, 2, "a no-op revoke writes nothing");
+}
+
+#[tokio::test]
 async fn revoke_is_once_and_a_new_grant_is_allowed_after() {
     let w = world().await;
     let row = created(&w, grant(&w, w.alice, w.bob)).await;
-    assert!(!ag::revoke(&w.pool, Uuid::new_v4(), w.op).await.unwrap());
-    assert!(ag::revoke(&w.pool, row.id, w.op).await.unwrap());
+    assert!(ag::revoke(&w.pool, Uuid::new_v4(), w.op)
+        .await
+        .unwrap()
+        .is_none());
+    let revoked = ag::revoke(&w.pool, row.id, w.op).await.unwrap().unwrap();
+    assert_eq!(revoked.id, row.id);
+    assert!(revoked.revoked_at.is_some() && !revoked.active);
     assert!(
-        !ag::revoke(&w.pool, row.id, w.op).await.unwrap(),
+        ag::revoke(&w.pool, row.id, w.op).await.unwrap().is_none(),
         "already revoked"
     );
     assert!(visible_to(&w, w.alice).await.is_empty());
@@ -356,13 +440,25 @@ async fn list_filters_by_side_and_by_active_and_lists_newest_first() {
         vec![c.id, a.id]
     );
     let active = ListFilter {
-        active_only: true,
+        active: Some(true),
         ..Default::default()
     };
     assert_eq!(
         ids(ag::list(&w.pool, active).await.unwrap()),
         vec![c.id, b.id]
     );
+    let inactive = ListFilter {
+        active: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(ids(ag::list(&w.pool, inactive).await.unwrap()), vec![a.id]);
+    let flags: Vec<bool> = ag::list_for_target(&w.pool, w.bob)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.active)
+        .collect();
+    assert_eq!(flags, vec![true, false]);
     assert_eq!(
         ids(ag::list_for_target(&w.pool, w.bob).await.unwrap()),
         vec![c.id, a.id]
@@ -508,6 +604,20 @@ async fn set_integration_flips_the_flag_and_reports_unknown_users() {
     assert!(flag(w.alice).await && !flag(w.bob).await);
     assert!(ag::set_integration(&w.pool, w.alice, false).await.unwrap());
     assert!(!flag(w.alice).await);
+    sqlx::query(r#"UPDATE "user" SET erased_at = now() WHERE id = $1"#)
+        .bind(w.alice)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert!(
+        !ag::set_integration(&w.pool, w.alice, true).await.unwrap(),
+        "an erased user is left alone"
+    );
+    sqlx::query(r#"UPDATE "user" SET erased_at = NULL WHERE id = $1"#)
+        .bind(w.alice)
+        .execute(&w.pool)
+        .await
+        .unwrap();
     let row = created(&w, grant(&w, w.bob, w.alice)).await;
     ag::set_integration(&w.pool, w.alice, true).await.unwrap();
     assert!(

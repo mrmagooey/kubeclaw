@@ -1,7 +1,7 @@
 //! The delegated-access helper (docs/specs/2026-12-05-v2-delegated-access.md D3, D4, D5). Every delegated route asks THIS module what the
 //! caller may see of other users; no handler reads `access_grant` itself (the store module is the only code that does).
 //!
-//! - [`visible`] and [`can`]: the targets a caller holds an active grant on for a scope, and the grant for one owner.
+//! - [`targets`], [`visible`], [`watchers`] and [`can`]: the targets a caller holds an active grant on for a scope, and the grant for one owner.
 //! - [`resolve_user`]: the `?user=<username>` parameter of every delegated list route. An unknown username and a username the caller
 //!   cannot see answer the SAME 404, so the parameter cannot probe which users exist.
 //! - [`require_session`]: the guard every `/v1/delegated/*` handler starts with (D5): a login session, never an API key.
@@ -70,18 +70,27 @@ pub fn user_label(id: Uuid, username: &str, integration: bool) -> Value {
     json!({ "id": id, "username": username, "integration": integration })
 }
 
+/// Every user `caller` holds an active grant on (any scope), ordered by username: `GET /v1/delegated/users`.
+pub async fn targets(pool: &PgPool, caller: PrincipalId) -> anyhow::Result<Vec<Target>> {
+    let grants = access_grant::active_for_delegate(pool, caller.0).await?;
+    Ok(grants.iter().map(Target::from_grant).collect())
+}
+
 /// The targets `caller` may see for `scope` (grants whose scopes cover it, [`access_grant::covers`]), ordered by username.
 pub async fn visible(
     pool: &PgPool,
     caller: PrincipalId,
     scope: Scope,
 ) -> anyhow::Result<Vec<Target>> {
-    let grants = access_grant::active_for_delegate(pool, caller.0).await?;
-    Ok(grants
-        .iter()
-        .filter(|g| g.covers(scope))
-        .map(Target::from_grant)
-        .collect())
+    let mut all = targets(pool, caller).await?;
+    all.retain(|t| access_grant::covers(&t.scopes, scope));
+    Ok(all)
+}
+
+/// Every grant in which `target` is the target, active and past, newest first, each with its `active` flag:
+/// `GET /v1/access-grants/mine`.
+pub async fn watchers(pool: &PgPool, target: PrincipalId) -> anyhow::Result<Vec<GrantRow>> {
+    access_grant::list_for_target(pool, target.0).await
 }
 
 /// The active grant of `caller` on `owner` when it covers `scope`; `None` otherwise (no grant, expired, revoked, wrong scope,
@@ -135,6 +144,19 @@ pub async fn resolve_user(
         AdminError::internal()
     })?;
     select(all, user).ok_or_else(user_not_found)
+}
+
+/// The single target `user` names for `scope`: [`user_not_found`] when it is unknown or not visible to the caller.
+pub async fn resolve_one(
+    pool: &PgPool,
+    caller: PrincipalId,
+    scope: Scope,
+    user: &str,
+) -> Result<Target, AdminError> {
+    match resolve_user(pool, caller, scope, Some(user)).await? {
+        Selection::One(t) => Ok(t),
+        Selection::All(_) => Err(user_not_found()),
+    }
 }
 
 /// The refusal of a credential that is not a login session (D5).
