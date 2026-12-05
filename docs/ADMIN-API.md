@@ -856,7 +856,7 @@ Grant `admin:roles`, read. List of `{name, permissions: [{verb, resource}]}`.
 
 Grant `admin:roles`, admin. Body `{"permissions": [{"verb": "invoke|read|admin", "resource": "..."}]}`. `201` on
 create, `200` on update. `400` for an `admin:<x>` resource that is not canonical (the message lists them) and for a
-protected role name; `403 escalation_refused` unless the caller dominates the new permission set.
+protected role name; `403 escalation_refused` unless the caller dominates both the role's current permission set and the new one.
 
 ### GET /admin/roles/:name
 

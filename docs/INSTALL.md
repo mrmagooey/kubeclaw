@@ -1707,8 +1707,9 @@ kubeclaw-admin group remove-member --group <name> --username <user>
 kubeclaw-admin group delete <name>
 ```
 
-`role put` and `role delete` are escalation-guarded: the caller must already hold every permission the role would hold (for `put`, the set after
-the write; for `delete`, the current set), and the same guard covers `binding create` and `binding delete` against the role's permissions.
+`role put` and `role delete` are escalation-guarded: the caller must already hold every permission the role would hold (for `put`, both the
+current set and the set after the write, so a narrow `admin:roles` holder cannot empty a role that outranks them; for `delete`, the current
+set), and the same guard covers `binding create` and `binding delete` against the role's permissions.
 `group add-member` and `group remove-member` are guarded the same way against the union of the roles bound to the group; `add-member` is
 idempotent and records source `local`, and `remove-member` removes only a local membership (an IdP-managed one is refused with 409; remove it at the
 identity provider). `group delete` is refused with 409 while any role is still bound to the group: `binding delete` those first.

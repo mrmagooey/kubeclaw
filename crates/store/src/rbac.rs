@@ -997,7 +997,7 @@ pub async fn put_role(
     name: &str,
     permissions: &[Permission],
 ) -> anyhow::Result<RolePutOutcome> {
-    put_role_as(pool, name, permissions, None).await
+    put_role_as(pool, name, permissions, |_| Ok(()), None).await
 }
 
 /// A permission set as it is named in an audit reason: `[verb resource, ...]`.
@@ -1007,13 +1007,19 @@ fn permission_list(permissions: &[Permission]) -> String {
 }
 
 /// `put_role` that, when `actor` is `Some`, writes the detail audit row (`role:<name>`, the old and the new permission set) in the same
-/// transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
-pub async fn put_role_as(
+/// transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3). `check_old` runs on the role's CURRENT permission set (empty for a new
+/// role), loaded under the `role:<name>` lock, before any write; an `Err` aborts with nothing written (F5: the admin route's dominance
+/// check over the old set, TOCTOU-safe as `delete_role`'s).
+pub async fn put_role_as<F>(
     pool: &PgPool,
     name: &str,
     permissions: &[Permission],
+    check_old: F,
     actor: Option<uuid::Uuid>,
-) -> anyhow::Result<RolePutOutcome> {
+) -> anyhow::Result<RolePutOutcome>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     if is_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
@@ -1070,6 +1076,7 @@ pub async fn put_role_as(
     } else {
         Vec::new()
     };
+    check_old(&old_permissions)?;
 
     let role_id: uuid::Uuid = sqlx::query_scalar(
         "INSERT INTO role (name) VALUES ($1) \
