@@ -18,13 +18,13 @@ use std::sync::Arc;
 use axum::extract::State;
 use axum::Json;
 use kubeclaw_store::access_grant::Scope;
-use kubeclaw_store::audit::{self, AuditRow};
+use kubeclaw_store::audit;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::Value;
 use uuid::Uuid;
 
 use super::access::{AdminRoutes, Authed};
-use super::audit_routes::parse_ts;
+use super::audit_routes::{parse_ts, AuditRowResponse};
 use super::delegated_api::DELEGATED;
 use super::error::AdminError;
 use super::pagination::{exactly, invalid_cursor, AdminQuery, Page, PageQuery};
@@ -45,23 +45,6 @@ struct ListQuery {
     resource: Option<String>,
     since: Option<String>,
     until: Option<String>,
-}
-
-/// The operator row view with the target's `user` label.
-fn view(row: AuditRow, label: Value) -> Value {
-    json!({
-        "id": row.id,
-        "user": label,
-        "resource": row.resource,
-        "verb": row.verb,
-        "verdict": row.verdict,
-        "reason": row.reason,
-        "turn_id": row.turn_id,
-        "via": row.via,
-        "rationale": row.rationale,
-        "agent_run_id": row.agent_run_id.map(|r| r.to_string()),
-        "created_at": row.created_at.to_rfc3339(),
-    })
 }
 
 /// `GET /v1/delegated/audit[?user=&verdict=&resource=&since=&until=&limit=&cursor=]`.
@@ -113,6 +96,6 @@ async fn list_route(
             .principal
             .and_then(|p| labels.get(&p).cloned())
             .unwrap_or(Value::Null);
-        view(row, label)
+        AuditRowResponse::from(row).with_user_label(label)
     })))
 }

@@ -26,19 +26,11 @@ use crate::channel::registry::ConnectionRegistry;
 
 pub mod access;
 pub use access::RouteSpec;
+mod access_grant_routes;
+pub mod activity_api;
 mod agent_routes;
 pub mod agent_run_api;
-pub mod tool_call_api;
 mod api_key_routes;
-pub mod activity_api;
-mod access_grant_routes;
-mod delegated_activity;
-mod delegated_api;
-mod delegated_approvals;
-pub mod delegated_decision;
-mod delegated_audit;
-mod delegated_runs;
-mod delegated_stream;
 pub mod approval_api;
 mod approval_routes;
 pub mod audit_export;
@@ -52,6 +44,17 @@ pub(crate) use channel_token_routes::{
     audit_mint as audit_channel_token_mint, check_ttl, expires_at as channel_token_expires_at,
     mint_for_entries,
 };
+mod delegated_activity;
+mod delegated_api;
+mod delegated_approvals;
+mod delegated_audit;
+mod delegated_decision;
+/// Re-exported for the one test that parks a delegate decision before its grant re-check.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub use delegated_decision::{set_test_pause_before_recheck, PauseHook};
+mod delegated_runs;
+mod delegated_stream;
 pub(crate) mod error;
 pub use error::AdminError;
 pub(crate) mod escalation;
@@ -69,6 +72,7 @@ mod retention_routes;
 pub use registry_routes::WORKLOAD_TAKEN_MSG;
 mod role_routes;
 pub(crate) mod sandbox_routes;
+pub mod tool_call_api;
 pub(crate) mod tool_output_rule_routes;
 pub(crate) mod volume_routes;
 mod schedule_routes;

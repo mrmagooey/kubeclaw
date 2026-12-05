@@ -288,10 +288,10 @@ Tombstones are permanent and usernames are not reusable: there is no user delete
 ```json
 {"conversations_erased": 2, "native_identity_scrubbed": 14, "schedules_removed": 1, "tasks_scrubbed": 3,
  "services_removed": 1, "secrets_removed": 1, "role_bindings_removed": 2, "volumes_pending": 0,
- "conversation_members_removed": 3, "rationale_scrubbed": 4, "access_grants_removed": 1}
+ "conversation_members_removed": 3, "rationale_scrubbed": 4, "access_grants_removed": 1, "delegate_decisions_cleared": 0}
 ```
 
-`access_grants_removed` is the number of delegated-access grants the erase deleted, on either side (the user as delegate or as target; see [Delegated access](#delegated-access)).
+`access_grants_removed` is the number of delegated-access grants the erase deleted, on either side (the user as delegate or as target; see [Delegated access](#delegated-access)). `delegate_decisions_cleared` is the number of approval records whose recorded delegate decider was this user and whose `decided_by` the erase cleared.
 
 `conversation_members_removed` is the number of conversation roster rows of the user that the erase deleted (INSTALL "Operating activity"); the rows are removed at once and an open stream of the erased user ends within one keepalive (15 s). `rationale_scrubbed` is the number of the user's `authz_audit` and `approval_request` rows whose model-written tool-call rationale (free text that can paraphrase the user) this erase set to `NULL`; only rows that had one count, so a re-run reports 0. The audit facts (who, what, when) stay. The user's own erased conversations scrub their own rows first (their counts are in each conversation's audit row), and `kubeclaw-admin` prints the key in its summary. `volumes_pending` is the number of managed volumes (docs/specs/2026-11-26-v2-managed-volumes.md V10) whose rows this erase marked `erasing`; their PVCs are deleted by the coordinator and the rows dropped once each PVC is gone. It never counts as "something erased" (a re-run reports the rows still pending and writes no audit row).
 

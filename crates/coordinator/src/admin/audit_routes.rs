@@ -80,6 +80,19 @@ impl From<audit::AuditRow> for AuditRowResponse {
     }
 }
 
+impl AuditRowResponse {
+    /// The delegated view of the row: the same fields, with the target's `user` label in place of `user_id`/`username`.
+    pub(super) fn with_user_label(self, label: serde_json::Value) -> serde_json::Value {
+        let mut v = serde_json::to_value(self).expect("a plain struct serializes");
+        if let Some(m) = v.as_object_mut() {
+            m.remove("user_id");
+            m.remove("username");
+            m.insert("user".to_string(), label);
+        }
+        v
+    }
+}
+
 /// An RFC3339 query parameter, or a 400 naming it.
 #[allow(clippy::result_large_err)]
 pub(super) fn parse_ts(

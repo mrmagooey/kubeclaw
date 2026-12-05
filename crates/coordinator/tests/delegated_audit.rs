@@ -220,3 +220,87 @@ async fn an_api_key_is_session_required_and_bad_parameters_are_400() {
         assert_eq!(w.get("bob", &format!("{URL}&{q}")).await.0, 400, "{q}");
     }
 }
+
+#[tokio::test]
+async fn since_is_inclusive_and_until_exclusive() {
+    let w = world().await;
+    let (a, _, a2) = seed(&w).await;
+    w.grant("bob", "alice", &[Scope::AuditRead]).await;
+    sqlx::query("UPDATE authz_audit SET created_at = '2026-01-01T00:00:00Z' WHERE id = $1")
+        .bind(a)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE authz_audit SET created_at = '2026-01-02T00:00:00Z' WHERE id = $1")
+        .bind(a2)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let since = |t: &str| format!("{URL}&since={t}");
+    assert_eq!(
+        ids(&w.get("bob", &since("2026-01-02T00:00:00Z")).await.1),
+        vec![a2]
+    );
+    assert_eq!(
+        ids(&w.get("bob", &since("2026-01-01T00:00:00Z")).await.1),
+        vec![a2, a]
+    );
+    let until = |t: &str| format!("{URL}&until={t}");
+    assert_eq!(
+        ids(&w.get("bob", &until("2026-01-02T00:00:00Z")).await.1),
+        vec![a]
+    );
+    assert!(ids(&w.get("bob", &until("2026-01-01T00:00:00Z")).await.1).is_empty());
+    let both = format!("{URL}&since=2026-01-01T00:00:00Z&until=2026-01-02T00:00:00Z");
+    assert_eq!(ids(&w.get("bob", &both).await.1), vec![a]);
+}
+
+#[tokio::test]
+async fn an_integration_target_is_labelled_and_an_erased_target_is_gone() {
+    let w = world().await;
+    let (a, c, _) = seed(&w).await;
+    w.grant("bob", "alice", &[Scope::AuditRead]).await;
+    w.grant("bob", "carol", &[Scope::AuditRead]).await;
+    let carol = dh::uid(&w.pool, "carol").await;
+    assert!(access_grant::set_integration(&w.pool, carol, true)
+        .await
+        .unwrap());
+    let (s, body) = w.get("bob", &format!("{URL}&user=carol")).await;
+    assert_eq!(s, 200, "{body}");
+    assert_eq!(ids(&body), vec![c]);
+    assert_eq!(items(&body)[0]["user"]["integration"], true);
+    // Erased: not readable by name, absent from the all-targets read.
+    sqlx::query(r#"UPDATE "user" SET erased_at = now() WHERE username = 'carol'"#)
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    assert_eq!(w.get("bob", &format!("{URL}&user=carol")).await.0, 404);
+    let (_, all) = w.get("bob", URL).await;
+    assert_eq!(ids(&all).len(), 2);
+    assert!(!ids(&all).contains(&c) && ids(&all).contains(&a));
+}
+
+#[tokio::test]
+async fn an_operator_row_that_names_the_target_is_not_returned() {
+    let w = world().await;
+    w.grant("bob", "alice", &[Scope::AuditRead]).await;
+    // The shape of a grant-creation detail row: principal = the operator, the reason names the target.
+    let root = dh::uid(&w.pool, "root").await;
+    let named: i64 = sqlx::query_scalar(
+        "INSERT INTO authz_audit (principal, verb, resource, verdict, reason) \
+         VALUES ($1, 'admin', 'admin:access_grants', 'allow', 'grant created: delegate bob, target alice, scopes audit_read') RETURNING id",
+    )
+    .bind(root)
+    .fetch_one(&w.pool)
+    .await
+    .unwrap();
+    let (s, all) = w.get("bob", "/v1/delegated/audit?limit=200").await;
+    assert_eq!(s, 200, "{all}");
+    assert!(!ids(&all).contains(&named), "{all}");
+    assert!(items(&all).iter().all(|i| i["user"]["username"] == "alice"));
+    // Not even when asked for by its resource.
+    let (_, by_res) = w
+        .get("bob", "/v1/delegated/audit?resource=admin:access_grants")
+        .await;
+    assert!(ids(&by_res).is_empty(), "{by_res}");
+}

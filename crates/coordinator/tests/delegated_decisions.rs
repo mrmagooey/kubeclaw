@@ -985,7 +985,7 @@ async fn a_revoke_between_the_checks_and_the_hand_off_wins_on_the_foreground_pat
         std::sync::Arc::new(tokio::sync::Notify::new()),
         std::sync::Arc::new(tokio::sync::Notify::new()),
     );
-    kubeclaw_coordinator::admin::delegated_decision::set_test_pause_before_recheck(Some((
+    kubeclaw_coordinator::admin::set_test_pause_before_recheck(Some((
         id,
         reached.clone(),
         go.clone(),
@@ -1014,7 +1014,7 @@ async fn a_revoke_between_the_checks_and_the_hand_off_wins_on_the_foreground_pat
     dh::revoke(&d.w.pool, g, "alice").await;
     go.notify_one();
     let (status, body) = request.await.unwrap();
-    kubeclaw_coordinator::admin::delegated_decision::set_test_pause_before_recheck(None);
+    kubeclaw_coordinator::admin::set_test_pause_before_recheck(None);
     assert_eq!(
         (status, body["code"].as_str()),
         (404, Some("not_found")),
@@ -1098,4 +1098,42 @@ async fn every_delegate_decision_has_its_delivery_row_and_is_refused_without_it(
         .await
         .unwrap();
     assert_eq!(d.decide(&d.bob, b, "approve", &sha).await.0, 200);
+}
+
+#[tokio::test]
+async fn the_stream_shows_decided_by_only_to_the_deciding_delegate() {
+    let (d, _g) = decider_world(vec![marker_batch("c1"), common::done()]).await;
+    d.grant("carol", "alice", &[Scope::ApprovalsRead]).await;
+    let mut bobs = Sse::open(d.w.addr, &d.bob, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    let mut carols = Sse::open(d.w.addr, &d.carol, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    for s in [&mut bobs, &mut carols] {
+        let snap = s.next().await;
+        assert_eq!(snap.name, "snapshot");
+        assert!(snap.data["items"].as_array().unwrap().is_empty());
+    }
+    let (run, id, sha) = start(&d.w, "c1").await;
+    assert_eq!(bobs.next().await.name, "approval.created");
+    assert_eq!(carols.next().await.name, "approval.created");
+    // A snapshot opened while the approval is pending carries `decided_by` null for everyone.
+    let mut late = Sse::open(d.w.addr, &d.carol, "/v1/delegated/approvals/events")
+        .await
+        .unwrap();
+    let snap = late.next().await;
+    let item = &snap.data["items"][0];
+    assert_eq!(item["id"], json!(id));
+    assert_eq!(item["decided_by"], Value::Null, "{item}");
+    assert_eq!(d.decide(&d.bob, id, "deny", &sha).await.0, 200);
+    let mine = bobs.next().await;
+    assert_eq!(mine.name, "approval.resolved");
+    assert_eq!(mine.data["decided_by"]["username"], "bob", "{}", mine.data);
+    let theirs = carols.next().await;
+    assert_eq!(theirs.name, "approval.resolved");
+    assert_eq!(theirs.data["resolution"], "delegate");
+    assert_eq!(theirs.data["decided_by"], Value::Null, "{}", theirs.data);
+    assert!(!theirs.data.to_string().contains("bob"), "{}", theirs.data);
+    finish(&d.w, run).await;
 }

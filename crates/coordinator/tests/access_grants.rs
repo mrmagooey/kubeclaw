@@ -1044,6 +1044,7 @@ async fn erasing_a_user_reports_and_removes_the_grants_on_both_sides() {
         .await;
     assert_eq!(s, 200, "{v}");
     assert_eq!(v["access_grants_removed"], 2, "{v}");
+    assert_eq!(v["delegate_decisions_cleared"], 0, "the count is always reported: {v}");
     let left: i64 = sqlx::query_scalar("SELECT count(*) FROM access_grant")
         .fetch_one(&w.pool)
         .await
