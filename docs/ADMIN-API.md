@@ -347,7 +347,7 @@ Admin on `admin:access_grants`. Revokes the grant (the row stays as history): `2
 
 ### GET /v1/access-grants/mine
 
-Session or API key (a tool-call key is refused). Who can see me: every grant, active and past, in which the caller is the target, newest first (at most 500), as `{"items": [...], "next_cursor": null}`. Each item: `id`, `delegate` (`{username, integration}`), `scopes`, `reason`, `granted_at`, `expires_at`, `revoked_at` and `active` (in force now, by the rule above). The grantor is not shown. There is no consent step and no notification.
+Session or API key (a tool-call key is refused). Who can see me: every grant, active and past, in which the caller is the target, the active ones first, then newest first (at most 500; only past grants can fall off the end), as `{"items": [...], "next_cursor": null}`. Each item: `id`, `delegate` (`{username, integration}`), `scopes`, `reason`, `granted_at`, `expires_at`, `revoked_at` and `active` (in force now, by the rule above). The grantor is not shown. There is no consent step and no notification.
 
 ### GET /v1/usage
 

@@ -369,11 +369,12 @@ pub async fn list(pool: &PgPool, filter: ListFilter) -> anyhow::Result<Vec<Grant
         .await?)
 }
 
-/// Every grant (active and past) in which `target_id` is the target, newest first, at most [`LIST_LIMIT`]: the "who can see me" view
-/// (D14). Rows are not filtered by the delegate's state; each carries the `active` flag.
+/// Every grant (active and past) in which `target_id` is the target, active ones first, then newest first, at most [`LIST_LIMIT`]: the
+/// "who can see me" view (D14). Active first (F9, docs/reviews/2026-12-06-rbac-review-triage.md) so the cap only ever drops history.
+/// Rows are not filtered by the delegate's state; each carries the `active` flag.
 pub async fn list_for_target(pool: &PgPool, target_id: Uuid) -> anyhow::Result<Vec<GrantRow>> {
     let sql = format!(
-        "{SELECT} WHERE g.target_id = $1 ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
+        "{SELECT} WHERE g.target_id = $1 ORDER BY ({ACTIVE}) DESC, g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
     );
     Ok(sqlx::query_as(&sql).bind(target_id).fetch_all(pool).await?)
 }

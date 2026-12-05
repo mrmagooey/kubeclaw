@@ -684,3 +684,27 @@ async fn anonymous_and_service_principals_are_refused_and_never_active() {
     }
     assert_eq!(visible_to(&w, w.alice).await, vec!["bob".to_string()]);
 }
+
+/// F9 (docs/reviews/2026-12-06-rbac-review-triage.md): "who can see me" lists active grants first, so the row cap only ever drops
+/// history: an old active grant behind 500 newer revoked rows is still listed.
+#[tokio::test]
+async fn the_target_view_lists_active_grants_before_any_history() {
+    let w = world().await;
+    let active = created(&w, grant(&w, w.alice, w.bob)).await;
+    sqlx::query(
+        "INSERT INTO access_grant (delegate_id, target_id, scopes, granted_by, reason, created_at, revoked_at, revoked_by) \
+         SELECT $1, $2, '{usage_read}', $3, 'churn', now() + make_interval(secs => i), now() + make_interval(secs => i), $3 \
+         FROM generate_series(1, 500) AS i",
+    )
+    .bind(w.op)
+    .bind(w.bob)
+    .bind(w.alice)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let mine = ag::list_for_target(&w.pool, w.bob).await.unwrap();
+    assert_eq!(mine.len() as i64, ag::LIST_LIMIT);
+    assert_eq!((mine[0].id, mine[0].active), (active.id, true), "the active grant comes first");
+    assert!(mine[1..].iter().all(|r| !r.active));
+    assert!(mine[1].created_at > mine[2].created_at, "history stays newest first");
+}

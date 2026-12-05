@@ -98,7 +98,7 @@ pub async fn visible(
     Ok(all)
 }
 
-/// Every grant in which `target` is the target, active and past, newest first, each with its `active` flag:
+/// Every grant in which `target` is the target, active and past, active first then newest first, each with its `active` flag:
 /// `GET /v1/access-grants/mine`.
 pub async fn watchers(pool: &PgPool, target: PrincipalId) -> anyhow::Result<Vec<GrantRow>> {
     access_grant::list_for_target(pool, target.0).await
