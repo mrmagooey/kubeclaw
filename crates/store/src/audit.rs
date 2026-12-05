@@ -96,6 +96,30 @@ pub fn build_list_authz_audit<'a>(
     q
 }
 
+/// The rows of a SET of principals (docs/specs/2026-12-05-v2-delegated-access.md D6, `GET /v1/delegated/audit`): the same filters,
+/// order and keyset as [`list_authz_audit`], with the restriction `a.principal = ANY(principals)` always applied (an empty set matches
+/// nothing; a NULL principal never matches). The set is never a caller-chosen filter.
+#[allow(clippy::too_many_arguments)]
+pub async fn list_authz_audit_for(
+    pool: &PgPool,
+    principals: &[Uuid],
+    verdict: Option<&str>,
+    resource: Option<&str>,
+    since: Option<DateTime<Utc>>,
+    until: Option<DateTime<Utc>>,
+    before_id: Option<i64>,
+    limit: i64,
+) -> anyhow::Result<Vec<AuditRow>> {
+    let mut q = sqlx::QueryBuilder::new(AUDIT_SELECT);
+    q.push(" AND a.principal = ANY(").push_bind(principals.to_vec()).push(")");
+    push_audit_filters(&mut q, None, verdict, resource, since, until);
+    if let Some(b) = before_id {
+        q.push(" AND a.id < ").push_bind(b);
+    }
+    q.push(" ORDER BY a.id DESC LIMIT ").push_bind(limit);
+    Ok(q.build_query_as().fetch_all(pool).await?)
+}
+
 const AUDIT_SELECT: &str = r#"SELECT a.id, a.principal, u.username AS principal_username, a.resource, a.verb,
                   a.verdict, a.reason, a.turn_id, a.via, a.rationale, a.agent_run_id, a.created_at
            FROM authz_audit a

@@ -51,7 +51,7 @@ User:
 - `POST /v1/delegated/approvals/:id/decision` (`approvals_decide`, D9)
 - `GET /v1/delegated/activity` (list) and `GET /v1/delegated/activity/events` (`activity`, status level)
 - `GET /v1/delegated/runs?user=`, `GET /v1/delegated/runs/:id` (`runs_read`; agent runs and direct tool calls, `kind` field)
-- `GET /v1/delegated/audit?user=&before=&limit=` (`audit_read`)
+- `GET /v1/delegated/audit?user=&verdict=&resource=&since=&until=&limit=&cursor=` (`audit_read`; the operator audit route's paging: `cursor` is a keyset on the row id, so there is no `before`)
 
 `user=` is a username; omitted on list routes it means all visible targets for that scope.
 

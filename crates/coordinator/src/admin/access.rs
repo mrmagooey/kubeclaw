@@ -454,6 +454,7 @@ mod tests {
             ("mod.rs", ".merge(delegated_approvals::routes())", 1),
             ("mod.rs", ".merge(delegated_activity::routes())", 1),
             ("mod.rs", ".merge(delegated_runs::routes())", 1),
+            ("mod.rs", ".merge(delegated_audit::routes())", 1),
             ("mod.rs", ".merge(activity_api::stream_routes())", 1),
             ("mod.rs", ".merge(delegated_approvals::stream_routes())", 1),
             ("mod.rs", ".merge(delegated_activity::stream_routes())", 1),

@@ -533,6 +533,8 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
             OWNER,
             "--scope",
             "approvals_decide",
+            "--scope",
+            "audit_read",
             "--reason",
             "e2e",
             "--ttl-hours",
@@ -647,6 +649,22 @@ fn a_delegate_with_the_tool_grant_approves_a_parked_tool_call_and_the_owner_sees
             "SELECT count(*) FROM authz_audit WHERE via = 'delegate:{delegate_id}' AND resource LIKE 'approval:%'"
         ))? != "0",
         "the decision and the argument delivery are audited as the delegate's"
+    );
+    // The delegate's `audit_read` shows the owner's rows, among them the one that records the delegate's own decision.
+    let (status, audit) = call(
+        reqwest::Method::GET,
+        &delegate_token,
+        &format!("/v1/delegated/audit?user={OWNER}&resource=approval:{approval}"),
+        None,
+    )?;
+    ensure!(
+        status == 200
+            && audit["items"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty()
+                    && rows.iter().all(|r| r["user"]["username"] == OWNER)
+                    && rows.iter().any(|r| r["via"] == format!("delegate:{delegate_id}"))),
+        "the delegated audit: HTTP {status} {audit}"
     );
     // The first decider won: a second decision is a 409.
     let (status, again) = call(

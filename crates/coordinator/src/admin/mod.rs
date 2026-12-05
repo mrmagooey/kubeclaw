@@ -36,6 +36,7 @@ mod delegated_activity;
 mod delegated_api;
 mod delegated_approvals;
 pub mod delegated_decision;
+mod delegated_audit;
 mod delegated_runs;
 mod delegated_stream;
 pub mod approval_api;
@@ -764,6 +765,7 @@ fn router_routes() -> AdminRoutes {
         .merge(delegated_approvals::routes())
         .merge(delegated_activity::routes())
         .merge(delegated_runs::routes())
+        .merge(delegated_audit::routes())
         .get("/admin/whoami", whoami, AUTHED)
         .get("/admin/identities", identity_routes::list_identities_route, Access::read("admin:users"))
         .post("/admin/identities", link_identity_route, Access::admin("admin:users"))

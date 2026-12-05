@@ -124,6 +124,7 @@ fn the_table_has_no_duplicates_and_includes_the_v1_routes() {
         ("GET", "/v1/delegated/activity/events"),
         ("GET", "/v1/delegated/runs"),
         ("GET", "/v1/delegated/runs/:id"),
+        ("GET", "/v1/delegated/audit"),
         ("GET", "/admin/access-grants"),
         ("POST", "/admin/access-grants"),
         ("DELETE", "/admin/access-grants/:id"),
@@ -288,6 +289,7 @@ const HANDLER_ENFORCED: &[Route] = &[
     ("GET", "/v1/delegated/activity/events"),
     ("GET", "/v1/delegated/runs"),
     ("GET", "/v1/delegated/runs/:id"),
+    ("GET", "/v1/delegated/audit"),
 ];
 
 /// Any valid credential and nothing else.

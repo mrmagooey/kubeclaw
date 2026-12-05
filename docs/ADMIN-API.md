@@ -393,6 +393,12 @@ Login session only; scope `runs_read`. `?user=<username>` narrows; `limit`/`curs
 
 Login session only; scope `runs_read`. One run of a visible target: for `kind: "agent_run"` the owner's full view (`task`, `result`, `result_source`, with `kind` and `user`; never `pending_approval_id`: a delegate gets no id that leads to a call's arguments; the task text and the result preview are model or user text and can quote content, accepted in D6); for `kind: "tool_call"` the list item above. `404 not_found` for an unknown, malformed or invisible id (one body).
 
+### GET /v1/delegated/audit
+
+Login session only; scope `audit_read`. The `authz_audit` rows whose principal is a visible target, newest first. `?user=<username>` narrows to one target (`404` when unknown or not visible); without it the rows of every target the caller's grants cover for `audit_read`, and an empty set is an empty page. Paging and filters are those of [GET /admin/audit/authz](#get-adminauditauthz): `limit`/`cursor` (keyset on the row id), `verdict=allow|deny`, `resource=` (exact match), `since=`, `until=`; the principal restriction is applied in SQL and is not a filter. Each item has the operator row's fields (`id`, `resource`, `verb`, `verdict`, `reason`, `turn_id`, `via`, `rationale`, `agent_run_id`, `created_at`) with the target's `user` label (`{id, username, integration}`) in place of `user_id`/`username`.
+
+Principal match only: a row that merely mentions the target (an operator's `admin:access_grants` row, whose principal is the operator) is not returned. Rows written about the target by delegates have the target as principal and ARE returned, so an auditor sees who decided or read: decision rows (`approval:<tool>`, `via` `delegate:<uuid>`) and the argument-delivery rows (`approval:<approval id>`, verb `read`, `via` `delegate:<uuid>`). `authz_audit` holds no tool arguments or results; `rationale` is model text (untrusted) and `resource` names a tool, capability, sandbox or approval, never an argument body. A row with no principal is never returned.
+
 ## Registration
 
 The install-wide policy for never-seen OIDC sign-ins (modes `open`, `closed`, `approval`, plus optional group and
