@@ -4882,7 +4882,7 @@ coordinator's memory.
 
 ## Delegated access
 
-A **grant** lets one named user (the delegate) see, and with `approvals_decide` decide, another named user's (the target's) data, so a team lead, an integration's owner or an auditor needs no operator role. Operators create grants; nothing else changes: roles, bindings and the policy engine are untouched, and an empty grant table changes no behaviour. Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. This release carries the grants, the integration flag, the "who can see me" view and usage (own and delegated); the delegated approvals, activity, runs and audit views follow.
+A **grant** lets one named user (the delegate) see, and with `approvals_decide` decide, another named user's (the target's) data, so a team lead, an integration's owner or an auditor needs no operator role. Operators create grants; nothing else changes: roles, bindings and the policy engine are untouched, and an empty grant table changes no behaviour. Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. This release carries the grants, the integration flag, the "who can see me" view, usage (own and delegated) and the delegated READS of approvals, live activity and runs; delegated deciding and the audit view follow.
 
 ```bash
 kubeclaw-admin access-grant create --delegate alice --target bob --scope usage_read --scope activity --reason "covers bob while he is out" --ttl-hours 168
@@ -4895,10 +4895,10 @@ kubeclaw-admin user set-integration build-bot on       # flag an integration (bo
 
   | Scope | The delegate may | Operator right needed to grant it |
   |---|---|---|
-  | `approvals_read` | read the target's approvals (no arguments) | `read admin:approvals` |
+  | `approvals_read` | read the target's approvals (`GET /v1/delegated/approvals`, `/:id`, `/events`; no arguments, no digest) | `read admin:approvals` |
   | `approvals_decide` | decide the target's pending approvals (implies `approvals_read`) | `admin admin:approvals` |
-  | `activity` | see the target's activity at status level | `read admin:turns` |
-  | `runs_read` | read the target's runs | `read admin:agent_runs` |
+  | `activity` | see the target's activity at status level (`GET /v1/delegated/activity`, `/events`; never detail) | `read admin:turns` |
+  | `runs_read` | read the target's API runs and direct tool calls (`GET /v1/delegated/runs`, `/:id`; a tool call's arguments and result are withheld) | `read admin:agent_runs` |
   | `usage_read` | read the target's usage rollup (`GET /v1/delegated/usage?user=`) | `read admin:usage` |
   | `audit_read` | read the target's authorization audit rows | `read admin:audit` |
 
@@ -4906,6 +4906,7 @@ kubeclaw-admin user set-integration build-bot on       # flag an integration (bo
 - **Rules.** One active grant per (delegate, target): change scopes by revoking and creating again; rows are kept as history. The operator may not be the delegate, delegate and target differ, a delegate cannot be an integration user, and groups are neither delegates nor targets. A grant covers the target's own data only, never what the target sees through grants of their own. Delegated routes accept a login session only (never an API key), and every request reads the grants afresh, so a revoke, an expiry, disabling the delegate or flagging the delegate as an integration user takes effect on the next request.
 - **Expiry.** A grant may carry `--expires <RFC 3339>` or `--ttl-hours N`. `KUBECLAW_ACCESS_GRANT_MAX_TTL_SECS` (unset by default: no maximum) bounds it: a grant without an expiry then expires after that many seconds and a longer one is refused (`expiry_too_long`).
 - **Integration users.** `user set-integration <username> on|off` (`admin:users`) marks a user as an integration (a bot or service account). The flag labels the user in delegated views and makes the user ineligible as a delegate; an existing grant of a flagged delegate goes inactive at once and returns when the flag is cleared. Any user, flagged or not, can be a target.
+- **Delegated reads.** With a login session (never an API key) a delegate reads, for each target a covering grant names: `GET /v1/delegated/approvals[?user=&state=]`, `/v1/delegated/approvals/:id` and the `/v1/delegated/approvals/events` stream (the operator's approval view plus `user` and `can_decide`, which is `false` until delegated deciding ships; never arguments or their digest); `GET /v1/delegated/activity` and `/events` (status level only, even for a delegate who is also an operator; no `approval_id`; no audit row); `GET /v1/delegated/runs[?user=]` and `/:id` (API agent runs and direct tool calls, each with `kind`; a tool call shows its tool name and state only). Everything carries the target's `user` label. An id the caller may not see is the same `404` as a missing one, so ids cannot be probed. Streams read the grant before each event and at each keepalive, so a revoke stops delivery at the next event; a grant created while a stream is open starts at the next keepalive. The delegated runs are the ones on the system `kubeclaw-api` channel instance, as on the target's own `/v1/agent-runs` and `/v1/tool-calls`.
 - **What the target sees.** `GET /v1/access-grants/mine` lists, for the signed-in user (session or API key), who can see their data: delegate, scopes, reason, when granted, expiry, revocation and whether the grant is in force. There is no consent step and no notification; tell people.
 - **Audit.** Each create and revoke writes an `authz_audit` row (verb `admin`, resource `admin:access_grants`) naming the grant id, delegate, target and scopes, next to the access check's own row. `user set-integration` writes one on `admin:users`. Erasing a user deletes the grants on both sides (`access_grants_removed` in the erase answer).
 - **Accepted risk.** Two operators can grant each other access (the grantor may not be the delegate of the same grant, but nothing stops a mirrored pair). The audit rows and the per-scope operator rights bound it: an operator can only hand out reads they hold themselves.

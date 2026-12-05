@@ -312,7 +312,7 @@ Admin on `admin:users`. Body `{"integration": true|false}` (other fields are ref
 
 Spec: `docs/specs/2026-12-05-v2-delegated-access.md`. A **grant** lets a named delegate user see, and with `approvals_decide` decide, a named target user's data. Only operators create grants. The operator routes use the grant `admin:access_grants` (`read` for the list, `admin` for create and revoke). The user routes below are `Authenticated` routes whose handler scopes the answer. Delegated routes live under `/v1/delegated/*`, accept a **login session only** (an API key, of any kind, is `403 session_required`; the anonymous principal is `401`) and show only what the caller's active grants cover. A tool-call key (`403 key_scope`) is refused on all of these routes.
 
-A grant is **active** when it is not revoked, not expired, its delegate is enabled, not erased and not an integration user, and its target is not erased. Every request reads the grants afresh. Scopes: `approvals_read`, `approvals_decide` (implies `approvals_read`), `activity`, `runs_read`, `usage_read`, `audit_read`. Only `usage_read` has a delegated route in this release; the others are granted and listed but their routes follow in later releases.
+A grant is **active** when it is not revoked, not expired, its delegate is enabled, not erased and not an integration user, and its target is not erased. Every request reads the grants afresh. Scopes: `approvals_read`, `approvals_decide` (implies `approvals_read`), `activity`, `runs_read`, `usage_read`, `audit_read`. `usage_read`, `approvals_read`, `activity` and `runs_read` have delegated routes in this release; `approvals_decide` and `audit_read` are granted and listed but their routes follow in later releases.
 
 A delegated object carries `user`: `{"id", "username", "integration"}`. A `?user=<username>` parameter names a target by username; an unknown name and a name the caller cannot see answer the same `404 not_found` (field `user`).
 
@@ -358,6 +358,34 @@ Login session only. The users the caller may act for: `{"items": [...], "next_cu
 ### GET /v1/delegated/usage
 
 Login session only; scope `usage_read`. `?user=<username>` is required (`400 user_required`); the answer is `GET /v1/usage` for that user plus `user` (`{id, username, integration}`). The date parameters are those of `GET /v1/usage`. `404 not_found` for a user that is unknown or not visible with this scope (no grant, a grant without `usage_read`, expired, revoked, a delegate turned integration user: all alike).
+
+### GET /v1/delegated/approvals
+
+Login session only; scope `approvals_read` (a grant with `approvals_decide` covers it). `?user=<username>` narrows to one visible target, else every visible target's approvals; `?state=pending|approved|denied|expired|cancelled` and `limit`/`cursor` as `GET /v1/approvals` (`400 invalid_state`). Newest first; `state=pending` lists the live (registry) and the parked (stored) pending approvals, any other query reads the stored rows, both exactly as the owner route does. Each item is the operator's approval view (`GET /admin/approvals`: `id`, `state`, `resolution`, `tool`, `source`, `reasons`, `rewritten_by`, `turn_id`, `channel_instance`, `conversation_ref`, `created_at`, `expires_at`, `decided_at`, `rationale`, `agent_run` with its API key, `parked`, `announced`) WITHOUT `arguments_sha256` and never with `arguments`, plus `user` (`{id, username, integration}`) and `can_decide`, which is always `false` in this release. A caller's own approvals are not on this route (no self view). `404 not_found` (field `user`) for a username that is unknown or not visible with this scope.
+
+### GET /v1/delegated/approvals/:id
+
+Login session only; scope `approvals_read`. The object of the list. `404 not_found` for an unknown or malformed id and for an approval whose stored owner is not a target the caller can see with this scope (no grant, wrong scope, another target, expired, revoked, delegate turned integration user): one body for all of them.
+
+### GET /v1/delegated/approvals/events
+
+Login session only; scope `approvals_read`. Server-sent events: a `snapshot` (`{"items": [...]}`: the visible pending approvals), then `approval.created` and `approval.resolved` frames (the list's objects) for approvals of visible owners; `reset` and the end of the stream after a lag. The grant is read again before EACH event is delivered (an owner that stops being visible gets nothing, the connection stays open) and at each keepalive, which also re-checks the session (the stream ends when it fails) and reloads the candidate owners: a grant created while the stream is open starts delivering at the next keepalive. Streams count against the same per-user and per-process caps as `GET /v1/approvals/events` (`429 too_many_streams`).
+
+### GET /v1/delegated/activity
+
+Login session only; scope `activity`. The activity list of the visible targets (`?user=<username>` narrows; `limit` 1 to 100, `conversation=<uuid>`), in the shape of `GET /v1/activity/turns` (`{"epoch", "items": [...]}`) with `user` on every entry. Entries are ALWAYS at `level: "status"`: never detail, whatever the instance allows and even when the caller is also an operator (on these routes the caller acts as a delegate), and an entry carries no `approval_id`. The caller's own entries, roster membership and operator rights do not count here. No audit row is written (status reads have none). `404 activity_disabled` while the activity hub is off.
+
+### GET /v1/delegated/activity/events
+
+Login session only; scope `activity`. The stream of `GET /v1/activity/events` (`snapshot`, per-entry frames with ids `<epoch>-<seq>`, `Last-Event-ID` replay, `dropped`, `turn.evicted`, `reset`), restricted to entries owned by visible targets, at the status level, each frame with `user`; `?user=` and `?turn=` narrow. The grant is read again before each frame and at each keepalive (which also re-checks the session and sends a fresh `snapshot` when the visible owners changed).
+
+### GET /v1/delegated/runs
+
+Login session only; scope `runs_read`. `?user=<username>` narrows; `limit`/`cursor` as the owner lists. API-started agent runs and direct tool calls of the visible targets, merged, newest first: what the target sees on `GET /v1/agent-runs` and `GET /v1/tool-calls` (runs on the system `kubeclaw-api` channel instance only; chat-started and scheduled runs are not served, as on the owner routes). Each item is the owner's list item plus `kind` (`agent_run` or `tool_call`) and `user`. A direct tool call shows its tool NAME, `status`, timestamps, `deadline_at`, `approvals` and `api_key` only: its arguments and its result are withheld (and so is its pending approval id). No `wait`, no cancel, no delete.
+
+### GET /v1/delegated/runs/:id
+
+Login session only; scope `runs_read`. One run of a visible target: for `kind: "agent_run"` the owner's full view (`task`, `result`, `result_source`, `pending_approval_id`, with `kind` and `user`: the task text and the result preview are model or user text and can quote content, accepted in D6); for `kind: "tool_call"` the list item above. `404 not_found` for an unknown, malformed or invisible id (one body).
 
 ## Registration
 
