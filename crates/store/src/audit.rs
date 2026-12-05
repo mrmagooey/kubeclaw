@@ -249,6 +249,32 @@ pub async fn insert_audit_full(pool: impl sqlx::PgExecutor<'_>, a: &AuditInsert<
     Ok(())
 }
 
+/// The detail row of an admin RBAC mutation (docs/reviews/2026-12-06-rbac-review-triage.md F3): principal the operator, verb `admin`,
+/// verdict `allow`, via `admin`, `resource` naming the thing changed (`role:<name>`, `binding:<role>/<kind>/<subject>`, `group:<name>`,
+/// `user:<name>`, `identity:<provider>/<subject>`) and `reason` the change. Callers write it in the transaction of the change. Both texts
+/// are scrubbed and cut (`scrub_audit_text`): names can be OIDC-provisioned and a permission list is unbounded.
+pub async fn insert_admin_detail(
+    db: impl sqlx::PgExecutor<'_>,
+    actor: Uuid,
+    resource: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let (resource, reason) = (scrub_audit_text(resource, 512), scrub_audit_text(reason, 4000));
+    insert_audit(db, actor, "admin", &resource, "allow", &reason, Some("admin")).await
+}
+
+/// The deny row of a refused admin escalation attempt (F3): verb `admin`, verdict `deny`, via `admin`. Not transactional: the request
+/// is refused whether or not the row is written.
+pub async fn insert_admin_refusal(
+    db: impl sqlx::PgExecutor<'_>,
+    actor: Uuid,
+    resource: &str,
+    reason: &str,
+) -> anyhow::Result<()> {
+    let (resource, reason) = (scrub_audit_text(resource, 512), scrub_audit_text(reason, 4000));
+    insert_audit(db, actor, "admin", &resource, "deny", &reason, Some("admin")).await
+}
+
 /// `insert_audit_full` with no lineage; kept for the positional callers.
 #[allow(clippy::too_many_arguments)]
 pub async fn insert_audit_with_rationale(

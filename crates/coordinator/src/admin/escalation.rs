@@ -139,7 +139,12 @@ pub(crate) async fn user_reach(
 /// site ever passes something less trusted. `target` is additionally
 /// truncated (`truncate_for_log`) before formatting, so a refusal can never
 /// write an unbounded amount of attacker-chosen text into the log either.
-pub(crate) fn log_refusal(
+///
+/// F3 (docs/reviews/2026-12-06-rbac-review-triage.md): the refusal also writes one `authz_audit` deny row (principal the actor, verb
+/// `admin`, resource `<kind>:<target>`, reason naming the action and the missing grant, via `admin`). Best effort: the request is
+/// refused either way, and a failed write is logged.
+pub(crate) async fn log_refusal(
+    pool: &sqlx::PgPool,
     actor: kubeclaw_store::PrincipalId,
     kind: &str,
     target: &str,
@@ -155,6 +160,11 @@ pub(crate) fn log_refusal(
         missing_grant = %err.missing_grant,
         "admin escalation guard refused"
     );
+    let reason = format!("escalation refused: action={action} missing={}", err.missing_grant);
+    let resource = format!("{kind}:{target}");
+    if let Err(e) = kubeclaw_store::audit::insert_admin_refusal(pool, actor.0, &resource, &reason).await {
+        tracing::error!(error = %e, "writing an escalation refusal audit row failed");
+    }
 }
 
 /// Truncates `s` to at most `max_chars` `char`s (not bytes -- slicing on a

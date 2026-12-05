@@ -1713,6 +1713,15 @@ the write; for `delete`, the current set), and the same guard covers `binding cr
 idempotent and records source `local`, and `remove-member` removes only a local membership (an IdP-managed one is refused with 409; remove it at the
 identity provider). `group delete` is refused with 409 while any role is still bound to the group: `binding delete` those first.
 
+Every one of these changes made through the admin API, and `user create`, `user set-password`, `link-identity` and `unlink-identity`,
+writes one `authz_audit` row in the same transaction as the change: principal the acting operator, verb `admin`, verdict `allow`,
+`via` `admin`, resource `role:<name>`, `binding:<role>/<kind>/<subject>`, `group:<name>`, `user:<name>` or
+`identity:<provider>/<subject>`, and a reason naming the change (a role's old and new permission sets, a binding's permissions, the
+member added or removed; never a password). Every escalation-guard refusal writes one deny row (`via` `admin`, resource
+`<kind>:<target>`, reason `escalation refused: action=<action> missing=<verb resource>`), and so does an access-grant creation refused
+with `scope_not_held` (resource `admin:access_grants`). So `kubeclaw-admin audit authz --resource role:ops` answers who changed a role and
+when. Changes made outside the admin API (the `kubeclaw-store seed` CLI, IdP group sync) write no such row.
+
 If a tool is still missing, ask the audit log why. Every decision is recorded, and a deny's `reason` names which of the three
 parts refused (`principal has no grant ...`, `channel ceiling does not permit ...`, or the trust-cap reason naming
 `unverified-ceiling`/`attested-ceiling`/your `ceiling_role`):

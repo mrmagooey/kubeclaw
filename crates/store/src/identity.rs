@@ -493,6 +493,19 @@ pub async fn link_identity_pinned(
     username: &str,
     fingerprint: Option<&str>,
 ) -> anyhow::Result<LinkOutcome> {
+    link_identity_pinned_as(pool, provider, subject, username, fingerprint, None).await
+}
+
+/// `link_identity_pinned` that, when `actor` is `Some`, writes the detail audit row (`identity:<provider>/<subject>`, naming the user)
+/// of a new link in the same transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn link_identity_pinned_as(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+    username: &str,
+    fingerprint: Option<&str>,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<LinkOutcome> {
     require_channel_provider(provider)?;
     require_nonempty("subject", subject)?;
     require_nonempty("username", username)?;
@@ -513,6 +526,7 @@ pub async fn link_identity_pinned(
         return Err(crate::rbac::ServicePrincipalRefused("an identity link").into());
     }
 
+    let mut tx = pool.begin().await?;
     let result = sqlx::query(
         r#"INSERT INTO identity (provider, subject, user_id, fingerprint)
            SELECT $1, $2, id, $4 FROM "user" WHERE username = $3 AND kind = 'human'"#,
@@ -521,11 +535,19 @@ pub async fn link_identity_pinned(
     .bind(subject.as_ref())
     .bind(username)
     .bind(fingerprint.filter(|f| !f.is_empty()))
-    .execute(pool)
+    .execute(&mut *tx)
     .await;
 
     match result {
-        Ok(res) if res.rows_affected() == 1 => Ok(LinkOutcome::Linked),
+        Ok(res) if res.rows_affected() == 1 => {
+            if let Some(actor) = actor {
+                let resource = format!("identity:{provider}/{subject}");
+                let reason = format!("identity link: user={username}");
+                crate::audit::insert_admin_detail(&mut *tx, actor, &resource, &reason).await?;
+            }
+            tx.commit().await?;
+            Ok(LinkOutcome::Linked)
+        }
         Ok(_) => Err(UnknownUsername(username.to_string()).into()),
         Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
             Ok(LinkOutcome::AlreadyLinked)
@@ -542,18 +564,36 @@ pub async fn link_identity_pinned(
 /// is symmetric, not just a one-sided write guard, so an `oidc:` row
 /// (however it got there) cannot be unlinked through this path either.
 pub async fn unlink_identity(pool: &PgPool, provider: &str, subject: &str) -> anyhow::Result<bool> {
+    unlink_identity_as(pool, provider, subject, None).await
+}
+
+/// `unlink_identity` that, when `actor` is `Some`, writes the detail audit row (`identity:<provider>/<subject>`, naming the user id the
+/// link pointed to) in the same transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn unlink_identity_as(
+    pool: &PgPool,
+    provider: &str,
+    subject: &str,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<bool> {
     require_channel_provider(provider)?;
     require_nonempty("subject", subject)?;
 
     let provider = scrub_nul_str(provider);
     let subject = scrub_nul_str(subject);
 
-    let res = sqlx::query("DELETE FROM identity WHERE provider = $1 AND subject = $2")
-        .bind(provider.as_ref())
-        .bind(subject.as_ref())
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected() == 1)
+    let mut tx = pool.begin().await?;
+    let removed: Option<uuid::Uuid> =
+        sqlx::query_scalar("DELETE FROM identity WHERE provider = $1 AND subject = $2 RETURNING user_id")
+            .bind(provider.as_ref())
+            .bind(subject.as_ref())
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let (Some(actor), Some(user)) = (actor, removed) {
+        let resource = format!("identity:{provider}/{subject}");
+        crate::audit::insert_admin_detail(&mut *tx, actor, &resource, &format!("identity unlink: user_id={user}")).await?;
+    }
+    tx.commit().await?;
+    Ok(removed.is_some())
 }
 
 // ---------- G7: device-bound key-change handling ----------
@@ -961,14 +1001,29 @@ pub enum CreateGroupOutcome {
 /// call just created), the same "zero grants, nothing to dominate" argument
 /// `rbac::create_user`'s own doc comment makes for user creation.
 pub async fn create_group(pool: &PgPool, name: &str) -> anyhow::Result<CreateGroupOutcome> {
+    create_group_as(pool, name, None).await
+}
+
+/// `create_group` that, when `actor` is `Some`, writes the detail audit row (`group:<name>`, `group create`) in the same transaction
+/// (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn create_group_as(
+    pool: &PgPool,
+    name: &str,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<CreateGroupOutcome> {
     validate_group_name(name)?;
 
+    let mut tx = pool.begin().await?;
     let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
         r#"INSERT INTO "group" (name) VALUES ($1) ON CONFLICT (name) DO NOTHING RETURNING id"#,
     )
     .bind(name)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let (Some(actor), Some(_)) = (actor, inserted) {
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("group:{name}"), "group create").await?;
+    }
+    tx.commit().await?;
 
     Ok(match inserted {
         Some(id) => CreateGroupOutcome::Created(id),
@@ -1044,6 +1099,12 @@ pub async fn list_groups(pool: &PgPool) -> anyhow::Result<Vec<GroupSummary>> {
 /// other exactly the way `put_role`/`create_binding` already serialise via
 /// the shared `role:<name>` key.
 pub async fn delete_group(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
+    delete_group_as(pool, name, None).await
+}
+
+/// `delete_group` that, when `actor` is `Some`, writes the detail audit row (`group:<name>`, `group delete`) in the same transaction
+/// (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn delete_group_as(pool: &PgPool, name: &str, actor: Option<uuid::Uuid>) -> anyhow::Result<bool> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("group:{name}"))
@@ -1074,6 +1135,9 @@ pub async fn delete_group(pool: &PgPool, name: &str) -> anyhow::Result<bool> {
         .bind(group_id)
         .execute(&mut *tx)
         .await?;
+    if let Some(actor) = actor {
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("group:{name}"), "group delete").await?;
+    }
 
     tx.commit().await?;
     Ok(true)
@@ -1176,6 +1240,21 @@ pub async fn add_member<F>(
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
 {
+    add_member_as(pool, group_name, username, check, None).await
+}
+
+/// `add_member` that, when `actor` is `Some`, writes the detail audit row (`group:<name>`, `member add`) of a real addition in the
+/// same transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn add_member_as<F>(
+    pool: &PgPool,
+    group_name: &str,
+    username: &str,
+    check: F,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<AddMemberOutcome>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("group:{group_name}"))
@@ -1241,6 +1320,10 @@ where
     .bind(SOURCE_LOCAL)
     .execute(&mut *tx)
     .await?;
+    if let (Some(actor), 1) = (actor, inserted.rows_affected()) {
+        let reason = format!("member add: user={username}");
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("group:{group_name}"), &reason).await?;
+    }
 
     tx.commit().await?;
     Ok(if inserted.rows_affected() == 1 {
@@ -1283,6 +1366,21 @@ pub async fn remove_member<F>(
     group_name: &str,
     username: &str,
     check: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
+    remove_member_as(pool, group_name, username, check, None).await
+}
+
+/// `remove_member` that, when `actor` is `Some`, writes the detail audit row (`group:<name>`, `member remove`) in the same
+/// transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn remove_member_as<F>(
+    pool: &PgPool,
+    group_name: &str,
+    username: &str,
+    check: F,
+    actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool>
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
@@ -1358,6 +1456,10 @@ where
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
+    if let Some(actor) = actor {
+        let reason = format!("member remove: user={username}");
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("group:{group_name}"), &reason).await?;
+    }
 
     tx.commit().await?;
     Ok(true)

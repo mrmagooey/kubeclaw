@@ -1226,7 +1226,7 @@ async fn link_identity_route(
             .await
             .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-            escalation::log_refusal(principal, "user", &req.username, "link_identity", &err);
+            escalation::log_refusal(&state.pool, principal, "user", &req.username, "link_identity", &err).await;
             return Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),
@@ -1234,12 +1234,13 @@ async fn link_identity_route(
         }
     }
 
-    match identity::link_identity_pinned(
+    match identity::link_identity_pinned_as(
         &state.pool,
         &req.provider,
         &req.subject,
         &req.username,
         req.fingerprint.as_deref(),
+        Some(principal.0),
     )
     .await
     {
@@ -1340,12 +1341,13 @@ async fn unlink_identity_route(
             .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
             escalation::log_refusal(
+                &state.pool,
                 principal,
                 "user",
                 &target_id.0.to_string(),
                 "unlink_identity",
                 &err,
-            );
+            ).await;
             return Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),
@@ -1353,7 +1355,7 @@ async fn unlink_identity_route(
         }
     }
 
-    match identity::unlink_identity(&state.pool, &req.provider, &req.subject).await {
+    match identity::unlink_identity_as(&state.pool, &req.provider, &req.subject, Some(principal.0)).await {
         Ok(true) => {
             // (fu-e1) same reasoning as `link_identity_route`'s log line.
             tracing::info!(

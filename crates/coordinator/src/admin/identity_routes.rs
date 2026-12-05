@@ -104,12 +104,13 @@ pub async fn clear_relink_route(
                 .map_err(|_| AdminError::internal())?;
             if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
                 escalation::log_refusal(
+                    &state.pool,
                     principal,
                     "user",
                     &owner.to_string(),
                     "clear_relink",
                     &err,
-                );
+                ).await;
                 return Err(AdminError::forbidden_because(
                     "escalation_refused",
                     err.to_string(),

@@ -4,8 +4,8 @@
 //! A create needs `admin admin:access_grants` (the route's access class) AND, per requested scope, the install-wide operator right of
 //! [`crate::delegation::operator_right`] in the caller's own effective grants (a superuser holds them all). The check runs before any
 //! user lookup, so a caller without the right learns nothing about which usernames exist. Order: body shape and scopes (400), rights
-//! (403 `scope_not_held`, naming the scope and the missing `required_permission`), expiry (400), users (404), the store (400 refusal
-//! code, 409 `grant_exists`).
+//! (403 `scope_not_held`, naming the scope and the missing `required_permission`; logged and audited as an escalation refusal), expiry
+//! (400), users (404), the store (400 refusal code, 409 `grant_exists`).
 //!
 //! Every create and revoke writes one detail `authz_audit` row (verb `admin`, resource `admin:access_grants`, verdict allow) naming the
 //! grant id, delegate, target and scopes, next to the coarse allow row the access middleware's route authorization already writes.
@@ -171,6 +171,12 @@ async fn require_operator_rights(
     for s in scopes {
         let (verb, resource) = operator_right(*s);
         if !held.allows(verb, resource) {
+            // N2 (docs/reviews/2026-12-06-rbac-review-triage.md): an escalation attempt like a refused role PUT: logged and audited.
+            let missing = super::escalation::NotDominated {
+                missing_grant: format!("{} {resource}", verb_str(verb)),
+            };
+            let action = format!("create_grant scope={}", s.as_str());
+            super::escalation::log_refusal(&state.pool, caller, "admin", "access_grants", &action, &missing).await;
             let mut e = AdminError::forbidden(resource, verb);
             e.code = "scope_not_held".into();
             e.message = format!(

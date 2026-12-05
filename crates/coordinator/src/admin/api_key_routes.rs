@@ -243,7 +243,7 @@ pub async fn create_api_key_route(
             return Err(AdminError::internal());
         };
         if let Some(err) = escalation::not_dominated(&actor, &target) {
-            escalation::log_refusal(t.caller, "user", &username, "create_api_key", &err);
+            escalation::log_refusal(&state.pool, t.caller, "user", &username, "create_api_key", &err).await;
             return Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),

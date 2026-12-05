@@ -135,14 +135,14 @@ pub async fn put_role_route(
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     let target = escalation::to_permission_set(&permissions);
     if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
-        escalation::log_refusal(principal, "role", &name, "put", &err);
+        escalation::log_refusal(&state.pool, principal, "role", &name, "put", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
         ));
     }
 
-    match rbac::put_role(&state.pool, &name, &permissions).await {
+    match rbac::put_role_as(&state.pool, &name, &permissions, Some(principal.0)).await {
         Ok(outcome) => {
             let status = match outcome {
                 RolePutOutcome::Created => StatusCode::CREATED,
@@ -261,14 +261,14 @@ pub async fn delete_role_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    let result = rbac::delete_role(&state.pool, &name, move |permissions| {
+    let check = move |permissions: &[Permission]| {
         let target = escalation::to_permission_set(permissions);
         if let Some(err) = escalation::not_dominated(&actor_grants, &target) {
             return Err(err.into());
         }
         Ok(())
-    })
-    .await;
+    };
+    let result = rbac::delete_role_as(&state.pool, &name, check, Some(principal.0)).await;
 
     match result {
         Ok(true) => {
@@ -278,7 +278,7 @@ pub async fn delete_role_route(
         Ok(false) => Err(AdminError::not_found(format!("no role named `{name}`"))),
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
-            escalation::log_refusal(principal, "role", &name, "delete", err);
+            escalation::log_refusal(&state.pool, principal, "role", &name, "delete", err).await;
             Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),

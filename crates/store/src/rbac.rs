@@ -129,6 +129,17 @@ pub async fn create_user(
     username: &str,
     password: Option<&str>,
 ) -> anyhow::Result<CreateUserOutcome> {
+    create_user_as(pool, username, password, None).await
+}
+
+/// `create_user` that, when `actor` is `Some`, writes the detail audit row (`user:<name>`, `user create`) in the same transaction
+/// (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn create_user_as(
+    pool: &PgPool,
+    username: &str,
+    password: Option<&str>,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<CreateUserOutcome> {
     if !valid_username(username) {
         return Err(InvalidUserInput(format!(
             "{username:?} is not a valid username (must be non-empty, lowercase alphanumeric, '_', '-', or '.' only)"
@@ -140,6 +151,7 @@ pub async fn create_user(
         None => None,
     };
 
+    let mut tx = pool.begin().await?;
     let inserted: Option<uuid::Uuid> = sqlx::query_scalar(
         r#"INSERT INTO "user" (username, status, password_hash) VALUES ($1, 'active', $2)
            ON CONFLICT (username) DO NOTHING
@@ -147,8 +159,13 @@ pub async fn create_user(
     )
     .bind(username)
     .bind(&password_hash)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *tx)
     .await?;
+    if let (Some(actor), Some(_)) = (actor, inserted) {
+        let reason = format!("user create: password={}", if password.is_some() { "set" } else { "none" });
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("user:{username}"), &reason).await?;
+    }
+    tx.commit().await?;
 
     Ok(match inserted {
         Some(id) => CreateUserOutcome::Created(PrincipalId(id)),
@@ -179,6 +196,17 @@ pub async fn create_user(
 /// -- setting a local password on one is an accepted fallback login path,
 /// not a bug.
 pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyhow::Result<bool> {
+    set_password_as(pool, username, password, None).await
+}
+
+/// `set_password` that, when `actor` is `Some`, writes the detail audit row (`user:<name>`, `password set`) in the same transaction
+/// (docs/reviews/2026-12-06-rbac-review-triage.md F3). Never the password.
+pub async fn set_password_as(
+    pool: &PgPool,
+    username: &str,
+    password: &str,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<bool> {
     let hash = hash_password(password).map_err(|e| InvalidUserInput(e.to_string()))?;
 
     let existing: Option<(uuid::Uuid, String)> =
@@ -198,14 +226,20 @@ pub async fn set_password(pool: &PgPool, username: &str, password: &str) -> anyh
 
     // F4 (docs/reviews/2026-12-06-rbac-review-triage.md): the stamp ends every session issued before it (`user_session_state`).
     // `clock_timestamp()`, as for `status_changed_at`: the session's issue time comes from the same database clock.
+    let mut tx = pool.begin().await?;
     let res = sqlx::query(
         r#"UPDATE "user" SET password_hash = $2, password_changed_at = clock_timestamp() WHERE id = $1"#,
     )
     .bind(id)
     .bind(&hash)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(res.rows_affected() == 1)
+    let done = res.rows_affected() == 1;
+    if let (Some(actor), true) = (actor, done) {
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("user:{username}"), "password set").await?;
+    }
+    tx.commit().await?;
+    Ok(done)
 }
 
 // ---------- disable/enable (S3-T4, A16/A22) ----------
@@ -963,6 +997,23 @@ pub async fn put_role(
     name: &str,
     permissions: &[Permission],
 ) -> anyhow::Result<RolePutOutcome> {
+    put_role_as(pool, name, permissions, None).await
+}
+
+/// A permission set as it is named in an audit reason: `[verb resource, ...]`.
+fn permission_list(permissions: &[Permission]) -> String {
+    let items: Vec<String> = permissions.iter().map(|p| format!("{} {}", p.verb, p.resource)).collect();
+    format!("[{}]", items.join(", "))
+}
+
+/// `put_role` that, when `actor` is `Some`, writes the detail audit row (`role:<name>`, the old and the new permission set) in the same
+/// transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn put_role_as(
+    pool: &PgPool,
+    name: &str,
+    permissions: &[Permission],
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<RolePutOutcome> {
     if is_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
@@ -1064,6 +1115,13 @@ pub async fn put_role(
             .execute(&mut *tx)
             .await?;
     }
+    if let Some(actor) = actor {
+        let reason = match existed {
+            true => format!("role put: updated; old={} new={}", permission_list(&old_permissions), permission_list(permissions)),
+            false => format!("role put: created; new={}", permission_list(permissions)),
+        };
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("role:{name}"), &reason).await?;
+    }
 
     tx.commit().await?;
     Ok(if existed {
@@ -1153,6 +1211,20 @@ pub async fn delete_role<F>(pool: &PgPool, name: &str, check: F) -> anyhow::Resu
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
 {
+    delete_role_as(pool, name, check, None).await
+}
+
+/// `delete_role` that, when `actor` is `Some`, writes the detail audit row (`role:<name>`, the deleted permission set) in the same
+/// transaction (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn delete_role_as<F>(
+    pool: &PgPool,
+    name: &str,
+    check: F,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     if is_bind_or_delete_protected_role_name(name) {
         return Err(ProtectedRole(name.to_string()).into());
     }
@@ -1205,6 +1277,10 @@ where
         .bind(role_id)
         .execute(&mut *tx)
         .await?;
+    if let Some(actor) = actor {
+        let reason = format!("role delete; permissions={}", permission_list(&permissions));
+        crate::audit::insert_admin_detail(&mut *tx, actor, &format!("role:{name}"), &reason).await?;
+    }
 
     tx.commit().await?;
     Ok(res.rows_affected() == 1)
@@ -1355,6 +1431,22 @@ pub async fn create_binding<F>(
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
 {
+    create_binding_as(pool, role_name, subject_kind, subject, check, None).await
+}
+
+/// `create_binding` that, when `actor` is `Some`, writes the detail audit row (`binding:<role>/<kind>/<subject>`) in the same transaction
+/// (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn create_binding_as<F>(
+    pool: &PgPool,
+    role_name: &str,
+    subject_kind: &str,
+    subject: &str,
+    check: F,
+    actor: Option<uuid::Uuid>,
+) -> anyhow::Result<CreateBindingOutcome>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
     if !matches!(subject_kind, "user" | "group" | "channel_instance") {
         return Err(InvalidSubjectKind(subject_kind.to_string()).into());
     }
@@ -1469,6 +1561,11 @@ where
         .bind(&subject_id)
         .execute(&mut *tx)
         .await?;
+    if let Some(actor) = actor {
+        let resource = format!("binding:{role_name}/{subject_kind}/{subject}");
+        let reason = format!("binding create; permissions={}", permission_list(&permissions));
+        crate::audit::insert_admin_detail(&mut *tx, actor, &resource, &reason).await?;
+    }
 
     tx.commit().await?;
     Ok(CreateBindingOutcome::Created)
@@ -1512,6 +1609,22 @@ pub async fn delete_binding<F>(
     subject_kind: &str,
     subject: &str,
     check: F,
+) -> anyhow::Result<bool>
+where
+    F: FnOnce(&[Permission]) -> anyhow::Result<()>,
+{
+    delete_binding_as(pool, role_name, subject_kind, subject, check, None).await
+}
+
+/// `delete_binding` that, when `actor` is `Some`, writes the detail audit row (`binding:<role>/<kind>/<subject>`) in the same transaction
+/// (docs/reviews/2026-12-06-rbac-review-triage.md F3).
+pub async fn delete_binding_as<F>(
+    pool: &PgPool,
+    role_name: &str,
+    subject_kind: &str,
+    subject: &str,
+    check: F,
+    actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool>
 where
     F: FnOnce(&[Permission]) -> anyhow::Result<()>,
@@ -1616,6 +1729,11 @@ where
     .bind(&subject_id)
     .execute(&mut *tx)
     .await?;
+    if let Some(actor) = actor {
+        let resource = format!("binding:{role_name}/{subject_kind}/{subject}");
+        let reason = format!("binding delete; permissions={}", permission_list(&permissions));
+        crate::audit::insert_admin_detail(&mut *tx, actor, &resource, &reason).await?;
+    }
 
     tx.commit().await?;
     Ok(true)

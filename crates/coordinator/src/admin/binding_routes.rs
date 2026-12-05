@@ -183,12 +183,13 @@ pub async fn create_binding_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    let result = rbac::create_binding(
+    let result = rbac::create_binding_as(
         &state.pool,
         &body.role,
         &body.subject_kind,
         &body.subject,
         dominance_check(actor_grants),
+        Some(principal.0),
     )
     .await;
 
@@ -249,7 +250,7 @@ pub async fn create_binding_route(
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
-            escalation::log_refusal(principal, "binding", &target, "create", err);
+            escalation::log_refusal(&state.pool, principal, "binding", &target, "create", err).await;
             Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),
@@ -302,12 +303,13 @@ pub async fn delete_binding_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
 
-    let result = rbac::delete_binding(
+    let result = rbac::delete_binding_as(
         &state.pool,
         &body.role,
         &body.subject_kind,
         &body.subject,
         dominance_check(actor_grants),
+        Some(principal.0),
     )
     .await;
 
@@ -327,7 +329,7 @@ pub async fn delete_binding_route(
         Err(e) if e.downcast_ref::<NotDominated>().is_some() => {
             let err = e.downcast_ref::<NotDominated>().unwrap();
             let target = format!("{}/{}/{}", body.role, body.subject_kind, body.subject);
-            escalation::log_refusal(principal, "binding", &target, "delete", err);
+            escalation::log_refusal(&state.pool, principal, "binding", &target, "delete", err).await;
             Err(AdminError::forbidden_because(
                 "escalation_refused",
                 err.to_string(),

@@ -82,7 +82,7 @@ pub async fn create_user_route(
     Authed { principal, .. }: Authed,
     AdminJson(body): AdminJson<CreateUserRequest>,
 ) -> Result<(StatusCode, Json<UserSummary>), AdminError> {
-    match rbac::create_user(&state.pool, &body.username, body.password.as_deref()).await {
+    match rbac::create_user_as(&state.pool, &body.username, body.password.as_deref(), Some(principal.0)).await {
         Ok(CreateUserOutcome::Created(_)) => {
             tracing::info!(admin = %principal.0, kind = "user", name = %body.username, action = "create", "admin rbac create");
             Ok((
@@ -143,14 +143,14 @@ pub async fn set_password_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, "set_password", &err);
+        escalation::log_refusal(&state.pool, principal, "user", &username, "set_password", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
         ));
     }
 
-    match rbac::set_password(&state.pool, &username, &body.password).await {
+    match rbac::set_password_as(&state.pool, &username, &body.password, Some(principal.0)).await {
         Ok(true) => {
             // The credential value itself is never logged, only that the
             // action happened and to whom. (fu-e1, review follow-up) `name`
@@ -267,7 +267,7 @@ async fn set_user_status_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, action_name, &err);
+        escalation::log_refusal(&state.pool, principal, "user", &username, action_name, &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
@@ -414,7 +414,7 @@ pub async fn erase_user_route(
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
-        escalation::log_refusal(principal, "user", &username, "erase", &err);
+        escalation::log_refusal(&state.pool, principal, "user", &username, "erase", &err).await;
         return Err(AdminError::forbidden_because(
             "escalation_refused",
             err.to_string(),
