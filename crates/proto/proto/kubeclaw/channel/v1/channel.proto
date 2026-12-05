@@ -445,7 +445,7 @@ message Approval {
   string id = 1;
   // pending, approved, denied, expired or cancelled.
   string state = 2;
-  // Empty while pending; else channel, api, admin, timeout, turn_cancelled, record_failed or coordinator_restart.
+  // Empty while pending; else channel, api, admin, delegate, timeout, turn_cancelled, record_failed or coordinator_restart.
   string resolution = 3;
   string tool = 4;
   // JSON object: {"kind": "registry"|"capability"|"agent", "capability"?: string, "profile"?: string,

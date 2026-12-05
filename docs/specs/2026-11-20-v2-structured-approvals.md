@@ -28,7 +28,9 @@ Non-goals:
   turn queue, ordering and cancellation are in memory; strategy `Recreate`). A decision wakes the waiting call in process,
   exactly as today. Re-open together with a multi-replica coordinator.
 - Durable arguments. Arguments stay in memory, as in the original approval spec; only their digest is stored.
-- Delegated approvers (anyone but the turn's principal approving), an admin approve, parked turns or approvals that
+- Delegated approvers (anyone but the turn's principal approving; since built, see `2026-12-05-v2-delegated-access.md`: a named
+  delegate holding `approvals_decide` AND the tool grant decides through `/v1/delegated/approvals/:id/decision`, D17 unchanged), an admin
+  approve, parked turns or approvals that
   survive a restart, longer per-tool timeouts, webhooks, a channel-adapter UI (kc-web buttons are a separate change).
 - Approving when no channel session can show the prompt (still refused as `prompt_failed`).
 
