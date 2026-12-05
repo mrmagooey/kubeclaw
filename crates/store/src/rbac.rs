@@ -257,13 +257,15 @@ pub async fn user_active_status(pool: &PgPool, user_id: &str) -> anyhow::Result<
 // per distinct SQL text, the text moved verbatim, the raw `sqlx::Error` and the `fetch_optional` shape returned so each
 // call site keeps its own error mapping. A former `fetch_one` site maps `None` to `sqlx::Error::RowNotFound` itself.
 
-/// `(id, username, status, created_at, status_changed_at)`: one row of the admin user API.
+/// `(id, username, status, created_at, status_changed_at, integration)`: one row of the admin user API. `integration` is the
+/// delegated-access label (migration 0102; docs/specs/2026-12-05-v2-delegated-access.md D11).
 pub type UserRow = (
     uuid::Uuid,
     String,
     String,
     Option<chrono::DateTime<chrono::Utc>>,
     chrono::DateTime<chrono::Utc>,
+    bool,
 );
 
 /// `SELECT id FROM "user" WHERE username = $1`.
@@ -408,13 +410,13 @@ pub async fn user_is_active_human(
     .await
 }
 
-/// `SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1`.
+/// `SELECT id, username, status, created_at, status_changed_at, integration FROM "user" WHERE username = $1`.
 pub async fn user_row_by_username(
     db: impl sqlx::PgExecutor<'_>,
     username: &str,
 ) -> Result<Option<UserRow>, sqlx::Error> {
     sqlx::query_as(
-        r#"SELECT id, username, status, created_at, status_changed_at FROM "user" WHERE username = $1"#,
+        r#"SELECT id, username, status, created_at, status_changed_at, integration FROM "user" WHERE username = $1"#,
     )
     .bind(username)
     .fetch_optional(db)
@@ -431,7 +433,7 @@ pub async fn list_users_page(
     created_after: Option<chrono::DateTime<chrono::Utc>>,
 ) -> Result<Vec<UserRow>, sqlx::Error> {
     sqlx::query_as(
-        r#"SELECT id, username, status, created_at, status_changed_at FROM "user"
+        r#"SELECT id, username, status, created_at, status_changed_at, integration FROM "user"
            WHERE ($1::text IS NULL OR username > $1)
              AND ($3::text IS NULL OR status = $3)
              AND ($4::timestamptz IS NULL OR created_at > $4)

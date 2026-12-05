@@ -1,0 +1,378 @@
+//! Delegated access grants (docs/specs/2026-12-05-v2-delegated-access.md D1, D2, D3, D11, D13): a row of `access_grant` lets a named
+//! delegate user see, and for `approvals_decide` decide, a named target user's data. This module is the only code that reads the table.
+//!
+//! Every "what may this delegate see" question goes through [`active_for_delegate`] or [`active_grant`]; both build on one SQL
+//! fragment ([`ACTIVE`]), the only place the "active" rule is written. A grant is active when it is not revoked, not expired, the
+//! delegate is enabled, not erased and not an integration user, and the target is not erased. A grant never changes state by itself
+//! beyond that: expiry is a comparison with `now()` at read time, so there is no sweep.
+
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use uuid::Uuid;
+
+/// Upper bound on the rows of [`list`] and [`list_for_target`].
+pub const LIST_LIMIT: i64 = 500;
+
+/// What a grant lets the delegate do with the target's data (D2). The stored and wire form is [`Scope::as_str`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Scope {
+    ApprovalsRead,
+    /// Approve or deny a pending approval of the target; implies `ApprovalsRead` (see [`covers`]).
+    ApprovalsDecide,
+    Activity,
+    RunsRead,
+    UsageRead,
+    AuditRead,
+}
+
+/// Every scope, in the order the spec lists them.
+pub const ALL_SCOPES: [Scope; 6] = [
+    Scope::ApprovalsRead,
+    Scope::ApprovalsDecide,
+    Scope::Activity,
+    Scope::RunsRead,
+    Scope::UsageRead,
+    Scope::AuditRead,
+];
+
+impl Scope {
+    /// The stored and wire name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::ApprovalsRead => "approvals_read",
+            Scope::ApprovalsDecide => "approvals_decide",
+            Scope::Activity => "activity",
+            Scope::RunsRead => "runs_read",
+            Scope::UsageRead => "usage_read",
+            Scope::AuditRead => "audit_read",
+        }
+    }
+
+    /// The scope named `s` (exact, lower case), or `None`.
+    pub fn parse(s: &str) -> Option<Scope> {
+        ALL_SCOPES.into_iter().find(|scope| scope.as_str() == s)
+    }
+}
+
+/// True when holding `scopes` allows `wanted`: the scope itself, or `approvals_decide` for `approvals_read`.
+pub fn covers(scopes: &[Scope], wanted: Scope) -> bool {
+    scopes.contains(&wanted)
+        || (wanted == Scope::ApprovalsRead && scopes.contains(&Scope::ApprovalsDecide))
+}
+
+/// One grant with both sides' names and labels. `scopes` holds stored names; [`GrantRow::scope_set`] parses them.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct GrantRow {
+    pub id: Uuid,
+    pub delegate_id: Uuid,
+    pub delegate_username: String,
+    pub delegate_integration: bool,
+    pub target_id: Uuid,
+    pub target_username: String,
+    pub target_integration: bool,
+    pub scopes: Vec<String>,
+    pub granted_by: Uuid,
+    pub granted_by_username: String,
+    pub reason: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl GrantRow {
+    /// The stored scopes as [`Scope`] values (an unknown stored name cannot occur: the table CHECK forbids it).
+    pub fn scope_set(&self) -> Vec<Scope> {
+        self.scopes.iter().filter_map(|s| Scope::parse(s)).collect()
+    }
+
+    /// True when this grant allows `wanted` ([`covers`] over its scopes).
+    pub fn covers(&self, wanted: Scope) -> bool {
+        covers(&self.scope_set(), wanted)
+    }
+
+    /// The row's own state at `now`: not revoked and not expired. It does NOT look at the users (disabled, erased, integration); for
+    /// "may this delegate see this target" use [`active_grant`] or [`active_for_delegate`].
+    pub fn in_force(&self, now: DateTime<Utc>) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|e| e > now)
+    }
+}
+
+/// Input of [`create`]. `scopes` must be non-empty; duplicates are dropped. The caller has already checked the operator's rights (D7).
+#[derive(Debug, Clone)]
+pub struct NewGrant {
+    pub delegate_id: Uuid,
+    pub target_id: Uuid,
+    pub scopes: Vec<Scope>,
+    /// The operator creating the grant.
+    pub granted_by: Uuid,
+    pub reason: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// Why [`create`] refused (all map to a 4xx; none wrote anything).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Delegate and target are the same user.
+    SameUser,
+    /// The operator is the delegate (D8).
+    GrantorIsDelegate,
+    /// `scopes` is empty.
+    NoScopes,
+    /// `reason` is empty or blank.
+    EmptyReason,
+    /// The delegate is an integration user (D11).
+    DelegateIsIntegration,
+    /// The delegate does not exist, is not active, or is erased.
+    DelegateUnavailable,
+    /// The target does not exist, is not active, or is erased.
+    TargetUnavailable,
+}
+
+impl Refusal {
+    /// A stable snake_case code for error bodies.
+    pub fn code(self) -> &'static str {
+        match self {
+            Refusal::SameUser => "same_user",
+            Refusal::GrantorIsDelegate => "grantor_is_delegate",
+            Refusal::NoScopes => "no_scopes",
+            Refusal::EmptyReason => "empty_reason",
+            Refusal::DelegateIsIntegration => "delegate_is_integration",
+            Refusal::DelegateUnavailable => "delegate_unavailable",
+            Refusal::TargetUnavailable => "target_unavailable",
+        }
+    }
+}
+
+/// Result of [`create`].
+#[allow(clippy::large_enum_variant)] // returned once per request; boxing would only burden callers
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateOutcome {
+    Created(GrantRow),
+    /// An unrevoked, unexpired grant for the pair exists (D13: change scopes by revoke plus create).
+    Exists,
+    Refused(Refusal),
+}
+
+/// Filter of [`list`]. `active_only` applies the same rule as [`active_for_delegate`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ListFilter {
+    pub delegate: Option<Uuid>,
+    pub target: Option<Uuid>,
+    pub active_only: bool,
+}
+
+/// The one definition of "active" (aliases: `g` grant, `d` delegate user, `t` target user). Used by every query that decides visibility.
+const ACTIVE: &str = "g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now()) \
+    AND d.status = 'active' AND d.erased_at IS NULL AND NOT d.integration AND t.erased_at IS NULL";
+
+/// Select list and joins shared by every read: `g` grant, `d` delegate, `t` target, `b` grantor.
+const SELECT: &str = r#"SELECT g.id, g.delegate_id, d.username AS delegate_username, d.integration AS delegate_integration,
+        g.target_id, t.username AS target_username, t.integration AS target_integration, g.scopes,
+        g.granted_by, b.username AS granted_by_username, g.reason, g.created_at, g.expires_at, g.revoked_at
+    FROM access_grant g
+    JOIN "user" d ON d.id = g.delegate_id
+    JOIN "user" t ON t.id = g.target_id
+    JOIN "user" b ON b.id = g.granted_by"#;
+
+/// Creates a grant. In one transaction: validates both users (locked `FOR SHARE`), revokes an EXPIRED unrevoked grant of the pair (so
+/// it does not block the new one; `revoked_by` is the grantor), then inserts. An unexpired unrevoked grant of the pair gives
+/// [`CreateOutcome::Exists`], also when a concurrent create wins the partial unique index.
+pub async fn create(pool: &PgPool, new: &NewGrant) -> anyhow::Result<CreateOutcome> {
+    if let Some(r) = check_input(new) {
+        return Ok(CreateOutcome::Refused(r));
+    }
+    let mut tx = pool.begin().await?;
+    if let Some(r) = check_users(&mut tx, new).await? {
+        return Ok(CreateOutcome::Refused(r));
+    }
+    sqlx::query(
+        "UPDATE access_grant SET revoked_at = now(), revoked_by = $3 \
+         WHERE delegate_id = $1 AND target_id = $2 AND revoked_at IS NULL AND expires_at IS NOT NULL AND expires_at <= now()",
+    )
+    .bind(new.delegate_id)
+    .bind(new.target_id)
+    .bind(new.granted_by)
+    .execute(&mut *tx)
+    .await?;
+    let mut scopes: Vec<&str> = new.scopes.iter().map(|s| s.as_str()).collect();
+    scopes.sort_unstable();
+    scopes.dedup();
+    let id: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO access_grant (delegate_id, target_id, scopes, granted_by, reason, expires_at) VALUES ($1, $2, $3, $4, $5, $6) \
+         ON CONFLICT (delegate_id, target_id) WHERE revoked_at IS NULL DO NOTHING RETURNING id",
+    )
+    .bind(new.delegate_id)
+    .bind(new.target_id)
+    .bind(&scopes)
+    .bind(new.granted_by)
+    .bind(&new.reason)
+    .bind(new.expires_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(id) = id else {
+        return Ok(CreateOutcome::Exists);
+    };
+    let row = fetch_one(&mut tx, id).await?;
+    tx.commit().await?;
+    Ok(CreateOutcome::Created(row))
+}
+
+fn check_input(new: &NewGrant) -> Option<Refusal> {
+    if new.delegate_id == new.target_id {
+        Some(Refusal::SameUser)
+    } else if new.granted_by == new.delegate_id {
+        Some(Refusal::GrantorIsDelegate)
+    } else if new.scopes.is_empty() {
+        Some(Refusal::NoScopes)
+    } else if new.reason.trim().is_empty() {
+        Some(Refusal::EmptyReason)
+    } else {
+        None
+    }
+}
+
+/// Locks and checks delegate and target: both must exist, be active and not erased; the delegate must not be an integration user.
+async fn check_users(
+    tx: &mut sqlx::PgConnection,
+    new: &NewGrant,
+) -> anyhow::Result<Option<Refusal>> {
+    let rows: Vec<(Uuid, bool, bool)> = sqlx::query_as(
+        r#"SELECT id, status = 'active' AND erased_at IS NULL, integration FROM "user" WHERE id = ANY($1) ORDER BY id FOR SHARE"#,
+    )
+    .bind([new.delegate_id, new.target_id].as_slice())
+    .fetch_all(&mut *tx)
+    .await?;
+    let find = |id| rows.iter().find(|r| r.0 == id);
+    Ok(match (find(new.delegate_id), find(new.target_id)) {
+        (Some((_, true, integration)), Some((_, true, _))) => {
+            integration.then_some(Refusal::DelegateIsIntegration)
+        }
+        (Some((_, true, _)), _) => Some(Refusal::TargetUnavailable),
+        _ => Some(Refusal::DelegateUnavailable),
+    })
+}
+
+async fn fetch_one(tx: &mut sqlx::PgConnection, id: Uuid) -> anyhow::Result<GrantRow> {
+    Ok(sqlx::query_as(&format!("{SELECT} WHERE g.id = $1"))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?)
+}
+
+/// Revokes grant `id` (kept as history). False when the id is unknown or the grant is already revoked.
+pub async fn revoke(pool: &PgPool, id: Uuid, revoked_by: Uuid) -> anyhow::Result<bool> {
+    let done = sqlx::query("UPDATE access_grant SET revoked_at = now(), revoked_by = $2 WHERE id = $1 AND revoked_at IS NULL")
+        .bind(id)
+        .bind(revoked_by)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// One grant by id, active or not (operator view).
+pub async fn get(pool: &PgPool, id: Uuid) -> anyhow::Result<Option<GrantRow>> {
+    Ok(sqlx::query_as(&format!("{SELECT} WHERE g.id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// The operator listing: newest first, at most [`LIST_LIMIT`] rows.
+pub async fn list(pool: &PgPool, filter: ListFilter) -> anyhow::Result<Vec<GrantRow>> {
+    let sql = format!(
+        "{SELECT} WHERE ($1::uuid IS NULL OR g.delegate_id = $1) AND ($2::uuid IS NULL OR g.target_id = $2) \
+         AND (NOT $3 OR ({ACTIVE})) ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
+    );
+    Ok(sqlx::query_as(&sql)
+        .bind(filter.delegate)
+        .bind(filter.target)
+        .bind(filter.active_only)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// Every grant (active and past) in which `target_id` is the target, newest first, at most [`LIST_LIMIT`]: the "who can see me" view
+/// (D14). Rows are not filtered by the delegate's state; callers show `revoked_at` and `expires_at` and may compute the active flag
+/// with [`GrantRow::in_force`].
+pub async fn list_for_target(pool: &PgPool, target_id: Uuid) -> anyhow::Result<Vec<GrantRow>> {
+    let sql = format!(
+        "{SELECT} WHERE g.target_id = $1 ORDER BY g.created_at DESC, g.id LIMIT {LIST_LIMIT}"
+    );
+    Ok(sqlx::query_as(&sql).bind(target_id).fetch_all(pool).await?)
+}
+
+/// Everything `delegate_id` may see right now: its active grants, newest first. Evaluated against the database clock on every call.
+pub async fn active_for_delegate(
+    pool: &PgPool,
+    delegate_id: Uuid,
+) -> anyhow::Result<Vec<GrantRow>> {
+    let sql = format!("{SELECT} WHERE g.delegate_id = $1 AND {ACTIVE} ORDER BY t.username, g.id");
+    Ok(sqlx::query_as(&sql)
+        .bind(delegate_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// The active grant of `delegate_id` on `target_id`, if any (at most one by the partial unique index).
+pub async fn active_grant(
+    pool: &PgPool,
+    delegate_id: Uuid,
+    target_id: Uuid,
+) -> anyhow::Result<Option<GrantRow>> {
+    let sql = format!("{SELECT} WHERE g.delegate_id = $1 AND g.target_id = $2 AND {ACTIVE}");
+    Ok(sqlx::query_as(&sql)
+        .bind(delegate_id)
+        .bind(target_id)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Sets the integration flag of user `user_id` (D11). False when no such user. A flagged user's existing grants as a delegate stop
+/// being active at once (the active rule reads the flag); the rows stay.
+pub async fn set_integration(
+    pool: &PgPool,
+    user_id: Uuid,
+    integration: bool,
+) -> anyhow::Result<bool> {
+    let done = sqlx::query(r#"UPDATE "user" SET integration = $2 WHERE id = $1"#)
+        .bind(user_id)
+        .bind(integration)
+        .execute(pool)
+        .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_names_round_trip_and_unknown_names_do_not_parse() {
+        for s in ALL_SCOPES {
+            assert_eq!(Scope::parse(s.as_str()), Some(s));
+        }
+        assert_eq!(ALL_SCOPES.len(), 6);
+        for bad in [
+            "",
+            "Approvals_Read",
+            "approvals",
+            "admin",
+            "approvals_read ",
+        ] {
+            assert_eq!(Scope::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn decide_implies_read_and_nothing_else_is_implied() {
+        assert!(covers(&[Scope::ApprovalsDecide], Scope::ApprovalsRead));
+        assert!(covers(&[Scope::ApprovalsDecide], Scope::ApprovalsDecide));
+        assert!(!covers(&[Scope::ApprovalsRead], Scope::ApprovalsDecide));
+        assert!(!covers(&[Scope::ApprovalsDecide], Scope::Activity));
+        assert!(!covers(&[], Scope::UsageRead));
+        assert!(covers(
+            &[Scope::Activity, Scope::UsageRead],
+            Scope::UsageRead
+        ));
+    }
+}

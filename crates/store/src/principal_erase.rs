@@ -33,6 +33,9 @@ pub struct PrincipalEraseCounts {
     pub group_memberships_removed: u64,
     /// `conversation_member` (roster) rows deleted for the principal (docs/specs/2026-11-27-v2-activity.md E13).
     pub conversation_members_removed: u64,
+    /// `access_grant` rows deleted where the principal is the delegate or the target (docs/specs/2026-12-05-v2-delegated-access.md D13). Rows
+    /// where it is only `granted_by` or `revoked_by` stay: they are history and the user row remains as a tombstone.
+    pub access_grants_removed: u64,
     /// `authz_audit` plus `approval_request` rows of the principal whose model rationale this erase set to NULL (only rows that had one,
     /// so a re-run counts 0).
     pub rationale_scrubbed: u64,
@@ -241,6 +244,11 @@ async fn erase_principal_rows_once(
         .execute(&mut *tx)
         .await?
         .rows_affected();
+    c.access_grants_removed = sqlx::query("DELETE FROM access_grant WHERE delegate_id = $1 OR target_id = $1")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
     c.role_bindings_removed = sqlx::query(
         "DELETE FROM role_binding WHERE subject_kind = 'user' AND subject_id = $1::text",
     )
@@ -261,18 +269,7 @@ async fn erase_principal_rows_once(
         .bind(user)
         .execute(&mut *tx)
         .await?;
-    // docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the model's free-text rationale can paraphrase the user; the audit facts stay.
-    let approvals_scrubbed = sqlx::query("UPDATE approval_request SET rationale = NULL WHERE principal = $1 AND rationale IS NOT NULL")
-        .bind(user)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    let audit_scrubbed = sqlx::query("UPDATE authz_audit SET rationale = NULL WHERE principal = $1 AND rationale IS NOT NULL")
-        .bind(user)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
-    c.rationale_scrubbed = approvals_scrubbed + audit_scrubbed;
+    c.rationale_scrubbed = scrub_rationale(&mut tx, user).await?;
     // #99: the flag and the `erased` event are the LAST steps of the transaction, so a capability is told only after KubeClaw's
     // own erase has completed; a re-run (already erased) neither moves the flag nor enqueues again.
     if !already_erased {
@@ -301,10 +298,10 @@ async fn erase_principal_rows_once(
         .bind(format!("user:{user}"))
         .bind(format!(
             "principal data erased: native_identity_scrubbed={} schedules_removed={} tasks_scrubbed={} tasks_cancelled={} \
-             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={} usage_rows_removed={} rationale_scrubbed={}",
+             role_bindings_removed={} api_keys_removed={} link_codes_removed={} quota_buckets_removed={} group_memberships_removed={} conversation_members_removed={} access_grants_removed={} usage_rows_removed={} rationale_scrubbed={}",
             c.native_identity_scrubbed, c.schedules_removed, c.tasks_scrubbed, c.tasks_cancelled,
             c.role_bindings_removed, c.api_keys_removed, c.link_codes_removed, c.quota_buckets_removed,
-            c.group_memberships_removed, c.conversation_members_removed, c.usage_rows_removed, c.rationale_scrubbed
+            c.group_memberships_removed, c.conversation_members_removed, c.access_grants_removed, c.usage_rows_removed, c.rationale_scrubbed
         ))
         .bind(via)
         .execute(&mut *tx)
@@ -312,4 +309,20 @@ async fn erase_principal_rows_once(
     }
     tx.commit().await?;
     Ok(c)
+}
+
+/// docs/specs/2026-12-02-v2-governance-docs-tests.md 2: the model's free-text rationale can paraphrase the user; the audit facts stay.
+/// Returns how many `approval_request` and `authz_audit` rows had one.
+async fn scrub_rationale(tx: &mut sqlx::PgConnection, user: uuid::Uuid) -> Result<u64, sqlx::Error> {
+    let approvals = sqlx::query("UPDATE approval_request SET rationale = NULL WHERE principal = $1 AND rationale IS NOT NULL")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    let audit = sqlx::query("UPDATE authz_audit SET rationale = NULL WHERE principal = $1 AND rationale IS NOT NULL")
+        .bind(user)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    Ok(approvals + audit)
 }

@@ -45,4 +45,4 @@ crates/coordinator/src/turn/tools.rs::visible_capability_tools 214
 crates/coordinator/src/turn/warm.rs::dispatch 206
 crates/store/src/conversation.rs::erase_attempt 390
 crates/store/src/fixture.rs::seed_e2e_fixture 212
-crates/store/src/principal_erase.rs::erase_principal_rows_once 220
+crates/store/src/principal_erase.rs::erase_principal_rows_once 214

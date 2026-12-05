@@ -32,18 +32,21 @@ pub(crate) struct UserSummary {
     /// `null` for users that pre-date migration 0056 (unknown); the sign-in time for OIDC-provisioned users.
     pub(crate) created_at: Option<chrono::DateTime<chrono::Utc>>,
     pub(crate) status_changed_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Integration users are labelled in delegated views and can never be delegates (delegated-access D11).
+    pub(crate) integration: bool,
 }
 
 pub(crate) type UserRow = kubeclaw_store::rbac::UserRow;
 
 impl UserSummary {
-    pub(crate) fn from_row((id, username, status, created_at, changed): UserRow) -> Self {
+    pub(crate) fn from_row((id, username, status, created_at, changed, integration): UserRow) -> Self {
         Self {
             user_id: id.to_string(),
             username,
             status,
             created_at,
             status_changed_at: Some(changed),
+            integration,
         }
     }
 }
