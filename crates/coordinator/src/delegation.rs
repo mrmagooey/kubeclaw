@@ -11,6 +11,9 @@
 //! A grant is active under the rule in `kubeclaw_store::access_grant` (not revoked, not expired, delegate enabled and not an integration
 //! user, target not erased); the clock is the database's and every call reads afresh.
 
+// `AdminError` is the admin surface's one error type (as in the route modules, which the clippy baseline counts).
+#![allow(clippy::result_large_err)]
+
 use chrono::{DateTime, Utc};
 use kubeclaw_policy::Verb;
 use kubeclaw_store::access_grant::{self, GrantRow, Scope};

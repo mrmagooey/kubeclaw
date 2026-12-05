@@ -507,6 +507,7 @@ pub(crate) struct IntegrationRequest {
 /// `PUT /admin/users/:username/integration` `{integration: bool}` (delegated-access D11): flags or unflags an integration user. A flagged
 /// user can never be a delegate and its existing grants as a delegate stop being active at once; who may be a target is unchanged.
 /// 404 for an unknown user. Writes one detail audit row naming the user and the new value.
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub async fn set_integration_route(
     State(state): State<Arc<AdminState>>,
     Authed { principal, .. }: Authed,
