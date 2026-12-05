@@ -1040,7 +1040,7 @@ async fn approval_gate(
             rationale: rationale.map(str::to_string),
             // Set by the park transaction's caller (now + the approval seconds); the store clamps it to the task deadline.
             expires_at: chrono::Utc::now(),
-            required_resources: required::required_resources(source, name, agent_profile),
+            required_resources: required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty())),
         };
         // Neither a park nor a loser is an outcome of an approval: nothing is counted here (`refused` was counted above, if at all).
         metric.disarm();
@@ -1077,7 +1077,7 @@ async fn approval_gate(
     let asked: Vec<(&str, Option<&str>)> =
         asked_by.iter().map(|a| (a.capability.as_str(), a.reason.as_deref())).collect();
     // O3: every resource this call needs, recorded on the registry entry and the row (never on the view, which clients see).
-    let required = required::required_resources(source, name, agent_profile);
+    let required = required::required_resources(source, name, agent_profile, agent_attachments.is_some_and(|a| !a.is_empty()));
     let mut view = approval::ApprovalView {
         announced: false,
         decided_by: None,

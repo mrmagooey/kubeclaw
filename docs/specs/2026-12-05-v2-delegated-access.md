@@ -89,13 +89,13 @@ Triage and dispositions: `docs/reviews/2026-12-06-rbac-review-triage.md`. Change
 user's in-force grants as delegate (`delegation::operator_right` per scope), so impersonating a delegate needs the rights that grant
 stands for (F1); the integration route is guarded, its audit row is transactional, and clearing the flag of a user with in-force grants
 as delegate needs `admin admin:access_grants` (F7); the anonymous principal and service principals are never delegate or target (F8);
-"who can see me" lists active grants first (F9); the delegated approval object is an explicit allow-list (F12); the decision route
+"who can see me" is paged, newest first, and clients group client-side (F9); the delegated approval object is an explicit allow-list (F12); the decision route
 writes nothing before its grant check (F13); expiry uses the database clock (N5).
 
 Open owner decisions (recommended defaults in the triage):
 - **D7 vs one operator with two accounts (F2).** `admin:access_grants` + `admin admin:approvals` + `admin:users` + `admin:roles` is, in
   practice, the right to approve as anyone through a second account. Documented as a caveat; no four-eyes rule.
-- **D9 "holds the tool's grant" vs "could make this call" (F6).** Decided 2026-12-06 (O3): the delegate needs every grant the call needed; the gate records the list on the approval.
+- **D9 "holds the tool's grant" vs "could make this call" (F6).** Decided 2026-12-06 (O3): the delegate needs every grant the call needed; the gate records the list on the approval. The list holds the `invoke` resources the call's own gate and dispatch authorize, read-attachment included for an agent start with attachments (a test with a recording policy engine, `tests/required_resources_drift.rs`, keeps the list and the authorizations equal). It deliberately excludes (a) the tool's or capability's `uses` (service delegation): the tool calls the gateway later, and every such request is authorized then against the owner's grants, not at the owner's call; (b) a guard capability's `capability:<name>` scope grant: it decides whether a guard applies to the owner, so it can only restrict the call and is no privilege the approval releases.
 - **Grant lifetime and standing (F10).** No default expiry (standing decision). Decided 2026-12-06 (O4): a grant is inactive while its target is
   disabled; it does not depend on the grantor's later rights, but the operator list flags `grantor_qualifies` (filterable).
 - **Delegated reads are audited** (decided 2026-12-06, O6; amends D6 and D10): every delegated GET writes one `authz_audit` row per covered target (resource `delegated:<surface>`, `via` `delegate:<uuid>`, the grant id in the reason) before it returns data, and fails if it cannot; a stream is one request. Argument delivery and decisions write their rows as before.

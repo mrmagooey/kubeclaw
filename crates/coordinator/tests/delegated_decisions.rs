@@ -1291,6 +1291,23 @@ async fn an_approval_that_needed_a_volume_class_is_decided_only_with_the_volume_
 }
 
 #[tokio::test]
+async fn an_agent_start_with_attachments_is_decided_only_with_the_read_attachment_grant() {
+    needs_each(
+        &[
+            "tool:kubeclaw/start_agent",
+            "agent:general",
+            "tool:kubeclaw/read_attachment",
+        ],
+        &[
+            "tool:kubeclaw/start_agent",
+            "agent:general",
+            "tool:kubeclaw/read_attachment",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn an_approval_with_no_record_is_not_decidable_by_a_delegate_but_by_its_owner() {
     let d = world(vec![]).await;
     d.grant("bob", "alice", &[Scope::ApprovalsDecide]).await;
