@@ -279,3 +279,6 @@ crates/coordinator/src/admin/* tool_call_api
 crates/coordinator/src/turn/agent/* tool_call_api
 crates/coordinator/src/llm/* tool_call_api
 crates/store/src/* tool_call_api
+# delegated_access.rs: delegated-access grants, integration users, who-can-see-me and usage (build step 1).
+crates/coordinator/src/admin/* delegated_access
+crates/store/src/* delegated_access
