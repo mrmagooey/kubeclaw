@@ -236,7 +236,9 @@ async fn create_route(
 ) -> Result<(StatusCode, Json<Value>), AdminError> {
     let scopes = parse_scopes(&body.scopes)?;
     require_operator_rights(&state, principal, &scopes).await?;
-    let expires_at = effective_expiry(body.expires_at, state.access_grant_max_ttl_secs, Utc::now())
+    // N5 (docs/reviews/2026-12-06-rbac-review-triage.md): the database clock, the one every later expiry comparison uses.
+    let now = kubeclaw_store::db::now(&state.pool).await.map_err(|e| internal("clock", e))?;
+    let expires_at = effective_expiry(body.expires_at, state.access_grant_max_ttl_secs, now)
         .map_err(|c| expiry_error(c, state.access_grant_max_ttl_secs))?;
     let delegate_id = named_user(&state, &body.delegate, "delegate").await?;
     let target_id = named_user(&state, &body.target, "target").await?;
