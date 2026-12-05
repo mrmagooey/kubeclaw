@@ -139,9 +139,7 @@ pub async fn set_password_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target_grants = state
-        .policy
-        .effective_grants(PrincipalId(target_id))
+    let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
@@ -265,9 +263,7 @@ async fn set_user_status_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target_grants = state
-        .policy
-        .effective_grants(PrincipalId(target_id))
+    let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
@@ -414,9 +410,7 @@ pub async fn erase_user_route(
         .effective_grants(principal)
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
-    let target_grants = state
-        .policy
-        .effective_grants(PrincipalId(target))
+    let target_grants = escalation::user_reach(&state, PrincipalId(target))
         .await
         .map_err(|_| no_body(StatusCode::INTERNAL_SERVER_ERROR))?;
     if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {

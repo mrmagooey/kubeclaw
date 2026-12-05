@@ -1145,3 +1145,55 @@ async fn a_tool_scoped_api_key_is_refused_on_the_delegated_and_mine_routes() {
         assert_eq!(w.get(path, &alice).await.0, 200, "{path}");
     }
 }
+
+// ------------------------------------------------------------------------------------------------ RBAC review fixes
+
+/// An operator holding only `admin admin:users` plus `rights` (no `admin:access_grants`).
+async fn users_admin(w: &W, name: &str, rights: &[(&str, &str)]) -> String {
+    let id = add_user(&w.pool, name).await.to_string();
+    grant_role(&w.pool, "user", &id, "admin", "admin:users").await;
+    for (verb, resource) in rights {
+        grant_role(&w.pool, "user", &id, verb, resource).await;
+    }
+    w.login(name).await
+}
+
+/// F1 (docs/reviews/2026-12-06-rbac-review-triage.md): taking over a delegate (password, enable, API key, identity link) needs
+/// the install-wide operator right of every scope the delegate holds in force; a revoked grant no longer counts.
+#[tokio::test]
+async fn impersonating_a_delegate_needs_the_operator_right_of_each_of_its_scopes() {
+    let w = world(None).await;
+    let g = w.grant("alice", "bob", &["approvals_decide", "audit_read"]).await;
+    let otto = users_admin(&w, "otto", &[]).await;
+    let pw = json!({"password": "another-horse-battery-33"});
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/alice/password", &otto, Some(pw.clone()))
+        .await;
+    assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
+    assert!(v["message"].as_str().unwrap().contains("admin:"), "{v}");
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/alice/api-keys", &otto, Some(json!({"name": "k"})))
+        .await;
+    assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
+    let link = json!({"provider": "channel:irc", "subject": "alice-nick", "username": "alice"});
+    let (s, v) = w.call(Method::POST, "/admin/identities", &otto, Some(link)).await;
+    assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
+    // Enable revives dormant grants: guarded the same way.
+    assert_eq!(w.call(Method::POST, "/admin/users/alice/disable", &w.root, None).await.0, 200);
+    let (s, v) = w.call(Method::POST, "/admin/users/alice/enable", &otto, None).await;
+    assert_eq!((s, code(&v)), (403, "escalation_refused"), "{v}");
+    // Twin: an operator holding both operator rights passes.
+    let olga = users_admin(&w, "olga", &[("admin", "admin:approvals"), ("read", "admin:audit")]).await;
+    assert_eq!(w.call(Method::POST, "/admin/users/alice/enable", &olga, None).await.0, 200);
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/alice/password", &olga, Some(pw.clone()))
+        .await;
+    assert_eq!(s, 200, "{v}");
+    // Twin: once the grant is revoked, the narrow operator passes too.
+    let id = g["id"].as_str().unwrap();
+    assert_eq!(w.call(Method::DELETE, &format!("/admin/access-grants/{id}"), &w.root, None).await.0, 204);
+    let (s, v) = w
+        .call(Method::POST, "/admin/users/alice/password", &otto, Some(pw))
+        .await;
+    assert_eq!(s, 200, "{v}");
+}

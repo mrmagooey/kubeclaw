@@ -254,7 +254,8 @@ Read. The user (same fields as the list items), or `404`.
 ### POST /admin/users/:username/password
 
 Admin. Body `{"password": "..."}`. Sets the password. `403 escalation_refused` unless the caller dominates the target's
-grants. `404` for an unknown user.
+grants, which for every user-target guard include the operator right of each scope of every in-force access grant the target
+holds as delegate (INSTALL "Delegated access"). `404` for an unknown user.
 
 ### POST /admin/users/:username/disable
 

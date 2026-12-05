@@ -81,6 +81,27 @@ pub(crate) fn not_dominated(actor: &PermissionSet, target: &PermissionSet) -> Op
     })
 }
 
+/// What acting as user `target` gives (the "target" side of every user-target guard: set-password, disable/enable/approve,
+/// erase, an API key for another user, identity link/unlink/clear-relink, the integration flag): the user's nominal role grants
+/// (`effective_grants`, never zeroed for a disabled user) PLUS, for every scope of every grant the user holds IN FORCE as a delegate
+/// (`access_grant::in_force_scopes_as_delegate`, dormant ones included, since enable or un-flagging revives them), the install-wide
+/// operator right that scope needs at creation (`delegation::operator_right`). So an actor who could not have granted that reach
+/// cannot take it over by impersonating the delegate (docs/reviews/2026-12-06-rbac-review-triage.md F1).
+pub(crate) async fn user_reach(
+    state: &super::AdminState,
+    target: kubeclaw_store::PrincipalId,
+) -> anyhow::Result<PermissionSet> {
+    let mut reach = state.policy.effective_grants(target).await?;
+    for scope in kubeclaw_store::access_grant::in_force_scopes_as_delegate(&state.pool, target.0).await? {
+        let (verb, resource) = crate::delegation::operator_right(scope);
+        reach.0.push(Grant {
+            verb,
+            resource: ResourceRef(resource.to_string()),
+        });
+    }
+    Ok(reach)
+}
+
 /// W1 (review follow-up): every escalation-guard refusal must leave a
 /// trace. Before this, the 403s from `not_dominated`/`NotDominated` in role
 /// PUT/DELETE, binding create/delete, set-password, and identity

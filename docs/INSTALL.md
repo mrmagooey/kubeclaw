@@ -1324,7 +1324,12 @@ Local accounts other than `admin` are made with `kubeclaw-admin user create --us
 `--password-stdin` the user is channel-only and can never log in with a password). To set or reset a local account's password use
 `kubeclaw-admin user set-password --username <name>`: the new password is read from **stdin** (never argv), `POST /admin/users/:username/password`,
 needs `admin` on `admin:users`, and is escalation-guarded like `link-identity`, because a password reset is an impersonation path: the
-caller must already hold every grant the target holds. The password is never echoed back.
+caller must already hold every grant the target holds. The password is never echoed back. "Every grant the target holds" includes the
+target's delegated reach: for every scope of every access grant the target holds as delegate and that is in force (not revoked, not
+expired; also while the target is disabled or flagged integration, since enabling or un-flagging revives it), the caller must hold the
+install-wide operator right that scope needs at grant creation (`approvals_decide` needs `admin admin:approvals`, `audit_read` needs
+`read admin:audit`, and so on; see "Delegated access"). The same applies to every guard that acts on a user: set-password,
+disable/enable/approve, erase, an API key for another user, identity link/unlink/clear-relink and the integration flag.
 
 ## 11. Widen `unverified-ceiling` for the unverified channels you register (D4)
 

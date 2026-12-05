@@ -1220,9 +1220,7 @@ async fn link_identity_route(
             .effective_grants(principal)
             .await
             .map_err(|_| AdminError::internal())?;
-        let target_grants = state
-            .policy
-            .effective_grants(PrincipalId(target_id))
+        let target_grants = escalation::user_reach(&state, PrincipalId(target_id))
             .await
             .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {
@@ -1335,9 +1333,7 @@ async fn unlink_identity_route(
             .effective_grants(principal)
             .await
             .map_err(|_| AdminError::internal())?;
-        let target_grants = state
-            .policy
-            .effective_grants(target_id)
+        let target_grants = escalation::user_reach(&state, target_id)
             .await
             .map_err(|_| AdminError::internal())?;
         if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {

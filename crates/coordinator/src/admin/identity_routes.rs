@@ -99,9 +99,7 @@ pub async fn clear_relink_route(
             .await
             .map_err(|_| AdminError::internal())?;
         for &owner in &owners {
-            let target_grants = state
-                .policy
-                .effective_grants(PrincipalId(owner))
+            let target_grants = escalation::user_reach(&state, PrincipalId(owner))
                 .await
                 .map_err(|_| AdminError::internal())?;
             if let Some(err) = escalation::not_dominated(&actor_grants, &target_grants) {

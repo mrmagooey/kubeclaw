@@ -406,6 +406,21 @@ pub async fn decider_grant_holds(pool: &PgPool, grant_id: Uuid, delegate_id: Uui
     Ok(sqlx::query_scalar(&sql).bind(grant_id).bind(delegate_id).bind(owner_id).fetch_one(pool).await?)
 }
 
+/// The scopes of every grant `user_id` holds as delegate that is IN FORCE (not revoked, not expired, target not erased), whatever the
+/// delegate's own status or integration flag: what logging in as, enabling or un-flagging that user makes usable. The admin escalation
+/// guard counts them as part of the user's reach (docs/reviews/2026-12-06-rbac-review-triage.md F1).
+pub async fn in_force_scopes_as_delegate(pool: &PgPool, user_id: Uuid) -> anyhow::Result<Vec<Scope>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        r#"SELECT DISTINCT s FROM access_grant g JOIN "user" t ON t.id = g.target_id, unnest(g.scopes) AS s
+           WHERE g.delegate_id = $1 AND g.revoked_at IS NULL AND (g.expires_at IS NULL OR g.expires_at > now())
+             AND t.erased_at IS NULL ORDER BY s"#,
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(names.iter().filter_map(|n| Scope::parse(n)).collect())
+}
+
 /// Sets the integration flag of user `user_id` (D11). False when no such user or the user is erased (nothing written). A flagged user's existing grants as a delegate stop
 /// being active at once (the active rule reads the flag); the rows stay.
 pub async fn set_integration(

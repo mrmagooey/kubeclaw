@@ -235,10 +235,7 @@ pub async fn create_api_key_route(
     if !t.is_self {
         let grants = async {
             let actor = state.policy.effective_grants(t.caller).await?;
-            let target = state
-                .policy
-                .effective_grants(PrincipalId(t.user_id))
-                .await?;
+            let target = escalation::user_reach(&state, PrincipalId(t.user_id)).await?;
             anyhow::Ok((actor, target))
         }
         .await;
