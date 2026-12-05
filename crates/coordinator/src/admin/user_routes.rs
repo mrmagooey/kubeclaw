@@ -528,7 +528,7 @@ pub async fn set_integration_route(
     }
     // The user resource, its instants in the one timestamp format (the other user routes follow in a later cycle).
     let mut v = serde_json::to_value(load_user(&state, &username).await?).map_err(|_| AdminError::internal())?;
-    super::timefmt::canonicalize(&mut v);
+    super::timefmt::instants(&mut v, super::timefmt::USER_INSTANTS);
     Ok(Json(v))
 }
 

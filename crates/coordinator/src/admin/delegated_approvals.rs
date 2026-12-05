@@ -113,7 +113,7 @@ pub(crate) fn delegated_json(view: &ApprovalView, label: &Value, caller: Princip
         "rationale": rationale, "agent_run": agent_run, "parked": parked, "announced": announced, "decided_by": decided_by,
         "user": label, "can_decide": false,
     });
-    timefmt::canonicalize(&mut v);
+    timefmt::instants(&mut v, timefmt::APPROVAL_INSTANTS);
     v
 }
 

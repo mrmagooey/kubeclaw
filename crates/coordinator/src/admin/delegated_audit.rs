@@ -133,7 +133,7 @@ async fn list_route(
             .and_then(|p| labels.get(&p).cloned())
             .unwrap_or(Value::Null);
         let mut v = AuditRowResponse::from(row).with_user_label(label);
-        timefmt::canonicalize(&mut v);
+        timefmt::instants(&mut v, &["created_at"]);
         v
     })))
 }

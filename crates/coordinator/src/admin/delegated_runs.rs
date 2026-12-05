@@ -73,7 +73,7 @@ fn item(run: &ApiRun, label: &Value) -> Value {
     v["kind"] = json!(kind);
     v["terminal"] = json!(is_terminal(&run.row));
     v["user"] = label.clone();
-    timefmt::canonicalize(&mut v);
+    timefmt::instants(&mut v, timefmt::RUN_INSTANTS);
     v
 }
 
@@ -166,7 +166,7 @@ async fn full_agent_run(
     v["kind"] = json!("agent_run");
     v["terminal"] = json!(is_terminal(&run.row));
     v["user"] = label.clone();
-    timefmt::canonicalize(&mut v);
+    timefmt::instants(&mut v, timefmt::RUN_INSTANTS);
     Ok(v)
 }
 

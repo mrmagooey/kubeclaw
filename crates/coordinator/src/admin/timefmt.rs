@@ -16,26 +16,25 @@ pub(crate) fn value(t: Option<DateTime<Utc>>) -> Value {
     t.map_or(Value::Null, |t| Value::String(rfc3339(t)))
 }
 
-/// Rewrites every string under a key ending in `_at` that parses as an RFC 3339 instant to [`rfc3339`], recursively. For objects built
-/// by code shared with main routes (approval and run views), whose own serialization keeps its old precision until cycle D. Keys that
-/// hold caller or model text (`arguments`, `result`, `task`) are not entered.
-pub(crate) fn canonicalize(v: &mut Value) {
-    match v {
-        Value::Object(m) => {
-            for (k, x) in m.iter_mut() {
-                match x {
-                    Value::String(s) if k.ends_with("_at") => {
-                        if let Ok(t) = DateTime::parse_from_rfc3339(s) {
-                            *s = rfc3339(t.with_timezone(&Utc));
-                        }
-                    }
-                    _ if matches!(k.as_str(), "arguments" | "result" | "task") => {}
-                    _ => canonicalize(x),
-                }
+/// The instant keys of the run and tool-call views (shared with the owner routes, whose serialization keeps its old precision until
+/// cycle D).
+pub(crate) const RUN_INSTANTS: &[&str] = &["created_at", "started_at", "ended_at", "deadline_at"];
+/// The instant keys of an approval view.
+pub(crate) const APPROVAL_INSTANTS: &[&str] = &["created_at", "expires_at", "decided_at"];
+/// The instant keys of a user resource.
+pub(crate) const USER_INSTANTS: &[&str] = &["created_at", "status_changed_at"];
+
+/// Rewrites the TOP-LEVEL members of `v` named in `keys` (an allow-list the view owns) to [`rfc3339`], for objects built by code shared
+/// with main routes. Nothing else is read or changed: a nested object, an array, and above all anything model-, tool- or caller-controlled
+/// (`arguments`, `result`, `task`) stays byte-identical even when it holds a key of the same name.
+pub(crate) fn instants(v: &mut Value, keys: &[&str]) {
+    let Some(m) = v.as_object_mut() else { return };
+    for k in keys {
+        if let Some(Value::String(s)) = m.get_mut(*k) {
+            if let Ok(t) = DateTime::parse_from_rfc3339(s) {
+                *s = rfc3339(t.with_timezone(&Utc));
             }
         }
-        Value::Array(a) => a.iter_mut().for_each(canonicalize),
-        _ => {}
     }
 }
 
@@ -54,17 +53,23 @@ mod tests {
     }
 
     #[test]
-    fn canonicalize_rewrites_instants_under_at_keys_and_leaves_user_text_alone() {
+    fn instants_rewrites_only_the_listed_top_level_keys() {
         let mut v = json!({
             "created_at": "2026-12-06T09:30:00.123456+00:00",
             "note": "2026-12-06T09:30:00+00:00",
-            "agent_run": {"started_at": "2026-12-06T09:30:00Z", "ended_at": null},
-            "arguments": {"due_at": "2026-12-06T09:30:00+00:00"},
+            "started_at": null,
+            "task": "2026-12-06T09:30:00+00:00",
+            "arguments": {"created_at": "2026-12-06T09:30:00+00:00", "x": [{"expires_at": "2026-12-06T09:30:00+00:00"}]},
+            "result": {"decided_at": "2026-12-06T09:30:00+00:00"},
+            "agent_run": {"created_at": "2026-12-06T09:30:00+00:00"},
         });
-        canonicalize(&mut v);
+        let before = v.clone();
+        instants(&mut v, APPROVAL_INSTANTS);
         assert_eq!(v["created_at"], "2026-12-06T09:30:00.123Z");
-        assert_eq!(v["note"], "2026-12-06T09:30:00+00:00");
-        assert_eq!(v["agent_run"]["started_at"], "2026-12-06T09:30:00.000Z");
-        assert_eq!(v["arguments"]["due_at"], "2026-12-06T09:30:00+00:00");
+        // Everything that is not a listed top-level key is byte-identical, whatever it is named.
+        for k in ["note", "started_at", "task", "arguments", "result", "agent_run"] {
+            assert_eq!(v[k], before[k], "{k}");
+        }
+        assert_eq!(serde_json::to_string(&v["arguments"]).unwrap(), serde_json::to_string(&before["arguments"]).unwrap());
     }
 }
