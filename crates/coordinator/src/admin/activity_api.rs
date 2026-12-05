@@ -116,6 +116,7 @@ impl Drop for StreamPermit {
 }
 
 /// 404 `activity_disabled` while the hub is off, before any authentication.
+#[allow(clippy::result_large_err)]
 pub(crate) fn ensure_enabled(state: &AdminState) -> Result<(), AdminError> {
     if state.turns.activity().enabled() {
         Ok(())
