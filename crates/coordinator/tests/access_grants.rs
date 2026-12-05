@@ -1673,6 +1673,47 @@ async fn the_grantor_qualifies_filter_gives_full_pages_across_pages() {
 }
 
 #[tokio::test]
+async fn the_grantor_qualifies_scan_is_bounded_and_a_walk_of_the_cursor_still_finds_every_match() {
+    let w = world(None).await;
+    let op = w.operator("op", &[("read", "admin:usage")]).await;
+    // Three qualifying grants (the superuser's), then 45 newer ones of an operator who is then stripped of every right: newest first,
+    // a page of `grantor_qualifies=true` must scan past all 45 before it sees a match.
+    for d in ["alice", "bob", "carol"] {
+        w.grant(d, "bot", &["usage_read"]).await;
+    }
+    for i in 0..45 {
+        sqlx::query(r#"INSERT INTO "user" (username, status) VALUES ($1, 'active')"#)
+            .bind(format!("d{i}"))
+            .execute(&w.pool)
+            .await
+            .unwrap();
+        assert_eq!(w.grant_as(&op, &format!("d{i}"), "alice", &["usage_read"]).await.0, 201);
+    }
+    sqlx::query("DELETE FROM role_binding WHERE subject_id = $1")
+        .bind(w.uid("op").await.to_string())
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    let (s, first) = w.get("/admin/access-grants?grantor_qualifies=true&limit=1", &w.root).await;
+    assert_eq!(s, 200, "{first}");
+    assert_eq!(
+        first["items"].as_array().unwrap().len(),
+        0,
+        "the scan stops at its cap with a short page: {first}"
+    );
+    assert!(first["next_cursor"].is_string(), "and a cursor to continue from: {first}");
+    let (sizes, ids) = w
+        .walk(&w.root, "/admin/access-grants?grantor_qualifies=true", 1)
+        .await;
+    assert_eq!(ids.len(), 3, "every match is found by following next_cursor: {sizes:?}");
+    assert_eq!(sizes.iter().sum::<usize>(), 3);
+    let (_, none) = w
+        .walk(&w.root, "/admin/access-grants?grantor_qualifies=false", 20)
+        .await;
+    assert_eq!(none.len(), 45, "the other side of the filter loses nothing either");
+}
+
+#[tokio::test]
 async fn every_refusal_has_its_own_code_one_status_a_field_and_a_message_that_says_what_to_change()
 {
     let w = world(None).await;

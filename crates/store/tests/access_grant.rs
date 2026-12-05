@@ -796,3 +796,44 @@ async fn both_grant_lists_walk_every_row_by_keyset_without_a_cap() {
         "the filter applies before the limit"
     );
 }
+
+#[tokio::test]
+async fn rows_with_equal_created_at_are_walked_once_each_in_id_order_across_page_boundaries() {
+    let w = world().await;
+    sqlx::query(
+        "INSERT INTO access_grant (delegate_id, target_id, scopes, granted_by, reason, created_at, revoked_at, revoked_by) \
+         SELECT $1, $2, '{usage_read}', $3, 'tie', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', $3 FROM generate_series(1, 7)",
+    )
+    .bind(w.alice)
+    .bind(w.bob)
+    .bind(w.op)
+    .execute(&w.pool)
+    .await
+    .unwrap();
+    let all = ag::list_page(&w.pool, ListFilter::default(), None, 100)
+        .await
+        .unwrap();
+    assert_eq!(all.len(), 7);
+    let expected: Vec<Uuid> = all.iter().map(|r| r.id).collect();
+    let mut sorted = expected.clone();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    assert_eq!(expected, sorted, "equal timestamps order by id, descending");
+    for mine in [true, false] {
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let page = if mine {
+                ag::list_for_target(&w.pool, w.bob, after, 3).await.unwrap()
+            } else {
+                ag::list_page(&w.pool, ListFilter::default(), after, 3)
+                    .await
+                    .unwrap()
+            };
+            seen.extend(page.iter().map(|r| r.id));
+            match page.last() {
+                Some(l) if page.len() == 3 => after = Some((l.created_at, l.id)),
+                _ => break,
+            }
+        }
+        assert_eq!(seen, expected, "mine={mine}: no row skipped or repeated at a boundary");
+    }
+}

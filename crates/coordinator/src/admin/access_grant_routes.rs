@@ -34,7 +34,7 @@ use uuid::Uuid;
 use super::access::{Access, AdminRoutes, Authed};
 use super::error::AdminError;
 use super::escalation::verb_str;
-use super::pagination::{parse_ts_id, ts_id_key, Page};
+use super::pagination::{encode_cursor, parse_ts_id, ts_id_key, Page};
 use super::strict::{strict_page, AdminPath, NoParams, StrictJson, StrictPage, StrictQuery};
 use super::timefmt;
 use super::AdminState;
@@ -125,31 +125,56 @@ pub(crate) fn grantor_holds(held: &PermissionSet, scopes: &[Scope]) -> bool {
         })
 }
 
-/// `grantor_qualifies` of each grant, read now: the creator is an enabled user who still holds the rights to create it. One policy
-/// lookup per distinct creator.
-async fn grantor_flags(state: &AdminState, grants: &[GrantRow]) -> Result<Vec<bool>, AdminError> {
-    let mut ids: Vec<Uuid> = grants.iter().map(|g| g.granted_by).collect();
-    ids.sort_unstable();
-    ids.dedup();
-    let enabled = access_grant::enabled_users(&state.pool, &ids)
-        .await
-        .map_err(|e| internal("grantor lookup", e))?;
-    let mut held: std::collections::HashMap<Uuid, PermissionSet> = std::collections::HashMap::new();
-    for id in ids.iter().filter(|i| enabled.contains(i)) {
-        let set = state
-            .policy
-            .effective_grants(PrincipalId(*id))
-            .await
-            .map_err(|e| internal("grant lookup", e))?;
-        held.insert(*id, set);
+/// `grantor_qualifies` of grants, read now: the creator is an enabled user who still holds the rights to create it. One policy
+/// lookup per distinct creator for the whole request: `held` is the cache (`None`: the creator is disabled or erased) that every batch
+/// of [`fill`] shares; the flag itself is pure over the creator's set and the grant's scopes.
+#[derive(Default)]
+struct Qualifier {
+    held: std::collections::HashMap<Uuid, Option<PermissionSet>>,
+}
+
+impl Qualifier {
+    async fn flags(
+        &mut self,
+        state: &AdminState,
+        grants: &[GrantRow],
+    ) -> Result<Vec<bool>, AdminError> {
+        let mut ids: Vec<Uuid> = grants
+            .iter()
+            .map(|g| g.granted_by)
+            .filter(|i| !self.held.contains_key(i))
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        if !ids.is_empty() {
+            let enabled = access_grant::enabled_users(&state.pool, &ids)
+                .await
+                .map_err(|e| internal("grantor lookup", e))?;
+            for id in ids {
+                let set = if enabled.contains(&id) {
+                    Some(
+                        state
+                            .policy
+                            .effective_grants(PrincipalId(id))
+                            .await
+                            .map_err(|e| internal("grant lookup", e))?,
+                    )
+                } else {
+                    None
+                };
+                self.held.insert(id, set);
+            }
+        }
+        Ok(grants
+            .iter()
+            .map(|g| {
+                self.held
+                    .get(&g.granted_by)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|set| grantor_holds(set, &g.scope_set()))
+            })
+            .collect())
     }
-    Ok(grants
-        .iter()
-        .map(|g| {
-            held.get(&g.granted_by)
-                .is_some_and(|set| grantor_holds(set, &g.scope_set()))
-        })
-        .collect())
 }
 
 /// The user id of an optional username filter; an unknown name is a 404 naming `field`.
@@ -166,39 +191,52 @@ async fn user_filter(
     }
 }
 
-/// Reads grants after `after` until `limit + 1` of them pass the `grantor_qualifies` filter or the data ends (the flag is computed per
-/// row at read time, so it cannot be applied in SQL): every page is full unless it is the last, whatever the filter.
+/// The most batches one request scans for the `grantor_qualifies` filter.
+const MAX_FILL_BATCHES: usize = 20;
+
+/// One page of the filtered list: the rows and the cursor key to continue from (`None`: the end).
+struct Filled {
+    rows: Vec<(GrantRow, bool)>,
+    next: Option<Vec<String>>,
+}
+
+/// Reads grants after `after` until `limit + 1` of them pass the `grantor_qualifies` filter, the data ends, or [`MAX_FILL_BATCHES`]
+/// batches were scanned (the flag is computed per row at read time, so it cannot be applied in SQL). At the cap the rows found so far
+/// are returned (possibly none) with a cursor at the last row SCANNED, so a client that follows `next_cursor` loses nothing.
 async fn fill(
     state: &AdminState,
     filter: ListFilter,
     mut after: Option<access_grant::After>,
     limit: i64,
     want: Option<bool>,
-) -> Result<Vec<(GrantRow, bool)>, AdminError> {
+) -> Result<Filled, AdminError> {
     let mut out: Vec<(GrantRow, bool)> = Vec::new();
-    loop {
+    let mut qualifier = Qualifier::default();
+    for _ in 0..MAX_FILL_BATCHES {
         let batch = access_grant::list_page(&state.pool, filter, after, limit + 1)
             .await
             .map_err(|e| internal("list", e))?;
         let exhausted = (batch.len() as i64) < limit + 1;
-        after = batch.last().map(|g| (g.created_at, g.id));
-        let flags = grantor_flags(state, &batch).await?;
-        out.extend(
-            batch
-                .into_iter()
-                .zip(flags)
-                .filter(|(_, q)| want.is_none_or(|w| w == *q)),
-        );
-        if exhausted || out.len() as i64 > limit {
-            return Ok(out);
+        after = batch.last().map(|g| (g.created_at, g.id)).or(after);
+        let flags = qualifier.flags(state, &batch).await?;
+        out.extend(batch.into_iter().zip(flags).filter(|(_, q)| want.is_none_or(|w| w == *q)));
+        if out.len() as i64 > limit {
+            out.truncate(limit as usize);
+            let next = out.last().map(|(g, _)| ts_id_key(g.created_at, g.id));
+            return Ok(Filled { rows: out, next });
+        }
+        if exhausted {
+            return Ok(Filled { rows: out, next: None });
         }
     }
+    Ok(Filled { rows: out, next: after.map(|(t, id)| ts_id_key(t, id)) })
 }
 
 /// `GET /admin/access-grants?delegate=&target=&active=&grantor_qualifies=&limit=&cursor=`: newest first (keyset on `created_at`, `id`);
 /// `active=true` only grants in force now, `active=false` only the others (revoked, expired, or of a user who no longer qualifies);
 /// absent: all. Each item carries `grantor_qualifies` (O4: the creator is enabled and still holds the rights to create it; the grant
-/// stays active either way), also a filter. An unknown username in `delegate` or `target` is `404` with that field.
+/// stays active either way), also a filter; a page filtered by it may be shorter than `limit` (even empty) while `next_cursor` is set:
+/// follow it until it is null. An unknown username in `delegate` or `target` is `404` with that field.
 async fn list_route(
     State(state): State<Arc<AdminState>>,
     _: Authed,
@@ -211,9 +249,11 @@ async fn list_route(
         target: user_filter(&state, q.target.as_deref(), "target").await?,
         active: q.active,
     };
-    let rows = fill(&state, filter, after, page.limit, q.grantor_qualifies).await?;
-    let page = Page::from_probe(rows, page.limit, |(g, _)| ts_id_key(g.created_at, g.id));
-    Ok(Json(page.map(|(g, q)| view(&g, q))))
+    let filled = fill(&state, filter, after, page.limit, q.grantor_qualifies).await?;
+    Ok(Json(Page {
+        items: filled.rows.iter().map(|(g, q)| view(g, *q)).collect(),
+        next_cursor: filled.next.map(|k| encode_cursor(&k)),
+    }))
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -360,7 +400,7 @@ async fn create_route(
         .map_err(|e| internal("create", e))?
     {
         CreateOutcome::Created(g) => {
-            let flags = grantor_flags(&state, std::slice::from_ref(&*g)).await?;
+            let flags = Qualifier::default().flags(&state, std::slice::from_ref(&*g)).await?;
             Ok((StatusCode::CREATED, Json(view(&g, flags[0]))))
         }
         CreateOutcome::Exists => Err(AdminError::conflict(
