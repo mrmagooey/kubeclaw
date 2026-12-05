@@ -748,6 +748,20 @@ pub async fn required_resources(pool: &PgPool, id: Uuid) -> anyhow::Result<Optio
         .flatten())
 }
 
+/// [`required_resources`] of several approvals in ONE query: the recorded list of each id that has one (an id that is unknown or records
+/// none is absent).
+pub async fn required_resources_many(
+    pool: &PgPool,
+    ids: &[Uuid],
+) -> anyhow::Result<std::collections::HashMap<Uuid, Vec<String>>> {
+    let rows: Vec<(Uuid, Option<Vec<String>>)> =
+        sqlx::query_as("SELECT id, required_resources FROM approval_request WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().filter_map(|(id, r)| r.map(|r| (id, r))).collect())
+}
+
 /// The parked call's arguments (`parked_call->>'canonical_args'`) of a pending parked request, for its principal only.
 pub async fn parked_arguments(pool: &PgPool, approval_id: Uuid, principal: Uuid) -> anyhow::Result<Option<String>> {
     Ok(sqlx::query_scalar(

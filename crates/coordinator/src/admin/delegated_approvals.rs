@@ -143,9 +143,31 @@ pub(crate) async fn required_resources(state: &AdminState, id: Uuid) -> Option<V
         .flatten()
 }
 
+/// The recorded resources of every pending view of a list, in one store query for those the registry does not hold (a failed lookup
+/// records nothing: those approvals are not decidable, fail closed).
+async fn required_for(state: &AdminState, views: &[&ApprovalView]) -> HashMap<Uuid, Vec<String>> {
+    let mut known = HashMap::new();
+    let mut stored = Vec::new();
+    for v in views.iter().filter(|v| v.state == ApprovalState::Pending) {
+        match state.turns.approvals().required_of(v.id) {
+            Some(r) => {
+                known.insert(v.id, r);
+            }
+            None => stored.push(v.id),
+        }
+    }
+    if !stored.is_empty() {
+        if let Ok(more) = approval_request::required_resources_many(&state.pool, &stored).await {
+            known.extend(more);
+        }
+    }
+    known
+}
+
 /// The object a delegate is served for `view` (D6, D9, D10): [`delegated_json`], plus `can_decide: true`, `arguments` and
 /// `arguments_sha256` when `delegation::decidable_with` allows it. `grant` is the caller's active grant on the view's owner, as the
-/// caller looked it up (once per request for lists, afresh for a stream event). Every failure on the way (a lookup, the audit row) serves
+/// caller looked it up (once per request for lists, afresh for a stream event); `required` is the recorded resources of every approval of
+/// the list, read in one query (`None`: read this one's own). Every failure on the way (a lookup, the audit row) serves
 /// the read-only object: arguments are delivered only when everything that licenses them is in hand.
 pub(crate) async fn project(
     state: &AdminState,
@@ -153,6 +175,7 @@ pub(crate) async fn project(
     grant: Option<&GrantRow>,
     view: &ApprovalView,
     label: &Value,
+    required: Option<&HashMap<Uuid, Vec<String>>>,
 ) -> Value {
     let mut v = delegated_json(view, label, who.id);
     if view.state != ApprovalState::Pending {
@@ -161,7 +184,10 @@ pub(crate) async fn project(
     let Some(canonical) = canonical_arguments(state, view).await else {
         return v;
     };
-    let required = required_resources(state, view.id).await;
+    let required = match required {
+        Some(map) => map.get(&view.id).cloned(),
+        None => required_resources(state, view.id).await,
+    };
     let subject = Subject {
         owner: view.principal.0,
         required: required.as_deref(),
@@ -278,6 +304,7 @@ async fn list_route(
     if q.status.as_deref() == Some("pending") {
         let views = pending_views(&state, &principals).await?;
         let page = pending_page(views, after, page.limit);
+        let required = required_for(&state, &page.items.iter().collect::<Vec<_>>()).await;
         let mut items = Vec::with_capacity(page.items.len());
         for v in &page.items {
             items.push(
@@ -287,6 +314,7 @@ async fn list_route(
                     grants.get(&v.principal.0),
                     v,
                     label_of(&labels, v.principal.0),
+                    Some(&required),
                 )
                 .await,
             );
@@ -306,15 +334,21 @@ async fn list_route(
     .await
     .map_err(internal)?;
     let page = Page::from_probe(rows, page.limit, |r| ts_id_key(r.created_at, r.id));
-    let mut items = Vec::with_capacity(page.items.len());
+    let mut views = Vec::with_capacity(page.items.len());
     for r in &page.items {
+        views.push(row_view(&state, r).await);
+    }
+    let required = required_for(&state, &views.iter().collect::<Vec<_>>()).await;
+    let mut items = Vec::with_capacity(views.len());
+    for (r, view) in page.items.iter().zip(&views) {
         items.push(
             project(
                 &state,
                 &who,
                 grants.get(&r.principal),
-                &row_view(&state, r).await,
+                view,
                 label_of(&labels, r.principal),
+                Some(&required),
             )
             .await,
         );
@@ -365,7 +399,7 @@ async fn get_route(
     )
     .await?;
     Ok(Json(
-        project(&state, &who, Some(&grant), &view, &target.label()).await,
+        project(&state, &who, Some(&grant), &view, &target.label(), None).await,
     ))
 }
 
@@ -413,6 +447,7 @@ impl Feed {
                 Some(&grant),
                 &view,
                 &Target::from_grant(&grant).label(),
+                None,
             )
             .await,
         ))
@@ -468,6 +503,7 @@ async fn events_route(
     let labels = delegation::labels(&visible);
     let who = Delegate::new(state.policy.as_ref(), caller);
     let grants = active_grants(&state, caller).await?;
+    let required = required_for(&state, &snapshot.iter().collect::<Vec<_>>()).await;
     let mut items: Vec<Value> = Vec::with_capacity(snapshot.len());
     for v in &snapshot {
         items.push(
@@ -477,6 +513,7 @@ async fn events_route(
                 grants.get(&v.principal.0),
                 v,
                 label_of(&labels, v.principal.0),
+                Some(&required),
             )
             .await,
         );
