@@ -1374,7 +1374,7 @@ mod put_response_tests {
     use super::*;
 
     #[tokio::test]
-    async fn put_response_carries_the_resource_and_adds_warnings_only_when_there_are_some() {
+    async fn put_response_carries_the_resource_and_always_a_warnings_array() {
         let body_of = |r: Response| async move {
             let status = r.status();
             let bytes = axum::body::to_bytes(r.into_body(), usize::MAX)
@@ -1389,7 +1389,7 @@ mod put_response_tests {
         let (s, v) = body_of(put_response(StatusCode::CREATED, &res, vec![]).unwrap()).await;
         assert_eq!(
             (s, v),
-            (StatusCode::CREATED, serde_json::json!({"name": "t"}))
+            (StatusCode::CREATED, serde_json::json!({"name": "t", "warnings": []}))
         );
         let (s, v) =
             body_of(put_response(StatusCode::OK, &res, vec!["careful".into()]).unwrap()).await;
