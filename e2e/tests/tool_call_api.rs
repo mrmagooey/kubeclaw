@@ -176,16 +176,13 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
     // ---- keys ----
     // The program gets a tool-call key for `http_get` only. A second key names the gated tool too. The owner keeps an approvals key
     // (only the user can mint one), so the program cannot approve its own calls.
-    let mint = |extra: &[&str], token: &str| -> Result<String> {
+    // `own`: the user mints with their own session (`/v1/api-keys`); otherwise an operator names the user (`/admin/users/<u>/api-keys`).
+    let mint = |extra: &[&str], token: &str, own: bool| -> Result<String> {
         let name = unique("toolcall-key");
-        let mut args = vec![
-            "api-key",
-            "create",
-            "--username",
-            USER,
-            "--name",
-            name.as_str(),
-        ];
+        let mut args = vec!["api-key", "create", "--name", name.as_str()];
+        if !own {
+            args.extend(["--username", USER]);
+        }
         args.extend_from_slice(extra);
         args.extend(["--token", token]);
         let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;
@@ -195,10 +192,11 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         );
         Ok(out.trim().to_string())
     };
-    let narrow_key = mint(&["--tool", "http_get"], &admin.token)?;
+    let narrow_key = mint(&["--tool", "http_get"], &admin.token, false)?;
     let wide_key = mint(
         &["--tool", "http_get", "--tool", GATED, "--tool", UNGRANTED],
         &admin.token,
+        false,
     )?;
     op(
         admin,
@@ -206,7 +204,7 @@ fn a_program_with_a_scoped_key_runs_single_tool_calls_under_kubeclaws_rules() ->
         Some(&format!("{USER_PW}\n")),
     )?;
     let owner_token = admin_login_waiting_out_throttle(&admin.binary, &admin.addr, USER, USER_PW)?;
-    let owner_key = mint(&["--approvals"], &owner_token)?;
+    let owner_key = mint(&["--approvals"], &owner_token, true)?;
 
     // `kubeclaw-admin <args> --api-key <key>`: `(succeeded, stdout, stderr)`.
     let cli = |key: &str, args: &[&str]| -> Result<(bool, String, String)> {

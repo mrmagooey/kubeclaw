@@ -385,16 +385,13 @@ fn an_integration_runs_an_agent_by_api_key_and_approves_its_gated_tool_by_api() 
     )?;
     // The run key is minted by the operator. An `approvals` key can only be created by its own user, so the user signs in once
     // (a local password set by the operator) and mints it.
-    let mint = |extra: &[&str], token: &str| -> Result<String> {
+    // `own`: the user mints with their own session (`/v1/api-keys`); otherwise an operator names the user (`/admin/users/<u>/api-keys`).
+    let mint = |extra: &[&str], token: &str, own: bool| -> Result<String> {
         let name = unique("journey-key");
-        let mut args = vec![
-            "api-key",
-            "create",
-            "--username",
-            API_USER,
-            "--name",
-            name.as_str(),
-        ];
+        let mut args = vec!["api-key", "create", "--name", name.as_str()];
+        if !own {
+            args.extend(["--username", API_USER]);
+        }
         args.extend_from_slice(extra);
         args.extend(["--token", token]);
         let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;
@@ -404,7 +401,7 @@ fn an_integration_runs_an_agent_by_api_key_and_approves_its_gated_tool_by_api() 
         );
         Ok(out.trim().to_string())
     };
-    let run_key = mint(&[], &admin.token)?;
+    let run_key = mint(&[], &admin.token, false)?;
     let (ok, _, err) = run_admin_cli(
         &admin.binary,
         &admin.addr,
@@ -433,7 +430,7 @@ fn an_integration_runs_an_agent_by_api_key_and_approves_its_gated_tool_by_api() 
     )?;
     let user_token =
         admin_login_waiting_out_throttle(&admin.binary, &admin.addr, API_USER, API_USER_PW)?;
-    let approvals_key = mint(&["--approvals"], &user_token)?;
+    let approvals_key = mint(&["--approvals"], &user_token, true)?;
 
     let run = |args: &[&str]| -> Result<Value> {
         let mut full = vec!["run"];
