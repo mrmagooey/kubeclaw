@@ -28,7 +28,12 @@ async fn user(aw: &activity_world::AW, name: &str, verb: &str, resource: &str) -
     http_login(aw.w.addr, name, PASSWORD).await
 }
 
-async fn call(aw: &activity_world::AW, method: &str, token: &str, path: &str) -> (u16, Value, String) {
+async fn call(
+    aw: &activity_world::AW,
+    method: &str,
+    token: &str,
+    path: &str,
+) -> (u16, Value, String) {
     let url = format!("http://{}{path}", aw.w.addr);
     let req = match method {
         "POST" => aw.w.http.post(url),
@@ -37,13 +42,19 @@ async fn call(aw: &activity_world::AW, method: &str, token: &str, path: &str) ->
     let resp = req.bearer_auth(token).send().await.unwrap();
     let status = resp.status().as_u16();
     let text = resp.text().await.unwrap();
-    (status, serde_json::from_str(&text).unwrap_or(Value::Null), text)
+    (
+        status,
+        serde_json::from_str(&text).unwrap_or(Value::Null),
+        text,
+    )
 }
 
 /// A direct tool call of `owner` (a `running` task, a run of the reserved profile) with markers in the arguments, the task
 /// description and the result preview. A foreground run when `foreground`.
 async fn seed_call(pool: &PgPool, owner: &str, foreground: bool, ended: bool) -> Uuid {
-    kubeclaw_store::registry::ensure_api_channel(pool).await.unwrap();
+    kubeclaw_store::registry::ensure_api_channel(pool)
+        .await
+        .unwrap();
     let principal = dh::uid(pool, owner).await;
     let conv: Uuid = sqlx::query_scalar(
         "INSERT INTO conversation (channel_instance_id, conversation_ref, owner_principal) VALUES ($1, $2, $3) RETURNING id",
@@ -82,7 +93,12 @@ async fn seed_call(pool: &PgPool, owner: &str, foreground: bool, ended: bool) ->
     let new = NewRun {
         id: Some(run),
         profile: TOOL_CALL_PROFILE.into(),
-        mode: if foreground { "foreground" } else { "background" }.into(),
+        mode: if foreground {
+            "foreground"
+        } else {
+            "background"
+        }
+        .into(),
         principal,
         conversation_id: conv,
         channel_instance_id: API_CHANNEL_INSTANCE.into(),
@@ -90,11 +106,18 @@ async fn seed_call(pool: &PgPool, owner: &str, foreground: bool, ended: bool) ->
         parent_turn_id: "t1".into(),
         parent_tool_use_id: "tu1".into(),
         task_id,
-        status: if foreground { RunStatus::Running } else { RunStatus::Pending },
+        status: if foreground {
+            RunStatus::Running
+        } else {
+            RunStatus::Pending
+        },
         profile_snapshot: json!({"name": TOOL_CALL_PROFILE}),
         effective_tools: json!(["http_get"]),
         model: None,
-        task_text: kubeclaw_coordinator::llm::direct::direct_task("http_get", &json!({"path": ARG_MARKER})),
+        task_text: kubeclaw_coordinator::llm::direct::direct_task(
+            "http_get",
+            &json!({"path": ARG_MARKER}),
+        ),
         chain_depth: 0,
         attachments: vec![],
         started_by: StartedBy::Api,
@@ -133,14 +156,25 @@ async fn operators_see_the_tool_name_but_never_the_arguments_or_the_output_of_a_
     // The owner sees both, so the markers are real.
     let (status, _, text) = call(&aw, "GET", &owner_token, &format!("/v1/tool-calls/{run}")).await;
     assert_eq!(status, 200, "{text}");
-    assert!(text.contains(ARG_MARKER) && text.contains(OUT_MARKER), "the owner sees both: {text}");
+    assert!(
+        text.contains(ARG_MARKER) && text.contains(OUT_MARKER),
+        "the owner sees both: {text}"
+    );
 
     // The list.
     let (status, v, text) = call(&aw, "GET", &root, "/admin/agent-runs?user=carol").await;
     assert_eq!(status, 200, "{text}");
     assert_clean("the operator list", &text);
-    let item = v["items"].as_array().unwrap().iter().find(|i| i["id"] == run.to_string()).expect("the call is listed");
-    assert_eq!((item["kind"].as_str(), item["tool"].as_str()), (Some("tool_call"), Some("http_get")));
+    let item = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == run.to_string())
+        .expect("the call is listed");
+    assert_eq!(
+        (item["kind"].as_str(), item["tool"].as_str()),
+        (Some("tool_call"), Some("http_get"))
+    );
     for key in ["task", "result_preview", "result", "attachments"] {
         assert!(item.get(key).is_none(), "{key} is withheld: {item}");
     }
@@ -160,7 +194,13 @@ async fn operators_see_the_tool_name_but_never_the_arguments_or_the_output_of_a_
     let (status, _, text) = call(&aw, "GET", &root, &format!("/admin/tasks/{run}")).await;
     assert_eq!(status, 200, "{text}");
     assert_clean("the operator task view", &text);
-    let (status, _, text) = call(&aw, "POST", &root, &format!("/admin/agent-runs/{run}/cancel")).await;
+    let (status, _, text) = call(
+        &aw,
+        "POST",
+        &root,
+        &format!("/admin/agent-runs/{run}/cancel"),
+    )
+    .await;
     assert_eq!(status, 200, "an ended call: unchanged: {text}");
     assert_clean("the operator run cancel", &text);
     let (status, _, text) = call(&aw, "POST", &root, &format!("/admin/tasks/{run}/cancel")).await;
@@ -174,9 +214,25 @@ async fn an_operator_cannot_cancel_a_foreground_run_and_no_audit_row_claims_it()
     let _ = user(&aw, "dave", "", "").await;
     let run = seed_call(&aw.w.pool, "dave", true, false).await;
     let root = user(&aw, "root-fg", "admin", "admin:*").await;
-    let (status, v, text) = call(&aw, "POST", &root, &format!("/admin/agent-runs/{run}/cancel")).await;
-    assert_eq!((status, v["code"].as_str(), v["turn_id"].as_str()), (409, Some("foreground_run"), Some("t1")), "{text}");
-    assert!(v["message"].as_str().unwrap().contains("/admin/turns/:turn_id/cancel"), "{text}");
+    let (status, v, text) = call(
+        &aw,
+        "POST",
+        &root,
+        &format!("/admin/agent-runs/{run}/cancel"),
+    )
+    .await;
+    assert_eq!(
+        (status, v["code"].as_str(), v["turn_id"].as_str()),
+        (409, Some("foreground_run"), Some("t1")),
+        "{text}"
+    );
+    assert!(
+        v["message"]
+            .as_str()
+            .unwrap()
+            .contains("/admin/turns/:turn_id/cancel"),
+        "{text}"
+    );
     let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE resource = $1")
         .bind(format!("agent_run:{run}"))
         .fetch_one(&aw.w.pool)
@@ -196,7 +252,11 @@ async fn an_operator_cannot_cancel_a_foreground_run_and_no_audit_row_claims_it()
     assert_eq!(call(&aw, "POST", &root, &path).await.0, 202);
     assert_eq!(count().await, 1);
     assert_eq!(call(&aw, "POST", &root, &path).await.0, 200);
-    assert_eq!(count().await, 1, "a cancel that changed nothing writes no row");
+    assert_eq!(
+        count().await,
+        1,
+        "a cancel that changed nothing writes no row"
+    );
 }
 
 #[tokio::test]
@@ -213,8 +273,17 @@ async fn a_reference_to_an_erased_user_is_the_unresolved_form() {
         .unwrap();
     let (status, v2, text) = call(&aw, "GET", &root, "/admin/agent-runs").await;
     assert_eq!(status, 200, "{text}");
-    let item = v2["items"].as_array().unwrap().iter().find(|i| i["id"] == run.to_string()).expect("listed");
-    assert_eq!(item["user"], json!({"id": id, "username": null, "integration": false}), "{item}");
+    let item = v2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == run.to_string())
+        .expect("listed");
+    assert_eq!(
+        item["user"],
+        json!({"id": id, "username": null, "integration": false}),
+        "{item}"
+    );
 }
 
 #[tokio::test]
@@ -235,8 +304,18 @@ async fn an_erased_user_in_the_audit_rows_is_the_unresolved_form() {
         .await
         .unwrap();
     let root = user(&aw, "root-au", "admin", "admin:*").await;
-    let (status, v, text) = call(&aw, "GET", &root, &format!("/admin/audit/authz?resource={resource}")).await;
+    let (status, v, text) = call(
+        &aw,
+        "GET",
+        &root,
+        &format!("/admin/audit/authz?resource={resource}"),
+    )
+    .await;
     assert_eq!(status, 200, "{text}");
     let item = &v["items"][0];
-    assert_eq!(item["user"], json!({"id": id, "username": null, "integration": false}), "{text}");
+    assert_eq!(
+        item["user"],
+        json!({"id": id, "username": null, "integration": false}),
+        "{text}"
+    );
 }

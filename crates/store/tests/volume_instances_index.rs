@@ -5,10 +5,12 @@ use sqlx::Executor;
 #[tokio::test]
 async fn the_index_exists_on_class_created_at_id() {
     let (pool, _g) = kubeclaw_test_support::fresh_db().await;
-    let def: String = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE indexname = 'managed_volume_class_created_idx'")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let def: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE indexname = 'managed_volume_class_created_idx'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     assert!(def.contains("(class, created_at, id)"), "{def}");
 }
 
@@ -23,5 +25,8 @@ async fn the_page_query_orders_by_the_index_without_a_sort() {
     .await
     .unwrap()
     .join("\n");
-    assert!(plan.contains("managed_volume_class_created_idx") && !plan.contains("Sort"), "{plan}");
+    assert!(
+        plan.contains("managed_volume_class_created_idx") && !plan.contains("Sort"),
+        "{plan}"
+    );
 }

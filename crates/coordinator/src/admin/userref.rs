@@ -87,10 +87,7 @@ impl UserRefs {
     /// [`Self::load`] for a lookup AFTER a state change took effect (a start, a cancel): a failure must not turn the success into an
     /// error answer, so it is logged and every reference falls back to the unresolved form.
     pub(crate) async fn load_after_effect(pool: &PgPool, ids: Vec<Uuid>) -> Self {
-        match Self::load(pool, ids).await {
-            Ok(refs) => refs,
-            Err(_) => Self::default(),
-        }
+        Self::load(pool, ids).await.unwrap_or_default()
     }
 
     /// The reference of `id`.
@@ -144,10 +141,7 @@ mod tests {
             after_effect(id, Err::<Option<(String, bool)>, _>("db down")),
             unresolved(id)
         );
-        assert_eq!(
-            after_effect(id, Ok::<_, String>(None)),
-            unresolved(id)
-        );
+        assert_eq!(after_effect(id, Ok::<_, String>(None)), unresolved(id));
         assert_eq!(
             after_effect(id, Ok::<_, String>(Some(("a".into(), true)))),
             reference(id, "a", true)

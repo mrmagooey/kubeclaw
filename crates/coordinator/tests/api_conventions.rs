@@ -751,11 +751,16 @@ const STRING_BY_KEYS: &[(&str, &str)] = &[
         "started_by",
         "the origin of a run (`model`, `capability` or `api`), an enumeration and not a user",
     ),
-    ("group_by", "the dimension of a usage report (`user`, `channel_instance`, ...), a name and not a user"),
+    (
+        "group_by",
+        "the dimension of a usage report (`user`, `channel_instance`, ...), a name and not a user",
+    ),
 ];
 
 /// What the operator's views withhold of a direct tool call (the arguments and the output, review fix D3-1) and what they add.
-fn operator_tool_call_keys(keys: &std::collections::BTreeSet<String>) -> std::collections::BTreeSet<String> {
+fn operator_tool_call_keys(
+    keys: &std::collections::BTreeSet<String>,
+) -> std::collections::BTreeSet<String> {
     let mut k: std::collections::BTreeSet<String> = keys
         .iter()
         .filter(|k| !["task", "result_preview", "result", "attachments"].contains(&k.as_str()))
@@ -2099,8 +2104,17 @@ async fn sse_frames(w: &World, path: &str, token: &str) -> Vec<(String, Value)> 
 
 /// Opens an event stream (optionally with a `Last-Event-ID`); the response is read later by [`drain_frames`], so events published in
 /// between are buffered by the connection.
-async fn sse_open(w: &World, path: &str, token: &str, last_event_id: Option<&str>) -> reqwest::Response {
-    let mut req = w.aw.w.http.get(format!("{}{path}", w.base)).bearer_auth(token);
+async fn sse_open(
+    w: &World,
+    path: &str,
+    token: &str,
+    last_event_id: Option<&str>,
+) -> reqwest::Response {
+    let mut req =
+        w.aw.w
+            .http
+            .get(format!("{}{path}", w.base))
+            .bearer_auth(token);
     if let Some(id) = last_event_id {
         req = req.header("Last-Event-ID", id);
     }
@@ -2403,10 +2417,12 @@ async fn every_put_create_is_201_then_a_replace_is_200_and_its_delete_is_204_twi
             continue;
         };
         let audit_rows = || async {
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM authz_audit WHERE resource LIKE '%zz%' AND verb = 'admin'")
-                .fetch_one(&w.aw.w.pool)
-                .await
-                .unwrap()
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM authz_audit WHERE resource LIKE '%zz%' AND verb = 'admin'",
+            )
+            .fetch_one(&w.aw.w.pool)
+            .await
+            .unwrap()
         };
         for attempt in 1..=2 {
             let before = audit_rows().await;
@@ -2420,7 +2436,10 @@ async fn every_put_create_is_201_then_a_replace_is_200_and_its_delete_is_204_twi
             }
         }
         // Gone: the same path read is 404 (a collection-only resource has no read route).
-        if let Some(get) = converted().into_iter().find(|r| r.method == "GET" && r.path == *path) {
+        if let Some(get) = converted()
+            .into_iter()
+            .find(|r| r.method == "GET" && r.path == *path)
+        {
             let (status, v) = w.valid(&get, "zz", "").await;
             assert_eq!(status, 404, "GET {path} after its DELETE: {v}");
         }
@@ -2749,7 +2768,11 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     let items = list["items"].as_array().unwrap();
     for item in items {
         check_run_common(item, "/admin/agent-runs");
-        let want = if item["kind"] == "tool_call" { operator_tool_call_keys(&operator_list) } else { operator_list.clone() };
+        let want = if item["kind"] == "tool_call" {
+            operator_tool_call_keys(&operator_list)
+        } else {
+            operator_list.clone()
+        };
         assert_eq!(key_set(item), want, "operator list item: {item}");
     }
     assert!(
@@ -2763,7 +2786,11 @@ async fn every_run_object_has_the_common_keys_and_its_views_have_the_pinned_key_
     )
     .await;
     check_run_common(&one, "/admin/agent-runs/:id");
-    let want = if one["kind"] == "tool_call" { operator_tool_call_keys(&operator_full) } else { operator_full.clone() };
+    let want = if one["kind"] == "tool_call" {
+        operator_tool_call_keys(&operator_full)
+    } else {
+        operator_full.clone()
+    };
     assert_eq!(key_set(&one), want);
 
     // The delegate: the owner's list view of each kind; the full agent run without the pending approval id; a tool call stays a list item.
@@ -2815,18 +2842,38 @@ async fn announce_approval(w: &World, owner: &str) -> Uuid {
         expires_at: chrono::Utc::now() + chrono::Duration::minutes(5),
         required_resources: None,
     };
-    kubeclaw_store::approval_request::insert(&w.aw.w.pool, &new).await.unwrap();
-    let row = kubeclaw_store::approval_request::get(&w.aw.w.pool, id).await.unwrap().unwrap();
-    w.aw.w.deps.turn_control.approvals().emit(ApprovalEvent::Created(ApprovalView::from(&row)));
+    kubeclaw_store::approval_request::insert(&w.aw.w.pool, &new)
+        .await
+        .unwrap();
+    let row = kubeclaw_store::approval_request::get(&w.aw.w.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    w.aw.w
+        .deps
+        .turn_control
+        .approvals()
+        .emit(ApprovalEvent::Created(ApprovalView::from(&row)));
     id
 }
 
 /// `approval.resolved` for `id`.
 async fn resolve_approval(w: &World, id: Uuid) {
     use kubeclaw_coordinator::turn::approval::{ApprovalEvent, ApprovalView};
-    assert!(kubeclaw_store::approval_request::resolve_row(&w.aw.w.pool, id, "denied", "channel").await.unwrap());
-    let row = kubeclaw_store::approval_request::get(&w.aw.w.pool, id).await.unwrap().unwrap();
-    w.aw.w.deps.turn_control.approvals().emit(ApprovalEvent::Resolved(ApprovalView::from(&row)));
+    assert!(
+        kubeclaw_store::approval_request::resolve_row(&w.aw.w.pool, id, "denied", "channel")
+            .await
+            .unwrap()
+    );
+    let row = kubeclaw_store::approval_request::get(&w.aw.w.pool, id)
+        .await
+        .unwrap()
+        .unwrap();
+    w.aw.w
+        .deps
+        .turn_control
+        .approvals()
+        .emit(ApprovalEvent::Resolved(ApprovalView::from(&row)));
 }
 
 fn names(frames: &[(String, Value)]) -> Vec<&str> {
@@ -2837,8 +2884,16 @@ fn names(frames: &[(String, Value)]) -> Vec<&str> {
 /// frame has one (`at`).
 fn check_frames(path: &str, frames: &[(String, Value)], want: &[&str]) {
     for kind in want {
-        let of: Vec<&Value> = frames.iter().filter(|(n, _)| n == kind).map(|(_, d)| d).collect();
-        assert!(!of.is_empty(), "{path}: no `{kind}` frame, got {:?}", names(frames));
+        let of: Vec<&Value> = frames
+            .iter()
+            .filter(|(n, _)| n == kind)
+            .map(|(_, d)| d)
+            .collect();
+        assert!(
+            !of.is_empty(),
+            "{path}: no `{kind}` frame, got {:?}",
+            names(frames)
+        );
         for d in of {
             check_object_keys(d, path);
             check_timestamps(d, path);
@@ -2852,9 +2907,15 @@ fn check_frames(path: &str, frames: &[(String, Value)], want: &[&str]) {
 #[tokio::test]
 async fn every_frame_type_of_the_approval_and_activity_streams_is_driven_and_checked() {
     let (w, mut turns) = world().await;
-    let (alice, bob) = (w.token(Who::Alice).to_string(), w.token(Who::Bob).to_string());
+    let (alice, bob) = (
+        w.token(Who::Alice).to_string(),
+        w.token(Who::Bob).to_string(),
+    );
     // Approvals: snapshot, created, resolved.
-    let approvals = [("/v1/approvals/events", &alice), ("/v1/delegated/approvals/events", &bob)];
+    let approvals = [
+        ("/v1/approvals/events", &alice),
+        ("/v1/delegated/approvals/events", &bob),
+    ];
     let mut open = Vec::new();
     for (path, token) in approvals {
         open.push((path, sse_open(&w, path, token, None).await));
@@ -2863,31 +2924,69 @@ async fn every_frame_type_of_the_approval_and_activity_streams_is_driven_and_che
     resolve_approval(&w, id).await;
     for (path, resp) in open {
         let frames = drain_frames(resp).await;
-        check_frames(path, &frames, &["snapshot", "approval.created", "approval.resolved"]);
-        let created = frames.iter().find(|(n, _)| n == "approval.created").unwrap();
-        assert!(created.1["created_at"].is_string() && created.1["expires_at"].is_string(), "{path}: {created:?}");
-        let resolved = frames.iter().find(|(n, _)| n == "approval.resolved").unwrap();
+        check_frames(
+            path,
+            &frames,
+            &["snapshot", "approval.created", "approval.resolved"],
+        );
+        let created = frames
+            .iter()
+            .find(|(n, _)| n == "approval.created")
+            .unwrap();
+        assert!(
+            created.1["created_at"].is_string() && created.1["expires_at"].is_string(),
+            "{path}: {created:?}"
+        );
+        let resolved = frames
+            .iter()
+            .find(|(n, _)| n == "approval.resolved")
+            .unwrap();
         assert!(resolved.1["decided_at"].is_string(), "{path}: {resolved:?}");
     }
     // Activity: snapshot, turn.started, tool.started, tool.finished, turn.ended.
-    let activity = [("/v1/activity/events", &alice), ("/v1/delegated/activity/events", &bob)];
+    let activity = [
+        ("/v1/activity/events", &alice),
+        ("/v1/delegated/activity/events", &bob),
+    ];
     let mut open = Vec::new();
     for (path, token) in activity {
         open.push((path, sse_open(&w, path, token, None).await));
     }
     let alice_id = dh::uid(&w.aw.w.pool, "alice").await;
-    let fresh = open_entry(&w.aw, "t-fresh", kubeclaw_store::PrincipalId(alice_id), Uuid::new_v4(), true, false);
+    let fresh = open_entry(
+        &w.aw,
+        "t-fresh",
+        kubeclaw_store::PrincipalId(alice_id),
+        Uuid::new_v4(),
+        true,
+        false,
+    );
     activity_world::tool_pair(&fresh, "tc1", json!({"a": 1}));
     fresh.end(kubeclaw_coordinator::activity::event::Outcome::Completed);
     for (path, resp) in open {
         let frames = drain_frames(resp).await;
-        check_frames(path, &frames, &["snapshot", "turn.started", "tool.started", "tool.finished", "turn.ended"]);
+        check_frames(
+            path,
+            &frames,
+            &[
+                "snapshot",
+                "turn.started",
+                "tool.started",
+                "tool.finished",
+                "turn.ended",
+            ],
+        );
     }
     // Reset (then a snapshot) on a resume the server cannot honour.
     for (path, token) in activity {
         let frames = drain_frames(sse_open(&w, path, token, Some("garbage")).await).await;
         check_frames(path, &frames, &["reset", "snapshot"]);
-        assert_eq!(frames[0].0, "reset", "{path}: reset comes first: {:?}", names(&frames));
+        assert_eq!(
+            frames[0].0,
+            "reset",
+            "{path}: reset comes first: {:?}",
+            names(&frames)
+        );
     }
     turns.clear();
 }
@@ -2905,20 +3004,38 @@ async fn all_items_of_every_seeded_collection_have_the_same_keys() {
     let (w, _held) = world_seeded().await;
     let mut ragged = Vec::new();
     let mut checked = 0;
-    for route in converted().iter().filter(|r| r.method == "GET" && r.shape == Shape::Collection) {
+    for route in converted()
+        .iter()
+        .filter(|r| r.method == "GET" && r.shape == Shape::Collection)
+    {
         let (status, v) = w.valid(route, SOME_ID, route.query).await;
         assert_eq!(status, 200, "{}: {v}", route.path);
         let items = v["items"].as_array().unwrap();
-        let sets: std::collections::BTreeSet<_> = items.iter().filter(|i| i.is_object()).map(key_set).collect();
+        let sets: std::collections::BTreeSet<_> = items
+            .iter()
+            .filter(|i| i.is_object())
+            .map(key_set)
+            .collect();
         checked += usize::from(items.len() > 1);
         if sets.len() > 1 && !RAGGED_COLLECTIONS.iter().any(|(p, _)| *p == route.path) {
             let all: std::collections::BTreeSet<_> = sets.iter().flatten().cloned().collect();
-            let common: std::collections::BTreeSet<_> =
-                sets.iter().skip(1).fold(sets.iter().next().unwrap().clone(), |a, b| a.intersection(b).cloned().collect());
-            ragged.push(format!("{}: keys not on every item: {:?}", route.path, all.difference(&common).collect::<Vec<_>>()));
+            let common: std::collections::BTreeSet<_> = sets
+                .iter()
+                .skip(1)
+                .fold(sets.iter().next().unwrap().clone(), |a, b| {
+                    a.intersection(b).cloned().collect()
+                });
+            ragged.push(format!(
+                "{}: keys not on every item: {:?}",
+                route.path,
+                all.difference(&common).collect::<Vec<_>>()
+            ));
         }
     }
-    assert!(checked >= 15, "only {checked} collections had two or more items");
+    assert!(
+        checked >= 15,
+        "only {checked} collections had two or more items"
+    );
     assert!(ragged.is_empty(), "{ragged:#?}");
 }
 
@@ -2953,5 +3070,8 @@ fn no_response_type_skips_a_key() {
             }
         }
     }
-    assert!(offenders.is_empty(), "a response type skips a key (emit null or [] instead): {offenders:?}");
+    assert!(
+        offenders.is_empty(),
+        "a response type skips a key (emit null or [] instead): {offenders:?}"
+    );
 }
