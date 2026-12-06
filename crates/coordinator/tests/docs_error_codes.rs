@@ -31,7 +31,9 @@ fn documented() -> BTreeMap<String, (u16, u32)> {
         if cells.len() < 4 || !cells[0].starts_with('`') {
             continue;
         }
-        let Ok(status) = cells[1].parse::<u16>() else { continue };
+        let Ok(status) = cells[1].parse::<u16>() else {
+            continue;
+        };
         let code = cells[0].trim_matches('`').to_string();
         let retry = cells[2]
             .strip_suffix(" s")

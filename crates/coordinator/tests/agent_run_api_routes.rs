@@ -900,7 +900,11 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
             "invalid_status",
             Some("status"),
         ),
-        ("/v1/agent-runs?colour=red", "unknown_parameter", Some("colour")),
+        (
+            "/v1/agent-runs?colour=red",
+            "unknown_parameter",
+            Some("colour"),
+        ),
         ("/v1/agent-runs?limit=0", "invalid_limit", Some("limit")),
         ("/v1/agent-runs?cursor=!!", "invalid_cursor", Some("cursor")),
     ] {
@@ -1313,7 +1317,11 @@ async fn the_process_cap_is_shared_between_users() {
     )
     .await;
     assert_eq!((r.status, r.code()), (429, Some("too_many_waiters")));
-    assert_eq!(r.headers.get("retry-after").map(|v| v.to_str().unwrap()), Some("1"), "a refused long-poll says when to retry");
+    assert_eq!(
+        r.headers.get("retry-after").map(|v| v.to_str().unwrap()),
+        Some("1"),
+        "a refused long-poll says when to retry"
+    );
     // Release the holder by cancelling the run it waits on (a terminal run ends the poll at once).
     assert!(!holder.is_finished(), "the holder is still waiting");
     let cancel = send(
@@ -2083,7 +2091,11 @@ async fn start_refusals_come_in_the_documented_order() {
             "{body}"
         );
         // An unknown argument is the strict extractors' own sentence, naming the field.
-        let needle = if code == "unknown_field" { "`colour` is not a field" } else { needle };
+        let needle = match code.as_str() {
+            "unknown_field" => "`colour` is not a field",
+            "invalid_body" => "the request body must be a JSON object",
+            _ => needle,
+        };
         assert!(
             r.body["message"].as_str().unwrap().contains(needle),
             "{body}: {}",

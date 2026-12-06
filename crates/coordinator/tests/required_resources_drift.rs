@@ -526,7 +526,10 @@ async fn agent_world(tool_name: &str, with_attachment: bool) -> W {
 /// and is deliberately not part of the list, `turn/required.rs`). Everything else counts: an extra credential, volume, sandbox, agent or
 /// capability-tool ask would be seen.
 fn start_asked(baseline: &Asked, asked: &Asked, tool_name: &str) -> BTreeSet<String> {
-    let own = [format!("tool:{tool_name}"), "tool:kubeclaw/read_attachment".to_string()];
+    let own = [
+        format!("tool:{tool_name}"),
+        "tool:kubeclaw/read_attachment".to_string(),
+    ];
     beyond(baseline, asked)
         .into_iter()
         .filter(|r| (!r.starts_with("tool:") || own.contains(r)) && r != "capability:guard")

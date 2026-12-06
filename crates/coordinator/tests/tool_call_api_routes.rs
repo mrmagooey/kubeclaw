@@ -821,7 +821,10 @@ async fn each_api_serves_only_its_own_kind() {
         r.body
     );
     for (path, code) in [
-        ("/v1/agent-runs?profile=kubeclaw-tool-call", "invalid_profile"),
+        (
+            "/v1/agent-runs?profile=kubeclaw-tool-call",
+            "invalid_profile",
+        ),
         ("/v1/tool-calls?profile=general", "unknown_parameter"),
     ] {
         let r = send(&w, Some(&tok), Method::GET, path, None, &[]).await;
@@ -894,12 +897,7 @@ async fn a_start_is_idempotent_and_the_body_is_validated() {
             "not an object" => "invalid_body",
             other => panic!("a case without an expected code: {other}"),
         };
-        assert_eq!(
-            (r.status, r.code()),
-            (400, Some(code)),
-            "{why}: {}",
-            r.body
-        );
+        assert_eq!((r.status, r.code()), (400, Some(code)), "{why}: {}", r.body);
     }
     assert_eq!(rows(&w).await, before);
     let anon = send(

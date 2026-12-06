@@ -167,6 +167,7 @@ fn missing(field: &'static str) -> AdminError {
     AdminError::bad_request("missing_field", format!("the field `{field}` is required")).with_field(field)
 }
 
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn validate_put_body(url_id: &str, body: &serde_json::Value) -> Result<PutBody, AdminError> {
     // `"output": null` and `"conversation_retention_days": null` mean absent.
     let stripped;

@@ -56,6 +56,7 @@ pub(crate) struct QuotaSubjectWire {
 }
 
 /// The quota kind named by `value`, or the 400 naming `field`.
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn parse_kind(value: &str, field: &'static str) -> Result<QuotaKind, AdminError> {
     QuotaKind::parse(value).ok_or_else(|| {
         AdminError::bad_request("invalid_kind", format!("{value:?} is not a valid quota kind")).with_field(field)

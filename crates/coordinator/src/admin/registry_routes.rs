@@ -274,6 +274,7 @@ async fn operator_service_names(
 }
 
 /// The schema step of a manifest PUT, answered in the route's own shape (`unknown_field` for an unknown property).
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn precheck(kind: SchemaKind, body: &serde_json::Value) -> Result<(), AdminError> {
     validate(kind, body).map_err(|e| schema_error(&e))
 }

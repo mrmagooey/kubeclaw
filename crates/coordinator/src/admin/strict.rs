@@ -164,6 +164,7 @@ where
 
 /// A raw query string parsed strictly into `T`, for the handlers that must run their own gate (a disabled feature, a refused
 /// principal) before a malformed query is reported.
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub(crate) fn parse_query_str<T: DeserializeOwned>(raw: Option<&str>) -> Result<T, AdminError> {
     let de =
         serde_urlencoded::Deserializer::new(form_urlencoded::parse(raw.unwrap_or("").as_bytes()));
@@ -252,6 +253,7 @@ fn content_type_error() -> AdminError {
 }
 
 /// A JSON document parsed strictly into `T` (the body of [`StrictJson`]).
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 fn parse_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, AdminError> {
     let de = &mut serde_json::Deserializer::from_slice(bytes);
     serde_path_to_error::deserialize(de).map_err(|e| {
@@ -264,6 +266,7 @@ fn parse_json_slice<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, AdminError> 
 }
 
 /// A body already read (a handler that gates before it parses) checked and parsed as [`StrictJson`] would.
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub(crate) fn parse_json_bytes<T: DeserializeOwned>(
     headers: &HeaderMap,
     bytes: &[u8],
@@ -340,6 +343,7 @@ async fn param_name<S: Send + Sync>(
 
 /// A JSON value (a body that is validated as a document) parsed strictly into `T`: an unknown or a missing field is
 /// `unknown_field` / `missing_field`, any other mismatch is `400 code` with `field` the path of the value at fault.
+#[allow(clippy::result_large_err)] // `AdminError` is the admin surface's one error type
 pub(crate) fn from_value_as<T: DeserializeOwned>(
     code: &'static str,
     v: &serde_json::Value,
