@@ -59,12 +59,19 @@ impl std::fmt::Display for ServicePrincipalRefused {
 }
 impl std::error::Error for ServicePrincipalRefused {}
 
+/// The longest password (in bytes) any route hashes or verifies: argon2 cost grows with the input, so a body-sized password is a
+/// cheap way to burn the server's CPU. Login treats a longer one as a failed login; the password routes answer `400 invalid_password`.
+pub const MAX_PASSWORD_BYTES: usize = 1024;
+
 /// Shared password validation + Argon2id hashing (A17: "password hashing
 /// moves to a shared store function used by both seed and the API").
 /// `Argon2::default()` is the same RFC 9106 low-memory recommended params
 /// `seed_admin` always used -- unchanged, just relocated so both the
 /// bootstrap admin and every locally-created user hash the identical way.
 pub fn hash_password(password: &str) -> anyhow::Result<String> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        anyhow::bail!("password must be at most {MAX_PASSWORD_BYTES} bytes");
+    }
     // `chars().count()`, not `len()` -- `len()` counts UTF-8 bytes, so
     // three four-byte emoji (12 bytes) would pass a `len() < 12` check
     // while being only 3 characters, far short of a real 12-character
@@ -218,13 +225,23 @@ pub async fn set_password_as(
     password: &str,
     actor: Option<uuid::Uuid>,
 ) -> anyhow::Result<bool> {
-    set_password_audited(pool, username, password, actor.map(|a| (a, "password set"))).await
+    set_password_audited(pool, username, password, actor.map(|a| (a, "password set")), None).await
 }
 
 /// `POST /v1/password`: the user changes their own password. The same rules and the same stamp as [`set_password_as`] (every session
 /// issued before it ends, the caller's included); the one audit row is the user's own, reason `changed own password`. Never the password.
-pub async fn change_own_password(pool: &PgPool, username: &str, new_password: &str, user: uuid::Uuid) -> anyhow::Result<bool> {
-    set_password_audited(pool, username, new_password, Some((user, "changed own password"))).await
+///
+/// Compare-and-swap: the update applies only while the stored hash is still `expected_hash`, the one the caller's current password was
+/// verified against. `Ok(false)` therefore also means the password was changed (or the user removed) since: nothing is written, so a
+/// concurrent change or an operator's reset is never overwritten by a request that verified the old password.
+pub async fn change_own_password(
+    pool: &PgPool,
+    username: &str,
+    new_password: &str,
+    user: uuid::Uuid,
+    expected_hash: &str,
+) -> anyhow::Result<bool> {
+    set_password_audited(pool, username, new_password, Some((user, "changed own password")), Some(expected_hash)).await
 }
 
 async fn set_password_audited(
@@ -232,6 +249,7 @@ async fn set_password_audited(
     username: &str,
     password: &str,
     audit: Option<(uuid::Uuid, &str)>,
+    expected_hash: Option<&str>,
 ) -> anyhow::Result<bool> {
     let hash = hash_password(password).map_err(invalid_password)?;
 
@@ -254,10 +272,12 @@ async fn set_password_audited(
     // `clock_timestamp()`, as for `status_changed_at`: the session's issue time comes from the same database clock.
     let mut tx = pool.begin().await?;
     let res = sqlx::query(
-        r#"UPDATE "user" SET password_hash = $2, password_changed_at = clock_timestamp() WHERE id = $1"#,
+        r#"UPDATE "user" SET password_hash = $2, password_changed_at = clock_timestamp()
+           WHERE id = $1 AND ($3::text IS NULL OR password_hash = $3)"#,
     )
     .bind(id)
     .bind(&hash)
+    .bind(expected_hash)
     .execute(&mut *tx)
     .await?;
     let done = res.rows_affected() == 1;

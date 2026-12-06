@@ -161,3 +161,43 @@ async fn set_password_on_the_anonymous_principal_is_refused_and_on_an_ordinary_u
             .unwrap();
     assert_eq!(hash, None, "anonymous's password_hash must stay NULL");
 }
+
+/// `change_own_password` is a compare-and-swap on the hash the current password was verified against: an operator's reset that lands
+/// between the verification and the update is not overwritten, and a fresh expected hash does apply.
+#[tokio::test]
+async fn change_own_password_applies_only_while_the_verified_hash_is_still_stored() {
+    use kubeclaw_store::rbac::change_own_password;
+    let (pool, _c) = test_pool().await;
+    create_user(&pool, "erin", Some("initial-password-1")).await.unwrap();
+    let id = kubeclaw_store::rbac::user_id_by_username(&pool, "erin").await.unwrap().unwrap();
+    let stored = |p: PgPool| async move {
+        sqlx::query_scalar::<_, String>(r#"SELECT password_hash FROM "user" WHERE username = 'erin'"#)
+            .fetch_one(&p)
+            .await
+            .unwrap()
+    };
+    let verified = stored(pool.clone()).await;
+    // An operator reset lands after the caller's verification.
+    assert!(set_password(&pool, "erin", "operator-reset-password").await.unwrap());
+    let reset = stored(pool.clone()).await;
+    assert_ne!(reset, verified);
+    assert!(
+        !change_own_password(&pool, "erin", "a-stale-change-attempt", id, &verified).await.unwrap(),
+        "a stale expected hash updates nothing"
+    );
+    assert_eq!(stored(pool.clone()).await, reset, "the operator's reset is kept");
+    let audit: i64 = sqlx::query_scalar("SELECT count(*) FROM authz_audit WHERE reason = 'changed own password'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(audit, 0, "a refused change writes no 'changed own password' row");
+    assert!(change_own_password(&pool, "erin", "a-fresh-change-attempt", id, &reset).await.unwrap());
+    assert_ne!(stored(pool.clone()).await, reset);
+}
+
+#[test]
+fn a_password_over_the_cap_is_refused_before_hashing() {
+    use kubeclaw_store::rbac::{hash_password, MAX_PASSWORD_BYTES};
+    assert!(hash_password(&"a".repeat(MAX_PASSWORD_BYTES)).is_ok());
+    assert!(hash_password(&"a".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
+}
