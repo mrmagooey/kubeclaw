@@ -746,8 +746,8 @@ async fn unlink_identity_is_204_then_404() {
         )
         .await
         .status(),
-        404,
-        "unlinking a nonexistent link must be 404"
+        204,
+        "unlinking a nonexistent link is 204: the repeat of an unlink"
     );
 }
 

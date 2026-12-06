@@ -192,11 +192,11 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     let rows = rows["items"].as_array().unwrap();
     assert_eq!(rows.len(), 2, "expected exactly two rows: {rows:?}");
     assert_eq!(
-        rows[0]["username"], "audit-bob-1",
+        rows[0]["user"]["username"], "audit-bob-1",
         "newest (bob) must be first"
     );
     assert_eq!(rows[0]["verdict"], "deny");
-    assert_eq!(rows[1]["username"], "audit-alice-1");
+    assert_eq!(rows[1]["user"]["username"], "audit-alice-1");
     assert_eq!(rows[1]["verdict"], "allow");
     assert_eq!(rows[0]["resource"], "tool:web_search");
     assert!(rows[0]["id"].as_i64().unwrap() > rows[1]["id"].as_i64().unwrap());
@@ -212,7 +212,7 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     let by_user: Value = by_user.json().await.unwrap();
     let by_user = by_user["items"].as_array().unwrap();
     assert_eq!(by_user.len(), 1);
-    assert_eq!(by_user[0]["username"], "audit-alice-1");
+    assert_eq!(by_user[0]["user"]["username"], "audit-alice-1");
     assert_eq!(by_user[0]["verdict"], "allow");
 
     // verdict=deny: only bob's row (admin's own bookkeeping row is always
@@ -224,7 +224,7 @@ async fn audit_authz_lists_real_decisions_newest_first_and_filters_by_user_verdi
     let by_verdict: Value = by_verdict.json().await.unwrap();
     let by_verdict = by_verdict["items"].as_array().unwrap();
     assert_eq!(by_verdict.len(), 1);
-    assert_eq!(by_verdict[0]["username"], "audit-bob-1");
+    assert_eq!(by_verdict[0]["user"]["username"], "audit-bob-1");
 
     // resource=tool:web_search matches both (just re-asserts `all` above);
     // a different resource matches neither (negative control, in the same

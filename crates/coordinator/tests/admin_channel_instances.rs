@@ -1247,7 +1247,8 @@ async fn delete_is_404_when_missing_and_409_while_a_schedule_references_it() {
         .send()
         .await
         .unwrap();
-    assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    // A delete of an id that never existed (or was deleted) is 204.
+    assert_eq!(missing.status(), reqwest::StatusCode::NO_CONTENT);
 
     client
         .put(format!("http://{addr}/admin/channel-instances/inst-c"))

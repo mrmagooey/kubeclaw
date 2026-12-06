@@ -2119,7 +2119,7 @@ mod tests {
         let mut v = view(3, 1);
         let j = serde_json::to_value(&v).unwrap();
         assert!(j.get("principal").is_none());
-        assert_eq!((j["state"].as_str(), j["resolution"].is_null()), (Some("pending"), true));
+        assert_eq!((j["status"].as_str(), j.get("state"), j["resolution"].is_null()), (Some("pending"), None, true));
         let p = v.to_proto();
         assert_eq!((p.resolution.as_str(), p.rewritten_by.as_str(), p.decided_at.as_str()), ("", "", ""));
         assert_eq!(p.created_at, "2026-01-02T03:04:05.000Z");

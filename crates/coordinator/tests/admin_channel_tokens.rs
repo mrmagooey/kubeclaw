@@ -347,7 +347,7 @@ async fn mint_succeeds_for_a_local_channel_type_naming_only_tunnel_entries() {
     let resp = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         resp.status(),
-        200,
+        201,
         "control: a local channel type naming a tunnel entry must succeed"
     );
     let body: serde_json::Value = resp.json().await.unwrap();
@@ -398,7 +398,7 @@ async fn mint_succeeds_for_a_brokered_channel_type_naming_only_credentialled_ent
     let resp = mint(&client, addr, &token, "matrix", &["anthropic"]).await;
     assert_eq!(
         resp.status(),
-        200,
+        201,
         "a brokered channel type naming a credentialled entry must succeed"
     );
     let body: serde_json::Value = resp.json().await.unwrap();
@@ -444,7 +444,7 @@ async fn mint_refuses_a_credentialled_entry_named_by_a_local_channels_allowed_en
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: the tunnel entry from the same allowed_entries succeeds"
     );
 }
@@ -488,7 +488,7 @@ async fn mint_refuses_a_request_mixing_a_tunnel_and_a_credentialled_entry() {
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: the tunnel-only half of the same request, alone, must succeed"
     );
 }
@@ -527,7 +527,7 @@ async fn mint_requires_admin_channel_tokens_grant() {
     let control = mint(&client, addr, &granted_token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: a principal holding admin:channel_tokens must succeed"
     );
 }
@@ -563,7 +563,7 @@ async fn mint_refuses_an_unknown_entry_id() {
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: a known tunnel entry id must succeed"
     );
 }
@@ -599,7 +599,7 @@ async fn mint_refuses_an_unknown_channel_type() {
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: a registered local channel type must succeed"
     );
 }
@@ -655,7 +655,7 @@ async fn mint_bounds_ttl_secs_zero_over_ceiling_and_u64_max_are_refused_the_ceil
     let control = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 86_400).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: the ceiling itself (86_400) must succeed"
     );
     let body: serde_json::Value = control.json().await.unwrap();
@@ -698,7 +698,7 @@ async fn mint_refuses_an_empty_entries_list() {
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: a single real tunnel entry must succeed"
     );
 }
@@ -735,7 +735,7 @@ async fn mint_refuses_duplicate_entries() {
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: the same entry named once must succeed"
     );
 }
@@ -766,7 +766,7 @@ async fn mint_refuses_more_than_the_max_entries_cap_exactly_the_cap_succeeds() {
     let control = mint(&client, addr, &token, "signal", &ids[..64]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: exactly 64 entries (the cap) must succeed"
     );
 }
@@ -823,7 +823,7 @@ async fn mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_al
         .unwrap();
     assert_eq!(
         resp.status(),
-        200,
+        201,
         "omitting entries must mint the whole allow-list"
     );
     let body: serde_json::Value = resp.json().await.unwrap();
@@ -839,7 +839,7 @@ async fn mint_with_entries_omitted_mints_every_allowed_entry_control_a_subset_al
 
     // Control: an explicit subset also succeeds and mints exactly that subset.
     let subset = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
-    assert_eq!(subset.status(), 200);
+    assert_eq!(subset.status(), 201);
     let subset_body: serde_json::Value = subset.json().await.unwrap();
     let subset_claims = keyring
         .verify_tunnel(subset_body["token"].as_str().unwrap())
@@ -877,7 +877,7 @@ async fn mint_refuses_an_entry_outside_allowed_entries_control_an_entry_inside_s
     assert_eq!(refused.status(), 400);
 
     let control = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
-    assert_eq!(control.status(), 200);
+    assert_eq!(control.status(), 201);
 }
 
 /// New (piece B, B2/B8 interaction): a channel type with an empty
@@ -938,7 +938,7 @@ async fn mint_refuses_an_empty_allowed_entries_channel_type() {
     let control = mint(&client, addr2, &token2, "signal", &["tunnel-echo"]).await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: the same channel type re-seeded with a non-empty allow-list must succeed"
     );
 }
@@ -1000,7 +1000,7 @@ async fn mint_refuses_an_allowed_entry_absent_from_the_live_catalog_control_pres
     .await;
     assert_eq!(
         control.status(),
-        200,
+        201,
         "control: the same entry with the catalog present must succeed"
     );
 }
@@ -1110,7 +1110,7 @@ async fn migrated_channel_tokens_grant_still_authorises_mint() {
     let client = reqwest::Client::new();
     let token = login(&client, addr, "admin", "admin password 123").await;
     let resp = mint(&client, addr, &token, "signal", &["tunnel-echo"]).await;
-    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.status(), 201);
 }
 
 // ---------- B5 (#8): configurable max TTL, validated workload/principal, renewal ----------
@@ -1210,7 +1210,7 @@ async fn mint_ttl_above_the_configured_max_is_400_naming_ttl_secs_and_the_max_it
     assert!(body["message"].as_str().unwrap().contains("3600"), "{body}");
 
     let ok = mint_with_ttl(&client, addr, &token, "signal", &["tunnel-echo"], 3600).await;
-    assert_eq!(ok.status(), 200);
+    assert_eq!(ok.status(), 201);
     let body: serde_json::Value = ok.json().await.unwrap();
     let exp = keyring
         .verify_tunnel(body["token"].as_str().unwrap())
@@ -1279,7 +1279,7 @@ async fn mint_refuses_an_unknown_workload_and_a_bad_principal_naming_the_field()
     // Control: both valid.
     assert_eq!(
         post("channel-local-1", "channel:signal-1").await.status(),
-        200
+        201
     );
 }
 
@@ -1367,7 +1367,7 @@ async fn renewal_with_a_valid_credential_mints_a_token_for_that_instance_only() 
         None,
     )
     .await;
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 201);
     let body: serde_json::Value = r.json().await.unwrap();
     let claims = keyring
         .verify_tunnel(body["token"].as_str().unwrap())
@@ -1390,7 +1390,7 @@ async fn renewal_with_a_valid_credential_mints_a_token_for_that_instance_only() 
         Some(serde_json::json!({"ttl_secs": 120})),
     )
     .await;
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 201);
     let body: serde_json::Value = r.json().await.unwrap();
     let claims = keyring
         .verify_tunnel(body["token"].as_str().unwrap())
@@ -1499,7 +1499,7 @@ async fn renewal_refuses_ttl_over_max_and_junk_bodies_and_is_503_when_minting_is
         )
         .await
         .status(),
-        200
+        201
     );
 
     // A blob server built without keyring/catalog never mints.
@@ -1546,7 +1546,7 @@ async fn renewal_honours_an_entries_subset_and_refuses_anything_outside_the_allo
     };
 
     let r = go(serde_json::json!({"entries": ["tunnel-echo-2"]})).await;
-    assert_eq!(r.status(), 200);
+    assert_eq!(r.status(), 201);
     let body: serde_json::Value = r.json().await.unwrap();
     let claims = keyring
         .verify_tunnel(body["token"].as_str().unwrap())

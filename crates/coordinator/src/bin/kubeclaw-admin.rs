@@ -61,7 +61,7 @@ enum Command {
     /// The CLI stores no session itself (`login` only prints the token), so
     /// there is no local file to delete: unset your own KUBECLAW_ADMIN_TOKEN.
     Logout(TokenArg),
-    /// Print the identity of the caller the given session token belongs to (`user_id`, `username`; `session show` has the rest).
+    /// Print the identity of the caller the given session token belongs to (`id`, `username`; `session show` has the rest).
     Whoami(TokenArg),
     /// The caller's own session: `session show` prints `GET /v1/session` (user, credential, expiry, permissions, features, version).
     Session(SessionArgs),
@@ -945,6 +945,13 @@ enum AgentRunAction {
     },
     /// Show one run with its profile snapshot, effective tools and task text.
     Get {
+        id: uuid::Uuid,
+        #[command(flatten)]
+        token: TokenArg,
+    },
+    /// Cancel a run (`POST /admin/agent-runs/:id/cancel`, grant `admin admin:agent_runs`); idempotent. Prints the run (its status settles
+    /// within seconds). A foreground run belongs to its turn: use `turn cancel`.
+    Cancel {
         id: uuid::Uuid,
         #[command(flatten)]
         token: TokenArg,
@@ -1931,7 +1938,7 @@ fn conversation_ls_query(
     parts.join("&")
 }
 
-/// One tab-separated row per conversation: `id instance ref owner-or-"-" created_at`, plus a final `held` column when the conversation
+/// One tab-separated row per conversation: `id channel_instance ref owner-username-or-"-" created_at`, plus a final `held` column when the conversation
 /// is exempt from retention.
 fn render_conversation_rows(items: &serde_json::Value) -> String {
     // Adapter-supplied text: drop control characters (same scheme as `server_error`) so it cannot
@@ -1952,9 +1959,9 @@ fn render_conversation_rows(items: &serde_json::Value) -> String {
             format!(
                 "{}\t{}\t{}\t{}\t{}{}",
                 field(c, "id"),
-                field(c, "instance"),
+                field(c, "channel_instance"),
                 field(c, "ref"),
-                field(c, "owner"),
+                field(&c["user"], "username"),
                 field(c, "created_at"),
                 if c["retention_hold"].as_bool() == Some(true) { "\theld" } else { "" }
             )
@@ -2276,9 +2283,10 @@ fn run_get_url(base: &str, id: &uuid::Uuid, wait: u64) -> anyhow::Result<reqwest
     Ok(url)
 }
 
-/// Whether a run status is final (everything but `pending`, `running` and `waiting`).
-fn run_status_is_terminal(status: &str) -> bool {
-    !matches!(status, "pending" | "running" | "waiting")
+/// Whether a run object says it has ended: the server's `terminal` flag (one function there decides, so a new final status needs no change
+/// here). An object without the flag is never taken for ended.
+fn run_is_terminal(view: &serde_json::Value) -> bool {
+    view["terminal"].as_bool().unwrap_or(false)
 }
 
 /// The next long-poll step of `run wait`: 25 seconds at most, and no more than `remaining` when a timeout applies. `None`: out of time.
@@ -3512,7 +3520,7 @@ async fn run_command(client: &reqwest::Client, base: &str, limit: Option<u32>, a
                 };
                 let url = run_get_url(base, &id, step)?;
                 let view = run_get_retrying(client, url, &token, deadline).await?;
-                if run_status_is_terminal(view["status"].as_str().unwrap_or("")) {
+                if run_is_terminal(&view) {
                     break view;
                 }
             };
@@ -3622,8 +3630,8 @@ async fn run() -> anyhow::Result<()> {
         }
         Command::Whoami(TokenArg { token }) => {
             let session = get_session(&client, &cli.url, &token).await?;
-            // The short form `{"user_id","username"}` of the session's `user`; `session show` prints the whole object.
-            let who = serde_json::json!({"user_id": session["user"]["id"], "username": session["user"]["username"]});
+            // The short form `{"id","username"}` of the session's `user`; `session show` prints the whole object.
+            let who = serde_json::json!({"id": session["user"]["id"], "username": session["user"]["username"]});
             println!("{}", render_manifest_json(&who));
         }
         Command::Session(SessionArgs { action: SessionAction::Show { token: TokenArg { token } } }) => {
@@ -4683,6 +4691,22 @@ async fn run() -> anyhow::Result<()> {
                 )
                 .await?;
             }
+            AgentRunAction::Cancel {
+                id,
+                token: TokenArg { token },
+            } => {
+                let resp = client
+                    .post(admin_url(&cli.url, &["agent-runs", &id.to_string(), "cancel"])?)
+                    .bearer_auth(&token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    anyhow::bail!(rbac_error_message(status, &body));
+                }
+                println!("{}", render_manifest_json(&serde_json::from_str(&body)?));
+            }
         },
         Command::Run(RunArgs { action }) => run_command(&client, &cli.url, cli.limit, action).await?,
         Command::ToolCall(ToolCallArgs { action }) => tool_call_command(&client, &cli.url, cli.limit, action).await?,
@@ -5418,7 +5442,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["schedules", &id.to_string()])?)
+                    .post(admin_url(&cli.url, &["schedules", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5507,7 +5531,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["turns", &id.to_string()])?)
+                    .post(admin_url(&cli.url, &["turns", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -5559,7 +5583,7 @@ async fn run() -> anyhow::Result<()> {
                 token: TokenArg { token },
             } => {
                 let resp = client
-                    .delete(admin_url(&cli.url, &["tasks", &id.to_string()])?)
+                    .post(admin_url(&cli.url, &["tasks", &id.to_string(), "cancel"])?)
                     .bearer_auth(&token)
                     .send()
                     .await?;
@@ -6378,8 +6402,8 @@ mod tests {
     #[test]
     fn render_manifest_json_keeps_user_and_whoami_fields_and_order() {
         let users = serde_json::json!([
-            {"user_id": "id-1", "username": "alice", "status": "active"},
-            {"user_id": "id-2", "username": "oidc:https://idp.example:sub-9", "status": "disabled"},
+            {"id": "id-1", "username": "alice", "status": "active"},
+            {"id": "id-2", "username": "oidc:https://idp.example:sub-9", "status": "disabled"},
         ]);
         let back: serde_json::Value = serde_json::from_str(&render_manifest_json(&users)).unwrap();
         assert_eq!(back, users);
@@ -7308,14 +7332,14 @@ mod tests {
 
     #[test]
     fn conversation_rows_render_dash_for_a_missing_owner() {
-        let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t"}]);
+        let items = serde_json::json!([{"id":"i","channel_instance":"web","ref":"r","user":null,"created_at":"t"}]);
         assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt");
     }
 
     #[test]
     fn conversation_rows_mark_a_held_conversation() {
-        let items = serde_json::json!([{"id":"i","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":true},
-                                       {"id":"j","instance":"web","ref":"r","owner":null,"created_at":"t","retention_hold":false}]);
+        let items = serde_json::json!([{"id":"i","channel_instance":"web","ref":"r","user":null,"created_at":"t","retention_hold":true},
+                                       {"id":"j","channel_instance":"web","ref":"r","user":null,"created_at":"t","retention_hold":false}]);
         assert_eq!(render_conversation_rows(&items), "i\tweb\tr\t-\tt\theld\nj\tweb\tr\t-\tt");
     }
 
@@ -7339,7 +7363,7 @@ mod tests {
 
     #[test]
     fn conversation_rows_strip_control_characters_from_adapter_text() {
-        let items = serde_json::json!([{"id":"i","instance":"web","ref":"a\tb\nc\u{1b}[31mx","owner":"o\r","created_at":"t"}]);
+        let items = serde_json::json!([{"id":"i","channel_instance":"web","ref":"a\tb\nc\u{1b}[31mx","user":{"id":"u","username":"o\r","integration":false},"created_at":"t"}]);
         let out = render_conversation_rows(&items);
         assert_eq!(out, "i\tweb\tabc[31mx\to\tt");
         assert_eq!(out.lines().count(), 1);
@@ -8150,11 +8174,13 @@ mod tests {
         assert_eq!(run_wait_step(Some(7)), Some(7));
         assert_eq!(run_wait_step(Some(0)), None);
         for s in ["pending", "running", "waiting"] {
-            assert!(!run_status_is_terminal(s), "{s}");
+            assert!(!run_is_terminal(&serde_json::json!({"status": s, "terminal": false})), "{s}");
         }
-        for s in ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed"] {
-            assert!(run_status_is_terminal(s), "{s}");
+        // The flag decides, not the status text: a status this client has never heard of ends the wait when the server says so.
+        for s in ["completed", "max_iterations", "context_exhausted", "timed_out", "cancelled", "failed", "a_future_status"] {
+            assert!(run_is_terminal(&serde_json::json!({"status": s, "terminal": true})), "{s}");
         }
+        assert!(!run_is_terminal(&serde_json::json!({"status": "completed"})), "no flag, no end");
     }
 
     #[test]

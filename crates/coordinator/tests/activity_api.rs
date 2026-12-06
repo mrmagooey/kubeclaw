@@ -140,10 +140,10 @@ async fn list_shows_own_turns_live_first() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|i| i["turn_id"].as_str().unwrap())
+        .map(|i| i["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, ["t-live2", "t-live1", "t-ended"]);
-    assert_eq!(v["items"][0]["state"], "running");
+    assert_eq!(v["items"][0]["status"], "running");
     assert_eq!(v["items"][2]["outcome"], "completed");
     drop((live1, live2));
 }
@@ -167,7 +167,7 @@ async fn admin_sees_others_at_detail_only_when_cap_on() {
     let _off = open_entry(&aw, "t-off", aw.w.alice, conv, false, false);
     let items = turns(&aw, &aw.admin_token).await;
     let level = |id: &str| {
-        items.iter().find(|i| i["turn_id"] == id).unwrap()["level"]
+        items.iter().find(|i| i["id"] == id).unwrap()["level"]
             .as_str()
             .unwrap()
             .to_string()
@@ -221,7 +221,7 @@ async fn list_limit_and_conversation_filter() {
         let (status, v) = get_as(&aw, &aw.w.token, &format!("/v1/activity/turns?{q}")).await;
         assert_eq!(status, 200, "{v}");
         assert_eq!(v["epoch"], aw.hub.epoch());
-        seen.extend(v["items"].as_array().unwrap().iter().map(|i| i["turn_id"].as_str().unwrap().to_string()));
+        seen.extend(v["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap().to_string()));
         match v["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
             None => break,
@@ -241,7 +241,7 @@ async fn turn_get_returns_projected_events_oldest_first_and_dropped() {
     let (status, v) = get_as(&aw, &aw.w.token, "/v1/activity/turns/t1").await;
     assert_eq!(status, 200);
     assert_eq!(v["epoch"], aw.hub.epoch());
-    assert_eq!(v["turn"]["turn_id"], "t1");
+    assert_eq!(v["turn"]["id"], "t1");
     assert_eq!(v["dropped"], 0);
     assert_eq!(kinds(&v["events"]), ["turn.started", "tool.started", "tool.finished"]);
     // More than the ring holds: the oldest are dropped and counted.
@@ -311,7 +311,7 @@ async fn approval_id_owner_only() {
     set_detail(&aw, true).await;
     let (run, id, sha) = start(&aw.w, "c1").await;
     let items = turns(&aw, &aw.w.token).await;
-    let turn_id = items[0]["turn_id"].as_str().unwrap().to_string();
+    let turn_id = items[0]["id"].as_str().unwrap().to_string();
     let path = format!("/v1/activity/turns/{turn_id}");
     let pending = |v: &Value| {
         v["events"]
@@ -336,7 +336,7 @@ async fn approval_id_owner_only() {
 async fn approval_pending_resolved_pair() {
     let aw = world_with(None, vec![batch("c1"), done()], |s| s).await;
     let (run, id, sha) = start(&aw.w, "c1").await;
-    let turn_id = turns(&aw, &aw.w.token).await[0]["turn_id"].as_str().unwrap().to_string();
+    let turn_id = turns(&aw, &aw.w.token).await[0]["id"].as_str().unwrap().to_string();
     let path = format!("/v1/activity/turns/{turn_id}");
     let (_, v) = get_as(&aw, &aw.w.token, &path).await;
     assert_eq!(v["turn"]["pending_approvals"], 1);
@@ -348,7 +348,7 @@ async fn approval_pending_resolved_pair() {
     let resolved = k.iter().position(|k| k == "approval.resolved").unwrap();
     assert!(pending < resolved, "{k:?}");
     let ev = &v["events"][resolved];
-    assert_eq!((ev["state"].as_str(), ev["resolution"].as_str()), (Some("approved"), Some("api")));
+    assert_eq!((ev["status"].as_str(), ev["resolution"].as_str()), (Some("approved"), Some("api")));
     assert_eq!(v["turn"]["pending_approvals"], 0);
 }
 
@@ -362,7 +362,7 @@ async fn members_see_status_only() {
     aw.members.set(aw.bob, &[conv]);
     let items = turns(&aw, &aw.bob_token).await;
     assert_eq!(items.len(), 1);
-    assert_eq!(items[0]["turn_id"], "t1");
+    assert_eq!(items[0]["id"], "t1");
     assert_eq!(items[0]["level"], "status");
     let (status, v) = get_as(&aw, &aw.bob_token, "/v1/activity/turns/t1").await;
     assert_eq!(status, 200);
@@ -481,7 +481,7 @@ async fn snapshot_then_live_tool_and_model_events() {
     assert_eq!(name, "snapshot");
     assert_eq!(snap["epoch"], aw.hub.epoch());
     assert_eq!(snap["items"].as_array().unwrap().len(), 1);
-    assert_eq!(snap["items"][0]["turn_id"], "t1");
+    assert_eq!(snap["items"][0]["id"], "t1");
     let tap = t.tap();
     tap.tool_started("c1", Some(0), "echo__a", Some("why"), &json!({"x": 1}));
     let f = sse.next().await;
@@ -511,7 +511,7 @@ async fn turn_filter_limits_snapshot_and_live() {
     let (name, snap) = sse.event().await;
     assert_eq!(name, "snapshot");
     let items = snap["items"].as_array().unwrap();
-    assert_eq!((items.len(), items[0]["turn_id"].as_str()), (1, Some("t1")));
+    assert_eq!((items.len(), items[0]["id"].as_str()), (1, Some("t1")));
     t2.tap().tool_started("c", None, "echo__a", None, &json!({}));
     t1.tap().tool_started("c", None, "echo__a", None, &json!({}));
     let (name, data) = sse.event().await;
@@ -961,7 +961,7 @@ async fn background_run_entry_has_parent_turn_id() {
     i.run = Some(run.clone());
     let _entry = aw.hub.open(i);
     let items = turns(&aw, &aw.w.token).await;
-    let e = items.iter().find(|i| i["turn_id"] == "run-entry").unwrap();
+    let e = items.iter().find(|i| i["id"] == "run-entry").unwrap();
     assert_eq!(e["kind"], "agent_run");
     assert_eq!(e["parent_turn_id"], "parent");
     assert_eq!(e["run"]["id"], run.id.to_string());

@@ -854,7 +854,8 @@ async fn deleting_a_binding_with_an_invalid_subject_kind_returns_400_through_the
         .send()
         .await
         .unwrap();
-    assert_eq!(no_such_binding.status(), reqwest::StatusCode::NOT_FOUND);
+    // A binding that never existed is gone already: the repeat of a delete is 204.
+    assert_eq!(no_such_binding.status(), reqwest::StatusCode::NO_CONTENT);
 }
 
 /// Controller ruling: every one of the three routes gets its own cross-kind

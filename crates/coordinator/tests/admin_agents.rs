@@ -92,7 +92,8 @@ async fn put_creates_then_updates_with_201_then_200() {
     assert_eq!((got["max_iterations"].clone(), got["max_output_tokens"].clone(), got["modes"].clone()), (json!(3), json!(1000), json!("foreground")));
     assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 204);
     assert_eq!(get_json(&a, "/admin/agent-profiles/researcher").await.0, 404);
-    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 404);
+    // Repeating a delete (or deleting a name that never existed) is 204 too.
+    assert_eq!(send(&a, reqwest::Method::DELETE, "/admin/agent-profiles/researcher").await, 204);
 }
 
 #[tokio::test]
@@ -395,7 +396,7 @@ async fn runs_list_filters_and_paginates() {
     // One run in full.
     let (st, one) = get_json(&a, &format!("/admin/agent-runs/{r2}")).await;
     assert_eq!(st, 200);
-    assert_eq!(one["task_text"], "do the thing");
+    assert_eq!(one["task"], "do the thing");
     assert_eq!(one["profile_snapshot"]["system_prompt"], "secret prompt");
     assert_eq!(one["effective_tools"], json!(["a"]));
     assert_eq!(one["status"], "running");

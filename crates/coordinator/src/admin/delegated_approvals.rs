@@ -620,7 +620,7 @@ mod tests {
                 "resolution",
                 "rewritten_by",
                 "source",
-                "state",
+                "status",
                 "tool",
                 "turn_id",
                 "user",
