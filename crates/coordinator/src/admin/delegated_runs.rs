@@ -165,6 +165,7 @@ async fn full_agent_run(
 mod tests {
     use super::*;
     use crate::llm::direct::direct_task;
+    use serde_json::json;
     use kubeclaw_store::agent_run::{NewRun, RunStatus, StartedBy};
 
     const ARG_MARKER: &str = "ARGUMENT-MARKER-7f3a";

@@ -649,16 +649,17 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
     };
     let run = ApiRun::fresh(&new, uuid::Uuid::nil(), now, now);
     let keys = |v: serde_json::Value| -> Set<String> { v.as_object().unwrap().keys().cloned().collect() };
-    let full = keys(fresh_view(&run));
-    let item = keys(list_item(&run));
-    assert!(full.len() >= 19 && item.len() >= 14 && full.contains("pending_approval_id"), "{full:?} {item:?}");
+    let user = serde_json::Value::Null;
+    let full = keys(fresh_view(&run, &user));
+    let item = keys(list_item(&run, &user));
+    assert!(full.len() >= 22 && item.len() >= 18 && full.contains("pending_approval_id"), "{full:?} {item:?}");
 
     let doc = read("../../docs/ADMIN-API.md");
     let at = doc.find("- **Object.** `{id, profile, status").expect("the agent runs API Object bullet");
     let documented = brace_set(&doc[at..], "- **Object.** `");
     assert_eq!(documented, full, "ADMIN-API `/v1/agent-runs` Object vs the production fresh_view keys");
 
-    // The list item is the object without the five keys the GET list section names; derive that omission from the doc too.
+    // The list item is the object without the four keys the GET list section names; derive that omission from the doc too.
     let list = route_section(&doc, "GET", "/v1/agent-runs");
     let tail = list.split("An item is the run object without ").nth(1).expect("the list item sentence");
     let omitted: Set<String> = tail
@@ -670,7 +671,7 @@ fn the_agent_run_api_object_and_list_item_document_the_production_keys() {
         .step_by(2)
         .map(String::from)
         .collect();
-    assert_eq!(omitted.len(), 5, "{omitted:?}");
+    assert_eq!(omitted.len(), 4, "{omitted:?}");
     let expected: Set<String> = full.difference(&omitted).cloned().collect();
     assert_eq!(item, expected, "list item keys vs the documented omission");
 }

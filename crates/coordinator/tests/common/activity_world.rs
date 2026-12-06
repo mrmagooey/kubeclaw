@@ -182,6 +182,7 @@ pub fn info(
         run: None,
         owner,
         owner_name: Some("alice".into()),
+        owner_integration: false,
         conversation_id: conversation,
         channel_instance: CHAN.into(),
         conversation_ref: "ref".into(),

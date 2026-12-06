@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn a_fresh_call_names_its_tool_and_arguments_and_has_no_result() {
-        let v = fresh_view(&call(RunStatus::Pending));
+        let v = fresh_view(&call(RunStatus::Pending), &Value::Null);
         assert_eq!(
             (
                 v["tool"].clone(),
@@ -338,7 +338,7 @@ mod tests {
     fn a_completed_call_carries_the_tools_own_result_and_error_flag() {
         let ok = full_view(
             &call(RunStatus::Completed),
-            &read(Some(r#"{"is_error":false,"text":"out"}"#)),
+            &read(Some(r#"{"is_error":false,"text":"out"}"#)), &Value::Null,
         );
         assert_eq!(
             (
@@ -352,7 +352,7 @@ mod tests {
             &call(RunStatus::Completed),
             &read(Some(
                 r#"{"is_error":true,"text":"upstream returned 500","truncated":true}"#,
-            )),
+            )), &Value::Null,
         );
         assert_eq!(
             (
@@ -367,7 +367,7 @@ mod tests {
     #[test]
     fn a_call_that_ended_otherwise_is_an_error_with_the_report_as_its_result() {
         for status in [RunStatus::TimedOut, RunStatus::Cancelled, RunStatus::Failed] {
-            let v = full_view(&call(status), &read(Some("the run timed out")));
+            let v = full_view(&call(status), &read(Some("the run timed out")), &Value::Null);
             assert_eq!(
                 (v["result"].clone(), v["is_error"].clone()),
                 (json!("the run timed out"), json!(true)),
@@ -377,10 +377,10 @@ mod tests {
         // A report that happens to look like a result is still the report of a call that did not complete.
         let v = full_view(
             &call(RunStatus::Cancelled),
-            &read(Some(r#"{"is_error":false,"text":"x"}"#)),
+            &read(Some(r#"{"is_error":false,"text":"x"}"#)), &Value::Null,
         );
         assert_eq!(v["is_error"], json!(true));
-        let none = full_view(&call(RunStatus::Failed), &read(None));
+        let none = full_view(&call(RunStatus::Failed), &read(None), &Value::Null);
         assert_eq!(
             (none["result"].clone(), none["is_error"].clone()),
             (Value::Null, json!(true))
@@ -396,7 +396,7 @@ mod tests {
                 text: None,
                 source: None,
                 pending: Some(id),
-            },
+            }, &Value::Null,
         );
         assert_eq!(
             (
