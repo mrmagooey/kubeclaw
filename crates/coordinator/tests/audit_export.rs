@@ -166,7 +166,7 @@ async fn streams_every_row_ascending_in_batches_with_the_list_routes_item_shape(
         .unwrap();
     let newest = &list["items"][0];
     assert_eq!(newest, rows.last().unwrap());
-    assert_eq!(newest["username"], "root");
+    assert_eq!(newest["user"]["username"], "root");
 
     // An empty result is an empty 200 body.
     let r = export(&w, &w.admin, "?resource=seed:none").await;

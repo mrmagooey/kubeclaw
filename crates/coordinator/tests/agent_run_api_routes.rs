@@ -524,7 +524,10 @@ async fn a_start_runs_to_completion_and_the_get_serves_the_report() {
         "input_tokens",
         "output_tokens",
         "approvals",
-        "approval_reachable",
+        "approval_count",
+        "kind",
+        "terminal",
+        "user",
         "api_key",
         "pending_approval_id",
         "task",
@@ -556,8 +559,8 @@ async fn a_start_runs_to_completion_and_the_get_serves_the_report() {
     );
     assert_eq!(
         (
-            v["approvals"].as_i64(),
-            v["approval_reachable"].as_bool(),
+            v["approval_count"].as_i64(),
+            v["approvals"].as_bool(),
             v["pending_approval_id"].is_null()
         ),
         (Some(0), Some(false), true)
@@ -815,7 +818,6 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
             "result",
             "result_source",
             "pending_approval_id",
-            "approvals",
         ] {
             assert!(item.get(gone).is_none(), "an item has no `{gone}`: {item}");
         }
@@ -982,15 +984,19 @@ async fn another_users_chat_started_and_other_channel_runs_are_one_404() {
                 &[],
             )
             .await;
+            // A delete of an id that is not the caller's is the repeat of a delete: 204, and nothing is touched.
+            let (want, code) = if method == Method::DELETE { (204, None) } else { (404, Some("not_found")) };
             assert_eq!(
                 (m.status, m.code()),
-                (404, Some("not_found")),
+                (want, code),
                 "{method} {suffix}: another user's run"
             );
-            assert_eq!(m.body["message"], "no such agent run");
+            if want == 404 {
+                assert_eq!(m.body["message"], "no such agent run");
+            }
             assert_eq!(
                 (n.status, c.status),
-                (404, 404),
+                (want, want),
                 "{method} {suffix}: a missing id and a chat-started run"
             );
             assert_eq!(m.headers["cache-control"], "no-store");
@@ -1457,7 +1463,7 @@ async fn a_run_parked_on_an_approval_shows_its_id_cancels_and_a_decision_finishe
     )
     .await;
     assert_eq!(parked_a.status, 202, "{}", parked_a.body);
-    assert_eq!(parked_a.body["approval_reachable"], true);
+    assert_eq!(parked_a.body["approvals"], true);
     let a: Uuid = parked_a.body["id"].as_str().unwrap().parse().unwrap();
     execute(&w.deps).await;
     let v = ann_get(&w, a).await.body;
@@ -1700,7 +1706,7 @@ async fn delete_needs_a_terminal_run_erases_it_and_audits() {
         )
         .await
         .status,
-        404
+        204 // another user's id: the same answer as any id that is gone
     );
     // The owner: 204 with no body, the conversation and the run are gone, the task is scrubbed in place.
     let r = send(
@@ -1942,7 +1948,7 @@ async fn a_disabled_api_refuses_only_the_start_and_owners_can_still_manage_stran
     for (method, path, status) in [
         (Method::GET, format!("/v1/agent-runs/{id}"), 404),
         (Method::POST, format!("/v1/agent-runs/{id}/cancel"), 404),
-        (Method::DELETE, format!("/v1/agent-runs/{id}"), 404),
+        (Method::DELETE, format!("/v1/agent-runs/{id}"), 204),
         // A malformed id is the same 404 as a missing one (the runs hide other users' runs behind it).
         (Method::GET, "/v1/agent-runs/not-a-uuid".to_string(), 404),
         (

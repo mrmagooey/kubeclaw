@@ -873,7 +873,7 @@ async fn the_follow_up_turn_is_cancellable_by_its_owner() {
     assert_cancelled_follow_up(&d, runner, &row).await;
 }
 
-/// ...and so does an operator, through `DELETE /admin/turns/:turn_id` (spec §14.2).
+/// ...and so does an operator, through `POST /admin/turns/:turn_id/cancel` (spec §14.2).
 #[tokio::test]
 async fn the_follow_up_turn_is_cancellable_by_an_operator_through_admin_turns() {
     let (d, runner, row) = parked_follow_up().await;
@@ -896,20 +896,20 @@ async fn the_follow_up_turn_is_cancellable_by_an_operator_through_admin_turns() 
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["conversation_ref"] == "c1" && t["state"] == "running")
+        .find(|t| t["conversation_ref"] == "c1" && t["status"] == "running")
         .expect("the follow-up is a running turn in the admin list");
-    assert_eq!(turn["username"], "alice");
+    assert_eq!(turn["user"]["username"], "alice");
     let resp = c
-        .delete(format!(
-            "http://{addr}/admin/turns/{}",
-            turn["turn_id"].as_str().unwrap()
+        .post(format!(
+            "http://{addr}/admin/turns/{}/cancel",
+            turn["id"].as_str().unwrap()
         ))
         .bearer_auth(&token)
         .send()
         .await
         .unwrap();
-    assert_eq!(resp.status(), 200);
-    assert_eq!(resp.json::<Value>().await.unwrap()["was"], "running");
+    assert_eq!(resp.status(), 202);
+    assert_eq!(resp.json::<Value>().await.unwrap()["status"], "running");
     assert_cancelled_follow_up(&d, runner, &row).await;
 }
 

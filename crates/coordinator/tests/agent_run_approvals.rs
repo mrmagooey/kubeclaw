@@ -353,7 +353,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     assert_eq!((name.as_str(), snapshot["items"][0]["agent_run"].clone()), ("snapshot", label.clone()));
 
     let (status, done) = api_decide(&w, id, "approve", &sha).await;
-    assert_eq!((status, done["state"].as_str(), done["agent_run"].clone()), (200, Some("approved"), label.clone()));
+    assert_eq!((status, done["status"].as_str(), done["agent_run"].clone()), (200, Some("approved"), label.clone()));
     let (name, resolved) = sse.event().await;
     assert_eq!((name.as_str(), resolved["agent_run"].clone(), resolved["parked"].clone()), ("approval.resolved", label.clone(), json!(false)));
     finish(&w, r).await;
@@ -372,7 +372,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     assert_eq!(audit(&w.pool).await, vec![("approved".to_string(), Some(run))], "the audit row names the run");
     // The stored row reads back with its label too (the label is not in the table's own columns).
     let (_, stored) = http_get(&w, &w.token, &format!("/v1/approvals/{id}")).await;
-    assert_eq!((stored["state"].clone(), stored["agent_run"].clone(), stored["parked"].clone()), (json!("approved"), label, json!(false)));
+    assert_eq!((stored["status"].clone(), stored["agent_run"].clone(), stored["parked"].clone()), (json!("approved"), label, json!(false)));
     assert_eq!(outcomes("ra_api"), [1, 0, 0, 0, 0], "the metric counts the approval once");
     assert!(
         kubeclaw_coordinator::metrics::render_all()
