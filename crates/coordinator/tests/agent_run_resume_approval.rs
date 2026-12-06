@@ -797,7 +797,8 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     grant_role(&w.pool, "user", &op.to_string(), "read", "admin:agent_runs").await;
     let (code, view) = api(&w.a, &w.a.op, "GET", &format!("/admin/agent-runs/{run}"), None).await;
     assert_eq!(code, 200, "{view}");
-    assert_eq!((view["approvals"].clone(), view["pending_approval_id"].as_str(), view["status"].as_str()), (json!(1), Some(id.to_string().as_str()), Some("waiting")), "{view}");
+    assert_eq!((view["approvals"].clone(), view["pending_approval_id"].as_str(), view["status"].as_str()), (json!(true), Some(id.to_string().as_str()), Some("waiting")), "{view}");
+    assert_eq!(view["approval_count"], 1);
     let raw = view.to_string();
     assert!(!raw.contains("parked_call") && !raw.contains("canonical_args") && !raw.contains("x@y"), "{raw}");
     let (code, _) = api(&w.a, &w.a.op, "POST", &format!("/admin/approvals/{id}/approve"), None).await;
@@ -1006,7 +1007,7 @@ async fn the_operator_list_and_the_sse_stream_carry_no_arguments() {
     let snapshot = sse_until(&mut sse, &id.to_string()).await;
     assert!(!snapshot.contains("\"arguments\"") && !snapshot.contains("secret@y"), "{snapshot}");
     assert_eq!(decide(&w.a, &w.a.alice, id, "approve", &sha).await.0, 200);
-    let resolved = sse_until(&mut sse, "\"state\":\"approved\"").await;
+    let resolved = sse_until(&mut sse, "\"status\":\"approved\"").await;
     assert!(resolved.contains("approval.resolved"), "{resolved}");
     assert!(!resolved.contains("\"arguments\"") && !resolved.contains("secret@y"), "{resolved}");
 }

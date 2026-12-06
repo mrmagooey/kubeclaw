@@ -589,7 +589,7 @@ async fn a_start_runs_to_completion_and_the_get_serves_the_report() {
     );
     assert!(d["started_at"].is_string() && d["ended_at"].is_string());
     assert_eq!(
-        (d["model_calls"].as_i64(), d["approval_reachable"].as_bool()),
+        (d["model_calls"].as_i64(), d["approvals"].as_bool()),
         (Some(1), Some(false))
     );
 }
@@ -828,7 +828,7 @@ async fn the_list_is_scoped_filtered_and_paged_and_items_omit_the_detail_fields(
             "created_at",
             "deadline_at",
             "iterations",
-            "approval_reachable",
+            "approvals",
             "api_key",
             "is_error",
         ] {
@@ -1476,7 +1476,8 @@ async fn a_run_parked_on_an_approval_shows_its_id_cancels_and_a_decision_finishe
         v["result"].is_null() && v["is_error"].is_null(),
         "not terminal"
     );
-    assert_eq!(v["approvals"], 1);
+    assert_eq!(v["approval_count"], 1);
+    assert_eq!(v["approvals"], true);
     // The list item of a waiting run carries neither the id nor the count.
     let list = send(
         &w,
