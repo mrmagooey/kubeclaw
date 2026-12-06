@@ -45,7 +45,7 @@ impl Drop for Env {
             let args = ["registry", "delete", "capability", "--name", name, "--token", self.admin.token.as_str()];
             match run_admin_cli(&self.admin.binary, &self.admin.addr, &args, None) {
                 Ok((true, _, _)) => {}
-                Ok((false, _, err)) if err.contains("404") || err.contains("no capability named") => {}
+                Ok((false, _, err)) if err.contains("404") || err.contains("no such capability") => {}
                 other => {
                     eprintln!("deregistering {name} failed: {other:?}");
                     if !std::thread::panicking() {
@@ -245,7 +245,7 @@ fn allow_and_description_policy_shape_what_the_model_sees_and_the_surface_and_cl
     if ok {
         bail!("an unknown capability must fail");
     }
-    ensure!(err.contains("404") || err.contains("no capability named"), "{err}");
+    ensure!(err.contains("404") || err.contains("no such capability"), "{err}");
     // tools/call outside allow.
     let (s, v) = call_tool(&env, "echo__rich", json!({}))?;
     ensure!(s == 403 && refusal(&v, "tool_not_allowed"), "a tool outside allow: {s} {v}");

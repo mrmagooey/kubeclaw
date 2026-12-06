@@ -17,7 +17,7 @@ fn cli_prints_the_servers_message_on_failure() -> Result<()> {
     let admin = admin_session(ADMIN, ADMIN_PW)?;
     let missing = format!("no-such-role-{}", std::process::id());
 
-    // 404: the message names the missing role, which the old generic "not found" never did.
+    // 404: a specific message (no request value in it) and the code, not the old generic "not found".
     let (ok, _out, err) = run_admin_cli(
         &admin.binary,
         &admin.addr,
@@ -26,7 +26,7 @@ fn cli_prints_the_servers_message_on_failure() -> Result<()> {
     )?;
     assert!(!ok, "getting a missing role must fail");
     assert!(
-        err.contains(&format!("no role named `{missing}`")),
+        err.contains("no such role") && err.contains("not_found"),
         "the CLI prints the server's message: {err}"
     );
 
@@ -47,7 +47,7 @@ fn cli_prints_the_servers_message_on_failure() -> Result<()> {
     let _ = std::fs::remove_file(&file);
     assert!(!ok, "an invalid verb must be refused");
     assert!(
-        err.contains("frobnicate") && err.contains("not a valid verb"),
+        err.contains("the verb is not valid") && err.contains("invalid_verb"),
         "the CLI prints the server's message: {err}"
     );
     Ok(())
