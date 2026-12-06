@@ -24,6 +24,7 @@ pub mod activity_world;
 pub mod admin_http;
 pub mod approvals_world;
 pub mod delegated_http;
+pub mod runs_world;
 pub mod upstream_stub;
 
 /// A `tracing_subscriber::fmt::MakeWriter` that captures formatted log
