@@ -369,11 +369,11 @@ impl Stage {
             Some(&format!("{USER_PW}\n")),
         )?;
         let resp = reqwest::blocking::Client::new()
-            .post(format!("{}/authenticate", self.admin.addr))
+            .post(format!("{}/v1/session", self.admin.addr))
             .json(&json!({"type": "local", "username": self.user, "password": USER_PW}))
             .timeout(Duration::from_secs(30))
             .send()
-            .context("POST /authenticate")?;
+            .context("POST /v1/session")?;
         ensure!(
             resp.status().is_success(),
             "login as {}: HTTP {}",
@@ -382,7 +382,7 @@ impl Stage {
         );
         Ok(resp.json::<Value>()?["token"]
             .as_str()
-            .context("no token in /authenticate")?
+            .context("no token in /v1/session")?
             .to_string())
     }
 

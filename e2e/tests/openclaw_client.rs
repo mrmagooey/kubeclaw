@@ -394,14 +394,11 @@ fn prepare() -> Result<Prepared> {
     )?;
     let mint = |extra: &[&str], token: &str| -> Result<String> {
         let name = unique("openclaw-key");
-        let mut args = vec![
-            "api-key",
-            "create",
-            "--username",
-            USER,
-            "--name",
-            name.as_str(),
-        ];
+        let mut args = vec!["api-key", "create", "--name", name.as_str()];
+        // An approvals key is its own user's act (`/v1/api-keys`, no `--username`); the operator mints any other for the user.
+        if !extra.contains(&"--approvals") {
+            args.extend(["--username", USER]);
+        }
         args.extend_from_slice(extra);
         args.extend(["--token", token]);
         let (ok, out, err) = run_admin_cli(&admin.binary, &admin.addr, &args, None)?;

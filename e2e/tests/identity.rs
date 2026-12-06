@@ -8,8 +8,8 @@
 //
 //   1. a local account authenticating against the admin REST surface
 //      (architecture spec §8) -- `kubeclaw-store seed` (the real operator
-//      CLI) creates the account, `POST /authenticate` verifies the
-//      password, `GET /admin/whoami`/`GET /admin/users` prove the
+//      CLI) creates the account, `POST /v1/session` verifies the
+//      password, `GET /v1/session`/`GET /admin/users` prove the
 //      resulting session is actually authorized, not merely issued.
 //   2. an OIDC login through the web adapter (reference/channel-web) into
 //      a completed turn, with the coordinator verifying the ID token
@@ -71,42 +71,42 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
 
     // The claim under test: the right local credential authenticates.
     let resp = client
-        .post(format!("{admin_addr}/authenticate"))
+        .post(format!("{admin_addr}/v1/session"))
         .json(&serde_json::json!({
             "type": "local",
             "username": "e2e-local-admin",
             "password": "correct-horse-battery-staple",
         }))
         .send()
-        .context("POST /authenticate failed")?;
+        .context("POST /v1/session failed")?;
     assert!(
         resp.status().is_success(),
         "authenticate with the right password must succeed, got {}",
         resp.status()
     );
-    let body: serde_json::Value = resp.json().context("parsing /authenticate response")?;
+    let body: serde_json::Value = resp.json().context("parsing /v1/session response")?;
     let token = body["token"]
         .as_str()
-        .unwrap_or_else(|| panic!("no 'token' field in /authenticate response: {body:?}"))
+        .unwrap_or_else(|| panic!("no 'token' field in /v1/session response: {body:?}"))
         .to_string();
 
     let whoami = client
-        .get(format!("{admin_addr}/admin/whoami"))
+        .get(format!("{admin_addr}/v1/session"))
         .bearer_auth(&token)
         .send()
-        .context("GET /admin/whoami failed")?;
+        .context("GET /v1/session failed")?;
     assert!(
         whoami.status().is_success(),
         "whoami returned {}",
         whoami.status()
     );
     let whoami_body: serde_json::Value = whoami.json()?;
-    assert_eq!(whoami_body["username"], "e2e-local-admin");
+    assert_eq!(whoami_body["user"]["username"], "e2e-local-admin");
 
     // The seeded account's `admin` role granting `admin:*` is what proves
     // this session can actually use the admin surface, not merely that it
     // holds a token: `GET /admin/users` is authorization-gated
-    // (`require_admin_grant`), unlike `/admin/whoami`.
+    // (`require_admin_grant`), unlike `/v1/session`.
     // The list is keyset-paged (`{items, next_cursor}`) and the shared
     // cluster accumulates users, so follow the cursor rather than reading
     // only the first page.
@@ -149,14 +149,14 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
     // rejected. Without this, "authenticate succeeded" could just mean
     // the endpoint accepts anything.
     let wrong = client
-        .post(format!("{admin_addr}/authenticate"))
+        .post(format!("{admin_addr}/v1/session"))
         .json(&serde_json::json!({
             "type": "local",
             "username": "e2e-local-admin",
             "password": "definitely-not-the-password",
         }))
         .send()
-        .context("POST /authenticate (wrong password) failed")?;
+        .context("POST /v1/session (wrong password) failed")?;
     assert_eq!(
         wrong.status(),
         reqwest::StatusCode::UNAUTHORIZED,
@@ -164,12 +164,12 @@ fn a_local_account_authenticates_against_the_admin_rest_surface() -> Result<()> 
     );
 
     // Positive control #2, in the SAME test: no bearer token must not
-    // reach an authenticated endpoint either -- proves `/admin/whoami` is
+    // reach an authenticated endpoint either -- proves `/v1/session` is
     // actually gated, not merely that a valid token happens to also work.
     let no_auth = client
-        .get(format!("{admin_addr}/admin/whoami"))
+        .get(format!("{admin_addr}/v1/session"))
         .send()
-        .context("GET /admin/whoami (no token) failed")?;
+        .context("GET /v1/session (no token) failed")?;
     assert_eq!(
         no_auth.status(),
         reqwest::StatusCode::UNAUTHORIZED,
@@ -335,10 +335,10 @@ fn admin_oidc_login_accepts_only_the_admin_audience() -> Result<()> {
 
     let login = |id_token: &str| -> Result<reqwest::blocking::Response> {
         client
-            .post(format!("{admin_addr}/authenticate"))
+            .post(format!("{admin_addr}/v1/session"))
             .json(&serde_json::json!({"type": "oidc", "id_token": id_token}))
             .send()
-            .context("POST /authenticate failed")
+            .context("POST /v1/session failed")
     };
 
     // Positive control: the admin audience logs in and gets a session token.

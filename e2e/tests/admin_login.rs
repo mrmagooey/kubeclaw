@@ -8,6 +8,9 @@
 //     throttled attempt leaves a `throttled` audit row, and after the
 //     backoff a correct login succeeds again.
 //
+//   * cycle C (`/v1/session`, `/v1/password`, `/v1/audit`): login, `session show`, changing one's own password ends the old session,
+//     the new password logs in, and `audit mine` lists the change.
+//
 // Requires a cluster from `cd e2e && ./cluster-up.sh` and `--test-threads=1`
 // (a throttle backs the port-forward's source IP off for a couple of
 // seconds, which would fail a concurrent suite's login). Compiled only by
@@ -87,10 +90,10 @@ fn six_bad_passwords_are_throttled_audited_and_recover_after_the_backoff() -> Re
     let client = reqwest::blocking::Client::new();
     let post = |pw: &str| -> Result<reqwest::blocking::Response> {
         client
-            .post(format!("{addr}/authenticate"))
+            .post(format!("{addr}/v1/session"))
             .json(&serde_json::json!({"type": "local", "username": username, "password": pw}))
             .send()
-            .context("POST /authenticate")
+            .context("POST /v1/session")
     };
 
     for i in 1..=5 {
@@ -135,5 +138,52 @@ fn six_bad_passwords_are_throttled_audited_and_recover_after_the_backoff() -> Re
     );
     assert!(audit.contains(&format!("username={username}")), "{audit}");
     assert!(!audit.contains("definitely-wrong"), "{audit}");
+    Ok(())
+}
+
+#[test]
+fn session_show_then_own_password_change_ends_the_session_and_the_audit_lists_it() -> Result<()> {
+    let pid = std::process::id();
+    let username = format!("login-e2e-pw-{pid}");
+    let (password, new_password) = ("correct-horse-battery-own-e2e", "another-horse-battery-own-e2e");
+    ensure_control_plane()?;
+    let pg_pf = PortForward::start("postgres", 5432)?;
+    let database_url = format!(
+        "postgres://kubeclaw:kubeclaw-e2e-password@127.0.0.1:{}/kubeclaw",
+        pg_pf.local_port
+    );
+    seed_local_admin(&database_url, &username, password)?;
+    let admin_pf = PortForward::start("coordinator", 9002)?;
+    let addr = format!("http://127.0.0.1:{}", admin_pf.local_port);
+    let binary = admin_cli_binary()?;
+
+    let (ok, token, stderr) = login(&binary, &addr, &username, password)?;
+    assert!(ok, "login: {stderr}");
+    let (ok, shown, stderr) = run_admin_cli(&binary, &addr, &["session", "show", "--token", &token], None)?;
+    assert!(ok, "session show: {stderr}");
+    let session: serde_json::Value = serde_json::from_str(&shown)?;
+    assert_eq!(session["user"]["username"], username.as_str(), "{shown}");
+    assert_eq!(session["credential"]["kind"], "session", "{shown}");
+    assert_eq!(session["is_operator"], true, "the seeded admin holds admin:*: {shown}");
+    assert!(session["expires_at"].is_string() && session["features"].is_object(), "{shown}");
+
+    let (ok, _, stderr) = run_admin_cli(
+        &binary,
+        &addr,
+        &["password", "change", "--token", &token],
+        Some(&format!("{password}\n{new_password}\n")),
+    )?;
+    assert!(ok, "password change: {stderr}");
+    let (ok, _, stderr) = run_admin_cli(&binary, &addr, &["session", "show", "--token", &token], None)?;
+    assert!(!ok && stderr.contains("not authenticated"), "the old session is dead: {stderr}");
+    let (ok, _, _) = login(&binary, &addr, &username, password)?;
+    assert!(!ok, "the old password no longer logs in");
+
+    let (ok, fresh, stderr) = login(&binary, &addr, &username, new_password)?;
+    assert!(ok, "login with the new password: {stderr}");
+    let (ok, mine, stderr) = run_admin_cli(&binary, &addr, &["audit", "mine", "--token", &fresh], None)?;
+    assert!(ok, "audit mine: {stderr}");
+    assert!(mine.contains("changed own password") && mine.contains(&format!("user:{username}")), "{mine}");
+    assert!(!mine.contains(new_password) && !mine.contains(password), "no password in the audit");
     Ok(())
 }

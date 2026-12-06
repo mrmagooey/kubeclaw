@@ -109,13 +109,13 @@ fn owner() -> Result<Owner> {
     // or the server, and reqwest then fails the next request with "connection closed before message completed" instead of redialling.
     let http = reqwest::blocking::Client::builder().pool_max_idle_per_host(0).build()?;
     let resp = http
-        .post(format!("{}/authenticate", admin.addr))
+        .post(format!("{}/v1/session", admin.addr))
         .json(&json!({"type": "local", "username": USER, "password": USER_PW}))
         .timeout(Duration::from_secs(30))
         .send()
-        .context("POST /authenticate")?;
+        .context("POST /v1/session")?;
     ensure!(resp.status().is_success(), "login as {USER}: HTTP {}", resp.status());
-    let token = resp.json::<Value>()?["token"].as_str().context("no token in /authenticate")?.to_string();
+    let token = resp.json::<Value>()?["token"].as_str().context("no token in /v1/session")?.to_string();
     Ok(Owner { admin, token, http })
 }
 
