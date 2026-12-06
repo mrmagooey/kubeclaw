@@ -123,7 +123,7 @@ impl Owner {
 
     /// The pending approval objects of the owner.
     fn pending(&self) -> Result<Vec<Value>> {
-        let (status, body) = self.get("/v1/approvals?state=pending")?;
+        let (status, body) = self.get("/v1/approvals?status=pending")?;
         ensure!(status == 200, "GET /v1/approvals: HTTP {status} {body}");
         Ok(body["items"].as_array().cloned().unwrap_or_default())
     }

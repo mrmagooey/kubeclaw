@@ -160,7 +160,7 @@ async fn a_grant_with_approvals_decide_also_reads_and_the_owners_own_routes_stay
     // The owner route is unchanged: alice sees her own with arguments and digest, bob sees none of hers there.
     let (_, own) = get(&d.w, &format!("/v1/approvals/{id}")).await;
     assert_eq!(own["arguments"]["to"], MARKER);
-    let (_, bobs) = d.get(&d.bob, "/v1/approvals?state=pending").await;
+    let (_, bobs) = d.get(&d.bob, "/v1/approvals?status=pending").await;
     assert!(items(&bobs).is_empty());
     assert_eq!(d.get(&d.bob, &format!("/v1/approvals/{id}")).await.0, 404);
     assert_eq!(decide(&d.w, id, "deny", &sha).await.0, 200);
@@ -316,7 +316,7 @@ async fn a_delegates_own_approvals_are_not_on_the_delegated_routes() {
         "not_found"
     );
     assert_eq!(
-        items(&get(&d.w, "/v1/approvals?state=pending").await.1).len(),
+        items(&get(&d.w, "/v1/approvals?status=pending").await.1).len(),
         1,
         "her own route still lists it"
     );

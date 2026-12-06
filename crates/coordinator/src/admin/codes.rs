@@ -250,7 +250,6 @@ pub const CODES: &[CodeSpec] = &[
         "a name does not match the naming rules",
     ),
     c("invalid_status", 400, "an unknown status"),
-    c("conflicting_parameters", 400, "two parameters that exclude each other were both given"),
     c(
         "invalid_decision",
         400,
@@ -265,11 +264,6 @@ pub const CODES: &[CodeSpec] = &[
         "invalid_idempotency_key",
         400,
         "the `Idempotency-Key` header is not valid",
-    ),
-    c(
-        "invalid_created_after",
-        400,
-        "`created_after` is not an RFC 3339 timestamp",
     ),
     c(
         "invalid_after_id",
@@ -651,7 +645,6 @@ pub const CODES: &[CodeSpec] = &[
     ),
     c("invalid_source", 400, "an unknown usage source"),
     c("invalid_group_by", 400, "an unknown `group_by`"),
-    c("invalid_timestamp", 400, "a timestamp is not RFC 3339"),
     c("invalid_metric", 400, "an unknown budget metric"),
     c("invalid_period", 400, "an unknown budget period"),
     c(

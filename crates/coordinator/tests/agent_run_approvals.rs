@@ -335,7 +335,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
 
     // The API list, the SSE snapshot, the object, and the admin list all carry the label.
     let label = json!({"id": run.to_string(), "profile": "ra_api", "mode": "foreground"});
-    let (_, list) = http_get(&w, &w.token, "/v1/approvals?state=pending").await;
+    let (_, list) = http_get(&w, &w.token, "/v1/approvals?status=pending").await;
     assert_eq!((list["items"][0]["agent_run"].clone(), list["items"][0]["parked"].clone()), (label.clone(), json!(false)));
     let (_, one) = http_get(&w, &w.token, &format!("/v1/approvals/{id}")).await;
     assert_eq!(one["agent_run"], label);
@@ -343,7 +343,7 @@ async fn a_gated_tool_in_a_foreground_run_is_approved_through_the_api_and_runs()
     seed_password(&w.pool, admin).await;
     grant_role(&w.pool, "user", &admin.0.to_string(), "read", "admin:approvals").await;
     let admin_token = common::http_login(w.addr, "root", PASSWORD).await;
-    let (status, admin_list) = http_get(&w, &admin_token, "/admin/approvals?state=pending").await;
+    let (status, admin_list) = http_get(&w, &admin_token, "/admin/approvals?status=pending").await;
     assert_eq!((status, admin_list["items"][0]["agent_run"].clone()), (200, label.clone()));
     let mut events = w.deps.turn_control.approvals().subscribe();
     let sse = w.http.get(format!("http://{}/v1/approvals/events", w.addr)).bearer_auth(&w.token).send().await.unwrap();

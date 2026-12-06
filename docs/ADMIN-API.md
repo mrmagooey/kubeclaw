@@ -114,11 +114,10 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_channel_instance` | 400 | - | the channel instance does not validate |
 | `invalid_content_type` | 400 | - | the body needs `Content-Type: application/json` |
 | `invalid_conversation` | 400 | - | the conversation filter is not valid |
-| `invalid_created_after` | 400 | - | `created_after` is not an RFC 3339 timestamp |
 | `invalid_cursor` | 400 | - | the cursor is not one this server issued for this list |
 | `invalid_date` | 400 | - | a date is not `YYYY-MM-DD` |
 | `invalid_days` | 400 | - | `days` is outside its range |
-| `invalid_deadline_seconds` | 400 | - | `deadline_seconds` is outside its range |
+| `invalid_deadline_secs` | 400 | - | `deadline_secs` is outside its range |
 | `invalid_decision` | 400 | - | the decision is not `approve` or `deny` |
 | `invalid_entries` | 400 | - | the channel token entries are not valid |
 | `invalid_expiry` | 400 | - | the expiry is not valid |
@@ -156,12 +155,10 @@ Every code the admin listener answers, with its one status, its default `Retry-A
 | `invalid_secret_mode` | 400 | - | exactly one of `secret` and `per_user` is required |
 | `invalid_since` | 400 | - | `since` is not an RFC 3339 timestamp |
 | `invalid_source` | 400 | - | an unknown usage source |
-| `invalid_state` | 400 | - | an unknown approval state |
 | `invalid_status` | 400 | - | an unknown status |
 | `invalid_subject` | 400 | - | the subject names none or both of its alternatives, or does not exist as written |
 | `invalid_subject_kind` | 400 | - | the subject kind is not `user` or `group` |
 | `invalid_task` | 400 | - | `task` is not valid |
-| `invalid_timestamp` | 400 | - | a timestamp is not RFC 3339 |
 | `invalid_tool` | 400 | - | `tool` is not valid |
 | `invalid_tools` | 400 | - | the tool scope is not valid |
 | `invalid_ttl` | 400 | - | the TTL is outside its range |

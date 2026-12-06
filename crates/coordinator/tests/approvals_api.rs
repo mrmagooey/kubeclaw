@@ -21,7 +21,7 @@ use uuid::Uuid;
 async fn session_lists_gets_and_approves_own_pending_approval() {
     let w = world(vec![batch("c1"), done()]).await;
     let (r, id, sha) = start(&w, "c1").await;
-    let (status, list) = get(&w, "/v1/approvals?state=pending").await;
+    let (status, list) = get(&w, "/v1/approvals?status=pending").await;
     assert_eq!(status, 200);
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     assert_eq!(list["items"][0]["id"], id.to_string());
@@ -44,10 +44,10 @@ async fn session_lists_gets_and_approves_own_pending_approval() {
     // The table list now shows it resolved; pending is empty.
     let (_, all) = get(&w, "/v1/approvals").await;
     assert_eq!(all["items"][0]["state"], "approved");
-    let (_, pending) = get(&w, "/v1/approvals?state=pending").await;
+    let (_, pending) = get(&w, "/v1/approvals?status=pending").await;
     assert!(pending["items"].as_array().unwrap().is_empty());
-    let (status, bad) = get(&w, "/v1/approvals?state=bogus").await;
-    assert_eq!((status, bad["code"].as_str()), (400, Some("invalid_state")));
+    let (status, bad) = get(&w, "/v1/approvals?status=bogus").await;
+    assert_eq!((status, bad["code"].as_str()), (400, Some("invalid_status")));
 }
 
 #[tokio::test]
@@ -114,7 +114,7 @@ async fn foreign_and_missing_ids_are_indistinguishable() {
     assert_eq!(foreign_post.1["code"], "not_found");
     let (_, bobs) = get_as(&w, &bob_token, "/v1/approvals").await;
     assert!(bobs["items"].as_array().unwrap().is_empty());
-    let (_, bobs_pending) = get_as(&w, &bob_token, "/v1/approvals?state=pending").await;
+    let (_, bobs_pending) = get_as(&w, &bob_token, "/v1/approvals?status=pending").await;
     assert!(bobs_pending["items"].as_array().unwrap().is_empty());
 
     // The same holds once the approval is resolved and only the stored row remains.
@@ -249,7 +249,7 @@ async fn approvals_key_is_accepted() {
     let (r, id, sha) = start(&w, "c1").await;
     let (key_id, approvals_key) = mint_key(&w, "ci", true).await;
     mint_key(&w, "plain", false).await;
-    let (status, list) = get_as(&w, &approvals_key, "/v1/approvals?state=pending").await;
+    let (status, list) = get_as(&w, &approvals_key, "/v1/approvals?status=pending").await;
     assert_eq!((status, list["items"][0]["id"].as_str()), (200, Some(id.to_string().as_str())));
     let (status, v) = decide_as(&w, &approvals_key, id, "approve", &sha).await;
     assert_eq!((status, v["state"].as_str()), (200, Some("approved")));
@@ -522,7 +522,7 @@ async fn stale_pending_row_is_reported_cancelled_record_failed() {
         .execute(&w.pool)
         .await
         .unwrap();
-    let (_, pending) = get(&w, "/v1/approvals?state=pending").await;
+    let (_, pending) = get(&w, "/v1/approvals?status=pending").await;
     assert!(pending["items"].as_array().unwrap().is_empty(), "nothing live is pending");
     let (_, all) = get(&w, "/v1/approvals").await;
     assert_eq!((all["items"][0]["state"].as_str(), all["items"][0]["resolution"].as_str()), (Some("cancelled"), Some("record_failed")));
@@ -565,11 +565,11 @@ async fn list_pages_newest_first_with_a_cursor() {
         ids.push(id.to_string());
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let (_, p1) = get(&w, "/v1/approvals?state=denied&limit=2").await;
+    let (_, p1) = get(&w, "/v1/approvals?status=denied&limit=2").await;
     let got1: Vec<&str> = p1["items"].as_array().unwrap().iter().map(|i| i["id"].as_str().unwrap()).collect();
     assert_eq!(got1, vec![ids[2].as_str(), ids[1].as_str()]);
     let cursor = p1["next_cursor"].as_str().unwrap().to_string();
-    let (_, p2) = get(&w, &format!("/v1/approvals?state=denied&limit=2&cursor={cursor}")).await;
+    let (_, p2) = get(&w, &format!("/v1/approvals?status=denied&limit=2&cursor={cursor}")).await;
     assert_eq!(p2["items"][0]["id"], ids[0]);
     assert!(p2["next_cursor"].is_null());
 }
@@ -672,7 +672,7 @@ async fn a_rationale_reaches_row_api_sse_proto_prompt_and_audit_and_is_null_with
         .await
         .unwrap();
     assert_eq!(stored.as_deref(), Some(WHY));
-    let (_, list) = get(&w, "/v1/approvals?state=pending").await;
+    let (_, list) = get(&w, "/v1/approvals?status=pending").await;
     assert_eq!(list["items"][0]["rationale"], WHY);
     let (_, one) = get(&w, &format!("/v1/approvals/{id1}")).await;
     assert_eq!(one["rationale"], WHY);

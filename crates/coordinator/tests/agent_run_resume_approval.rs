@@ -450,7 +450,7 @@ async fn approve_resumes_the_run_and_the_tool_runs_exactly_once_with_the_approve
     let events = w.a.deps.turn_control.approvals().subscribe();
 
     // The list (pending and unfiltered), GET with the arguments, for the owner.
-    let (code, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(code, 200, "{list}");
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 1, "{list}");
@@ -511,7 +511,7 @@ async fn a_foreign_principal_gets_404_a_wrong_digest_409_and_nothing_changes() {
         assert_eq!(code, 404, "{who} may not approve it");
         let (code, _) = decide(&w.a, token, id, "deny", &sha).await;
         assert_eq!(code, 404, "{who} may not deny it through the user API");
-        let (_, list) = api(&w.a, token, "GET", "/v1/approvals?state=pending", None).await;
+        let (_, list) = api(&w.a, token, "GET", "/v1/approvals?status=pending", None).await;
         assert_eq!(list["items"].as_array().unwrap().len(), 0, "{who} sees none of it");
     }
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &"0".repeat(64)).await;
@@ -577,7 +577,7 @@ async fn an_expired_request_resumes_the_run_with_the_expiry_text() {
     // Past its expiry (swept or not) a decision is refused and nothing resumes.
     let (code, v) = decide(&w.a, &w.a.alice, id, "approve", &sha).await;
     assert_eq!((code, v["code"].as_str(), v["state"].as_str()), (409, Some("not_pending"), Some("expired")), "{v}");
-    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 0, "an expired request is not listed as pending");
     assert_eq!(run_status(&w.pool).await, "waiting");
     // The agent pass expires it and claims the run in the same pass.
@@ -683,7 +683,7 @@ async fn a_restart_while_waiting_keeps_the_request_listed_and_deciding_it_resume
     kubeclaw_store::approval_request::sweep_pending(&w.pool).await.unwrap();
     let b = instance(&w.pool, Router::new(vec![], vec![text("REPORT")]), Duration::from_secs(3600), None, 0).await;
     assert!(b.deps.turn_control.approvals().pending_all().is_empty(), "nothing is in memory");
-    let (_, list) = api(&b, &b.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (_, list) = api(&b, &b.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(list["items"].as_array().unwrap().len(), 1, "the new instance lists the parked request: {list}");
     let (code, one) = api(&b, &b.alice, "GET", &format!("/v1/approvals/{id}"), None).await;
     assert_eq!((code, one["arguments"].clone()), (200, json!({"to": "x@y"})));
@@ -784,7 +784,7 @@ async fn an_operator_may_deny_a_parked_request_but_never_approve_it() {
     let (id, sha) = the_request(&w.pool).await;
     let events = w.a.deps.turn_control.approvals().subscribe();
     // The operator lists it (without arguments) and cannot read or approve it through the user API; there is no admin approve route.
-    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?status=pending", None).await;
     assert_eq!(code, 200, "{list}");
     assert_eq!(list["items"][0]["id"], id.to_string());
     assert_eq!(list["items"][0]["user"], "alice");
@@ -998,7 +998,7 @@ async fn sse_until(resp: &mut reqwest::Response, needle: &str) -> String {
 async fn the_operator_list_and_the_sse_stream_carry_no_arguments() {
     let w = world("rs_no_args", vec![park_batch("secret@y"), text("REPORT")], Duration::from_secs(3600), 0).await;
     let (id, sha) = the_request(&w.pool).await;
-    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &w.a.op, "GET", "/admin/approvals?status=pending", None).await;
     assert_eq!(code, 200, "{list}");
     assert_eq!(list["items"].as_array().unwrap().len(), 1);
     assert!(!list.to_string().contains("secret@y") && list["items"][0].get("arguments").is_none(), "{list}");
@@ -1027,7 +1027,7 @@ async fn another_users_approvals_key_cannot_decide_and_nothing_moves() {
         .unwrap();
     assert_eq!(r.status(), 201, "{:?}", r.text().await);
     let key = r.json::<Value>().await.unwrap()["key"].as_str().unwrap().to_string();
-    let (code, list) = api(&w.a, &key, "GET", "/v1/approvals?state=pending", None).await;
+    let (code, list) = api(&w.a, &key, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!((code, list["items"].as_array().map(Vec::len)), (200, Some(0)), "the key works, and sees none of alice's");
     for decision in ["approve", "deny"] {
         let (code, _) = decide(&w.a, &key, id, decision, &sha).await;
@@ -1113,7 +1113,7 @@ async fn erasing_the_conversation_while_parked_announces_and_counts_the_cancel()
     let r = requests(&w.pool).await;
     assert_eq!((r[0].1.as_str(), r[0].2.as_deref()), ("cancelled", Some("turn_cancelled")));
     assert_eq!(approval_audits(&w.pool).await.last().map(|a| a.0.clone()), Some("cancelled".to_string()), "the erase audited the cancel");
-    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?state=pending", None).await;
+    let (_, list) = api(&w.a, &w.a.alice, "GET", "/v1/approvals?status=pending", None).await;
     assert_eq!(list["items"].as_array().map(Vec::len), Some(0), "{list}");
 }
 

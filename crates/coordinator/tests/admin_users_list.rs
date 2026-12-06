@@ -68,7 +68,7 @@ async fn the_list_carries_created_at_and_status_changed_at_with_null_for_pre_upg
 }
 
 #[tokio::test]
-async fn status_and_created_after_filter_and_compose_with_pagination() {
+async fn status_and_since_until_filter_and_compose_with_pagination() {
     let (pool, _g, addr, c, t) = setup().await;
     insert_user(&pool, "u-pending-1", None, "pending").await;
     insert_user(&pool, "u-pending-2", None, "pending").await;
@@ -94,15 +94,15 @@ async fn status_and_created_after_filter_and_compose_with_pagination() {
     assert_eq!(names(&p2), ["u-pending-2"]);
     assert!(p2["next_cursor"].is_null(), "the last filtered page has no next cursor");
     // created_after: a past instant keeps rows with a creation time and EXCLUDES the NULL ones (anonymous)
-    let (_, v) = list(&c, addr, &t, &[("created_after", "2000-01-01T00:00:00Z")]).await;
+    let (_, v) = list(&c, addr, &t, &[("since", "2000-01-01T00:00:00Z")]).await;
     assert!(names(&v).contains(&"u-pending-1".to_string()));
     assert!(
         !names(&v).contains(&"anonymous".to_string()),
-        "NULL created_at never matches created_after"
+        "NULL created_at never matches a since/until window"
     );
-    let (_, v) = list(&c, addr, &t, &[("created_after", "2999-01-01T00:00:00Z")]).await;
+    let (_, v) = list(&c, addr, &t, &[("since", "2999-01-01T00:00:00Z")]).await;
     assert!(names(&v).is_empty());
-    // An offset written with '+' (reqwest percent-encodes it) is honoured and the comparison is strict `>`:
+    // An offset written with '+' (reqwest percent-encodes it) is honoured and the window is half-open, `since` inclusive:
     // an instant just after a known user's created_at, written at +02:00, excludes that user; just before includes it.
     let (_, all) = list(&c, addr, &t, &[("status", "disabled")]).await;
     let created = chrono::DateTime::parse_from_rfc3339(all["items"][0]["created_at"].as_str().unwrap()).unwrap();
@@ -111,14 +111,17 @@ async fn status_and_created_after_filter_and_compose_with_pagination() {
     let after = fmt(created.with_timezone(&chrono::Utc) + chrono::Duration::milliseconds(1));
     let before = fmt(created.with_timezone(&chrono::Utc) - chrono::Duration::milliseconds(1));
     assert!(after.ends_with("+02:00"));
-    let (s, v) = list(&c, addr, &t, &[("status", "disabled"), ("created_after", &after)]).await;
-    assert_eq!((s, names(&v)), (200, Vec::<String>::new()), "created_after just after created_at excludes the user");
-    let (s, v) = list(&c, addr, &t, &[("status", "disabled"), ("created_after", &before)]).await;
+    let (s, v) = list(&c, addr, &t, &[("status", "disabled"), ("since", &after)]).await;
+    assert_eq!((s, names(&v)), (200, Vec::<String>::new()), "since just after created_at excludes the user");
+    let (s, v) = list(&c, addr, &t, &[("status", "disabled"), ("since", &before)]).await;
     assert_eq!((s, names(&v)), (200, vec!["u-disabled".to_string()]), "just before includes it");
-    // strict `>`: exactly created_at excludes it (rfc3339 has microsecond precision, as does TIMESTAMPTZ)
+    // half-open `[since, until)`: `since` exactly at created_at includes the user, `until` exactly at created_at excludes it
+    // (the view shows milliseconds, the column holds microseconds: truncate the column's instant to the shown one).
     let exact = fmt(created.with_timezone(&chrono::Utc));
-    let (_, v) = list(&c, addr, &t, &[("status", "disabled"), ("created_after", &exact)]).await;
-    assert!(names(&v).is_empty(), "created_after is strictly greater-than");
+    let (_, v) = list(&c, addr, &t, &[("status", "disabled"), ("until", &exact)]).await;
+    assert!(names(&v).is_empty(), "until is exclusive");
+    let (_, v) = list(&c, addr, &t, &[("status", "disabled"), ("until", &after)]).await;
+    assert_eq!(names(&v), vec!["u-disabled".to_string()], "until just after includes the user");
 }
 
 /// A misspelled parameter is a 400, not a silently unfiltered list.
@@ -144,9 +147,9 @@ async fn an_unparseable_filter_is_a_400_not_an_unfiltered_list() {
         ("status", "bogus", "invalid_status"),
         ("status", "Pending", "invalid_status"),
         ("status", "", "invalid_status"),
-        ("created_after", "yesterday", "invalid_created_after"),
-        ("created_after", "2000-01-01", "invalid_created_after"),
-        ("created_after", "", "invalid_created_after"),
+        ("since", "yesterday", "invalid_since"),
+        ("until", "2000-01-01", "invalid_until"),
+        ("since", "", "invalid_since"),
     ] {
         let (s, body) = list(&c, addr, &t, &[(k, v)]).await;
         assert_eq!((s, body["code"].as_str()), (400, Some(code)), "{k}={v:?}");
@@ -154,7 +157,7 @@ async fn an_unparseable_filter_is_a_400_not_an_unfiltered_list() {
     // A raw (unencoded) '+' arrives as a space and must also be refused rather than guessed at.
     let r = c
         .get(format!(
-            "http://{addr}/admin/users?created_after=2000-01-01T00:00:00+02:00"
+            "http://{addr}/admin/users?since=2000-01-01T00:00:00+02:00"
         ))
         .bearer_auth(&t)
         .send()

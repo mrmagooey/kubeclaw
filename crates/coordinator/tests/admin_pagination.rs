@@ -421,7 +421,7 @@ async fn identity_filters_and_cursor_compose() {
     let pages = walk(
         addr,
         &token,
-        "/admin/identities?needs_relink=true&instance=dev-a",
+        "/admin/identities?needs_relink=true&channel_instance=dev-a",
         2,
     )
     .await;
@@ -434,7 +434,7 @@ async fn identity_filters_and_cursor_compose() {
     let healthy = walk(
         addr,
         &token,
-        "/admin/identities?needs_relink=false&instance=dev-a",
+        "/admin/identities?needs_relink=false&channel_instance=dev-a",
         1,
     )
     .await;

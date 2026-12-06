@@ -1118,7 +1118,7 @@ async fn identity_list_and_clear_relink_are_admin_users_gated_filtered_and_audit
     assert!(all["next_cursor"].is_null());
     let a: Value = client
         .get(format!(
-            "http://{addr}/admin/identities?needs_relink=true&instance=dev-a"
+            "http://{addr}/admin/identities?needs_relink=true&channel_instance=dev-a"
         ))
         .bearer_auth(&t)
         .send()

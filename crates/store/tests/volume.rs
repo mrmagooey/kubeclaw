@@ -1536,3 +1536,33 @@ async fn delete_class_tolerates_a_hand_edited_non_array_volumes_value() {
     .unwrap();
     assert!(vol::delete_class(&w.pool, "scratch").await.unwrap(), "malformed values name no class and do not error");
 }
+
+#[tokio::test]
+async fn instances_page_walks_every_row_once_across_equal_creation_times() {
+    let w = world().await;
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        let owner = insert_user(&w.pool, &format!("p{i}"), None, "active").await;
+        ids.push(ready(&w, "scratch", owner).await.id);
+    }
+    // Equal sort keys: every row of the class shares one `created_at`, so only the id breaks ties.
+    sqlx::query("UPDATE managed_volume SET created_at = '2026-01-01T00:00:00Z' WHERE class = 'scratch'")
+        .execute(&w.pool)
+        .await
+        .unwrap();
+    ids.sort();
+    let (mut seen, mut after) = (Vec::new(), None);
+    loop {
+        let rows = vol::instances_page(&w.pool, "scratch", after, 3).await.unwrap();
+        let more = rows.len() > 2;
+        for r in rows.iter().take(2) {
+            seen.push(r.id);
+        }
+        match (more, rows.get(1)) {
+            (true, Some(last)) => after = Some((last.created_at, last.id)),
+            _ => break,
+        }
+    }
+    assert_eq!(seen, ids, "ties on created_at: each row once, in id order");
+    assert!(vol::instances_page(&w.pool, "notes", None, 10).await.unwrap().is_empty());
+}

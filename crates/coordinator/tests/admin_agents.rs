@@ -383,12 +383,12 @@ async fn runs_list_filters_and_paginates() {
     assert_eq!(get_json(&a, "/admin/agent-runs?limit=0").await.0, 400);
 
     // Each filter alone, and combined.
-    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?principal=bob").await.1), vec![s(r3)]);
+    assert_eq!(ids(&get_json(&a, "/admin/agent-runs?user=bob").await.1), vec![s(r3)]);
     assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?conversation={c2}")).await.1), vec![s(r3)]);
     assert_eq!(ids(&get_json(&a, "/admin/agent-runs?status=failed").await.1), vec![s(r4)]);
     assert_eq!(ids(&get_json(&a, "/admin/agent-runs?profile=other").await.1), vec![s(r2)]);
-    assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?principal=alice&conversation={c1}&status=running&profile=general")).await.1), vec![s(r1)]);
-    assert_eq!(get_json(&a, "/admin/agent-runs?principal=nobody").await.0, 404);
+    assert_eq!(ids(&get_json(&a, &format!("/admin/agent-runs?user=alice&conversation={c1}&status=running&profile=general")).await.1), vec![s(r1)]);
+    assert_eq!(get_json(&a, "/admin/agent-runs?user=nobody").await.0, 404);
     assert_eq!(get_json(&a, "/admin/agent-runs?status=weird").await.0, 400);
     assert_eq!(get_json(&a, "/admin/agent-runs?conversation=nope").await.0, 400);
 

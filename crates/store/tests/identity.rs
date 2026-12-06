@@ -1525,3 +1525,28 @@ async fn apply_fingerprint_on_an_already_flagged_row_is_never_unprotected() {
         FpOutcome::Unprotected
     );
 }
+
+#[tokio::test]
+async fn group_members_page_walks_every_member_once_in_username_order() {
+    use kubeclaw_test_support::fixtures::{add_member, insert_user};
+    let (pool, _g) = kubeclaw_test_support::fresh_db().await;
+    for (i, name) in ["m-d", "m-a", "m-c", "m-b", "m-e"].iter().enumerate() {
+        let u = insert_user(&pool, name, None, "active").await;
+        add_member(&pool, u, "devs", if i % 2 == 0 { "local" } else { "oidc" }).await;
+    }
+    let (mut seen, mut after) = (Vec::new(), None);
+    loop {
+        let rows = kubeclaw_store::identity::get_group_members_page(&pool, "devs", after, 3)
+            .await
+            .unwrap()
+            .expect("the group exists");
+        let more = rows.len() > 2;
+        seen.extend(rows.iter().take(2).map(|m| m.username.clone()));
+        match (more, rows.get(1)) {
+            (true, Some(last)) => after = Some((last.username.clone(), last.source.clone())),
+            _ => break,
+        }
+    }
+    assert_eq!(seen, ["m-a", "m-b", "m-c", "m-d", "m-e"]);
+    assert!(kubeclaw_store::identity::get_group_members_page(&pool, "nope", None, 3).await.unwrap().is_none());
+}

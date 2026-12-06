@@ -442,7 +442,7 @@ impl Drop for DenyLeftovers {
         let http = reqwest::blocking::Client::new();
         let convs = self.convs.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let Ok(r) = http
-            .get(format!("{}/v1/approvals?state=pending&limit=200", self.addr))
+            .get(format!("{}/v1/approvals?status=pending&limit=200", self.addr))
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(20))
             .send()
@@ -517,11 +517,11 @@ fn tool_call_rationale_reaches_the_api_prompt_and_audit_and_never_the_tool() -> 
     // The single pending approval of THIS conversation.
     let pending_for = |conv: &str| -> Result<Value> {
         wait_until(
-            "exactly one pending approval for the conversation in GET /v1/approvals?state=pending",
+            "exactly one pending approval for the conversation in GET /v1/approvals?status=pending",
             BUDGET,
             Duration::from_millis(500),
             || {
-                let mine: Vec<Value> = get("/v1/approvals?state=pending&limit=200")?["items"]
+                let mine: Vec<Value> = get("/v1/approvals?status=pending&limit=200")?["items"]
                     .as_array()
                     .cloned()
                     .unwrap_or_default()
