@@ -2376,7 +2376,7 @@ Spec: `docs/specs/2026-11-21-v2-subagents.md`. Operator notes: `docs/INSTALL.md`
 | Runs when | the model decides | whenever you call, within the turn | during a live turn only, synchronously, up to about 110 s | any time, long |
 | What it is for | operator-defined profiles (prompt, model, tool allow-list, limits) | logic of your own | your own control flow around a profile's loop | long work with an output file |
 
-- Use `kubeclaw/run_agent` when the model needs the answer before it can continue: it runs in the foreground, several calls in one reply run in parallel, it blocks the turn and is bounded by the profile's `timeout_seconds` and what is left of the turn.
+- Use `kubeclaw/run_agent` when the model needs the answer before it can continue: it runs in the foreground, several calls in one reply run in parallel, it blocks the turn and is bounded by the profile's `timeout_secs` and what is left of the turn.
 - Use `kubeclaw/start_agent` for long work: it returns at once, the result arrives as a follow-up turn, and several runs can be joined into one reply with `kubeclaw/join_tasks`.
 - A background Job such as `workflow_run` fits a deterministic DAG, or work that needs files or a binary that is not a registry tool; there is no model loop deciding the steps.
 
@@ -2384,7 +2384,7 @@ Use a subagent when the job is "give a model a task, some tools and a bound, and
 
 ### What the model sees
 
-Two built-in tools, each `{"profile": string, "task": string, "attachments"?: [handle]}` (`task` is 1 to 16000 characters; `attachments` is described in "Attachments and files"), offered only when the user holds `invoke tool:kubeclaw/run_agent` (resp. `tool:kubeclaw/start_agent`) and at least one profile whose mode allows the call resolves `invoke agent:<name>`, all under the channel ceiling. Neither tool grant is seeded, and the seeded profile `general` has no `agent:general` grant until an operator gives one. The tool description lists the permitted profiles as `name: description`. `start_agent` also takes `deadline_seconds` (30 to 86400, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, default the profile's `default_deadline_seconds`, 3600).
+Two built-in tools, each `{"profile": string, "task": string, "attachments"?: [handle]}` (`task` is 1 to 16000 characters; `attachments` is described in "Attachments and files"), offered only when the user holds `invoke tool:kubeclaw/run_agent` (resp. `tool:kubeclaw/start_agent`) and at least one profile whose mode allows the call resolves `invoke agent:<name>`, all under the channel ceiling. Neither tool grant is seeded, and the seeded profile `general` has no `agent:general` grant until an operator gives one. The tool description lists the permitted profiles as `name: description`. `start_agent` also takes `deadline_seconds` (30 to 86400, clamped to `KUBECLAW_AGENT_MAX_DEADLINE_SECONDS`, default the profile's `default_deadline_secs`, 3600).
 
 - `kubeclaw/run_agent` runs the subagent inside the call and returns its report as the tool result. Like an opted-in registry tool it takes part in the parallel segment ([5f-2](#5f-2-parallel-calls-parallel_tools)): several `run_agent` calls in one model reply run at once, up to `KUBECLAW_TURN_TOOL_CONCURRENCY`.
 - `kubeclaw/start_agent` starts a background task (source `agent`) and returns `task <id> started: subagent <profile>: <the task, first 120 characters>; to receive several tasks' results in one reply, call kubeclaw/join_tasks with their ids`. It is never parallel. The result arrives as any task result does ([5g](#5g-background-tasks), "What the model sees") and can be grouped with `kubeclaw/join_tasks`.
@@ -2405,7 +2405,7 @@ Refusals the model can see use fixed texts. A profile that is unknown, not permi
 An operator defines a profile (`kubeclaw-admin agent-profile put scout --file scout.json`, or `PUT /admin/agent-profiles/scout`) and grants `invoke tool:kubeclaw/run_agent` and `invoke agent:scout`:
 
 ```json
-{"description": "Fetches pages and reports what they say", "system_prompt": "Fetch the pages you need, then report the facts with their URLs.", "tools": ["http_get"], "max_iterations": 10, "timeout_seconds": 300}
+{"description": "Fetches pages and reports what they say", "system_prompt": "Fetch the pages you need, then report the facts with their URLs.", "tools": ["http_get"], "max_iterations": 10, "timeout_secs": 300}
 ```
 
 The model calls the built-in:
@@ -2508,7 +2508,7 @@ Every refusal after the principal is known is audited (a deny row carrying `via`
 
 ### Deadline
 
-The run's deadline is the smaller of the profile's `timeout_seconds` and what is left of the delegation minus a 15 second margin. With today's 125 second per-call tokens that is at most about 110 seconds, however large the profile's timeout is: start nothing here that needs more, and use `kubeclaw/start_agent` from the model for long work. The wait for the turn's inner-call permit is inside the deadline. A run that outlives it ends `timed_out` and the response is the result block of that run, with `isError: true`.
+The run's deadline is the smaller of the profile's `timeout_secs` and what is left of the delegation minus a 15 second margin. With today's 125 second per-call tokens that is at most about 110 seconds, however large the profile's timeout is: start nothing here that needs more, and use `kubeclaw/start_agent` from the model for long work. The wait for the turn's inner-call permit is inside the deadline. A run that outlives it ends `timed_out` and the response is the result block of that run, with `isError: true`.
 
 ### Cancellation
 

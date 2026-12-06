@@ -85,8 +85,8 @@ fn install_pins_the_env_vars_grants_and_checklist() {
             "`kubeclaw_agent_run_seconds`",
             "`kubeclaw_agent_tokens_total{direction}`",
             "`max_iterations` 10 (1 to 25)",
-            "`timeout_seconds` 300 (10 to 600",
-            "`default_deadline_seconds` 3600 (30 to 86400",
+            "`timeout_secs` 300 (10 to 600",
+            "`default_deadline_secs` 3600 (30 to 86400",
             "(risk 291)",
             "(risk 292)",
             "**After a restart; leases; run ONE coordinator replica.**",
@@ -123,8 +123,8 @@ fn defaults_agree_across_install_admin_api_and_changelog() {
     // Profile limits: INSTALL and ADMIN-API state the same ranges and defaults.
     for (field, install_text, admin_text) in [
         ("max_iterations", "`max_iterations` 10 (1 to 25)", "`max_iterations` (1 to 25, default 10)"),
-        ("timeout_seconds", "`timeout_seconds` 300 (10 to 600", "`timeout_seconds` (10 to 600, default 300)"),
-        ("default_deadline_seconds", "`default_deadline_seconds` 3600 (30 to 86400", "`default_deadline_seconds` (30 to 86400, default 3600)"),
+        ("timeout_secs", "`timeout_secs` 300 (10 to 600", "`timeout_secs` (10 to 600, default 300)"),
+        ("default_deadline_secs", "`default_deadline_secs` 3600 (30 to 86400", "`default_deadline_secs` (30 to 86400, default 3600)"),
     ] {
         assert!(install.contains(install_text), "INSTALL {field}");
         assert!(admin.contains(admin_text), "ADMIN-API {field}");
