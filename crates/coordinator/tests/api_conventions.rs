@@ -1623,3 +1623,110 @@ fn every_deserialized_admin_type_denies_unknown_fields() {
         "Deserialize types of the admin listener without #[serde(deny_unknown_fields)]: {missing:?}"
     );
 }
+
+/// Convention 9 on the key routes (both route sets) and the session object: every instant is RFC 3339 UTC with milliseconds.
+#[tokio::test]
+async fn key_and_session_instants_are_canonical_on_both_key_route_sets() {
+    let (w, _turns) = world().await;
+    let http = &w.aw.w.http;
+    let call = |method: reqwest::Method, path: String, token: String, body: Option<Value>| {
+        let (http, url) = (http.clone(), format!("{}{path}", w.base));
+        async move {
+            let mut r = http.request(method, url).bearer_auth(token);
+            if let Some(b) = body {
+                r = r.json(&b);
+            }
+            let resp = r.send().await.unwrap();
+            let status = resp.status().as_u16();
+            let text = resp.text().await.unwrap();
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            check_shapes(&v, &path);
+            (status, v)
+        }
+    };
+    let get = reqwest::Method::GET;
+    let (alice, root) = (w.aw.w.token.clone(), w.root.clone());
+
+    // The session object, for a session and for a key.
+    let (st, v) = call(get.clone(), "/v1/session".into(), alice.clone(), None).await;
+    assert_eq!(st, 200);
+    assert!(v["credential"]["created_at"].is_string() && v["expires_at"].is_string());
+
+    // Own routes: create, use (sets `last_used_at`), list, get, revoke (sets `revoked_at`).
+    let (st, created) = call(
+        reqwest::Method::POST,
+        "/v1/api-keys".into(),
+        alice.clone(),
+        Some(json!({"name": "ts", "expires_in_secs": 3600})),
+    )
+    .await;
+    assert_eq!(st, 201, "{created}");
+    assert!(created["created_at"].is_string() && created["expires_at"].is_string());
+    let (id, key) = (
+        created["id"].as_str().unwrap().to_string(),
+        created["key"].as_str().unwrap().to_string(),
+    );
+    let (st, v) = call(get.clone(), "/v1/session".into(), key, None).await;
+    assert_eq!(st, 200);
+    assert!(v["credential"]["created_at"].is_string() && v["expires_at"].is_string());
+    let (_, listed) = call(get.clone(), "/v1/api-keys".into(), alice.clone(), None).await;
+    assert!(listed["items"][0]["last_used_at"].is_string(), "{listed}");
+    let (st, _) = call(
+        reqwest::Method::DELETE,
+        format!("/v1/api-keys/{id}"),
+        alice.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, 204);
+    let (_, one) = call(
+        get.clone(),
+        format!("/v1/api-keys/{id}"),
+        alice.clone(),
+        None,
+    )
+    .await;
+    assert!(
+        one["revoked_at"].is_string()
+            && one["last_used_at"].is_string()
+            && one["expires_at"].is_string(),
+        "{one}"
+    );
+
+    // Operator routes for the same user.
+    let (st, created) = call(
+        reqwest::Method::POST,
+        "/admin/users/alice/api-keys".into(),
+        root.clone(),
+        Some(json!({"name": "op", "expires_in_secs": 3600})),
+    )
+    .await;
+    assert_eq!(st, 201, "{created}");
+    assert!(created["created_at"].is_string() && created["expires_at"].is_string());
+    let (st, listed) = call(
+        get.clone(),
+        "/admin/users/alice/api-keys".into(),
+        root.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert!(listed["items"].as_array().unwrap().len() >= 2, "{listed}");
+    let id2 = created["id"].as_str().unwrap();
+    let (st, _) = call(
+        reqwest::Method::DELETE,
+        format!("/admin/users/alice/api-keys/{id2}"),
+        root.clone(),
+        None,
+    )
+    .await;
+    assert_eq!(st, 204);
+    let (_, one) = call(
+        get,
+        format!("/admin/users/alice/api-keys/{id2}"),
+        root,
+        None,
+    )
+    .await;
+    assert!(one["revoked_at"].is_string(), "{one}");
+}
